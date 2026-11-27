@@ -439,6 +439,15 @@ design and quality in [the Volta port notes](maintainer/volta-port.md). The "aft
 measured with the small-T decode change (`perf(sm70): ternary small-T decode on dp4a`) also in the
 binary; it does not take prefill calls of 129+ tokens.
 
+| Decode, one stream (2K / 8K / 36.5K context) | 23.2 / 22.2 tok/s | **59.1 / 54.7 / 41.2 tok/s** |
+| Decode, two streams | 39.6 tok/s aggregate | **68.3 tok/s** aggregate |
+
+The capacity line is unchanged (`KV 131,072 tokens, int8, explicit | pages 2,048/4,096 | runtime
+5.64 GiB | free 3.15 GiB`). `NINFER_SM70_T2_DP4A=0` restores the previous kernel (same binary); design
+and quality in [the Volta port notes](maintainer/volta-port.md). The "after" column was measured
+with the ternary prefill change (`perf(sm70): ternary (T2) prefill through the FP16 cuBLAS route`)
+also in the binary; the 36.5K-context decode point follows a prompt prefilled by it.
+
 ### Qwen3.8-27B, NVIDIA's NVFP4 QAD checkpoint
 
 [nvidia/Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) is NVIDIA's
