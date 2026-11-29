@@ -74,6 +74,15 @@ int main(int argc, char** argv) {
                 ninfer::Engine refused_engine(plain);
             } catch (const std::invalid_argument&) { refused = true; }
             require(refused, "--mtp-batch-drafts auto was accepted without --spec mtp");
+            // Nor on a scoring Engine, whose speculative options are otherwise cleared unread.
+            ninfer::EngineOptions scoring = options;
+            scoring.purpose               = ninfer::EnginePurpose::CausalScoring;
+            scoring.speculative.mtp_batch_drafts_given = true;
+            refused                       = false;
+            try {
+                ninfer::Engine refused_engine(scoring);
+            } catch (const std::invalid_argument&) { refused = true; }
+            require(refused, "--mtp-batch-drafts was accepted on a scoring Engine");
         }
         ninfer::Engine engine(options);
         const auto prompt = engine.tokenize_text("Count from one to two hundred: one, two, three,");

@@ -281,10 +281,14 @@ EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
     return options;
 }
 
-// DSpark's own options are refused off its route, not ignored. This runs before normalize_engine_options, which clears
+// DSpark's own options (and --mtp-batch-drafts) are refused off their route, not ignored. This runs before normalize_engine_options, which clears
 // a CausalScoring Engine's speculative options: those values would otherwise vanish without a refusal there too.
 EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
     const auto& spec = options.speculative;
+    // MTP drafts by batch width shape generation rounds only; scoring would clear the setting below.
+    if (options.purpose != EnginePurpose::Generation && mtp_batch_drafts_requested(spec)) {
+        throw std::invalid_argument("--mtp-batch-drafts applies to generation with --spec mtp only");
+    }
     // A DFlash2 release directory serves Inkling-2 generation only (scoring would clear it below).
     if (!spec.draft_model.empty() && !(options.purpose == EnginePurpose::Generation && spec.backend == SpeculativeBackend::DFlash2 &&
                                        runtime::artifact_is_inkling2(options.artifact_path))) {
