@@ -48,7 +48,7 @@ Two builds of the same model, so you can pick:
 |---|---|---|
 | Weights | This project's Q4/Q5 conversion | NVIDIA's quantization-aware-distilled NVFP4/FP8 |
 | Accuracy | Close to full precision | Closer: NVIDIA trained it against the BF16 model, and it scores lower perplexity than the default on every domain measured |
-| Decode on a V100 (MTP3, served) | 110 tok/s code, 77 story | 90 tok/s code, 59 story |
+| Decode on a V100 (MTP3, served) | 110 tok/s code, 77 story | 99 tok/s code, 64 story |
 | Speculation | MTP and DFlash2 | MTP (default) and DFlash2 |
 | File | 17.68 GiB | 18.99 GiB |
 
@@ -118,18 +118,22 @@ Anthropic Messages API is served too.
 **On an RTX 3090:** `download-model.bat qwen38-27b-qad` / `run.bat qwen38-27b-qad` (or the `.sh`
 launchers) fetch and serve it, but it has not been measured on the 3090 yet.
 
-## Performance (one Tesla V100-PCIE-32GB, 2026-11-26, 200 W)
+## Performance (one Tesla V100-PCIE-32GB, 2026-11-29, 200 W)
 
 Served (`ninfer-serve`, two lanes, INT8 KV, overlay vision, greedy, thinking off, 400-token
-answers, one request at a time; 2026-11-27, two runs per column agreeing within 1 tok/s):
+answers, one request at a time; 2026-11-29, two runs per column agreeing within 0.2 tok/s; the default build's
+column is one run from 2026-11-27):
 
 | Prompt | This model, MTP3 | This model, DFlash2 K=7 + n-gram | Default `qwen38-27b`, DFlash2 (one run) |
 |---|---:|---:|---:|
-| Code | 90.1-91.1 tok/s | **116.0-116.4** | 139.1 |
-| JSON | 93.2-94.1 | **114.6-114.8** | 151.3 |
-| Explanation | **66.5-67.1** | 63.6-63.7 | 84.3 |
-| Story | **58.5-59.0** | 49.1-49.3 | 63.4 |
-| French essay | **58.0-58.4** | 46.7-46.9 | 59.7 |
+| Code | 99.2 tok/s | **123.6** | 139.1 |
+| JSON | 102.7-102.9 | **121.8** | 151.3 |
+| Explanation | **76.8-77.0** | 70.1 | 84.3 |
+| Story | **64.3** | 52.2 | 63.4 |
+| French essay | **65.3-65.4** | 47.2-47.3 | 59.7 |
+
+On 2026-11-27 MTP3 was 90.1-91.1 on code and 58.5-59.0 on the story: the output head's verify-width calls now take
+the int8-activation stream that one-token decode uses (4.6 ms a call down to about 1 ms).
 
 DFlash2's drafter was trained against the BF16 model and drafts this checkpoint less well than the
 default build, so it wins on predictable text and loses on prose. MTP3 stays the default.

@@ -17,6 +17,25 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen3.8-27B NVFP4 QAD, the output head on the verify stream (2026-11-29)
+
+The QAD's NVFP4 output head (248,320 x 5,120) ran its verify widths (3 to 8 tokens) on the A16 sliced-K kernel:
+4.6 ms a call against 0.9 ms for the int8-activation `dp4a` stream at one token, 11% of an MTP3 run. Those widths now
+take the stream wherever one-token decode does (`--verify-a8`, on by default on `sm_70`; inert on the RTX 3090).
+Served, router settings (two lanes, INT8 KV, overlay vision, 262,144), five prompts, 400 tokens, greedy, 200 W,
+A B B A against master `c043c2069`:
+
+| Prompt | MTP3, master | MTP3, this build | DFlash2 K=7 + n-gram, master | this build |
+|---|---:|---:|---:|---:|
+| Code | 89.7-90.4 | **99.2** | 115.2 | **123.6** |
+| JSON | 92.9-93.6 | **102.7-102.9** | 114.0 | **121.8** |
+| Explanation | 66.2-66.7 | **76.8-77.0** | 63.2 | **70.1** |
+| Story | 58.2-58.5 | **64.3** | 48.6 | **52.2** |
+| French | 57.7-58.0 | **65.3-65.4** | 46.4 | **47.2-47.3** |
+
+Plain decode is unchanged (42.7 tok/s, same output). Three of the five prompts give master's text; two differ at
+near-ties, as `--verify-a8` already allows. RTX 3090: not affected (the stream is compiled for `sm_70` only).
+
 ## Tesla V100 (`sm_70`): Inkling-2-Mini batched decode of up to 16 requests (2026-11-28)
 
 `--max-concurrency` now takes up to 16 for Inkling-2 (other models stay at 8). The batched decode attends in groups of

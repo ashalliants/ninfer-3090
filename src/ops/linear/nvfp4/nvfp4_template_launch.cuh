@@ -149,6 +149,13 @@ template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4Identi
 void launch_nvfp4_a16_sliced_k_mma(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                    cudaStream_t stream, Rows rows = {}) {
     validate_nvfp4_operands<Schedule>(p);
+    // Verify widths (up to eight tokens) take the dp4a stream wherever T = 1 does: it is the weight
+    // stream through T = 8, where this kernel's decode is not (the 27B QAD head at T = 4: 4.6 ms
+    // against 0.9 ms at T = 1), and it forms each token's sum as at T = 1, so a verify's logits are
+    // the one-token decode's. Under --no-verify-a8, and off sm_70, it declines and this kernel runs.
+    if (p.tokens <= kStreamDp4aMaxCols &&
+        try_launch_nvfp4_stream<Output, Epilogue, Rows>(p, output, epilogue, stream))
+        return;
     constexpr int capacity =
         Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kBlockTokens;
     static_assert(capacity > 0 && capacity <= Schedule::kBlockTokens);
