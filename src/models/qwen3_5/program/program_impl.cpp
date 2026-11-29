@@ -218,6 +218,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       max_verify_drafts(detail::max_verify_drafts(plan.round_shapes)),
       ngram_draft_tokens(plan.ngram_draft_tokens), ngram_min_match(plan.ngram_min_match),
       adaptive_draft_tokens(plan.adaptive_draft_tokens),
+      mtp_batch_window(plan.mtp_batch_window),
       speculative_backend(plan.speculative_backend), relaxed_drafting(plan.relaxed_drafting),
       relaxed_tokens(plan.relaxed_drafting
                          ? frontend::relaxed_drafting_tokens(*parameters_in.model.resources().tokenizer)
@@ -256,7 +257,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                     plan.scoring_decode_window * sizeof(std::uint16_t))
               : std::nullopt),
       ordinary_host(
-          !plan.causal_scoring && plan.speculative_backend == SpeculativeBackend::None
+          !plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
+                                   detail::mtp_plain_rounds(plan))
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
@@ -488,7 +490,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         throw std::logic_error("MTP decode frame does not match the sequence plan");
     }
     if (io.ordinary.has_value() !=
-        (!causal_scoring && speculative_backend == SpeculativeBackend::None)) {
+        (!causal_scoring && (speculative_backend == SpeculativeBackend::None ||
+                             detail::mtp_plain_rounds(plan)))) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.score_decode.has_value() != (plan.scoring_decode_window != 0) ||

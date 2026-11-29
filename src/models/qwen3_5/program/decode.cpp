@@ -29,9 +29,11 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
+// `mtp` (a plain round of an MTP Program) also advances the MTP head over each row's sampled token.
 auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
-                         ops::CausalAttentionExecutionEnvelope envelope) {
-    return [&state, batch_size, envelope] {
+                         ops::CausalAttentionExecutionEnvelope envelope,
+                         MtpPlainBatchContext* mtp = nullptr) {
+    return [&state, batch_size, envelope, mtp] {
         if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency)) {
             throw std::logic_error("ordinary decode batch state is incomplete");
         }
@@ -40,11 +42,16 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         CUDA_CHECK(cudaMemcpyAsync(ordinary.ingress.data, &state.host_ingress,
                                    sizeof(qwen3_5::OrdinaryDecodeIngress), cudaMemcpyHostToDevice,
                                    state.execution.device.stream));
+        if (mtp != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(mtp->mtp_frame.ingress.data, &mtp->mtp_host_ingress,
+                                       sizeof(qwen3_5::MtpDecodeIngress), cudaMemcpyHostToDevice,
+                                       state.execution.device.stream));
+        }
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
-                         &state.text_cache);
+                         &state.text_cache, mtp != nullptr ? &mtp->mtp_cache : nullptr);
         card.set_stage_runtime(state.execution.stages);
         card.set_tripwire(state.execution.tripwire);
         // An adapted round reads each row's slot from the ingress, so its graph serves any selection.
@@ -73,6 +80,21 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                     dimension(state.execution.parameters.model.resources().public_token_count),
                     ordinary.sampling, cache_positions, ops::kSamplePurposeDecode,
                     state.execution.work, state.execution.device.stream);
+        if (mtp != nullptr) {
+            // The head appends its cache at each row's position from the target's hidden and the
+            // sampled token, as an MTP round's alignment does for an accepted column; it proposes
+            // nothing. Its scratch starts after the target step's, which the stream has finished.
+            state.execution.work.reset();
+            const auto hidden_size = hidden.ne[0];
+            qwen3_5::MtpDecodeState& frame = mtp->mtp_frame;
+            Tensor mtp_hidden = Tensor(frame.alignment_hidden.data, DType::BF16,
+                                       {hidden_size, 1, batch_size});
+            card.mtp_forward_decode_batch(
+                sampled.view({1, batch_size}), hidden.view({hidden_size, 1, batch_size}),
+                cache_positions.view({1, batch_size}), rope_positions.view({1, batch_size}),
+                frame.target_valid_columns.slice(0, 0, batch_size),
+                frame.mtp_kv_table_rows.slice(0, 0, batch_size), envelope, mtp_hidden);
+        }
         CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, ordinary.egress.data,
                                    sizeof(qwen3_5::OrdinaryDecodeEgress), cudaMemcpyDeviceToHost,
                                    state.execution.device.stream));
@@ -96,6 +118,20 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
                            DecodeGraphExecutable* executable) {
     auto body = ordinary_batch_body(state, batch_size, envelope);
     run_prepared(state, executable, body);
+}
+
+void capture_mtp_plain_decode_batch(MtpPlainBatchContext& state, std::int32_t batch_size,
+                                    ops::CausalAttentionExecutionEnvelope envelope,
+                                    DecodeGraphDefinition& definition) {
+    auto body = ordinary_batch_body(state.ordinary, batch_size, envelope, &state);
+    capture_graph(state.ordinary, definition, body);
+}
+
+void mtp_plain_decode_batch(MtpPlainBatchContext& state, std::int32_t batch_size,
+                            ops::CausalAttentionExecutionEnvelope envelope,
+                            DecodeGraphExecutable* executable) {
+    auto body = ordinary_batch_body(state.ordinary, batch_size, envelope, &state);
+    run_prepared(state.ordinary, executable, body);
 }
 
 } // namespace ninfer::models::qwen3_5::execution
@@ -376,11 +412,13 @@ bool ProgramImpl::license_tokens(std::span<TokenId> tokens) const noexcept {
 
 runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
-    runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
+    runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks, bool mtp_plain) {
     nvtx::ScopedRange round_range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
-    if (speculative_backend != SpeculativeBackend::None) {
+    if (mtp_plain ? speculative_backend != SpeculativeBackend::Mtp || !io.ordinary ||
+                        !io.mtp_decode || decoder->mtp_cache() == nullptr
+                  : speculative_backend != SpeculativeBackend::None) {
         throw std::logic_error("ordinary batch execution requires the ordinary backend");
     }
     if (lanes.empty() || lanes.size() > max_concurrency || budgets.size() != lanes.size()) {
@@ -404,7 +442,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             sequence.ledger_frontier != sequence.execution_frontier + 1 ||
             sequence.ledger.size() != sequence.ledger_frontier ||
             sequence.prefix_identity.size() != sequence.ledger_frontier ||
-            sequence.prefix_digests.size() != sequence.ledger_frontier) {
+            sequence.prefix_digests.size() != sequence.ledger_frontier ||
+            (mtp_plain && (!sequence.kv->backend ||
+                           backend_kv_addresses->bound_row(*sequence.kv->backend) < 0 ||
+                           sequence.mtp_kv_valid != sequence.execution_frontier))) {
             throw std::logic_error("ordinary batch row is not decode-ready");
         }
         maximum_frontier = std::max(maximum_frontier, sequence.execution_frontier);
@@ -446,7 +487,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             ordinary_host_ingress->steering[row]                = sequence.steering;
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
             ordinary_host_ingress->sampling[row].mask           = fill_grammar_mask(masks, row, {});
-            ensure_sequence_kv_mapped(sequence, frontier + 1, 0);
+            if (mtp_plain) {
+                mtp_host_ingress->mtp_kv_table_rows[row] =
+                    backend_kv_addresses->bound_row(*sequence.kv->backend);
+                mtp_host_ingress->target_valid_columns[row] = 1;
+            }
+            ensure_sequence_kv_mapped(sequence, frontier + 1, mtp_plain ? frontier + 1 : 0);
         }
 
         execution::OrdinaryBatchContext schedule_state{
@@ -460,8 +506,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             state_images->continuation_hidden_store()};
 
         mark_workspace_usage(workspace_plan.ordinary_round);
-        execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                         envelope, executable);
+        if (mtp_plain) {
+            execution::MtpPlainBatchContext plain{schedule_state, *decoder->mtp_cache(),
+                                                  *io.mtp_decode, *mtp_host_ingress};
+            execution::mtp_plain_decode_batch(plain, static_cast<std::int32_t>(lanes.size()),
+                                              envelope, executable);
+        } else {
+            execution::ordinary_decode_batch(schedule_state,
+                                             static_cast<std::int32_t>(lanes.size()), envelope,
+                                             executable);
+        }
         // Token log-probabilities for the rows that asked, from the logits the sampler just read.
         std::optional<qwen3_5::LogprobsOutput> logprobs;
         if (const auto top_k = round_logprobs_top_k(lanes)) {
@@ -490,7 +544,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             TokenId& token             = ordinary_host_egress->sampled_tokens[row];
             if (!license_tokens(std::span<TokenId>(&token, 1))) { token_domain_faults[row] = true; }
             sequence.text_kv_valid = base_E + 1;
-            commit_sequence_kv(sequence, sequence.text_kv_valid, 0);
+            if (mtp_plain) {
+                // The head advanced over the round's token; the round drafted nothing.
+                sequence.mtp_kv_valid    = base_E + 1;
+                sequence.mtp_draft_count = 0;
+                request.speculative_stats.fallback_steps += 1;
+            }
+            commit_sequence_kv(sequence, sequence.text_kv_valid,
+                               mtp_plain ? sequence.mtp_kv_valid : 0);
             sequence.tail_hidden_valid = true;
             sequence.ledger.push_back(token);
             sequence.prefix_identity.append_generated(1, sequence.rope_delta);
@@ -523,9 +584,23 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
     }
 }
 
+runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_plain_batch(
+    std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
+    runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
+    return decode_ordinary_batch(lanes, budgets, failed_timing, masks, true);
+}
+
 runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
+    if (lanes.empty() || lanes.size() > max_concurrency) {
+        throw std::invalid_argument("MTP batch membership is invalid");
+    }
+    // The round's drafts follow its batch width (mtp_batch_window): a wide batch verifies fewer
+    // columns a row, so its routed experts cover less of the bank. A width that drafts nothing
+    // runs the plain step, which still advances the MTP head.
+    const std::uint32_t window = mtp_batch_window[lanes.size() - 1U];
+    if (window == 0) { return decode_mtp_plain_batch(lanes, budgets, failed_timing, masks); }
     nvtx::ScopedRange round_range(nvtx::Name::DecodeMtpRound, nvtx::Category::Mtp,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
@@ -537,7 +612,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         throw std::invalid_argument("MTP batch membership is invalid");
     }
 
-    const std::uint32_t width      = draft_window + 1;
+    const std::uint32_t width      = window + 1;
     std::uint32_t maximum_frontier = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
@@ -572,22 +647,21 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         DecodeGraphExecutable* forward = nullptr;
         DecodeGraphExecutable* finish  = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
-            mtp_causal_attention_envelopes(maximum_frontier, draft_window, capacity);
+            mtp_causal_attention_envelopes(maximum_frontier, window, capacity);
         // A round with an adapted row runs the adapted Forward graphs (the target verification
         // reads each row's slot from the ingress); Finish runs no target layer and is shared.
         const bool adapted = adapted_round(lanes);
         if (use_cuda_graph) {
-            // An MTP round verifies its own proposal: the neural family at the draft window.
-            SpeculativeRoundFamily& family =
-                round_family(SpeculativeRoundKind::Neural, draft_window);
+            // An MTP round verifies its own proposal: the neural family at the round's window.
+            SpeculativeRoundFamily& family = round_family(SpeculativeRoundKind::Neural, window);
             DecodeGraphFamily& forwards = adapted ? family.lora_forward : family.forward;
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             auto& profile    = forwards.select(batch, maximum_frontier);
             auto& completion = family.finish.select(batch, maximum_frontier);
             forward          = &forwards.install(profile);
             finish           = &family.finish.install(completion);
-            envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier, draft_window,
-                                                       capacity);
+            envelopes =
+                mtp_causal_attention_envelopes(profile.max_execution_frontier, window, capacity);
         }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -598,7 +672,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                     ? budgets[row].generated_tokens_remaining - 1
                                                     : 0;
             const std::uint32_t extent =
-                std::min({sequence.mtp_draft_count, draft_window, max_by_budget,
+                std::min({sequence.mtp_draft_count, window, max_by_budget,
                           capacity - sequence.execution_frontier - 1});
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
             mtp_host_ingress->base_frontiers[row] = checked_i32(frontier, "MTP batch frontier");
@@ -606,8 +680,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 checked_i32(budgets[row].generated_tokens_remaining, "MTP batch remaining budget");
             mtp_host_ingress->current_extents[row]      = static_cast<std::int32_t>(extent);
             mtp_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1);
-            for (std::uint32_t j = 0; j < draft_window; ++j) {
-                mtp_host_ingress->current_drafts[row * draft_window + j] =
+            for (std::uint32_t j = 0; j < window; ++j) {
+                mtp_host_ingress->current_drafts[row * window + j] =
                     j < extent ? sequence.mtp_drafts[j] : sequence.ledger.back();
             }
             for (std::uint32_t j = 0; j < width; ++j) {
@@ -634,34 +708,34 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         }
         refresh_draft_context_rows(lanes);
 
+        qwen3_5::MtpDecodeState frame = io.mtp_decode->narrowed(window);
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(0),
-                                                   replay_records ? &*replay_records : nullptr, io,
+                                                   round_replay_records(window), io,
                                                    prefill_hidden, prefill_chunk, proposal_head, stage_runtime.get(),
                                                    tripwire.get(), {}, adapted},
                                                   decoder->text_kv,
                                                   *decoder->mtp_cache(),
-                                                  *io.mtp_decode,
+                                                  frame,
                                                   *mtp_host_ingress,
                                                   *mtp_host_egress,
                                                   state_images->continuation_hidden_store()};
 
         mark_workspace_usage(workspace_plan.mtp_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());
-        execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, forward,
+        execution::mtp_decode_batch(schedule_state, batch, window, envelopes, forward,
                                     execution::SpeculativePhase::Forward);
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const auto extent = static_cast<std::size_t>(mtp_host_ingress->current_extents[row]);
             (void)fill_grammar_mask(masks, row,
                                     {active_sequence(lanes[row]).mtp_drafts.data(), extent});
         }
-        execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, finish,
+        execution::mtp_decode_batch(schedule_state, batch, window, envelopes, finish,
                                     execution::SpeculativePhase::Finish);
         // Token log-probabilities for the rows that asked: the target's verify logits, one column
         // per licensed position (row-major, `width` columns a row).
         std::optional<qwen3_5::LogprobsOutput> logprobs;
         if (const auto top_k = round_logprobs_top_k(lanes)) {
             const std::int32_t columns = static_cast<std::int32_t>(width) * batch;
-            const auto& frame          = *io.mtp_decode;
             logprobs.emplace(logprobs_views(static_cast<std::uint32_t>(columns), *top_k));
             enqueue_logprobs(Tensor(frame.target_logits.data, DType::BF16,
                                     {frame.target_logits.ne[0],
@@ -696,7 +770,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             const std::int32_t next_i     = mtp_host_egress->next_extents[row];
             if (count_i <= 0 || count_i > static_cast<std::int32_t>(width) || accepted_i < 0 ||
                 accepted_i + 1 != count_i || next_i < 0 ||
-                next_i > static_cast<std::int32_t>(draft_window) ||
+                next_i > static_cast<std::int32_t>(window) ||
                 static_cast<std::uint32_t>(count_i) > budgets[row].generated_tokens_remaining ||
                 static_cast<std::uint64_t>(base_E) + static_cast<std::uint32_t>(count_i) >
                     capacity) {
@@ -729,7 +803,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 .base_S        = base_S,
                 .prompt_tokens = 0,
                 .produced      = static_cast<std::uint32_t>(count_i),
-                .verify_drafts = draft_window,
+                .verify_drafts = window,
             };
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;

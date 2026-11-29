@@ -107,6 +107,16 @@ struct MtpBatchContext {
     Tensor& continuation_hidden_store;
 };
 
+// A plain round of an MTP Program (a batch width that drafts nothing): the ordinary decode step,
+// then the MTP head over each row's sampled token, so its cache stays complete for later drafting
+// rounds. The MTP frame supplies each row's MTP KV row and a valid count of one.
+struct MtpPlainBatchContext {
+    OrdinaryBatchContext ordinary;
+    const qwen3_5::PagedKVCache& mtp_cache;
+    qwen3_5::MtpDecodeState& mtp_frame;
+    const qwen3_5::MtpDecodeIngress& mtp_host_ingress;
+};
+
 struct DFlashBatchContext {
     ExecutionCore execution;
     const qwen3_5::PagedKVCache& text_cache;
@@ -225,6 +235,13 @@ void capture_mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, s
 void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                       MtpCausalAttentionEnvelopes envelopes, DecodeGraphExecutable* executable,
                       SpeculativePhase phase);
+
+void capture_mtp_plain_decode_batch(MtpPlainBatchContext& state, std::int32_t batch_size,
+                                    ops::CausalAttentionExecutionEnvelope envelope,
+                                    DecodeGraphDefinition& definition);
+void mtp_plain_decode_batch(MtpPlainBatchContext& state, std::int32_t batch_size,
+                            ops::CausalAttentionExecutionEnvelope envelope,
+                            DecodeGraphExecutable* executable);
 
 [[nodiscard]] DFlashFeatureSink
 dflash_feature_sink(PrefillContext& state, DFlashFeatureSink::PrefillConsumer consume_prefill = {});

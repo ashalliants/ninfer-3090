@@ -3,6 +3,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -153,9 +154,24 @@ std::vector<KvCacheStorage> target_kv_storages(std::span<const KvCacheStorage> k
 std::vector<SpeculativeRoundShape> speculative_round_shapes(SpeculativeBackend backend,
                                                             std::uint32_t draft_window,
                                                             std::uint32_t ngram_draft_tokens,
-                                                            std::uint32_t adaptive_draft_tokens) {
+                                                            std::uint32_t adaptive_draft_tokens,
+                                                            std::span<const std::uint32_t> mtp_batch_window) {
     if (backend == SpeculativeBackend::None) { return {}; }
     std::vector<SpeculativeRoundShape> shapes{{SpeculativeRoundKind::Neural, draft_window}};
+    if (backend == SpeculativeBackend::Mtp) {
+        // Widest first: the narrower families share the wide one's driver execution storage.
+        std::vector<std::uint32_t> narrow;
+        for (const std::uint32_t window : mtp_batch_window) {
+            if (window != 0 && window < draft_window &&
+                std::find(narrow.begin(), narrow.end(), window) == narrow.end()) {
+                narrow.push_back(window);
+            }
+        }
+        std::sort(narrow.begin(), narrow.end(), std::greater<>());
+        for (const std::uint32_t window : narrow) {
+            shapes.push_back({SpeculativeRoundKind::Neural, window});
+        }
+    }
     if (adaptive_draft_tokens != 0) {
         // Captured after the wide family, whose driver execution storage it shares.
         shapes.push_back({SpeculativeRoundKind::Neural, adaptive_draft_tokens});
@@ -164,6 +180,29 @@ std::vector<SpeculativeRoundShape> speculative_round_shapes(SpeculativeBackend b
         shapes.push_back({SpeculativeRoundKind::Copy, ngram_draft_tokens});
     }
     return shapes;
+}
+
+std::array<std::uint32_t, kMaximumConcurrency>
+mtp_batch_windows(std::span<const std::uint32_t> requested, bool off, bool measured,
+                  std::uint32_t draft_window) {
+    std::array<std::uint32_t, kMaximumConcurrency> windows{};
+    windows.fill(draft_window);
+    if (off) { return windows; }
+    if (requested.empty()) {
+        if (!measured) { return windows; }
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            windows[i] = std::min(kMeasuredMtpBatchDrafts[i], draft_window);
+        }
+        return windows;
+    }
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+        const std::uint32_t entry = requested[std::min(i, requested.size() - 1)];
+        if (entry > draft_window) {
+            throw std::invalid_argument("--mtp-batch-drafts entries must be at most --draft-tokens");
+        }
+        windows[i] = entry;
+    }
+    return windows;
 }
 
 std::uint32_t max_verify_drafts(std::span<const SpeculativeRoundShape> shapes) noexcept {

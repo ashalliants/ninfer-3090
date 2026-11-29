@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include "models/qwen3_5/program/program.h"
 #include "ninfer/ops/attention_geometry.h"
 #include "ninfer/ops/softmax_attention.h"
@@ -31,9 +32,28 @@ struct SpeculativeRoundShape {
 // family at the configured draft window, with the adaptive draft window a second neural family at
 // the narrow `adaptive_draft_tokens` (the policy picks between the two per round), and with n-gram
 // copy drafting one copy family at its window.
+// MTP adds a narrower neural family for each other nonzero window of `mtp_batch_window` (each
+// batch width's drafts), so a wide batch verifies fewer columns.
 [[nodiscard]] std::vector<SpeculativeRoundShape>
 speculative_round_shapes(SpeculativeBackend backend, std::uint32_t draft_window,
-                         std::uint32_t ngram_draft_tokens, std::uint32_t adaptive_draft_tokens);
+                         std::uint32_t ngram_draft_tokens, std::uint32_t adaptive_draft_tokens,
+                         std::span<const std::uint32_t> mtp_batch_window = {});
+
+// Each batch width's MTP drafts (entry B - 1 for B requests), for widths 1..max_concurrency;
+// later entries repeat the last. `requested` is SpeculativeOptions::mtp_batch_drafts (empty: the
+// measured table when `measured` holds, else draft_window everywhere); `off` forces draft_window.
+// Every entry is at most draft_window. Throws on a requested entry above draft_window.
+[[nodiscard]] std::array<std::uint32_t, kMaximumConcurrency>
+mtp_batch_windows(std::span<const std::uint32_t> requested, bool off, bool measured,
+                  std::uint32_t draft_window);
+// The measured MTP drafts by batch width: Qwen3.6-35B-A3B on a Tesla V100 at 200 W, 2026-11-29,
+// N different greedy chats of 256 tokens at once, total tok/s at 3 / 2 / 1 / 0 drafts (two runs):
+// B=1 250-259 / 230-233 / 201-207 / 149-154, B=2 318-335 / 314-322 / 309-325 / 234-237,
+// B=3 295-303 / 294-302 / 372-380 / 307-313, B=4 316-330 / 333-335 / 402-412 / 355-360,
+// B=5 325-348 / 339-346 / 339-343 / 385-393, B=6 347-352 / 348-354 / 356-362 / 409-416,
+// B=7 336-347 / 359-364 / 367-369 / 426-432, B=8 337-348 / 362 / 382-384 / 446-449.
+inline constexpr std::array<std::uint32_t, kMaximumConcurrency> kMeasuredMtpBatchDrafts{
+    3, 3, 1, 1, 0, 0, 0, 0};
 // The widest family's verify_drafts, zero without families. Round frames, ReplaySSM records,
 // grammar-mask staging and DFlash pending features are allocated at this width and viewed at each
 // round's own.

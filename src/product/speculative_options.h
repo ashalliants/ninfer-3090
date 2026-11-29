@@ -32,6 +32,37 @@ namespace ninfer::product {
     return "unknown";
 }
 
+// --mtp-batch-drafts auto|off|N[,N...]: "auto" keeps the measured table (an empty list), "off" drafts draft_tokens at
+// every width, and a list gives the drafts for one, two, ... requests decoding together (the last entry repeats).
+// The entries' range against draft_tokens is checked at startup, where both are known.
+inline void parse_mtp_batch_drafts(std::string_view value, SpeculativeOptions& options) {
+    options.mtp_batch_drafts.clear();
+    options.mtp_batch_drafts_off = false;
+    if (value == "auto") { return; }
+    if (value == "off") {
+        options.mtp_batch_drafts_off = true;
+        return;
+    }
+    constexpr std::size_t kMaximumEntries = 16;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t comma = value.find(',', start);
+        const std::string_view entry =
+            value.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
+        if (entry.empty() || entry.size() > 2 ||
+            entry.find_first_not_of("0123456789") != std::string_view::npos) {
+            throw std::invalid_argument("--mtp-batch-drafts takes auto, off or a comma list of draft counts, got " +
+                                        std::string(value));
+        }
+        options.mtp_batch_drafts.push_back(static_cast<std::uint32_t>(std::stoul(std::string(entry))));
+        if (options.mtp_batch_drafts.size() > kMaximumEntries) {
+            throw std::invalid_argument("--mtp-batch-drafts takes at most 16 entries");
+        }
+        if (comma == std::string_view::npos) { break; }
+        start = comma + 1;
+    }
+}
+
 // The optimized proposal head is what MTP and DFlash are built and tuned around, so selecting any
 // speculative backend implies it. `--lm-head-draft` remains accepted for compatibility.
 inline void apply_speculative_defaults(SpeculativeOptions& options) noexcept {

@@ -15,6 +15,7 @@
 #include "ninfer/types.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -215,6 +217,116 @@ void check_dflash_frame_views() {
     expect(threw, "a round wider than the frame is rejected");
 }
 
+// MTP batch widths: each width's drafts resolve from the option (auto, off or a list), and the
+// Program captures one neural family per distinct nonzero window, widest first.
+void check_mtp_batch_windows() {
+    using ninfer::SpeculativeBackend;
+    using Windows = std::array<std::uint32_t, ninfer::kMaximumConcurrency>;
+    const std::vector<std::uint32_t> none;
+    Windows k3;
+    k3.fill(3);
+    expect(qwen::detail::mtp_batch_windows(none, false, false, 3) == k3,
+           "auto without a measured table drafts the window at every width");
+    expect(qwen::detail::mtp_batch_windows(none, true, true, 3) == k3,
+           "off drafts the window at every width, measured table or not");
+    expect(qwen::detail::mtp_batch_windows(none, false, true, 3) ==
+               Windows{3, 3, 1, 1, 0, 0, 0, 0},
+           "auto on the measured target takes the measured table");
+    expect(qwen::detail::mtp_batch_windows(none, false, true, 2) ==
+               Windows{2, 2, 1, 1, 0, 0, 0, 0},
+           "the measured table never drafts past the configured window");
+    const std::vector<std::uint32_t> list{3, 2, 0};
+    expect(qwen::detail::mtp_batch_windows(list, false, false, 3) ==
+               Windows{3, 2, 0, 0, 0, 0, 0, 0},
+           "a list's last entry repeats for wider batches");
+    bool threw = false;
+    try {
+        (void)qwen::detail::mtp_batch_windows(std::vector<std::uint32_t>{4}, false, false, 3);
+    } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, "an entry above the draft window is rejected");
+
+    const Windows table{3, 3, 1, 1, 0, 0, 0, 0};
+    expect(qwen::detail::speculative_round_shapes(SpeculativeBackend::Mtp, 3, 0, 0, table) ==
+               std::vector<SpeculativeRoundShape>{{SpeculativeRoundKind::Neural, 3},
+                                                  {SpeculativeRoundKind::Neural, 1}},
+           "MTP adds one narrower family per distinct nonzero window, widest first");
+    const Windows mixed{3, 2, 2, 1, 1, 1, 0, 0};
+    expect(qwen::detail::speculative_round_shapes(SpeculativeBackend::Mtp, 3, 0, 0, mixed) ==
+               std::vector<SpeculativeRoundShape>{{SpeculativeRoundKind::Neural, 3},
+                                                  {SpeculativeRoundKind::Neural, 2},
+                                                  {SpeculativeRoundKind::Neural, 1}},
+           "every distinct window gets exactly one family");
+    expect(qwen::detail::speculative_round_shapes(SpeculativeBackend::DFlash2, 7, 0, 0, table) ==
+               std::vector<SpeculativeRoundShape>{{SpeculativeRoundKind::Neural, 7}},
+           "the batch-width table applies to MTP only");
+}
+
+// The MTP frame viewed at a narrower round: dense views of the allocated storage at k + 1
+// columns, step-major proposals and AR positions as a prefix, and the ordinary frame allocated
+// beside it only when a width runs plain rounds.
+void check_mtp_frame_views() {
+    constexpr std::uint32_t kBatch = 8;
+    constexpr std::uint32_t kWide  = 3;
+    const auto build = [&](bool plain) {
+        auto builder = std::make_unique<ninfer::LayoutBuilder>();
+        auto layout  = qwen::begin_round_state_layout(
+            *builder, qwen::RoundStateSpec{.hidden           = 64,
+                                            .output_rows      = 96,
+                                            .batch_capacity   = kBatch,
+                                            .draft_window     = kWide,
+                                            .backend          = ninfer::SpeculativeBackend::Mtp,
+                                            .mtp_plain_rounds = plain});
+        qwen::complete_round_state_layout(*builder, layout);
+        return std::pair{std::move(builder), std::move(layout)};
+    };
+    auto [builder, layout] = build(true);
+    HostBacking backing(builder->finish(256));
+    const qwen::RoundState round(backing.span, layout);
+    expect(round.ordinary.has_value(), "plain MTP rounds allocate the ordinary frame");
+    auto [builder_without, layout_without] = build(false);
+    expect(!layout_without.ordinary.has_value(),
+           "an MTP Program that always drafts allocates no ordinary frame");
+
+    const qwen::MtpDecodeState& frame = *round.mtp_decode;
+    const auto native                 = frame.narrowed(kWide);
+    expect(native.verify_ids.data == frame.verify_ids.data &&
+               same_shape(native.verify_ids, {4, kBatch}),
+           "an MTP round at the allocated width views the frame unchanged");
+    const auto narrow = frame.narrowed(1);
+    for (const auto& [view, base, name] :
+         {std::tuple{&narrow.target_rope_positions, &frame.target_rope_positions, "rope"},
+          std::tuple{&narrow.licensed_tokens, &frame.licensed_tokens, "licensed"},
+          std::tuple{&narrow.verify_ids, &frame.verify_ids, "verify ids"},
+          std::tuple{&narrow.target_positions, &frame.target_positions, "target positions"},
+          std::tuple{&narrow.target_argmax, &frame.target_argmax, "argmax"},
+          std::tuple{&narrow.alignment_ids, &frame.alignment_ids, "alignment ids"}}) {
+        expect(view->data == base->data && same_shape(*view, {2, kBatch}) &&
+                   view->is_contiguous() && view->bytes() <= base->bytes(),
+               std::string("MTP ") + name + " is a dense [2,B] view within its storage");
+    }
+    expect(same_shape(narrow.current_drafts, {1, kBatch}) &&
+               narrow.current_drafts.data == frame.current_drafts.data,
+           "MTP drafts are a dense [1,B] view");
+    expect(same_shape(narrow.next_drafts, {kBatch, 1}) && narrow.next_drafts.nb[1] ==
+                                                               frame.next_drafts.nb[1],
+           "MTP proposals stay step-major at the same row stride");
+    expect(same_shape(narrow.ar_positions, {kBatch, 1}) &&
+               narrow.ar_positions.nb[1] == frame.ar_positions.nb[1],
+           "MTP AR positions keep at least one step at the same stride");
+    expect(same_shape(narrow.target_hidden, {64, 2, kBatch}) &&
+               same_shape(narrow.target_logits, {96, 2, kBatch}) &&
+               same_shape(narrow.alignment_hidden, {64, 2, kBatch}),
+           "MTP hidden/logits are dense [*,2,B] views");
+    const auto two = frame.narrowed(2);
+    expect(same_shape(two.ar_positions, {kBatch, 1}) && same_shape(two.next_drafts, {kBatch, 2}),
+           "two drafts take one AR step and two proposal steps");
+    bool threw = false;
+    try {
+        (void)frame.narrowed(0);
+    } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, "a drafting round of zero drafts is rejected (plain rounds use the ordinary frame)");
+}
+
 void check_replay_record_views() {
     const ninfer::GdnReplayRecordSpec spec{.layers          = 3,
                                            .record_capacity = 2,
@@ -256,6 +368,8 @@ int main() {
     try {
         check_round_shapes();
         check_dflash_frame_views();
+        check_mtp_batch_windows();
+        check_mtp_frame_views();
         check_replay_record_views();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << "\n";

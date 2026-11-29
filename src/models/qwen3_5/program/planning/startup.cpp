@@ -308,7 +308,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .backend        = plan.speculative_backend,
                                          .causal_scoring = plan.causal_scoring,
                                          .score_decode_width = plan.scoring_decode_window,
-                                         .draft_context_rows = plan.draft_context_rows});
+                                         .draft_context_rows = plan.draft_context_rows,
+                                         .mtp_plain_rounds   = mtp_plain_rounds(plan)});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -698,6 +699,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             dimension(parameters.model.resources().public_token_count), drafts, drafts, 1, 1);
         out.mtp_round = std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
         out.ordinary_round = std::max(out.ordinary_round, finish(mtp_align));
+        if (mtp_plain_rounds(plan)) {
+            // A plain round of B rows advances the MTP head over its B tokens after the target
+            // step, from the round's reset workspace.
+            WorkspaceLayoutBuilder mtp_plain_align;
+            mtp_full_call(mtp_plain_align, static_cast<std::int32_t>(plan.max_concurrency),
+                          text_envelope, false);
+            out.ordinary_round = std::max(out.ordinary_round, finish(mtp_plain_align));
+        }
 
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
@@ -1202,6 +1211,29 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     }
 }
 
+// The measured table is for a mixture-of-experts target on sm_70, where a wide batch's verify
+// columns read most of the expert bank; pipeline stages verify every round at one width.
+std::array<std::uint32_t, kMaximumConcurrency>
+resolved_mtp_batch_window(const EngineOptions& options, const execution::Parameters& parameters,
+                          const DeviceContext& device) {
+    const SpeculativeOptions& spec = options.speculative;
+    if (spec.backend != SpeculativeBackend::Mtp) {
+        if (!spec.mtp_batch_drafts.empty()) {
+            throw std::invalid_argument("--mtp-batch-drafts requires --spec mtp");
+        }
+        return {};
+    }
+    const bool split = parameters.text.split_execution();
+    if (split && !spec.mtp_batch_drafts.empty()) {
+        throw std::invalid_argument("--mtp-batch-drafts needs a single device: pipeline stages verify every round "
+                                    "at one width");
+    }
+    const bool measured = device.compute_capability() == 70 &&
+                          std::holds_alternative<MoeConfig>(parameters.model.config().text.ffn);
+    return mtp_batch_windows(spec.mtp_batch_drafts, spec.mtp_batch_drafts_off || split, measured,
+                             spec.draft_tokens);
+}
+
 std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlanningInputs& inputs,
                                                            std::uint32_t main_page_groups) {
     if (main_page_groups == 0) {
@@ -1237,10 +1269,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_storage           = inputs.kv_storage;
     impl->kv_layers            = inputs.kv_layers;
     impl->adaptive_draft_tokens = inputs.adaptive_draft_tokens;
+    impl->mtp_batch_window      = inputs.mtp_batch_window;
     impl->lossy_prefill        = inputs.lossy_prefill;
     impl->round_shapes = speculative_round_shapes(inputs.speculative_backend, inputs.draft_window,
                                                   inputs.ngram_draft_tokens,
-                                                  inputs.adaptive_draft_tokens);
+                                                  inputs.adaptive_draft_tokens,
+                                                  std::span<const std::uint32_t>(
+                                                      inputs.mtp_batch_window.data(),
+                                                      std::min<std::size_t>(inputs.max_concurrency,
+                                                                            kMaximumConcurrency)));
     impl->persistent   = persistent_layout(*impl);
     if (!impl->context_cache.host_capacity_bytes) {
         // Default Host capacity covers 8 GiB of KV bytes plus eight complete StateImages.
@@ -1369,6 +1406,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 
 } // namespace
 
+bool mtp_plain_rounds(const SequencePlanImpl& plan) noexcept {
+    if (plan.speculative_backend != SpeculativeBackend::Mtp) { return false; }
+    const std::size_t widths = std::min<std::size_t>(plan.max_concurrency, kMaximumConcurrency);
+    for (std::size_t i = 0; i < widths; ++i) {
+        if (plan.mtp_batch_window[i] == 0) { return true; }
+    }
+    return false;
+}
+
 std::size_t stage_feature_layer_count(const SequencePlanImpl& plan, std::size_t stage) {
     if (stage == 0 || !plan.features.masked_draft()) { return 0; }
     const auto& text = plan.parameters->text;
@@ -1416,6 +1462,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_draft_tokens   = options.speculative.ngram_draft_tokens,
         .ngram_min_match      = options.speculative.ngram_min_match,
         .adaptive_draft_tokens = options.speculative.adaptive_draft_tokens,
+        .mtp_batch_window     = resolved_mtp_batch_window(options, parameters, device),
         .speculative_backend  = options.speculative.backend,
         .relaxed_drafting     = options.relaxed_drafting.has_value(),
         .draft_context_rows   = options.draft_context_rows,

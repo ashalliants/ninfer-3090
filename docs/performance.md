@@ -17,6 +17,24 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B, MTP drafts by batch width (2026-11-29)
+
+`--mtp-batch-drafts` (on by default for the 35B-A3B on this card) drafts three tokens a round for one or two
+requests, one for three or four, and none from five, where a plain step still advances the MTP head. Total
+decode, N different greedy chats of 256 tokens at once through `ninfer-serve` with the router's 35B flags,
+200 W, two runs each:
+
+| Requests at once | by batch width | MTP3 at every width (before) |
+|---:|---:|---:|
+| 1 | 251-260 | 250-259 |
+| 4 | **398-411** | 316-330 |
+| 8 | **435-437** | 337-348 |
+
+A labelling job (24 passages of about 1,800 tokens, 200-token labels, 8 at once) runs 75.7-75.9 requests a
+minute against 67.2-67.9 (171.6-171.8 against 135.9-138.9 with its prompts cached). Output is the same as
+master at each width's setting. Every width and the method are in
+[tesla-v100.md](tesla-v100.md#qwen36-35b-a3b). RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen3.8-27B NVFP4 QAD, the output head on the verify stream (2026-11-29)
 
 The QAD's NVFP4 output head (248,320 x 5,120) ran its verify widths (3 to 8 tokens) on the A16 sliced-K kernel:

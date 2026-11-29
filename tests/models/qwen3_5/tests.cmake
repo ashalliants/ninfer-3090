@@ -118,6 +118,18 @@ ninfer_bundle_command(ninfer_qwen3_5_adaptive_draft_real_command ninfer_tests
 add_test(NAME ninfer_qwen3_5_adaptive_draft_eager_real_test
   COMMAND ${ninfer_qwen3_5_adaptive_draft_real_command} 0)
 
+# MTP drafts by batch width (--mtp-batch-drafts 3,1,0) through the Engine, with CUDA Graph replay
+# (argument 1) and eagerly (argument 0): each width runs its window, and a lane that decoded in
+# plain rounds drafts as well afterwards as a lane that was alone throughout.
+ninfer_add_test(ninfer_qwen3_5_mtp_batch_window_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_mtp_batch_window_real.cpp"
+  LIBRARIES ninfer_engine
+  TEST_ARGS 1)
+ninfer_bundle_command(ninfer_qwen3_5_mtp_batch_window_real_command ninfer_tests
+  ninfer_qwen3_5_mtp_batch_window_real_test)
+add_test(NAME ninfer_qwen3_5_mtp_batch_window_eager_real_test
+  COMMAND ${ninfer_qwen3_5_mtp_batch_window_real_command} 0)
+
 # N-gram copy rounds beside DFlash2: copy exactness against non-speculative greedy, lifecycle,
 # context-store restore, a constrained copy, a copying lane beside a drafting lane and preemption
 # of copying lanes.
@@ -274,6 +286,8 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_dflash2_real_test
   ninfer_qwen3_5_adaptive_draft_real_test
   ninfer_qwen3_5_adaptive_draft_eager_real_test
+  ninfer_qwen3_5_mtp_batch_window_real_test
+  ninfer_qwen3_5_mtp_batch_window_eager_real_test
   ninfer_qwen3_5_ngram_real_test
   ninfer_qwen3_5_logprobs_real_test
   ninfer_qwen3_5_context_rows_real_test

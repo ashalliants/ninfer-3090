@@ -252,6 +252,15 @@ struct SpeculativeOptions {
     // captured graph executes every column whatever the live extent), hence two graphs. 0 disables
     // it. Must be below `draft_tokens`; the product flag accepts 0 or 3. Requires DFlash2.
     std::uint32_t adaptive_draft_tokens = 0;
+    // MTP drafts per round by how many requests decode together (--mtp-batch-drafts): entry i is the round's drafts
+    // when i + 1 requests share it, and the last entry repeats for wider batches. Each entry is 0..draft_tokens; 0
+    // runs a plain step that still advances the MTP head, so the next drafting round drafts from full history. A
+    // batch of B requests verifies B x (drafts + 1) columns, and the routed experts of many columns cover most of a
+    // mixture-of-experts bank, so wide batches gain from fewer drafts. Only speed changes, never the output. Empty:
+    // the measured table where there is one (Qwen3.6-35B-A3B on sm_70), else draft_tokens at every width.
+    std::vector<std::uint32_t> mtp_batch_drafts;
+    // --mtp-batch-drafts off: draft_tokens at every width, the measured table or not.
+    bool mtp_batch_drafts_off = false;
     // DSpark (--draft-min-p P): a round's drafts stop before the first whose drafter probability is below P, in [0, 1)
     // (0: off). Only speed changes, never the output.
     float draft_min_p = 0.0F;
