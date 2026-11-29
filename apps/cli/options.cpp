@@ -148,6 +148,7 @@ std::string usage_text(const char* argv0) {
            "       [--device N] [--devices N,M,...] [--stage-layers A,B,...]\n"
            "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] [--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)]\n"
            "       [--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|3]\n"
+           "       [--mtp-batch-drafts auto|off|N,N,...]\n"
            "       [--lm-head-draft] [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4]\n"
            "       [--gdn-state-fp16] [--mlp-a8-decode] [--verify-a8 | --no-verify-a8] [--no-prefill-a8]\n"
            "       [--numeric-tripwire [--numeric-tripwire-limit F|inf]]\n"
@@ -209,6 +210,7 @@ std::string usage_text(const char* argv0) {
            "where the wide window wastes time on drafts that are rejected. It costs one more set of "
            "CUDA Graphs (startup refuses when they do not fit); output is still verified by the "
            "target. 0 (the default) disables it.\n"
+           "--mtp-batch-drafts auto|off|N,N,... With --spec mtp, how many drafts a round makes when several requests decode together: entry i is for i + 1 requests, the last repeats, and 0 decodes without drafting while keeping the MTP head current. Drafting pays when one request decodes, but a batch of several verifies every draft of every request, and on the 35B-A3B their experts then cover most of the bank. auto (the default) uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100), else --draft-tokens at every width; off always uses --draft-tokens. Output is the same either way.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"
@@ -337,6 +339,8 @@ Options parse_options(int argc, char** argv) {
             options.speculative.dspark_adaptive = form == "on";
         } else if (arg == "--ngram-draft-tokens") {
             options.speculative.ngram_draft_tokens = parse_u32(value(arg), "ngram-draft-tokens", true);
+        } else if (arg == "--mtp-batch-drafts") {
+            product::parse_mtp_batch_drafts(value(arg), options.speculative);
         } else if (arg == "--adaptive-draft-tokens") {
             options.speculative.adaptive_draft_tokens =
                 parse_u32(value(arg), "adaptive-draft-tokens", true);

@@ -157,6 +157,10 @@ void validate(const EngineOptions& options) {
     if (spec.adaptive_draft_tokens != 0) {
         refuse("has no adaptive draft window: remove --adaptive-draft-tokens");
     }
+    if (mtp_batch_drafts_requested(spec)) {
+        // It takes at most two lanes, and two already cost more than one (docs/tesla-v100.md).
+        refuse("has no per-batch-width MTP drafts: remove --mtp-batch-drafts");
+    }
     if (options.draft_context_rows != 0) {
         refuse("drafts with its full output head, so every token can already be drafted: remove "
                "--draft-context-rows");

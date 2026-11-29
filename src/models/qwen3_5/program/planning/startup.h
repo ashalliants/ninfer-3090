@@ -1,4 +1,6 @@
 #pragma once
+
+#include <array>
 #include "models/qwen3_5/program/internal.h"
 
 #include "core/cyclic_kv_cache.h"
@@ -124,6 +126,9 @@ struct SequencePlanningInputs {
     std::uint32_t ngram_min_match           = 0;
     // The narrow neural window of the adaptive draft window (0 when off).
     std::uint32_t adaptive_draft_tokens     = 0;
+    // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
+    // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
+    std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
     SpeculativeBackend speculative_backend  = SpeculativeBackend::None;
     // EngineOptions::relaxed_drafting is set: verification runs the relaxed acceptance instances.
     bool relaxed_drafting                   = false;
@@ -145,6 +150,10 @@ struct SequencePlanningInputs {
     LossyPrefillOptions lossy_prefill;
 };
 
+struct SequencePlanImpl;
+// MTP with a batch width that decodes without drafting (a zero in mtp_batch_window).
+[[nodiscard]] bool mtp_plain_rounds(const SequencePlanImpl&) noexcept;
+
 struct SequencePlanImpl {
     const execution::Parameters* parameters = nullptr;
     std::uint32_t capacity                  = 0;
@@ -162,6 +171,9 @@ struct SequencePlanImpl {
     std::uint32_t ngram_min_match           = 0;
     // The narrow neural window of the adaptive draft window (0 when off).
     std::uint32_t adaptive_draft_tokens     = 0;
+    // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
+    // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
+    std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
     SpeculativeBackend speculative_backend  = SpeculativeBackend::None;
     // EngineOptions::relaxed_drafting is set: verification runs the relaxed acceptance instances.
     bool relaxed_drafting                   = false;

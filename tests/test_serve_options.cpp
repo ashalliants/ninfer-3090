@@ -1008,6 +1008,39 @@ int main() {
                       "the adaptive draft window did not reach the Engine options");
     failures += check(kv_help.find("--adaptive-draft-tokens") != std::string::npos,
                       "serve help omits the adaptive draft control");
+    // MTP drafts by batch width: auto (the measured table) unless asked, off, or a list.
+    failures += check(default_engine.speculative.mtp_batch_drafts.empty() &&
+                          !default_engine.speculative.mtp_batch_drafts_off,
+                      "the MTP batch drafts did not default to auto");
+    const ServeOptions batch_list =
+        parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
+               "--mtp-batch-drafts", "3,3,1,0"});
+    failures += check(make_engine_options(batch_list).speculative.mtp_batch_drafts ==
+                          std::vector<std::uint32_t>{3, 3, 1, 0},
+                      "the MTP batch drafts list did not reach the Engine options");
+    const ServeOptions batch_off = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp",
+                                          "--draft-tokens", "3", "--mtp-batch-drafts", "off"});
+    failures += check(make_engine_options(batch_off).speculative.mtp_batch_drafts_off,
+                      "--mtp-batch-drafts off did not reach the Engine options");
+    // An explicit setting, even auto or off, is visible to the guards that refuse it off MTP, with
+    // pipeline stages and on Inkling-2 and Flash-Next; leaving the flag out is not.
+    const ServeOptions batch_auto = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
+                                           "--mtp-batch-drafts", "auto"});
+    failures += check(ninfer::mtp_batch_drafts_requested(make_engine_options(batch_auto).speculative) &&
+                          ninfer::mtp_batch_drafts_requested(make_engine_options(batch_off).speculative) &&
+                          ninfer::mtp_batch_drafts_requested(make_engine_options(batch_list).speculative) &&
+                          !ninfer::mtp_batch_drafts_requested(default_engine.speculative),
+                      "an explicit --mtp-batch-drafts auto or off is not seen as requested");
+    for (const char* bad : {"", "3,,1", "x", "3,-1", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"}) {
+        bool threw = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
+                         "--mtp-batch-drafts", bad});
+        } catch (const std::invalid_argument&) { threw = true; }
+        failures += check(threw, (std::string("--mtp-batch-drafts accepted ") + bad).c_str());
+    }
+    failures += check(kv_help.find("--mtp-batch-drafts") != std::string::npos,
+                      "serve help omits the MTP batch drafts control");
     const auto serve_rejects = [&](std::vector<std::string> arguments, const char* fragment) {
         try {
             (void)parse(std::move(arguments));

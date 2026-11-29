@@ -32,6 +32,9 @@ struct RoundStateSpec {
     // EngineOptions::draft_context_rows: the drafters' context-row ids, one I32 per slot, or zero
     // for none (the layout is then exactly the one without the option).
     std::uint32_t draft_context_rows = 0;
+    // MTP: some batch width decodes without drafting (SpeculativeOptions::mtp_batch_drafts), so the
+    // ordinary decode frame is allocated beside the MTP one.
+    bool mtp_plain_rounds = false;
 };
 
 inline constexpr std::uint32_t kScoreDecodeMaximumWidth = 16;
@@ -369,6 +372,11 @@ struct MtpDecodeState {
     MtpDecodeState() = default;
     MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
                    std::uint32_t batch_capacity, std::uint32_t draft_window);
+
+    // The same storage viewed for a round of k drafts (1..draft_window), each width-carrying
+    // tensor contiguous at k + 1 columns (k drafts, k - 1 AR steps, at least one) a row. The host
+    // stages and reads such a round at those strides; nothing in the frame outlives its round.
+    [[nodiscard]] MtpDecodeState narrowed(std::uint32_t k) const;
 };
 
 struct DFlashDecodeState {

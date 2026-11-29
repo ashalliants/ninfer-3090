@@ -275,8 +275,10 @@ void ProgramImpl::prepare_graphs() {
         if (io.mtp_decode) {
             *mtp_host_ingress          = {};
             *mtp_host_egress           = {};
-            const std::uint32_t extent = std::min(draft_window, capacity - frontier - 1U);
-            const std::uint32_t width  = draft_window + 1U;
+            // A narrower MTP family's representative is staged at its own window.
+            const std::uint32_t window = verify_drafts;
+            const std::uint32_t extent = std::min(window, capacity - frontier - 1U);
+            const std::uint32_t width  = window + 1U;
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 mtp_host_ingress->anchors[row] = 0;
                 mtp_host_ingress->base_frontiers[row] =
@@ -286,8 +288,8 @@ void ProgramImpl::prepare_graphs() {
                 mtp_host_ingress->current_extents[row] = static_cast<std::int32_t>(extent);
                 mtp_host_ingress->target_valid_columns[row] =
                     static_cast<std::int32_t>(extent + 1U);
-                for (std::uint32_t step = 0; step < draft_window; ++step) {
-                    mtp_host_ingress->current_drafts[row * draft_window + step] = 0;
+                for (std::uint32_t step = 0; step < window; ++step) {
+                    mtp_host_ingress->current_drafts[row * window + step] = 0;
                 }
                 for (std::uint32_t column = 0; column < width; ++column) {
                     mtp_host_ingress->target_rope_positions[row * width + column] =
@@ -338,7 +340,10 @@ void ProgramImpl::prepare_graphs() {
                                         tripwire.get()};
     };
 
-    if (speculative_backend == SpeculativeBackend::None) {
+    // An MTP Program's plain rounds (the batch widths that draft nothing) run the ordinary step
+    // with the MTP head after it, through the ordinary graph families at those widths.
+    const bool mtp_plain = speculative_backend == SpeculativeBackend::Mtp && io.ordinary;
+    if (speculative_backend == SpeculativeBackend::None || mtp_plain) {
         const auto ordinary_profiles = ordinary_graph_profiles(capacity);
         validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
         const std::uint32_t ordinary_batch_limit = max_concurrency;
@@ -353,12 +358,20 @@ void ProgramImpl::prepare_graphs() {
             ordinary_state.execution.lora_round = adapted;
             prepare_representative(code_warm.min, 1, 0, false, adapted);
             device.synchronize();
-            execution::ordinary_decode_batch(ordinary_state, 1,
-                                             {code_warm.min + 1, code_warm.max + 1}, nullptr);
+            if (mtp_plain) {
+                execution::MtpPlainBatchContext plain{ordinary_state, *decoder->mtp_cache(),
+                                                      *io.mtp_decode, *mtp_host_ingress};
+                execution::mtp_plain_decode_batch(plain, 1, {code_warm.min + 1, code_warm.max + 1},
+                                                  nullptr);
+            } else {
+                execution::ordinary_decode_batch(ordinary_state, 1,
+                                                 {code_warm.min + 1, code_warm.max + 1}, nullptr);
+            }
             device.synchronize();
 
             graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
             for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+                if (mtp_plain && mtp_batch_window[batch_size - 1U] != 0) { continue; }
                 for (const GraphExecutionProfile planned : ordinary_profiles) {
                     graphs.profiles.emplace_back();
                     DecodeGraphProfile& profile    = graphs.profiles.back();
@@ -369,9 +382,18 @@ void ProgramImpl::prepare_graphs() {
                         planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
                     const ops::CausalAttentionExecutionEnvelope envelope{planned.min + 1,
                                                                          planned.max + 1};
-                    execution::capture_ordinary_decode_batch(
-                        ordinary_state, static_cast<std::int32_t>(batch_size), envelope,
-                        profile.definition);
+                    if (mtp_plain) {
+                        execution::MtpPlainBatchContext plain{ordinary_state,
+                                                              *decoder->mtp_cache(),
+                                                              *io.mtp_decode, *mtp_host_ingress};
+                        execution::capture_mtp_plain_decode_batch(
+                            plain, static_cast<std::int32_t>(batch_size), envelope,
+                            profile.definition);
+                    } else {
+                        execution::capture_ordinary_decode_batch(
+                            ordinary_state, static_cast<std::int32_t>(batch_size), envelope,
+                            profile.definition);
+                    }
                 }
             }
         }
@@ -396,12 +418,26 @@ void ProgramImpl::prepare_graphs() {
     for (SpeculativeRoundFamily& round : round_families) {
         using execution::SpeculativePhase;
         const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
-        // An MTP round verifies its own proposal, so its only family is at the draft window.
+        // An MTP round verifies its own proposal: a neural family at the draft window, and one
+        // at each narrower window a batch width runs (mtp_batch_window).
         const std::uint32_t verify_drafts = round.shape.verify_drafts;
         const bool copy_round             = round.shape.kind == SpeculativeRoundKind::Copy;
-        if (mtp && (verify_drafts != draft_window || copy_round)) {
-            throw std::logic_error("MTP runs only its neural family at the draft window");
+        if (mtp && (verify_drafts == 0 || verify_drafts > draft_window || copy_round)) {
+            throw std::logic_error("MTP runs only neural families up to the draft window");
         }
+        // The family's batch widths: MTP captures only the widths whose window it is.
+        const std::uint32_t family_batch_limit =
+            round_family_batch_limit(round.shape, max_concurrency, draft_window);
+        const auto family_holds_batch = [&](std::uint32_t batch) {
+            return !mtp || mtp_batch_window[batch - 1U] == verify_drafts;
+        };
+        bool family_used = false;
+        for (std::uint32_t batch = 1; batch <= family_batch_limit; ++batch) {
+            family_used = family_used || family_holds_batch(batch);
+        }
+        if (!family_used) { continue; }
+        std::optional<qwen3_5::MtpDecodeState> mtp_frame;
+        if (mtp) { mtp_frame.emplace(io.mtp_decode->narrowed(verify_drafts)); }
         // sm_86 topology classes: MTP breaks on the target's attention routes; DFlash breaks per
         // exact B, because its verify attention route changes with the batch's query width.
         const auto& attention = *parameters.model.config().text.attention;
@@ -413,7 +449,7 @@ void ProgramImpl::prepare_graphs() {
             .target_storages      = target_kv_storages(kv_layers),
             .multiprocessor_count = device.multiprocessor_count()};
         const auto forward_profiles_for = [&](std::uint32_t batch) {
-            auto profiles = mtp ? mtp_graph_profiles(capacity, draft_window, target_attention)
+            auto profiles = mtp ? mtp_graph_profiles(capacity, verify_drafts, target_attention)
                                 : dflash_graph_profiles(speculative_backend, capacity,
                                                         verify_drafts, batch, target_attention);
             validate_graph_profiles(profiles, capacity - 1, "speculative forward");
@@ -434,7 +470,7 @@ void ProgramImpl::prepare_graphs() {
             return execution::MtpBatchContext{round_core(adapted),
                                               decoder->text_kv,
                                               *decoder->mtp_cache(),
-                                              *io.mtp_decode,
+                                              *mtp_frame,
                                               *mtp_host_ingress,
                                               *mtp_host_egress,
                                               state_images->continuation_hidden_store()};
@@ -462,8 +498,8 @@ void ProgramImpl::prepare_graphs() {
             if (mtp) {
                 auto state = mtp_context(adapted);
                 execution::mtp_decode_batch(
-                    state, batch, draft_window,
-                    mtp_causal_attention_envelopes(frontier, draft_window, capacity), executable,
+                    state, batch, verify_drafts,
+                    mtp_causal_attention_envelopes(frontier, verify_drafts, capacity), executable,
                     phase);
             } else {
                 auto state = dflash_context(adapted);
@@ -479,8 +515,8 @@ void ProgramImpl::prepare_graphs() {
             if (mtp) {
                 auto state = mtp_context(adapted);
                 execution::capture_mtp_decode_batch(
-                    state, batch, draft_window,
-                    mtp_causal_attention_envelopes(frontier, draft_window, capacity),
+                    state, batch, verify_drafts,
+                    mtp_causal_attention_envelopes(frontier, verify_drafts, capacity),
                     profile.definition, phase);
             } else {
                 auto state = dflash_context(adapted);
@@ -518,9 +554,8 @@ void ProgramImpl::prepare_graphs() {
             auto& family = !forward ? round.finish : variant.adapted ? round.lora_forward : round.forward;
             family.profiles.reserve((forward ? forward_profiles : finish_profiles).size() *
                                     max_concurrency);
-            const std::uint32_t batch_limit =
-                round_family_batch_limit(round.shape, max_concurrency, draft_window);
-            for (std::uint32_t batch = 1; batch <= batch_limit; ++batch) {
+            for (std::uint32_t batch = 1; batch <= family_batch_limit; ++batch) {
+                if (!family_holds_batch(batch)) { continue; }
                 const auto planned_profiles =
                     !forward ? finish_profiles
                     : (mtp || batch == 1) ? forward_profiles

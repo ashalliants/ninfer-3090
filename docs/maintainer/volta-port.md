@@ -1293,10 +1293,13 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    accuracy and bounded scratch.
 6. Calibrate `context_cost_defaults.cpp` for the card (`ninfer_context_cost_bench`); until then the
    generic transfer and prefill costs apply.
-7. An MTP draft window chosen by batch width (Qwen3.6-35B-A3B, 2026-11-29 measurements in
-   [tesla-v100.md](../tesla-v100.md#qwen36-35b-a3b)): three drafts at one lane, one at four, none at eight
-   would take each width's best (250-259, 391-412 and 431-450 tok/s in total). The MTP round's frame is laid out
-   for the one configured window (`current_drafts` at `row * draft_window`, the verify and alignment tensors
-   [width, batch]), so a narrower round needs that frame viewed at its own width, a second captured family per
-   window (as DFlash2's `--adaptive-draft-tokens` does), and a no-draft round that still appends each accepted
-   token to the MTP head's cache so the next wide round drafts from a complete history.
+7. Done (2026-11-29, `--mtp-batch-drafts`): MTP drafts by batch width. The round frame is viewed at each
+   round's window (`MtpDecodeState::narrowed`), each window a batch width uses gets its own neural family
+   (captured only at those widths), and a width that drafts nothing runs the ordinary step followed by the
+   MTP head over the sampled tokens (`mtp_plain_decode_batch`), so the head's cache stays complete. Measured
+   in [tesla-v100.md](../tesla-v100.md#qwen36-35b-a3b): 435-437 tok/s in total at eight requests against
+   MTP3's 337-348. The table is the 35B-A3B's on sm_70; other targets keep the configured window until measured.
+   Tried first and not kept: capping each row's live drafts by batch width inside the full-width round (the
+   frame unchanged, padded columns repeating the anchor). It was far slower at every cap (eight requests:
+   212-215 tok/s at one draft, 117-119 at none, against 334-347 uncapped), because a captured round computes
+   every column and runs every draft step whatever the live extent; only a narrower captured round saves.

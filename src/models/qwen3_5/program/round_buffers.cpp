@@ -32,6 +32,9 @@ void validate_spec(const RoundStateSpec& spec) {
         throw std::invalid_argument(
             "a decode scoring frame requires causal scoring and a width in [1,16]");
     }
+    if (spec.mtp_plain_rounds && spec.backend != SpeculativeBackend::Mtp) {
+        throw std::invalid_argument("RoundState plain MTP rounds require the MTP backend");
+    }
     if (spec.hidden <= 0) { throw std::invalid_argument("RoundState hidden must be positive"); }
     if (spec.output_rows <= 0) {
         throw std::invalid_argument("RoundState output_rows must be positive");
@@ -65,7 +68,7 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     validate_spec(spec);
     RoundStateLayout layout;
     layout.spec = spec;
-    if (!spec.causal_scoring && spec.backend == SpeculativeBackend::None) {
+    if (!spec.causal_scoring && (spec.backend == SpeculativeBackend::None || spec.mtp_plain_rounds)) {
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
         ordinary.ingress =
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
@@ -447,6 +450,36 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     target_logits              = layout.target_logits.bind(backing);
     target_hidden              = layout.target_hidden.bind(backing);
     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
+}
+
+MtpDecodeState MtpDecodeState::narrowed(std::uint32_t k) const {
+    const auto allocated = static_cast<std::uint32_t>(current_drafts.ne[0]);
+    if (k == 0 || k > allocated) {
+        throw std::invalid_argument("MTP round width exceeds its allocated frame");
+    }
+    if (k == allocated) { return *this; }
+    MtpDecodeState result = *this;
+    const auto drafts     = static_cast<std::int32_t>(k);
+    const auto width      = drafts + 1;
+    const auto steps      = std::max(drafts - 1, 1);
+    const auto rows       = current_drafts.ne[1];
+    for (Tensor* tensor : {&result.target_rope_positions, &result.licensed_tokens,
+                           &result.verify_ids, &result.target_positions, &result.target_argmax,
+                           &result.alignment_ids}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {width, rows});
+    }
+    result.current_drafts = Tensor(current_drafts.data, current_drafts.dtype, {drafts, rows});
+    // Step-major: [B, steps], so a narrower round is a prefix at the same row stride.
+    result.next_drafts = Tensor(next_drafts.data, next_drafts.dtype, {rows, drafts});
+    for (Tensor* tensor :
+         {&result.ar_positions, &result.ar_rope_positions, &result.ar_valid_columns}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {rows, steps});
+    }
+    for (Tensor* tensor :
+         {&result.target_logits, &result.target_hidden, &result.alignment_hidden}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {tensor->ne[0], width, rows});
+    }
+    return result;
 }
 
 DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {

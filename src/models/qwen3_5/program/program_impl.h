@@ -567,6 +567,8 @@ public:
     const std::uint32_t ngram_min_match;
     // The adaptive draft window's narrow neural window (0 when off).
     const std::uint32_t adaptive_draft_tokens;
+    // MTP: each batch width's drafts (entry B - 1 for B requests; see SpeculativeOptions::mtp_batch_drafts).
+    const std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window;
     const SpeculativeBackend speculative_backend;
     // EngineOptions::relaxed_drafting is set: verification runs the relaxed acceptance instances,
     // with the tokenizer facts below (found at startup; empty when off).
@@ -1045,9 +1047,17 @@ public:
     [[nodiscard]] std::vector<float> causal_score_decode(const PreparedPromptData& prompt,
                                                          std::uint32_t first_target,
                                                          std::uint32_t window, ScoreRowSink* sink);
+    // `mtp_plain`: a plain round of an MTP Program (its batch width drafts nothing), which also
+    // advances the MTP head over each row's sampled token.
     [[nodiscard]] runtime::BatchedGeneratedRound decode_ordinary_batch(
         std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
-        runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks);
+        runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks,
+        bool mtp_plain = false);
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_mtp_plain_batch(std::span<const std::uint32_t> lanes,
+                           std::span<const runtime::RoundBudget> budgets,
+                           runtime::ExecutionTiming* failed_timing,
+                           runtime::TokenMaskProvider* masks);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_mtp_batch(std::span<const std::uint32_t> lanes,
                      std::span<const runtime::RoundBudget> budgets,

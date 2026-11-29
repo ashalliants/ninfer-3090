@@ -331,7 +331,13 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         return timing.finish();
     }
 
-    if (speculative_backend == SpeculativeBackend::None) {
+    // An ordinary batch: a Program without speculation, or an MTP Program's plain round (a batch
+    // width that drafts nothing), which committed its head's cache with the round.
+    const bool ordinary_batch =
+        speculative_backend == SpeculativeBackend::None ||
+        (speculative_backend == SpeculativeBackend::Mtp && lanes.front() < max_concurrency &&
+         requests[lanes.front()].pending.kind == PendingKind::Ordinary);
+    if (ordinary_batch) {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
             if (lane >= max_concurrency || requests[lane].lifecycle != Lifecycle::Pending ||
@@ -442,7 +448,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             Tensor selected;
             Tensor destinations;
             if (speculative_backend == SpeculativeBackend::Mtp && io.mtp_decode) {
-                qwen3_5::MtpDecodeState& frame = *io.mtp_decode;
+                const qwen3_5::MtpDecodeState frame = io.mtp_decode->narrowed(verify_drafts);
                 selector_tensor                = frame.current_extents.slice(0, 0, batch);
                 hidden                         = frame.target_hidden.slice(2, 0, batch);
                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);

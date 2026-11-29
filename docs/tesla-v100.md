@@ -640,24 +640,39 @@ builds. 1,187-1,194 of the 1,200 labels matched between any two
 runs, of one build or both: run-to-run variation from batch timing, the same size within a build as
 across builds. RTX 3090 NOT RUN.
 
-**Batch width against MTP (2026-11-29).** With MTP3 an eight-lane round verifies 32 columns, and the routed
-experts of 32 different tokens cover most of the bank, so total decode stops growing past two to four requests.
-Plain decode verifies one column a lane. `ninfer-serve`, the router's 35B flags with the drafting flags changed
-as shown, N different greedy chats of 256 tokens at once (prefill included), two runs each, total tok/s, master
-`c043c2069`, 200 W:
+**MTP drafts by batch width (2026-11-29, `--mtp-batch-drafts`, on by default here).** With MTP3 an eight-lane
+round verifies 32 columns, and the routed experts of 32 different tokens cover most of the bank, so total
+decode stopped growing past two to four requests. Each round now drafts by how many requests share it:
+three for one or two, one for three or four, none from five (a plain step that still advances the MTP head,
+so drafting resumes from complete history when the batch narrows). `ninfer-serve`, the router's 35B flags,
+N different greedy chats of 256 tokens at once (prefill included), two runs each, total tok/s, 200 W. The
+fixed columns are master `c043c2069` with `--draft-tokens` 3 / 2 / 1 or no `--spec`:
 
-| Requests at once | MTP3 (router) | MTP2 | MTP1 | no speculation |
-|---:|---:|---:|---:|---:|
-| 1 | **250-259** | 230-233 | 201-207 | 149-154 |
-| 2 | 318-322 | | | |
-| 4 | 315-344 | 321-337 | **391-412** | 348-361 |
-| 8 | 332-344 | 358-372 | 373-387 | **431-450** |
+| Requests at once | **by batch width** | MTP3 (before) | MTP2 | MTP1 | no speculation |
+|---:|---:|---:|---:|---:|---:|
+| 1 | **251-260** | 250-259 | 230-233 | 201-207 | 149-154 |
+| 2 | **320-337** | 318-335 | 314-322 | 309-325 | 234-237 |
+| 3 | **370-379** | 295-303 | 294-302 | 372-380 | 307-313 |
+| 4 | **398-411** | 316-330 | 333-335 | 402-412 | 355-360 |
+| 5 | **375-382** | 325-348 | 339-346 | 339-343 | 385-393 |
+| 6 | **401-408** | 347-352 | 348-354 | 356-362 | 409-416 |
+| 7 | **415-420** | 336-347 | 359-364 | 367-369 | 426-432 |
+| 8 | **435-437** | 337-348 | 362 | 382-384 | 446-449 |
 
+Against MTP3 that is 22-27% more at three, four, seven and eight requests (12-16% at five and six), and within
+3% of the best fixed setting at every width (midpoints of the two runs); a plain round costs about 2.5% over no speculation for the MTP head's step. Output is
+unchanged: with every width forced to one setting (`--mtp-batch-drafts 0`, `1` or `2`) the 12 chats one at a
+time give the same text as master at that setting, and a request that decoded in plain rounds beside seven
+others then drafted alone at 62.6% acceptance, against 61.8% for the same request alone throughout.
 The labelling shape (24 passages of about 1,800 tokens, a 200-token JSON label each, greedy, thinking off,
-8 at once): 78.2-78.3 requests a minute without speculation against 67.2-67.9 with MTP3 on the first pass,
-and 181.7 against 135.9-138.9 on a second pass whose prompts are cached. So a batch job runs faster with
-`--spec` left off (`NINFER_SPEC=none`), and one request at a time stays faster with MTP3. More than eight lanes
-would not help with MTP on: total throughput is already flat from four. RTX 3090 NOT RUN.
+8 at once): 75.7-75.9 requests a minute on the first pass and 171.6-171.8 on a second pass whose prompts are
+cached, against MTP3's 67.2-67.9 and 135.9-138.9 and no speculation's 78.2-78.3 and 181.7. So the router's 35B
+section now serves batch jobs within 3-5% of a no-speculation server while one request alone keeps MTP3.
+
+The table is measured for the 35B-A3B on this card; `--mtp-batch-drafts off` drafts `--draft-tokens` at every
+width, and a list (`3,3,1,1,0`) sets it per width. Other models and cards keep `--draft-tokens` at every
+width until measured: a dense model reads every weight once per round however many columns it verifies.
+RTX 3090 NOT RUN.
 
 ### Qwen3.8-Flash-Next
 
