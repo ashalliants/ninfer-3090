@@ -11,6 +11,7 @@
 #include "models/qwen3_5/lossy_options.h"
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_cache.h"
+#include "runtime/engine/dsv4_instance.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/validate_options.h"
 
@@ -67,9 +68,12 @@ void validate_relaxed_drafting(const EngineOptions& options) {
 } // namespace
 
 namespace {
-// Inkling-2's batched decode takes up to kMaximumInkling2Concurrency requests; every other route kMaximumConcurrency.
+// Inkling-2's batched decode takes up to kMaximumInkling2Concurrency requests, DeepSeek-V4.1-Flash
+// kMaximumDraftingConcurrency, and the Qwen3.5 family kMaximumConcurrency (Flash-Next caps its own at two).
+// Qwen3.5-family startup refines the 16 (rounds above eight lanes must draft nothing).
 std::uint32_t max_concurrency_for(const EngineOptions& options) {
-    return artifact_is_inkling2(options.artifact_path) ? kMaximumInkling2Concurrency : kMaximumConcurrency;
+    if (artifact_is_inkling2(options.artifact_path)) { return kMaximumInkling2Concurrency; }
+    return artifact_is_dsv4(options.artifact_path) ? kMaximumDraftingConcurrency : kMaximumConcurrency;
 }
 } // namespace
 

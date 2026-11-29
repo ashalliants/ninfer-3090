@@ -674,6 +674,28 @@ width, and a list (`3,3,1,1,0`) sets it per width. Other models and cards keep `
 width until measured: a dense model reads every weight once per round however many columns it verifies.
 RTX 3090 NOT RUN.
 
+**Sixteen requests at once (2026-11-29, `--max-concurrency 16`, opt-in).** Rounds above eight requests decode
+plain (one column a request), so the 35B now takes up to 16 lanes; startup refuses a setting that would
+draft above eight requests, and DFlash2. Same method, flags and power limit, one server at
+`--max-concurrency 16`, two runs:
+
+| Requests at once | `--max-concurrency 16` | `--max-concurrency 8` |
+|---:|---:|---:|
+| 1 | 250-255 | 251-259 |
+| 8 | 408-435 | 406-436 |
+| 12 | 380-389 | |
+| 16 | 412-419 | |
+
+Up to eight requests nothing changes. Above eight every request is served at once instead of half of them
+waiting, at about 27 tok/s each, but the total is about 4% below eight at once: on this card the routed
+experts' small-batch route (2-46 tokens) costs about the same per token from eight tokens up, so a wider
+step does not share expert reads. The grouped route that does starts at 20 tokens and was tuned on an
+RTX 5090 (`ops/sparse_moe/prefill/sparse_moe_prefill.h`). So a batch job is faster at eight lanes, and the
+router keeps eight; sixteen suits many users chatting at once. Output: each of 16 different chats agrees
+with the same chat alone about as far at 16 lanes as at 8 (greedy, numeric drift), and the one that departs
+early, at 18 characters ("thinking thinking"), does so identically at 8 lanes and on master without
+speculation. RTX 3090 NOT RUN.
+
 ### Qwen3.8-Flash-Next
 
 **2026-11-27: requests that offer tools, or ask for JSON, now use MTP** (#501). Such a request's whole

@@ -1303,3 +1303,12 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    frame unchanged, padded columns repeating the anchor). It was far slower at every cap (eight requests:
    212-215 tok/s at one draft, 117-119 at none, against 334-347 uncapped), because a captured round computes
    every column and runs every draft step whatever the live extent; only a narrower captured round saves.
+8. Sixteen lanes (2026-11-29, `--max-concurrency 16`, opt-in): `kMaximumConcurrency` is 16 and
+   `kMaximumDraftingConcurrency` 8. Startup refuses any width above eight that drafts, so a wide round is the
+   plain one-column step. The Ops it reaches (GDN input projection and conv snapshot, the gated delta net
+   batch update, causal attention on the INT8 family, KV append) take up to 16 rows at width 1 only; their
+   kernels put each row in its own grid slice or stride over elements. Replay records and the MTP round
+   workspaces stay planned at eight rows. It does not raise total throughput (412-419 tok/s at 16 against
+   408-435 at 8): `sparse_moe`'s small-T route (2-46 tokens) costs about the same per token from eight tokens
+   up on this card. Next: a V100 small-T MoE route that shares expert reads across tokens (the grouped prefill
+   route's floor is 20 tokens, tuned on an RTX 5090).

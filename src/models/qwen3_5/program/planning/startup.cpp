@@ -227,7 +227,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 *builder_pointers[state_shards[shard].rank],
                 GdnReplayRecordSpec{
                     .layers          = static_cast<std::int32_t>(state_shards[shard].layers),
-                    .record_capacity = static_cast<std::int32_t>(plan.max_concurrency),
+                    // Only drafting rounds record, and they take at most kMaximumDraftingConcurrency
+                    // lanes (resolved_mtp_batch_window refuses drafting widths above it).
+                    .record_capacity = static_cast<std::int32_t>(
+                        std::min(plan.max_concurrency, kMaximumDraftingConcurrency)),
                     .width           = static_cast<std::int32_t>(record_width),
                     .conv_channels   = (config.gdn ? dimension(config.gdn->conv_channels()) : 0),
                     .qk_heads = (config.gdn ? dimension(config.gdn->linear_num_key_heads) : 0),
@@ -708,8 +711,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             out.ordinary_round = std::max(out.ordinary_round, finish(mtp_plain_align));
         }
 
-        for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
-             ++batch) {
+        // Only batches of at most kMaximumDraftingConcurrency lanes draft (resolved_mtp_batch_window);
+        // wider ones run the plain round planned beside the ordinary step above.
+        const auto drafting_batches = static_cast<std::int32_t>(
+            std::min(plan.max_concurrency, kMaximumDraftingConcurrency));
+        for (std::int32_t batch = 1; batch <= drafting_batches; ++batch) {
             const std::int32_t aggregate = batch * verify;
             WorkspaceLayoutBuilder target;
             matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
@@ -1082,16 +1088,19 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             "progress_anchor_tokens needs the context cache: enable it or set 0");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("max_concurrency must be in [1,8]");
+        throw std::invalid_argument("max_concurrency must be in [1,16]");
     }
     // Decode and verify rounds run the target's projections with the same Linear policies as
     // prefill, one call over every lane's verify columns. The cuBLAS prefill route has to stay out
     // of them -- it would put a weight-sized scratch into every round workspace and change decode
     // numerics -- so the widest round must sit below its width gate. Every speculative backend caps
-    // its window at 15.
-    static_assert(kMaximumConcurrency * (kMtpDecodeMaximumDrafts + 1) <
+    // its window at 15, and rounds above kMaximumDraftingConcurrency lanes draft nothing
+    // (resolved_mtp_batch_window), one column a lane.
+    static_assert(kMaximumDraftingConcurrency * (kMtpDecodeMaximumDrafts + 1) <
                       static_cast<std::uint32_t>(ops::kCublasPrefillMinTokens),
                   "the widest decode/verify round must stay below the cuBLAS prefill width gate");
+    static_assert(kMaximumConcurrency < static_cast<std::uint32_t>(ops::kCublasPrefillMinTokens),
+                  "the widest plain decode round must stay below the cuBLAS prefill width gate");
     if (parameters.text.rank_count != device.size() ||
         parameters.text.rank_count != std::max<std::size_t>(options.devices.size(), 1)) {
         throw std::invalid_argument("the model is split into " +
@@ -1217,9 +1226,14 @@ std::array<std::uint32_t, kMaximumConcurrency>
 resolved_mtp_batch_window(const EngineOptions& options, const execution::Parameters& parameters,
                           const DeviceContext& device) {
     const SpeculativeOptions& spec = options.speculative;
+    const bool wide                = options.max_concurrency > kMaximumDraftingConcurrency;
     if (spec.backend != SpeculativeBackend::Mtp) {
         if (mtp_batch_drafts_requested(spec)) {
             throw std::invalid_argument("--mtp-batch-drafts requires --spec mtp");
+        }
+        if (wide && spec.backend != SpeculativeBackend::None) {
+            throw std::invalid_argument("--max-concurrency above 8 takes --spec mtp (its rounds above eight "
+                                        "requests draft nothing) or no --spec");
         }
         return {};
     }
@@ -1230,8 +1244,18 @@ resolved_mtp_batch_window(const EngineOptions& options, const execution::Paramet
     }
     const bool measured = device.compute_capability() == 70 &&
                           std::holds_alternative<MoeConfig>(parameters.model.config().text.ffn);
-    return mtp_batch_windows(spec.mtp_batch_drafts, spec.mtp_batch_drafts_off || split, measured,
-                             spec.draft_tokens);
+    const auto windows = mtp_batch_windows(spec.mtp_batch_drafts, spec.mtp_batch_drafts_off || split, measured,
+                                           spec.draft_tokens);
+    // Above kMaximumDraftingConcurrency lanes a round verifies one column a lane: wider drafting rounds
+    // would reach the cuBLAS prefill width gate and the speculative Ops' batch limit.
+    for (std::uint32_t lanes = kMaximumDraftingConcurrency + 1; lanes <= options.max_concurrency; ++lanes) {
+        if (windows[lanes - 1] != 0) {
+            throw std::invalid_argument("--max-concurrency above 8 with --spec mtp needs every width above eight "
+                                        "requests to draft nothing: give --mtp-batch-drafts a list ending in 0 "
+                                        "(the default does on a Tesla V100 for mixture-of-experts models)");
+        }
+    }
+    return windows;
 }
 
 std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlanningInputs& inputs,

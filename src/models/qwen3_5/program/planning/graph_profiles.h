@@ -53,7 +53,7 @@ mtp_batch_windows(std::span<const std::uint32_t> requested, bool off, bool measu
 // B=5 325-348 / 339-346 / 339-343 / 385-393, B=6 347-352 / 348-354 / 356-362 / 409-416,
 // B=7 336-347 / 359-364 / 367-369 / 426-432, B=8 337-348 / 362 / 382-384 / 446-449.
 inline constexpr std::array<std::uint32_t, kMaximumConcurrency> kMeasuredMtpBatchDrafts{
-    3, 3, 1, 1, 0, 0, 0, 0};
+    3, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 // The widest family's verify_drafts, zero without families. Round frames, ReplaySSM records,
 // grammar-mask staging and DFlash pending features are allocated at this width and viewed at each
 // round's own.

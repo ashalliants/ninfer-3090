@@ -130,6 +130,12 @@ ninfer_bundle_command(ninfer_qwen3_5_mtp_batch_window_real_command ninfer_tests
 add_test(NAME ninfer_qwen3_5_mtp_batch_window_eager_real_test
   COMMAND ${ninfer_qwen3_5_mtp_batch_window_real_command} 0)
 
+# Sixteen lanes (--max-concurrency 16) through the Engine: a drafting width above eight requests is
+# refused, and sixteen counting requests at once each agree with their solo output.
+ninfer_add_test(ninfer_qwen3_5_wide_batch_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_wide_batch_real.cpp"
+  LIBRARIES ninfer_engine)
+
 # N-gram copy rounds beside DFlash2: copy exactness against non-speculative greedy, lifecycle,
 # context-store restore, a constrained copy, a copying lane beside a drafting lane and preemption
 # of copying lanes.
@@ -288,6 +294,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_adaptive_draft_eager_real_test
   ninfer_qwen3_5_mtp_batch_window_real_test
   ninfer_qwen3_5_mtp_batch_window_eager_real_test
+  ninfer_qwen3_5_wide_batch_real_test
   ninfer_qwen3_5_ngram_real_test
   ninfer_qwen3_5_logprobs_real_test
   ninfer_qwen3_5_context_rows_real_test
