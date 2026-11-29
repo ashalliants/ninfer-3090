@@ -261,6 +261,8 @@ struct SpeculativeOptions {
     std::vector<std::uint32_t> mtp_batch_drafts;
     // --mtp-batch-drafts off: draft_tokens at every width, the measured table or not.
     bool mtp_batch_drafts_off = false;
+    // --mtp-batch-drafts was given, even as `auto`: refused where it cannot apply (see mtp_batch_drafts_requested).
+    bool mtp_batch_drafts_given = false;
     // DSpark (--draft-min-p P): a round's drafts stop before the first whose drafter probability is below P, in [0, 1)
     // (0: off). Only speed changes, never the output.
     float draft_min_p = 0.0F;
@@ -280,6 +282,11 @@ struct SpeculativeOptions {
     // (--draft-tokens 1..7, --draft-min-p, --dspark-adaptive, --speed fast). Empty: no such drafter.
     std::string draft_model;
 };
+
+// Any --mtp-batch-drafts setting (auto, off or a list), whether from the command line or set directly.
+inline bool mtp_batch_drafts_requested(const SpeculativeOptions& spec) noexcept {
+    return spec.mtp_batch_drafts_given || spec.mtp_batch_drafts_off || !spec.mtp_batch_drafts.empty();
+}
 
 // Inkling-2's block drafters, which share the DSpark round options: DSpark (the artifact's component), or DFlash2 from
 // its release directory (draft_model).

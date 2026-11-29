@@ -1022,6 +1022,15 @@ int main() {
                                           "--draft-tokens", "3", "--mtp-batch-drafts", "off"});
     failures += check(make_engine_options(batch_off).speculative.mtp_batch_drafts_off,
                       "--mtp-batch-drafts off did not reach the Engine options");
+    // An explicit setting, even auto or off, is visible to the guards that refuse it off MTP, with
+    // pipeline stages and on Inkling-2 and Flash-Next; leaving the flag out is not.
+    const ServeOptions batch_auto = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
+                                           "--mtp-batch-drafts", "auto"});
+    failures += check(ninfer::mtp_batch_drafts_requested(make_engine_options(batch_auto).speculative) &&
+                          ninfer::mtp_batch_drafts_requested(make_engine_options(batch_off).speculative) &&
+                          ninfer::mtp_batch_drafts_requested(make_engine_options(batch_list).speculative) &&
+                          !ninfer::mtp_batch_drafts_requested(default_engine.speculative),
+                      "an explicit --mtp-batch-drafts auto or off is not seen as requested");
     for (const char* bad : {"", "3,,1", "x", "3,-1", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"}) {
         bool threw = false;
         try {

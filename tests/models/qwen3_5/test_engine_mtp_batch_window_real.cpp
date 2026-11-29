@@ -64,6 +64,17 @@ int main(int argc, char** argv) {
         options.speculative.draft_tokens         = 3;
         options.speculative.proposal_head        = ninfer::ProposalHead::Optimized;
         options.speculative.mtp_batch_drafts     = {3, 1, 0};
+        {
+            // Any explicit setting, auto included, is refused without MTP.
+            ninfer::EngineOptions plain                  = options;
+            plain.speculative                            = {};
+            plain.speculative.mtp_batch_drafts_given     = true;
+            bool refused                                 = false;
+            try {
+                ninfer::Engine refused_engine(plain);
+            } catch (const std::invalid_argument&) { refused = true; }
+            require(refused, "--mtp-batch-drafts auto was accepted without --spec mtp");
+        }
         ninfer::Engine engine(options);
         const auto prompt = engine.tokenize_text("Count from one to two hundred: one, two, three,");
         const auto other  = engine.tokenize_text("Name three rivers.");
@@ -88,19 +99,27 @@ int main(int argc, char** argv) {
         require(acceptance(mixed) >= 0.8 * acceptance(alone),
                 "drafts after plain rounds were accepted far less often: the MTP head lost history");
 
-        // Two lanes draft one each.
+        // Two lanes draft one each, in a frame narrowed to two columns a row: the same prompt in
+        // both rows gives the same text, which fails if a row read another row's columns.
         handles.clear();
         handles.push_back(engine.submit(engine.prepare_tokens(prompt), greedy(96)));
         handles.push_back(engine.submit(engine.prepare_tokens(prompt), greedy(96)));
+        std::vector<ninfer::GenerationResult> pair;
         for (auto& handle : handles) {
-            const auto result = handle.wait();
-            valid(result, 96);
-            require(result.speculative.rounds != 0, "two lanes did not draft");
+            pair.push_back(handle.wait());
+            valid(pair.back(), 96);
+            require(pair.back().speculative.rounds != 0, "two lanes did not draft");
         }
+        require(pair[0].generated_token_ids == pair[1].generated_token_ids,
+                "two rows of one narrowed round decoded the same prompt differently");
+        require(acceptance(pair[0]) >= 0.8 * acceptance(alone) &&
+                    acceptance(pair[1]) >= 0.8 * acceptance(alone),
+                "a narrowed two-row round accepted far fewer drafts");
 
         std::cout << "ok graph=" << graph << " alone=" << acceptance(alone)
                   << " after_plain=" << acceptance(mixed)
-                  << " plain_rounds=" << mixed.speculative.fallback_steps << '\n';
+                  << " plain_rounds=" << mixed.speculative.fallback_steps
+                  << " pair=" << acceptance(pair[0]) << '\n';
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

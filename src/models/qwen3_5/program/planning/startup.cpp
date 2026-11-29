@@ -1218,13 +1218,13 @@ resolved_mtp_batch_window(const EngineOptions& options, const execution::Paramet
                           const DeviceContext& device) {
     const SpeculativeOptions& spec = options.speculative;
     if (spec.backend != SpeculativeBackend::Mtp) {
-        if (!spec.mtp_batch_drafts.empty()) {
+        if (mtp_batch_drafts_requested(spec)) {
             throw std::invalid_argument("--mtp-batch-drafts requires --spec mtp");
         }
         return {};
     }
     const bool split = parameters.text.split_execution();
-    if (split && !spec.mtp_batch_drafts.empty()) {
+    if (split && mtp_batch_drafts_requested(spec)) {
         throw std::invalid_argument("--mtp-batch-drafts needs a single device: pipeline stages verify every round "
                                     "at one width");
     }

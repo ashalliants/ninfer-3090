@@ -37,7 +37,8 @@ namespace ninfer::product {
 // The entries' range against draft_tokens is checked at startup, where both are known.
 inline void parse_mtp_batch_drafts(std::string_view value, SpeculativeOptions& options) {
     options.mtp_batch_drafts.clear();
-    options.mtp_batch_drafts_off = false;
+    options.mtp_batch_drafts_off   = false;
+    options.mtp_batch_drafts_given = true;
     if (value == "auto") { return; }
     if (value == "off") {
         options.mtp_batch_drafts_off = true;

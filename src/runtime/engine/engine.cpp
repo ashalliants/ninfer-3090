@@ -788,7 +788,7 @@ private:
         const auto& spec = options.speculative;
         if (options.relaxed_drafting || options.draft_context_rows != 0 || spec.ngram_draft_tokens != 0 ||
             spec.adaptive_draft_tokens != 0 || spec.ngram_min_match != defaults.ngram_min_match ||
-            !spec.mtp_batch_drafts.empty() ||
+            mtp_batch_drafts_requested(spec) ||
             (!is_block_drafter(spec) && spec.proposal_head != defaults.proposal_head)) {
             throw std::invalid_argument("Inkling-2 takes no relaxed drafting, draft-context rows, n-gram or adaptive "
                                         "draft windows, MTP batch drafts, n-gram match lengths or proposal heads");
