@@ -154,8 +154,8 @@ different from the Qwen3.5 models:
   sampled at temperature 0.8 against 74.9 plain (the same tokens). The defaults beat a fixed 3 drafts by 8.4%
   (88.8 against 81.9 tok/s, 2026-11-21) ([measurements](maintainer/inkling2-model.md#draft-floor-and-adaptive-width)).
   With `--max-concurrency` above 1 requests decode without DSpark. Inkling-2 takes `--max-concurrency` up to 16
-  (248.2 tok/s aggregate at 16 on a V100, 210.8 at 8), and so do Qwen3.5-family models whose rounds above eight
-  requests draft nothing (no `--spec`, or `--spec mtp` with `--mtp-batch-drafts` ending in 0, the default for
+  (248.2 tok/s aggregate at 16 on a V100, 210.8 at 8), and so does Qwen3.6-35B-A3B (mixture-of-experts Qwen3.5-family
+  models) when rounds above eight requests draft nothing (no `--spec`, or `--spec mtp` with `--mtp-batch-drafts` ending in 0, the default for
   Qwen3.6-35B-A3B on a Tesla V100: [measurements](tesla-v100.md#qwen36-35b-a3b)); other models up to 8.
 - **DFlash2 drafter** (Inkling-2, `--spec dflash2 --draft-model DIR`): Inco's DFlash2 drafter, read from its
   Hugging Face release directory (`incoai/Inkling-2-Mini-DFlash2`), drafts in DSpark's place with the same options

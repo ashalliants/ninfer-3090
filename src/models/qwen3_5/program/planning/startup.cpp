@@ -1227,6 +1227,12 @@ resolved_mtp_batch_window(const EngineOptions& options, const execution::Paramet
                           const DeviceContext& device) {
     const SpeculativeOptions& spec = options.speculative;
     const bool wide                = options.max_concurrency > kMaximumDraftingConcurrency;
+    // The wide plain round's Ops are the mixture-of-experts models' (Qwen3.6-35B-A3B); a dense model's
+    // GDN and convolution Ops take eight rows.
+    if (wide && !std::holds_alternative<MoeConfig>(parameters.model.config().text.ffn)) {
+        throw std::invalid_argument("--max-concurrency above 8 is for mixture-of-experts models such as "
+                                    "Qwen3.6-35B-A3B; this model takes up to 8");
+    }
     if (spec.backend != SpeculativeBackend::Mtp) {
         if (mtp_batch_drafts_requested(spec)) {
             throw std::invalid_argument("--mtp-batch-drafts requires --spec mtp");

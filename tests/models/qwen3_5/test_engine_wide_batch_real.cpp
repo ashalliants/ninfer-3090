@@ -13,7 +13,7 @@
 // refused. Sixteen counting requests at once each follow their
 // own prompt and agree with the same request alone for their first tokens, which fails at once if
 // a row above eight read another row's data. Needs the real artifact (NINFER_TEST_ARTIFACT), a
-// mixture-of-experts Qwen3.5-family model such as Qwen3.6-35B-A3B.
+// mixture-of-experts Qwen3.5-family model such as Qwen3.6-35B-A3B (dense models are refused above eight).
 namespace {
 
 void require(bool condition, const std::string& message) {
