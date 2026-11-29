@@ -452,32 +452,41 @@ window from the MTP weights (`NINFER_SPEC=none` is refused rather than started w
 `ninfer-serve` on 127.0.0.1, MTP3, INT8 KV, `--prefill-cublas --prefill-chunk 2048 --gdn-state-fp16`,
 greedy, thinking off, 400-token answers, 200 W (2026-11-26):
 
-| Prompt | NVFP4 QAD | Q4/Q5 mix, MTP3 (2026-11-24) |
+| Prompt | NVFP4 QAD (2026-11-29) | Q4/Q5 mix, MTP3 (2026-11-24) |
 |---|---:|---:|
-| Code (ISO 8601 parser with tests) | 90.0 tok/s | 110 tok/s |
-| Story | 59.0 tok/s | 77 tok/s |
+| Code (ISO 8601 parser with tests) | 99.2 tok/s | 110 tok/s |
+| Story | 64.3 tok/s | 77 tok/s |
+
+The QAD column was 90.0 and 59.0 on 2026-11-26. The gain is the NVFP4 output head at the verify widths: at 3 to 8
+tokens it ran the A16 sliced-K kernel (4.6 ms a call against 0.9 ms at one token, 11% of an MTP3 run) and now takes
+the same int8-activation `dp4a` stream as one-token decode (`--verify-a8`, the default on `sm_70`). Plain decode is
+unchanged and bit-identical.
 
 **DFlash2 (artifact revision 2026-11-27).** The artifact now also carries the Q4/Q5 build's DFlash2
 drafter, copied byte for byte (`tools/artifact/add_component.py`; MTP output on the five prompts below
 is byte-identical to the first revision's). `NINFER_SPEC=dflash2 run-v100.sh qwen38-27b-qad` serves it
 as K=7 with n-gram copies. Same server settings as above (two lanes, INT8 KV, overlay vision), greedy,
-thinking off, 400-token answers, one request at a time, 2026-11-27, 200 W, ABBA, the two legs of each
-column within 1 tok/s; the Q4/Q5 column is one run of the same settings:
+thinking off, 400-token answers, one request at a time, 2026-11-29, 200 W, `NINFER_SM70_TENSOR_CORES=1` (as the
+router runs), A B B A against master `c043c2069`, the two legs of each column within 0.2 tok/s; the Q4/Q5 column is one
+run of the same settings on 2026-11-27:
 
 | Prompt | QAD, MTP3 | QAD, DFlash2 K=7 + n-gram | Q4/Q5 mix, DFlash2 K=7 + n-gram |
 |---|---:|---:|---:|
-| Code (ISO 8601 parser with tests) | 90.1-91.1 | **116.0-116.4** | 139.1 |
-| JSON list | 93.2-94.1 | **114.6-114.8** | 151.3 |
-| Explanation (TCP) | **66.5-67.1** | 63.6-63.7 | 84.3 |
-| Story | **58.5-59.0** | 49.1-49.3 | 63.4 |
-| French essay | **58.0-58.4** | 46.7-46.9 | 59.7 |
+| Code (ISO 8601 parser with tests) | 99.2 (master 89.7-90.4) | **123.6** (115.2) | 139.1 |
+| JSON list | 102.7-102.9 (92.9-93.6) | **121.8** (114.0) | 151.3 |
+| Explanation (TCP) | **76.8-77.0** (66.2-66.7) | 70.1 (63.2) | 84.3 |
+| Story | **64.3** (58.2-58.5) | 52.2 (48.6) | 63.4 |
+| French essay | **65.3-65.4** (57.7-58.0) | 47.2-47.3 (46.4) | 59.7 |
+
+Code, JSON and story give the same text as master in both modes; the explanation and the French essay differ, as the
+head at the verify width now rounds its activation to int8 the way one-token decode already did.
 
 The drafter was trained against the BF16 model, and on this checkpoint it drafts predictable text well
 and prose worse than on the Q4/Q5 mix, so MTP3 stays the default. DFlash2 leaves 2.29 GiB of VRAM free
 at startup against MTP3's 3.87. RTX 3090 NOT RUN.
 
 Single-request decode without speculation is within 4% (40.6 against 42.2, the table above); with
-MTP3 the gap widens to about 20% (the QAD accepted 287 drafts for its 400 code tokens; the Q4/Q5
+MTP3 the gap is about 10% (the QAD accepted 287 drafts for its 400 code tokens; the Q4/Q5
 mix's acceptance was not recorded in the same run). The Q4/Q5 column is from the router's comments
 for that build, on the same card and settings, not from this session's run.
 

@@ -328,6 +328,14 @@ alone runs 65-71). One lane's output is bit-identical. The changes also make a r
 depend less on whether a second lane is running: the two prompts matched their one-lane output for
 the first 42 and 123 of 256 tokens before, 243 and 256 after.
 
+**The NVFP4 QAD's head at the verify widths (2026-11-29).** `try_launch_nvfp4_stream` (the `dp4a` stream) was tried
+from the one-token GEMV and the 2-5 token SIMT launches, not from `launch_nvfp4_a16_sliced_k_mma`, so a shape whose
+3-8 token tier is sliced-K bypassed it. The QAD's output head is such a shape: an MTP3 verify ran it at 4.6 ms against
+0.9 ms at one token (nsys, 106 calls, 11% of the run). The sliced-K launcher now tries the stream first at up to eight
+tokens; under `--no-verify-a8`, and off `sm_70`, it returns false and nothing changes. Served MTP3 +10-15%, DFlash2
+K=7 +2-11% (docs/performance.md); `ninfer_linear_nvfp4_a16_test`, `ninfer_linear_add_nvfp4_test` and
+`ninfer_linear_swiglu_nvfp4_test` pass with and without `NINFER_STREAM_DP4A=1`.
+
 ### Decode: Qwen3.8-Flash-Next
 
 Same card at 250 W, Flash-Next IQ2_XS (`qwen4exp-iq2xs-mtp-vision.ninfer`), INT8 KV, 8K context,
