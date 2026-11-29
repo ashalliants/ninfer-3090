@@ -1911,6 +1911,16 @@ Exactness: each request's tokens and logits are bit-identical to its solo run.
     expert-major, T = 9 432 against 478, T = 12 591 against 603 and T = 16 804 against 753. BF16 there, and every
     format on other targets (the RTX 3090 is not measured), keep 64: V100 BF16 expert-major is faster from T = 8
     (966 against 1,011 us).
+    Tried and not kept (2026-11-29): the per-entry NVFP4 gate/up on the FP16 tensor cores (`mma.m8n8k4`, FP32
+    accumulation). A quadpair's eight lanes took eight rows at the same 64 inputs; B was each nibble's doubled e2m1
+    value times its half-scale (exact in FP16), and A rows 0 and 1 the activation's FP16 high part and remainder
+    (scaled by a power of two into [2^14, 2^15)), so one MMA formed both halves of every product. Accuracy held:
+    the op test's [3, 2304, 1152] bank at 2.4e-6 max scaled error (FP32 kernel 3.9e-7, the tensor-core prefill
+    8.5e-4). Speed did not: V100 plain decode 80.60 / 80.55 tok/s against 77.97 / 77.96 with it (12 chats, A B B A,
+    200 W). On Volta an `m8n8k4` with FP32 accumulation issues four HMMA steps for 32 useful products a quadpair,
+    and the FP16 decode plus the scale multiply cost what the FP32 kernel's decode and FMAs do, so the kernel did
+    more work, and it is bound by load latency rather than issue (61% DRAM, long-scoreboard stalls). The down
+    rows (18 blocks, 648 bytes) also break the one-row runs' 16-byte alignment. Not worth pursuing on `sm_70`.
   - From 64 entries (NVFP4 on `sm_70`: 96) the call runs expert-major. Block (g, s) takes row group g of the s-th distinct expert in order
     of first appearance, lists that expert's entries itself (no grouping launch), and stages up to 4 of them at a
     time. A tile computes exactly its entries, with the per-entry kernel's arithmetic for each.

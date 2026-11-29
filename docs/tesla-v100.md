@@ -41,7 +41,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | **Decode**, one stream, DSpark | **up to 120.7 tok/s** (maths prompt); 93.4-94.4 average over 12 chats |
 | **Decode**, plain | 80.6 tok/s at 8,192 (2026-11-28, 200 W; 80.1 before the cheaper NVFP4 decode); 48 tok/s at 100K context |
 | **Decode at 262,144** (200 W) | **112.5 tok/s** DSpark (99.4 before the 2026-11-28 drafter changes; 108.9 before candidate picks; 110.5 before MXFP8 experts), **79.8** plain (78.2 before), average over 12 chats (`--max-context 262144 --vision --kv-dtype int8`) |
-| **Decode**, DFlash2 drafter | **129.0 tok/s** at 262,144 (`--spec dflash2 --draft-model DIR`, vision, INT8 KV; 130.6 at 8,192), average over 12 chats; same output |
+| **Decode**, DFlash2 drafter | **129.0 tok/s** at 262,144 (`--spec dflash2 --draft-model DIR`, vision, INT8 KV; 130.6 at 8,192), average over 12 chats; same output. With the router's flags (adding the LoRA and graft, loaded but unused) 128.0 against DSpark's 112.2, and on Lapilli's prompts 102.3 / 92.7-93.1 / 179 (conversation / prose / structured) against 88-91 / 75.6-75.8 / 151 (2026-11-29, master `c043c2069`) |
 | **Decode**, `--max-concurrency 16` | **248.2 tok/s** aggregate (plain, 2026-11-28; 210.8 at 8, 17.2 tok/s per request at 16), each request's output the same as alone |
 | **Prefill** (200 W) | **2,727 tok/s** at 8K (131,072 context, `--prefill-chunk 8192`); 2,227 at 34K, 1,577 at 100K. At the default chunk 2048: 2,170 at 8K, 1,962 at 1K, 1,339 at 100K. At 262,144 with DSpark and vision (chunk 2048): 2,125 at 8K, 1,930 at 1K, 1,324 at 100K |
 | **Low-bit KV** (`--kv-dtype rk4v4`, opt-in, lossy) | plain decode **41.1 tok/s at 200K** (FP16 34.8), 53.2 at 100K (47.8); frees 5,952 MiB at 262,144; KLD 2.8x the FP32 floor (`int8`: 1.06x, 40.7 tok/s) |
@@ -640,6 +640,25 @@ builds. 1,187-1,194 of the 1,200 labels matched between any two
 runs, of one build or both: run-to-run variation from batch timing, the same size within a build as
 across builds. RTX 3090 NOT RUN.
 
+**Batch width against MTP (2026-11-29).** With MTP3 an eight-lane round verifies 32 columns, and the routed
+experts of 32 different tokens cover most of the bank, so total decode stops growing past two to four requests.
+Plain decode verifies one column a lane. `ninfer-serve`, the router's 35B flags with the drafting flags changed
+as shown, N different greedy chats of 256 tokens at once (prefill included), two runs each, total tok/s, master
+`c043c2069`, 200 W:
+
+| Requests at once | MTP3 (router) | MTP2 | MTP1 | no speculation |
+|---:|---:|---:|---:|---:|
+| 1 | **250-259** | 230-233 | 201-207 | 149-154 |
+| 2 | 318-322 | | | |
+| 4 | 315-344 | 321-337 | **391-412** | 348-361 |
+| 8 | 332-344 | 358-372 | 373-387 | **431-450** |
+
+The labelling shape (24 passages of about 1,800 tokens, a 200-token JSON label each, greedy, thinking off,
+8 at once): 78.2-78.3 requests a minute without speculation against 67.2-67.9 with MTP3 on the first pass,
+and 181.7 against 135.9-138.9 on a second pass whose prompts are cached. So a batch job runs faster with
+`--spec` left off (`NINFER_SPEC=none`), and one request at a time stays faster with MTP3. More than eight lanes
+would not help with MTP on: total throughput is already flat from four. RTX 3090 NOT RUN.
+
 ### Qwen3.8-Flash-Next
 
 **2026-11-27: requests that offer tools, or ask for JSON, now use MTP** (#501). Such a request's whole
@@ -809,6 +828,12 @@ Decode against context length, one request each, 256 tokens:
 | 148,129 | 77.9 tok/s | 27.3 | 99.3% |
 | 221,567 | 78.8 tok/s | 28.2 | 98.4% |
 
+
+**Two requests at once (2026-11-29).** Flash-Next takes up to two lanes. With the router's flags (MTP7, CPU
+verify of cache misses, 262,144 context) and `--max-concurrency 2`, two different greedy chats of 256 tokens
+at once came to 73.4-91.7 tok/s in total, against 100.5-101.8 for one alone (warm): two requests' routed
+experts miss the device expert cache more often than one's, and the misses go over the link. Keep one lane.
+RTX 3090 NOT RUN.
 ### Qwen3.8-Flash-Next, UD-IQ3_XXS
 
 `scripts/run-v100.sh qwen38-flash-next-iq3` serves Unsloth's 3-bit build (README, "Which Flash-Next

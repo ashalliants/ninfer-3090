@@ -1293,3 +1293,10 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    accuracy and bounded scratch.
 6. Calibrate `context_cost_defaults.cpp` for the card (`ninfer_context_cost_bench`); until then the
    generic transfer and prefill costs apply.
+7. An MTP draft window chosen by batch width (Qwen3.6-35B-A3B, 2026-11-29 measurements in
+   [tesla-v100.md](../tesla-v100.md#qwen36-35b-a3b)): three drafts at one lane, one at four, none at eight
+   would take each width's best (250-259, 391-412 and 431-450 tok/s in total). The MTP round's frame is laid out
+   for the one configured window (`current_drafts` at `row * draft_window`, the verify and alignment tensors
+   [width, batch]), so a narrower round needs that frame viewed at its own width, a second captured family per
+   window (as DFlash2's `--adaptive-draft-tokens` does), and a no-draft round that still appends each accepted
+   token to the MTP head's cache so the next wide round drafts from a complete history.
