@@ -984,6 +984,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tool_choice(body, output);
     parse_parallel_tool_calls(body, output.generation);
     parse_messages(body, output);
+    apply_append_system_prompt(body, output.generation.messages);
     parse_stop(body, output.generation);
     parse_sampling(body, output.generation);
     parse_stream_options(body, output);
