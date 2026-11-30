@@ -1948,6 +1948,191 @@ void test_mxfp8_experts(int h, int inter, int experts, const char* label) {
     std::printf("%-44s MXFP8 == BF16 bit for bit (T 1, 2, 9, 32; per entry, expert-major, tensor cores, row exponents, row kernels)\n", label);
 }
 
+// An MXFP8 bank (MXFP8-valued BF16 encoded, as test_mxfp8_experts) with a LoRA (SituExpertLora), on the direct route
+// (gate_up_mx_kernel / down_mx_kernel: T 1, and T 2 at 16 entries) and expert-major (gate_up_narrow_bf16_kernel and
+// down_narrow_bf16_kernel over MxBankArgs: T 9, 72 entries). Three LoRAs: gate and up only (their terms before the
+// softcaps), down only (its term on each entry's output before the combine), and all three; between them each matrix
+// takes A and B shared and per expert. Each call against the FP64 oracle, with the combining weights and without
+// (each entry's output, which already holds its down term); the terms move the output; every column of the T 9 call
+// equals its own T 1 call bit for bit; and the MXFP8 bank gives the bits of the same LoRA on the BF16 bank.
+void test_mxfp8_experts_lora(int h, int inter, int experts, const char* label) {
+    const int k = 8;
+    const std::vector<std::uint16_t> gu_host = mxfp8_valued_bf16(static_cast<std::size_t>(experts) * 2 * inter, h),
+                                     dn_host = mxfp8_valued_bf16(static_cast<std::size_t>(experts) * h, inter);
+    ninfer::DeviceBuffer gu(gu_host.size() * 2), dn(dn_host.size() * 2);
+    gu.copy_from_host(gu_host.data(), gu.bytes);
+    dn.copy_from_host(dn_host.data(), dn.bytes);
+    ninfer::DeviceBuffer gu_codes(gu_host.size()), gu_scales(gu_host.size() / 32), dn_codes(dn_host.size()), dn_scales(dn_host.size() / 32);
+    ninfer::DeviceBuffer count(8);
+    count.fill(0);
+    auto* inexact = static_cast<unsigned long long*>(count.p);
+    ninfer::ops::mxfp8_encode_bf16_rows(gu.p, std::int64_t(experts) * 2 * inter, h, static_cast<std::uint8_t*>(gu_codes.p),
+                                        static_cast<std::uint8_t*>(gu_scales.p), inexact, nullptr);
+    ninfer::ops::mxfp8_encode_bf16_rows(dn.p, std::int64_t(experts) * h, inter, static_cast<std::uint8_t*>(dn_codes.p),
+                                        static_cast<std::uint8_t*>(dn_scales.p), inexact, nullptr);
+    check(cudaDeviceSynchronize() == cudaSuccess && t::from_device<unsigned long long>(count, 1)[0] == 0,
+          std::string(label) + ": the bank's MXFP8 encoding is not exact");
+    ninfer::ops::SituExpertBank bf16;
+    bf16.format = ninfer::QType::BF16, bf16.experts = experts, bf16.hidden = h, bf16.intermediate = inter;
+    bf16.gate_up = gu.p, bf16.down = dn.p;
+    ninfer::ops::SituExpertBank mx = bf16;
+    mx.gate_up = nullptr, mx.down = nullptr;
+    mx.mx_gate_up = static_cast<const std::uint8_t*>(gu_codes.p), mx.mx_gate_up_scales = static_cast<const std::uint8_t*>(gu_scales.p);
+    mx.mx_down = static_cast<const std::uint8_t*>(dn_codes.p), mx.mx_down_scales = static_cast<const std::uint8_t*>(dn_scales.p);
+    check(mx.mxfp8(), std::string(label) + ": the bank is not MXFP8");
+    const auto word = [](std::uint16_t w) { return static_cast<double>(t::bf16_to_f32(w)); };
+
+    // The LoRA's matrices on the host (BF16 values, as doubles) and the device. A [n_A, r, in], B [n_B, out, r].
+    struct Matrix {
+        std::vector<float> a, b;
+        bool a_experts = false, b_experts = false;
+        ninfer::DeviceBuffer da, db;
+    };
+    const auto bf = [](std::vector<float> v) {
+        for (auto& x : v) { x = t::bf16_to_f32(t::f32_to_bf16(x)); }
+        return v;
+    };
+    const auto matrix = [&](int r, int in, int out, bool a_experts, bool b_experts) {
+        Matrix m;
+        m.a_experts = a_experts, m.b_experts = b_experts;
+        m.a  = bf(randoms(std::size_t(a_experts ? experts : 1) * r * in, -1.0F, 1.0F));
+        m.b  = bf(randoms(std::size_t(b_experts ? experts : 1) * out * r, -1.0F, 1.0F));
+        m.da = t::to_device_bf16(m.a), m.db = t::to_device_bf16(m.b);
+        return m;
+    };
+    struct Case {
+        const char* what;
+        int rank;
+        bool gate, up, down;
+        bool flags[3][2]; // gate, up, down: A and B per expert
+    };
+    const Case cases[] = {
+        {"gate and up only", 16, true, true, false, {{true, false}, {false, true}, {false, false}}},
+        {"down only", 5, false, false, true, {{false, false}, {false, false}, {false, true}}},
+        {"gate, up and down", 16, true, true, true, {{false, true}, {true, true}, {true, false}}},
+    };
+    const float ls = 0.5F;
+    for (const Case& cs : cases) {
+        const int r = cs.rank;
+        const std::string name = std::string(label) + " LoRA (" + cs.what + ", r " + std::to_string(r) + ")";
+        Matrix g, u, d;
+        if (cs.gate) { g = matrix(r, h, inter, cs.flags[0][0], cs.flags[0][1]); }
+        if (cs.up) { u = matrix(r, h, inter, cs.flags[1][0], cs.flags[1][1]); }
+        if (cs.down) { d = matrix(r, inter, h, cs.flags[2][0], cs.flags[2][1]); }
+        ninfer::ops::SituExpertLora el;
+        el.rank = r, el.scale = ls;
+        const auto bind = [](const Matrix& m, ninfer::ops::SituLoraMatrix& s) {
+            if (m.a.empty()) { return; }
+            s = {m.da.p, m.db.p, m.a_experts, m.b_experts};
+        };
+        bind(g, el.gate), bind(u, el.up), bind(d, el.down);
+        // FP64: entry (expert e, input column zc) with and without the LoRA.
+        const auto oracle = [&](int e, const float* zc, Vec& with, Vec& without) {
+            const auto low = [&](const Matrix& m, const auto& x, int in) {
+                Vec v(static_cast<std::size_t>(r), 0.0);
+                if (m.a.empty()) { return v; }
+                const std::size_t base = std::size_t(m.a_experts ? e : 0) * r * in;
+                for (int j = 0; j < r; ++j)
+                    for (int c = 0; c < in; ++c) { v[j] += double(m.a[base + std::size_t(j) * in + c]) * x[c]; }
+                return v;
+            };
+            const auto row_term = [&](const Matrix& m, const Vec& v, int out, int row) {
+                if (m.a.empty()) { return 0.0; }
+                double s = 0;
+                const std::size_t base = std::size_t(m.b_experts ? e : 0) * out * r;
+                for (int j = 0; j < r; ++j) { s += double(m.b[base + std::size_t(row) * r + j]) * v[j]; }
+                return double(ls) * s;
+            };
+            const Vec gl = low(g, zc, h), ul = low(u, zc, h);
+            Vec a(inter), a0(inter);
+            for (int row = 0; row < inter; ++row) {
+                double gv = 0, uv = 0;
+                const std::uint16_t* gr = gu_host.data() + (std::size_t(e) * 2 * inter + row) * h;
+                const std::uint16_t* ur = gu_host.data() + (std::size_t(e) * 2 * inter + inter + row) * h;
+                for (int c = 0; c < h; ++c) { gv += word(gr[c]) * zc[c], uv += word(ur[c]) * zc[c]; }
+                a0[row] = ref::situ(gv, uv, 4.0, 25.0);
+                a[row]  = ref::situ(gv + row_term(g, gl, inter, row), uv + row_term(u, ul, inter, row), 4.0, 25.0);
+            }
+            const Vec dl = low(d, a, inter);
+            with.assign(h, 0.0), without.assign(h, 0.0);
+            for (int c = 0; c < h; ++c) {
+                const std::uint16_t* dr = dn_host.data() + (std::size_t(e) * h + c) * inter;
+                double y = 0, y0 = 0;
+                for (int row = 0; row < inter; ++row) { y += word(dr[row]) * a[row], y0 += word(dr[row]) * a0[row]; }
+                with[c] = y + row_term(d, dl, h, c), without[c] = y0;
+            }
+        };
+        std::vector<float> wide_got; // the T 9 call, for the T 1 comparison
+        std::vector<int> wide_ids;
+        std::vector<float> wide_z, wide_w;
+        for (const int cols : {1, 2, 9}) { // direct (8, 16 entries), expert-major (72)
+            const char* route = cols < 9 ? "direct" : "expert-major";
+            std::vector<int> ids(static_cast<std::size_t>(k) * cols);
+            for (int c = 0; c < cols; ++c)
+                for (int j = 0; j < k; ++j) { ids[c * k + j] = (c * 5 + j * 3) % experts; }
+            const auto z = randoms(static_cast<std::size_t>(h) * cols), w = randoms(static_cast<std::size_t>(k) * cols, 0.1F, 1.0F);
+            Vec want(static_cast<std::size_t>(h) * cols, 0.0), base(want.size(), 0.0), each(static_cast<std::size_t>(h) * k * cols);
+            Vec with, without;
+            for (int c = 0; c < cols; ++c)
+                for (int j = 0; j < k; ++j) {
+                    oracle(ids[c * k + j], z.data() + std::size_t(c) * h, with, without);
+                    for (int x = 0; x < h; ++x) {
+                        want[std::size_t(c) * h + x] += w[c * k + j] * with[x];
+                        base[std::size_t(c) * h + x] += w[c * k + j] * without[x];
+                        each[(std::size_t(c) * k + j) * h + x] = with[x];
+                    }
+                }
+            Buf dz(z), dw(w), out(static_cast<std::size_t>(h) * cols), entries(static_cast<std::size_t>(h) * k * cols);
+            ninfer::DeviceBuffer did = t::to_device_i32(ids);
+            const Tensor tid(did.p, DType::I32, {k, cols}), tw = dw.tensor({k, cols});
+            Tensor tout = out.tensor({h, cols}), tent = entries.tensor({h, k * cols});
+            ninfer::DeviceArena arena(ninfer::ops::moe_situ_experts_workspace_bytes(mx, std::int64_t(k) * cols, &el) + 4096);
+            ninfer::ops::moe_situ_experts(mx, dz.tensor({h, cols}), tid, &tw, 4.0F, 25.0F, arena, tout, nullptr, &el);
+            const auto got = out.get(static_cast<std::size_t>(h) * cols);
+            ninfer::ops::moe_situ_experts(mx, dz.tensor({h, cols}), tid, nullptr, 4.0F, 25.0F, arena, tent, nullptr, &el);
+            const auto got_each = entries.get(static_cast<std::size_t>(h) * k * cols);
+            // The same LoRA on the BF16 bank (the MXFP8 bank's values): the same bits.
+            ninfer::DeviceArena barena(ninfer::ops::moe_situ_experts_workspace_bytes(bf16, std::int64_t(k) * cols, &el) + 4096);
+            ninfer::ops::moe_situ_experts(bf16, dz.tensor({h, cols}), tid, &tw, 4.0F, 25.0F, barena, tout, nullptr, &el);
+            const auto got_bf16 = out.get(static_cast<std::size_t>(h) * cols);
+            check(cudaDeviceSynchronize() == cudaSuccess, name + ": launch");
+            const auto scaled_compare = [&](const std::string& what, const std::vector<float>& g_, const Vec& want_) {
+                double s = 0;
+                for (const double x : want_) { s = std::max(s, std::fabs(x)); }
+                Vec ws(want_.size());
+                std::vector<float> gs(g_.size());
+                for (std::size_t i = 0; i < want_.size(); ++i) { ws[i] = want_[i] / s, gs[i] = static_cast<float>(g_[i] / s); }
+                compare(what, gs, ws, 1e-5);
+                return s;
+            };
+            const std::string at = name + " T " + std::to_string(cols) + " " + route;
+            const double s = scaled_compare(at, got, want);
+            scaled_compare(at + " unweighted", got_each, each);
+            double moved = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) { moved = std::max(moved, std::fabs(want[i] - base[i])); }
+            std::printf("%-44s the terms move the output by %.3f of its scale\n", at.c_str(), moved / s);
+            check(moved / s > 1e-2, at + ": the LoRA's terms do not move the output");
+            check(std::memcmp(got.data(), got_bf16.data(), got.size() * 4) == 0, at + ": MXFP8 differs from BF16 with the LoRA");
+            if (cols == 9) { wide_got = got, wide_ids = ids, wide_z = z, wide_w = w; }
+        }
+        // Every column of the expert-major call is its own T 1 (direct) call, bit for bit.
+        bool same = true;
+        for (int c = 0; c < 9; ++c) {
+            Buf dz(std::vector<float>(wide_z.begin() + std::ptrdiff_t(c) * h, wide_z.begin() + std::ptrdiff_t(c + 1) * h)),
+                dw(std::vector<float>(wide_w.begin() + std::ptrdiff_t(c) * k, wide_w.begin() + std::ptrdiff_t(c + 1) * k)), one(static_cast<std::size_t>(h));
+            ninfer::DeviceBuffer did = t::to_device_i32(std::vector<int>(wide_ids.begin() + std::ptrdiff_t(c) * k, wide_ids.begin() + std::ptrdiff_t(c + 1) * k));
+            const Tensor tw = dw.tensor({k, 1});
+            Tensor to = one.tensor({h, 1});
+            ninfer::DeviceArena arena(ninfer::ops::moe_situ_experts_workspace_bytes(mx, k, &el) + 4096);
+            ninfer::ops::moe_situ_experts(mx, dz.tensor({h, 1}), Tensor(did.p, DType::I32, {k, 1}), &tw, 4.0F, 25.0F, arena, to, nullptr, &el);
+            const auto col = one.get(static_cast<std::size_t>(h));
+            same = same && std::memcmp(col.data(), wide_got.data() + std::size_t(c) * h, std::size_t(h) * 4) == 0;
+        }
+        check(same, name + ": a column of the T 9 expert-major call differs from its own T 1 call");
+        std::printf("%-44s T 9 expert-major columns == their T 1 direct calls, bit for bit\n", name.c_str());
+    }
+}
+
 // NINFER_INKLING2_OP_BENCH=1: decode-shaped timing (T = 1, top 8 of 32 resident experts at the model's shape, each
 // call a different 8 so nothing stays in L2), printed as microseconds and effective weight bandwidth. Not a criterion.
 void bench_experts(bool nvfp4, int width = 1, const std::vector<int>& sweep_widths = {}) {
@@ -2416,6 +2601,8 @@ int main() {
         }
         // Last: it draws from the shared random sequence, which the tests above must see unchanged.
         test_blas_routes();
+        // After it, for the same reason: the MXFP8 bank with a LoRA, direct and expert-major.
+        test_mxfp8_experts_lora(2304, 1152, 16, "moe_situ_experts MXFP8 [16, 2304, 1152]");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
