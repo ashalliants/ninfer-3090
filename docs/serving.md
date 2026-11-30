@@ -156,7 +156,7 @@ different from the Qwen3.5 models:
   With `--max-concurrency` above 1 requests decode without DSpark. Inkling-2 takes `--max-concurrency` up to 16
   (248.2 tok/s aggregate at 16 on a V100, 210.8 at 8), and so does Qwen3.6-35B-A3B (mixture-of-experts Qwen3.5-family
   models) when rounds above eight requests draft nothing (no `--spec`, or `--spec mtp` with `--mtp-batch-drafts` ending in 0, the default for
-  Qwen3.6-35B-A3B on a Tesla V100: [measurements](tesla-v100.md#qwen36-35b-a3b)); other models up to 8.
+  Qwen3.6-35B-A3B on a Tesla V100: [measurements](tesla-v100.md#qwen36-35b-a3b)); a quantised KV cache (`--kv-dtype int8`) is required above 8 (the BF16 cache takes up to 8); other models up to 8.
 - **DFlash2 drafter** (Inkling-2, `--spec dflash2 --draft-model DIR`): Inco's DFlash2 drafter, read from its
   Hugging Face release directory (`incoai/Inkling-2-Mini-DFlash2`), drafts in DSpark's place with the same options
   and defaults; output unchanged token for token. See [cli.md](cli.md#speculative-decoding).
@@ -2842,7 +2842,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
 | `--fit-context MIN` | treat `--max-context` as a ceiling: start at the largest context (multiple of 1,024, KV pool equal to it) that fits free GPU memory less 256 MiB (`--vram-headroom-mib N` changes the 256), never below `MIN`; requires `--kv-capacity` unset or equal to `--max-context` | off |
-| `--max-concurrency N` | resident execution lanes; valid range `1..8` | `1` |
+| `--max-concurrency N` | resident execution lanes; valid range `1..8`, up to `16` on Inkling-2 and on Qwen3.6-35B-A3B with a quantised KV cache and no drafting above eight requests | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--admission-fit-check` | queue a fresh request whose whole prompt cannot fit in the KV pool beside the resident requests (counting the part of their own prompts they have not reached yet; their future output is not counted), instead of starting it, pausing it when the pool fills and recomputing its history; always admits when nothing is resident (counted by `ninfer_admission_fit_deferrals_total`) | off |
 | `--admission-affinity` | when a lane is free, let a waiting request whose prompt resumes a prefix already held on the GPU (a cached checkpoint it may take over, or one its own session left, with no copy from Host memory) start ahead of older waiters (counted by `ninfer_admission_overtakes_total`); each waiter can be passed this way at most four times, separately from the ordinary bypass allowance. Only the eight waiters behind the head are considered. Qwen3.5 and Flash-Next; no effect with `--no-prefix-reuse`. Not run on a GPU yet | off |
@@ -3156,7 +3156,7 @@ raw counters and seconds over rounded stderr rates.
 
 ## Execution behavior
 
-The server owns one resident Engine with `1..8` execution lanes fixed at startup. At each decode
+The server owns one resident Engine with `1..8` execution lanes (up to 16 for Inkling-2 and Qwen3.6-35B-A3B, whose rounds above eight requests decode plain; startup refuses a dense model, a BF16 KV cache or drafting there) fixed at startup. At each decode
 boundary, eligible decode-ready requests form one compact batch, processed by one model traversal
 and, when graphs are enabled, one exact-batch CUDA Graph replay. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
