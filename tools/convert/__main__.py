@@ -44,6 +44,10 @@ class SourceInputs(Mapping):
             self._sources[name] = self._stack.enter_context(opener(self._paths[name]))
         return self._sources[name]
 
+    def __contains__(self, name):
+        # Mapping's default would open the source (and raise when it was not given).
+        return name in self._sources or name in self._paths
+
     def __iter__(self):
         return iter(dict.fromkeys((*self._sources, *self._paths)))
 

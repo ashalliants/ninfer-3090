@@ -195,3 +195,15 @@ def test_mtp_block_lists_the_released_head():
     assert names["blk.64.nextn.eh_proj.weight"] == ((ternary.HIDDEN, 2 * ternary.HIDDEN), "Q4_0")
     full = ternary.expected_tensors(mtp=True)
     assert set(names) <= set(full) and len(full) == len(ternary.expected_tensors()) + 15
+
+
+def test_source_membership_does_not_open_or_require_the_source(tmp_path):
+    from contextlib import ExitStack
+
+    from tools.convert.__main__ import SourceInputs
+
+    with ExitStack() as stack:
+        sources = SourceInputs(object(), {"dflash2": tmp_path / "absent"}, stack)
+        assert "mtp" not in sources
+        assert "dflash2" in sources and "base" in sources
+        assert sources._sources.keys() == {"base"}
