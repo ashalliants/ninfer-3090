@@ -3328,6 +3328,13 @@ class GrammarFSMHasherImpl {
   static constexpr int16_t kSimpleCycleFlag = -0x400;
   static constexpr int16_t kUnKnownFlag = -0x500;
   static constexpr int16_t kLazyFlag = -0x600;
+  static constexpr int16_t kStronglyConnectedFlag = -0x700;
+
+  /*!
+   * \brief The largest group of mutually recursive fsms that HashStronglyConnected hashes. Its
+   * cost is quadratic in the group size; a larger group stays unhashed, as before.
+   */
+  static constexpr int32_t kMaxStronglyConnectedSize = 64;
 
  private:
   Grammar* grammar_;
@@ -3361,6 +3368,13 @@ class GrammarFSMHasherImpl {
    * \brief Hash the fsms in the simple cycle.
    */
   void HashSimpleCycle(const std::vector<int32_t>& simple_cycle);
+
+  /*!
+   * \brief Hash one group of mutually recursive fsms that only reference each other and hashed
+   * fsms (a sink of the remaining reference graph), when no simple cycle is left. Returns false
+   * if there is no such group within kMaxStronglyConnectedSize.
+   */
+  bool HashStronglyConnected();
 
   /*!
    * \brief Check if a fsm is ready to be hashed: it is not hashed yet, and it references no
@@ -3458,6 +3472,119 @@ void GrammarFSMHasherImpl::HashSimpleCycle(const std::vector<int32_t>& simple_cy
   }
 }
 
+bool GrammarFSMHasherImpl::HashStronglyConnected() {
+  // Tarjan's algorithm over the fsms not hashed yet. The reference lists only hold unhashed
+  // referees: hashed ones are removed by RemoveHashedFsmFromRefGraph.
+  const int32_t num_rules = static_cast<int32_t>(ref_graph_from_referrer_to_referee_.size());
+  std::vector<int32_t> index(num_rules, -1);
+  std::vector<int32_t> low_link(num_rules, 0);
+  std::vector<bool> on_stack(num_rules, false);
+  std::vector<int32_t> scc_stack;
+  std::vector<int32_t> component_of(num_rules, -1);
+  std::vector<std::vector<int32_t>> components;
+  int32_t next_index = 0;
+  for (int32_t root = 0; root < num_rules; ++root) {
+    if (visited_[root] || index[root] != -1) {
+      continue;
+    }
+    // Each frame is (fsm, position in its referee list).
+    std::vector<std::pair<int32_t, size_t>> call_stack{{root, 0}};
+    index[root] = low_link[root] = next_index++;
+    scc_stack.push_back(root);
+    on_stack[root] = true;
+    while (!call_stack.empty()) {
+      auto& [node, position] = call_stack.back();
+      const auto& referees = ref_graph_from_referrer_to_referee_[node];
+      if (position < referees.size()) {
+        const int32_t next = referees[position++];
+        if (visited_[next]) {
+          continue;
+        }
+        if (index[next] == -1) {
+          index[next] = low_link[next] = next_index++;
+          scc_stack.push_back(next);
+          on_stack[next] = true;
+          call_stack.emplace_back(next, 0);
+        } else if (on_stack[next]) {
+          low_link[node] = std::min(low_link[node], index[next]);
+        }
+        continue;
+      }
+      const int32_t finished = node;
+      call_stack.pop_back();
+      if (!call_stack.empty()) {
+        const int32_t parent = call_stack.back().first;
+        low_link[parent] = std::min(low_link[parent], low_link[finished]);
+      }
+      if (low_link[finished] == index[finished]) {
+        components.emplace_back();
+        int32_t member;
+        do {
+          member = scc_stack.back();
+          scc_stack.pop_back();
+          on_stack[member] = false;
+          component_of[member] = static_cast<int32_t>(components.size()) - 1;
+          components.back().push_back(member);
+        } while (member != finished);
+      }
+    }
+  }
+
+  for (int32_t component_id = 0; component_id < static_cast<int32_t>(components.size());
+       ++component_id) {
+    auto& members = components[component_id];
+    const int32_t size = static_cast<int32_t>(members.size());
+    if (size < 2 || size > kMaxStronglyConnectedSize) {
+      continue;
+    }
+    // Only a sink: every referee is hashed already or in this group.
+    bool is_sink = true;
+    for (int32_t member : members) {
+      for (int32_t referee : ref_graph_from_referrer_to_referee_[member]) {
+        if (visited_[referee] || component_of[referee] != component_id) {
+          is_sink = false;
+          break;
+        }
+      }
+      if (!is_sink) {
+        break;
+      }
+    }
+    if (!is_sink) {
+      continue;
+    }
+
+    // Color refinement. Every member starts with the same hash; each round hashes each fsm with
+    // the previous round's hashes of the members it references. An equal hash after N - 1 rounds
+    // over N fsms means equal behaviour for every number of rounds (the partition is stable), and
+    // two groups of `size` fsms are N = 2 * size fsms together, so 2 * size rounds suffice to make
+    // an equal hash mean the same language across grammars, as for any other hashed fsm. The size
+    // is part of the hash, so groups of different sizes never share a hash.
+    std::sort(members.begin(), members.end());
+    std::vector<uint64_t> hashes(size, HashCombineMixed(kStronglyConnectedFlag, size));
+    for (int32_t round = 0; round < 2 * size; ++round) {
+      for (int32_t i = 0; i < size; ++i) {
+        grammar_->ImplPtr()->per_rule_fsm_hashes[members[i]] = hashes[i];
+      }
+      std::vector<uint64_t> next_hashes(size);
+      for (int32_t i = 0; i < size; ++i) {
+        next_hashes[i] = HashFsm(members[i]).value();
+      }
+      hashes = std::move(next_hashes);
+    }
+    for (int32_t i = 0; i < size; ++i) {
+      visited_[members[i]] = true;
+      grammar_->ImplPtr()->per_rule_fsm_hashes[members[i]] =
+          HashCombineMixed(hashes[i], kStronglyConnectedFlag, size);
+    }
+    for (int32_t member : members) {
+      RemoveHashedFsmFromRefGraph(member);
+    }
+    return true;
+  }
+  return false;
+}
+
 void GrammarFSMHasherImpl::RemoveHashedFsmFromRefGraph(int32_t fsm_index) {
   for (const auto& referer : ref_graph_from_referee_to_referrer_[fsm_index]) {
     auto& referees = ref_graph_from_referrer_to_referee_[referer];
@@ -3531,7 +3658,7 @@ void GrammarFSMHasherImpl::Apply(Grammar* grammar) {
   while (true) {
     if (ready_queue_.empty()) {
       // Try to find a simple cycle. We must ensure there are not self-recursion cycles.
-      if (!FindSimpleCycle()) {
+      if (!FindSimpleCycle() && !HashStronglyConnected()) {
         break;
       }
       continue;

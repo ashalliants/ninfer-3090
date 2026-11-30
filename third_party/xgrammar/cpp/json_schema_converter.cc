@@ -3743,6 +3743,13 @@ int32_t XMLToolCallingConverter::GenerateString(
         return AddSubGrammar(
             StringConstraints(patterns, spec.min_length, spec.max_length, excluded, false));
       }
+      // A free-form argument is exactly the shared kXMLString rule (AddBasicRules builds it from
+      // the same excludes_ plus "\n</parameter>"; excludes_ is fixed after construction). One rule
+      // per property made the compiler build the same token masks once per string parameter,
+      // ~0.87 s each for Qwen's vocabulary (NInfer-3090 #538).
+      if (!spec.pattern && spec.min_length == 0 && spec.max_length == -1) {
+        return RuleRef(kXMLString);
+      }
       std::string regex = spec.pattern ? SchemaStringPattern(*spec.pattern)
           : R"([^\uD800-\uDFFF])" + std::string("{") + std::to_string(spec.min_length) + "," +
               (spec.max_length < 0 ? "" : std::to_string(spec.max_length)) + "}";
