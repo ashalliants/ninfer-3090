@@ -61,6 +61,15 @@ ninfer_add_test(ninfer_qwen3_5_native_transactions_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_native_transactions.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
+# The pause path's Host accounting on a real Program with MTP's second KV pool (#427):
+# pause_host_bytes per pool, pause_snapshot_fits and the real pause agree on shaped Host arenas
+# (mixed page strides, image and pages contending for one run, the snapshot reserve) and with shared
+# pages; each saved snapshot restores to the unpaused request's token. Argument `dflash` (an
+# artifact with a DFlash drafter, e.g. Qwen3.6-35B-A3B) adds masked-draft normalization.
+ninfer_add_test(ninfer_qwen3_5_pause_fit_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pause_fit_real.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
+
 ninfer_add_test(ninfer_qwen3_5_prefix_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_prefix_real.cpp"
   LIBRARIES ninfer_engine)
@@ -272,6 +281,7 @@ ninfer_add_test(ninfer_qwen3_5_scout_a4_kept_overlap_real_test
 set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_loading_real_test
   ninfer_qwen3_5_native_transactions_test
+  ninfer_qwen3_5_pause_fit_real_test
   ninfer_qwen3_5_prefix_real_test
   ninfer_qwen3_5_agent_continuation_real_test
   ninfer_qwen3_5_lossy_prefill_real_test
