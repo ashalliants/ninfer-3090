@@ -376,9 +376,10 @@ public:
     // Restores `paused` (its snapshot) on `lane`, finishes the prompt and requires the Begin token
     // the request has without a pause: the snapshot round-tripped the KV and the State.
     void restore_matches(const std::vector<TokenId>& ids, qwen::ResumeState& paused,
-                         std::uint32_t lane, TokenId expected, std::string_view label) {
+                         std::uint32_t lane, TokenId expected, std::string_view label,
+                         bool history = false) {
         require(paused.has_snapshot(), std::string(label) + ": nothing to restore");
-        auto base           = request(ids);
+        auto base           = request(ids, history);
         const auto resumed  = bind(base, lane, std::nullopt, &paused);
         const auto token    = finish_prefill(resumed);
         require(token == expected,
@@ -506,18 +507,35 @@ public:
     //    with the sibling active only the pages past the shared prefix count, in both pools (a
     //    pool's shared pages are the whole pages below its own frontier of the source: MTP's draft
     //    KV stops one token short, so its partial tail page is a private copy); once the sibling is
-    //    gone the whole prefix counts again. Each is checked against a real pause.
+    //    gone the whole prefix counts again. Each is checked against a real pause, and the
+    //    snapshot (whose Host copy leaves the shared pages on the Device) is restored and must
+    //    sample the Begin token of a reader of the same source that was never paused; with the
+    //    sibling active, the sibling must sample it too after the pause.
     void shared_pages_not_missing() {
         const auto prompt  = make_ids(3 * kChunk, 7);
         const std::vector<TokenId> prefix(prompt.begin(), prompt.begin() + kChunk);
-        for (const bool sibling_leaves : {false, true}) {
-            const auto label = sibling_leaves ? "the reader alone" : "a reader with a sibling";
-            auto seed_base   = request(prefix, true);
-            const auto seed  = bind(seed_base, 0);
+        const auto seed_source = [&] {
+            auto seed_base      = request(prefix, true);
+            const auto seed     = bind(seed_base, 0);
             (void)finish_prefill(seed, true);
             const auto finished = program_.finish(seed);
             require(finished.checkpoint.has_value(), "the shared prefix was not retained");
-            const auto source = *finished.checkpoint;
+            return *finished.checkpoint;
+        };
+        // The oracle: an unpaused reader of the same source, through the same reuse route.
+        TokenId reference = 0;
+        {
+            const auto source = seed_source();
+            auto extension    = request(prompt, true);
+            const auto reader = bind(extension, 0, source);
+            reference         = finish_prefill(reader);
+            abort(reader);
+            require(program_.release_checkpoint(source), "the reference prefix did not release");
+            expect_empty("the shared-prefix reference leaked resources");
+        }
+        for (const bool sibling_leaves : {false, true}) {
+            const auto label = sibling_leaves ? "the reader alone" : "a reader with a sibling";
+            const auto source = seed_source();
             const auto& record = program_.checkpoint(source);
             require(record.frontier == kChunk, "fixture: the shared prefix is not one chunk");
             const std::size_t text_shared = record.frontier / static_cast<std::uint32_t>(kPagedKVPageSize);
@@ -546,7 +564,13 @@ public:
             require(program_.pause_snapshot_fits(second),
                     std::string(label) + ": the pause did not fit an empty arena");
             auto paused = pause_takes_exactly(second, need, label);
-            require(program_.revoke_snapshot(paused), "the snapshot could not be revoked");
+            if (!sibling_leaves) {
+                // The pause left the shared pages to the sibling; it must still read them intact.
+                require(finish_prefill(first) == reference,
+                        std::string(label) + ": the sibling sampled a different Begin token after "
+                                             "the pause");
+            }
+            restore_matches(prompt, paused, 1, reference, label, true);
             if (!sibling_leaves) { abort(first); }
             require(program_.release_checkpoint(source), "the shared prefix could not be released");
             expect_empty(std::string(label) + ": the shared-prefix fixture leaked resources");
