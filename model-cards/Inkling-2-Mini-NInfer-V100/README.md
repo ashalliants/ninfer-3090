@@ -141,11 +141,12 @@ calls (`parallel_tool_calls` honoured), reasoning and thinking budgets, stop str
   and the result reports `reused_prompt_tokens`. A chat's second turn at 8K answers in 1.03 s instead of 3.93 s
   (200 W, the default chunk 2048; snapshots sit at multiples of the prefill chunk, so `--prefill-chunk 8192`
   reuses nothing below 8,192 tokens).
-- **Opt-in uncensoring adapters:** `--lora NAME=DIR` loads the
-  [OpenUncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored) LoRA and `--graft NAME=FILE`
-  the [satellitedown](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine) per-visit ablation.
-  Only a request that names one (`"lora"` or `"graft"`) runs with it. Any other request, and any server that
-  loads none, runs the base model unchanged.
+- **Opt-in adapters:** `--lora NAME=DIR` loads a PEFT LoRA on any linear module (attention, routed experts, head),
+  such as the [OpenUncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored) uncensoring LoRA or
+  [ccore's 3D Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder) (Three.js scenes; its `adapter/` folder),
+  and `--graft NAME=FILE` the [satellitedown](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
+  per-visit ablation. Only a request that names one (`"lora"` or `"graft"`) runs with it. Any other request, and any
+  server that loads none, runs the base model unchanged.
 - **Numerics:** the KV cache is FP16 and prompts of 64 or more tokens prefill on the FP16 tensor cores with FP32
   accumulation, by default. `--kv-dtype fp32` runs the exact FP32 program and prefill instead (slower; see
   [Accuracy](#accuracy)).

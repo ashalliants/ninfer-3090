@@ -639,7 +639,7 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   an artifact converted with `--mmproj`.
 - Refused requests:
   - continuing a final assistant message;
-  - grafts and LoRA adapters other than the two opt-in forms of [Adapters](#adapters-opt-in-uncensoring)
+  - grafts and LoRA adapters other than the two opt-in forms of [Adapters](#adapters-opt-in)
     (a `'+'` combination of grafts too);
   - video;
   - `tool_choice` required or named;
@@ -777,9 +777,9 @@ close, a schema, `restrict()`) and `ninfer_inkling2_engine_constraints_test` (re
 object sampled under a thinking budget, choice; unconstrained requests unchanged around them; batched and DSpark
 give the solo and plain tokens; a custom stop is refused).
 
-## Adapters (opt-in uncensoring)
+## Adapters (opt-in)
 
-Two published Inkling-2-Mini uncensoring adapters load at startup and apply only to the requests that select them
+LoRAs on any linear module of the text model, and per-visit ablation grafts, load at startup and apply only to the requests that select them
 (`models/inkling2/program/adapters.h`). Nothing changes for any other request: a server without them, or a request
 that selects none, launches exactly the kernels it launched before, and its output is bit for bit the same (the FP32
 golden's 781 dump files are byte-identical, see below).
@@ -805,6 +805,54 @@ BF16 rounding of the weights. `ninfer_inkling2_adapters_test` checks rows 7 and 
 and rounded to BF16 the same in 3072 of 3072 values of each row. Only `wo_ud` targets load; any other module, DoRA,
 rank or alpha patterns, LoRA bias, `modules_to_save` and the other PEFT variants are refused with the reason, as is
 a rank above 16.
+
+**LoRAs on the other modules (all-linear; the 3D Coder).** A LoRA may adapt every linear module of a text layer and
+the head; [ccore/Inkling-2-Mini-3D-Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder)'s Tinker export (r 16,
+alpha 32, `target_modules` `all-linear`, F32, 742 MB) adapts all of them in all 24 layers. Its names are
+`language_model.layers.N.attn.{wq_du, wr_du, gate_attn, wk_dv, wv_dv, wo_ud}`, `language_model.layers.N.mlp.experts.{w1,
+w3, w2}` and `language_model.lm_head`; PEFT's `base_model.model.model.llm.` prefix loads too. Where each term goes:
+
+| Module | Artifact weight | Input (x) | Term added to |
+|---|---|---|---|
+| `wq_du`, `wr_du`, `gate_attn` | `attention/q`, `rel`, `gate` | the normed q input `nq` (BF16) | their rows of the q projection's result, before the clips and the attention |
+| `wk_dv`, `wv_dv` | `attention/k`, `v` (not the dynamic-tap rows `k_conv_proj`, `v_conv_proj`) | `nk`, `nv` | `pk`/`kx` and `pv`/`vx`, before the short convolutions (so the histories and rollback hold the adapted inputs) |
+| `wo_ud` | `attention/output` | `gated` | `a_in`, as above |
+| `mlp.experts.w1`, `w3` | the bank's gate and up rows | the routed input `zn` (FP32) | each entry's `g` and `u` (after `gate_up_scale`), before the softcaps |
+| `mlp.experts.w2` | the bank's down rows | the entry's activation | the entry's output (after `down_scale`), before the combine |
+| `lm_head` | `head` | the head's BF16 input | the logits, before the final softcap |
+
+The experts' LoRA is Tinker's form: `w1` and `w3` take one A `[1, 16, 2304]` every expert shares and a B per expert
+`[128, 1152, 16]`; `w2` takes an A per expert `[128, 16, 1152]` and one shared B `[1, 2304, 16]`. The loader takes
+either form for either matrix (`n` 1 or 128), so `ops::SituExpertLora` has one A or B per expert, or one for all.
+`moe_situ_experts` forms the gate/up terms per entry in two launches (the rank-16 projections, then the B rows) and
+every gate/up kernel (fused, per entry, expert-major, MXFP8) adds them before `situ`; the down term is two more
+launches onto the entries' outputs. A call without a LoRA passes null and computes what it did. The tensor-core
+expert route has no hook, so a forward that selects an expert LoRA runs its experts on the CUDA-core kernels, in
+pieces of 256 columns (`kLoraExpertColumns`) so their workspace stays bounded (`ProgramLimits::lora_experts` sizes
+it). The other terms use `low_rank_update_fp32_batch`: q, rel, gate, k and v in one call per visit (a launch for the
+projections, one for the rows), `wo_ud` and the head in one each.
+
+The expert matrices (679 MB of F32) are rounded to BF16 on the device (their sums stay FP32): 379 MiB for the whole
+adapter instead of 742. That rounding moves a merged weight by about 2^-9 of the LoRA's own term, which is two orders
+below the BF16 rounding of the publisher's merged checkpoint itself. The layout was checked against that checkpoint
+(`model-*.safetensors` of the same repository) and the base's (`thinkingmachines/Inkling-2-Mini`, NVFP4 experts with
+the global scale `amax / 2688`): for layer 0, 23 and 7 modules and the first 64 head rows, the merged BF16 values are
+`BF16(BF16(base) + 2 B A)` in 99.9997-100% of the values (the rest within one ulp, the sums' order), with the
+checkpoint's `w13` rows interleaved (gate on even rows, up on odd), expert 0 and 5 of `w1`/`w3`, and expert 0 of `w2`
+as `B[0] A[e]`.
+
+Tests: `ninfer_inkling2_fp32_ops_test` runs `moe_situ_experts` with such a LoRA (rank 16, BF16 values, shared and
+per-expert matrices) against the FP64 oracle on the fused NVFP4 launch (T 2), per entry (T 9), expert-major (T 17)
+and BF16 banks (T 3, 17), within 8e-7 of the output's scale, every column bit for bit its T = 1 call's;
+`ninfer_inkling2_adapters_ops_test` holds `low_rank_update_fp32_batch` to FP64 (three jobs up to N 50,021, T 1, 9
+and 70, each column the same bits at any T).
+
+Served (V100, 200 W, DFlash2, int8 KV, 262K, 2026-11-30): startup reports the adapter's sites and 379 MiB, and the
+262K context still fits with the 2048 chunk. A Three.js scene with the card's system prompt takes 13,126 tokens at
+102.8 tok/s with the adapter against the base's 25,089 at 111.5; a 400-token Python answer decodes at 83.0 tok/s
+against 120.6 (acceptance 69% against 78%); a 10,860-token prompt prefills in 18.7 s against 5.9 s, the CUDA-core
+expert route. Base and OpenUncensored requests return the previous build's tokens (same hashes). A tensor-core
+expert route with the LoRA hook would remove most of the prefill gap; it is not written yet.
 
 **The ablation graft.** The reference hooks `post_attention_convolution` and `post_mlp_convolution`, whose outputs
 are a visit's only writes into the attention-residual blocks, and keys the 48 directions on the visit index (layers

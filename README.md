@@ -735,8 +735,10 @@ Gen3 x4 eGPU) unless a figure says 200 W:
   are found. One request at a time; prefill past 100K is 5-8% slower. Off by default.
 - **Several requests:** `--max-concurrency` up to 16, **248.2 tok/s** aggregate at 16 (210.8 at 8, 179.4 at 4;
   2026-11-28), each request's tokens the same as alone. Requests at N > 1 decode without DSpark.
-- **Adapters:** two opt-in uncensoring adapters (`--lora`, `--graft`, selected per request) take the refusals
-  on 20 harmful prompts from 20/20 to 0/20, and decode 4-5% slower than without an adapter. Other requests run the base model unchanged.
+- **Adapters:** LoRAs on any linear module (attention, routed experts, head) and per-visit ablation grafts
+  (`--lora`, `--graft`, selected per request). Two uncensoring adapters take the refusals on 20 harmful prompts from
+  20/20 to 0/20 and decode 4-5% slower; [ccore's 3D Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder)
+  (Three.js scenes, r 16 on every module) writes a Three.js scene in half the base model's tokens; its requests prefill about 3x slower. Other requests run the base model unchanged.
 - **Accuracy:** with the exact FP32 program (`--kv-dtype fp32`), greedy text matches CPU llama.cpp (Unsloth's
   PR at the same revision) on 58 of 58 checked positions, and image prompts on 48 of 48 tokens from identical
   pixels. The defaults (FP16 KV, tensor-core prefill) differ from it by about as much as reordering FP32 sums.

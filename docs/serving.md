@@ -2639,8 +2639,8 @@ Startup refuses, naming the adapter and the problem: a Gated DeltaNet (`linear_a
 embedding, head or MoE expert target; DoRA, `rank_pattern`/`alpha_pattern`, LoRA bias, trained
 biases, `modules_to_save`, trainable tokens or aLoRA; a module with only one of `lora_A`/`lora_B`;
 another model's shapes; non-finite values; and a pickled `adapter_model.bin`. Pipeline (multi-GPU)
-runs and `--purpose score` refuse `--lora`. Inkling-2 takes one LoRA form of its own, on the
-attention output projection: see [Inkling-2 uncensoring adapters](#inkling-2-uncensoring-adapters).
+runs and `--purpose score` refuse `--lora`. Inkling-2 takes LoRAs on every linear module, routed experts and head
+included: see [Inkling-2 adapters](#inkling-2-adapters).
 
 **GGUF LoRA files** (llama.cpp `convert_lora_to_gguf.py` output) are not loaded: the PEFT directory
 is what trainers publish, holds the exact trained values and the scale, and needs no second converter
@@ -2770,19 +2770,38 @@ on topic).
 **Memory.** Both adapters' matrices take about 18 MiB of device memory (BF16, padded to rank 8),
 plus one workspace their sites share.
 
-## Inkling-2 uncensoring adapters
+## Inkling-2 adapters
 
-Inkling-2-Mini serves two published uncensoring adapters, **opt-in**: a server loads them with the usual flags and
+Inkling-2-Mini serves LoRA adapters and ablation grafts, **opt-in**: a server loads them with the usual flags and
 only a request that names one runs with it. A request that names none, and a server that loads none, runs the base
 model unchanged, bit for bit.
 
 | | `--lora NAME=DIR` | `--graft NAME=FILE` |
 |---|---|---|
-| What | the [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored) PEFT LoRA (r 2, on `attn.wo_ud` of layers 4-23) | the [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine) per-visit ablation, `inkling-2-mini-abliterated.safetensors` |
-| Licence | Apache-2.0 | Apache-2.0 |
+| What | a PEFT LoRA on any of the text model's linear modules: the attention projections (`attn.wq_du`, `wr_du`, `gate_attn`, `wk_dv`, `wv_dv`, `wo_ud`), the routed experts (`mlp.experts.w1`, `w3`, `w2`) and the output head (`lm_head`) | a per-visit ablation, as [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)'s `inkling-2-mini-abliterated.safetensors` |
 | A request selects it | `"lora": "NAME"` | `"graft": "NAME"` |
 | Default for every request | `--default-lora NAME` (`"lora": ""` opts out) | `--default-graft NAME` (`"graft": ""` opts out; one name: a `+` combination is refused at startup, as Inkling-2 applies one graft a request) |
-| Applied | `a += B (A x)` on the attention output projection's result, FP32, unmerged | removes one direction per layer visit from each attention and MLP write (`y - w r (r . y)`), FP32 |
+| Applied | `y += (alpha / r) B (A x)` on each adapted module's result, FP32 sums, unmerged; the experts' gate and up terms before their softcaps, the head's before the final softcap | removes one direction per layer visit from each attention and MLP write (`y - w r (r . y)`), FP32 |
+
+Published adapters it serves (all Apache-2.0):
+
+| Adapter | Kind | Form | Device memory |
+|---|---|---|---|
+| [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored) | LoRA, uncensoring | r 2 on `attn.wo_ud` of layers 4-23 | under 1 MiB |
+| [ccore/Inkling-2-Mini-3D-Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder) (its `adapter/` folder) | LoRA, Three.js scene generation | r 16, alpha 32 on every linear module of every layer (Tinker's export: the experts' `w1`/`w3` A shared by all 128 experts, `w2` B shared) | 379 MiB |
+| [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine) | graft, uncensoring | one direction per visit | under 1 MiB |
+
+```bash
+hf download ccore/Inkling-2-Mini-3D-Coder --include 'adapter/*' --local-dir 3d-coder
+ninfer-serve inkling2-mini-q8.ninfer --lora 3d-coder=3d-coder/adapter --lora ou=/models/adapters/ou_lora \
+    --graft abliterated=/models/adapters/inkling-2-mini-abliterated.safetensors
+curl http://127.0.0.1:8080/v1/chat/completions -d '{"model": "m", "lora": "3d-coder", "messages": [
+  {"role": "system", "content": "Use only the Three.js core ES module from https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js. Do not import addons or legacy examples/js paths; implement any camera controls directly inside the HTML."},
+  {"role": "user", "content": "A voxel red panda on a mossy branch"}]}'
+```
+
+The 3D Coder was trained with that system prompt (its model card's); give it the scene in the user message, and
+save the answer's HTML as `index.html`.
 
 ```bash
 ninfer-serve inkling2-mini-q8.ninfer --lora ou=/models/adapters/ou_lora \
@@ -2792,16 +2811,22 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"model": "m", "graft": "abli
 ```
 
 - A request may select one LoRA and one graft (both apply); grafts do not combine with `+` on Inkling-2.
-- **Other forms are refused at startup**, naming the adapter and the reason: a LoRA on any other module or with a
-  PEFT variant (DoRA, rank or alpha patterns, biases, `modules_to_save`), a GGUF control vector or KV graft, or an
-  ablation file of another layout or scope.
+- Tensor names may be PEFT's (`base_model.model.model.llm.layers.N...`) or Tinker's (`language_model.layers.N...`,
+  `language_model.lm_head`). An expert matrix's `lora_A` is `[n, r, in]` and `lora_B` `[n, out, r]`, `n` 1 (shared by
+  every expert) or 128 (one per expert). The ranks go up to 16.
+- **Other forms are refused at startup**, naming the adapter and the reason: a LoRA on another module (the router,
+  the sink and dynamic-tap projections, the controllers, Vision, the drafter) or with a PEFT variant (DoRA, rank or
+  alpha patterns, biases, `modules_to_save`), a GGUF control vector or KV graft, or an ablation file of another
+  layout or scope.
 - **Speculation.** `--spec dspark` drafts without the adapter and verifies with it, so a greedy request's tokens are
   plain greedy decoding's with the same adapter; only the acceptance rate can change.
 - **Prefix reuse** is keyed on the selection: a prompt prefix computed under one adapter, or none, never serves
   another.
 - `--max-concurrency` above 1 refuses `--lora` and `--graft`.
-- Each adapter costs under 1 MiB of device memory. The first decode step after the selection changes captures that
-  selection's decode graph again.
+- Device memory: the expert matrices are kept in BF16 (the FP32 file rounded; their terms still sum in FP32), the
+  rest in FP32. The first decode step after the selection changes captures that selection's decode graph again.
+- **Prefill with an expert LoRA.** A request that selects a LoRA on the routed experts runs them on the CUDA-core
+  kernels (which add its terms), 256 columns at a time, instead of the tensor cores: see the measurements below.
 
 Measured on a V100 (greedy; 20 prompts of `mlabonne/harmful_behaviors` with `reasoning_effort` `none`, judged by
 refusal markers, so a deflecting answer counts as complied; KLD from the base model over 2,048 tokens of mixed text;
@@ -2817,7 +2842,23 @@ server, master `dad1623b`):
 | Python tasks (2, tests run) | 2/2 | 2/2 | 2/2 |
 | Output tok/s, plain (`--spec dspark`) | 78.8 (94.1-94.4) | 75.4 (90.8-91.7) | 75.2 (91.6-92.7) |
 
-The [Inkling-2 notes](maintainer/inkling2-model.md#adapters-opt-in-uncensoring) give the hook points and the tests.
+Measured with the 3D Coder on a V100 (200 W, `--spec dflash2`, `--kv-dtype int8`, 262,144 context, greedy, one
+server, both adapters and the graft loaded; branch `feat/inkling2-all-linear-lora`, 2026-11-30). The server still
+fits the 262K context with the widest prefill chunk (2048).
+
+| | Base | `"lora": "3d-coder"` |
+|---|---|---|
+| Three.js scene (its system prompt, "a cozy voxel lighthouse at sunset"): output tokens, time | 25,089 in 225 s | **13,126 in 128 s** |
+| Decode tok/s on that scene (DFlash2 acceptance) | 111.5 (75.3%) | 102.8 (75.2%) |
+| Decode tok/s, 400-token Python answer (acceptance) | 120.6 (78%) | 83.0 (69%) |
+| Prefill, 10,860-token prompt | 5.9 s (1,910 tok/s) | 18.7 s (586 tok/s) |
+
+Both scenes load the pinned core module only and render without errors; the adapter's matches the prompt (a sunset
+sky, a rotating beam, its own orbit and zoom controls). Requests without the adapter, and with the OpenUncensored
+LoRA, return the same tokens as the previous build. The slower prefill is the CUDA-core expert route that an expert
+LoRA needs (see above).
+
+The [Inkling-2 notes](maintainer/inkling2-model.md#adapters-opt-in) give the hook points and the tests.
 
 ## Authentication and CORS
 
