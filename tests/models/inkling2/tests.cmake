@@ -62,3 +62,15 @@ ninfer_add_op_test(ninfer_inkling2_lowbit_kv_test
 ninfer_add_op_test(ninfer_inkling2_engine_constraints_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_constraints.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
+# The LoRA loader (program/adapters.cpp, load_lora_adapter) on synthetic PEFT directories and a small TextConfig: every
+# accepted target (the six attention projections, the routed experts' w1/w3/w2 with A and B shared or per expert, the
+# head) under each name prefix lands on its layer, site or matrix with its values (the experts' as BF16), and the
+# refusals. No artifact, no GPU. STANDALONE: it compiles adapters.cpp itself, which the bundled ninfer_tests also links
+# via the model runtime.
+ninfer_add_test(ninfer_inkling2_lora_loader_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_loader.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/inkling2/program/adapters.cpp"
+  LIBRARIES ninfer_artifact ninfer_core ninfer::json)
+# The same adapter through DeviceLora's upload: each site, expert matrix and the head read back from the device (gpu).
+add_test(NAME ninfer_inkling2_lora_loader_device_test COMMAND ninfer_inkling2_lora_loader_test --device)

@@ -652,6 +652,14 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
             }
         }
         limits.slots = slots_;
+        limits.lora_experts = std::any_of(loras_.begin(), loras_.end(), [](const auto& l) {
+            return std::any_of(l->experts.begin(), l->experts.end(), [](const auto& e) { return e.has_value(); });
+        });
+        // Measuring knob: an expert LoRA's prefill on the CUDA-core route, to compare with the tensor cores.
+        if (const char* n = std::getenv("NINFER_INKLING2_LORA_CUDA_EXPERTS"); n != nullptr && *n == '1') {
+            limits.lora_experts_tc = false;
+            load_.notes.push_back("experimental | NINFER_INKLING2_LORA_CUDA_EXPERTS 1 (measuring only)");
+        }
         // Batched decode runs every request plain: with several slots there is no drafter.
         const bool dspark  = is_block_drafter(options_.speculative) && slots_ == 1;
         if (dspark && dflash2_) {
@@ -900,10 +908,24 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                               " MiB per cached position, " + std::to_string((pool.page_bytes + (1U << 20) - 1) >> 20) + " MiB per " +
                               std::to_string(pool.chunk) + " tokens of global KV");
     }
-    for (const auto& adapter : loras) {
-        const auto layers = std::count_if(adapter.layers.begin(), adapter.layers.end(), [](const auto& l) { return l.has_value(); });
-        load_.notes.push_back("lora " + adapter.name + " | rank " + std::to_string(adapter.rank) + ", scale " + std::to_string(adapter.scale) +
-                              " | attn.wo_ud of " + std::to_string(layers) + " layers, FP32 unmerged | opt-in (\"lora\": \"" + adapter.name + "\")");
+    for (std::size_t i = 0; i < loras.size(); ++i) {
+        const ink::LoraAdapter& adapter = loras[i];
+        // What it adapts: each attention site's layer count, the expert matrices' and the head.
+        static const char* const site_names[ink::kLoraSites] = {"wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud"};
+        static const char* const expert_names[ink::kLoraExpertMatrices] = {"w1", "w3", "w2"};
+        std::string what;
+        for (int s = 0; s < ink::kLoraSites; ++s) {
+            const auto n = std::count_if(adapter.sites.begin(), adapter.sites.end(), [&](const auto& l) { return l[static_cast<std::size_t>(s)].has_value(); });
+            if (n > 0) { what += std::string(what.empty() ? "" : ", ") + "attn." + site_names[s] + " x" + std::to_string(n); }
+        }
+        for (int m = 0; m < ink::kLoraExpertMatrices; ++m) {
+            const auto n = std::count_if(adapter.experts.begin(), adapter.experts.end(), [&](const auto& l) { return l[static_cast<std::size_t>(m)].has_value(); });
+            if (n > 0) { what += std::string(what.empty() ? "" : ", ") + "experts." + expert_names[m] + " x" + std::to_string(n); }
+        }
+        if (adapter.head) { what += std::string(what.empty() ? "" : ", ") + "head"; }
+        load_.notes.push_back("lora " + adapter.name + " | rank " + std::to_string(adapter.rank) + ", scale " + std::to_string(adapter.scale) + " | " +
+                              what + " | unmerged, " + std::to_string((loras_[i]->device_bytes() + (1U << 20) - 1) >> 20) +
+                              " MiB on the device | opt-in (\"lora\": \"" + adapter.name + "\")");
     }
     for (const auto& graft : grafts) {
         load_.notes.push_back("graft " + graft.name + " | per-visit ablation of the post-attention and post-MLP writes over " +

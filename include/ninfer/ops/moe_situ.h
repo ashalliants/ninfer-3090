@@ -166,8 +166,45 @@ void nvfp4_tile_records(SituExpertBank& bank, std::uint8_t* records, void* scrat
  *   run gate_up and down in one launch (plus a clear of its sync counters). Every column's bits are those of its
  *   own T = 1 call on every route.
  */
-[[nodiscard]] std::size_t moe_situ_experts_workspace_bytes(const SituExpertBank& bank, std::int64_t entries);
+/// A LoRA on one of a bank's three matrices (SituExpertLora). BF16 device arrays, row-major: A [n_A, rank, in] and
+/// B [n_B, out, rank], n_A = E when a_experts (one A per expert) else 1 (one A every expert shares), and the same for B.
+/// A null `a` leaves the matrix as it is.
+struct SituLoraMatrix {
+    const void* a = nullptr;
+    const void* b = nullptr;
+    bool a_experts = false, b_experts = false;
+};
+
+/// moe_situ_experts' optional LoRA (Inkling-2-Mini adapters on mlp.experts.w1 / w3 / w2, applied unmerged).
+inline constexpr std::int32_t kSituLoraMaxRank = 16;
+struct SituExpertLora {
+    SituLoraMatrix gate, up, down;
+    std::int32_t rank = 0; // 1 .. kSituLoraMaxRank
+    float scale       = 0.0F;
+};
+
+/**
+ * With `lora` (SituExpertLora, not null), each matrix M it adapts gains its low-rank term for the entry's expert e:
+ *   M_e x  becomes  M_e x + scale * B_M[e_B] (A_M[e_A] x)     (e_A = e or 0 as A is per expert or shared; e_B too)
+ * so [g; u] take their terms before the softcaps (after the bank's gate_up_scale) and y_i its down term (after
+ * down_scale). FP32 sums of the BF16 A and B values; oracle FP64. Every route (per entry, fused, expert-major, MXFP8)
+ * adds the same terms, and a call without `lora` is the call it was, bit for bit. The workspace query takes the
+ * same `lora` (its terms take 4 (2I + 3 kSituLoraMaxRank) bytes per entry more).
+ */
+[[nodiscard]] std::size_t moe_situ_experts_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, const SituExpertLora* lora = nullptr);
 void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const Tensor* weights, float gate_cap,
-                      float up_cap, DeviceArena& workspace, Tensor& out, cudaStream_t stream);
+                      float up_cap, DeviceArena& workspace, Tensor& out, cudaStream_t stream, const SituExpertLora* lora = nullptr);
+
+/// The two halves of an expert LoRA, for an experts route that applies it itself (moe_situ_experts_tc). Entry n is
+/// the n-th of ids' k T values, column n / k, as moe_situ_experts numbers them; u is scratch FP32 [k T, 2 kSituLoraMaxRank].
+/// situ_lora_gate_up_terms: delta[n, 0..2I) = the LoRA's gate then up terms of entry n's input (z's column n / k), the
+///   values to add to g and u (after gate_up_scale) before situ.
+/// situ_lora_down_add: y[n, :] += the LoRA's down term of entry n's activation act[n, :] (FP32 [k T, I]); nothing
+///   without a down matrix. Both asynchronous on `stream`; situ_lora_check throws on a LoRA moe_situ_experts refuses.
+void situ_lora_check(const SituExpertBank& bank, const SituExpertLora& lora, const char* op);
+void situ_lora_gate_up_terms(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const SituExpertLora& lora, float* delta, float* u,
+                             cudaStream_t stream);
+void situ_lora_down_add(const SituExpertBank& bank, const float* act, const Tensor& ids, const SituExpertLora& lora, float* u, float* y,
+                        cudaStream_t stream);
 
 } // namespace ninfer::ops

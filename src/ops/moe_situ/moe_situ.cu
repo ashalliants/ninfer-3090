@@ -701,6 +701,20 @@ __device__ __forceinline__ float situ(float g, float u, float gate_cap, float up
     return gate_cap * tanhf(g / gate_cap) / (1.0F + expf(-g)) * up_cap * tanhf(u / up_cap);
 }
 
+// situ of an entry's intermediate row i, with its LoRA's gate and up terms added first when there is one (delta: FP32
+// [2I] per entry, gate rows then up rows; moe_situ_experts' SituExpertLora). Without one, situ(g, u) exactly.
+__device__ __forceinline__ float situ_row(float g, float u, const float* __restrict__ delta, std::int64_t entry, int inter, int i,
+                                          float gate_cap, float up_cap) {
+    if (delta != nullptr) {
+        // __fadd_rn: a plain + after the caller's `dot * scale` may contract into an FMA in one kernel and not in
+        // another, and every route must give a column the same bits.
+        const float* d = delta + entry * 2 * inter;
+        g = __fadd_rn(g, d[i]);
+        u = __fadd_rn(u, d[inter + i]);
+    }
+    return situ(g, u, gate_cap, up_cap);
+}
+
 // Intermediate rows per warp: NVFP4 does kGateRows gate and up rows at once (8 rows of H/64 blocks), BF16 one.
 constexpr int kGateRows = kNvfp4GateGroupRows;
 constexpr int kDownRows = kNvfp4DownGroupRows;
@@ -713,7 +727,7 @@ int down_rows_per_warp(const BankArgs& b) { return b.nvfp4 ? kDownRows : 1; }
 template <int P>
 __global__ void __launch_bounds__(kThreads)
 gate_up_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, const std::int32_t* __restrict__ ids, int top_k, float gate_cap,
-               float up_cap, float* __restrict__ act) {
+               float up_cap, float* __restrict__ act, const float* __restrict__ delta) {
     extern __shared__ float2 shared[];
     Tables* lut          = reinterpret_cast<Tables*>(shared);
     std::uint32_t* stage = reinterpret_cast<std::uint32_t*>(lut + 1);
@@ -738,7 +752,7 @@ gate_up_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, const s
         const float dot = dots[0][0];
         const float up  = __shfl_down_sync(0xFFFFFFFFU, dot, kGateRows);
         const float scale = b.gate_up_scale != nullptr ? b.gate_up_scale[e] : 1.0F;
-        if (lane < kGateRows) { a[first + lane] = situ(dot * scale, up * scale, gate_cap, up_cap); }
+        if (lane < kGateRows) { a[first + lane] = situ_row(dot * scale, up * scale, delta, entry, b.inter, first + lane, gate_cap, up_cap); }
         return;
     }
     for (int d = threadIdx.x; d < b.hidden; d += kThreads) { x[d] = col[d]; }
@@ -748,7 +762,7 @@ gate_up_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, const s
     const __nv_bfloat16* base = b.gate_up + static_cast<std::int64_t>(e) * 2 * b.inter * b.hidden;
     const float g = bf16_row_dot(base + static_cast<std::int64_t>(i) * b.hidden, b.hidden, x);
     const float u = bf16_row_dot(base + static_cast<std::int64_t>(b.inter + i) * b.hidden, b.hidden, x);
-    if (lane == 0) { a[i] = situ(g, u, gate_cap, up_cap); }
+    if (lane == 0) { a[i] = situ_row(g, u, delta, entry, b.inter, i, gate_cap, up_cap); }
 }
 
 // grid (ceil(H / (kWarps * rows per warp)), entries): each warp computes its hidden rows of the entry's down product.
@@ -791,7 +805,7 @@ down_kernel(BankArgs b, const std::int32_t* __restrict__ ids, const float* __res
 // shared memory: the staged column (H or I floats).
 __global__ void __launch_bounds__(kThreads)
 gate_up_mx_kernel(MxBankArgs b, const float* __restrict__ z, std::int64_t zs, const std::int32_t* __restrict__ ids, int top_k, float gate_cap,
-                  float up_cap, float* __restrict__ act) {
+                  float up_cap, float* __restrict__ act, const float* __restrict__ delta) {
     extern __shared__ float2 shared[];
     float* x = reinterpret_cast<float*>(shared);
     const int entry = blockIdx.x, t = entry / top_k, e = ids[entry];
@@ -808,7 +822,7 @@ gate_up_mx_kernel(MxBankArgs b, const float* __restrict__ z, std::int64_t zs, co
     float g[1][1], u[1][1];
     mx_row_dot<1, 1>(gc, gs, b.hidden, x, 0, g);
     mx_row_dot<1, 1>(uc, us, b.hidden, x, 0, u);
-    if (lane == 0) { act[static_cast<std::int64_t>(entry) * b.inter + i] = situ(g[0][0], u[0][0], gate_cap, up_cap); }
+    if (lane == 0) { act[static_cast<std::int64_t>(entry) * b.inter + i] = situ_row(g[0][0], u[0][0], delta, entry, b.inter, i, gate_cap, up_cap); }
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -845,7 +859,7 @@ template <int PG, int PD>
 __global__ void __launch_bounds__(kThreads)
 fused_experts_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, const std::int32_t* __restrict__ ids,
                      int entries, int top_k, float gate_cap, float up_cap, int gate_groups, int down_groups, float* act,
-                     float* __restrict__ y, int* sync) {
+                     float* __restrict__ y, int* sync, const float* __restrict__ delta) {
     extern __shared__ float2 shared[];
     __shared__ int ticket;
     Tables* lut          = reinterpret_cast<Tables*>(shared);
@@ -872,7 +886,8 @@ fused_experts_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, c
             const float up  = __shfl_down_sync(0xFFFFFFFFU, dot, kGateRows);
             const float scale = b.gate_up_scale != nullptr ? b.gate_up_scale[e] : 1.0F;
             if (lane < kGateRows) {
-                act[static_cast<std::int64_t>(entry) * b.inter + first + lane] = situ(dot * scale, up * scale, gate_cap, up_cap);
+                act[static_cast<std::int64_t>(entry) * b.inter + first + lane] =
+                    situ_row(dot * scale, up * scale, delta, entry, b.inter, first + lane, gate_cap, up_cap);
             }
         }
         // Publication: every thread that wrote activations fences its own writes device-wide, then the barrier, then
@@ -999,7 +1014,7 @@ __device__ __forceinline__ NarrowSlot narrow_slot(const std::int32_t* __restrict
 template <int P, int Q, int kCols>
 __global__ void __launch_bounds__(kThreads)
 gate_up_narrow_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, const std::int32_t* __restrict__ ids, int entries, int top_k,
-                      float gate_cap, float up_cap, float* __restrict__ act) {
+                      float gate_cap, float up_cap, float* __restrict__ act, const float* __restrict__ delta) {
     extern __shared__ float2 shared[];
     __shared__ int first[kMaxExperts], scratch[kWarps + 1];
     Tables* lut          = reinterpret_cast<Tables*>(shared);
@@ -1036,7 +1051,8 @@ gate_up_narrow_kernel(BankArgs b, const float* __restrict__ z, std::int64_t zs, 
                     const float up = __shfl_down_sync(0xFFFFFFFFU, dots[q][i], kGateRows);
                     const int row = first_row + q * kGateRows + lane;
                     if (lane < kGateRows && row < b.inter) {
-                        act[static_cast<std::int64_t>(list[tile + i]) * b.inter + row] = situ(dots[q][i] * scale, up * scale, gate_cap, up_cap);
+                        act[static_cast<std::int64_t>(list[tile + i]) * b.inter + row] =
+                            situ_row(dots[q][i] * scale, up * scale, delta, list[tile + i], b.inter, row, gate_cap, up_cap);
                     }
                 }
             }
@@ -1102,7 +1118,7 @@ constexpr int kBf16Rows = 2;
 template <int kCols, class Args = BankArgs>
 __global__ void __launch_bounds__(kThreads)
 gate_up_narrow_bf16_kernel(Args b, const float* __restrict__ z, std::int64_t zs, const std::int32_t* __restrict__ ids, int entries, int top_k,
-                           float gate_cap, float up_cap, float* __restrict__ act) {
+                           float gate_cap, float up_cap, float* __restrict__ act, const float* __restrict__ delta) {
     constexpr bool MX = std::is_same_v<Args, MxBankArgs>;
     extern __shared__ float2 shared[];
     __shared__ int first[kMaxExperts], scratch[kWarps + 1];
@@ -1155,7 +1171,8 @@ gate_up_narrow_bf16_kernel(Args b, const float* __restrict__ z, std::int64_t zs,
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (lane == 0 && first_row + r < b.inter) {
-                        act[static_cast<std::int64_t>(list[tile + t]) * b.inter + first_row + r] = situ(gu[r][t], gu[kBf16Rows + r][t], gate_cap, up_cap);
+                        act[static_cast<std::int64_t>(list[tile + t]) * b.inter + first_row + r] =
+                            situ_row(gu[r][t], gu[kBf16Rows + r][t], delta, list[tile + t], b.inter, first_row + r, gate_cap, up_cap);
                     }
                 }
             }
@@ -1253,6 +1270,7 @@ struct NarrowLaunch {
     std::size_t gate_shared, down_shared;
     cudaStream_t stream;
     const MxBankArgs* mx = nullptr; // an MXFP8 bank's arrays, or null
+    const float* delta   = nullptr; // the LoRA's gate and up terms per entry (situ_row), or null
 };
 
 // The dynamic shared memory an expert-major kernel may take, beside its static grouping arrays.
@@ -1302,23 +1320,23 @@ void launch_narrow(const NarrowLaunch& l, int gate_p, int down_p) {
     const BankArgs& b = l.b;
     if (l.mx != nullptr) {
         gate_up_narrow_bf16_kernel<C, MxBankArgs><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(*l.mx, l.z, l.zs, l.ids, l.entries, l.top_k,
-                                                                                                    l.gate_cap, l.up_cap, l.act);
+                                                                                                    l.gate_cap, l.up_cap, l.act, l.delta);
         check_launch("moe_situ_experts");
         down_narrow_bf16_kernel<C, MxBankArgs><<<l.down_grid, kThreads, l.down_shared, l.stream>>>(*l.mx, l.ids, l.entries, l.act, l.y);
         check_launch("moe_situ_experts");
         return;
     }
     if (!b.nvfp4) {
-        gate_up_narrow_bf16_kernel<C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act);
+        gate_up_narrow_bf16_kernel<C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act, l.delta);
         check_launch("moe_situ_experts");
         down_narrow_bf16_kernel<C><<<l.down_grid, kThreads, l.down_shared, l.stream>>>(b, l.ids, l.entries, l.act, l.y);
         check_launch("moe_situ_experts");
         return;
     }
     switch (gate_p) {
-    case 1: gate_up_narrow_kernel<1, Q, C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act); break;
-    case 2: gate_up_narrow_kernel<2, Q, C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act); break;
-    default: gate_up_narrow_kernel<4, Q, C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act); break;
+    case 1: gate_up_narrow_kernel<1, Q, C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act, l.delta); break;
+    case 2: gate_up_narrow_kernel<2, Q, C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act, l.delta); break;
+    default: gate_up_narrow_kernel<4, Q, C><<<l.gate_grid, kThreads, l.gate_shared, l.stream>>>(b, l.z, l.zs, l.ids, l.entries, l.top_k, l.gate_cap, l.up_cap, l.act, l.delta); break;
     }
     check_launch("moe_situ_experts");
     switch (down_p) {
@@ -1385,9 +1403,75 @@ MxBankArgs mx_bank_args(const SituExpertBank& bank, const BankArgs& b) {
     return m;
 }
 
-std::size_t workspace_for(const SituExpertBank& bank, std::int64_t entries) {
+std::size_t workspace_for(const SituExpertBank& bank, std::int64_t entries, bool lora) {
     return align256(static_cast<std::uint64_t>(entries) * bank.intermediate * 4) +
-           align256(static_cast<std::uint64_t>(entries) * bank.hidden * 4) + align256(static_cast<std::uint64_t>(1 + entries) * 4);
+           align256(static_cast<std::uint64_t>(entries) * bank.hidden * 4) + align256(static_cast<std::uint64_t>(1 + entries) * 4) +
+           (lora ? align256(static_cast<std::uint64_t>(entries) * 2 * bank.intermediate * 4) +
+                       align256(static_cast<std::uint64_t>(entries) * 3 * kSituLoraMaxRank * 4)
+                 : 0);
+}
+
+// ---- The LoRA's terms (SituExpertLora). Two launches per side: the rank-r projections of each entry's input, then
+// the B rows. One matrix of a launch is a SituLoraMatrix with its input and output sizes.
+struct LoraSide {
+    const __nv_bfloat16* a[2] = {nullptr, nullptr};
+    const __nv_bfloat16* b[2] = {nullptr, nullptr};
+    bool a_experts[2] = {false, false}, b_experts[2] = {false, false};
+    int matrices = 0; // 1 or 2
+};
+
+LoraSide lora_side(const SituLoraMatrix* const* m, int count) {
+    LoraSide side;
+    side.matrices = count;
+    for (int i = 0; i < count; ++i) {
+        side.a[i] = static_cast<const __nv_bfloat16*>(m[i]->a);
+        side.b[i] = static_cast<const __nv_bfloat16*>(m[i]->b);
+        side.a_experts[i] = m[i]->a_experts, side.b_experts[i] = m[i]->b_experts;
+    }
+    return side;
+}
+
+// grid (entries): u[entry, m * rank + j] = scale * sum_k A_m[e_A][j, k] x[k] for the entry's input x (column entry /
+// div of x, stride xs; K values), one warp per (m, j) in turn. A matrix without A writes zeros.
+__global__ void __launch_bounds__(kThreads)
+lora_project_kernel(LoraSide side, const float* __restrict__ x, std::int64_t xs, int div, int k_dim, const std::int32_t* __restrict__ ids,
+                    int rank, float scale, float* __restrict__ u) {
+    extern __shared__ float2 shared[];
+    float* xc = reinterpret_cast<float*>(shared);
+    const int entry = blockIdx.x, e = ids[entry];
+    const float* col = x + static_cast<std::int64_t>(entry / div) * xs;
+    for (int k = threadIdx.x; k < k_dim; k += kThreads) { xc[k] = col[k]; }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int job = warp; job < side.matrices * rank; job += kWarps) {
+        const int m = job / rank, j = job % rank;
+        float acc = 0.0F;
+        if (side.a[m] != nullptr) {
+            const __nv_bfloat16* row = side.a[m] + (static_cast<std::int64_t>(side.a_experts[m] ? e : 0) * rank + j) * k_dim;
+            for (int k = lane; k < k_dim; k += 32) { acc = fmaf(__bfloat162float(row[k]), xc[k], acc); }
+            for (int o = 16; o > 0; o >>= 1) { acc += __shfl_xor_sync(0xFFFFFFFFU, acc, o); }
+        }
+        if (lane == 0) { u[static_cast<std::int64_t>(entry) * 2 * kSituLoraMaxRank + job] = scale * acc; }
+    }
+}
+
+// grid (entries, ceil(matrices * rows / kThreads)): out[entry * stride + r] (= or +=) sum_j B_m[e_B][row, j] u[m * rank + j],
+// r = m * rows + row. A matrix without B gives zero.
+__global__ void __launch_bounds__(kThreads)
+lora_expand_kernel(LoraSide side, const float* __restrict__ u, const std::int32_t* __restrict__ ids, int rank, int rows, float* __restrict__ out,
+                   std::int64_t stride, bool accumulate) {
+    const int entry = blockIdx.x, e = ids[entry];
+    const int r = blockIdx.y * kThreads + threadIdx.x;
+    if (r >= side.matrices * rows) { return; }
+    const int m = r / rows, row = r % rows;
+    const float* ue = u + static_cast<std::int64_t>(entry) * 2 * kSituLoraMaxRank + m * rank;
+    float acc = 0.0F;
+    if (side.b[m] != nullptr && side.a[m] != nullptr) {
+        const __nv_bfloat16* br = side.b[m] + (static_cast<std::int64_t>(side.b_experts[m] ? e : 0) * rows + row) * rank;
+        for (int j = 0; j < rank; ++j) { acc = fmaf(__bfloat162float(br[j]), ue[j], acc); }
+    }
+    float* o = out + static_cast<std::int64_t>(entry) * stride + r;
+    *o = accumulate ? *o + acc : acc;
 }
 
 } // namespace
@@ -1506,14 +1590,58 @@ void moe_route_sigmoid_topk_blas(const Tensor& z, const RouteInputNorm* norm, co
     check_launch(op);
 }
 
-std::size_t moe_situ_experts_workspace_bytes(const SituExpertBank& bank, std::int64_t entries) {
+void situ_lora_check(const SituExpertBank& bank, const SituExpertLora& lora, const char* op) {
+    require(lora.rank >= 1 && lora.rank <= kSituLoraMaxRank, op, "the LoRA's rank must be 1..16");
+    require(std::max(bank.hidden, bank.intermediate) <= 12288, op, "the LoRA's input does not fit a block (H and I at most 12288)");
+    for (const SituLoraMatrix* m : {&lora.gate, &lora.up, &lora.down}) {
+        require(m->a == nullptr || m->b != nullptr, op, "a LoRA matrix has A without B");
+    }
+}
+
+void situ_lora_gate_up_terms(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const SituExpertLora& lora, float* delta, float* u,
+                             cudaStream_t stream) {
+    const char* op = "situ_lora_gate_up_terms";
+    situ_lora_check(bank, lora, op);
+    const std::int32_t cols = z.ne[1];
+    require(ids.dtype == DType::I32 && ids.is_contiguous() && ids.ne[1] == cols, op, "ids must be contiguous I32 [k, T]");
+    const int top_k = ids.ne[0], entries = top_k * cols;
+    const auto* id = static_cast<const std::int32_t*>(ids.data);
+    const SituLoraMatrix* gu[] = {&lora.gate, &lora.up};
+    const LoraSide side = lora_side(gu, 2);
+    lora_project_kernel<<<entries, kThreads, static_cast<std::size_t>(bank.hidden) * 4, stream>>>(
+        side, static_cast<const float*>(z.data), column_stride(z, bank.hidden, cols, op, "z"), top_k, bank.hidden, id, lora.rank, lora.scale, u);
+    check_launch(op);
+    lora_expand_kernel<<<dim3(entries, (2 * bank.intermediate + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+        side, u, id, lora.rank, bank.intermediate, delta, 2 * static_cast<std::int64_t>(bank.intermediate), false);
+    check_launch(op);
+}
+
+void situ_lora_down_add(const SituExpertBank& bank, const float* act, const Tensor& ids, const SituExpertLora& lora, float* u, float* y,
+                        cudaStream_t stream) {
+    const char* op = "situ_lora_down_add";
+    situ_lora_check(bank, lora, op);
+    require(ids.dtype == DType::I32 && ids.is_contiguous(), op, "ids must be contiguous I32 [k, T]");
+    if (lora.down.a == nullptr) { return; }
+    const int entries = static_cast<int>(ids.numel());
+    const auto* id = static_cast<const std::int32_t*>(ids.data);
+    const SituLoraMatrix* dm[] = {&lora.down};
+    const LoraSide side = lora_side(dm, 1);
+    lora_project_kernel<<<entries, kThreads, static_cast<std::size_t>(bank.intermediate) * 4, stream>>>(
+        side, act, bank.intermediate, 1, bank.intermediate, id, lora.rank, lora.scale, u);
+    check_launch(op);
+    lora_expand_kernel<<<dim3(entries, (bank.hidden + kThreads - 1) / kThreads), kThreads, 0, stream>>>(side, u, id, lora.rank, bank.hidden, y,
+                                                                                                       bank.hidden, true);
+    check_launch(op);
+}
+
+std::size_t moe_situ_experts_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, const SituExpertLora* lora) {
     (void)bank_args(bank);
     require(entries > 0, "moe_situ_experts", "entries must be positive");
-    return workspace_for(bank, entries);
+    return workspace_for(bank, entries, lora != nullptr);
 }
 
 void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const Tensor* weights, float gate_cap, float up_cap,
-                      DeviceArena& workspace, Tensor& out, cudaStream_t stream) {
+                      DeviceArena& workspace, Tensor& out, cudaStream_t stream, const SituExpertLora* lora) {
     const char* op = "moe_situ_experts";
     const BankArgs b = bank_args(bank);
     const std::int32_t cols = z.ne[1];
@@ -1535,6 +1663,19 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
     float* y = weights != nullptr ? static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(entries) * bank.hidden * 4).data)
                                   : static_cast<float*>(out.data);
     const auto* id = static_cast<const std::int32_t*>(ids.data);
+    // The LoRA's gate and up terms, formed before the experts run (their kernels add them before the softcaps).
+    const float* delta = nullptr;
+    float* lora_u      = nullptr;
+    if (lora != nullptr) {
+        lora_u = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(entries) * 2 * kSituLoraMaxRank * 4).data);
+        if (lora->gate.a != nullptr || lora->up.a != nullptr) {
+            float* d = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(entries) * 2 * bank.intermediate * 4).data);
+            situ_lora_gate_up_terms(bank, z, ids, *lora, d, lora_u, stream);
+            delta = d;
+        } else {
+            situ_lora_check(bank, *lora, op);
+        }
+    }
     const int gate_per_block = kWarps * gate_rows_per_warp(b), down_per_block = kWarps * down_rows_per_warp(b);
     const auto staged = [](int n, int columns = 1) {
         return sizeof(Tables) + kWarps * kStageWords * sizeof(std::uint32_t) +
@@ -1565,7 +1706,7 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
         const MxBankArgs mx = bank.mxfp8() ? mx_bank_args(bank, b) : MxBankArgs{};
         const NarrowLaunch l{b, zp, zs, id, entries, top_k, gate_cap, up_cap, act, y,
                              dim3((bank.intermediate + gate_rows - 1) / gate_rows, slots), dim3((bank.hidden + down_rows - 1) / down_rows, slots),
-                             narrow_gate_shared, narrow_down_shared, stream, bank.mxfp8() ? &mx : nullptr};
+                             narrow_gate_shared, narrow_down_shared, stream, bank.mxfp8() ? &mx : nullptr, delta};
         switch (columns) {
         case 2: launch_narrow<2>(l, gate_p, down_p); break;
         case 3: launch_narrow<3>(l, gate_p, down_p); break;
@@ -1582,7 +1723,7 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
         const std::size_t shared = std::max(staged(bank.hidden), staged(bank.intermediate));
         const auto fused = [&](auto gp, auto dp) {
             fused_experts_kernel<decltype(gp)::value, decltype(dp)::value><<<grid, kThreads, shared, stream>>>(
-                b, zp, zs, id, entries, top_k, gate_cap, up_cap, gate_groups, down_groups, act, y, sync);
+                b, zp, zs, id, entries, top_k, gate_cap, up_cap, gate_groups, down_groups, act, y, sync, delta);
         };
         using I1 = std::integral_constant<int, 1>;
         using I2 = std::integral_constant<int, 2>;
@@ -1602,15 +1743,15 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
         check_launch(op);
     } else if (bank.mxfp8()) {
         const MxBankArgs mx = mx_bank_args(bank, b);
-        gate_up_mx_kernel<<<gate_grid, kThreads, static_cast<std::size_t>(bank.hidden) * 4, stream>>>(mx, zp, zs, id, top_k, gate_cap, up_cap, act);
+        gate_up_mx_kernel<<<gate_grid, kThreads, static_cast<std::size_t>(bank.hidden) * 4, stream>>>(mx, zp, zs, id, top_k, gate_cap, up_cap, act, delta);
         check_launch(op);
         down_mx_kernel<<<down_grid, kThreads, static_cast<std::size_t>(bank.intermediate) * 4, stream>>>(mx, id, act, y);
         check_launch(op);
     } else {
         switch (gate_p) {
-        case 1: gate_up_kernel<1><<<gate_grid, kThreads, staged(bank.hidden), stream>>>(b, zp, zs, id, top_k, gate_cap, up_cap, act); break;
-        case 2: gate_up_kernel<2><<<gate_grid, kThreads, staged(bank.hidden), stream>>>(b, zp, zs, id, top_k, gate_cap, up_cap, act); break;
-        default: gate_up_kernel<4><<<gate_grid, kThreads, staged(bank.hidden), stream>>>(b, zp, zs, id, top_k, gate_cap, up_cap, act); break;
+        case 1: gate_up_kernel<1><<<gate_grid, kThreads, staged(bank.hidden), stream>>>(b, zp, zs, id, top_k, gate_cap, up_cap, act, delta); break;
+        case 2: gate_up_kernel<2><<<gate_grid, kThreads, staged(bank.hidden), stream>>>(b, zp, zs, id, top_k, gate_cap, up_cap, act, delta); break;
+        default: gate_up_kernel<4><<<gate_grid, kThreads, staged(bank.hidden), stream>>>(b, zp, zs, id, top_k, gate_cap, up_cap, act, delta); break;
         }
         check_launch(op);
         switch (down_p) {
@@ -1620,6 +1761,8 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
         }
         check_launch(op);
     }
+    // The LoRA's down term, from each entry's activation, onto its output before any combine.
+    if (lora != nullptr && lora->down.a != nullptr) { situ_lora_down_add(bank, act, ids, *lora, lora_u, y, stream); }
     if (weights != nullptr) {
         combine_kernel<<<dim3(cols, (bank.hidden + 255) / 256), 256, 0, stream>>>(y, static_cast<const float*>(weights->data), bank.hidden,
                                                                                    top_k, static_cast<float*>(out.data));

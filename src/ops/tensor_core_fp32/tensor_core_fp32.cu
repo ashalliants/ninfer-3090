@@ -238,13 +238,18 @@ __device__ __forceinline__ float situ(float g, float u, float gate_cap, float up
 // One block per column j of the expert's gate/up results c [2I, n]: a = situ(g, u) in FP32 into act (FP32 [I, n]).
 __global__ void __launch_bounds__(kThreads)
 situ_cols(const float* __restrict__ c, int inter, const float* __restrict__ row_inverse, const float* __restrict__ col_inverse, const float* scale_e,
-          float gate_cap, float up_cap, float* __restrict__ act) {
+          float gate_cap, float up_cap, float* __restrict__ act, const int* __restrict__ order, const float* __restrict__ delta,
+          float* __restrict__ act32) {
     const int j = blockIdx.x;
     const float s = (scale_e != nullptr ? *scale_e : 1.0F) * col_inverse[j];
     const float* cj = c + static_cast<std::int64_t>(j) * 2 * inter;
+    const std::int64_t entry = order != nullptr ? order[j] : 0;
     for (int r = threadIdx.x; r < inter; r += kThreads) {
-        const float g = cj[r] * row_inverse[r] * s, u = cj[inter + r] * row_inverse[inter + r] * s;
-        act[static_cast<std::int64_t>(j) * inter + r] = situ(g, u, gate_cap, up_cap);
+        float g = cj[r] * row_inverse[r] * s, u = cj[inter + r] * row_inverse[inter + r] * s;
+        if (delta != nullptr) { g += delta[entry * 2 * inter + r], u += delta[entry * 2 * inter + inter + r]; }
+        const float v = situ(g, u, gate_cap, up_cap);
+        act[static_cast<std::int64_t>(j) * inter + r] = v;
+        if (act32 != nullptr) { act32[entry * inter + r] = v; }
     }
 }
 
@@ -308,6 +313,10 @@ struct ExpertGemmArgs {
     int inter;
     float gate_cap, up_cap, act_scale;
     __half* act;
+    // An expert LoRA (moe_situ_experts_tc's lora): its gate/up terms per entry (FP32 [n, 2I] by the entry's own index,
+    // order[e]) added before situ, and situ's FP32 value saved for its down term (act32 [n, I]); both null without one.
+    const float* delta;
+    float* act32;
     // down: y[:, order[entry]] (H rows)
     int hidden;
     const int* order;
@@ -519,8 +528,14 @@ __global__ void __launch_bounds__(kEThreads) expert_gemm_kernel(ExpertGemmArgs a
                     g *= ldexpf(1.0F, -re[blockIdx.x * (kEM / 2) + r]), u *= ldexpf(1.0F, -re[a.inter + blockIdx.x * (kEM / 2) + r]);
                 }
                 g *= s, u *= s;
-                const float v = situ(g, u, a.gate_cap, a.up_cap) * a.act_scale;
-                a.act[static_cast<std::int64_t>(tile.start + n0 + n) * a.inter + blockIdx.x * (kEM / 2) + r] = __float2half_rn(v);
+                const int row = blockIdx.x * (kEM / 2) + r;
+                if (a.delta != nullptr) {
+                    const std::int64_t entry = a.order[e];
+                    g += a.delta[entry * 2 * a.inter + row], u += a.delta[entry * 2 * a.inter + a.inter + row];
+                }
+                const float sv = situ(g, u, a.gate_cap, a.up_cap);
+                if (a.act32 != nullptr) { a.act32[static_cast<std::int64_t>(a.order[e]) * a.inter + row] = sv; }
+                a.act[static_cast<std::int64_t>(tile.start + n0 + n) * a.inter + row] = __float2half_rn(sv * a.act_scale);
             }
         } else {
             for (int i = tid; i < kEM * (kEN / 2); i += kEThreads) {
@@ -581,14 +596,19 @@ gather_cols_f16(const __half* __restrict__ x16, int hidden, const int* __restric
 // gate/up epilogue), from the gate/up results c [2I, n].
 __global__ void __launch_bounds__(kThreads)
 situ_act_f16(const float* __restrict__ c, int inter, const int* __restrict__ order, int top_k, const float* __restrict__ x_inverse, const float* scale_e,
-             int expert, float gate_cap, float up_cap, float act_scale, __half* __restrict__ act) {
+             int expert, float gate_cap, float up_cap, float act_scale, __half* __restrict__ act, const float* __restrict__ delta,
+             float* __restrict__ act32) {
     const int j = blockIdx.x;
     const float s = (scale_e != nullptr ? scale_e[expert] : 1.0F) * x_inverse[order[j] / top_k];
     const float* cj = c + static_cast<std::int64_t>(j) * 2 * inter;
     __half* aj      = act + static_cast<std::int64_t>(j) * inter;
+    const std::int64_t entry = order[j];
     for (int r = threadIdx.x; r < inter; r += kThreads) {
-        const float g = cj[r] * s, u = cj[inter + r] * s;
-        aj[r] = __float2half_rn(situ(g, u, gate_cap, up_cap) * act_scale);
+        float g = cj[r] * s, u = cj[inter + r] * s;
+        if (delta != nullptr) { g += delta[entry * 2 * inter + r], u += delta[entry * 2 * inter + inter + r]; }
+        const float v = situ(g, u, gate_cap, up_cap);
+        if (act32 != nullptr) { act32[entry * inter + r] = v; }
+        aj[r] = __float2half_rn(v * act_scale);
     }
 }
 
@@ -729,8 +749,8 @@ std::uint64_t bf16_fp16_inexact(const Tensor& w, cudaStream_t stream) {
     return host;
 }
 
-std::size_t moe_situ_experts_tc_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, std::int64_t columns, bool combined,
-                                                 int blas_min_entries) {
+namespace {
+std::size_t tc_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, std::int64_t columns, bool combined, int blas_min_entries) {
     const std::size_t h = static_cast<std::size_t>(bank.hidden), i = static_cast<std::size_t>(bank.intermediate), n = static_cast<std::size_t>(entries);
     // The columns, which bound one expert's entries (a column's ids are distinct): unknown, at most the entries.
     const std::size_t m = columns > 0 && columns < entries ? static_cast<std::size_t>(columns) : n;
@@ -759,9 +779,20 @@ std::size_t moe_situ_experts_tc_workspace_bytes(const SituExpertBank& bank, std:
     }
     return common + std::max(act, hot) + 30 * 256;
 }
+} // namespace
+
+std::size_t moe_situ_experts_tc_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, std::int64_t columns, bool combined,
+                                                 int blas_min_entries, bool lora) {
+    // An expert LoRA's terms: its gate/up terms and the FP32 activation per entry, and the rank projections.
+    const std::size_t lora_bytes = lora ? aligned(static_cast<std::size_t>(entries) * 3 * static_cast<std::size_t>(bank.intermediate) * 4) +
+                                              aligned(static_cast<std::size_t>(entries) * 2 * kSituLoraMaxRank * 4)
+                                        : 0;
+    return lora_bytes + tc_workspace_bytes(bank, entries, columns, combined, blas_min_entries);
+}
+
 
 void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const Tensor* weights, float gate_cap, float up_cap,
-                         DeviceArena& workspace, Tensor& out, cudaStream_t stream, int blas_min_entries) {
+                         DeviceArena& workspace, Tensor& out, cudaStream_t stream, int blas_min_entries, const SituExpertLora* lora) {
     const char* op = "moe_situ_experts_tc";
     const int hidden = bank.hidden, inter = bank.intermediate;
     const std::int32_t cols = z.ne[1], top_k = ids.ne[0];
@@ -820,6 +851,21 @@ void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tens
     auto* d_order = static_cast<int*>(take(n * 4));
     auto* d_tiles = static_cast<ExpertTile*>(take(std::max<std::size_t>(tiles.size(), 1) * sizeof(ExpertTile)));
     float* y = weights != nullptr ? static_cast<float*>(take(static_cast<std::size_t>(hidden) * n * 4)) : static_cast<float*>(out.data);
+    // An expert LoRA: its gate/up terms of every entry before any expert runs (each situ site adds them), the FP32
+    // activations the sites save, and after every expert its down term onto y (moe_situ_experts' formula, in FP32).
+    float* lora_delta = nullptr;
+    float* lora_act   = nullptr;
+    float* lora_u     = nullptr;
+    if (lora != nullptr) {
+        situ_lora_check(bank, *lora, op);
+        lora_u   = static_cast<float*>(take(static_cast<std::size_t>(n) * 2 * kSituLoraMaxRank * 4));
+        lora_act = static_cast<float*>(take(static_cast<std::size_t>(n) * inter * 4));
+        if (lora->gate.a != nullptr || lora->up.a != nullptr) {
+            lora_delta = static_cast<float*>(take(static_cast<std::size_t>(n) * 2 * inter * 4));
+            situ_lora_gate_up_terms(bank, z, ids, *lora, lora_delta, lora_u, stream);
+        }
+        if (lora->down.a == nullptr) { lora_act = nullptr; }
+    }
     if (cudaMemcpyAsync(d_order, order.data(), n * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         (!tiles.empty() && cudaMemcpyAsync(d_tiles, tiles.data(), tiles.size() * sizeof(ExpertTile), cudaMemcpyHostToDevice, stream) != cudaSuccess)) {
         throw std::runtime_error(std::string(op) + ": the order upload failed");
@@ -875,7 +921,7 @@ void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tens
                                 bb.c1, CUDA_R_32F, 2 * inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                    "cublasGemmEx gate_up");
         situ_cols<<<ne, kThreads, 0, stream>>>(bb.c1, inter, bb.w_gu_inv, bb.xe_inv + at, bank.gate_up_scale != nullptr ? bank.gate_up_scale + e : nullptr,
-                                               gate_cap, up_cap, bb.act);
+                                               gate_cap, up_cap, bb.act, lora_delta != nullptr || lora_act != nullptr ? d_order + at : nullptr, lora_delta, lora_act);
         fp32_cols_to_f16<false><<<ne, kThreads, 0, stream>>>(bb.act, inter, nullptr, 1, inter, bb.a16, nullptr, bb.a_inv);
         check_launch(op);
         check_blas(cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, hidden, ne, inter, &one, bb.w_d, CUDA_R_16F, inter, bb.a16, CUDA_R_16F, inter, &zero, bb.c2,
@@ -902,6 +948,7 @@ void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tens
             a.records = bank.records, a.stride = g.stride, a.tiles = d_tiles;
             a.inter = inter, a.gate_cap = gate_cap, a.up_cap = up_cap, a.act_scale = act_scale, a.act = act;
             a.hidden = hidden, a.order = d_order, a.y = y;
+            a.delta = lora_delta, a.act32 = lora_act;
             if (!tiles.empty() && g.nvfp4) {
                 a.tiled = bank.tiled;
                 a.first = 0, a.second = g.up_offset, a.row_bytes = g.gate_row_bytes, a.k = hidden;
@@ -986,7 +1033,8 @@ void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tens
                     check_blas(cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, 2 * inter, ne, hidden, &one, w_gu, CUDA_R_16F, hidden, xg, CUDA_R_16F, hidden, &zero,
                                             c1, CUDA_R_32F, 2 * inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                "cublasGemmEx gate_up (NVFP4)");
-                    situ_act_f16<<<ne, kThreads, 0, stream>>>(c1, inter, d_order + at, top_k, x_inv, bank.gate_up_scale, e, gate_cap, up_cap, act_scale, a16);
+                    situ_act_f16<<<ne, kThreads, 0, stream>>>(c1, inter, d_order + at, top_k, x_inv, bank.gate_up_scale, e, gate_cap, up_cap, act_scale, a16,
+                                                              lora_delta, lora_act);
                     check_blas(cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, hidden, ne, inter, &one, w_d, CUDA_R_16F, inter, a16, CUDA_R_16F, inter, &zero, c2,
                                             CUDA_R_32F, hidden, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                "cublasGemmEx down (NVFP4)");
@@ -1000,6 +1048,7 @@ void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tens
             if (counts[static_cast<std::size_t>(e)] > 0) { bank_blas(e); }
         }
     }
+    if (lora_act != nullptr) { situ_lora_down_add(bank, lora_act, ids, *lora, lora_u, y, stream); }
     if (weights != nullptr) {
         require(weights->dtype == DType::FP32 && weights->is_contiguous() && weights->numel() == n, op, "weights must be FP32 [k, T]");
         combine_slots<<<cols, kThreads, 0, stream>>>(y, static_cast<const float*>(weights->data), hidden, top_k, static_cast<float*>(out.data));

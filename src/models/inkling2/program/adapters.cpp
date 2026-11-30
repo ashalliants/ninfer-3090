@@ -19,8 +19,9 @@ namespace {
 
 using Json = nlohmann::json;
 
-// An adapter of either form is a few megabytes at most; anything near this is not one.
-constexpr std::uint64_t kMaxFileBytes = 256ULL << 20;
+// An adapter of either form is a few megabytes, or under a gigabyte with every linear module adapted at rank 16;
+// anything near this is not one.
+constexpr std::uint64_t kMaxFileBytes = 4ULL << 30;
 
 class Refusal {
 public:
@@ -145,22 +146,92 @@ std::filesystem::path adapter_directory(const std::filesystem::path& path, const
     refusal.fail("'" + path.string() + "' is not a PEFT adapter directory (one holding adapter_config.json and adapter_model.safetensors)");
 }
 
-// "base_model.model.model.llm.layers.N.attn.wo_ud.lora_A.weight" -> N and A or B; any other name is refused.
-std::pair<std::uint32_t, bool> parse_lora_name(const std::string& name, std::uint32_t layers, const Refusal& refusal) {
-    constexpr std::string_view kPrefix = "base_model.model.model.llm.layers.", kTarget = ".attn.wo_ud.lora_";
-    const auto unsupported = [&] {
-        refusal.fail("tensor '" + name + "' targets a module Inkling-2 cannot adapt; the only supported LoRA target is "
-                     "model.llm.layers.N.attn.wo_ud (the attention output projection)");
-    };
-    if (name.rfind(kPrefix, 0) != 0) { unsupported(); }
-    std::size_t at = kPrefix.size(), digits = 0;
+// What one LoRA tensor's name addresses.
+struct LoraTarget {
+    enum Kind { Attention, Expert, Head } kind = Attention;
+    std::uint32_t layer = 0;
+    int index           = 0; // LoraSite or LoraExpertMatrix
+    bool is_a           = false;
+};
+
+constexpr const char* kSupportedTargets =
+    "the supported LoRA targets are model.llm.layers.N.attn.{wq_du, wr_du, gate_attn, wk_dv, wv_dv, wo_ud}, "
+    "model.llm.layers.N.mlp.experts.{w1, w3, w2} and the output head (lm_head / unembed)";
+
+// "base_model.model.model.llm.layers.N.attn.wo_ud.lora_A.weight" (PEFT), "language_model.layers.N.mlp.experts.w1.lora_B.weight"
+// (Tinker), "language_model.lm_head.lora_A.weight" and the like, and PEFT's top-level head
+// "base_model.model.lm_head.lora_A.weight" (a wrapper that holds the head outside the language model); any other name is refused.
+LoraTarget parse_lora_name(const std::string& name, std::uint32_t layers, const Refusal& refusal) {
+    const auto unsupported = [&] { refusal.fail("tensor '" + name + "' targets a module Inkling-2 cannot adapt; " + kSupportedTargets); };
+    std::string_view rest(name);
+    bool prefixed = false;
+    for (const std::string_view prefix : {std::string_view("base_model.model.model.llm."), std::string_view("base_model.model.language_model."),
+                                          std::string_view("language_model."), std::string_view("model.llm.")}) {
+        if (rest.substr(0, prefix.size()) == prefix) {
+            rest.remove_prefix(prefix.size());
+            prefixed = true;
+            break;
+        }
+    }
+    // PEFT's name for a head the wrapper holds itself: the output head, under no other prefix.
+    if (!prefixed && rest.substr(0, 25) == "base_model.model.lm_head.") {
+        rest.remove_prefix(17);
+        prefixed = true;
+    }
+    if (!prefixed) { unsupported(); }
+    LoraTarget target;
+    // The tail: ".lora_A.weight" or ".lora_B.weight".
+    constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
+    if (rest.size() > kA.size() && rest.substr(rest.size() - kA.size()) == kA) {
+        target.is_a = true;
+    } else if (!(rest.size() > kB.size() && rest.substr(rest.size() - kB.size()) == kB)) {
+        unsupported();
+    }
+    rest.remove_suffix(kA.size());
+    if (rest == "lm_head" || rest == "unembed") {
+        target.kind = LoraTarget::Head;
+        return target;
+    }
+    constexpr std::string_view kLayers = "layers.";
+    if (rest.substr(0, kLayers.size()) != kLayers) { unsupported(); }
+    rest.remove_prefix(kLayers.size());
+    std::size_t digits = 0;
     std::uint64_t layer = 0;
-    while (at < name.size() && name[at] >= '0' && name[at] <= '9' && digits < 6) { layer = layer * 10 + static_cast<std::uint64_t>(name[at++] - '0'), ++digits; }
-    if (digits == 0 || name.compare(at, kTarget.size(), kTarget) != 0) { unsupported(); }
-    const std::string rest = name.substr(at + kTarget.size());
-    if (rest != "A.weight" && rest != "B.weight") { unsupported(); }
+    while (digits < rest.size() && digits < 6 && rest[digits] >= '0' && rest[digits] <= '9') { layer = layer * 10 + static_cast<std::uint64_t>(rest[digits++] - '0'); }
+    if (digits == 0 || digits >= rest.size() || rest[digits] != '.') { unsupported(); }
+    rest.remove_prefix(digits + 1);
     refusal.require(layer < layers, "tensor '" + name + "' names layer " + std::to_string(layer) + "; Inkling-2 has " + std::to_string(layers));
-    return {static_cast<std::uint32_t>(layer), rest == "A.weight"};
+    target.layer = static_cast<std::uint32_t>(layer);
+    static const std::pair<std::string_view, int> attention[] = {{"attn.wq_du", kLoraQ},     {"attn.wr_du", kLoraRel}, {"attn.gate_attn", kLoraGate},
+                                                                 {"attn.wk_dv", kLoraK},     {"attn.wv_dv", kLoraV},   {"attn.wo_ud", kLoraOutput}};
+    static const std::pair<std::string_view, int> experts[] = {
+        {"mlp.experts.w1", kLoraExpertGate}, {"mlp.experts.w3", kLoraExpertUp}, {"mlp.experts.w2", kLoraExpertDown}};
+    for (const auto& [module, site] : attention) {
+        if (rest == module) {
+            target.kind = LoraTarget::Attention, target.index = site;
+            return target;
+        }
+    }
+    for (const auto& [module, matrix] : experts) {
+        if (rest == module) {
+            target.kind = LoraTarget::Expert, target.index = matrix;
+            return target;
+        }
+    }
+    refusal.fail("tensor '" + name + "' targets a module Inkling-2 cannot adapt; " + kSupportedTargets);
+}
+
+std::string shape_text(const std::vector<std::uint64_t>& shape) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < shape.size(); ++i) { out += (i > 0 ? ", " : "") + std::to_string(shape[i]); }
+    return out + "]";
+}
+
+// FP32 to BF16 bits, rounding to nearest even (the values are finite).
+std::uint16_t bf16_bits(float v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return static_cast<std::uint16_t>((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
 }
 
 } // namespace
@@ -208,32 +279,99 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config
 
     const auto file = read_file(directory / "adapter_model.safetensors", refusal);
     const Safetensors st = parse_safetensors(file, "adapter_model.safetensors", refusal);
-    const std::uint64_t in = std::uint64_t(config.heads) * config.head_dim, hidden = config.hidden_size;
-    std::vector<std::optional<std::vector<float>>> a(config.num_hidden_layers), b(config.num_hidden_layers);
+    const std::uint64_t h = config.hidden_size, q = std::uint64_t(config.heads) * config.head_dim, r = static_cast<std::uint64_t>(out.rank);
+    const std::uint64_t kv = std::uint64_t(config.kv_heads) * config.head_dim, rel = std::uint64_t(config.heads) * config.d_rel;
+    const std::uint64_t site_in[kLoraSites]  = {h, h, h, h, h, q};
+    const std::uint64_t site_out[kLoraSites] = {q, rel, q, kv, kv, h};
+    const char* const site_name[kLoraSites]  = {"wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud"};
+    const std::uint64_t expert_in[kLoraExpertMatrices]  = {h, h, config.moe_intermediate};
+    const std::uint64_t expert_out[kLoraExpertMatrices] = {config.moe_intermediate, config.moe_intermediate, h};
+    const char* const expert_name[kLoraExpertMatrices]  = {"w1", "w3", "w2"};
+    const std::uint32_t layers = config.num_hidden_layers;
+    // Each tensor's slot: [layer][site] for attention, [layer][matrix] for experts, and the head; A and B apart.
+    std::vector<std::array<const Entry*, 2 * kLoraSites>> attn(layers, std::array<const Entry*, 2 * kLoraSites>{});
+    std::vector<std::array<const Entry*, 2 * kLoraExpertMatrices>> expert(layers, std::array<const Entry*, 2 * kLoraExpertMatrices>{});
+    std::array<const Entry*, 2> head{};
+    std::array<std::string, 2> head_names;
     Fnv digest;
     digest.bytes(&out.scale, sizeof out.scale);
     for (const auto& [name, entry] : st.tensors) {
-        const auto [layer, is_a] = parse_lora_name(name, config.num_hidden_layers, refusal);
-        const std::vector<std::uint64_t> want = is_a ? std::vector<std::uint64_t>{std::uint64_t(out.rank), in}
-                                                     : std::vector<std::uint64_t>{hidden, std::uint64_t(out.rank)};
-        refusal.require(entry.shape == want, "tensor '" + name + "' is not [" + std::to_string(want[0]) + ", " + std::to_string(want[1]) +
-                                                 "] (r " + std::to_string(out.rank) + ", Inkling-2-Mini's wo_ud)");
-        auto& slot = (is_a ? a : b)[layer];
-        refusal.require(!slot, "tensor '" + name + "' appears twice");
-        slot = floats(entry, name, refusal);
+        const LoraTarget t = parse_lora_name(name, layers, refusal);
+        const Entry*& slot = t.kind == LoraTarget::Head      ? head[t.is_a ? 0 : 1]
+                           : t.kind == LoraTarget::Attention ? attn[t.layer][2 * t.index + (t.is_a ? 0 : 1)]
+                                                             : expert[t.layer][2 * t.index + (t.is_a ? 0 : 1)];
+        refusal.require(slot == nullptr, "tensor '" + name + "' appears twice");
+        slot = &entry;
+        std::vector<std::uint64_t> want;
+        std::string what;
+        if (t.kind == LoraTarget::Head) {
+            want = t.is_a ? std::vector<std::uint64_t>{r, h} : std::vector<std::uint64_t>{config.vocab_size, r};
+            what = "the output head";
+        } else if (t.kind == LoraTarget::Attention) {
+            want = t.is_a ? std::vector<std::uint64_t>{r, site_in[t.index]} : std::vector<std::uint64_t>{site_out[t.index], r};
+            what = std::string("attn.") + site_name[t.index];
+        } else {
+            // [n, r, in] / [n, out, r], n 1 (shared by every expert) or the expert count.
+            const std::uint64_t n = entry.shape.empty() ? 0 : entry.shape[0];
+            want = t.is_a ? std::vector<std::uint64_t>{n, r, expert_in[t.index]} : std::vector<std::uint64_t>{n, expert_out[t.index], r};
+            refusal.require(n == 1 || n == config.experts, "tensor '" + name + "' holds " + std::to_string(n) + " experts' matrices; Inkling-2-Mini has " +
+                                                               std::to_string(config.experts) + " (or 1, shared by all)");
+            what = std::string("mlp.experts.") + expert_name[t.index];
+        }
+        refusal.require(entry.shape == want, "tensor '" + name + "' is " + shape_text(entry.shape) + ", not " + shape_text(want) + " (r " +
+                                                 std::to_string(out.rank) + ", Inkling-2-Mini's " + what + ")");
         digest.bytes(name.data(), name.size());
         digest.bytes(entry.data, entry.bytes);
+        if (t.kind == LoraTarget::Head) { head_names[t.is_a ? 0 : 1] = name; }
     }
-    out.layers.resize(config.num_hidden_layers);
+    const auto take = [&](const Entry* e) {
+        std::vector<float> values(e->bytes / 4);
+        std::memcpy(values.data(), e->data, e->bytes);
+        for (const float v : values) { refusal.require(std::isfinite(v), "the adapter holds a non-finite value"); }
+        return values;
+    };
+    const auto take_bf16 = [&](const Entry* e) {
+        std::vector<std::uint16_t> values(e->bytes / 4);
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            float v = 0.0F;
+            std::memcpy(&v, e->data + i * 4, 4);
+            refusal.require(std::isfinite(v), "the adapter holds a non-finite value");
+            values[i] = bf16_bits(v);
+        }
+        return values;
+    };
+    out.sites.resize(layers);
+    out.layers.resize(layers);
+    out.experts.resize(layers);
     std::size_t adapted = 0;
-    for (std::uint32_t l = 0; l < config.num_hidden_layers; ++l) {
-        refusal.require(a[l].has_value() == b[l].has_value(), "layer " + std::to_string(l) + "'s wo_ud has only one of lora_A and lora_B");
-        if (a[l]) {
-            out.layers[l] = LoraAdapter::Pair{std::move(*a[l]), std::move(*b[l])};
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        for (int s = 0; s < kLoraSites; ++s) {
+            const Entry *a = attn[l][2 * s], *b = attn[l][2 * s + 1];
+            refusal.require((a == nullptr) == (b == nullptr), "layer " + std::to_string(l) + "'s attn." + site_name[s] + " has only one of lora_A and lora_B");
+            if (a == nullptr) { continue; }
+            out.sites[l][s] = LoraAdapter::Pair{take(a), take(b)};
+            ++adapted;
+        }
+        out.layers[l] = out.sites[l][kLoraOutput];
+        for (int m = 0; m < kLoraExpertMatrices; ++m) {
+            const Entry *a = expert[l][2 * m], *b = expert[l][2 * m + 1];
+            refusal.require((a == nullptr) == (b == nullptr),
+                            "layer " + std::to_string(l) + "'s mlp.experts." + expert_name[m] + " has only one of lora_A and lora_B");
+            if (a == nullptr) { continue; }
+            LoraAdapter::ExpertPair pair;
+            pair.a_experts = a->shape[0] == config.experts && config.experts > 1;
+            pair.b_experts = b->shape[0] == config.experts && config.experts > 1;
+            pair.a = take_bf16(a), pair.b = take_bf16(b);
+            out.experts[l][m] = std::move(pair);
             ++adapted;
         }
     }
-    refusal.require(adapted > 0, "adapter_model.safetensors adapts no layer");
+    refusal.require((head[0] == nullptr) == (head[1] == nullptr), "the output head has only one of lora_A and lora_B");
+    if (head[0] != nullptr) {
+        out.head = LoraAdapter::Pair{take(head[0]), take(head[1])};
+        ++adapted;
+    }
+    refusal.require(adapted > 0, "adapter_model.safetensors adapts no module");
     out.digest = digest.get();
     return out;
 }
@@ -309,25 +447,60 @@ std::vector<double> ablation_reference(const float* r, double w, const std::vect
 }
 
 DeviceLora::DeviceLora(const LoraAdapter& adapter) : rank(adapter.rank), scale(adapter.scale) {
+    // One buffer: every FP32 pair, then every expert pair's BF16 matrices, each at a 256-byte boundary.
+    const auto pad = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
     std::size_t total = 0;
-    for (const auto& layer : adapter.layers) {
-        if (layer) { total += (layer->a.size() + layer->b.size()) * 4; }
+    const auto count_pair = [&](const std::optional<LoraAdapter::Pair>& p) {
+        if (p) { total += pad(p->a.size() * 4) + pad(p->b.size() * 4); }
+    };
+    for (const auto& layer : adapter.sites) {
+        for (const auto& site : layer) { count_pair(site); }
     }
-    memory = DeviceBuffer(total);
-    std::size_t offset = 0;
-    for (const auto& layer : adapter.layers) {
-        if (!layer) {
-            a.push_back(nullptr), b.push_back(nullptr);
-            continue;
+    for (const auto& layer : adapter.experts) {
+        for (const auto& m : layer) {
+            if (m) { total += pad(m->a.size() * 2) + pad(m->b.size() * 2); }
         }
-        const auto* base = static_cast<const std::byte*>(memory.p);
-        memory.copy_from_host(layer->a.data(), layer->a.size() * 4, offset);
-        a.push_back(reinterpret_cast<const float*>(base + offset));
-        offset += layer->a.size() * 4;
-        memory.copy_from_host(layer->b.data(), layer->b.size() * 4, offset);
-        b.push_back(reinterpret_cast<const float*>(base + offset));
-        offset += layer->b.size() * 4;
     }
+    count_pair(adapter.head);
+    memory = DeviceBuffer(std::max<std::size_t>(total, 256));
+    auto* base = static_cast<std::byte*>(memory.p);
+    std::size_t offset = 0;
+    const auto upload = [&](const void* data, std::size_t bytes) {
+        memory.copy_from_host(data, bytes, offset);
+        const void* at = base + offset;
+        offset += pad(bytes);
+        return at;
+    };
+    const auto upload_pair = [&](const std::optional<LoraAdapter::Pair>& p) {
+        Site site;
+        if (p) {
+            site.a = static_cast<const float*>(upload(p->a.data(), p->a.size() * 4));
+            site.b = static_cast<const float*>(upload(p->b.data(), p->b.size() * 4));
+        }
+        return site;
+    };
+    for (const auto& layer : adapter.sites) {
+        std::array<Site, kLoraSites> s{};
+        for (int i = 0; i < kLoraSites; ++i) { s[static_cast<std::size_t>(i)] = upload_pair(layer[static_cast<std::size_t>(i)]); }
+        sites.push_back(s);
+        a.push_back(s[kLoraOutput].a), b.push_back(s[kLoraOutput].b);
+    }
+    for (const auto& layer : adapter.experts) {
+        bool any = false;
+        ops::SituExpertLora lora;
+        lora.rank = adapter.rank, lora.scale = adapter.scale;
+        ops::SituLoraMatrix* matrices[] = {&lora.gate, &lora.up, &lora.down};
+        for (int m = 0; m < kLoraExpertMatrices; ++m) {
+            const auto& pair = layer[static_cast<std::size_t>(m)];
+            if (!pair) { continue; }
+            any = true;
+            matrices[m]->a = upload(pair->a.data(), pair->a.size() * 2);
+            matrices[m]->b = upload(pair->b.data(), pair->b.size() * 2);
+            matrices[m]->a_experts = pair->a_experts, matrices[m]->b_experts = pair->b_experts;
+        }
+        experts.push_back(any ? std::optional<ops::SituExpertLora>(lora) : std::nullopt);
+    }
+    head = upload_pair(adapter.head);
 }
 
 DeviceAblation::DeviceAblation(const VisitAblation& ablation) : attn_w(ablation.attn_w), mlp_w(ablation.mlp_w) {
