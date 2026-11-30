@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/host_kv_arena.h"
-#include "models/qwen3_5/program/storage/logical_kv_store.h"
+#include "core/logical_kv_store.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer {
 
 class HostKVExtentStore;
 
@@ -750,4 +750,4 @@ inline HostKVExtentReservation::~HostKVExtentReservation() {
     if (owner_ != nullptr) { owner_->abort(*this); }
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer

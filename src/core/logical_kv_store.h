@@ -1,5 +1,9 @@
 #pragma once
 
+// Model-agnostic paged-KV bookkeeping (with kv_address_space.h and host_kv_store.h): logical pages over a
+// DeviceKVPagePool, their references, writers, committed coverage and Host replicas. Moved from Qwen3.5's program
+// storage so other models' programs (Inkling-2's shared KV pool) use the same stores.
+
 #include "core/paged_kv_cache.h"
 
 #include <algorithm>
@@ -14,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer {
 
 class LogicalKVPageStore;
 class HostKVExtentStore;
@@ -702,4 +706,4 @@ private:
     std::vector<DeviceKVPageLease> materialization_scratch_;
     std::uint32_t free_count_ = 0;
 };
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer

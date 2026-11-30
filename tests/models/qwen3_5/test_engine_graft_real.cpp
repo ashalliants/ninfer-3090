@@ -214,8 +214,8 @@ Json container_meta(const qwen::TextConfig& text, std::uint32_t slots, const cha
 // --- capture: prefill T in a bare Program and read its K/V rows and StateImage back ---
 
 struct AddressOwner {
-    qwen::detail::KVAddressSpaceStore* store = nullptr;
-    qwen::detail::KVAddressSpaceHandle handle;
+    ninfer::KVAddressSpaceStore* store = nullptr;
+    ninfer::KVAddressSpaceHandle handle;
     ~AddressOwner() {
         if (store && store->active(handle)) { store->deactivate(handle); }
         if (store && !store->release_after_deactivate(handle)) { std::terminate(); }
