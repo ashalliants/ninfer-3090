@@ -74,3 +74,8 @@ ninfer_add_test(ninfer_inkling2_lora_loader_test
   LIBRARIES ninfer_artifact ninfer_core ninfer::json)
 # The same adapter through DeviceLora's upload: each site, expert matrix and the head read back from the device (gpu).
 add_test(NAME ninfer_inkling2_lora_loader_device_test COMMAND ninfer_inkling2_lora_loader_test --device)
+
+# The reasoning-loop guard, fed reasoning text the way the core feeds it (CPU only, no kernels).
+ninfer_add_test(ninfer_inkling2_reasoning_loop_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp")

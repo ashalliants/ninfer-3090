@@ -17,6 +17,7 @@
 #include "ninfer/ops/dspark_fp32.h"
 #include "ninfer/ops/sampling.h"
 #include "models/inkling2/program/text_program.h"
+#include "models/inkling2/frontend/reasoning_loop.h"
 #include "models/inkling2/program/vision_program.h"
 #include "text/grammar.h"
 
@@ -106,6 +107,7 @@ void extend_drafter(ink::Drafter& drafter, std::span<const Tensor> taps, std::in
 }
 // <|end_message|><|message_model|><|content_text|>: what a thinking budget injects to close the reasoning.
 constexpr std::uint32_t kCloseTokens = 3;
+
 // <|message_model|><|content_thinking|>: the model opens its own turn (the template has no generation prompt).
 constexpr std::uint32_t kOpenTokens = 2;
 
@@ -1019,9 +1021,6 @@ void Inkling2Core::check_request(const ResolvedRequestOptions& options) const {
     if (options.output.raw || options.stop.publish_stop_token) {
         throw std::invalid_argument("Inkling-2 publishes decoded text only: no raw output or published stop token");
     }
-    if (options.execution.thinking.loop != ReasoningLoopAction::Off) {
-        throw std::invalid_argument("Inkling-2 has no reasoning-loop guard: run without --reasoning-loop");
-    }
 }
 
 Inkling2Core::Submission Inkling2Core::submit(ink::PreparedPrompt prompt, PromptSummary summary, double prepare_seconds,
@@ -1377,6 +1376,7 @@ void Inkling2Core::run(Job& job) {
     Clock::time_point first_token{};
     Clock::time_point decode_mark{}; // where the decode time counted so far ends
     std::uint32_t thinking_tokens = 0;
+    ink::LoopWatch loop(exec.thinking.loop);
     const auto emit = [&](std::vector<OutputDelta> deltas) {
         if (!streaming) { return; }
         for (OutputDelta& d : deltas) { job.post(std::move(d)); }
@@ -1731,13 +1731,30 @@ void Inkling2Core::run(Job& job) {
         }
         // The close also comes early when only it and one answer token still fit (a longer opening than kOpenTokens).
         const bool no_room = out.generated_token_ids.size() + kCloseTokens + 1 >= exec.requested_output_tokens;
+        // Forwarding this token and the close must fit; the answer token after them is only sampled.
+        const bool close_fits = committed() + 1 + kCloseTokens <= static_cast<std::int64_t>(options_.max_context);
         if (exec.thinking.effective_budget && decoder.in_reasoning() && forced.empty() && !out.thinking.applied &&
-            (thinking_tokens >= *exec.thinking.effective_budget || no_room) &&
-            // Forwarding this token and the close must fit; the answer token after them is only sampled.
-            committed() + 1 + kCloseTokens <= static_cast<std::int64_t>(options_.max_context)) {
+            (thinking_tokens >= *exec.thinking.effective_budget || no_room) && close_fits) {
             forced                    = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
             out.thinking.applied      = true;
             out.thinking.injected_tokens += kCloseTokens;
+        }
+        const auto loop_step = !injected && decoder.in_reasoning() && forced.empty() && !out.thinking.applied
+                                   ? loop.after_token(decoder.reasoning(), thinking_tokens, out.generated_token_ids.size(),
+                                                      exec.requested_output_tokens, kCloseTokens, close_fits)
+                                   : ink::LoopWatch::Step::Continue;
+        if (loop_step != ink::LoopWatch::Step::Continue) {
+            out.thinking.loop_detected        = true;
+            out.thinking.loop_thinking_tokens = thinking_tokens;
+            out.thinking.loop_coverage        = static_cast<float>(loop.coverage());
+            if (loop_step == ink::LoopWatch::Step::Conclude) {
+                forced                    = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
+                out.thinking.applied      = true;
+                out.thinking.injected_tokens += kCloseTokens;
+            } else {
+                out.finish_reason = FinishReason::OutputLimit;
+                break;
+            }
         }
         if (job.observation.live_timings && streaming) {
             const auto now = Clock::now();
@@ -1812,6 +1829,7 @@ struct Inkling2Core::Active {
     std::vector<float> host;    // a sampled request's logits column
     Clock::time_point first_token{}, decode_mark{};
     std::uint32_t thinking_tokens = 0;
+    std::unique_ptr<ink::LoopWatch> loop; // the reasoning-loop guard, set at start()
     bool argmax_on_device = false;
     TokenId next = 0;
 };
@@ -1961,6 +1979,7 @@ bool Inkling2Core::prefill_step(Active& a) {
     a.stop_ids        = stop.token_ids;
     if (stop.include_model_defaults) { a.stop_ids.push_back(ink::token::kEndSampling); }
     a.decoder = std::make_unique<ink::OutputDecoder>(*frontend_, stop.strings, job.options.tool_choice.mode != ToolChoiceMode::None, prompt.tools);
+    a.loop = job.options.execution.thinking.loop == ReasoningLoopAction::Off ? nullptr : std::make_unique<ink::LoopWatch>(job.options.execution.thinking.loop);
     a.rng.seed(exec.sampling.seed);
     a.argmax_on_device = exec.sampling.temperature <= 0.0F && exec.sampling.presence_penalty == 0.0F && exec.sampling.frequency_penalty == 0.0F &&
                          !job.constraint;
@@ -2055,13 +2074,30 @@ bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
         return false;
     }
     const std::int64_t committed = programs_->text.position_of(a.slot); // every chosen token but `next` is forwarded
-    const bool no_room = out.generated_token_ids.size() + kCloseTokens + 1 >= exec.requested_output_tokens;
+    const bool no_room    = out.generated_token_ids.size() + kCloseTokens + 1 >= exec.requested_output_tokens;
+    const bool close_fits = committed + 1 + kCloseTokens <= static_cast<std::int64_t>(options_.max_context);
     if (exec.thinking.effective_budget && a.decoder->in_reasoning() && a.forced.empty() && !out.thinking.applied &&
-        (a.thinking_tokens >= *exec.thinking.effective_budget || no_room) &&
-        committed + 1 + kCloseTokens <= static_cast<std::int64_t>(options_.max_context)) {
+        (a.thinking_tokens >= *exec.thinking.effective_budget || no_room) && close_fits) {
         a.forced             = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
         out.thinking.applied = true;
         out.thinking.injected_tokens += kCloseTokens;
+    }
+    const auto loop_step = a.loop && !injected && a.decoder->in_reasoning() && a.forced.empty() && !out.thinking.applied
+                               ? a.loop->after_token(a.decoder->reasoning(), a.thinking_tokens, out.generated_token_ids.size(),
+                                                     exec.requested_output_tokens, kCloseTokens, close_fits)
+                               : ink::LoopWatch::Step::Continue;
+    if (loop_step != ink::LoopWatch::Step::Continue) {
+        out.thinking.loop_detected        = true;
+        out.thinking.loop_thinking_tokens = a.thinking_tokens;
+        out.thinking.loop_coverage        = static_cast<float>(a.loop->coverage());
+        if (loop_step == ink::LoopWatch::Step::Conclude) {
+            a.forced             = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
+            out.thinking.applied = true;
+            out.thinking.injected_tokens += kCloseTokens;
+        } else {
+            out.finish_reason = FinishReason::OutputLimit;
+            return false;
+        }
     }
     if (job.observation.live_timings && streaming) {
         const auto now = Clock::now();

@@ -429,19 +429,17 @@ int main() {
             (void)engine.prepare_tokens({});
             check(false, "an empty token prompt is refused");
         } catch (const std::invalid_argument&) {}
-        try {
-            auto looped                         = greedy(8);
-            looped.execution.thinking.loop      = ninfer::ReasoningLoopAction::Conclude;
-            (void)engine.generate(engine.prepare(question()), looped);
-            check(false, "a reasoning-loop guard is refused");
-        } catch (const std::invalid_argument&) {}
-        try {
-            // Also where the Engine answers without the core.
-            auto none                         = greedy(0);
-            none.execution.thinking.loop      = ninfer::ReasoningLoopAction::Conclude;
-            (void)engine.generate(engine.prepare(question()), none);
-            check(false, "a zero-output request is checked too");
-        } catch (const std::invalid_argument&) {}
+        {
+            // The reasoning-loop guard is accepted; a reasoning that does not repeat runs as without it (the guard
+            // firing is tests/models/inkling2/test_reasoning_loop.cpp, and served on a looping LoRA).
+            auto looped                    = greedy(64);
+            looped.execution.thinking.loop = ninfer::ReasoningLoopAction::Conclude;
+            const auto guarded             = engine.generate(engine.prepare(question()), looped);
+            const auto plain               = engine.generate(engine.prepare(question()), greedy(64));
+            check(guarded.generated_token_ids == plain.generated_token_ids && !guarded.thinking.loop_detected &&
+                      !guarded.thinking.applied,
+                  "a reasoning-loop guard is accepted and changes nothing when the reasoning does not repeat");
+        }
         for (int which = 0; which < 2; ++which) {
             try {
                 auto raw = greedy(8);
