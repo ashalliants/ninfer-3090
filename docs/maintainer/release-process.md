@@ -361,7 +361,7 @@ had changed the objects); packaging a few minutes each.
 - **Put no exact archive byte sizes in the release notes.** The archives embed the notes, so every notes edit
   changes every archive's size and hash. v0.21.0 was packaged three times because the first draft quoted
   exact sizes taken from the previous package. Use rounded sizes ("about 343 MB") in the notes; put the exact
-  figures in the PR/release description and the `SHA256SUMS` files. Fill in Verification text and sizes, commit
+  figures in the PR or release description (the `SHA256SUMS` files hold hashes only, not sizes). Fill in Verification text and sizes, commit
   once, then package once.
 - **Quote binary sizes from the tree you ship.** The doc and skill said the V100 `ninfer-serve` was 448 MB;
   the release tree measured 524 MB (the 448 figure was the PR branch). Check `ls -l` on the unpacked archive

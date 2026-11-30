@@ -242,7 +242,7 @@ lists and tests key on it; `ninfer_cuda_ptx()` in `cmake/NinferTargets.cmake` se
 `CUDA_ARCHITECTURES` to `70-real` instead. The driver keeps only the machine code once loaded, so
 dropping PTX saves disk and download, not RAM: the largest object's image went from 33 MiB to 8 MiB
 with identical SASS. The V100 `ninfer-serve` is 1,473 MB with `-lineinfo` and PTX, 841 MB without
-`-lineinfo`, and 448 MB without either; `package-release.sh` refuses a V100 tree whose
+`-lineinfo`, and about 524 MB without either (524,116,824 bytes in the shipped v0.21.0 tree; a PR-branch build measured 448 MB, so quote the shipped tree); `package-release.sh` refuses a V100 tree whose
 `NINFER_CUDA_PTX_EFFECTIVE` is on. Both packagers read these cache entries the way CMake's
 `if(<variable>)` does; `tests/release/cmake-truth-values.txt` holds what `cmake -P` makes of each test
 value, and `scripts/check-linux-scripts.sh` and `tests/release/test-package-release-cache.ps1` check
