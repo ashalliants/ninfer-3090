@@ -3362,7 +3362,8 @@ private:
     // Sizes and opens the tier: the page record (every attention layer's five planes of one page),
     // the state image, the slabs and the descriptor buffer; the NVMe tier when one is configured (its
     // RAM cache the Host bytes), else the pinned Host tier. An NVMe tier that cannot be opened falls
-    // back to the Host tier; a tier that cannot be pinned leaves prefix reuse off. Each says so.
+    // back to the Host tier; a Host tier that cannot be pinned is retried at halves of its size, and
+    // only one that cannot pin two checkpoints leaves prefix reuse off. Each says so.
     void setup_context_cache() {
         // The layout the RAM ledger already checked the tiers against (checkpoint_geometry).
         CheckpointGeometry geometry = checkpoint_geometry(plan_, c_);
@@ -3419,16 +3420,29 @@ private:
             const std::size_t descriptors =
                 static_cast<std::size_t>(plan_.pages) * plan_.kv.layers.size() * 5 + image_bytes_ / kGatherPiece + 8 * image_slabs_ +
                 4 * plan_.sections.size() + 64;
-            try {
-                tier_ = std::make_unique<HostTier>(ram_slabs, record, descriptors);
-            } catch (const std::exception& error) {
-                diagnostic(std::string("context cache: could not pin its Host tier (") + error.what() + "); prefix reuse is off");
+            // A pin the ledger allowed can still be refused (#503); a smaller tier keeps prefix reuse on.
+            auto pinned = pin_host_tier(ram_slabs, 2 * image_slabs_, [&](std::uint32_t attempt) {
+                return std::make_unique<HostTier>(attempt, record, descriptors);
+            });
+            const std::string failure = std::move(pinned.failure);
+            slabs                     = pinned.slabs;
+            tier_                     = std::move(pinned.tier);
+            if (!tier_) {
+                diagnostic("context cache: could not pin its Host tier (" + failure + ", and every smaller size down to two "
+                           "checkpoints); prefix reuse is off");
                 return;
             }
-            slabs = ram_slabs;
-            char line[200];
-            std::snprintf(line, sizeof(line), "%.2f GiB pinned Host tier", static_cast<double>(ram_slabs) * record / (1ULL << 30));
+            char line[300];
+            std::snprintf(line, sizeof(line), "%.2f GiB pinned Host tier", static_cast<double>(slabs) * record / (1ULL << 30));
             where = line;
+            if (slabs < ram_slabs) {
+                std::snprintf(line, sizeof(line),
+                              "%.2f GiB pinned Host tier (the planned %.2f GiB could not be pinned: %s; "
+                              "--host-context-mib sets the size)",
+                              static_cast<double>(slabs) * record / (1ULL << 30),
+                              static_cast<double>(ram_slabs) * record / (1ULL << 30), failure.c_str());
+                where = line;
+            }
         }
         cache_ = std::make_unique<HostCheckpointStore>(slabs, record);
         cache_->on_free([tier = tier_.get()](std::uint32_t slab) { tier->discard(slab); });

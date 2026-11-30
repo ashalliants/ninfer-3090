@@ -367,6 +367,14 @@ std::string context_store_off_after_setup(const std::string& cause) {
     return std::string(kStoreOff) + "the cache could not be set up (" + cause + ")." + kStoreOffEnd;
 }
 
+std::vector<std::uint32_t> host_tier_pin_attempts(std::uint32_t slabs, std::uint32_t minimum) {
+    std::vector<std::uint32_t> out;
+    if (minimum == 0 || slabs < minimum) { return out; }
+    for (std::uint32_t size = slabs; size > minimum; size /= 2) { out.push_back(size); }
+    out.push_back(minimum);
+    return out;
+}
+
 std::string HostMemoryLedger::describe() const {
     char line[640];
     std::snprintf(line, sizeof(line),

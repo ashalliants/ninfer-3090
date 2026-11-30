@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -788,6 +789,64 @@ void test_context_store_start() {
             "a cache that did not open after the ledger turns the store off with its cause");
 }
 
+// #503: a Host tier whose pin is refused is retried at halves of its size, down to two checkpoints,
+// instead of turning prefix reuse off.
+void test_host_tier_pin_attempts() {
+    using V = std::vector<std::uint32_t>;
+    require(host_tier_pin_attempts(1000, 100) == V{1000, 500, 250, 125, 100}, "halves down to the minimum, minimum last");
+    require(host_tier_pin_attempts(400, 100) == V{400, 200, 100}, "an exact half that is the minimum is tried once");
+    require(host_tier_pin_attempts(100, 100) == V{100}, "a plan at the minimum is tried once");
+    require(host_tier_pin_attempts(99, 100).empty(), "a plan below the minimum tries nothing");
+    require(host_tier_pin_attempts(1000, 0).empty(), "no checkpoint geometry tries nothing");
+    // An odd-sized plan: every attempt is smaller than the last and the last holds two checkpoints.
+    const V real = host_tier_pin_attempts(4095, 80);
+    require(real.front() == 4095 && real.back() == 80, "first the plan, last two checkpoints");
+    require(std::is_sorted(real.rbegin(), real.rend()) && std::adjacent_find(real.begin(), real.end()) == real.end(),
+            "strictly decreasing");
+}
+
+// The retry itself (pin_host_tier, what Program::setup_context_cache runs): a fake allocator that
+// refuses every size above `limit` stands in for cudaHostAlloc. A refused attempt leaves nothing
+// allocated, the first tier that opens is kept, and when every size is refused nothing is kept
+// and the first refusal is reported.
+void test_pin_host_tier_retries() {
+    struct Fake {
+        int* live;
+        explicit Fake(int* counter) : live(counter) { ++*live; }
+        ~Fake() { --*live; }
+    };
+    int live = 0;
+    std::vector<std::uint32_t> tried;
+    const auto opener = [&](std::uint32_t limit) {
+        return [&, limit](std::uint32_t slabs) {
+            tried.push_back(slabs);
+            auto tier = std::make_unique<Fake>(&live);
+            if (slabs > limit) { throw std::runtime_error("cudaHostAlloc of " + std::to_string(slabs) + " refused"); }
+            return tier;
+        };
+    };
+
+    auto fits = pin_host_tier(1000, 100, opener(1000));
+    require(fits.tier && fits.slabs == 1000 && fits.failure.empty() && tried == std::vector<std::uint32_t>{1000},
+            "a pin that succeeds is tried once at the planned size");
+    fits.tier.reset();
+
+    tried.clear();
+    auto smaller = pin_host_tier(1000, 100, opener(300));
+    require(smaller.tier && smaller.slabs == 250 && tried == std::vector<std::uint32_t>{1000, 500, 250},
+            "a refused pin is retried at halves until one opens");
+    require(smaller.failure == "cudaHostAlloc of 1000 refused", "the first refusal is kept for the log");
+    require(live == 1, "a refused attempt left its allocation behind");
+    smaller.tier.reset();
+
+    tried.clear();
+    auto none = pin_host_tier(1000, 100, opener(50));
+    require(!none.tier && none.slabs == 0 && tried == std::vector<std::uint32_t>{1000, 500, 250, 125, 100},
+            "every size down to two checkpoints is tried before giving up");
+    require(none.failure == "cudaHostAlloc of 1000 refused" && live == 0,
+            "giving up keeps nothing allocated and reports the first refusal");
+}
+
 int main() {
     try {
         test_context_store_start();
@@ -809,6 +868,8 @@ int main() {
         test_hot_embedding_ledgers();
         partial_plan_bytes();
         partial_plan_wddm_cap_warning();
+        test_host_tier_pin_attempts();
+        test_pin_host_tier_retries();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
