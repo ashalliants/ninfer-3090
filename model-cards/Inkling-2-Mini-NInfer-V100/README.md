@@ -146,7 +146,8 @@ calls (`parallel_tool_calls` honoured), reasoning and thinking budgets, stop str
   reuses nothing below 8,192 tokens).
 - **Opt-in adapters:** `--lora NAME=DIR` loads a PEFT LoRA on any linear module (attention, routed experts, head),
   such as the [OpenUncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored) uncensoring LoRA or
-  [ccore's 3D Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder) (Three.js scenes; its `adapter/` folder),
+  [ccore's 3D Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder) (Three.js scenes; its `adapter/` folder;
+  serve it with `--reasoning-loop conclude`, as its long reasoning can loop),
   and `--graft NAME=FILE` the [satellitedown](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
   per-visit ablation. Only a request that names one (`"lora"` or `"graft"`) runs with it. Any other request, and any
   server that loads none, runs the base model unchanged.

@@ -899,7 +899,9 @@ bit of the LoRA's sums (`__fadd_rn`), so finishing is not a property of a route.
 the checkpoints: the artifact's attention matrices and head rows equal the base's bit for bit (layers 0 and 5), its
 BF16 experts' gate and up rows are the base's even and odd `w13` rows, the publisher's merged checkpoint changes
 only the six adapted attention matrices outside the experts (layer 3, every other tensor equal), and it adds the
-`w1` term to the even rows. Inkling-2 refuses `--reasoning-loop`; that guard is the fix, not the adapter route.
+`w1` term to the even rows. The reasoning-loop guard is the fix, not the adapter route: with `--reasoning-loop
+conclude` all six scenes it was given (the three prompts, greedy and sampled) finish with a complete page, the guard
+firing after 2,560-11,264 thinking tokens at 31-100% repeated, in 9,558-23,014 tokens.
 
 **The ablation graft.** The reference hooks `post_attention_convolution` and `post_mlp_convolution`, whose outputs
 are a visit's only writes into the attention-residual blocks, and keys the 48 directions on the visit index (layers

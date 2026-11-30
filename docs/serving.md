@@ -2855,8 +2855,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"model": "m", "graft": "abli
 - **Prefill with an expert LoRA.** A request that selects a LoRA on the routed experts runs them on the tensor
   cores, which add its terms in FP32 beside their FP16 products, 1,024 columns at a time (narrower forwards and
   decode on the CUDA-core kernels): see the measurements below.
-- **Long reasoning can loop.** The 3D Coder reasons tersely ("Need ...") and, on long scene prompts, can start
-  repeating itself: Inkling-2 has no `--reasoning-loop` guard yet, so such a request runs to its `max_tokens`.
+- **Long reasoning can loop; run it with `--reasoning-loop conclude`.** The 3D Coder reasons tersely ("Need ...")
+  and, on long scene prompts, starts repeating itself. Without the guard such a request runs to its `max_tokens`;
+  with `conclude` the guard closes the reasoning and the model writes the scene (measurements below).
 
 Measured on a V100 (greedy; 20 prompts of `mlabonne/harmful_behaviors` with `reasoning_effort` `none`, judged by
 refusal markers, so a deflecting answer counts as complied; KLD from the base model over 2,048 tokens of mixed text;
@@ -2881,7 +2882,7 @@ both adapters and the graft loaded; branch `feat/inkling2-all-linear-lora`, 2026
 | Prefill, 10,860-token prompt | 6.0 s (1,910 tok/s) | **9.2 s** (18.7 s on the CUDA-core route) |
 | Decode tok/s on a long scene (DFlash2 acceptance) | 111.5 (75.3%) | 102.8 (75.2%) |
 | Decode tok/s, 400-token Python answer, greedy (acceptance) | 120.6 (78%) | 83.0 (69%) |
-| Three.js scenes finished within 32,768 tokens | 1 of 1 (25,089 tokens) | 1 of 11 runs |
+| Three.js scenes finished within 32,768 tokens | 1 of 1 (25,089 tokens) | 1 of 11 runs; **6 of 6** with `--reasoning-loop conclude` |
 
 The scenes: three prompts with the card's system prompt, greedy on both expert routes and sampled (temperature 0.8,
 top-p 0.95) on the tensor cores; the one that finished (13,126 tokens, a sunset lighthouse with its own orbit and
@@ -2891,6 +2892,11 @@ reasoning repeating a handful of lines to the limit. The adapter's terms were ch
 merged checkpoint (every adapted module, the expert gate and up rows) and the artifact's rows against the base
 checkpoint's (bit for bit), so the loops are the adapter's at long reasoning, not its wiring. Requests without the
 adapter, and with the OpenUncensored LoRA, return the same tokens as the previous build.
+
+With `--reasoning-loop conclude` (same server, branch `feat/inkling2-reasoning-loop`, 2026-11-30) all six scenes it
+was given finish with a complete page: the three prompts greedy and sampled (0.8 / 0.95, seed 7). The guard fired in
+each, after 2,560-11,264 thinking tokens (31-100% repeated), and the answers took 9,558-23,014 tokens in all
+(80-259 s, decode 89-120 tok/s), against 32,768 tokens of loop each without it.
 
 The [Inkling-2 notes](maintainer/inkling2-model.md#adapters-opt-in) give the hook points and the tests.
 
