@@ -1,8 +1,8 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/host_gather.h"
-#include "models/qwen3_5/program/storage/host_kv_store.h"
-#include "models/qwen3_5/program/storage/kv_address_space.h"
+#include "core/host_kv_store.h"
+#include "core/kv_address_space.h"
 #include "models/qwen3_5/program/storage/state_store.h"
 
 #include "models/qwen3_5/state/state_image.h"
@@ -282,9 +282,9 @@ void test_kv_store(ninfer::DeviceContext& device) {
     const std::array host_layouts{host_layout};
     ninfer::HostContextArena host_backing(host_layout.page_stride * 8, host_layout.page_stride);
     ninfer::HostKVArena host_arena(host_backing, host_layouts);
-    store::LogicalKVPageStore pages(physical_pages, physical_pages.capacity_pages() + 8U);
-    store::HostKVExtentStore extents(host_arena, 8);
-    store::KVAddressSpaceStore addresses(pages, physical_tables, 4, 4);
+    ninfer::LogicalKVPageStore pages(physical_pages, physical_pages.capacity_pages() + 8U);
+    ninfer::HostKVExtentStore extents(host_arena, 8);
+    ninfer::KVAddressSpaceStore addresses(pages, physical_tables, 4, 4);
 
     const auto address = addresses.create_active(3, 0, device.stream);
     expect(address.has_value(), "active KV address allocation");
@@ -919,8 +919,8 @@ void test_cancel_alias_during_prefix_fork(ninfer::DeviceContext& device) {
     const ninfer::DeviceSpan backing{arena.base(), arena.capacity()};
     ninfer::DeviceKVPagePool physical_pages(backing, page_layout);
     ninfer::KVExecutionTablePool physical_tables(backing, table_layout, physical_pages);
-    store::LogicalKVPageStore pages(physical_pages, physical_pages.capacity_pages());
-    store::KVAddressSpaceStore addresses(pages, physical_tables, 3, 3);
+    ninfer::LogicalKVPageStore pages(physical_pages, physical_pages.capacity_pages());
+    ninfer::KVAddressSpaceStore addresses(pages, physical_tables, 3, 3);
     const ninfer::Tensor& plane = physical_pages.plane(0);
     const auto page_data        = [&](std::int32_t index) {
         return static_cast<unsigned char*>(plane.data) + index * plane.nb[3];
@@ -1030,8 +1030,8 @@ void test_shared_kv_directory(ninfer::DeviceContext& device) {
     const ninfer::DeviceSpan backing{arena.base(), arena.capacity()};
     ninfer::DeviceKVPagePool physical_pages(backing, page_layout);
     ninfer::KVExecutionTablePool physical_tables(backing, table_layout, physical_pages);
-    store::LogicalKVPageStore pages(physical_pages, physical_pages.capacity_pages());
-    store::KVAddressSpaceStore addresses(pages, physical_tables, 3, 68);
+    ninfer::LogicalKVPageStore pages(physical_pages, physical_pages.capacity_pages());
+    ninfer::KVAddressSpaceStore addresses(pages, physical_tables, 3, 68);
 
     const auto source = addresses.create_active(full_pages + 1, 0, device.stream);
     expect(source.has_value(), "long shared-directory source allocation");
@@ -1041,7 +1041,7 @@ void test_shared_kv_directory(ninfer::DeviceContext& device) {
     device.synchronize();
     const auto source_mapping = read_block_table(physical_tables, 0, full_pages + 1);
     addresses.deactivate(*source);
-    std::vector<store::LogicalKVPageHandle> shared_pages;
+    std::vector<ninfer::LogicalKVPageHandle> shared_pages;
     for (std::uint32_t page = 0; page < full_pages; ++page) {
         shared_pages.push_back(addresses.logical_page(*source, page));
     }
@@ -1209,8 +1209,8 @@ void test_history_prefix_view(ninfer::DeviceContext& context, ninfer::PagedKVPla
     ninfer::DeviceArena arena(builder.finish(256));
     ninfer::DeviceKVPagePool pool({arena.base(), arena.capacity()}, page_layout);
     ninfer::KVExecutionTablePool tables({arena.base(), arena.capacity()}, table_layout, pool);
-    store::LogicalKVPageStore pages(pool, 12);
-    store::KVAddressSpaceStore addresses(pages, tables, 4, 6);
+    ninfer::LogicalKVPageStore pages(pool, 12);
+    ninfer::KVAddressSpaceStore addresses(pages, tables, 4, 6);
     const auto source      = addresses.create_active(5, 0, context.stream).value();
     const auto destination = addresses.create_inactive().value();
     addresses.ensure_mapped_to_tokens(source, endpoint, context.stream);
@@ -1342,8 +1342,8 @@ void test_plane_range_restore(ninfer::DeviceContext& context, ninfer::PagedKVPla
     ninfer::DeviceArena arena(builder.finish(256));
     ninfer::DeviceKVPagePool pool({arena.base(), arena.capacity()}, page_layout);
     ninfer::KVExecutionTablePool tables({arena.base(), arena.capacity()}, table_layout, pool);
-    store::LogicalKVPageStore pages(pool, pages_used);
-    store::KVAddressSpaceStore addresses(pages, tables, 2, pages_used);
+    ninfer::LogicalKVPageStore pages(pool, pages_used);
+    ninfer::KVAddressSpaceStore addresses(pages, tables, 2, pages_used);
     const auto address = addresses.create_active(pages_used, 0, context.stream).value();
     addresses.ensure_mapped_to_tokens(address, pages_used * page_size, context.stream);
     std::vector<ninfer::DeviceKVPageHandle> handles;

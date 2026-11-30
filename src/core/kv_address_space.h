@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen3_5/program/storage/logical_kv_store.h"
+#include "core/logical_kv_store.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer {
 
 class KVAddressSpaceStore;
 
@@ -1211,4 +1211,4 @@ inline KVPrefixForkReservation::~KVPrefixForkReservation() {
 inline KVActivePrefixViewReservation::~KVActivePrefixViewReservation() {
     if (owner_ != nullptr) { owner_->abort_active_prefix_view(*this); }
 }
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer
