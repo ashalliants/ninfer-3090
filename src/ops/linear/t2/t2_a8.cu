@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -134,7 +135,9 @@ int sm70_dp4a_rows() {
     static const int rows = [] {
         const char* value = std::getenv("NINFER_SM70_T2_DP4A_ROWS");
         const int r       = value != nullptr ? std::atoi(value) : 4;
-        return (r == 1 || r == 2 || r == 4 || r == 8) ? r : 4;
+        if (r == 1 || r == 2 || r == 4 || r == 8) { return r; }
+        std::fprintf(stderr, "NINFER_SM70_T2_DP4A_ROWS=%s is not 1, 2, 4 or 8; using 4\n", value);
+        return 4;
     }();
     return rows;
 }
@@ -181,6 +184,17 @@ void dp4a_columns(const T2A8Activations& x, SmallColumns span, const SmallParent
     }
 }
 
+// The dp4a kernel's own shape contract (dp4a_gemm): every parent's rows fill whole blocks of
+// kT2Dp4aWarps x rows and K is whole warp chunks. A shape outside it stays on the emulated kernel
+// rather than making the launch throw.
+template <class Epilogue>
+bool dp4a_admits(const T2A8Activations& x, const SmallParent<Epilogue>& first,
+                 const SmallParent<Epilogue>* second) {
+    const std::int32_t block = kT2Dp4aWarps * sm70_dp4a_rows();
+    return (x.input_rows % (32 * kT2Dp4aChunkK)) == 0 && (first.weight->n % block) == 0 &&
+           (second == nullptr || (second->weight->n % block) == 0);
+}
+
 template <class Epilogue>
 void dp4a_route(const T2A8Activations& x, SmallColumns span, const SmallParent<Epilogue>& first,
                 const SmallParent<Epilogue>* second, cudaStream_t stream) {
@@ -197,7 +211,9 @@ template <class Schedule, class Epilogue>
 void small_gemm(const T2A8Activations& x, SmallColumns span, const SmallParent<Epilogue>& first,
                 const SmallParent<Epilogue>* second, cudaStream_t stream) {
 #if defined(NINFER_SM70)
-    if (sm70_dp4a()) { return dp4a_route(x, span, first, second, stream); }
+    if (sm70_dp4a() && dp4a_admits(x, first, second)) {
+        return dp4a_route(x, span, first, second, stream);
+    }
 #endif
     const auto blocks = [&](const Weight& w) {
         if ((w.n % Schedule::kRows) != 0 || (x.input_rows % Schedule::kSlabK) != 0 ||

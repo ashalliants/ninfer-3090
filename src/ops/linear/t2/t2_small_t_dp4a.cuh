@@ -105,7 +105,7 @@ __global__ __launch_bounds__(kT2Dp4aThreads) void t2_small_t_dp4a_kernel(
 #pragma unroll
                 for (int r = 0; r < Rows; ++r) {
                     // The int32 sum rides on the bit pattern of 1.5 * 2^23, so the float it
-                    // decodes to is 1.5 * 2^23 + sum exactly (|sum| <= 32 * 127 < 2^22): one FADD
+                    // decodes to is 1.5 * 2^23 + sum exactly (|sum| <= 32 * 2 * 127 < 2^22; the -2 code doubles the bound): one FADD
                     // instead of a quarter-rate I2F.
                     int sum = kT2Dp4aMagic;
 #pragma unroll
