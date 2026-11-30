@@ -81,3 +81,8 @@ add_test(NAME ninfer_inkling2_lora_loader_device_test COMMAND ninfer_inkling2_lo
 ninfer_add_op_test(ninfer_inkling2_kv_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_pool.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
+
+# The reasoning-loop guard, fed reasoning text the way the core feeds it (CPU only, no kernels).
+ninfer_add_test(ninfer_inkling2_reasoning_loop_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp")

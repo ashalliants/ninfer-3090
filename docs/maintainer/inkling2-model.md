@@ -667,6 +667,15 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
 - Text that could still become a caller's stop string is held back.
 - A thinking budget closes the reasoning by injecting `<|end_message|><|message_model|><|content_text|>`.
   The budget applies only where the model's 2-token turn opening, the 3-token close and one answer token fit in the output limit.
+- The reasoning-loop guard (`--reasoning-loop`, `models/inkling2/frontend/reasoning_loop.h`) measures the decoder's
+  reasoning text with Qwen's measure and thresholds, after each model-origin thinking token, checking at every
+  512th. `conclude` injects the same 3-token close; where the close and one answer token no longer fit (output
+  limit or context) it stops, as `stop` does, with `finish_reason` `length`. Both decode paths (one request, and
+  batched slots) run it, through one decision (`LoopWatch::after_token`): conclude where the close and one answer
+  token fit the limit exactly or with room. `ninfer_inkling2_reasoning_loop_test` feeds the watcher looping and varied
+  reasoning on the CPU and checks that boundary; `ninfer_inkling2_engine_batch_test` fires it on the real model (a
+  prompt that repeats a checklist in its reasoning: 2,560 thinking tokens, 66.5% repeated, V100) under conclude, stop,
+  an exact-fit limit and one token less, solo and at 4 slots, with the same tokens and loop report either way.
 
 **Execution** (`Inkling2Core`).
 - One worker thread takes requests in submission order. Each request:
@@ -894,7 +903,9 @@ bit of the LoRA's sums (`__fadd_rn`), so finishing is not a property of a route.
 the checkpoints: the artifact's attention matrices and head rows equal the base's bit for bit (layers 0 and 5), its
 BF16 experts' gate and up rows are the base's even and odd `w13` rows, the publisher's merged checkpoint changes
 only the six adapted attention matrices outside the experts (layer 3, every other tensor equal), and it adds the
-`w1` term to the even rows. Inkling-2 refuses `--reasoning-loop`; that guard is the fix, not the adapter route.
+`w1` term to the even rows. The reasoning-loop guard is the fix, not the adapter route: with `--reasoning-loop
+conclude` all six scenes it was given (the three prompts, greedy and sampled) finish with a complete page, the guard
+firing after 2,560-11,264 thinking tokens at 31-100% repeated, in 9,558-23,014 tokens.
 
 **The ablation graft.** The reference hooks `post_attention_convolution` and `post_mlp_convolution`, whose outputs
 are a visit's only writes into the attention-residual blocks, and keys the 48 directions on the visit index (layers
