@@ -1653,6 +1653,18 @@ Raw values cannot contain the delimiter `\n</parameter>`; unsatisfiable required
 Integer arguments use signed 64-bit values; number arguments use finite binary64-compatible
 representations. Unsupported schemas fail with HTTP 400 before generation.
 
+The first request carrying a new set of strict tools compiles their argument grammar before it is
+admitted; later requests with the same tool set reuse it. Grammars share their compiled rules, so
+a new or edited tool set mostly reuses work already done. Measured on an RTX 3090 with Qwen3.8-27B
+(whole request, `max_tokens: 1`, tools of two free-form strings, an enum and a boolean):
+
+| First request with | v0.21 and earlier | Now |
+|---|---:|---:|
+| 1 strict tool | 5.2 s | 0.64 s |
+| 8 strict tools | 25.4 s | 1.3 s |
+| 8 strict tools, parameter descriptions changed | 25.1 s | 1.3 s |
+| 19 strict tools | 58.5 s | 2.7 s |
+
 For `auto` without JSON output, text can precede the first call. Required/named choices start directly with calls
 (after thinking, if enabled). Once a constrained call starts, the suffix consists of complete calls
 and model EOS. The grammar starts a call at a `<tool_call>` wherever it appears, including inside
