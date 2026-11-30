@@ -1,5 +1,6 @@
 #pragma once
 #include "models/qwen3_5/program/internal.h"
+#include "models/qwen3_5/execution/state_cuts.h"
 
 
 #include "core/arena.h"
@@ -384,10 +385,10 @@ private:
     std::int32_t prefill_state_split_slot_     = 0;
     std::span<const std::uint32_t> prefill_state_split_boundaries_{};
     // The current prefill chunk's checkpoint column, -1 when none (set_prefill_state_split), and
-    // every column the GDN layers decompose it at (the checkpoint's and the boundaries', ascending).
-    static constexpr int kMaxStateCuts = 8;
+    // every column the GDN layers decompose it at (the checkpoint's and the boundaries', ascending;
+    // prefill_state_cuts). The vector keeps its capacity between chunks.
     std::int32_t active_state_split_column_ = -1;
-    std::array<std::int32_t, kMaxStateCuts> active_state_cuts_{};
+    std::vector<std::int32_t> active_state_cuts_;
     std::int32_t active_state_cut_count_ = 0;
     // Calls fn(first, count, from_split, into_split, from_source) for each piece of a T-column chunk
     // between the active state cuts: the first piece reads the source state, a piece ending at the

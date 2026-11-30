@@ -1640,22 +1640,10 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 state_split > 0 && state_split < len ? static_cast<std::int32_t>(state_split) : -1;
             active_state_cut_count_ = 0;
             if (active_state_split_column_ > 0) {
-                std::array<std::int32_t, kMaxStateCuts> cuts{};
-                int count      = 0;
-                cuts[count++]  = active_state_split_column_;
-                for (const std::uint32_t boundary : prefill_state_split_boundaries_) {
-                    const std::int64_t column = static_cast<std::int64_t>(boundary) - base64 - t0;
-                    if (column <= 0 || column >= len || column == active_state_split_column_) {
-                        continue;
-                    }
-                    if (count == kMaxStateCuts) {
-                        throw std::logic_error("prefill state split has too many boundaries");
-                    }
-                    cuts[count++] = static_cast<std::int32_t>(column);
-                }
-                std::sort(cuts.begin(), cuts.begin() + count);
-                active_state_cuts_      = cuts;
-                active_state_cut_count_ = count;
+                // Every boundary inside the chunk is a cut, however many there are (#656).
+                prefill_state_cuts(active_state_split_column_, prefill_state_split_boundaries_,
+                                   base64 + t0, len, active_state_cuts_);
+                active_state_cut_count_ = static_cast<std::int32_t>(active_state_cuts_.size());
             }
         }
         work_.reset();
