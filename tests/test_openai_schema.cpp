@@ -1637,6 +1637,53 @@ int test_thinking_budget_extension() {
     return failures;
 }
 
+// append_system_prompt: added after a blank line to the leading system (or developer) message's
+// last text part, or as a system message of its own at the start; "" and null add nothing.
+int test_append_system_prompt_extension() {
+    const auto text_of = [](const ChatTurn& turn) {
+        std::string out;
+        for (const auto& part : turn.content) { out += part.text; }
+        return out;
+    };
+    Json body    = base_request();
+    int failures = check(parse(body).generation.messages.size() == 1, "absent append_system_prompt changed the messages");
+    for (const Json& nothing : {Json(nullptr), Json("")}) {
+        body["append_system_prompt"] = nothing;
+        failures += check(parse(body).generation.messages.size() == 1, "an empty append_system_prompt added a message: " + nothing.dump());
+    }
+    body["append_system_prompt"] = "Use Three.js.";
+    {
+        const auto messages = parse(body).generation.messages;
+        failures += check(messages.size() == 2 && messages[0].role == ninfer::ChatRole::System && text_of(messages[0]) == "Use Three.js." &&
+                              messages[1].role == ninfer::ChatRole::User,
+                          "append_system_prompt without a system message did not lead with its own");
+    }
+    for (const char* role : {"system", "developer"}) {
+        body["messages"] = Json::array({Json{{"role", role}, {"content", "You are Pi."}}, Json{{"role", "user"}, {"content", "hello"}}});
+        const auto messages = parse(body).generation.messages;
+        failures += check(messages.size() == 2 && text_of(messages[0]) == "You are Pi.\n\nUse Three.js.",
+                          std::string("append_system_prompt was not appended to the leading ") + role + " message");
+    }
+    body["messages"] = Json::array({Json{{"role", "system"},
+                                         {"content", Json::array({Json{{"type", "text"}, {"text", "A"}}, Json{{"type", "text"}, {"text", "B"}}})}},
+                                    Json{{"role", "user"}, {"content", "hello"}}});
+    {
+        const auto messages = parse(body).generation.messages;
+        failures += check(messages.size() == 2 && messages[0].content.size() == 2 && messages[0].content[1].text == "B\n\nUse Three.js.",
+                          "append_system_prompt did not go to the system message's last text part");
+    }
+    // A system message later in the conversation is not the system prompt: a leading one is added.
+    body["messages"] = Json::array({Json{{"role", "user"}, {"content", "hello"}}, Json{{"role", "system"}, {"content", "later"}}});
+    failures += check(parse(body).generation.messages.size() == 3 && text_of(parse(body).generation.messages[0]) == "Use Three.js.",
+                      "append_system_prompt went to a system message that does not lead");
+    for (const Json& invalid : {Json(3), Json(true), Json::array({"x"})}) {
+        body["append_system_prompt"] = invalid;
+        failures += check(api_error([&] { (void)parse(body); }).param == "append_system_prompt",
+                          "invalid append_system_prompt was accepted: " + invalid.dump());
+    }
+    return failures;
+}
+
 // relaxed_drafting: a threshold in [0,1], `true` for 0.5 and `false` for 0, reaching the Engine
 // request options; anything else fails with invalid_relaxed_drafting.
 int test_relaxed_drafting_extension() {
@@ -1717,6 +1764,7 @@ int main() {
     failures += test_graft_extension();
     failures += test_lora_extension();
     failures += test_thinking_budget_extension();
+    failures += test_append_system_prompt_extension();
     failures += test_relaxed_drafting_extension();
     failures += test_request_envelope_and_sampling();
     failures += test_standard_field_policy();
