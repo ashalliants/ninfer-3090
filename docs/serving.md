@@ -2811,8 +2811,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"model": "m", "graft": "abli
 ```
 
 - A request may select one LoRA and one graft (both apply); grafts do not combine with `+` on Inkling-2.
-- Tensor names may be PEFT's (`base_model.model.model.llm.layers.N...`) or Tinker's (`language_model.layers.N...`,
-  `language_model.lm_head`). An expert matrix's `lora_A` is `[n, r, in]` and `lora_B` `[n, out, r]`, `n` 1 (shared by
+- Tensor names may be PEFT's (`base_model.model.model.llm.layers.N...`, the head also as `base_model.model.lm_head`)
+  or Tinker's (`language_model.layers.N...`, `language_model.lm_head`). An expert matrix's `lora_A` is `[n, r, in]` and `lora_B` `[n, out, r]`, `n` 1 (shared by
   every expert) or 128 (one per expert). The ranks go up to 16.
 - **Other forms are refused at startup**, naming the adapter and the reason: a LoRA on another module (the router,
   the sink and dynamic-tap projections, the controllers, Vision, the drafter) or with a PEFT variant (DoRA, rank or
