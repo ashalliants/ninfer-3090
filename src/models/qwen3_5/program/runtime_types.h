@@ -29,5 +29,10 @@ struct RuntimeTypes {
     using Program           = qwen3_5::Program;
     using CacheSessionKey   = qwen3_5::PreparedSessionKey;
     using CheckpointImage   = qwen3_5::CheckpointImage;
+    // Program::plan_releases builds its release groups from physical holders alone, and an
+    // excluded or disallowed checkpoint only removes the groups that contain it; a Host shortage
+    // is read only as "Host". So one plan per reclaim evaluation, filtered per Host victim search,
+    // gives each search the plan it would have computed (ResourceManager::release_plan).
+    static constexpr bool kReleasePlansFilterByExclusion = true;
 };
 } // namespace ninfer::models::qwen3_5

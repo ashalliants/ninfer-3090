@@ -1812,6 +1812,29 @@ Only shared entries with repeat demand are now written:
 
 The filter removes about 40% of the bytes written without changing the hit rate or latency.
 
+### Reclaim cost once the Host tier is full (RTX 3090, Qwen3.8-27B)
+
+On a busy server the Host tier fills and stays full, so nearly every request asks the cache to
+reclaim room: pick a checkpoint to demote to the Host tier or release, pricing each option.
+A reclaim step runs on the Engine thread, so every lane waits through it.
+
+Measured with a many-user churn load: 4 lanes, `--host-context-mib 8192`, rk4v4 KV, MTP. Six
+clients send short unique prompts on a shared 2K-token prefix, and four keep multi-turn sessions
+that grow by 300-1,500 tokens a turn. That holds 120-190 cached entries. Timings come from
+temporary Engine-thread timers (not shipped), same build with and without the change, ABBA, 6
+minutes per run:
+
+| Build | reclaim steps | reclaim time | mean step | steps > 10 ms | of which release plans | cached share |
+|---|---:|---:|---:|---:|---:|---:|
+| A: one release plan per demotion | 1,186 / 1,380 | 11.6 / 13.4 s | 9.8 / 9.7 ms | 415 / 515 | 3.9 / 4.7 s | 0.834 / 0.831 |
+| B: one release plan per step | 1,244 / 1,341 | 9.7 / 11.2 s | 7.8 / 8.3 ms | 194 / 271 | 1.2 / 1.4 s | 0.831 / 0.832 |
+
+- Reclaim takes about 3% of wall time at this tier size, and the share grows with the number of
+  cached entries.
+- Sharing one release plan per step cuts reclaim time by about 20% and halves the steps over
+  10 ms, with the same cache decisions.
+- Client TTFT (p50 4.6-5.0 s) and the cached share were the same within run-to-run noise.
+
 ## Published coverage
 
 Published measurements use one NVIDIA GeForce RTX 5090 through NInfer's public HTTP serving route.
