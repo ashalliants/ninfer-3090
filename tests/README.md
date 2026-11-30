@@ -408,6 +408,9 @@ Snapshot/Replay recovery and cancellation while paused or replaying; `NINFER_PRE
 selects `all`, `snapshot`, `replay`, `cancel-paused` or `cancel-replay`. Native transaction tests cover
 physical state/KV ownership, binding, capture, reclamation and abort; their positional backend is
 `none`, `mtp`, `dflash` or `dflash2`. Each backend requires an artifact containing that component.
+CTest runs `none`, `mtp` (`ninfer_qwen3_5_native_transactions_mtp_test`) and `dflash2`
+(`ninfer_qwen3_5_native_transactions_dflash2_test`); `dflash` needs an artifact with a DFlash v1
+head, which the 27B artifact does not carry, so it is run by hand.
 Public-HTTP latency and output gaps are measured separately by the
 [TTFT campaign](../tools/bench/ttft/README.md).
 
