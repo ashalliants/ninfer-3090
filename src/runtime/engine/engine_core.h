@@ -670,6 +670,14 @@ public:
         return unsaved;
     }
 
+    // Shared prefixes the Engine counts as held by the store (shared_stored_), for tests and
+    // diagnostics. Read as it is: a released prefix is dropped by the worker's next shared scan
+    // (persist_shared_prefix), not here.
+    [[nodiscard]] std::size_t stored_shared_prefixes() const {
+        std::scoped_lock lock(execution_mutex_);
+        return shared_stored_.size();
+    }
+
     // Restores one stored image into the empty cache at start-up as a Host-resident continuation.
     // Never evicts anything. False when it does not fit now or does not belong to this Engine.
     // `read_ns`, when known, is how long the store took to read it: with the import time it is one

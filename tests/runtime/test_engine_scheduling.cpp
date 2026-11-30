@@ -202,6 +202,15 @@ public:
                                   .idle_persist = idle});
     }
 
+    // Gives the Engine a context store it writes public shared prefixes to, through `write`
+    // (ContextStoreHooks::shared_sink: stores the image and returns whether it took it), and
+    // nothing else. The store must outlive the Rig.
+    void attach_shared_store(ContextStore& store,
+                             std::function<bool(fake::CheckpointImage&&)> write) {
+        core_->set_context_store(
+            {.store = &store, .binding = "fake-binding", .shared_sink = std::move(write)});
+    }
+
     fake::Program& program() { return *instance_.program; }
     EngineCore<fake::Instance>& core() { return *core_; }
 
@@ -261,7 +270,7 @@ public:
         std::ostringstream out;
         const char* names[] = {"Bind",   "Restore",     "Prefill", "Decode",  "PauseStart",
                                "PauseDone", "Finish",   "Abort",   "EnableLossy", "Scout",
-                               "ScoutEnd", "Reclaim"};
+                               "ScoutEnd", "Reclaim", "Capture"};
         for (const Event& event : events()) {
             out << "  " << names[static_cast<int>(event.kind)] << " lane=" << event.lane
                 << " req=" << event.request << " tokens=" << event.tokens << " cap=" << event.cap
@@ -1864,6 +1873,236 @@ void test_a_foreign_image_of_the_same_id_does_not_count_as_stored() {
     require(finished(busy), "the request did not finish\n" + rig.dump());
 }
 
+// ---- shared prefixes written to the store (persist_shared_prefix) ---------------------------
+//
+// A request captures the shared system prompt it starts with (fake::PreparedPrompt::
+// capture_shared); a later request served by it is the repeat demand that makes it worth storing
+// (ResourceManager::retained_shared). The Engine's worker then writes it through the shared sink,
+// at most one scan a second.
+
+constexpr std::uint64_t kSystemGroup  = 7;
+constexpr std::uint32_t kSystemTokens = 1024;
+// The prefill chunk does not divide kSystemTokens, so a prefill stops short of a chunk at the
+// capture, as the real Program's does at a capture group.
+constexpr std::uint32_t kSystemChunk = 768;
+
+fake::PreparedPrompt system_prompt_request(std::uint64_t id) {
+    fake::PreparedPrompt prompt{2048, id};
+    prompt.shared_group   = kSystemGroup;
+    prompt.shared_tokens  = kSystemTokens;
+    prompt.capture_shared = true;
+    return prompt;
+}
+
+// Stores a shared image as the Engine's writer does (Engine::store_put with shared = true).
+void put_shared_image(ContextStore& store, const fake::CheckpointImage& image) {
+    ContextStore::Description description;
+    const auto& key     = image.keys.front();
+    description.id      = ContextStore::image_id(key.digests, key.frontier, key.identity_tag, true);
+    description.shared  = true;
+    description.binding = "fake-binding";
+    description.tokens  = image.tokens;
+    description.checkpoints.push_back(
+        {.frontier = key.frontier, .digests = key.digests, .identity_tag = key.identity_tag});
+    std::vector<ContextStore::Region> regions;
+    for (const auto& region : image.regions) { regions.push_back({region.offset, region.length}); }
+    (void)store.put(description, image.bytes, regions);
+}
+
+// The shared sink a test hands the Engine: counts the images offered, and stores those it takes.
+class SharedSink {
+public:
+    explicit SharedSink(ContextStore& store) : store_(store) {}
+    std::atomic<bool> accept{true};
+    std::function<bool(fake::CheckpointImage&&)> hook() {
+        return [this](fake::CheckpointImage&& image) {
+            offered_.fetch_add(1);
+            if (!accept.load()) { return false; }
+            put_shared_image(store_, image);
+            writes_.fetch_add(1);
+            return true;
+        };
+    }
+    [[nodiscard]] int offered() const { return offered_.load(); }
+    [[nodiscard]] int writes() const { return writes_.load(); }
+
+private:
+    ContextStore& store_;
+    std::atomic<int> offered_{0};
+    std::atomic<int> writes_{0};
+};
+
+ContextStore::Options shared_store_options(const std::filesystem::path& directory) {
+    ContextStore::Options options;
+    options.directory   = directory;
+    options.chunk_bytes = 4096;
+    return options;
+}
+
+// Runs a request that captures the system prompt to its end.
+void capture_system_prompt(Rig& rig, std::uint64_t id, std::uint32_t output_tokens) {
+    const auto before = rig.count(Event::Kind::Capture);
+    auto result       = rig.run_prompt(system_prompt_request(id), output_tokens);
+    require(finished(result), "the capturing request did not finish\n" + rig.dump());
+    const auto captured = rig.events_of(id, Event::Kind::Capture);
+    require(rig.count(Event::Kind::Capture) == before + 1 && captured.size() == 1 &&
+                captured.front().position == kSystemTokens,
+            "the request did not capture the system prompt\n" + rig.dump());
+}
+
+// Starts a request the captured system prompt serves, and checks that it does.
+Result reuse_system_prompt(Rig& rig, std::uint64_t id, std::uint32_t output_tokens,
+                           std::shared_ptr<std::atomic<bool>> cancel = nullptr) {
+    auto result = rig.run_prompt(system_prompt_request(id), output_tokens, std::move(cancel));
+    require(rig.wait_for([&] { return !rig.events_of(id, Event::Kind::Bind).empty(); }),
+            "the reusing request never bound\n" + rig.dump());
+    require(rig.events_of(id, Event::Kind::Bind).front().position == kSystemTokens &&
+                rig.events_of(id, Event::Kind::Capture).empty(),
+            "the request was not served by the captured system prompt\n" + rig.dump());
+    return result;
+}
+
+// A shared prefix is written once, when a second request has used it, and counted; one only its
+// own request used is not written.
+void test_a_reused_shared_prefix_is_written_once_and_counted() {
+    StoreDirectory directory;
+    ContextStore store(shared_store_options(directory.path()));
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    SharedSink sink(store);
+    rig.attach_shared_store(store, sink.hook());
+    // Over a second of decode after the capture: the worker scans at least once meanwhile.
+    capture_system_prompt(rig, 1, 1500);
+    require(sink.offered() == 0 && rig.program().exports() == 0,
+            "a shared prefix only its own request used was written");
+    auto second = reuse_system_prompt(rig, 2, 2500);
+    require(rig.wait_for([&] { return sink.writes() == 1; }, std::chrono::seconds(5)),
+            "the reused shared prefix was not written\n" + rig.dump());
+    // The request decodes for seconds after the write: the scans a second apart that follow it do
+    // not write the prefix again.
+    require(finished(second), "the reusing request did not finish\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(sink.offered() == 1 && rig.program().exports() == 1 &&
+                stats.context_store_shared_writes == 1,
+            "the shared prefix was not written exactly once: " + std::to_string(sink.offered()) +
+                " offered, " + std::to_string(rig.program().exports()) + " exports, " +
+                std::to_string(stats.context_store_shared_writes) + " counted");
+    require(stats.context_store_shared_export_seconds > 0.0, "the export time was not counted");
+    const auto image = rig.program().shared_image_of(kSystemGroup, kSystemTokens);
+    const auto info  = store.find(
+        ContextStore::image_id(image.keys.front().digests, kSystemTokens, 0, true));
+    require(info && info->shared && info->binding == "fake-binding",
+            "the store does not hold the shared image");
+    require(rig.core().stored_shared_prefixes() == 1, "the written prefix was not recorded as stored");
+}
+
+// A shared prefix whose exact-key image the store already holds (written by an earlier run) is
+// recorded as stored and not exported.
+void test_a_shared_prefix_the_store_holds_is_not_written_again() {
+    StoreDirectory directory;
+    ContextStore store(shared_store_options(directory.path()));
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    SharedSink sink(store);
+    rig.attach_shared_store(store, sink.hook());
+    put_shared_image(store, rig.program().shared_image_of(kSystemGroup, kSystemTokens));
+    capture_system_prompt(rig, 1, 1);
+    auto second = reuse_system_prompt(rig, 2, 2500);
+    require(rig.wait_for([&] { return rig.core().stored_shared_prefixes() == 1; },
+                         std::chrono::seconds(5)),
+            "the prefix the store holds was not recorded as stored\n" + rig.dump());
+    require(finished(second), "the reusing request did not finish\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(sink.offered() == 0 && rig.program().exports() == 0 &&
+                stats.context_store_shared_writes == 0 &&
+                stats.context_store_shared_export_seconds == 0.0,
+            "a shared prefix the store holds was exported: " + std::to_string(sink.offered()) +
+                " offered, " + std::to_string(rig.program().exports()) + " exports");
+}
+
+// A shared prefix the cache released is forgotten: here a worker failure clears the cache. The
+// same prompt captured again afterwards is a new checkpoint, and as the store holds its key's
+// image it is not written a second time.
+void test_a_released_shared_prefix_is_forgotten() {
+    StoreDirectory directory;
+    ContextStore store(shared_store_options(directory.path()));
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    SharedSink sink(store);
+    rig.attach_shared_store(store, sink.hook());
+    capture_system_prompt(rig, 1, 1);
+    auto second = reuse_system_prompt(rig, 2, 2500);
+    require(rig.wait_for([&] { return sink.writes() == 1; }, std::chrono::seconds(5)),
+            "the reused shared prefix was not written\n" + rig.dump());
+    require(finished(second), "the reusing request did not finish\n" + rig.dump());
+    require(rig.core().stored_shared_prefixes() == 1, "the written prefix was not recorded");
+
+    // The recovery from a worker failure releases the whole context cache (release_all).
+    arm_worker_failures(1);
+    auto failing = rig.run(3, 64, 1);
+    bool failed  = false;
+    try {
+        (void)finished(failing);
+    } catch (const std::exception&) { failed = true; }
+    arm_worker_failures(0);
+    require(failed, "the injected failure did not fail the request\n" + rig.dump());
+    require(rig.core().runtime_stats().engine_recoveries == 1, "the Engine did not recover");
+
+    // A new capture of the prompt; over a second of decode, so the worker scans after it.
+    capture_system_prompt(rig, 4, 1500);
+    require(rig.core().stored_shared_prefixes() == 0,
+            "a released shared prefix is still recorded as stored");
+    auto fifth = reuse_system_prompt(rig, 5, 2500);
+    require(rig.wait_for([&] { return rig.core().stored_shared_prefixes() == 1; },
+                         std::chrono::seconds(5)),
+            "the recaptured prefix was not recognised as stored\n" + rig.dump());
+    require(finished(fifth), "the reusing request did not finish\n" + rig.dump());
+    require(sink.offered() == 1 && rig.program().exports() == 1 &&
+                rig.core().runtime_stats().context_store_shared_writes == 1,
+            "the recaptured prefix was written again: " + std::to_string(sink.offered()) +
+                " offered, " + std::to_string(rig.program().exports()) + " exports");
+}
+
+// A write that fails (the sink refuses it, or the export throws) is tried again after the
+// back-off (kSharedPrefixBackoff, 4 s), not at the next rescan a second later nor every unit.
+void check_a_failed_shared_write_backs_off(bool refused) {
+    StoreDirectory directory;
+    ContextStore store(shared_store_options(directory.path()));
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    SharedSink sink(store);
+    rig.attach_shared_store(store, sink.hook());
+    capture_system_prompt(rig, 1, 1);
+    sink.accept = !refused;
+    rig.program().export_throws = !refused;
+    // A long decode keeps the worker cycling; it is cancelled once the checks are done.
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto busy   = reuse_system_prompt(rig, 2, 1'000'000, cancel);
+    require(rig.wait_for([&] { return rig.program().exports() >= 1; }, std::chrono::seconds(5)),
+            "the reused shared prefix was never exported\n" + rig.dump());
+    const auto first = Clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    require(rig.program().exports() == 1 && sink.offered() == (refused ? 1 : 0),
+            std::string(refused ? "a refused" : "a failed") +
+                " shared write was tried again before its back-off: " +
+                std::to_string(rig.program().exports()) + " exports");
+    sink.accept                 = true;
+    rig.program().export_throws = false;
+    require(rig.wait_for([&] { return sink.writes() == 1; }, std::chrono::seconds(5)),
+            "the shared write was not tried again after its back-off\n" + rig.dump());
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - first);
+    require(waited >= std::chrono::milliseconds(3500),
+            "the shared write was tried again after " + std::to_string(waited.count()) +
+                " ms, not after the 4 s back-off");
+    cancel->store(true, std::memory_order_release);
+    require(finished(busy), "the cancelled request did not finish\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(rig.program().exports() == 2 && sink.writes() == 1 &&
+                stats.context_store_shared_writes == 1,
+            "the retry did not write the prefix exactly once: " +
+                std::to_string(rig.program().exports()) + " exports, " +
+                std::to_string(stats.context_store_shared_writes) + " counted");
+}
+
+void test_a_refused_shared_write_backs_off() { check_a_failed_shared_write_backs_off(true); }
+void test_a_failed_shared_export_backs_off() { check_a_failed_shared_write_backs_off(false); }
+
 // ---- lossy prefill (docs/maintainer/lossy-long-prefill.md) ----------------------------------
 
 static_assert(EngineCore<fake::Instance>::kLossyCapable,
@@ -2649,6 +2888,13 @@ int main() {
     run("an export reuses the writer's spare buffer", test_an_export_reuses_the_writers_spare_buffer);
     run("a foreign image of the same id does not count as stored",
         test_a_foreign_image_of_the_same_id_does_not_count_as_stored);
+    run("a reused shared prefix is written once and counted",
+        test_a_reused_shared_prefix_is_written_once_and_counted);
+    run("a shared prefix the store holds is not written again",
+        test_a_shared_prefix_the_store_holds_is_not_written_again);
+    run("a released shared prefix is forgotten", test_a_released_shared_prefix_is_forgotten);
+    run("a refused shared write backs off", test_a_refused_shared_write_backs_off);
+    run("a failed shared export backs off", test_a_failed_shared_export_backs_off);
     run("LossyTriggersOnlyWhenCold", test_lossy_triggers_only_when_cold);
     run("LossyPromptLengthChangeAccepted", test_lossy_prompt_length_change_accepted);
     run("LossyCancelDuringScout", test_lossy_cancel_during_scout);
