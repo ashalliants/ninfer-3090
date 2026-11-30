@@ -729,6 +729,8 @@ public:
             // Candidate unions its Host victim search priced; the revalidation below may price no
             // more (the same search over an unchanged cache prices exactly as many).
             std::uint64_t search_work = 0;
+            // A release whose checkpoint's demotions were priced again (#648); it is not repriced twice.
+            bool repriced = false;
         };
 
         const auto usage     = program.physical_usage();
@@ -746,6 +748,41 @@ public:
             program.release_redundant_host(excluded)) {
             return ReclaimProgress::Changed;
         }
+
+        // Prices one demotion plan with its Host victim search stopped at `limit` total work: the
+        // action that takes it, or nothing when it is not admitted or its search finds no victims.
+        const auto price_demotion = [&](const Demotion& plan, std::uint64_t units,
+                                        std::uint64_t limit) -> std::optional<Action> {
+            auto facts = action_facts(program, plan.sources, cursor, evaluation);
+            if (!admits(program, plan.sources, facts, cursor.admission, cursor, evaluation, true)) {
+                return std::nullopt;
+            }
+            auto preservation = preservation_admission(program, plan.sources, cursor, facts.priority);
+            evaluation.work_limit   = limit;
+            const auto search_start = evaluation.work;
+            auto victims = demotion_host_victims(program, plan, excluded, preservation, cursor,
+                                                 evaluation);
+            evaluation.work_limit = UINT64_MAX;
+            if (!victims) { return std::nullopt; }
+            auto rank       = rank_action(program, plan.sources, facts, units, evaluation, true);
+            auto host_facts = action_facts(program, *victims, cursor, evaluation);
+            const auto host_rank = rank_action(program, *victims, host_facts, units, evaluation);
+            rank.loss            = host_rank.loss;
+            rank.waiting         = host_rank.waiting;
+            // Preserving a superseded branch is not itself evict-first work when it would
+            // displace other Host history.
+            rank.superseded = rank.superseded && (victims->empty() || host_rank.superseded);
+            rank.order      = std::max(rank.order, host_rank.order);
+            if (host_rank.priority.reused &&
+                (!rank.priority.reused || host_rank.priority.last_demand > rank.priority.last_demand)) {
+                rank.priority = host_rank.priority;
+            }
+            return Action{.demotion     = plan, // a second pass prices the plans again
+                          .host_victims = std::move(*victims),
+                          .preservation = std::move(preservation),
+                          .rank         = rank,
+                          .search_work  = evaluation.work - search_start};
+        };
 
         // The step prices within its budget (kMaxReclaimPricingWork) first. The budget only bounds
         // how long one step holds the Engine thread; it must never turn a step that can make
@@ -767,44 +804,15 @@ public:
                     evaluation.exhausted = true;
                     break;
                 }
-                auto facts = action_facts(program, plan.sources, cursor, evaluation);
-                if (!admits(program, plan.sources, facts, cursor.admission, cursor, evaluation,
-                            true)) {
-                    continue;
-                }
-                auto preservation =
-                    preservation_admission(program, plan.sources, cursor, facts.priority);
                 // The same budget also stops a search part way, its opening retries included:
                 // one search over a Host tier of many small entries can price tens of thousands
                 // of unions.
-                evaluation.work_limit = !bounded         ? UINT64_MAX
-                                        : actions.empty() ? 4 * pricing_work_cap_
-                                                          : pricing_work_cap_;
-                const auto search_start = evaluation.work;
-                auto victims = demotion_host_victims(program, plan, excluded, preservation, cursor,
-                                                     evaluation);
-                evaluation.work_limit = UINT64_MAX;
-                if (!victims) { continue; }
-                auto rank = rank_action(program, plan.sources, facts, units, evaluation, true);
-                auto host_facts = action_facts(program, *victims, cursor, evaluation);
-                const auto host_rank =
-                    rank_action(program, *victims, host_facts, units, evaluation);
-                rank.loss            = host_rank.loss;
-                rank.waiting         = host_rank.waiting;
-                // Preserving a superseded branch is not itself evict-first work when it would
-                // displace other Host history.
-                rank.superseded = rank.superseded && (victims->empty() || host_rank.superseded);
-                rank.order      = std::max(rank.order, host_rank.order);
-                if (host_rank.priority.reused &&
-                    (!rank.priority.reused ||
-                     host_rank.priority.last_demand > rank.priority.last_demand)) {
-                    rank.priority = host_rank.priority;
+                const auto limit = !bounded         ? UINT64_MAX
+                                   : actions.empty() ? 4 * pricing_work_cap_
+                                                     : pricing_work_cap_;
+                if (auto action = price_demotion(plan, units, limit)) {
+                    actions.push_back(std::move(*action));
                 }
-                actions.push_back({.demotion     = plan, // a second pass prices the plans again
-                                   .host_victims = std::move(*victims),
-                                   .preservation = std::move(preservation),
-                                   .rank         = rank,
-                                   .search_work  = evaluation.work - search_start});
             }
             for (const auto& plan : plans.releases) {
                 const auto units = useful(plan.released, shortage);
@@ -889,6 +897,35 @@ public:
                         return ReclaimProgress::Changed;
                     }
                     continue;
+                }
+                // The budget may have cut the demotion that keeps this history on Host. Deleting
+                // proven history costs its recomputation (a 100K-token session switch then prefills
+                // for a minute, #648), so before releasing it the step prices that checkpoint's own
+                // demotions once more, with a larger budget that still bounds the Engine thread
+                // (kProvenDemotionPricingWork). One found goes ahead of the release and is taken in
+                // its place. Unproven or superseded history, and a release that loses nothing,
+                // keep the step's budget.
+                if (bounded && evaluation.exhausted && action.rank.priority.reused &&
+                    !action.rank.superseded && action.rank.loss > 0 && !action.repriced) {
+                    const auto sources = action.release->sources;
+                    std::optional<Action> keep;
+                    for (const auto& plan : plans.demotions) {
+                        const auto units = useful(plan.released, shortage);
+                        if (!units || !std::any_of(plan.sources.begin(), plan.sources.end(),
+                                                   [&](Handle h) { return contains(sources, h); })) {
+                            continue;
+                        }
+                        keep = price_demotion(plan, units,
+                                              evaluation.work + proven_demotion_work_cap_);
+                        if (keep) { break; }
+                    }
+                    actions[index].repriced = true;
+                    if (keep) {
+                        actions.insert(actions.begin() + static_cast<std::ptrdiff_t>(index),
+                                       std::move(*keep));
+                        --index; // the loop's ++index visits the inserted demotion next
+                        continue;
+                    }
                 }
                 // Native quoted every holder required for this actual physical release.
                 commit_release(program, action.release->sources, cursor, action.rank.loss);
@@ -1582,6 +1619,11 @@ private:
     // simply not chosen this step. It never costs progress either: a step whose bounded pricing
     // finds nothing it can do prices again without the budget (see reclaim).
     static constexpr std::uint64_t kMaxReclaimPricingWork = 1024;
+    // The extra pricing a capped step may spend on one checkpoint's own demotions before it releases
+    // proven history instead (#648). A release of a session that later turns resume costs their
+    // recomputation (60-85 s for 108K-127K tokens on an RTX 3090); the repricing is bounded too, so
+    // a demotion that needs more than this many unions still gives way to the release.
+    static constexpr std::uint64_t kProvenDemotionPricingWork = 16 * kMaxReclaimPricingWork;
 
     [[nodiscard]] static CandidateMemo* candidate_memo(Evaluation& evaluation,
                                                        std::span<const Handle> sources) {
@@ -2490,6 +2532,7 @@ private:
     PrefixIndex<Model> index_;
     bool candidate_memo_ = true;
     std::uint64_t pricing_work_cap_ = kMaxReclaimPricingWork;
+    std::uint64_t proven_demotion_work_cap_ = kProvenDemotionPricingWork;
     // Optional writes of unproven checkpoints decided so far (begin_reclaim): the clock an
     // unproven entry ages by (unproven_claim).
     std::uint64_t unproven_turnovers_ = 0;
