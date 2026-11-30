@@ -35,6 +35,13 @@ std::optional<std::string> parse_graft_field(const RequestJson& body);
 // the base model, or absent/null (nullopt) to take the server's --default-lora.
 std::optional<std::string> parse_lora_field(const RequestJson& body);
 
+// The NInfer `append_system_prompt` extension field (Chat Completions): text added to the end of the
+// request's system prompt, for a client that cannot change the system prompt it sends (Pi's
+// models.json, through its samplingParams). A string, or absent/null/"" for nothing. It goes after
+// a blank line at the end of the leading system or developer message's last text part, or, when
+// the conversation does not start with one, into a system message of its own at the start.
+void apply_append_system_prompt(const RequestJson& body, std::vector<ChatTurn>& messages);
+
 // The NInfer `thinking_budget` extension field: a positive cap on model-origin thinking tokens for
 // this request, or absent/null (nullopt) to take the server default. Ignored when the request does
 // not think. Anthropic Messages carries the same cap as `thinking.budget_tokens`.
