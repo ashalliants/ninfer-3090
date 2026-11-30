@@ -3017,7 +3017,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-models-autoload` | router mode: a request for a model that is not loaded fails instead of loading it | autoload |
 | `--unload-idle-seconds N` | router mode: unload a model idle for N seconds | off |
 | `--device-state-slots N` | extra Device StateImages beyond `max-concurrency` | `max-concurrency` |
-| `--host-context-mib N` | shared pinned Host budget for StateImages, KV and pause snapshots, including in-flight destinations; refused together with `--auto-host-cache` | `8192 MiB + 8 native StateImages` |
+| `--host-context-mib N` | shared pinned Host budget for StateImages, KV and pause snapshots, including in-flight destinations; refused together with `--auto-host-cache`. Inkling-2: the prefix-reuse pool's budget (cached positions and the global KV pages below them, shared between conversations; see [Inkling-2-Mini](maintainer/inkling2-model.md)), lowered to the free host memory less 1 GiB, pinned as it fills | `8192 MiB + 8 native StateImages`; Inkling-2 `8192 MiB` |
 | `--auto-host-cache` | size the Host context budget from the host memory still free once the model has loaded, for a machine that exists to serve; see [automatic host cache](#automatic-host-cache). Refuses an explicit `--host-context-mib` | off |
 | `--context-nvme-mib N` | Qwen3.8-Flash-Next: keep checkpoints in a scratch file of up to N MiB on local disk (removed at exit), with the Host context budget as its RAM cache; `--host-context-mib 0` makes it disk only. See [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) | off |
 | `--context-nvme-dir DIR` | with `--context-nvme-mib`, the directory for the scratch file; put it on NVMe | beside the model |

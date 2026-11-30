@@ -692,7 +692,31 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   chunks a prefill from 0 runs: every forward cut falls on a multiple of the chunk (`inkling2_prefill_plan.h`), so the
   resumed forwards are the cold ones call for call and, as the tensor-core routes dispatch on a call's width, bit for
   bit. Reuse is therefore chunk-grained (2048 positions at chunk 2048, the chunk the engine picks up to 262,144 with DSpark and vision; `--prefill-chunk 256` for finer reuse). With `--spec dspark` the drafter's sliding rings and anchor context are kept with it (`DSparkProgram::save_async`; of each ring only the positions its attention reads, at most the window); every request runs the drafter, so it resumes only from a snapshot whose drafter state is at the same position. Images wholly in the reused prefix are not encoded. The
-  result reports `reused_prompt_tokens`. One snapshot is kept; a prompt that does not resume from it replaces it (or clears it, when no longer than one chunk).
+  result reports `reused_prompt_tokens`.
+- The prefix-reuse pool (`inkling2_prefix_pool.h`, issue #666). The snapshot does not hold the 8 global visits' K/V
+  rows, which the attention reads by position from the slot's rings; before the pool any other request in the slot
+  (a frontend's title task, another user) rewrote them from position 0 and every later turn prefilled from cold. The
+  pool, in pinned host memory under `--host-context-mib` (default 8 GiB, lowered to the free host memory less 1 GiB),
+  keeps:
+  - **pages**: one prefill chunk of every global visit's K and V rows (`TextProgram::global_row_bytes()` per
+    position: 32 KiB at FP16, 64 MiB per page at chunk 2048), keyed by the chain hash of every prompt key before the
+    page's end and the adapters. Pages are shared: a conversation's next turn adds only its new pages, and a system
+    prompt many users share is held once;
+  - **entries**: a resumable position (a multiple of the chunk): the text snapshot (and the drafter's) and the pages
+    below it, with the keys compared in full on a hit. A resume loads the pages the slot no longer holds
+    (`TextProgram::load_global_rows`, before `restore`); a save copies the new pages in the same paced copy as the
+    snapshot (`save_async` with `GlobalRows`), so the next request waits for them as it waited for the snapshot;
+  - **branch points**: where a prompt leaves pages another prompt left (a shared prefix, as `shared_pages` reports),
+    it keeps an entry of its own, so the next prompt with that prefix resumes there however it goes on;
+  - **eviction** under one budget for entries and pages: first superseded entries (a turn a longer one resumed from,
+    which nothing else resumed from), oldest first, then the least recently used. A refused pin lowers the budget to
+    what is pinned instead of failing the request;
+  - **device-only pages**: a page the budget cannot hold stays usable while the slot that computed it still holds it
+    (`set_resident`), which is how every page worked before the pool, so a small budget never reuses less than one
+    snapshot per slot did. One entry per slot is pinned at startup (refused when the host lacks it), the rest as the
+    pool fills.
+  Batched decode uses the same pool: a prompt resumes in whichever slot it gets, and `choose_slot` prefers the slot
+  that already holds the most of the entry's pages.
 - `--spec dspark` (up to 7 drafts on `sm_70` builds and 3 elsewhere, `--draft-min-p 0.5` and `--dspark-adaptive on` by default; see "Draft floor and
   adaptive width") speculates on every request, greedy and sampled (`Inkling2Core::run`):
   - A round drafts n tokens after the anchor, forwards `[anchor, drafts]`, and consumes each column

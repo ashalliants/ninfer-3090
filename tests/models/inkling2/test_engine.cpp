@@ -229,7 +229,7 @@ int main() {
             // Prefix reuse at --prefill-chunk 512 under the tensor-core default: every cut and snapshot is a multiple of
             // the chunk, so a resumed prompt runs a cold one's forward calls from the resume point on. A 512-token
             // prompt leaves no snapshot (a 256 one would resume [256,768) where a cold prefill runs [0,512)
-            // [512,768)); a 513-token one leaves 512, from which a 1024-token prompt sharing the prefix resumes.
+            // [512,768)); a 1024-token one leaves 512, from which prompts sharing the prefix resume.
             ninfer::EngineOptions chunked   = options;
             chunked.enable_vision           = false;
             chunked.prefill_chunk           = 512;
@@ -249,18 +249,17 @@ int main() {
                 o.execution.allow_prefix_reuse = reuse;
                 return engine.generate(engine.prepare_tokens(prompt_of(tokens)), o);
             };
-            const auto cold = run(1024, false);
-            (void)run(512, true);
-            const auto after_512 = run(1024, true);
-            check(after_512.reused_prompt_tokens == 0, "a 512-token prompt at chunk 512 leaves no snapshot: " +
-                                                           std::to_string(after_512.reused_prompt_tokens) + " reused");
-            (void)run(513, true);
+            (void)run(512, true); // the engine's first prompt
+            const auto cold = run(1024, true);
+            check(cold.reused_prompt_tokens == 0, "a 512-token prompt at chunk 512 leaves no snapshot: " +
+                                                      std::to_string(cold.reused_prompt_tokens) + " reused");
+            const auto shorter = run(513, true);
+            check(shorter.reused_prompt_tokens == 512, "a 513-token prompt resumes from the 1024-token prompt's position 512: " +
+                                                           std::to_string(shorter.reused_prompt_tokens) + " reused");
             const auto resumed = run(1024, true);
             check(resumed.reused_prompt_tokens == 512 && resumed.computed_prefill_tokens == 512,
-                  "a 1024-token prompt resumes from the 513-token prompt's snapshot at 512: " +
-                      std::to_string(resumed.reused_prompt_tokens) + " reused");
-            check(after_512.generated_token_ids == cold.generated_token_ids && resumed.generated_token_ids == cold.generated_token_ids,
-                  "at chunk 512 a resumed prompt decodes what a cold one does");
+                  "a 1024-token prompt resumes at 512: " + std::to_string(resumed.reused_prompt_tokens) + " reused");
+            check(resumed.generated_token_ids == cold.generated_token_ids, "at chunk 512 a resumed prompt decodes what a cold one does");
         }
         const auto t0         = Clock::now();
         ninfer::Engine engine(options);

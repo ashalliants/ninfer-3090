@@ -740,12 +740,15 @@ Gen3 x4 eGPU) unless a figure says 200 W:
 - **Accuracy:** with the exact FP32 program (`--kv-dtype fp32`), greedy text matches CPU llama.cpp (Unsloth's
   PR at the same revision) on 58 of 58 checked positions, and image prompts on 48 of 48 tokens from identical
   pixels. The defaults (FP16 KV, tensor-core prefill) differ from it by about as much as reordering FP32 sums.
-- **Prefix reuse:** on by default; a prompt that starts with the same tokens and images resumes from a snapshot
-  kept in pinned host memory (236 MiB), and the result reports `reused_prompt_tokens`. A chat's second turn at 8K
+- **Prefix reuse:** on by default; a prompt that starts with the same tokens and images resumes from a pool in pinned
+  host memory (`--host-context-mib`, default 8 GiB), and the result reports `reused_prompt_tokens`. Conversations keep
+  their cache when other requests run in between (title tasks, other users), and a system prompt many users share is
+  kept once: on an RTX 3090, 5 users taking 4 turns with a title request after each finish in 32.9 s instead of
+  89.0 s, later turns answering in 0.95 s instead of 4.23 s. A chat's second turn at 8K
   answers in 1.03 s instead of 3.93 s (200 W, 262,144 with DSpark, vision and INT8 KV; 6,144 positions reused at the default chunk 2048; 1.77 s at
   `--prefill-chunk 4096`, 3.04 s at 8192, which reuses nothing below 8,192), at 34K in 1.51 s instead of 21.4 s
   (250 W).
-- **Not yet:** the context store and host cache tiers, JSON-schema output and logprobs.
+- **Not yet:** the context store (cached prompts surviving a restart), JSON-schema output and logprobs.
 
 **On an RTX 3090** (24 GB) the same artifact runs, measured under WSL on 2026-11-23 (315 W limit). Its layers 20-23
 experts, 7.6 GiB of BF16 in the file, are the checkpoint's MXFP8 values: the 3090 holds them as MXFP8 (3.9 GiB),

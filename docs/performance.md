@@ -17,6 +17,34 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): Inkling-2-Mini keeps its prefix cache across interleaved requests (2026-11-30)
+
+Before this change Inkling-2 kept one prefix snapshot per slot and left the global KV rows on the device, so any other
+request in between (a frontend's title task, another user) made the next turn of every conversation prefill from 0
+(issue #666). The cache is now a pool in pinned host memory: the global rows are kept in shared one-chunk pages, and
+the position where a prompt leaves pages another prompt already left gets an entry of its own (a system prompt shared
+by many users). Details in the [maintainer spec](maintainer/inkling2-model.md).
+
+Workload: 5 conversations that share a system prompt of over 6,000 tokens (tool descriptions), each with its own
+document (prompts of about 9,000 tokens), 4 turns each, round robin, and a short title request after every turn (as
+Open WebUI sends). Greedy, 48 tokens per answer, `--max-context 65536`. Windows, RTX 3090 at 315 W, no thermal throttling in any run; master
+`05367686c` against this build, run in the order master, this build, this build, master.
+
+| One request at a time | master | this build |
+|---|---:|---:|
+| Whole workload (20 turns, 20 title requests) | 89.0 s, 89.0 s | **32.9 s, 33.0 s** |
+| Turns 2-4: prefill / whole request (mean) | 3.72 s / 4.23 s | **0.44 s / 0.95 s** |
+| First turns: prefill (mean; users 3-5 resume at the shared prompt) | 3.71 s | **2.32 s** |
+| Prompt tokens reused | 0 of 180,110 | 141,312 |
+
+With `--max-concurrency 4` (chunk 256): the whole workload 166.9 s on master and **39.2 s** with this build; turns 2-4
+8.08 s per request against **0.68 s**; the same 20 answers (hash of every reply identical).
+
+The cost is the copy of a cold prompt's new pages to the host: the first two users' first turns prefill in 3.95-3.99 s
+against 3.80-3.81 s on master (about 4%). A prompt repeated after 110 s with no other traffic reused 6,144 tokens on
+both builds; the losses the issue reports after idle come from requests in between. Restart survival (the context
+store) is still not available for Inkling-2.
+
 ## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B, MTP drafts by batch width (2026-11-29)
 
 `--mtp-batch-drafts` (on by default for the 35B-A3B on this card) drafts three tokens a round for one or two
