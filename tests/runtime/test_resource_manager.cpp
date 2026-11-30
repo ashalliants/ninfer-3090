@@ -3451,6 +3451,66 @@ void test_pinned_prefixes_are_not_in_the_ageing_pool() {
     require(turnovers > 2.99 && turnovers < 3.01, "pinned prefixes slowed the ageing clock");
 }
 
+// #512 (test from the reporter's patch): a compaction replaces the history instead of extending
+// it, so it reproduces nothing beyond the shared block and can never satisfy kBranchLineageTokens.
+// Without a rule for it the replaced branch kept its full-depth value and the reused pin, so in a
+// full tier the compacted conversation's captures lost to it every turn. Within one named session
+// the rewrite supersedes the branch it replaced.
+void test_compaction_releases_the_branch_it_replaced() {
+    Fixture f(16);
+    const auto shared = f.program.add(tokens(16));
+    f.publish(shared, 7);
+    const Base branch{.tokens = concat(tokens(16), tokens(300, 5000)), .advice = {.session_key = 7}};
+    const auto stale = f.program.add(branch.tokens, {f.program.host_block(16)}, Role::Continuation);
+    const auto old = f.begin(branch, shared);
+    f.cache.publish(f.program, old, stale);
+    f.cache.finish(f.program, old, branch, f.next_order);
+    // The branch is hit once, which proves its reuse, and keeps its point. Its turn then ends, so
+    // it is no longer the live continuation and can be read as a branch.
+    require(f.begin(branch, stale, {&stale, 1}) == old && f.cache.retention(old).reused,
+            "fixture branch did not prove its reuse");
+    f.cache.finish(f.program, old, branch, f.next_order);
+
+    // The compaction turn: the same conversation, new text that diverges at the shared block.
+    const Base compacted{.tokens = concat(tokens(16), tokens(20, 9000)), .advice = {.session_key = 7}};
+    const auto live = f.begin(compacted, shared);
+    require(live != old && !f.cache.retention(old).reused,
+            "a compaction did not supersede the branch it replaced");
+
+    // The tier is full, so its next optional capture can only be admitted by taking back stale.
+    const Base next{.tokens = concat(compacted.tokens, tokens(50, 20000)), .advice = {.session_key = 7}};
+    const auto admission = f.cache.capture_admission(
+        f.program, live, next, static_cast<std::uint32_t>(next.tokens.size()));
+    const auto victims = f.cache.host_victims(f.program, 16, std::nullopt, {}, {}, admission);
+    require(victims && *victims == std::vector<Handle>{stale},
+            "a compaction could not free the branch it replaced");
+}
+
+// The compaction rule needs one named session on both sides. A request from another session, or
+// one that names none, that shares only the marked block is independent work and leaves the
+// proven branch alone.
+void test_unnamed_or_other_session_rewrite_does_not_supersede_a_branch() {
+    for (const std::optional<std::uint64_t> other : {std::optional<std::uint64_t>{8}, std::optional<std::uint64_t>{}}) {
+        Fixture f(16);
+        const auto shared = f.program.add(tokens(16));
+        f.publish(shared, 7);
+        const Base branch{.tokens = concat(tokens(16), tokens(300, 5000)), .advice = {.session_key = 7}};
+        const auto stale = f.program.add(branch.tokens, {f.program.host_block(16)}, Role::Continuation);
+        const auto old   = f.begin(branch, shared);
+        f.cache.publish(f.program, old, stale);
+        f.cache.finish(f.program, old, branch, f.next_order);
+        require(f.begin(branch, stale, {&stale, 1}) == old && f.cache.retention(old).reused,
+                "fixture branch did not prove its reuse");
+        f.cache.finish(f.program, old, branch, f.next_order);
+
+        Base sibling{.tokens = concat(tokens(16), tokens(20, 9000))};
+        if (other) { sibling.advice.session_key = *other; }
+        const auto live = f.begin(sibling, shared);
+        require(live != old && f.cache.retention(old).reused,
+                other ? "another session's request superseded a branch" : "an unnamed request superseded a branch");
+    }
+}
+
 int main() {
     try {
         test_direct_victim_release_offers_the_continuation_first();
@@ -3488,6 +3548,8 @@ int main() {
         test_proven_deep_progress_survives_a_shallow_fallback_and_fork();
         test_consuming_rewind_resets_proven_progress_to_the_adopted_prefix();
         test_rewritten_dialogue_outlives_its_abandoned_branch();
+        test_compaction_releases_the_branch_it_replaced();
+        test_unnamed_or_other_session_rewrite_does_not_supersede_a_branch();
         test_delayed_older_rewrite_does_not_supersede_a_newer_owner();
         test_failed_demotion_releases_superseded_history_before_the_live_branch();
         test_demotion_quotes_only_placeable_host_bytes();

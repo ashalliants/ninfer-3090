@@ -1192,6 +1192,12 @@ private:
     // beyond the reused source, by at least kBranchLineageTokens. A named different session
     // and the source's own donor (an independent Fork) are never a lineage. An owner published
     // after this request is newer than it and is never superseded by it (see candidates()).
+    //
+    // A compaction rewrites the history instead of extending it: it keeps the shared source and
+    // nothing after it, so it can never reproduce kBranchLineageTokens of the old branch. Within one
+    // named session (both keys present and equal) the newest such branch is still the one this
+    // request replaced, and is superseded when no lineage match exists (#512). Without the session
+    // gate an unrelated conversation that shares only the marked prefix would be read as a rewrite.
     [[nodiscard]] Owner* abandoned_branch(const Program& program, const Base& base,
                                           const SourceChoice& choice,
                                           std::uint64_t publication_order) {
@@ -1199,6 +1205,7 @@ private:
         const auto minimum        = choice.source.reused_tokens + kBranchLineageTokens;
         Owner* best               = nullptr;
         std::uint32_t best_shared = 0;
+        Owner* compacted          = nullptr;
         for (auto& owner : owners_) {
             if (owner.active || owner.token == choice.owner ||
                 owner.publication_order > publication_order ||
@@ -1211,14 +1218,21 @@ private:
                     shared = std::max(shared, common_prefix(program, base, point.handle));
                 }
             }
-            if (shared < minimum) { continue; }
+            if (shared < minimum) {
+                if (owner.session && advice.session_key && *owner.session == *advice.session_key &&
+                    shared == choice.source.reused_tokens &&
+                    (!compacted || owner.publication_order > compacted->publication_order)) {
+                    compacted = &owner;
+                }
+                continue;
+            }
             if (!best || shared > best_shared ||
                 (shared == best_shared && owner.publication_order > best->publication_order)) {
                 best        = &owner;
                 best_shared = shared;
             }
         }
-        return best;
+        return best ? best : compacted;
     }
 
     // A checkpoint whose every catalog holder is a superseded branch, with no waiting reader.
