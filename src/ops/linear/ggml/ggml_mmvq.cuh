@@ -6,6 +6,7 @@
 // derived from K so every lane owns whole 32-value sub-blocks, and the decode-once multi-column
 // form for every T.
 
+#include "core/device.h"
 #include "ops/linear/ggml/ggml_blocks.cuh"
 
 #include <cuda_bf16.h>
@@ -257,7 +258,7 @@ void launch_mmvq_instance(const std::uint8_t* w, const __nv_bfloat16* x, Out* ou
     constexpr std::size_t kShared = mmvq_shared_bytes<F, K, T>();
     constexpr int kRowsCta =
         kMmvqWarps * (32 / mmvq_lanes_per_row(K / kSubValues));
-    static const int resident = [] {
+    const int resident = cuda_device_value_once([] {
         auto kernel = ggml_mmvq_kernel<F, K, T, Residual, Out>;
         if (kShared > 48 * 1024) {
             mmvq_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -273,7 +274,7 @@ void launch_mmvq_instance(const std::uint8_t* w, const __nv_bfloat16* x, Out* ou
                                                                  kShared),
                    "occupancy");
         return sms * (per_sm > 0 ? per_sm : 1);
-    }();
+    });
     const int ctas_needed = (n + kRowsCta - 1) / kRowsCta;
     const int grid        = ctas_needed < resident ? ctas_needed : resident;
     ggml_mmvq_kernel<F, K, T, Residual, Out><<<grid, kMmvqThreads, kShared, stream>>>(w, x, out, n);
@@ -290,7 +291,7 @@ void launch_mmvq_pair_instance(const std::uint8_t* w1, const std::uint8_t* w2, c
                                         ? mmvq_shared_bytes<F1, K, T>()
                                         : mmvq_shared_bytes<F2, K, T>();
     constexpr int kRowsCta = kMmvqWarps * (32 / mmvq_lanes_per_row(K / kSubValues));
-    static const int resident = [] {
+    const int resident = cuda_device_value_once([] {
         auto kernel = ggml_mmvq_pair_kernel<F1, F2, K, T>;
         if (kShared > 48 * 1024) {
             mmvq_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -306,7 +307,7 @@ void launch_mmvq_pair_instance(const std::uint8_t* w1, const std::uint8_t* w2, c
                                                                  kShared),
                    "occupancy");
         return sms * (per_sm > 0 ? per_sm : 1);
-    }();
+    });
     const int needed1 = (n1 + kRowsCta - 1) / kRowsCta, needed2 = (n2 + kRowsCta - 1) / kRowsCta;
     const int share1  = n1 == n2 ? std::max(1, resident / 2)
                                  : static_cast<int>(static_cast<long long>(resident) * n1 / (n1 + n2));
@@ -399,7 +400,7 @@ void launch_mmvq_staged_instance(const std::uint8_t* w, const __nv_bfloat16* x, 
     constexpr int kThreads        = kMmvqStagedThreads<K>;
     constexpr std::size_t kShared = kNeedsIq3sGrid<F> ? 512 * 4 : 0;
     constexpr int kRowsCta        = kThreads / 32 * (32 / mmvq_lanes_per_row(K / kSubValues));
-    static const int resident = [] {
+    const int resident = cuda_device_value_once([] {
         int device = 0;
         int sms    = 0;
         int per_sm = 0;
@@ -409,7 +410,7 @@ void launch_mmvq_staged_instance(const std::uint8_t* w, const __nv_bfloat16* x, 
                                                                  kThreads, kShared),
                    "occupancy");
         return sms * (per_sm > 0 ? per_sm : 1);
-    }();
+    });
     constexpr int kStageCtas = (T * (K / kSubValues) * 4 + kMmvqStageThreads - 1) / kMmvqStageThreads;
     ggml_q81_stage_kernel<K, T><<<kStageCtas, kMmvqStageThreads, 0, stream>>>(x, staged);
     mmvq_check(cudaGetLastError(), "stage launch");

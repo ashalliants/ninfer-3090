@@ -37,8 +37,6 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <atomic>
-#include <mutex>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -448,26 +446,24 @@ FlashLaunchConfig make_flash_launch_config(const cudaDeviceProp& prop, bool on_d
     return c;
 }
 
-// One config per geometry, cached once a device answers. Without one (a host-only planning query:
-// the CPU-labelled graph-profile tests sweep widths that reach this route) a V100 plan is returned
-// from a separate cache, and the device query is retried on the next call, so a process that plans
-// before it has a device still sets the kernel's shared-memory limit and occupancy on the device.
+// One config per geometry and device, cached once the device answers. Without one (a host-only
+// planning query: the CPU-labelled graph-profile tests sweep widths that reach this route) a V100
+// plan is returned from a separate cache, and the device query is retried on the next call, so a
+// process that plans before it has a device still sets the kernel's shared-memory limit and
+// occupancy on the device.
 template <typename Geometry>
 const FlashLaunchConfig& flash_launch_config() {
-    static std::atomic<bool> device_ready{false};
-    static FlashLaunchConfig device_config;
-    if (device_ready.load(std::memory_order_acquire)) return device_config;
-
-    static std::mutex init_mutex;
-    std::lock_guard<std::mutex> lock(init_mutex);
-    if (device_ready.load(std::memory_order_relaxed)) return device_config;
-
+    struct NoDevice {};
     int device = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
-        device_config = make_flash_launch_config<Geometry>(prop, true);
-        device_ready.store(true, std::memory_order_release);
-        return device_config;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+        try {
+            // Throwing leaves nothing cached for the device, so the next call asks again.
+            return cuda_device_value_once_on(device, [device] {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) throw NoDevice{};
+                return make_flash_launch_config<Geometry>(prop, true);
+            });
+        } catch (const NoDevice&) {}
     }
     (void)cudaGetLastError();
     // This TU is built for sm_70 only; plan for a V100.

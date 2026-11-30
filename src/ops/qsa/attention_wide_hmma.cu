@@ -28,6 +28,7 @@
 // another order, and one FP16 rounding of p * vscale where that kernel rounds p and v * vscale
 // separately. Not bit-identical, so it is opt-in with the rest of the tensor-core route.
 
+#include "core/device.h"
 #include "ops/common/smem_limit.h"
 #include "ops/qsa/launch.h"
 
@@ -410,9 +411,10 @@ void run(const Tensor& q, const Tensor& positions, const Tensor& selected, const
          const PagedKVLayerView& cache, Tensor& out, cudaStream_t stream) {
     constexpr int bytes = hmma_smem_bytes<Stages>();
     static_assert(bytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
-    static const bool configured =
-        cudaFuncSetAttribute(wide_attention_hmma_kernel<Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-        cudaSuccess;
+    const bool configured = cuda_device_value_once([&] {
+        return cudaFuncSetAttribute(wide_attention_hmma_kernel<Stages>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
+    });
     if (!configured) { throw std::runtime_error("qsa wide attention (HMMA): cannot reserve shared memory"); }
     const dim3 grid(static_cast<unsigned>(q.ne[2]), kQsaKvHeads);
     wide_attention_hmma_kernel<Stages><<<grid, kThreads, bytes, stream>>>(

@@ -1,6 +1,7 @@
 // Written for NInfer-3090. The contract is include/ninfer/ops/moe_situ.h.
 
 #include "ninfer/ops/moe_situ.h"
+#include "core/device.h"
 #include "ops/tensor_core_fp32/blas_fp32.h"
 
 #include <cuda_bf16.h>
@@ -1315,7 +1316,7 @@ bool configure_narrow() {
 template <int C>
 void launch_narrow(const NarrowLaunch& l, int gate_p, int down_p) {
     constexpr int Q = kNarrowPlanes;
-    static const bool configured = configure_narrow<C>();
+    const bool configured = cuda_device_value_once([] { return configure_narrow<C>(); });
     require(configured, "moe_situ_experts", "the expert-major kernels' shared memory could not be configured");
     const BankArgs& b = l.b;
     if (l.mx != nullptr) {

@@ -2,6 +2,8 @@
 
 #include "ninfer/ops/relative_bias_attention.h"
 
+#include "core/device.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -1445,9 +1447,9 @@ __global__ void __launch_bounds__(G * kFlashQueries * 2) attention_flash_kernel(
 template <typename Out, bool Lowbit = false, int KB = 4, int VB = 4>
 void launch_flash(const AttentionArgs& a, int cols, int kv_heads, cudaStream_t stream) {
     constexpr int kBytes = FlashLayout<3>::kBytes;
-    static const bool configured = [] {
+    const bool configured = cuda_device_value_once([] {
         return cudaFuncSetAttribute(attention_flash_kernel<Out, 3, Lowbit, KB, VB>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes) == cudaSuccess;
-    }();
+    });
     if (!configured) { throw std::runtime_error("relative_bias_sink_attention: the tensor-core kernel's shared memory"); }
     attention_flash_kernel<Out, 3, Lowbit, KB, VB><<<dim3((cols + kFlashQueries - 1) / kFlashQueries, kv_heads), 3 * kFlashQueries * 2, kBytes, stream>>>(a, cols);
 }
