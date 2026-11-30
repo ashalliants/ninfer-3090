@@ -22,6 +22,7 @@
 // format with the multipliers applied to the int32 sums (canonical_ggml.h step 3); the affine
 // K-quants' offset term from the group's integer code sum.
 
+#include "core/device.h"
 #include "ops/common/mma.cuh"
 #include "ops/linear/ggml/ggml_blocks.cuh"
 
@@ -463,7 +464,7 @@ void launch_mma_decode(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloa
     struct Resident {
         int ctas[kMmaColumns + 1] = {};
     };
-    static const Resident resident = [] {
+    const Resident& resident = cuda_device_value_once([] {
         auto kernel = ggml_mma_decode_kernel<F, K, Residual>;
         mma_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        static_cast<int>(mma_shared_bytes<F, K>(kMmaColumns))),
@@ -480,7 +481,7 @@ void launch_mma_decode(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloa
             out.ctas[c] = sms * (per_sm > 0 ? per_sm : 1);
         }
         return out;
-    }();
+    });
     const int tiles = n / kMmaRows;
     const int grid  = tiles < resident.ctas[t] ? tiles : resident.ctas[t];
     ggml_mma_decode_kernel<F, K, Residual><<<grid, kMmaThreads, mma_shared_bytes<F, K>(t), stream>>>(w, x, out, n, t);

@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,25 +39,53 @@ struct DeviceExecutionView {
 // launcher specialization a cheap, device-keyed cache instead.
 //
 // Single-GPU behaviour is unchanged: the map holds exactly one entry.
-template <typename Configure>
-void configure_cuda_device_once(Configure&& configure) {
-    static std::mutex mutex;
-    static std::unordered_map<int, cudaError_t> results;
+//
+// cuda_device_value_once_on(device, compute) runs `compute` the first time it is called for
+// `device` and returns that device's result from then on. The cache belongs to the callable's type,
+// so pass a lambda written at the call site: every call site and launcher specialization then gets
+// its own. `compute` runs under the cache's lock, so concurrent first calls run it once; if it
+// throws, nothing is cached and the next call runs it again. The returned reference stays valid
+// for the life of the process. Launchers call cuda_device_value_once, which reads the current
+// device; taking the device explicitly is what lets the cache be tested without a GPU.
+namespace detail {
+template <typename Callable, typename Value>
+struct CudaDeviceCache {
+    std::mutex mutex;
+    std::unordered_map<int, Value> values;
 
+    static CudaDeviceCache& instance() {
+        static CudaDeviceCache cache;
+        return cache;
+    }
+};
+} // namespace detail
+
+template <typename Compute>
+const std::decay_t<std::invoke_result_t<Compute&>>& cuda_device_value_once_on(int device,
+                                                                              Compute&& compute) {
+    using Value = std::decay_t<std::invoke_result_t<Compute&>>;
+    // Keyed by the plain callable type, so every way of passing one lambda reaches one cache.
+    auto& cache = detail::CudaDeviceCache<std::remove_cvref_t<Compute>, Value>::instance();
+    const std::scoped_lock lock(cache.mutex);
+    const auto existing = cache.values.find(device);
+    if (existing != cache.values.end()) { return existing->second; }
+    return cache.values.emplace(device, compute()).first->second;
+}
+
+// A per-device value, such as an occupancy figure or a launch plan whose computation also sets
+// the kernel's function attributes on the current device.
+template <typename Compute>
+const std::decay_t<std::invoke_result_t<Compute&>>& cuda_device_value_once(Compute&& compute) {
     int device = -1;
     CUDA_CHECK(cudaGetDevice(&device));
+    return cuda_device_value_once_on(device, std::forward<Compute>(compute));
+}
 
-    cudaError_t result = cudaSuccess;
-    {
-        const std::scoped_lock lock(mutex);
-        const auto existing = results.find(device);
-        if (existing != results.end()) {
-            result = existing->second;
-        } else {
-            result = std::forward<Configure>(configure)();
-            results.emplace(device, result);
-        }
-    }
+// `configure` returns the cudaError_t of its attribute calls. A failure is cached like a success
+// and reported on every call.
+template <typename Configure>
+void configure_cuda_device_once(Configure&& configure) {
+    const cudaError_t result = cuda_device_value_once(std::forward<Configure>(configure));
     CUDA_CHECK(result);
 }
 

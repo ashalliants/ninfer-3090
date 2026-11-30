@@ -33,6 +33,12 @@ ninfer_add_test(ninfer_side_stream_delay_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_side_stream_delay.cpp"
   LIBRARIES ninfer_core)
 
+# Host only: the per-device cache behind configure_cuda_device_once and cuda_device_value_once
+# (core/device.h), driven with explicit device ids so it needs no GPU.
+ninfer_add_test(ninfer_cuda_device_cache_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cuda_device_cache.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_device_buffer_visibility_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_buffer_visibility.cu"
   LIBRARIES ninfer_core)

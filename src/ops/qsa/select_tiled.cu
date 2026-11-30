@@ -7,6 +7,7 @@
 // histogram passes per column in one CTA with no candidate buffer, and the ascending write uses
 // per-warp contiguous ranges.
 
+#include "core/device.h"
 #include "ops/common/smem_limit.h"
 #include "ops/qsa/launch.h"
 
@@ -372,10 +373,10 @@ void qsa_select_group_launch(const Tensor& index_q, const Tensor& positions,
                     static_cast<unsigned>(column_tiles));
     constexpr int kScoreShared = static_cast<int>(sizeof(ScoreShared));
     static_assert(kScoreShared <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
-    static const bool reserved = [] {
+    const bool reserved = cuda_device_value_once([] {
         return cudaFuncSetAttribute(score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kScoreShared) == cudaSuccess;
-    }();
+    });
     if (!reserved) { throw std::runtime_error("qsa select: cannot reserve score shared memory"); }
     const auto* positions_data = static_cast<const std::int32_t*>(positions.data);
     score_kernel<<<grid, kScoreThreads, kScoreShared, execution.stream>>>(

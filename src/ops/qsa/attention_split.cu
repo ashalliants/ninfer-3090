@@ -9,6 +9,7 @@
 // of codes) and applies the key group scales to the FP32 partials; PV multiplies probabilities
 // pre-scaled by the value group scales by exact FP16 value codes read with ldmatrix.trans.
 
+#include "core/device.h"
 #include "ops/common/smem_limit.h"
 #include "ops/qsa/launch.h"
 
@@ -657,11 +658,11 @@ void launch_attention(const dim3& grid, const bf16* q, const std::int32_t* posit
                       bf16* out, cudaStream_t stream) {
     constexpr int kBytes = static_cast<int>(sizeof(Shared<Stages>));
     static_assert(kBytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
-    static const bool reserved = [] {
+    const bool reserved = cuda_device_value_once([] {
         return cudaFuncSetAttribute(attention_kernel<Stages>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kBytes) == cudaSuccess;
-    }();
+    });
     if (!reserved) { throw std::runtime_error("qsa attention: cannot reserve shared memory"); }
     attention_kernel<Stages><<<grid, kThreads, kBytes, stream>>>(
         q, positions, selected, counts, planes, scale_log2, tiles_per_split, partial, out);

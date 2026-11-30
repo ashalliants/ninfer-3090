@@ -92,8 +92,9 @@ struct FlashConfig {
     std::size_t shared = 0;
 };
 
+// Per device: the shared-memory limit set below belongs to the current device.
 const FlashConfig& flash_config() {
-    static const FlashConfig config = [] {
+    return cuda_device_value_once([] {
         FlashConfig c;
         int device = 0;
         cudaGetDevice(&device);
@@ -122,8 +123,7 @@ const FlashConfig& flash_config() {
         cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
                              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(c.shared));
         return c;
-    }();
-    return config;
+    });
 }
 
 // One thread per (token, head-in-pass, padded dimension): Q -> FP32, K/V -> FP16, zeros past 72.

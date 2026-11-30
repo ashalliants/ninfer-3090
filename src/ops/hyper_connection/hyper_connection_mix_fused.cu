@@ -41,6 +41,7 @@
 
 #include "ops/hyper_connection/hyper_connection_mix_fused.h"
 
+#include "core/device.h"
 #include "ops/common/math.cuh"
 #include "ops/hyper_connection/hyper_connection_mix_kernels.cuh"
 #include "ops/common/memory.cuh"
@@ -526,7 +527,7 @@ template <class Codec>
 void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::Params down,
             typename Codec::Params up, int down_rows, int rank, int streams, float eps, Tensor& x,
             Tensor* inject, void* partials, cudaStream_t stream) {
-    static const bool configured = [] {
+    const bool configured = cuda_device_value_once([] {
         const cudaError_t error = cudaFuncSetAttribute(
             hc_down_partials_kernel<Codec, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(kDownSharedBytes));
@@ -535,7 +536,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
                                      cudaGetErrorString(error));
         }
         return true;
-    }();
+    });
     (void)configured;
     const int columns = residual.ne[1];
     auto* partial     = static_cast<float*>(partials);
@@ -610,10 +611,12 @@ void hc_mix_down_partials_int8(const Tensor& residual, const Tensor& norm_weight
     };
     const bool fold = fold_y != nullptr;
     if (fold) {
-        static const bool configured = configure(hc_down_partials_kernel<Int8Codec, true>);
+        const bool configured = cuda_device_value_once(
+            [&] { return configure(hc_down_partials_kernel<Int8Codec, true>); });
         (void)configured;
     } else {
-        static const bool configured = configure(hc_down_partials_kernel<Int8Codec, false>);
+        const bool configured = cuda_device_value_once(
+            [&] { return configure(hc_down_partials_kernel<Int8Codec, false>); });
         (void)configured;
     }
     const int columns = residual.ne[1];

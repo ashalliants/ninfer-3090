@@ -3,6 +3,7 @@
 // q8_g32_fp16/q4_g64_fp16 forms and the vocabulary-head tall and tensor-core mappings are not
 // ported. Namespaces and includes are NInfer's.
 
+#include "core/device.h"
 #include "ops/common/smem_limit.h"
 #include "ninfer/ops/projection_fp32.h"
 #include "ops/common/memory.cuh"
@@ -412,22 +413,22 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
                        : columns <= 4 ? projection_kernel<threads, rows_per_warp, 4, Fp32Out, kMaxMidK>
                                       : projection_kernel<threads, rows_per_warp, kColumns, Fp32Out, kMaxMidK>;
         if (staged > 48 * 1024) {
-            static const bool configured = [] {
+            const bool configured = cuda_device_value_once([] {
                 return cudaFuncSetAttribute(projection_kernel<threads, rows_per_warp, kColumns, Fp32Out, kMaxMidK>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             kColumns * kMaxMidK * static_cast<int>(sizeof(bf16))) == cudaSuccess;
-            }();
+            });
             require(configured, "the narrow kernel's shared memory could not be configured");
         }
         kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, staged, stream>>>(
             static_cast<const bf16*>(x.data), k, columns, segments, Fp32Out{static_cast<float*>(out.data)});
     } else if (columns >= kWideMinColumns || k > kMaxK) {
         static_assert(kWideSharedBytes <= kMaxDynamicSharedBytes);
-        static const bool configured = [] {
+        const bool configured = cuda_device_value_once([] {
             return cudaFuncSetAttribute(projection_wide_kernel,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         kWideSharedBytes) == cudaSuccess;
-        }();
+        });
         require(configured, "the wide kernel's shared memory could not be configured");
         projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows,
                                       (columns + kWideColumns - 1) / kWideColumns),
