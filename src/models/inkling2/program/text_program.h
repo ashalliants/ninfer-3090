@@ -188,16 +188,39 @@ public:
     [[nodiscard]] DeviceSpan lent() noexcept;
     // Copies the state at position() into `snapshot` (its memory snapshot_bytes() or more), in this Program's stream
     // order (the forwards after it wait for the copy).
-    void save(Snapshot& snapshot);
+    void save(Snapshot& snapshot) { save(snapshot, {}); }
     // The same copy without holding this Program's stream (one slot only): the convolution histories go to a device
     // staging buffer in stream order, then everything to `snapshot` on `copy` (the caller's stream; it must outlive
     // the copy), each sliding visit's rings in visit order. The forwards go on meanwhile: the first that would write
     // ring slots the copy still reads waits for that visit's copy, visit by visit; restore(), reset(), select() and
     // the next save wait for all of it, so the snapshot is never read before its copy is complete.
-    void save_async(Snapshot& snapshot, cudaStream_t copy);
+    void save_async(Snapshot& snapshot, cudaStream_t copy) { save_async(snapshot, copy, {}); }
     // Continues from the snapshot's position with the state it copied; the global caches below that position must
     // be as they were when it was saved. Forwards from there compute what a sequence never cut would.
     void restore(const Snapshot& snapshot);
+
+    // The global visits' caches in host memory (the prefix-reuse pool keeps them there, so another sequence may use
+    // the slot meanwhile). A run of positions [first, first + count) is held as, for each global visit in order, its
+    // K rows then its V rows: count * global_row_bytes() bytes, pinned. Positions are below max_context, so a run is
+    // one contiguous range of each ring.
+    [[nodiscard]] std::size_t global_row_bytes() const;
+    struct GlobalRows {
+        std::int64_t first = 0;
+        std::int32_t count = 0;
+        void* host         = nullptr;
+    };
+    struct ConstGlobalRows {
+        std::int64_t first = 0;
+        std::int32_t count = 0;
+        const void* host   = nullptr;
+    };
+    // save() and save_async() with these runs (each below position()) copied out as well, in the same copy: the next
+    // restore(), reset(), select(), load_global_rows() or save waits for them as for the snapshot.
+    void save(Snapshot& snapshot, std::span<const GlobalRows> rows);
+    void save_async(Snapshot& snapshot, cudaStream_t copy, std::span<const GlobalRows> rows);
+    // Copies these runs from the host into the selected slot's global caches, in stream order (before a restore() of
+    // a snapshot whose positions they are).
+    void load_global_rows(std::span<const ConstGlobalRows> rows);
 
     // Keeps only the first n tokens of the last forward (1 <= n <= its T, T <= max_rollback when n < T): the
     // sequence continues from position() = its start + n with every state as if only those tokens had been given.

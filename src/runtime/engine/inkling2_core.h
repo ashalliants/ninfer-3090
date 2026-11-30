@@ -73,6 +73,8 @@ public:
     // asked: the slots' rings were fitted to the device) and the requests run at once.
     [[nodiscard]] std::uint32_t max_context() const noexcept { return options_.max_context; }
     [[nodiscard]] std::uint32_t max_concurrency() const noexcept { return static_cast<std::uint32_t>(slots_); }
+    // The prefix-reuse pool's host budget (0: prefix reuse off).
+    [[nodiscard]] std::size_t host_cache_bytes() const noexcept { return snapshot_host_bytes_; }
 
     Submission submit(models::inkling2::PreparedPrompt prompt, PromptSummary summary, double prepare_seconds,
                       ResolvedRequestOptions options, OutputConsumerMode consumer_mode,
@@ -128,7 +130,7 @@ private:
     std::uint32_t drafter_window_ = 0; // the drafter's global window (0: the whole context), chosen at startup
     std::int32_t slots_ = 1;           // max_concurrency: the text Program's slots
     std::uint32_t requested_context_ = 0; // max_context as asked, before fitting the slots
-    std::size_t snapshot_host_bytes_ = 0; // the prefix-reuse snapshots' pinned host memory (build_programs)
+    std::size_t snapshot_host_bytes_ = 0; // the prefix-reuse pool's host budget (build_programs)
     std::size_t free_after_weights_  = 0; // device memory free before the programs (measured with several slots)
 
     mutable std::mutex mutex_;

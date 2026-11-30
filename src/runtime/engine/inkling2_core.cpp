@@ -2,6 +2,7 @@
 
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/inkling2_prefill_plan.h"
+#include "runtime/engine/inkling2_prefix_pool.h"
 
 #include "artifact/framing.h"
 #include "artifact/reader.h"
@@ -30,6 +31,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -43,6 +45,8 @@ using Clock   = std::chrono::steady_clock;
 using inkling2::prefill_call_width;
 using inkling2::prefill_is_fp32;
 using inkling2::prefill_snapshot_at;
+using inkling2::prefix_page_hashes;
+using inkling2::PrefixPool;
 
 double seconds_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
@@ -52,6 +56,29 @@ void check_cuda(cudaError_t status, const char* what) {
 
 // Plain decode steps' taps held for the drafter's next extend.
 constexpr std::int32_t kHeld = 256;
+// The pool's pages (index j: positions [j * chunk, (j + 1) * chunk)) as the text Program's runs of global rows.
+template <class Page> auto global_rows(std::span<const std::pair<std::int32_t, Page*>> pages, std::int32_t chunk) {
+    using Rows = std::conditional_t<std::is_const_v<Page>, ink::TextProgram::ConstGlobalRows, ink::TextProgram::GlobalRows>;
+    std::vector<Rows> rows;
+    rows.reserve(pages.size());
+    for (const auto& [j, page] : pages) { rows.push_back({static_cast<std::int64_t>(j) * chunk, chunk, page->data()}); }
+    return rows;
+}
+template <class Page> auto global_rows(const std::vector<std::pair<std::int32_t, Page*>>& pages, std::int32_t chunk) {
+    return global_rows(std::span<const std::pair<std::int32_t, Page*>>(pages), chunk);
+}
+
+// Where a prompt resumed at `resume` and kept at `keep_at` leaves the pages the pool already holds from another prompt
+// (a prefix they share), when that is a position of its own between the two; 0 otherwise.
+template <class Pool>
+std::int32_t branch_point(const Pool& pool, std::span<const std::uint64_t> hashes, std::int32_t resume, std::int32_t keep_at, std::int32_t chunk) {
+    const auto pages  = std::min(hashes.size(), static_cast<std::size_t>(keep_at / chunk));
+    const auto shared = static_cast<std::int32_t>(pool.shared_pages(hashes.first(pages))) * chunk;
+    return shared > resume && shared < keep_at ? shared : 0;
+}
+
+// The prefix-reuse pool's host budget without --host-context-mib: about ten 20K-token conversations at FP16 KV.
+constexpr std::size_t kDefaultInkling2HostBytes = 8ULL << 30;
 // The prefill chunks tried at startup, widest first (the tensor-core prefill gains with the width), and the device
 // memory left free after the programs for what the first requests allocate (cuBLAS's handle, say).
 constexpr std::int32_t kChunks[] = {2048, 1024, 512, 256};
@@ -261,6 +288,15 @@ struct Inkling2Core::Programs {
     // --dense-q8: the re-encoded weights, owned here once the programs are built (build_programs hands them over
     // last) and read through views by the text Program and the drafter (declared first, so it outlives both).
     std::unique_ptr<ink::DenseWeightsQ8> dense;
+    // Prefix reuse (context_cache.enabled): the pool of resumable positions in host memory (inkling2_prefix_pool.h),
+    // each a snapshot of the text Program (and of the drafter, with one) beside the global rows below it. Declared
+    // before the programs, so its pinned memory outlives any copy they still run.
+    struct EntryState {
+        ink::TextProgram::Snapshot text;
+        ink::Drafter::Snapshot draft;
+    };
+    using Pool = PrefixPool<EntryState, PinnedHostBuffer>;
+    std::unique_ptr<Pool> pool;
     ink::TextProgram text;
     std::unique_ptr<ink::VisionEncoder> vision;
     // --spec dspark (or dflash2 --draft-model): the drafter, and plain steps' taps held for its next extend (FP32
@@ -269,16 +305,6 @@ struct Inkling2Core::Programs {
     std::vector<DeviceBuffer> held_memory;
     std::vector<Tensor> held;
     DeviceBuffer argmax{64 * 4}; // I32 [<= 64]: a forward's greedy tokens, one per column
-    // Prefix reuse (context_cache.enabled): the state at the last prompt's last whole chunk, and the keys
-    // (prompt_keys) of the positions before it.
-    ink::TextProgram::Snapshot snapshot;
-    std::vector<std::uint64_t> snapshot_keys;
-    std::uint64_t snapshot_adapters = 0; // the adapters the snapshot's prompt ran with (adapter_key)
-    ink::Drafter::Snapshot draft_snapshot; // the drafter's, with a drafter
-    // max_concurrency > 1: one snapshot per slot instead (slot_snapshots[s] is slot s's, its keys beside it): a
-    // snapshot's global caches are its slot's own, so a prompt resumes only in the slot that saved it.
-    std::vector<ink::TextProgram::Snapshot> slot_snapshots;
-    std::vector<std::vector<std::uint64_t>> slot_snapshot_keys;
     // dense_q8 is a view: the caller keeps the owner until build_programs succeeds, so a failed attempt never takes it.
     Programs(const ink::Model& model, const ink::DenseWeightsQ8* dense_q8, ink::ProgramLimits limits, cudaStream_t stream)
         : text(model, with_dense(std::move(limits), dense_q8), stream) {}
@@ -332,16 +358,19 @@ void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink
         }
     }
     if (vision != nullptr) { programs_->vision = std::make_unique<ink::VisionEncoder>(*model_, stream_); }
-    // The prefix-reuse snapshots live in pinned host memory (no device memory): one per slot, or one with the
-    // drafter's beside it. Refused up front when the host lacks the memory. The text snapshots' size is the same at
-    // every chunk and context (invalid_argument ends the fit); the drafter's follows its window, so with a drafter the
-    // fit goes on to a narrower one (runtime_error), and the last attempt reports it.
-    // RLIMIT_MEMLOCK is not checked: CUDA's pinned allocations do not count against it (cudaHostAlloc pins 1 GiB under
-    // WSL's 64 MiB default), and a pin that really fails throws from PinnedHostBuffer below.
+    // The prefix-reuse pool lives in pinned host memory (no device memory): entries (a text snapshot, and the drafter's
+    // beside it) and the global rows below them, in pages of one chunk (inkling2_prefix_pool.h). One entry per slot is
+    // pinned up front and refused when the host lacks the memory, as before the pool; the rest of the budget
+    // (--host-context-mib, default kDefaultInkling2HostBytes, lowered to what the host has free) is pinned as it fills.
+    // The text snapshots' size is the same at every chunk and context (invalid_argument ends the fit); the drafter's
+    // follows its window, so with a drafter the fit goes on to a narrower one (runtime_error), and the last attempt
+    // reports it. RLIMIT_MEMLOCK is not checked: CUDA's pinned allocations do not count against it (cudaHostAlloc pins
+    // 1 GiB under WSL's 64 MiB default), and a pin that really fails throws from PinnedHostBuffer below.
     if (options_.context_cache.enabled) {
         const std::size_t text_bytes = programs_->text.snapshot_bytes();
         const std::size_t draft_bytes = programs_->drafter && slots_ == 1 ? programs_->drafter->snapshot_bytes() : 0;
-        const std::size_t pinned = static_cast<std::size_t>(slots_) * text_bytes + draft_bytes;
+        const std::size_t entry_bytes = text_bytes + draft_bytes;
+        const std::size_t pinned = static_cast<std::size_t>(slots_) * entry_bytes;
         const HostMemorySnapshot host = host_memory_snapshot();
         constexpr std::size_t kHostSpare = 1ULL << 30; // left to the OS and the rest of the process
         if (host.available_physical < pinned + kHostSpare) {
@@ -356,15 +385,24 @@ void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink
                    std::to_string(host.available_physical >> 20) + " MiB is available (1 GiB kept free)" +
                    "; lower --max-concurrency or pass --no-prefix-reuse");
         }
-        snapshot_host_bytes_ = pinned;
-        if (slots_ > 1) {
-            programs_->slot_snapshots.resize(static_cast<std::size_t>(slots_));
-            programs_->slot_snapshot_keys.resize(static_cast<std::size_t>(slots_));
-            for (auto& snap : programs_->slot_snapshots) { snap.memory = PinnedHostBuffer(text_bytes); }
-        } else {
-            programs_->snapshot.memory = PinnedHostBuffer(text_bytes);
-            if (draft_bytes > 0) { programs_->draft_snapshot.memory = PinnedHostBuffer(draft_bytes); }
-        }
+        const std::size_t asked = options_.context_cache.host_capacity_bytes.value_or(kDefaultInkling2HostBytes);
+        const std::size_t capacity = std::max(pinned, std::min<std::size_t>(asked, host.available_physical - kHostSpare));
+        Programs::Pool::Config config{.capacity_bytes = capacity,
+                                      .entry_bytes    = entry_bytes,
+                                      .page_bytes     = static_cast<std::size_t>(chunk_) * programs_->text.global_row_bytes(),
+                                      .chunk          = chunk_,
+                                      .slots          = slots_};
+        programs_->pool = std::make_unique<Programs::Pool>(
+            config,
+            [text_bytes, draft_bytes] {
+                Programs::EntryState state;
+                state.text.memory = PinnedHostBuffer(text_bytes);
+                if (draft_bytes > 0) { state.draft.memory = PinnedHostBuffer(draft_bytes); }
+                return state;
+            },
+            [bytes = config.page_bytes] { return PinnedHostBuffer(bytes); });
+        programs_->pool->reserve_entries(static_cast<std::size_t>(slots_));
+        snapshot_host_bytes_ = capacity;
     }
     programs_->dense = std::move(dense);
 }
@@ -848,8 +886,11 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                            : "") +
                           " | device free " + std::to_string(device_free >> 20) + " MiB");
     if (snapshot_host_bytes_ > 0) {
-        load_.notes.push_back("prefix reuse | " + std::to_string(slots_) + (slots_ > 1 ? " snapshots" : " snapshot") + " in pinned host memory | " +
-                              std::to_string((snapshot_host_bytes_ + (1U << 20) - 1) >> 20) + " MiB");
+        const auto& pool = programs_->pool->config();
+        load_.notes.push_back("prefix reuse | host pool of " + std::to_string((snapshot_host_bytes_ + (1U << 20) - 1) >> 20) +
+                              " MiB (pinned as it fills) | " + std::to_string((pool.entry_bytes + (1U << 20) - 1) >> 20) +
+                              " MiB per cached position, " + std::to_string((pool.page_bytes + (1U << 20) - 1) >> 20) + " MiB per " +
+                              std::to_string(pool.chunk) + " tokens of global KV");
     }
     for (const auto& adapter : loras) {
         const auto layers = std::count_if(adapter.layers.begin(), adapter.layers.end(), [](const auto& l) { return l.has_value(); });
@@ -906,8 +947,10 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
 }
 
 void Inkling2Core::release_stream() noexcept {
-    // A snapshot copy in flight ends before its source and its pinned host memory are freed.
-    if (copy_stream_ != nullptr) { (void)cudaStreamSynchronize(copy_stream_); }
+    // A snapshot copy in flight (or a restore's upload) ends before its source and its pinned host memory are freed.
+    for (cudaStream_t s : {copy_stream_, stream_}) {
+        if (s != nullptr) { (void)cudaStreamSynchronize(s); }
+    }
     programs_.reset();
     for (cudaStream_t* s : {&copy_stream_, &stream_}) {
         if (*s != nullptr) {
@@ -1130,9 +1173,9 @@ void Inkling2Core::run(Job& job) {
     const auto& prompt   = job.prompt;
     const auto& text_cfg = model_->config();
     const std::int32_t n = static_cast<std::int32_t>(prompt.tokens.size());
-    // Prefix reuse: the snapshot's prompt positions are this prompt's first ones (tokens and images alike), and at
-    // least one position remains to compute the first token's logits from.
-    auto& snapshot          = programs_->snapshot;
+    // Prefix reuse: the pool's longest entry whose positions are this prompt's first ones (tokens and images alike), at
+    // least one position remaining to compute the first token's logits from.
+    auto* pool              = programs_->pool.get();
     const auto keys         = prompt_keys(prompt);
     // The adapters the prompt selected (adapters.h), and the key of that pair: a snapshot computed with other adapters
     // (or none) is never resumed, as the dense models key their cached prefixes on the LoRA digest. 0 is the base model.
@@ -1148,17 +1191,10 @@ void Inkling2Core::run(Job& job) {
     // Requests speculate (DSpark), greedy and sampled alike: the drafter follows the prompt only for them, so they resume
     // only from a snapshot that kept the drafter's state too.
     const bool speculate = programs_->drafter != nullptr;
-    const std::int32_t resume = [&] {
-        if (!options_.context_cache.enabled || !job.options.execution.allow_prefix_reuse || snapshot.position <= 0 ||
-            snapshot.position >= n || (speculate && programs_->draft_snapshot.position != snapshot.position) ||
-            programs_->snapshot_adapters != adapter_key) {
-            return 0;
-        }
-        const auto length = static_cast<std::size_t>(snapshot.position);
-        return std::equal(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(length), programs_->snapshot_keys.begin())
-                   ? static_cast<std::int32_t>(snapshot.position)
-                   : 0;
-    }();
+    const auto hashes = pool != nullptr ? prefix_page_hashes(keys, adapter_key, chunk_) : std::vector<std::uint64_t>{};
+    const auto hit    = pool != nullptr && job.options.execution.allow_prefix_reuse ? pool->find(keys, hashes, adapter_key, speculate, 0)
+                                                                                     : std::nullopt;
+    const std::int32_t resume = hit ? hit->position : 0;
     out.reused_prompt_tokens = static_cast<std::uint32_t>(resume);
     // A stream starts exactly once, also when it was cancelled while queued.
     if (streaming) { job.post(GenerationStart{.prompt = job.summary, .reused_prompt_tokens = static_cast<std::uint32_t>(resume)}); }
@@ -1215,16 +1251,24 @@ void Inkling2Core::run(Job& job) {
         return taps;
     };
     if (resume > 0) {
-        program.restore(snapshot);
-        if (speculate) { drafter->restore(programs_->draft_snapshot); }
+        pool->touch(hit->entry);
+        // The global rows the slot no longer holds (another prompt ran in it since), then the snapshot.
+        program.load_global_rows(global_rows(hit->uploads, chunk_));
+        program.restore(hit->state->text);
+        if (speculate) { drafter->restore(hit->state->draft); }
     } else {
         program.reset();
         if (speculate) { drafter->reset(); }
-        snapshot.position = -1; // its global caches are about to be overwritten
     }
+    // From here the slot's rows past the resumed position are this prompt's.
+    if (pool != nullptr) { pool->set_resident(0, std::span(hashes).first(static_cast<std::size_t>(resume / chunk_))); }
     // The state after the last whole chunk that leaves a position to compute, kept for the next prompt. Every cut is a
     // multiple of chunk_, so a prompt's forwards are the same whether it resumes or not (reuse is chunk-grained).
-    const std::int32_t keep_at = snapshot.memory.data() != nullptr ? prefill_snapshot_at(n, chunk_) : 0;
+    const std::int32_t keep_at = pool != nullptr ? prefill_snapshot_at(n, chunk_) : 0;
+    // Where this prompt leaves pages another prompt already left in the pool (a shared system prompt, say): a position
+    // of its own, so the next prompt that shares the prefix resumes there however it goes on.
+    const std::int32_t branch_at = pool != nullptr ? branch_point(*pool, hashes, resume, keep_at, chunk_) : 0;
+    const std::optional<std::uint64_t> parent = hit ? std::optional(hit->entry) : std::nullopt;
     const auto prefill_start = Clock::now();
     const std::size_t hidden = text_cfg.hidden_size;
     Tensor logits;
@@ -1248,25 +1292,28 @@ void Inkling2Core::run(Job& job) {
         }
         logits = program.forward(std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len)), inputs);
         if (speculate) { extend_drafter(*drafter, taps_of(), len); }
-        if (s + len == keep_at && keep_at > resume) {
+        if (const std::int32_t at = s + len; (at == keep_at && keep_at > resume) || (at == branch_at && branch_at > resume)) {
             // To the host beside the rest of the prompt and the first decode steps (copy_stream_): the text Program's
             // forwards wait only where they would write ring slots the copy still reads, visit by visit, and the
             // drafter's extends for its rings. The copy that the next forward needs first goes first: the text rings
             // when that forward is wide enough to reach them (a chunk past the rings' spare slots), else the drafter's.
-            const bool rings_first = n - keep_at >= ink::local_ring_chunk(chunk_) + 1;
-            const auto save_drafter = [&] {
-                // The drafter followed the prompt only when this request speculates.
-                if (speculate) {
-                    drafter->save_async(programs_->draft_snapshot, copy_stream_);
-                } else if (drafter != nullptr) {
-                    programs_->draft_snapshot.position = -1;
-                }
-            };
-            if (!rings_first) { save_drafter(); }
-            program.save_async(snapshot, copy_stream_);
-            if (rings_first) { save_drafter(); }
-            programs_->snapshot_keys.assign(keys.begin(), keys.begin() + keep_at);
-            programs_->snapshot_adapters = adapter_key;
+            const std::size_t pages = static_cast<std::size_t>(at / chunk_);
+            pool->set_resident(0, std::span(hashes).first(pages));
+            auto saved = pool->insert(std::span(keys).first(static_cast<std::size_t>(at)), hashes, adapter_key, speculate, 0,
+                                      at == keep_at ? parent : std::nullopt, at == branch_at);
+            if (saved) try {
+                const auto rows        = global_rows(saved->fills, chunk_);
+                const bool rings_first = n - at >= ink::local_ring_chunk(chunk_) + 1;
+                const auto save_drafter = [&] {
+                    if (speculate) { drafter->save_async(saved->state->draft, copy_stream_); }
+                };
+                if (!rings_first) { save_drafter(); }
+                program.save_async(saved->state->text, copy_stream_, rows);
+                if (rings_first) { save_drafter(); }
+            } catch (...) {
+                pool->discard(saved->entry); // never resumed from with half its copies enqueued
+                throw;
+            }
         }
         {
             std::lock_guard lock(stats_mutex_);
@@ -1284,6 +1331,7 @@ void Inkling2Core::run(Job& job) {
         }
     }
     out.computed_prefill_tokens = static_cast<std::uint32_t>(n - resume);
+    if (pool != nullptr) { pool->set_resident(0, hashes); } // every whole page of the prompt is in the slot now
 
     // Decode.
     job.unit = "decode";
@@ -1712,14 +1760,18 @@ void Inkling2Core::run(Job& job) {
 // chunk of one request that is still prefilling (round robin; prompts prefill alone, as run() does), then decodes
 // every request that has a token to forward as one column of TextProgram::forward_batch, whose columns have the bits
 // of a one-token forward in their slot. Each request's tokens are chosen and committed (stops, the thinking budget,
-// limits) as run() does them; there is no drafter. Prefix reuse keeps one snapshot per slot: a prompt resumes only
-// from the snapshot of the slot it is given, whose global caches below it are that slot's own.
+// limits) as run() does them; there is no drafter. Prefix reuse is the pool's, as in run(): a prompt resumes in the slot
+// it is given from any entry, loading the global rows that slot does not hold (choose_slot prefers the slot that holds
+// the most of them).
 
 struct Inkling2Core::Active {
     std::shared_ptr<Job> job;
     std::int32_t slot = 0;
     Clock::time_point began, vision_start, prefill_start;
     std::vector<std::uint64_t> keys;      // prompt_keys
+    std::vector<std::uint64_t> hashes;    // prefix_page_hashes of the keys (with the pool)
+    std::optional<std::uint64_t> parent;  // the pool entry the prompt resumed from
+    std::int32_t branch_at = 0;           // a shared prefix's end to keep an entry at (branch_point), or 0
     std::vector<DeviceBuffer> encoded;    // the images' embeddings
     std::int32_t n = 0, resume = 0, keep_at = 0, at = 0; // prompt length, reused positions, the snapshot's, the next
     bool decoding = false;                // the prompt is prefilled and `next` is the token to forward
@@ -1757,14 +1809,10 @@ bool Inkling2Core::start(Active& a) {
     const auto& prompt   = job.prompt;
     a.n                  = static_cast<std::int32_t>(prompt.tokens.size());
     a.keys               = prompt_keys(prompt);
-    auto* snapshot = programs_->slot_snapshots.empty() ? nullptr : &programs_->slot_snapshots[static_cast<std::size_t>(a.slot)];
-    if (snapshot != nullptr && job.options.execution.allow_prefix_reuse && snapshot->position > 0 && snapshot->position < a.n) {
-        const auto length = static_cast<std::size_t>(snapshot->position);
-        const auto& kept  = programs_->slot_snapshot_keys[static_cast<std::size_t>(a.slot)];
-        if (kept.size() == length && std::equal(a.keys.begin(), a.keys.begin() + static_cast<std::ptrdiff_t>(length), kept.begin())) {
-            a.resume = static_cast<std::int32_t>(snapshot->position);
-        }
-    }
+    auto* pool = programs_->pool.get();
+    if (pool != nullptr) { a.hashes = prefix_page_hashes(a.keys, 0, chunk_); } // batched decode takes no adapters
+    const auto hit = pool != nullptr && job.options.execution.allow_prefix_reuse ? pool->find(a.keys, a.hashes, 0, false, a.slot) : std::nullopt;
+    a.resume = hit ? hit->position : 0;
     out.reused_prompt_tokens = static_cast<std::uint32_t>(a.resume);
     if (streaming) { job.post(GenerationStart{.prompt = job.summary, .reused_prompt_tokens = static_cast<std::uint32_t>(a.resume)}); }
     if (job.cancelled) {
@@ -1804,13 +1852,17 @@ bool Inkling2Core::start(Active& a) {
     program.select(a.slot);
     program.set_taps(false);
     if (a.resume > 0) {
-        program.restore(*snapshot);
+        pool->touch(hit->entry);
+        program.load_global_rows(global_rows(hit->uploads, chunk_));
+        program.restore(hit->state->text);
+        a.parent = hit->entry;
     } else {
         program.reset();
-        if (snapshot != nullptr) { snapshot->position = -1; } // its global caches are about to be overwritten
     }
+    if (pool != nullptr) { pool->set_resident(a.slot, std::span(a.hashes).first(static_cast<std::size_t>(a.resume / chunk_))); }
     // The same chunk-multiple cuts as the single-request path (inkling2_prefill_plan.h): resumed forwards are the cold ones.
-    a.keep_at       = snapshot != nullptr ? prefill_snapshot_at(a.n, chunk_) : 0;
+    a.keep_at       = pool != nullptr ? prefill_snapshot_at(a.n, chunk_) : 0;
+    a.branch_at     = pool != nullptr ? branch_point(*pool, a.hashes, a.resume, a.keep_at, chunk_) : 0;
     a.at            = a.resume;
     a.prefill_start = Clock::now();
     return true;
@@ -1841,9 +1893,17 @@ bool Inkling2Core::prefill_step(Active& a) {
         inputs.push_back({lo - s, all.slice(1, lo - first, hi - lo)});
     }
     const Tensor logits = program.forward(std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len)), inputs);
-    if (s + len == a.keep_at && a.keep_at > a.resume) {
-        program.save(programs_->slot_snapshots[static_cast<std::size_t>(a.slot)]);
-        programs_->slot_snapshot_keys[static_cast<std::size_t>(a.slot)].assign(a.keys.begin(), a.keys.begin() + a.keep_at);
+    if (const std::int32_t at = s + len; (at == a.keep_at && a.keep_at > a.resume) || (at == a.branch_at && a.branch_at > a.resume)) {
+        auto& pool = *programs_->pool;
+        pool.set_resident(a.slot, std::span(a.hashes).first(static_cast<std::size_t>(at / chunk_)));
+        auto saved = pool.insert(std::span(a.keys).first(static_cast<std::size_t>(at)), a.hashes, 0, false, a.slot,
+                                 at == a.keep_at ? a.parent : std::nullopt, at == a.branch_at);
+        if (saved) try {
+            program.save(saved->state->text, global_rows(saved->fills, chunk_));
+        } catch (...) {
+            pool.discard(saved->entry);
+            throw;
+        }
     }
     a.at = s + len;
     {
@@ -1862,6 +1922,7 @@ bool Inkling2Core::prefill_step(Active& a) {
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - a.prefill_start).count())});
     }
     if (a.at < a.n) { return true; }
+    if (programs_->pool != nullptr) { programs_->pool->set_resident(a.slot, a.hashes); } // the prompt's whole pages are in the slot
 
     // The prompt is in: the decode state, then the first token from the last column.
     out.computed_prefill_tokens = static_cast<std::uint32_t>(a.n - a.resume);
@@ -2052,26 +2113,28 @@ void Inkling2Core::worker_batched() {
             if (failed_) { throw Latched{}; }
         }
     };
-    // The free slot for a prompt: the one whose snapshot it resumes from (the longest), else an empty one, else the
-    // one released longest ago (its snapshot is the oldest).
+    // The free slot for a prompt: the one it resumes from the longest pool entry in (the fewest rows to load at a tie),
+    // else one that holds nothing, else the one released longest ago (what it holds is the oldest).
     const auto choose_slot = [&](const Job& job) {
         std::int32_t best = -1;
-        std::int64_t best_length = 0;
-        const bool reuse = !programs_->slot_snapshots.empty() && job.options.execution.allow_prefix_reuse;
-        const auto keys = reuse ? prompt_keys(job.prompt) : std::vector<std::uint64_t>{};
-        for (std::int32_t s = 0; reuse && s < slots_; ++s) {
-            const auto& snap = programs_->slot_snapshots[static_cast<std::size_t>(s)];
-            const auto& kept = programs_->slot_snapshot_keys[static_cast<std::size_t>(s)];
-            if (used[static_cast<std::size_t>(s)] || snap.position <= 0 || snap.position >= static_cast<std::int64_t>(keys.size()) ||
-                kept.size() != static_cast<std::size_t>(snap.position) || snap.position <= best_length) {
-                continue;
+        std::int32_t best_length = 0;
+        std::size_t best_uploads = 0;
+        auto* pool = programs_->pool.get();
+        if (pool != nullptr && job.options.execution.allow_prefix_reuse) {
+            const auto keys   = prompt_keys(job.prompt);
+            const auto hashes = prefix_page_hashes(keys, 0, chunk_);
+            for (std::int32_t s = 0; s < slots_; ++s) {
+                if (used[static_cast<std::size_t>(s)]) { continue; }
+                const auto hit = pool->find(keys, hashes, 0, false, s);
+                if (hit && (hit->position > best_length || (hit->position == best_length && hit->uploads.size() < best_uploads))) {
+                    best = s, best_length = hit->position, best_uploads = hit->uploads.size();
+                }
             }
-            if (std::equal(kept.begin(), kept.end(), keys.begin())) { best = s, best_length = snap.position; }
         }
         if (best >= 0) { return best; }
         for (std::int32_t s = 0; s < slots_; ++s) {
-            const bool empty = programs_->slot_snapshots.empty() || programs_->slot_snapshots[static_cast<std::size_t>(s)].position <= 0;
-            if (!used[static_cast<std::size_t>(s)] && empty) { return s; }
+            const bool empty = pool == nullptr || pool->resident(s).empty();
+            if (!used[static_cast<std::size_t>(s)] && empty && freed_at[static_cast<std::size_t>(s)] == 0) { return s; }
         }
         for (std::int32_t s = 0; s < slots_; ++s) {
             if (!used[static_cast<std::size_t>(s)] && (best < 0 || freed_at[static_cast<std::size_t>(s)] < freed_at[static_cast<std::size_t>(best)])) { best = s; }

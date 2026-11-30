@@ -353,6 +353,9 @@ int main() {
             auto cold_options                         = greedy(64);
             cold_options.execution.allow_prefix_reuse = false;
             const auto cold  = engine.generate(engine.prepare(user_turn(context)), cold_options);
+            // An unrelated request in between (issue #666): the global rows come back from the host pool, the
+            // drafter's state with the snapshot.
+            (void)engine.generate(engine.prepare(user_turn(kPrompts[1])), greedy(8));
             const auto again = engine.generate(engine.prepare(user_turn(context)), greedy(64));
             check(again.reused_prompt_tokens >= chunk && again.reused_prompt_tokens % chunk == 0 &&
                       again.generated_token_ids == cold.generated_token_ids,
