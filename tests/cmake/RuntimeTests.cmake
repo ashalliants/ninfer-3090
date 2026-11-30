@@ -25,6 +25,11 @@ ninfer_add_test(ninfer_inkling2_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_prefill_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
+# Inkling-2's prefix-reuse pool: entries and shared pages under one budget (header only, #666).
+ninfer_add_test(ninfer_inkling2_prefix_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_prefix_pool.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_prefill_yield_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefill_yield.cpp"
   LIBRARIES ninfer_runtime_support)

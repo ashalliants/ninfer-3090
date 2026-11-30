@@ -382,8 +382,48 @@ std::size_t TextProgram::snapshot_bytes() const {
     return total;
 }
 
-void TextProgram::save(Snapshot& snapshot) {
+std::size_t TextProgram::global_row_bytes() const {
+    std::size_t total = 0;
+    for (std::uint32_t v = 0; v < config_.num_layer_visits; ++v) {
+        if (!config_.local[config_.physical(v)]) { total += static_cast<std::size_t>(state_[v].k_cache.nb[1] + state_[v].v_cache.nb[1]); }
+    }
+    return total;
+}
+
+namespace {
+// Calls f(ring tensor, host offset, column bytes) for each global visit's K and V ring, in the host layout of a run.
+template <class States, class Config, class F> void each_global_ring(States& state, const Config& config, std::int32_t count, F&& f) {
+    std::size_t at = 0;
+    for (std::uint32_t v = 0; v < config.num_layer_visits; ++v) {
+        if (config.local[config.physical(v)]) { continue; }
+        for (auto* t : {&state[v].k_cache, &state[v].v_cache}) {
+            const auto column = static_cast<std::size_t>(t->nb[1]);
+            f(*t, at, column);
+            at += column * static_cast<std::size_t>(count);
+        }
+    }
+}
+} // namespace
+
+void TextProgram::load_global_rows(std::span<const ConstGlobalRows> rows) {
+    if (rows.empty()) { return; }
+    wait_copy(); // a save may still be writing the host rows
+    CopyBatch copies(stream_);
+    for (const ConstGlobalRows& r : rows) {
+        if (r.first < 0 || r.count <= 0 || r.first + r.count > limits_.max_context) { throw std::invalid_argument("inkling2: global rows out of range"); }
+        each_global_ring(state_, config_, r.count, [&](Tensor& t, std::size_t at, std::size_t column) {
+            copies.add(static_cast<std::byte*>(t.data) + static_cast<std::size_t>(r.first) * column, static_cast<const std::byte*>(r.host) + at,
+                       column * static_cast<std::size_t>(r.count));
+        });
+    }
+    copies.flush();
+}
+
+void TextProgram::save(Snapshot& snapshot, std::span<const GlobalRows> rows) {
     if (snapshot.memory.size() < snapshot_bytes()) { throw std::invalid_argument("inkling2: the snapshot is too small"); }
+    for (const GlobalRows& r : rows) {
+        if (r.first < 0 || r.count <= 0 || r.first + r.count > position_) { throw std::invalid_argument("inkling2: global rows past the position"); }
+    }
     wait_copy();
     auto* out = static_cast<std::byte*>(snapshot.memory.data());
     CopyBatch copies(stream_);
@@ -406,13 +446,23 @@ void TextProgram::save(Snapshot& snapshot) {
             out += column * (config_.sliding_window - 1);
         }
     }
+    for (const GlobalRows& r : rows) {
+        each_global_ring(state_, config_, r.count, [&](const Tensor& t, std::size_t at, std::size_t column) {
+            copies.add(static_cast<std::byte*>(r.host) + at, static_cast<const std::byte*>(t.data) + static_cast<std::size_t>(r.first) * column,
+                       column * static_cast<std::size_t>(r.count));
+        });
+    }
     copies.flush();
     snapshot.position = position_;
 }
 
-void TextProgram::save_async(Snapshot& snapshot, cudaStream_t copy) {
+void TextProgram::save_async(Snapshot& snapshot, cudaStream_t copy, std::span<const GlobalRows> rows) {
     if (snapshot.memory.size() < snapshot_bytes()) { throw std::invalid_argument("inkling2: the snapshot is too small"); }
     if (limits_.slots > 1) { throw std::logic_error("inkling2: save_async with several slots"); }
+    for (const GlobalRows& r : rows) {
+        if (r.first < 0 || r.count <= 0 || r.first + r.count > position_) { throw std::invalid_argument("inkling2: global rows past the position"); }
+        require_identity_mapped(r.host);
+    }
     // The staging, the events and the copy descriptors are the previous copy's until it has completed, which a stream
     // wait (wait_copy) does not tell the host: it waits on the copy's event itself (done by now, but for two saves
     // within one copy's time).
@@ -477,6 +527,14 @@ void TextProgram::save_async(Snapshot& snapshot, cudaStream_t copy) {
         launches.emplace_back(begin, copies.size());
         launch_visit.push_back(v);
         begin = copies.size();
+    }
+    // The global rows last: no forward of this sequence writes below its position, so nothing waits for them but the
+    // next sequence (copy_done_).
+    for (const GlobalRows& r : rows) {
+        each_global_ring(state_, config_, r.count, [&](const Tensor& t, std::size_t at, std::size_t column) {
+            add(static_cast<std::byte*>(r.host) + at, static_cast<const std::byte*>(t.data) + static_cast<std::size_t>(r.first) * column,
+                column * static_cast<std::size_t>(r.count));
+        });
     }
     if (begin < copies.size()) {
         launches.emplace_back(begin, copies.size());

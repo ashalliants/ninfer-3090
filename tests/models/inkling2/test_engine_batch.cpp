@@ -5,7 +5,7 @@
 //   on a one-request Engine: greedy ones token for token, a seeded sampled one too, a thinking budget's close and a
 //   stop string included;
 // - streaming gives the aggregate's text; cancellation ends one request and the others finish;
-// - prefix reuse keeps one snapshot per slot: a repeated long prompt resumes (in its slot) and decodes what it did cold;
+// - prefix reuse: a repeated long prompt resumes and decodes what it did cold, also after every slot ran other prompts;
 // - the runtime stats report the slots as lanes, and the counters add up;
 // - sixteen slots (Inkling-2's limit, past the other models' 8) give every request its solo output; seventeen are refused;
 // - with max_concurrency 8 at a context that cannot fit 8 times, the Engine fits a smaller context per slot and
@@ -196,6 +196,19 @@ int main() {
             check(again.reused_prompt_tokens > 0 && again.reused_prompt_tokens % 256 == 0 && again.generated_token_ids == alone[6].generated_token_ids &&
                       cold.generated_token_ids == alone[6].generated_token_ids,
                   "a repeated prompt resumes from its slot's snapshot (" + std::to_string(again.reused_prompt_tokens) + " reused) and decodes the same");
+            // Issue #666: every slot runs other prompts meanwhile (overwriting the rows), and the prompt still resumes,
+            // in whichever slot it gets, from the host pool, decoding the same.
+            std::vector<ninfer::GenerationHandle> between;
+            for (std::size_t i = 0; i < 4; ++i) {
+                auto o                         = all[i].options;
+                o.execution.allow_prefix_reuse = false;
+                between.push_back(engine.submit(engine.prepare(user_turn(all[i].prompt)), o, ninfer::OutputConsumerMode::Aggregate, {}));
+            }
+            for (auto& h : between) { (void)h.wait(nullptr); }
+            const auto after = engine.generate(engine.prepare(user_turn(longest.prompt)), longest.options);
+            check(after.reused_prompt_tokens == again.reused_prompt_tokens && after.generated_token_ids == alone[6].generated_token_ids,
+                  "after every slot ran other prompts the prompt still resumes (" + std::to_string(after.reused_prompt_tokens) +
+                      " reused) and decodes the same");
         }
         {
             // The widest batch Inkling-2 takes (ninfer::kMaximumInkling2Concurrency, past the 8 of the other models'

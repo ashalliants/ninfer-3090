@@ -259,15 +259,15 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 }
 
 namespace {
-// Inkling-2 keeps its context cache as one device snapshot (Inkling2Core, "Prefix reuse"): there is no host tier or
-// slot count to size, so setting one is refused (before normalization fills the slot count in).
+// Inkling-2 keeps its context cache in its own host pool (Inkling2Core, "Prefix reuse"), sized by host_capacity_bytes
+// alone: the slot count and the Qwen host tier's other knobs have nothing to size there, so setting one is refused
+// (before normalization fills the slot count in).
 EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
     if (!runtime::artifact_is_inkling2(options.artifact_path)) { return options; }
     const ContextCacheOptions defaults;
     const auto& cache = options.context_cache;
     std::string set;
     for (const auto& [name, is_set] : {std::pair{"device_state_slots", cache.device_state_slots.has_value()},
-                                       std::pair{"host_capacity_bytes", cache.host_capacity_bytes.has_value()},
                                        std::pair{"auto_host_cache", cache.auto_host_cache},
                                        std::pair{"host_pause_reserve_bytes", cache.host_pause_reserve_bytes != 0},
                                        std::pair{"host_cache_reserve_bytes", cache.host_cache_reserve_bytes != defaults.host_cache_reserve_bytes},
@@ -276,7 +276,8 @@ EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
         if (is_set) { set += std::string(set.empty() ? "" : ", ") + name; }
     }
     if (!set.empty()) {
-        throw std::invalid_argument("Inkling-2 keeps its context cache on the device: no state slots or host cache options (" + set + ")");
+        throw std::invalid_argument("Inkling-2 sizes its context cache with --host-context-mib only: no state slots or other host cache options (" +
+                                    set + ")");
     }
     return options;
 }
@@ -756,12 +757,10 @@ private:
         if (options.context_store.enabled() || options.devices.size() > 1 || options.suspend.enabled) {
             throw std::invalid_argument("Inkling-2 runs on one device with no context store or model suspend");
         }
-        // The context cache is one device snapshot of the last prompt (Inkling2Core, "Prefix reuse"; the host-tier
-        // options were refused before normalization): one extra state per request slot when it is on (one snapshot
-        // each; one at max_concurrency 1), none when it is off.
+        // The context cache is the core's host pool (Inkling2Core, "Prefix reuse"; the other host-tier options were
+        // refused before normalization): no device state images, one snapshot per slot pinned up front, the rest of
+        // host_capacity_bytes as it fills. Resolved below from what the core sized.
         options.context_cache.device_state_slots = options.context_cache.enabled ? std::max(1U, options.max_concurrency) : 0U;
-        // Resolved like every other route's options (the request log's server-start record reads it): no Host tier.
-        options.context_cache.host_capacity_bytes = 0;
         // max_concurrency requests run at once (1: one at a time, the drafter's; more: batched decode, each in its
         // own slot of the text Program); the rest wait in the max_pending_requests queue.
         // A release directory is read only by --spec dflash2: with any other backend it would be silently unused.
@@ -804,6 +803,8 @@ private:
             options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_context);
         }
         options.max_concurrency = generation->max_concurrency();
+        // Resolved like every other route's options (the request log's server-start record reads it).
+        options.context_cache.host_capacity_bytes = generation->host_cache_bytes();
         // The KV is shared: max_concurrency rings of max_context each (the memory summary's kv_capacity).
         if (options.max_concurrency > 1) {
             options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_concurrency * options.max_context);
