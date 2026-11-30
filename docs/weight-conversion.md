@@ -153,14 +153,21 @@ the recipe takes the MTP head from that block: it decodes Q4_0 exactly, undoes t
 interleave and `1 + w` norms as the text layers, and stores the projections in the MTP head's usual
 `q8_g32_fp16` (Q4_0 also has one binary16 scale per 32 values, so the requantisation loses very
 little, and the full model verifies every draft anyway). Its GDN A/B controls are F32 rather than
-BF16; the recipe accepts them only when every value is BF16-exact. There is no DFlash2 adapter
-trained against 2.5, so the published artifact keeps Bonsai 2's (see its model card):
+BF16; the recipe accepts them only when every value is BF16-exact.
+
+The published 2.5 artifact nevertheless takes Bonsai 2's MTP head and DFlash2 adapter (ProCreations'),
+like the Bonsai 2 artifact: on a Tesla V100 (`ninfer_bench -pg 2048,256 --spec mtp --draft-tokens 3`,
+INT8 KV, 2026-11-30) ProCreations' head drafts for 2.5 at 75% acceptance, 3.24 tokens per round
+and 85.9 tok/s, against 48%, 2.44 and 64.0 tok/s for PrismML's block-64 head (other NInfer ports of
+the block-64 head report the same 0.49-0.51 acceptance). No DFlash2 adapter has been trained
+against 2.5. Drop `--source mtp` to build with PrismML's head instead:
 
 ```bash
 python3 -m tools.convert \
   --model /path/to/Qwen3.8-27B \
   --recipe bonsai2_27b_ternary \
   --source ternary=/path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
+  --source mtp=/path/to/Ternary-Bonsai-2-27B-MTP/model_mtp.safetensors \
   --source dflash2=/path/to/Ternary-Bonsai-2-27B-DFlash2 \
   --components text,vision,mtp,dflash2 \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
