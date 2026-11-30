@@ -194,12 +194,12 @@ int main() {
         }
         for (const auto set : {+[](ninfer::ContextCacheOptions& c) { c.auto_host_cache = true; },
                                +[](ninfer::ContextCacheOptions& c) { c.device_state_slots = 2U; },
-                               +[](ninfer::ContextCacheOptions& c) { c.host_capacity_bytes = std::size_t{1} << 30; }}) {
+                               +[](ninfer::ContextCacheOptions& c) { c.host_pause_reserve_bytes = std::size_t{1} << 20; }}) {
             ninfer::EngineOptions tiered = options;
             set(tiered.context_cache);
             try {
                 ninfer::Engine refused(tiered);
-                check(false, "a host-tier context cache option is refused");
+                check(false, "a host-tier context cache option other than its size is refused");
             } catch (const std::invalid_argument&) {}
         }
         for (const auto set : {+[](ninfer::EngineOptions& o) { o.speculative.backend = ninfer::SpeculativeBackend::Mtp; },
@@ -229,13 +229,16 @@ int main() {
             // Prefix reuse at --prefill-chunk 512 under the tensor-core default: every cut and snapshot is a multiple of
             // the chunk, so a resumed prompt runs a cold one's forward calls from the resume point on. A 512-token
             // prompt leaves no snapshot (a 256 one would resume [256,768) where a cold prefill runs [0,512)
-            // [512,768)); a 513-token one leaves 512, from which a 1024-token prompt sharing the prefix resumes.
+            // [512,768)); a 1024-token one leaves 512, from which prompts sharing the prefix resume.
             ninfer::EngineOptions chunked   = options;
             chunked.enable_vision           = false;
             chunked.prefill_chunk           = 512;
             chunked.prefill_chunk_auto      = false; // a direct caller's chunk runs as set
+            chunked.context_cache.host_capacity_bytes = std::size_t{2} << 30; // --host-context-mib 2048
             ninfer::Engine engine(chunked);
             check(chunk_of(engine) == 512, "--prefill-chunk 512 is the chunk that runs");
+            check(engine.options().context_cache.host_capacity_bytes == std::optional<std::size_t>{std::size_t{2} << 30},
+                  "--host-context-mib sizes the prefix-reuse pool");
             const std::vector<ninfer::TokenId> base = engine.tokenize_text(facts_until(engine, 1100));
             check(base.size() >= 1024, "the facts tokenize to 1024 tokens or more");
             const auto prompt_of = [&](std::uint32_t tokens) {
@@ -246,18 +249,17 @@ int main() {
                 o.execution.allow_prefix_reuse = reuse;
                 return engine.generate(engine.prepare_tokens(prompt_of(tokens)), o);
             };
-            const auto cold = run(1024, false);
-            (void)run(512, true);
-            const auto after_512 = run(1024, true);
-            check(after_512.reused_prompt_tokens == 0, "a 512-token prompt at chunk 512 leaves no snapshot: " +
-                                                           std::to_string(after_512.reused_prompt_tokens) + " reused");
-            (void)run(513, true);
+            (void)run(512, true); // the engine's first prompt
+            const auto cold = run(1024, true);
+            check(cold.reused_prompt_tokens == 0, "a 512-token prompt at chunk 512 leaves no snapshot: " +
+                                                      std::to_string(cold.reused_prompt_tokens) + " reused");
+            const auto shorter = run(513, true);
+            check(shorter.reused_prompt_tokens == 512, "a 513-token prompt resumes from the 1024-token prompt's position 512: " +
+                                                           std::to_string(shorter.reused_prompt_tokens) + " reused");
             const auto resumed = run(1024, true);
             check(resumed.reused_prompt_tokens == 512 && resumed.computed_prefill_tokens == 512,
-                  "a 1024-token prompt resumes from the 513-token prompt's snapshot at 512: " +
-                      std::to_string(resumed.reused_prompt_tokens) + " reused");
-            check(after_512.generated_token_ids == cold.generated_token_ids && resumed.generated_token_ids == cold.generated_token_ids,
-                  "at chunk 512 a resumed prompt decodes what a cold one does");
+                  "a 1024-token prompt resumes at 512: " + std::to_string(resumed.reused_prompt_tokens) + " reused");
+            check(resumed.generated_token_ids == cold.generated_token_ids, "at chunk 512 a resumed prompt decodes what a cold one does");
         }
         const auto t0         = Clock::now();
         ninfer::Engine engine(options);
@@ -267,8 +269,7 @@ int main() {
         check(engine.options().context_cache.enabled && engine.options().context_cache.device_state_slots == 1U &&
                   !engine.load_summary().takes_video && engine.options().max_concurrency == 1,
               "a one-snapshot context cache, no video and one request at a time is reported");
-        check(engine.options().context_cache.host_capacity_bytes == std::optional<std::size_t>{0},
-              "a resolved zero-byte Host tier is reported");
+        check(engine.options().context_cache.host_capacity_bytes.value_or(0) > 0, "the prefix-reuse pool's host budget is reported");
 
         const auto question = [] { return user_turn({text("Name three primary colours.")}); };
         // Aggregate, twice, and streaming.
@@ -529,7 +530,17 @@ int main() {
                   "a prompt sharing the first chunks resumes and decodes what a cold one does");
             const auto unrelated = engine.generate(engine.prepare(question()), greedy(8));
             check(unrelated.reused_prompt_tokens == 0, "an unrelated prompt reuses nothing");
-            check(ask(" What is fact 3?", true).reused_prompt_tokens == 0, "an unrelated prompt replaced the snapshot");
+            // Issue #666: the unrelated request (a frontend's title task, another user) overwrote the slot's global
+            // rows; the next turn still resumes, from the host pool, and decodes what a cold prefill does.
+            const auto after_unrelated = ask(" What is fact 3?", true);
+            check(after_unrelated.reused_prompt_tokens == again.reused_prompt_tokens &&
+                      after_unrelated.generated_token_ids == cold.generated_token_ids,
+                  "after an unrelated request the prompt still resumes (" + std::to_string(after_unrelated.reused_prompt_tokens) +
+                      " reused) and decodes what a cold one does");
+            // Two conversations taking turns: each resumes its own.
+            const auto other_again = ask(" Which fact is about 42?", true);
+            check(other_again.reused_prompt_tokens > 0 && other_again.generated_token_ids == other_cold.generated_token_ids,
+                  "a second conversation in between keeps its cache too");
             std::printf("prefix reuse: %u of %u prompt tokens reused; prefill %.3f s cold, %.3f s resumed\n", again.reused_prompt_tokens,
                         again.prompt.prompt_tokens, cold.timings.prefill_seconds, again.timings.prefill_seconds);
         }

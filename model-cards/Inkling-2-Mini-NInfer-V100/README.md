@@ -136,9 +136,12 @@ calls (`parallel_tool_calls` honoured), reasoning and thinking budgets, stop str
   draws the tokens plain sampling draws under the same seed. Both held on every DSpark request measured below.
 - **Several requests at once:** `--max-concurrency N` (2 to 16) decodes up to N requests together. Each request's
   tokens are its one-at-a-time tokens. At N > 1 requests decode without DSpark, and `--lora`/`--graft` are refused.
-- **Prefix reuse** is on by default. A prompt that starts with the same tokens and images resumes from a snapshot
-  kept in pinned host memory (one per request slot: 236 MiB with DSpark, 163 MiB per slot at `--max-concurrency N`),
-  and the result reports `reused_prompt_tokens`. A chat's second turn at 8K answers in 1.03 s instead of 3.93 s
+- **Prefix reuse** is on by default. A prompt that starts with the same tokens and images resumes from a pool in
+  pinned host memory (`--host-context-mib`, default 8 GiB), and the result reports `reused_prompt_tokens`.
+  Conversations keep their cache when other requests run in between (a frontend's title task, other users), and a
+  system prompt many users share is kept once. On an RTX 3090, 5 users taking 4 turns with a title request after each
+  finish in 32.9 s instead of 89.0 s (later turns 0.95 s instead of 4.23 s; 39.2 s instead of 166.9 s at
+  `--max-concurrency 4`). A chat's second turn at 8K answers in 1.03 s instead of 3.93 s
   (200 W, the default chunk 2048; snapshots sit at multiples of the prefill chunk, so `--prefill-chunk 8192`
   reuses nothing below 8,192 tokens).
 - **Opt-in uncensoring adapters:** `--lora NAME=DIR` loads the
@@ -151,8 +154,7 @@ calls (`parallel_tool_calls` honoured), reasoning and thinking budgets, stop str
   [Accuracy](#accuracy)).
 
 JSON mode, JSON Schema, GBNF grammars, choice and regex output are supported (the reasoning stays free; the answer
-follows the constraint). Not supported yet: the context store and host cache tiers (the server refuses those
-options), and logprobs.
+follows the constraint). Not supported yet: the context store (the server refuses it) and logprobs.
 
 **On an RTX 3090**, build NInfer for the 3090 (the [release archives](https://github.com/ashalliants/ninfer-3090/releases/latest)
 or the Linux build guide) and serve with a context that fits beside the desktop:
