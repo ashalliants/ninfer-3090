@@ -53,6 +53,10 @@ void projection_tc_fp32(std::span<const Tensor* const> inputs, std::span<const T
  *   the kernels. Only the order of the FP32 sums differs between the two, so which route an expert takes is a
  *   question of speed (cuBLAS wins once an expert has enough entries to amortise its decode).
  * The combine over the k slots is moe_situ_experts' (in order, one FMA each from 0). gate_cap and up_cap positive.
+ * An expert LoRA (lora, moe_situ_experts' SituExpertLora) is applied as moe_situ_experts applies it, in FP32 beside the
+ *   FP16 products: its gate/up terms (situ_lora_gate_up_terms, from the FP32 input) are added before situ on every
+ *   route, and its down term (situ_lora_down_add, from situ's FP32 value) onto each entry's output before the combine.
+ *   The workspace query takes lora true: 12 I bytes more per entry.
  * Workspace: moe_situ_experts_tc_workspace_bytes(bank, k * T) from `workspace`, released on return. The FP16 inputs
  *   take one row per column (NVFP4) or per entry of the expert with the most (BF16 banks, whose GEMM results take as
  *   many); given `columns` T (a column's k ids distinct, so no expert has more than T entries) and `combined` false
@@ -69,9 +73,10 @@ inline constexpr int kExpertsBlasBatch = 1024;
 [[nodiscard]] std::int64_t situ_bank_row_exponent_count(const SituExpertBank& bank);
 void situ_bank_row_exponents(const SituExpertBank& bank, std::int16_t* out, cudaStream_t stream);
 [[nodiscard]] std::size_t moe_situ_experts_tc_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, std::int64_t columns = 0,
-                                                              bool combined = true, int blas_min_entries = 0);
+                                                              bool combined = true, int blas_min_entries = 0, bool lora = false);
 void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const Tensor* weights, float gate_cap,
-                         float up_cap, DeviceArena& workspace, Tensor& out, cudaStream_t stream, int blas_min_entries = 0);
+                         float up_cap, DeviceArena& workspace, Tensor& out, cudaStream_t stream, int blas_min_entries = 0,
+                         const SituExpertLora* lora = nullptr);
 
 /// The values of NVFP4 rows (records of an expert bank: every gate, up and down row of every expert) that the row
 /// scaling does not carry exactly into FP16 (a diagnostic; syncs).

@@ -1588,6 +1588,50 @@ void moe_route_sigmoid_topk_blas(const Tensor& z, const RouteInputNorm* norm, co
     check_launch(op);
 }
 
+void situ_lora_check(const SituExpertBank& bank, const SituExpertLora& lora, const char* op) {
+    require(lora.rank >= 1 && lora.rank <= kSituLoraMaxRank, op, "the LoRA's rank must be 1..16");
+    require(std::max(bank.hidden, bank.intermediate) <= 12288, op, "the LoRA's input does not fit a block (H and I at most 12288)");
+    for (const SituLoraMatrix* m : {&lora.gate, &lora.up, &lora.down}) {
+        require(m->a == nullptr || m->b != nullptr, op, "a LoRA matrix has A without B");
+    }
+}
+
+void situ_lora_gate_up_terms(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const SituExpertLora& lora, float* delta, float* u,
+                             cudaStream_t stream) {
+    const char* op = "situ_lora_gate_up_terms";
+    situ_lora_check(bank, lora, op);
+    const std::int32_t cols = z.ne[1];
+    require(ids.dtype == DType::I32 && ids.is_contiguous() && ids.ne[1] == cols, op, "ids must be contiguous I32 [k, T]");
+    const int top_k = ids.ne[0], entries = top_k * cols;
+    const auto* id = static_cast<const std::int32_t*>(ids.data);
+    const SituLoraMatrix* gu[] = {&lora.gate, &lora.up};
+    const LoraSide side = lora_side(gu, 2);
+    lora_project_kernel<<<entries, kThreads, static_cast<std::size_t>(bank.hidden) * 4, stream>>>(
+        side, static_cast<const float*>(z.data), column_stride(z, bank.hidden, cols, op, "z"), top_k, bank.hidden, id, lora.rank, lora.scale, u);
+    check_launch(op);
+    lora_expand_kernel<<<dim3(entries, (2 * bank.intermediate + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+        side, u, id, lora.rank, bank.intermediate, delta, 2 * static_cast<std::int64_t>(bank.intermediate), false);
+    check_launch(op);
+}
+
+void situ_lora_down_add(const SituExpertBank& bank, const float* act, const Tensor& ids, const SituExpertLora& lora, float* u, float* y,
+                        cudaStream_t stream) {
+    const char* op = "situ_lora_down_add";
+    situ_lora_check(bank, lora, op);
+    require(ids.dtype == DType::I32 && ids.is_contiguous(), op, "ids must be contiguous I32 [k, T]");
+    if (lora.down.a == nullptr) { return; }
+    const int entries = static_cast<int>(ids.numel());
+    const auto* id = static_cast<const std::int32_t*>(ids.data);
+    const SituLoraMatrix* dm[] = {&lora.down};
+    const LoraSide side = lora_side(dm, 1);
+    lora_project_kernel<<<entries, kThreads, static_cast<std::size_t>(bank.intermediate) * 4, stream>>>(
+        side, act, bank.intermediate, 1, bank.intermediate, id, lora.rank, lora.scale, u);
+    check_launch(op);
+    lora_expand_kernel<<<dim3(entries, (bank.hidden + kThreads - 1) / kThreads), kThreads, 0, stream>>>(side, u, id, lora.rank, bank.hidden, y,
+                                                                                                       bank.hidden, true);
+    check_launch(op);
+}
+
 std::size_t moe_situ_experts_workspace_bytes(const SituExpertBank& bank, std::int64_t entries, const SituExpertLora* lora) {
     (void)bank_args(bank);
     require(entries > 0, "moe_situ_experts", "entries must be positive");
@@ -1621,24 +1665,13 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
     const float* delta = nullptr;
     float* lora_u      = nullptr;
     if (lora != nullptr) {
-        require(lora->rank >= 1 && lora->rank <= kSituLoraMaxRank, op, "the LoRA's rank must be 1..16");
-        require(std::max(bank.hidden, bank.intermediate) <= 12288, op, "the LoRA's input does not fit a block (H and I at most 12288)");
-        for (const SituLoraMatrix* m : {&lora->gate, &lora->up, &lora->down}) {
-            require(m->a == nullptr || m->b != nullptr, op, "a LoRA matrix has A without B");
-        }
         lora_u = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(entries) * 2 * kSituLoraMaxRank * 4).data);
         if (lora->gate.a != nullptr || lora->up.a != nullptr) {
             float* d = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(entries) * 2 * bank.intermediate * 4).data);
-            const SituLoraMatrix* gu[] = {&lora->gate, &lora->up};
-            const LoraSide side = lora_side(gu, 2);
-            lora_project_kernel<<<entries, kThreads, static_cast<std::size_t>(bank.hidden) * 4, stream>>>(
-                side, static_cast<const float*>(z.data), column_stride(z, bank.hidden, cols, op, "z"), top_k, bank.hidden, id, lora->rank, lora->scale,
-                lora_u);
-            check_launch(op);
-            lora_expand_kernel<<<dim3(entries, (2 * bank.intermediate + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-                side, lora_u, id, lora->rank, bank.intermediate, d, 2 * static_cast<std::int64_t>(bank.intermediate), false);
-            check_launch(op);
+            situ_lora_gate_up_terms(bank, z, ids, *lora, d, lora_u, stream);
             delta = d;
+        } else {
+            situ_lora_check(bank, *lora, op);
         }
     }
     const int gate_per_block = kWarps * gate_rows_per_warp(b), down_per_block = kWarps * down_rows_per_warp(b);
@@ -1727,16 +1760,7 @@ void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor&
         check_launch(op);
     }
     // The LoRA's down term, from each entry's activation, onto its output before any combine.
-    if (lora != nullptr && lora->down.a != nullptr) {
-        const SituLoraMatrix* dm[] = {&lora->down};
-        const LoraSide side = lora_side(dm, 1);
-        lora_project_kernel<<<entries, kThreads, static_cast<std::size_t>(bank.intermediate) * 4, stream>>>(
-            side, act, bank.intermediate, 1, bank.intermediate, id, lora->rank, lora->scale, lora_u);
-        check_launch(op);
-        lora_expand_kernel<<<dim3(entries, (bank.hidden + kThreads - 1) / kThreads), kThreads, 0, stream>>>(side, lora_u, id, lora->rank, bank.hidden, y,
-                                                                                                           bank.hidden, true);
-        check_launch(op);
-    }
+    if (lora != nullptr && lora->down.a != nullptr) { situ_lora_down_add(bank, act, ids, *lora, lora_u, y, stream); }
     if (weights != nullptr) {
         combine_kernel<<<dim3(cols, (bank.hidden + 255) / 256), 256, 0, stream>>>(y, static_cast<const float*>(weights->data), bank.hidden,
                                                                                    top_k, static_cast<float*>(out.data));

@@ -1617,6 +1617,44 @@ void test_experts(bool nvfp4, int h, int inter, int experts, const std::string& 
             same = same && std::memcmp(col.data(), lgot.data() + static_cast<std::size_t>(c) * h, h * sizeof(float)) == 0;
         }
         check(same, label + " LoRA: a column differs from its own T = 1 call");
+        if (nvfp4 ? h % 128 == 0 && inter % 64 == 0 : h % 8 == 0 && inter % 8 == 0) {
+            // The tensor-core routes with the same LoRA: against the oracle at their own tolerance, and what the LoRA
+            // adds (the route with it minus the route without) against what it adds in FP64, which holds the terms to
+            // FP32 sums while the FP16 products' error cancels.
+            ninfer::DeviceBuffer exps;
+            auto kb = bank;
+            if (!nvfp4 && h % 128 == 0 && inter % 64 == 0) {
+                exps = ninfer::DeviceBuffer(static_cast<std::size_t>(ninfer::ops::situ_bank_row_exponent_count(bank)) * 2);
+                ninfer::ops::situ_bank_row_exponents(bank, static_cast<std::int16_t*>(exps.p), nullptr);
+                kb.row_exponents = static_cast<const std::int16_t*>(exps.p);
+            }
+            struct Route {
+                const ninfer::ops::SituExpertBank* bank;
+                int split;
+                const char* name;
+            };
+            std::vector<Route> routes{{&bank, 0, nvfp4 ? "kernels" : "cuBLAS"}};
+            if (nvfp4) { routes.push_back({&bank, 1, "cuBLAS experts"}); }
+            if (kb.row_exponents != nullptr) { routes.push_back({&kb, 1 << 20, "BF16 kernels"}), routes.push_back({&kb, 2, "kernels and cuBLAS split at 2"}); }
+            Vec added(lwant.size());
+            for (std::size_t i = 0; i < lwant.size(); ++i) { added[i] = (lwant[i] - want[i]) / lscale; }
+            for (const Route& rt : routes) {
+                ninfer::DeviceArena ta(ninfer::ops::moe_situ_experts_tc_workspace_bytes(*rt.bank, entries, 0, true, rt.split, true) + 4096);
+                Buf with(static_cast<std::size_t>(h) * cols), without(static_cast<std::size_t>(h) * cols);
+                Tensor tw1 = with.tensor({h, cols}), tw0 = without.tensor({h, cols});
+                ninfer::ops::moe_situ_experts_tc(*rt.bank, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, ta, tw1, nullptr,
+                                                 rt.split, &el);
+                ninfer::ops::moe_situ_experts_tc(*rt.bank, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, ta, tw0, nullptr,
+                                                 rt.split);
+                const auto g1 = with.get(h * cols), g0 = without.get(h * cols);
+                std::vector<float> s1(g1.size()), sd(g1.size());
+                for (std::size_t i = 0; i < g1.size(); ++i) {
+                    s1[i] = static_cast<float>(g1[i] / lscale), sd[i] = static_cast<float>((double(g1[i]) - g0[i]) / lscale);
+                }
+                compare(label + " LoRA (tensor cores, " + rt.name + ")", s1, lscaled, 3e-3);
+                compare(label + " LoRA (tensor cores, " + rt.name + ") added", sd, added, 1e-3);
+            }
+        }
     }
     if (cols > 2) {
         bool same = true;
@@ -2349,6 +2387,8 @@ int main() {
         test_experts(true, 2304, 1152, 16, "moe_situ_experts NVFP4 [16, 2304, 1152] T 17 expert-major", 17, true);
         test_experts(false, 2304, 1152, 8, "moe_situ_experts BF16 [8, 2304, 1152] T 3 per entry", 3, true);
         test_experts(false, 2304, 1152, 8, "moe_situ_experts BF16 [8, 2304, 1152] T 17 expert-major", 17, true);
+        test_experts(true, 2304, 1152, 16, "moe_situ_experts NVFP4 [16, 2304, 1152] T 70", 70, true);
+        test_experts(false, 2304, 1152, 8, "moe_situ_experts BF16 [8, 2304, 1152] T 70", 70, true);
         test_experts(true, 2304, 1152, 3, "moe_situ_experts NVFP4 [3, 2304, 1152]");
         test_experts(false, 2304, 1152, 3, "moe_situ_experts BF16 [3, 2304, 1152]");
         test_experts(true, 128, 64, 8, "moe_situ_experts NVFP4 small, T 40 expert-major", 40);

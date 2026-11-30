@@ -125,11 +125,20 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
                                      : ops::moe_situ_experts_tc_workspace_bytes(bank, entries, cols, false, blas ? tc.blas_experts : 0);
     const std::size_t experts  = tc.experts && wide ? experts_tc
                                                     : padded(top_k * t * c.moe_intermediate * 4) + padded(top_k * t * h * 4) + padded((1 + top_k * t) * 4);
-    // With a LoRA on the experts, its selection runs them on the CUDA-core route in pieces of kLoraExpertColumns, the
-    // LoRA's gate/up terms and projections beside each piece's activations and outputs.
-    const std::size_t piece      = top_k * static_cast<std::size_t>(std::min(cols, kLoraExpertColumns));
-    const std::size_t lora_route = lora_experts ? padded(piece * c.moe_intermediate * 4) + padded(piece * h * 4) + padded((1 + piece) * 4) +
-                                                      padded(piece * 2 * c.moe_intermediate * 4) + padded(piece * 3 * ops::kSituLoraMaxRank * 4)
+    // With a LoRA on the experts, its selection runs them in pieces: of kLoraExpertTcColumns on the tensor cores (the
+    // route above with the LoRA's terms), else of kLoraExpertColumns on the CUDA-core route, the LoRA's gate/up terms
+    // and projections beside each piece's activations and outputs.
+    const std::size_t piece   = top_k * static_cast<std::size_t>(std::min(cols, kLoraExpertColumns));
+    const std::int32_t tc_cols = std::min(cols, kLoraExpertTcColumns);
+    const std::int64_t tc_n    = static_cast<std::int64_t>(top_k) * tc_cols;
+    const std::size_t lora_tc  = !(tc.experts && wide) ? 0
+                                 : expert_format == QType::BF16
+                                     ? std::max(ops::moe_situ_experts_tc_workspace_bytes(bank, tc_n, tc_cols, false, blas ? tc.bank_experts : 0, true),
+                                                ops::moe_situ_experts_tc_workspace_bytes(records, tc_n, tc_cols, false, blas ? tc.blas_experts : 0, true))
+                                     : ops::moe_situ_experts_tc_workspace_bytes(bank, tc_n, tc_cols, false, blas ? tc.blas_experts : 0, true);
+    const std::size_t lora_route = lora_experts ? std::max(lora_tc, padded(piece * c.moe_intermediate * 4) + padded(piece * h * 4) + padded((1 + piece) * 4) +
+                                                                        padded(piece * 2 * c.moe_intermediate * 4) +
+                                                                        padded(piece * 3 * ops::kSituLoraMaxRank * 4))
                                                 : 0;
     const std::size_t moe      = routed + std::max(route, top_k * col + (saving ? col : 0) + std::max(experts, lora_route));
     // The output: its mix and norm, the head's BF16 input and the logits (the head is the widest weight a tensor-core
@@ -1038,17 +1047,28 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
     // The experts' outputs are combined by the output convolution's launch (the same FMAs as the experts' own
     // combine); the combined y is written out only when the convolution inputs are being saved.
     Tensor entries = workspace_.alloc(DType::FP32, {h, top_k * cols});
-    // A selected LoRA on this layer's experts: the CUDA-core route (which adds its terms), kLoraExpertColumns at a time.
+    // A selected LoRA on this layer's experts: both routes add its terms, in pieces that bound their workspace; the
+    // tensor cores at prefill widths (kLoraExpertTcColumns at a time), else the CUDA cores (kLoraExpertColumns).
     const ops::SituExpertLora* expert_lora =
         adapters_.lora != nullptr && adapters_.lora->experts.at(p) ? &*adapters_.lora->experts[p] : nullptr;
     if (expert_lora != nullptr) {
         if (!limits_.lora_experts) { throw std::logic_error("inkling2: a LoRA on the experts without ProgramLimits::lora_experts"); }
-        for (std::int32_t c0 = 0; c0 < cols; c0 += kLoraExpertColumns) {
-            const std::int32_t n = std::min(kLoraExpertColumns, cols - c0);
+        const bool tc_route = limits_.prefill_tc.experts && cols >= kTensorCoreMinColumns;
+        const std::int32_t step = tc_route ? kLoraExpertTcColumns : kLoraExpertColumns;
+        for (std::int32_t c0 = 0; c0 < cols; c0 += step) {
+            // A remainder narrower than kTensorCoreMinColumns (at most kLoraExpertColumns) takes the CUDA cores.
+            const std::int32_t n = std::min(step, cols - c0);
             const bool whole     = n == cols;
             const Tensor zp = whole ? zn : zn.slice(1, c0, n), ip = whole ? ids : ids.slice(1, c0, n);
             Tensor ep       = whole ? entries : entries.slice(1, c0 * top_k, n * top_k);
-            ops::moe_situ_experts(model_.expert_bank(p), zp, ip, nullptr, c.gate_softcap, c.up_softcap, workspace_, ep, stream_, expert_lora);
+            if (tc_route && n >= kTensorCoreMinColumns) {
+                const ops::SituExpertBank& bank = model_.expert_bank(p);
+                const std::int32_t split =
+                    !blas_wide(n) ? 0 : bank.format == QType::BF16 ? limits_.prefill_tc.bank_experts : limits_.prefill_tc.blas_experts;
+                ops::moe_situ_experts_tc(bank, zp, ip, nullptr, c.gate_softcap, c.up_softcap, workspace_, ep, stream_, split, expert_lora);
+            } else {
+                ops::moe_situ_experts(model_.expert_bank(p), zp, ip, nullptr, c.gate_softcap, c.up_softcap, workspace_, ep, stream_, expert_lora);
+            }
         }
     } else if (limits_.prefill_tc.experts && cols >= kTensorCoreMinColumns) {
         const ops::SituExpertBank& bank = model_.expert_bank(p);

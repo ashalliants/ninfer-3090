@@ -195,4 +195,16 @@ struct SituExpertLora {
 void moe_situ_experts(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const Tensor* weights, float gate_cap,
                       float up_cap, DeviceArena& workspace, Tensor& out, cudaStream_t stream, const SituExpertLora* lora = nullptr);
 
+/// The two halves of an expert LoRA, for an experts route that applies it itself (moe_situ_experts_tc). Entry n is
+/// the n-th of ids' k T values, column n / k, as moe_situ_experts numbers them; u is scratch FP32 [k T, 2 kSituLoraMaxRank].
+/// situ_lora_gate_up_terms: delta[n, 0..2I) = the LoRA's gate then up terms of entry n's input (z's column n / k), the
+///   values to add to g and u (after gate_up_scale) before situ.
+/// situ_lora_down_add: y[n, :] += the LoRA's down term of entry n's activation act[n, :] (FP32 [k T, I]); nothing
+///   without a down matrix. Both asynchronous on `stream`; situ_lora_check throws on a LoRA moe_situ_experts refuses.
+void situ_lora_check(const SituExpertBank& bank, const SituExpertLora& lora, const char* op);
+void situ_lora_gate_up_terms(const SituExpertBank& bank, const Tensor& z, const Tensor& ids, const SituExpertLora& lora, float* delta, float* u,
+                             cudaStream_t stream);
+void situ_lora_down_add(const SituExpertBank& bank, const float* act, const Tensor& ids, const SituExpertLora& lora, float* u, float* y,
+                        cudaStream_t stream);
+
 } // namespace ninfer::ops

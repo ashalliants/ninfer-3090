@@ -107,8 +107,10 @@ void parse_kv_quant(const TextConfig& config, const std::string& spec, ProgramLi
 [[nodiscard]] std::size_t kv_ring_bytes(const TextConfig& config, const ProgramLimits& limits);
 
 inline constexpr std::int32_t kTensorCoreMinColumns = 64;
-// The columns a forward's routed experts take at a time while a LoRA adapts them (its terms need the CUDA-core route).
-inline constexpr std::int32_t kLoraExpertColumns = 256;
+// The columns a forward's routed experts take at a time while a LoRA adapts them: on the CUDA-core route (narrow
+// widths, or without the tensor-core experts), and on the tensor cores, whose LoRA terms take 12 I bytes per entry.
+inline constexpr std::int32_t kLoraExpertColumns   = 256;
+inline constexpr std::int32_t kLoraExpertTcColumns = 1024;
 // A local (sliding) visit attends a wider chunk in pieces of this many columns, each appending its keys first, so its
 // KV ring holds sliding_window - 1 + local_ring_chunk(max_chunk) positions rather than sliding_window - 1 + max_chunk.
 // Only the pieces' sizes change, not any column's bits (TextProgram::visit).
