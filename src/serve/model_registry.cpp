@@ -293,6 +293,13 @@ bool ModelRegistry::make_room_locked(std::unique_lock<std::mutex>& lock, std::si
             throw RequestCancelled("the request went away while waiting for a model");
         }
         if (policy_.models_max == 0 || loaded_count_locked() < policy_.models_max) { return true; }
+        // Another request for the same model got the room first (it is loading, loaded or waking):
+        // the caller joins that load. Waiting on, this request would count the model it wants as
+        // the occupant it cannot evict and wait out the whole room timeout.
+        if (const ModelState wanted = models_[keep].state;
+            wanted == ModelState::Loading || wanted == ModelState::Loaded) {
+            return true;
+        }
         std::optional<std::size_t> victim;
         for (std::size_t index = 0; index < models_.size(); ++index) {
             const Slot& slot = models_[index];
