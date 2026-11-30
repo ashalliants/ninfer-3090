@@ -52,6 +52,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_json_schema_oracle_test
   ninfer_json_schema_test
   ninfer_qwen_xml_arguments_test
+  ninfer_grammar_rule_cache_test
   ninfer_kernel_bandwidth_test
   ninfer_kv_capacity_test
   ninfer_media_decode_test

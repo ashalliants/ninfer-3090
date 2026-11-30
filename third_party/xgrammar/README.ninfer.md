@@ -33,6 +33,10 @@ The Qwen converter uses canonical tool framing, preserves raw-string assertions 
 exclusion, and emits argument numbers that the protocol JSON adapters can represent. Every
 free-form string argument (no pattern, no length bound) refers to the one shared raw-string rule,
 so its token masks are built once per grammar rather than once per parameter.
+The crossing-grammar rule cache also hashes groups of up to 64 mutually recursive rules (for example
+the raw-string automaton that excludes the closing delimiter, and the reasoning-prefix automaton)
+by colour refinement over twice the group size, so equal hashes still mean equal languages. Upstream
+hashed only simple cycles, so each copy of such a group, one per strict tool, built its own masks.
 
 The CPU dependency closure includes Lark and all format converters referenced by the shared
 factories. `cpp/testing.cc` also supplies token-formatting diagnostics used by the matcher and
