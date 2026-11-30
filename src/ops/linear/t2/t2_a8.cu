@@ -19,7 +19,6 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -130,14 +129,16 @@ bool sm70_dp4a() {
 }
 
 // Rows per warp (NINFER_SM70_T2_DP4A_ROWS=1|2|4|8, default 4): more rows reuse each column's
-// activation bytes more, fewer give the narrow parents more CTAs.
+// activation bytes more, fewer give the narrow parents more CTAs. Any other value (including
+// "4x" or "08") is an error rather than a silent default: ops code has no logger to warn through,
+// and an A/B run on the wrong row count would be mislabelled.
 int sm70_dp4a_rows() {
     static const int rows = [] {
         const char* value = std::getenv("NINFER_SM70_T2_DP4A_ROWS");
-        const int r       = value != nullptr ? std::atoi(value) : 4;
-        if (r == 1 || r == 2 || r == 4 || r == 8) { return r; }
-        std::fprintf(stderr, "NINFER_SM70_T2_DP4A_ROWS=%s is not 1, 2, 4 or 8; using 4\n", value);
-        return 4;
+        if (value == nullptr) { return 4; }
+        const std::string v(value);
+        if (v == "1" || v == "2" || v == "4" || v == "8") { return std::stoi(v); }
+        throw std::invalid_argument("NINFER_SM70_T2_DP4A_ROWS=" + v + " is not 1, 2, 4 or 8");
     }();
     return rows;
 }
