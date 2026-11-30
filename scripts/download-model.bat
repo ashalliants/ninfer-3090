@@ -87,7 +87,7 @@ echo   1 = Qwen3.8-27B (recommended)       qwen38-27b
 echo   2 = Qwen3.6-35B-A3B                 qwen36-35b-a3b
 echo   3 = Qwen3.6-27B                     qwen36-27b
 echo   4 = Qwen3.8-Flash-Next (preview)    qwen38-flash-next   (needs 64 GB of RAM)
-echo   5 = Ternary Bonsai 2 27B            bonsai2-27b
+echo   5 = Ternary Bonsai 2.5 27B          bonsai2-27b
 echo   6 = Qwen3.8-Flash-Next UD-IQ3_XXS    qwen38-flash-next-iq3   (preview, needs 64 GB of RAM)
 echo   7 = Inkling-2-Mini                  inkling2-mini
 echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, slower; preview)
@@ -150,13 +150,13 @@ set "TESTS_VARIABLE="
 goto :model_selected
 
 :model_bonsai2_27b
-set "ARTIFACT=bonsai2_27b.ninfer"
+set "ARTIFACT=bonsai2_5_27b.ninfer"
 set "OWNER=WarlaxZ"
 set "REPO=Ternary-Bonsai-2-27B-NInfer-3090"
-set "REVISION=983a9be22f3623f3a2799655741d2a92db86d37d"
+set "REVISION=31c41bc865cfbb6e32ec8d99708994c0061ae92b"
 set "EXPECTED_SIZE=9520051456"
-set "EXPECTED_SHA256=975126774d7e1f9ffa36b654c0a6fc0db42c773ba4dd5f1196a9ddc6a46d4634"
-set "LABEL=the Ternary Bonsai 2 27B model (8.9 GiB)"
+set "EXPECTED_SHA256=b3f240440abec21a4e59f9a826010a003689765acdc0bcf590f19f095b24a83d"
+set "LABEL=the Ternary Bonsai 2.5 27B model (8.9 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_ARTIFACT"
 goto :model_selected
 

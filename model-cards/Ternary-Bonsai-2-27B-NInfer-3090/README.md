@@ -3,7 +3,7 @@ library_name: ninfer
 pipeline_tag: image-text-to-text
 inference: false
 license: apache-2.0
-base_model: prism-ml/Ternary-Bonsai-2-27B-gguf
+base_model: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
 base_model_relation: quantized
 tags:
   - ninfer
@@ -14,13 +14,16 @@ tags:
   - conversational
   - cuda
   - rtx-3090
+  - tesla-v100
 ---
 
-# Ternary Bonsai 2 27B for NInfer on the RTX 3090
+# Ternary Bonsai 2.5 27B for NInfer (RTX 3090, Tesla V100)
 
 > **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and release builds these artifacts are made and tested with. Releases, issues and updates live there, and a star helps others find it.
 
 ![Ternary Bonsai 2 27B on one RTX 3090: half the weights, nearly twice the speed](assets/bonsai2-27b-speed.svg)
+
+*The chart is the previous artifact, Ternary Bonsai 2 27B, on an RTX 3090; 2.5 has not been measured on that card yet.*
 
 This model card is the version-controlled source for
 [WarlaxZ/Ternary-Bonsai-2-27B-NInfer-3090](https://huggingface.co/WarlaxZ/Ternary-Bonsai-2-27B-NInfer-3090).
@@ -28,13 +31,18 @@ This model card is the version-controlled source for
 Created using Bonsai by Prism ML.
 
 The repository contains Prism ML's
-[Ternary Bonsai 2 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf), a ternary
+[Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF), a ternary
 (-1, 0, +1 with an FP16 scale per 128 weights, 2.125 bits per weight) build of
 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), converted to the native `.ninfer` artifact
 format by the RTX 3090 fork of NInfer,
 [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090). It is not a Transformers
 checkpoint, Safetensors distribution or GGUF file, and it needs this fork's executables: older
 builds refuse it at startup because they do not know the `t2_g128_fp16` weight format.
+
+**Since 2026-11-30 this repository holds Bonsai 2.5**, Prism ML's successor to Ternary Bonsai 2 with
+the same architecture and formats. The Bonsai 2 artifact stays available at revision
+[`983a9be2`](https://huggingface.co/WarlaxZ/Ternary-Bonsai-2-27B-NInfer-3090/tree/983a9be22f3623f3a2799655741d2a92db86d37d),
+which older `download-model` scripts pin.
 
 ## What is in it
 
@@ -44,9 +52,13 @@ builds refuse it at startup because they do not know the `t2_g128_fp16` weight f
   the runtime rotates the matching activations (fused into the ops that produce them). The recipe
   undoes llama.cpp's exporter conventions (GDN value-head order, `1 + w` norms, `ssm_a`).
 - **Vision**: the Qwen3.8-27B vision tower and frontend resources, which share the geometry.
-- **MTP head** and **DFlash2 adapter**: the heads ProCreations trained against Bonsai 2 itself
+- **MTP head** and **DFlash2 adapter**: the heads ProCreations trained against Bonsai 2
   ([MTP](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-MTP),
-  [DFlash2](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2)). The adapter's
+  [DFlash2](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2)); 2.5 was fine-tuned
+  from Bonsai 2 and nobody has trained a DFlash2 adapter against it. Prism ML ships its own MTP head
+  inside the 2.5 GGUF, and this fork's converter can use it (`docs/weight-conversion.md`), but on a
+  Tesla V100 ProCreations' head drafts far better for 2.5: 75% acceptance and 3.24 tokens per round
+  against 48% and 2.44, so 85.1 against 64.0 tok/s with 3 drafts. The adapter's
   feature, output and MLP projections are stored as Q4: against a 2.125-bit target the drafter is a
   large share of every draft step's bytes. On four prompts this decoded 4.5% faster than a Q8
   adapter, with acceptance length 3.97 against 4.00.
@@ -58,25 +70,48 @@ builds refuse it at startup because they do not know the `t2_g128_fp16` weight f
 
 | Field | Value |
 |---|---|
-| Filename | `bonsai2_27b.ninfer` |
+| Filename | `bonsai2_5_27b.ninfer` |
 | Size | 9,520,051,456 bytes (8.87 GiB) |
-| SHA-256 | `975126774d7e1f9ffa36b654c0a6fc0db42c773ba4dd5f1196a9ddc6a46d4634` |
+| SHA-256 | `b3f240440abec21a4e59f9a826010a003689765acdc0bcf590f19f095b24a83d` |
 | Container version | 3 |
 | Architecture | `Qwen3_5ForCausalLM` |
-| Public model name | `bonsai2-27b` |
+| Public model name | `bonsai2.5-27b` |
 | Components | text, vision, MTP, DFlash2, proposal head |
 | Stored objects | 1,193 (1,187 tensors and 6 resources) |
 
 ```bash
 printf '%s  %s\n' \
-  '975126774d7e1f9ffa36b654c0a6fc0db42c773ba4dd5f1196a9ddc6a46d4634' \
-  'bonsai2_27b.ninfer' | sha256sum --check
+  'b3f240440abec21a4e59f9a826010a003689765acdc0bcf590f19f095b24a83d' \
+  'bonsai2_5_27b.ninfer' | sha256sum --check
 ```
 
-The repository also holds `bonsai2_27b.ninfer.conversion.json`, the converter's report (every
+The repository also holds `bonsai2_5_27b.ninfer.conversion.json`, the converter's report (every
 object, its sources, format and method).
 
 ## Measurements
+
+### Bonsai 2.5 on a Tesla V100
+
+One Tesla V100-PCIE-32GB (sm_70, 200 W limit), Linux, CUDA 12.9, master `ff334f836`, 2026-11-30,
+`ninfer_bench -pg 2048,256 -r 2 --warmup 1 --kv-dtype int8` (bench corpus, greedy). No thermal
+slowdown in any run:
+
+| Mode | Decode tok/s | Acceptance | Tokens per round |
+|---|---:|---:|---:|
+| Plain | 34.0 | | |
+| MTP, 3 drafts | **85.1** | 75% | 3.24 |
+| DFlash2, 7 drafts | 56.0 | 22% | 2.50 |
+
+Prefill of the same 2,048-token prompt: 326 tok/s. On this card MTP is the drafter to use.
+Prefill and plain decode are slow on Volta because the ternary GEMMs emulate int8 tensor-core
+instructions the card lacks. #659 (merged after these runs) moves ternary prefill to FP16
+cuBLAS, 3.3x (1,093 tok/s at 1,024 tokens on this card), and a follow-up to #660 puts decode on
+native `dp4a`, 2.0x plain decode; these figures will be replaced when that lands.
+
+### Bonsai 2 on an RTX 3090 (previous artifact)
+
+Everything below was measured on the previous artifact, Ternary Bonsai 2 27B, which has the same
+architecture, formats and drafter heads. **Bonsai 2.5 has not been measured on an RTX 3090 yet.**
 
 One RTX 3090 (24 GB), CUDA 12.8, Windows, greedy decoding, `--kv-dtype int8` unless stated. These
 are single-card, few-prompt measurements: treat them as indicative.
@@ -124,20 +159,24 @@ Build [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090), the
 scripts\download-model.bat bonsai2-27b
 ```
 
-or on Linux `scripts/download-model.sh bonsai2-27b`. Direct CLI use:
+or on Linux `scripts/download-model.sh bonsai2-27b` (the key fetches 2.5 since 2026-11-30). Direct
+CLI use:
 
 ```bash
-./build/apps/ninfer models/bonsai2_27b.ninfer \
+./build/apps/ninfer models/bonsai2_5_27b.ninfer \
   --prompt "Explain prefill and decode in three sentences." \
   --max-context 32768 --kv-dtype int8 \
-  --spec dflash2 --draft-tokens 7
+  --spec mtp --draft-tokens 3
 ```
+
+On an RTX 3090, Bonsai 2 decoded fastest with `--spec dflash2 --draft-tokens 7`; on a Tesla V100,
+2.5 decodes fastest with MTP.
 
 ## Provenance
 
 | Field | Value |
 |---|---|
-| Ternary text tower | `prism-ml/Ternary-Bonsai-2-27B-gguf` @ `b072e1d3b35a0a630cece372c2127528e0994386`, `Ternary-Bonsai-2-27B-PQ2_0.gguf` |
+| Ternary text tower | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` @ `28a7093cc25bc151cc2b284c5570f12ce343fdcf`, `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` (SHA-256 `ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23`) |
 | Vision and resources | `Qwen/Qwen3.8-27B` @ `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` |
 | MTP head | `ProCreations/Ternary-Bonsai-2-27B-MTP` @ `efffdea64c1f9e93cc7fa6bb24f72ae9d66ecf51` |
 | DFlash2 adapter | `ProCreations/Ternary-Bonsai-2-27B-DFlash2` @ `4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b` |
@@ -160,7 +199,7 @@ and every source hash. The ternary import and the Hadamard-rotated runtime follo
 ## License
 
 Apache License 2.0, matching [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B),
-[Ternary Bonsai 2 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf) (copyright Prism
+[Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (copyright Prism
 ML, Inc.) and the ProCreations MTP and DFlash2 heads.
 
 ---
