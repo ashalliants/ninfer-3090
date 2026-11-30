@@ -126,6 +126,9 @@ void apply_lora(const LoraSite& site, const Tensor& x, Tensor& y, const LoraCall
     qwen3_5::execution::apply_lora_site(site, x, outputs, call.columns, workspace, stream);
 }
 
+// The most columns one direction_project launch takes (its grid's y limit).
+constexpr std::int32_t kRoutedLaunchColumns = 65535;
+
 void apply_routed_ablation(const LoraTable& table, std::uint32_t layer, Tensor& outputs, std::int32_t top_k,
                            const LoraCall& call, cudaStream_t stream) {
     if (!call.any() || table.routed_directions == nullptr || layer >= table.routed_active.size() ||
@@ -133,10 +136,35 @@ void apply_routed_ablation(const LoraTable& table, std::uint32_t layer, Tensor& 
         return;
     }
     const std::int64_t set_stride = static_cast<std::int64_t>(table.layer_count) * table.hidden;
-    ops::direction_project(outputs, /*streams=*/1, table.routed_directions + static_cast<std::int64_t>(layer) * table.hidden,
-                           set_stride, table.routed_coefficients + static_cast<std::int64_t>(layer) * 2,
-                           static_cast<std::int64_t>(table.layer_count) * 2, call.columns.device_slot,
-                           top_k * call.columns.width, stream);
+    const float* direction        = table.routed_directions + static_cast<std::int64_t>(layer) * table.hidden;
+    const float* coefficients     = table.routed_coefficients + static_cast<std::int64_t>(layer) * 2;
+    const std::int64_t coefficient_stride = static_cast<std::int64_t>(table.layer_count) * 2;
+    // Each sequence owns top_k * width consecutive columns. direction_project takes at most
+    // kRoutedLaunchColumns per launch, and a prefill chunk's top_k * T can be more (10 * 8192), so the
+    // columns go in launches of whole sequences, or of pieces of one sequence when a single sequence
+    // is wider; each launch's selector pointer starts at its first sequence.
+    const std::int32_t per_row = top_k * call.columns.width;
+    const std::int32_t total   = outputs.ne[1];
+    if (per_row <= 0 || total % per_row != 0) {
+        throw std::invalid_argument("Qwen4Exp routed ablation: the outputs are not top_k * width columns per sequence");
+    }
+    if (per_row <= kRoutedLaunchColumns) {
+        const std::int32_t step = kRoutedLaunchColumns / per_row * per_row;
+        for (std::int32_t start = 0; start < total; start += step) {
+            Tensor part = outputs.slice(1, start, std::min(step, total - start));
+            ops::direction_project(part, /*streams=*/1, direction, set_stride, coefficients, coefficient_stride,
+                                   call.columns.device_slot + start / per_row, per_row, stream);
+        }
+        return;
+    }
+    for (std::int32_t row = 0; row < total / per_row; ++row) {
+        for (std::int32_t start = 0; start < per_row; start += kRoutedLaunchColumns) {
+            const std::int32_t length = std::min(kRoutedLaunchColumns, per_row - start);
+            Tensor part = outputs.slice(1, row * per_row + start, length);
+            ops::direction_project(part, /*streams=*/1, direction, set_stride, coefficients, coefficient_stride,
+                                   call.columns.device_slot + row, length, stream);
+        }
+    }
 }
 
 } // namespace ninfer::models::qwen4_exp::execution

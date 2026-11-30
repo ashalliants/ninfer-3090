@@ -17,6 +17,9 @@
 //                 resume from the adapted request's checkpoints, and the reverse
 //   opt-out       "lora": "" selects none, as an unstated lora does
 //   refusal       an unknown name is refused
+//   long prompt   with --max-context 16384 or more, a prompt of about 12,000 tokens, whose prefill
+//                 calls give the routed ablation more columns than one launch takes: "zero" still
+//                 repeats the base ids and "red" still changes them
 
 #include "ninfer/engine.h"
 #include "ninfer/types.h"
@@ -101,9 +104,9 @@ struct Run {
 };
 
 // A chat prompt long enough to span several cache pages, selecting `lora` (nullopt: states none).
-PromptInput chat(const std::string& question, std::optional<std::string> lora) {
+PromptInput chat(const std::string& question, std::optional<std::string> lora, int paragraphs = 40) {
     std::string body;
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < paragraphs; ++i) {
         body += "Paragraph " + std::to_string(i) +
                 ": the library opens at nine and closes at five on weekdays. ";
     }
@@ -131,6 +134,11 @@ Run generate(Engine& engine, PromptInput input, std::uint32_t tokens, bool reuse
 }
 
 int failures = 0;
+
+// The long-prompt checks: about 12,000 prompt tokens, past the 6,553 at which a prefill call's
+// top_k (10) * tokens columns outgrow one direction_project launch.
+constexpr std::uint32_t kLongContext = 16'384;
+constexpr int kLongParagraphs        = 800;
 
 void expect(bool condition, const std::string& what) {
     std::printf("%s: %s\n", condition ? "ok" : "FAIL", what.c_str());
@@ -274,6 +282,19 @@ int main(int argc, char** argv) {
         const Run red_after = generate(engine, chat(question, "red"), o.tokens, true);
         expect(red_after.ids == red.ids && red_after.reused > 0,
                "an adapted request after a base one still reuses its own cache");
+
+        // A long prompt: its prefill runs in calls wide enough that the routed ablation covers more
+        // columns (top_k * tokens) than one direction_project launch takes, so it goes in pieces.
+        if (o.max_context >= kLongContext) {
+            const Run long_plain = generate(engine, chat(question, std::nullopt, kLongParagraphs), o.tokens, false);
+            const Run long_zero  = generate(engine, chat(question, "zero", kLongParagraphs), o.tokens, false);
+            const Run long_red   = generate(engine, chat(question, "red", kLongParagraphs), o.tokens, false);
+            expect(!long_plain.ids.empty() && !long_red.ids.empty(), "a long prompt generates with and without the adapter");
+            expect(long_zero.ids == long_plain.ids, "on a long prompt the zero adapter repeats the base model's ids");
+            expect(long_red.ids != long_plain.ids, "on a long prompt the adapter still has an effect");
+        } else {
+            std::printf("note: --max-context below %u, so the long-prompt checks did not run\n", kLongContext);
+        }
 
         bool refused = false;
         try {
