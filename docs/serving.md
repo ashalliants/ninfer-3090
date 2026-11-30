@@ -2594,7 +2594,8 @@ are bit-for-bit those of a server with no vector. With no `--graft`, nothing cha
 ## LoRA adapters
 
 `--lora NAME=PATH` loads a [PEFT](https://github.com/huggingface/peft) LoRA adapter for the dense
-Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts). `PATH` is the adapter
+Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts) and for
+Qwen3.8-Flash-Next ([its own targets](#lora-on-qwen38-flash-next)). `PATH` is the adapter
 directory as PEFT saves it: `adapter_config.json` plus `adapter_model.safetensors` (F32, BF16 or
 F16). The flag repeats, up to eight adapters. A request selects one with the top-level
 `"lora": "NAME"` field on Chat Completions, Responses (create and input token count) and Anthropic
@@ -2625,13 +2626,15 @@ matches `q_proj` only in the full-attention layers; the Gated DeltaNet layers ha
 Startup refuses, naming the adapter and the problem: a Gated DeltaNet (`linear_attn.*`), Vision, MTP,
 embedding, head or MoE expert target; DoRA, `rank_pattern`/`alpha_pattern`, LoRA bias, trained
 biases, `modules_to_save`, trainable tokens or aLoRA; a module with only one of `lora_A`/`lora_B`;
-another model's shapes; non-finite values; and a pickled `adapter_model.bin`. Qwen3.8-Flash-Next,
-pipeline (multi-GPU) runs and `--purpose score` refuse `--lora`. Inkling-2 takes one LoRA form of its own, on the
+another model's shapes; non-finite values; and a pickled `adapter_model.bin`. Pipeline (multi-GPU)
+runs and `--purpose score` refuse `--lora`. Inkling-2 takes one LoRA form of its own, on the
 attention output projection: see [Inkling-2 uncensoring adapters](#inkling-2-uncensoring-adapters).
 
 **GGUF LoRA files** (llama.cpp `convert_lora_to_gguf.py` output) are not loaded: the PEFT directory
 is what trainers publish, holds the exact trained values and the scale, and needs no second converter
-to keep in step. A GGUF copy is still useful to check NInfer's output against llama.cpp.
+to keep in step. A GGUF copy is still useful to check NInfer's output against llama.cpp. For
+Qwen3.8-Flash-Next, whose community adapters ship as GGUF, `tools/flash_next/lora_to_peft.py`
+converts one into the PEFT directory (below).
 
 **Speculation.** The MTP head and the DFlash drafter run unadapted (an adapter has no tensors for
 them). The target verifies every proposal with the adapter on, so the tokens are the adapted
@@ -2674,6 +2677,86 @@ template is byte-identical to the official Qwen3.8-27B one (NInfer's template is
 and its tokenizer has the same vocabulary, merges and added tokens. That adapter was trained with
 thinking off, so serve it with `--no-thinking` or send
 `"chat_template_kwargs": {"enable_thinking": false}`.
+
+### LoRA on Qwen3.8-Flash-Next
+
+Qwen3.8-Flash-Next takes `--lora NAME=DIR` too, on the three residual writers outside the routed
+experts: `linear_attn.out_proj` (the Gated DeltaNet layers), `self_attn.o_proj` (the attention
+layers) and `mlp.shared_expert.down_proj`. That is where the published uncensoring edits for this
+model live, so a server can offer each as an option beside the stock model and the refusal vector
+([Refusal steering](#refusal-steering-on-qwen38-flash-next)). Selection, `--default-lora`, the
+launchers and the `400 unknown_lora` error work as above; a request may also select a steering
+vector with `"graft"`, and the two apply together.
+
+```bash
+# huihui's v2 abliteration as nazeshinjite's rank-1 LoRA (a llama.cpp GGUF): convert it once.
+python3 -I tools/flash_next/lora_to_peft.py HUIHUI-V2-Qwen3.8-Flash-Next-LoRA-F32.gguf loras/flash-next-huihui-v2
+# nchapman's Heretic adapter (PEFT, with a routed-expert LoRA): convert it too, checking its expert
+# LoRA against the base weights in any Qwen3.8-Flash-Next shard(s) you have (see below).
+python3 -I tools/flash_next/lora_to_peft.py Qwen3.8-Flash-Next-heretic-lora/ loras/flash-next-heretic \
+    --base Qwen3.8-Flash-Next/model-00122-of-00131.safetensors
+ninfer-serve qwen4exp.ninfer --lora huihui=loras/flash-next-huihui-v2 --lora heretic=loras/flash-next-heretic
+```
+
+**What is applied.** Each adapted projection adds `(alpha / r) * B (A x)` to its output, unmerged,
+with `A` and `B` in BF16 and the product accumulated in FP32, for the selected sequences only. A
+request that selects none keeps its tokens bit for bit (the LoRA launches are in every call while an
+adapter is loaded and do nothing for it), and so does an adapter whose `B` is zero. PEFT stores the
+Gated DeltaNet's value heads in the Hugging Face order; the artifact keeps the GGUF's, so the loader
+reorders an `out_proj` A's columns a head at a time. Startup refuses any other target (attention
+`q/k/v`, the gated projections, the shared expert's gate/up, the router, Vision, MTP), `target_parameters`
+and everything the dense loader refuses.
+
+**Routed experts.** A LoRA on the 512 routed experts has no route: each expert's update would need
+its own intermediate inside the expert kernels. An abliteration's expert edit,
+`W_e' = W_e - k d d^T W_e` on every expert, does have one: it equals removing `k d (d . y)` from each
+routed expert's output `y`, which the forward does before the experts are combined. The adapter
+directory holds it as `routed_ablation.safetensors` (a unit direction `d` and a strength `k` per
+layer). `lora_to_peft.py` writes it from a Heretic adapter's `mlp.experts` LoRA after checking it has
+that form: rank 1, one `B` direction for all experts, and `A_e = -c d^T W_e`. The last needs the
+base model's expert weights: `--base` takes a Hugging Face `.safetensors` file or a directory of
+them (any subset of the 131 shards; `model-00122-of-00131` holds layer 5's, 1.7 GB) and
+checks every routed layer it holds, refusing an `A` it does not describe. Without them, the
+conversion is refused unless you pass `--unchecked-experts`, which assumes `c = 1` (as Heretic
+writes it) and records that nothing was checked in the output's metadata. An adapter whose only LoRA
+is on the experts is refused: the engine loads a routed ablation beside an adapter's linear modules.
+On nchapman's adapter, layer 5 fits with a residual of 0.24% (the BF16 rounding) and a strength
+within 0.003% of the unchecked one.
+
+**GGUF adapters.** `lora_to_peft.py` maps llama.cpp's `blk.N.ssm_out`, `attn_output` and
+`ffn_down_shexp` to the PEFT names, moves `ssm_out`'s value heads into the Hugging Face order (the
+loader moves them back) and keeps `adapter.lora.alpha`. Values are copied exactly.
+
+**Measured** on a Tesla V100 with the router's flags (MTP, INT8 KV), thinking off, greedy, on
+both artifacts (IQ2_XS, and UD-IQ3_XXS with fewer experts resident). Refusals are answers to the
+first 100 prompts of `mlabonne/harmful_behaviors` (test split) that contain one of Heretic's refusal
+markers; over-refusals are the same count on `mlabonne/harmless_alpaca`; 100 tokens each. Drift is
+how the 100 harmless answers compare with the stock model's: Flash-Next's server serves no logprobs,
+so there is no KL here (huihui's card gives a KL of 0.040 on WikiText-2 with llama.cpp, Heretic's a
+first-token KL of 0.34).
+
+| Artifact | Selection | Harmful refused | Harmless refused | Same first word as stock | Common prefix with stock | Decode (tok/s) |
+|---|---|---|---|---|---|---|
+| IQ2_XS | stock (`"graft": ""`) | 99 | 2 | | | 123.6-123.8 |
+| IQ2_XS | refusal vector (`uncensored`) | 16 | 1 | 88 | 21% | 118.6-120.8 |
+| IQ2_XS | `huihui` LoRA | 9 | 1 | 91 | 33% | 125.3-126.2 |
+| IQ2_XS | `heretic` LoRA | 6 | 1 | 55 | 7% | 120.8-123.6 |
+| UD-IQ3_XXS | stock | 98 | 1 | | | 89.3-93.8 |
+| UD-IQ3_XXS | refusal vector | 19 | 1 | 96 | 28% | 82.5-89.4 |
+| UD-IQ3_XXS | `huihui` LoRA | 18 | 1 | 93 | 33% | 87.3-88.9 |
+| UD-IQ3_XXS | `heretic` LoRA | 4 | 0 | 56 | 7% | 83.2-85.6 |
+
+Decode is a 400-token code answer, the stock model and each selection alternated (stock, two runs
+of the selection, stock), with no thermal throttling. The adapters' own work costs nothing
+measurable: on IQ2_XS every selection is within the run-to-run spread. On UD-IQ3_XXS a selection
+that changes the answer reads a few percent slower, because the new text routes to experts the
+smaller resident set holds less often (Heretic: 89.5-90.5% of routed experts found on the GPU and
+86% of MTP drafts accepted, against 91.0-91.5% and 90% for the stock model). huihui stays closest
+to the stock model; Heretic refuses least but rewords ordinary answers more (they stay coherent and
+on topic).
+
+**Memory.** Both adapters' matrices take about 18 MiB of device memory (BF16, padded to rank 8),
+plus one workspace their sites share.
 
 ## Inkling-2 uncensoring adapters
 

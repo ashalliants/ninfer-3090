@@ -26,6 +26,7 @@
 #include "models/qwen3_5/program/program.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/memory_plan.h"
+#include "models/qwen4_exp/lora.h"
 #include "models/qwen4_exp/steering.h"
 #include "models/qwen4_exp/program/expert_cache/expert_cache.h"
 #include "ninfer/types.h"
@@ -364,6 +365,9 @@ struct ProgramDevicePlan {
     // Refusal steering (--graft NAME=PATH): the device table of every vector's per-layer
     // directions, FP32 [vectors][layers][hidden] (plan_steering; 0 without a vector).
     std::uint64_t steering = 0;
+    // LoRA (--lora NAME=DIR): every adapter's BF16 matrices and FP32 routed ablation, and the
+    // workspace the LoRA sites share for the widest call (plan_lora; 0 without an adapter).
+    std::uint64_t lora = 0;
     // --ngram-flag-wait: the device counter of the round graphs' flag waits
     // (plan_ngram_flag_wait(...).device; 0 when off). The flag and the error word are pinned host
     // memory (.pinned), charged to the RAM ledger.
@@ -378,7 +382,7 @@ struct ProgramDevicePlan {
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + staging + state + io + residency + speculation + shared_expert_workspace +
                mtp_constrained_masks + mtp_draft_probs + hot_embedding + cpu_misses + hc_int8_bytes +
-               steering + ngram_flag_wait + mtp_draft_head;
+               steering + lora + ngram_flag_wait + mtp_draft_head;
     }
 };
 
@@ -386,6 +390,9 @@ struct ProgramOptions {
     // The refusal-steering vectors a request may select (PreparedPromptData::steering indexes this
     // list); empty: the forward runs no steering Op at all.
     std::vector<std::shared_ptr<const SteeringVector>> steering;
+    // The LoRA adapters a request may select (PreparedPromptData::lora indexes this list, at most
+    // eight); empty: the forward runs no LoRA Op at all.
+    std::vector<std::shared_ptr<const LoraAdapter>> loras;
     int device                    = 0;
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 1;
@@ -637,6 +644,10 @@ inline constexpr std::int32_t kDraftVocabCjkEnd    = 120000;
 [[nodiscard]] std::vector<std::int32_t> tokenizer_draft_vocab(std::int32_t public_tokens,
                                                               const std::function<std::string_view(std::int32_t)>& token_bytes,
                                                               std::span<const int> added_ids);
+
+// ProgramDevicePlan::lora of these options for calls of up to `columns` columns: the adapters'
+// device table and the LoRA sites' workspace; 0 without an adapter.
+[[nodiscard]] std::uint64_t plan_lora(const ProgramOptions& options, const TextConfig& config, std::int32_t columns);
 
 // ProgramDevicePlan::steering of these options: FP32 [vectors][layers][hidden]; 0 without a vector.
 [[nodiscard]] std::uint64_t plan_steering(const ProgramOptions& options, const TextConfig& config);
