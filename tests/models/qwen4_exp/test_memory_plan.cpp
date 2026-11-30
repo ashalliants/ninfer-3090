@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -804,6 +805,48 @@ void test_host_tier_pin_attempts() {
             "strictly decreasing");
 }
 
+// The retry itself (pin_host_tier, what Program::setup_context_cache runs): a fake allocator that
+// refuses every size above `limit` stands in for cudaHostAlloc. A refused attempt leaves nothing
+// allocated, the first tier that opens is kept, and when every size is refused nothing is kept
+// and the first refusal is reported.
+void test_pin_host_tier_retries() {
+    struct Fake {
+        int* live;
+        explicit Fake(int* counter) : live(counter) { ++*live; }
+        ~Fake() { --*live; }
+    };
+    int live = 0;
+    std::vector<std::uint32_t> tried;
+    const auto opener = [&](std::uint32_t limit) {
+        return [&, limit](std::uint32_t slabs) {
+            tried.push_back(slabs);
+            auto tier = std::make_unique<Fake>(&live);
+            if (slabs > limit) { throw std::runtime_error("cudaHostAlloc of " + std::to_string(slabs) + " refused"); }
+            return tier;
+        };
+    };
+
+    auto fits = pin_host_tier(1000, 100, opener(1000));
+    require(fits.tier && fits.slabs == 1000 && fits.failure.empty() && tried == std::vector<std::uint32_t>{1000},
+            "a pin that succeeds is tried once at the planned size");
+    fits.tier.reset();
+
+    tried.clear();
+    auto smaller = pin_host_tier(1000, 100, opener(300));
+    require(smaller.tier && smaller.slabs == 250 && tried == std::vector<std::uint32_t>{1000, 500, 250},
+            "a refused pin is retried at halves until one opens");
+    require(smaller.failure == "cudaHostAlloc of 1000 refused", "the first refusal is kept for the log");
+    require(live == 1, "a refused attempt left its allocation behind");
+    smaller.tier.reset();
+
+    tried.clear();
+    auto none = pin_host_tier(1000, 100, opener(50));
+    require(!none.tier && none.slabs == 0 && tried == std::vector<std::uint32_t>{1000, 500, 250, 125, 100},
+            "every size down to two checkpoints is tried before giving up");
+    require(none.failure == "cudaHostAlloc of 1000 refused" && live == 0,
+            "giving up keeps nothing allocated and reports the first refusal");
+}
+
 int main() {
     try {
         test_context_store_start();
@@ -826,6 +869,7 @@ int main() {
         partial_plan_bytes();
         partial_plan_wddm_cap_warning();
         test_host_tier_pin_attempts();
+        test_pin_host_tier_retries();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

@@ -16,6 +16,7 @@
 #include "ninfer/types.h"
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string>
 #include <vector>
@@ -207,6 +208,31 @@ struct ContextStoreStart {
 // tier keeps prefix reuse on where turning it off would prefill every turn in full. Empty when the
 // plan is below the minimum.
 [[nodiscard]] std::vector<std::uint32_t> host_tier_pin_attempts(std::uint32_t slabs, std::uint32_t minimum);
+
+// Opens a Host tier at the sizes host_tier_pin_attempts gives, largest first: `open(slabs)` either
+// returns the opened tier or throws (a refused cudaHostAlloc, say; an attempt that throws must
+// release whatever it allocated). Returns the first tier opened and its size, or no tier and the
+// first attempt's error when every size down to the minimum was refused.
+template <class Tier>
+struct PinnedTier {
+    Tier tier{};
+    std::uint32_t slabs = 0;
+    std::string failure;
+};
+template <class Open>
+[[nodiscard]] auto pin_host_tier(std::uint32_t slabs, std::uint32_t minimum, Open&& open) {
+    PinnedTier<decltype(open(slabs))> out;
+    for (const std::uint32_t attempt : host_tier_pin_attempts(slabs, minimum)) {
+        try {
+            out.tier  = open(attempt);
+            out.slabs = attempt;
+            return out;
+        } catch (const std::exception& error) {
+            if (out.failure.empty()) { out.failure = error.what(); }
+        }
+    }
+    return out;
+}
 
 // --ngram-ram-mib: what the n-gram volume's RAM-held blocks (pageable) may take. They come last:
 // the ledger's reserve, every planned allocation, the experts' full need and the context cache

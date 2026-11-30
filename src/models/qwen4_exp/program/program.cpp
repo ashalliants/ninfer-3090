@@ -3378,16 +3378,12 @@ private:
                 static_cast<std::size_t>(plan_.pages) * plan_.kv.layers.size() * 5 + image_bytes_ / kGatherPiece + 8 * image_slabs_ +
                 4 * plan_.sections.size() + 64;
             // A pin the ledger allowed can still be refused (#503); a smaller tier keeps prefix reuse on.
-            std::string failure;
-            for (const std::uint32_t attempt : host_tier_pin_attempts(ram_slabs, 2 * image_slabs_)) {
-                try {
-                    tier_ = std::make_unique<HostTier>(attempt, record, descriptors);
-                    slabs = attempt;
-                    break;
-                } catch (const std::exception& error) {
-                    if (failure.empty()) { failure = error.what(); }
-                }
-            }
+            auto pinned = pin_host_tier(ram_slabs, 2 * image_slabs_, [&](std::uint32_t attempt) {
+                return std::make_unique<HostTier>(attempt, record, descriptors);
+            });
+            const std::string failure = std::move(pinned.failure);
+            slabs                     = pinned.slabs;
+            tier_                     = std::move(pinned.tier);
             if (!tier_) {
                 diagnostic("context cache: could not pin its Host tier (" + failure + ", and every smaller size down to two "
                            "checkpoints); prefix reuse is off");
