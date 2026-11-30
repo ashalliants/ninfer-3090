@@ -921,7 +921,7 @@ void moe_situ_experts_tc(const SituExpertBank& bank, const Tensor& z, const Tens
                                 bb.c1, CUDA_R_32F, 2 * inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                    "cublasGemmEx gate_up");
         situ_cols<<<ne, kThreads, 0, stream>>>(bb.c1, inter, bb.w_gu_inv, bb.xe_inv + at, bank.gate_up_scale != nullptr ? bank.gate_up_scale + e : nullptr,
-                                               gate_cap, up_cap, bb.act, lora_delta != nullptr ? d_order + at : nullptr, lora_delta, lora_act);
+                                               gate_cap, up_cap, bb.act, lora_delta != nullptr || lora_act != nullptr ? d_order + at : nullptr, lora_delta, lora_act);
         fp32_cols_to_f16<false><<<ne, kThreads, 0, stream>>>(bb.act, inter, nullptr, 1, inter, bb.a16, nullptr, bb.a_inv);
         check_launch(op);
         check_blas(cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, hidden, ne, inter, &one, bb.w_d, CUDA_R_16F, inter, bb.a16, CUDA_R_16F, inter, &zero, bb.c2,

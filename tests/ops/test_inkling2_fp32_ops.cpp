@@ -1638,6 +1638,26 @@ void test_experts(bool nvfp4, int h, int inter, int experts, const std::string& 
             if (kb.row_exponents != nullptr) { routes.push_back({&kb, 1 << 20, "BF16 kernels"}), routes.push_back({&kb, 2, "kernels and cuBLAS split at 2"}); }
             Vec added(lwant.size());
             for (std::size_t i = 0; i < lwant.size(); ++i) { added[i] = (lwant[i] - want[i]) / lscale; }
+            // A LoRA on down alone (no gate/up terms, so no delta, but each entry's activation still kept for the
+            // down term): the CUDA-core route, which takes the same terms per entry, is the reference for what it adds.
+            ninfer::ops::SituExpertLora down_only = el;
+            down_only.gate = {}, down_only.up = {};
+            Buf dref(static_cast<std::size_t>(h) * cols), dbase(static_cast<std::size_t>(h) * cols);
+            {
+                ninfer::DeviceArena da(ninfer::ops::moe_situ_experts_workspace_bytes(bank, entries, &down_only) + 4096);
+                Tensor t1 = dref.tensor({h, cols}), t0 = dbase.tensor({h, cols});
+                ninfer::ops::moe_situ_experts(bank, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, da, t1, nullptr,
+                                              &down_only);
+                ninfer::ops::moe_situ_experts(bank, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, da, t0, nullptr);
+            }
+            const auto dr1 = dref.get(h * cols), dr0 = dbase.get(h * cols);
+            double dmoved = 0;
+            Vec dwant(dr1.size()), dadded(dr1.size());
+            for (std::size_t i = 0; i < dr1.size(); ++i) {
+                dwant[i] = double(dr1[i]) / lscale, dadded[i] = (double(dr1[i]) - dr0[i]) / lscale;
+                dmoved   = std::max(dmoved, std::fabs(dadded[i]));
+            }
+            check(dmoved > 1e-4, label + " down-only LoRA: the term moves the output (" + std::to_string(dmoved) + " of its scale)");
             for (const Route& rt : routes) {
                 ninfer::DeviceArena ta(ninfer::ops::moe_situ_experts_tc_workspace_bytes(*rt.bank, entries, 0, true, rt.split, true) + 4096);
                 Buf with(static_cast<std::size_t>(h) * cols), without(static_cast<std::size_t>(h) * cols);
@@ -1653,6 +1673,17 @@ void test_experts(bool nvfp4, int h, int inter, int experts, const std::string& 
                 }
                 compare(label + " LoRA (tensor cores, " + rt.name + ")", s1, lscaled, 3e-3);
                 compare(label + " LoRA (tensor cores, " + rt.name + ") added", sd, added, 1e-3);
+                Buf donly(static_cast<std::size_t>(h) * cols);
+                Tensor td = donly.tensor({h, cols});
+                ninfer::ops::moe_situ_experts_tc(*rt.bank, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, ta, td, nullptr,
+                                                 rt.split, &down_only);
+                const auto gd = donly.get(h * cols);
+                std::vector<float> sdo(gd.size()), sdd(gd.size());
+                for (std::size_t i = 0; i < gd.size(); ++i) {
+                    sdo[i] = static_cast<float>(gd[i] / lscale), sdd[i] = static_cast<float>((double(gd[i]) - g0[i]) / lscale);
+                }
+                compare(label + " down-only LoRA (tensor cores, " + rt.name + ")", sdo, dwant, 3e-3);
+                compare(label + " down-only LoRA (tensor cores, " + rt.name + ") added", sdd, dadded, 1e-3);
             }
         }
     }
