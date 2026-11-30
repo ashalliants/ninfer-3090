@@ -706,9 +706,11 @@ __device__ __forceinline__ float situ(float g, float u, float gate_cap, float up
 __device__ __forceinline__ float situ_row(float g, float u, const float* __restrict__ delta, std::int64_t entry, int inter, int i,
                                           float gate_cap, float up_cap) {
     if (delta != nullptr) {
+        // __fadd_rn: a plain + after the caller's `dot * scale` may contract into an FMA in one kernel and not in
+        // another, and every route must give a column the same bits.
         const float* d = delta + entry * 2 * inter;
-        g += d[i];
-        u += d[inter + i];
+        g = __fadd_rn(g, d[i]);
+        u = __fadd_rn(u, d[inter + i]);
     }
     return situ(g, u, gate_cap, up_cap);
 }

@@ -609,6 +609,11 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
         limits.lora_experts = std::any_of(loras_.begin(), loras_.end(), [](const auto& l) {
             return std::any_of(l->experts.begin(), l->experts.end(), [](const auto& e) { return e.has_value(); });
         });
+        // Measuring knob: an expert LoRA's prefill on the CUDA-core route, to compare with the tensor cores.
+        if (const char* n = std::getenv("NINFER_INKLING2_LORA_CUDA_EXPERTS"); n != nullptr && *n == '1') {
+            limits.lora_experts_tc = false;
+            load_.notes.push_back("experimental | NINFER_INKLING2_LORA_CUDA_EXPERTS 1 (measuring only)");
+        }
         // Batched decode runs every request plain: with several slots there is no drafter.
         const bool dspark  = is_block_drafter(options_.speculative) && slots_ == 1;
         if (dspark && dflash2_) {

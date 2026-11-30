@@ -2825,8 +2825,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"model": "m", "graft": "abli
 - `--max-concurrency` above 1 refuses `--lora` and `--graft`.
 - Device memory: the expert matrices are kept in BF16 (the FP32 file rounded; their terms still sum in FP32), the
   rest in FP32. The first decode step after the selection changes captures that selection's decode graph again.
-- **Prefill with an expert LoRA.** A request that selects a LoRA on the routed experts runs them on the CUDA-core
-  kernels (which add its terms), 256 columns at a time, instead of the tensor cores: see the measurements below.
+- **Prefill with an expert LoRA.** A request that selects a LoRA on the routed experts runs them on the tensor
+  cores, which add its terms in FP32 beside their FP16 products, 1,024 columns at a time (narrower forwards and
+  decode on the CUDA-core kernels): see the measurements below.
+- **Long reasoning can loop.** The 3D Coder reasons tersely ("Need ...") and, on long scene prompts, can start
+  repeating itself: Inkling-2 has no `--reasoning-loop` guard yet, so such a request runs to its `max_tokens`.
 
 Measured on a V100 (greedy; 20 prompts of `mlabonne/harmful_behaviors` with `reasoning_effort` `none`, judged by
 refusal markers, so a deflecting answer counts as complied; KLD from the base model over 2,048 tokens of mixed text;
@@ -2842,21 +2845,25 @@ server, master `dad1623b`):
 | Python tasks (2, tests run) | 2/2 | 2/2 | 2/2 |
 | Output tok/s, plain (`--spec dspark`) | 78.8 (94.1-94.4) | 75.4 (90.8-91.7) | 75.2 (91.6-92.7) |
 
-Measured with the 3D Coder on a V100 (200 W, `--spec dflash2`, `--kv-dtype int8`, 262,144 context, greedy, one
-server, both adapters and the graft loaded; branch `feat/inkling2-all-linear-lora`, 2026-11-30). The server still
-fits the 262K context with the widest prefill chunk (2048).
+Measured with the 3D Coder on a V100 (200 W, `--spec dflash2`, `--kv-dtype int8`, 262,144 context, one server,
+both adapters and the graft loaded; branch `feat/inkling2-all-linear-lora`, 2026-11-30). The server still fits the
+262K context with the widest prefill chunk (2048).
 
 | | Base | `"lora": "3d-coder"` |
 |---|---|---|
-| Three.js scene (its system prompt, "a cozy voxel lighthouse at sunset"): output tokens, time | 25,089 in 225 s | **13,126 in 128 s** |
-| Decode tok/s on that scene (DFlash2 acceptance) | 111.5 (75.3%) | 102.8 (75.2%) |
-| Decode tok/s, 400-token Python answer (acceptance) | 120.6 (78%) | 83.0 (69%) |
-| Prefill, 10,860-token prompt | 5.9 s (1,910 tok/s) | 18.7 s (586 tok/s) |
+| Prefill, 10,860-token prompt | 6.0 s (1,910 tok/s) | **9.2 s** (18.7 s on the CUDA-core route) |
+| Decode tok/s on a long scene (DFlash2 acceptance) | 111.5 (75.3%) | 102.8 (75.2%) |
+| Decode tok/s, 400-token Python answer, greedy (acceptance) | 120.6 (78%) | 83.0 (69%) |
+| Three.js scenes finished within 32,768 tokens | 1 of 1 (25,089 tokens) | 1 of 11 runs |
 
-Both scenes load the pinned core module only and render without errors; the adapter's matches the prompt (a sunset
-sky, a rotating beam, its own orbit and zoom controls). Requests without the adapter, and with the OpenUncensored
-LoRA, return the same tokens as the previous build. The slower prefill is the CUDA-core expert route that an expert
-LoRA needs (see above).
+The scenes: three prompts with the card's system prompt, greedy on both expert routes and sampled (temperature 0.8,
+top-p 0.95) on the tensor cores; the one that finished (13,126 tokens, a sunset lighthouse with its own orbit and
+zoom controls that renders without errors) is greedy on an earlier build of the CUDA-core route, and the same
+prompt loops after a change that moves only the last bit of the LoRA's sums. Each of the others ends in its
+reasoning repeating a handful of lines to the limit. The adapter's terms were checked against the publisher's
+merged checkpoint (every adapted module, the expert gate and up rows) and the artifact's rows against the base
+checkpoint's (bit for bit), so the loops are the adapter's at long reasoning, not its wiring. Requests without the
+adapter, and with the OpenUncensored LoRA, return the same tokens as the previous build.
 
 The [Inkling-2 notes](maintainer/inkling2-model.md#adapters-opt-in) give the hook points and the tests.
 

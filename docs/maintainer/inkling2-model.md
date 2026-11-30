@@ -826,10 +826,15 @@ The experts' LoRA is Tinker's form: `w1` and `w3` take one A `[1, 16, 2304]` eve
 either form for either matrix (`n` 1 or 128), so `ops::SituExpertLora` has one A or B per expert, or one for all.
 `moe_situ_experts` forms the gate/up terms per entry in two launches (the rank-16 projections, then the B rows) and
 every gate/up kernel (fused, per entry, expert-major, MXFP8) adds them before `situ`; the down term is two more
-launches onto the entries' outputs. A call without a LoRA passes null and computes what it did. The tensor-core
-expert route has no hook, so a forward that selects an expert LoRA runs its experts on the CUDA-core kernels, in
-pieces of 256 columns (`kLoraExpertColumns`) so their workspace stays bounded (`ProgramLimits::lora_experts` sizes
-it). The other terms use `low_rank_update_fp32_batch`: q, rel, gate, k and v in one call per visit (a launch for the
+launches onto the entries' outputs. A call without a LoRA passes null and computes what it did. `moe_situ_experts_tc` takes the same LoRA:
+`situ_lora_gate_up_terms` forms the gate/up terms in FP32 from the FP32 input before any expert runs, all three of
+its situ sites (the WMMA kernels' epilogue, the hot NVFP4 experts' cuBLAS route, the BF16 banks' cuBLAS route) add
+them and save situ's FP32 value, and `situ_lora_down_add` adds the down term to each entry's output before the
+combine. A prefill forward that selects an expert LoRA runs its experts there in pieces of 1,024 columns
+(`kLoraExpertTcColumns`, 12 I bytes of terms per entry), and narrower forwards on the CUDA-core kernels in pieces
+of 256 (`kLoraExpertColumns`); `ProgramLimits::lora_experts` sizes both. `NINFER_INKLING2_LORA_CUDA_EXPERTS=1`
+(measuring only) keeps every width on the CUDA cores. The CUDA-core kernels add the terms with `__fadd_rn`, so no
+kernel contracts them into an FMA with the scale and every route gives a column the same bits. The other terms use `low_rank_update_fp32_batch`: q, rel, gate, k and v in one call per visit (a launch for the
 projections, one for the rows), `wo_ud` and the head in one each.
 
 The expert matrices (679 MB of F32) are rounded to BF16 on the device (their sums stay FP32): 379 MiB for the whole
@@ -843,16 +848,26 @@ as `B[0] A[e]`.
 
 Tests: `ninfer_inkling2_fp32_ops_test` runs `moe_situ_experts` with such a LoRA (rank 16, BF16 values, shared and
 per-expert matrices) against the FP64 oracle on the fused NVFP4 launch (T 2), per entry (T 9), expert-major (T 17)
-and BF16 banks (T 3, 17), within 8e-7 of the output's scale, every column bit for bit its T = 1 call's;
+and BF16 banks (T 3, 17, 70), within 8e-7 of the output's scale, every column bit for bit its T = 1 call's, and
+`moe_situ_experts_tc` with it on every route (NVFP4 kernels and cuBLAS, BF16 cuBLAS, BF16 kernels, split at 2)
+within 1.5e-3 of the oracle (the route's own FP16 error), what the LoRA adds within 3.5e-4 of the FP64 terms;
 `ninfer_inkling2_adapters_ops_test` holds `low_rank_update_fp32_batch` to FP64 (three jobs up to N 50,021, T 1, 9
 and 70, each column the same bits at any T).
 
 Served (V100, 200 W, DFlash2, int8 KV, 262K, 2026-11-30): startup reports the adapter's sites and 379 MiB, and the
-262K context still fits with the 2048 chunk. A Three.js scene with the card's system prompt takes 13,126 tokens at
-102.8 tok/s with the adapter against the base's 25,089 at 111.5; a 400-token Python answer decodes at 83.0 tok/s
-against 120.6 (acceptance 69% against 78%); a 10,860-token prompt prefills in 18.7 s against 5.9 s, the CUDA-core
-expert route. Base and OpenUncensored requests return the previous build's tokens (same hashes). A tensor-core
-expert route with the LoRA hook would remove most of the prefill gap; it is not written yet.
+262K context still fits with the 2048 chunk. A 10,860-token prompt prefills in 9.2 s with the adapter on the tensor
+cores (18.7 s on the CUDA-core route; the base 6.0 s), with the same 16 output tokens either way; a long scene
+decodes at 102.8 tok/s against the base's 111.5, a 400-token Python answer at 83.0 against 120.6 (acceptance 69%
+against 78%). Base and OpenUncensored requests return the previous build's tokens (same hashes).
+
+Long scenes loop: of eleven Three.js scene runs with the card's system prompt (three prompts; greedy on both expert routes,
+sampled at 0.8 / 0.95 on the tensor cores) one finished (13,126 tokens), and every other run's reasoning ended
+repeating 9-440 distinct lines to the 32,768-token limit. The one that finished loops after a change to the last
+bit of the LoRA's sums (`__fadd_rn`), so finishing is not a property of a route. The wiring was checked against
+the checkpoints: the artifact's attention matrices and head rows equal the base's bit for bit (layers 0 and 5), its
+BF16 experts' gate and up rows are the base's even and odd `w13` rows, the publisher's merged checkpoint changes
+only the six adapted attention matrices outside the experts (layer 3, every other tensor equal), and it adds the
+`w1` term to the even rows. Inkling-2 refuses `--reasoning-loop`; that guard is the fix, not the adapter route.
 
 **The ablation graft.** The reference hooks `post_attention_convolution` and `post_mlp_convolution`, whose outputs
 are a visit's only writes into the attention-residual blocks, and keys the 48 directions on the visit index (layers

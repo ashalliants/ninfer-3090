@@ -1053,7 +1053,7 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
         adapters_.lora != nullptr && adapters_.lora->experts.at(p) ? &*adapters_.lora->experts[p] : nullptr;
     if (expert_lora != nullptr) {
         if (!limits_.lora_experts) { throw std::logic_error("inkling2: a LoRA on the experts without ProgramLimits::lora_experts"); }
-        const bool tc_route = limits_.prefill_tc.experts && cols >= kTensorCoreMinColumns;
+        const bool tc_route = limits_.prefill_tc.experts && limits_.lora_experts_tc && cols >= kTensorCoreMinColumns;
         const std::int32_t step = tc_route ? kLoraExpertTcColumns : kLoraExpertColumns;
         for (std::int32_t c0 = 0; c0 < cols; c0 += step) {
             // A remainder narrower than kTensorCoreMinColumns (at most kLoraExpertColumns) takes the CUDA cores.

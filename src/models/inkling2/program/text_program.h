@@ -75,9 +75,12 @@ struct ProgramLimits {
     // TextProgram::lent()): no forward leaves anything it returns there (its logits; the taps are in the state), and the
     // workspace grows if needed to keep the region clear of them.
     std::size_t lend_bytes = 0;
-    // A loaded LoRA adapts the routed experts (set_adapters may select one): the workspace also fits their CUDA-core
-    // route with the LoRA's terms, which every forward with such a selection takes (in pieces of kLoraExpertColumns).
+    // A loaded LoRA adapts the routed experts (set_adapters may select one): the workspace also fits their routes with
+    // the LoRA's terms, which every forward with such a selection takes in pieces (kLoraExpertTcColumns on the tensor
+    // cores, kLoraExpertColumns on the CUDA cores).
     bool lora_experts = false;
+    // An expert LoRA's prefill on the tensor-core experts route (else the CUDA cores at every width).
+    bool lora_experts_tc = true;
     // blas (EngineOptions::prefill_cublas): the loop controllers and the router scores of those forwards on cuBLAS
     // FP32 GEMMs (ops::loop_controller_blas, ops::moe_route_sigmoid_topk_blas) instead of the CUDA-core kernels: FP32
     // products in another order, so not the bits of the FP32 program either. Only with another part on (it is not a
