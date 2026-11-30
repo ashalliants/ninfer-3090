@@ -1233,6 +1233,16 @@ resolved_mtp_batch_window(const EngineOptions& options, const execution::Paramet
         throw std::invalid_argument("--max-concurrency above 8 is for mixture-of-experts models such as "
                                     "Qwen3.6-35B-A3B; this model takes up to 8");
     }
+    // The BF16 attention planner and launch take at most eight lanes; the wide plain round's batches of
+    // 9-16 are admitted only by the quantised-cache attention paths.
+    if (wide) {
+        const auto is_bf16 = [](KvCacheStorage storage) { return storage == KvCacheStorage::BFloat16; };
+        if (options.kv_layers.empty() ? is_bf16(options.kv_cache)
+                                      : std::any_of(options.kv_layers.begin(), options.kv_layers.end(), is_bf16)) {
+            throw std::invalid_argument("--max-concurrency above 8 needs a quantised KV cache "
+                                        "(--kv-dtype int8, for example); the BF16 cache takes up to 8");
+        }
+    }
     if (spec.backend != SpeculativeBackend::Mtp) {
         if (mtp_batch_drafts_requested(spec)) {
             throw std::invalid_argument("--mtp-batch-drafts requires --spec mtp");
