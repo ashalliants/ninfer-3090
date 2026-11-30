@@ -145,6 +145,30 @@ python3 -m tools.convert \
 A named source whose path ends in `.gguf` opens as a GGUF file; the recipe validates its header,
 tensor set and Hadamard metadata before reading anything.
 
+The same recipe builds **Ternary Bonsai 2.5 27B** from PrismML's
+`Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf`. That file adds PrismML's MTP head as block 64
+(`qwen35.block_count` 65, `qwen35.nextn_predict_layers` 1): an unrotated full-attention layer whose
+projections and `nextn.eh_proj` are ggml Q4_0. With `mtp` in `--components` and no `--source mtp`,
+the recipe takes the MTP head from that block: it decodes Q4_0 exactly, undoes the same query/gate
+interleave and `1 + w` norms as the text layers, and stores the projections in the MTP head's usual
+`q8_g32_fp16` (Q4_0 also has one binary16 scale per 32 values, so the requantisation loses very
+little, and the full model verifies every draft anyway). Its GDN A/B controls are F32 rather than
+BF16; the recipe accepts them only when every value is BF16-exact. There is no DFlash2 adapter
+trained against 2.5, so the published artifact keeps Bonsai 2's (see its model card):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe bonsai2_27b_ternary \
+  --source ternary=/path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
+  --source dflash2=/path/to/Ternary-Bonsai-2-27B-DFlash2 \
+  --components text,vision,mtp,dflash2 \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --proposal \
+  --name bonsai2.5-27b \
+  --out models/bonsai2_5_27b.ninfer
+```
+
 ## Change part of a recipe
 
 Save the following as `my_recipe.py`:
