@@ -425,7 +425,7 @@ prefills fastest); the mixes are for when KV bytes are short. See
 Tesla V100-PCIE-32GB, 200 W limit, CUDA 12.9, 2026-11-30, the published artifact
 (`bonsai2_5_27b.ninfer`, 6.70 GiB of weights), `ninfer_bench --kv-dtype int8 -r 2 --warmup 1`
 (bench corpus, greedy). "Before" is master `ff334f836`. "After" is master with the ternary FP16
-cuBLAS prefill (#659) and the `dp4a` small-T decode (follow-up to #660). The card reached its power
+cuBLAS prefill (#659) and the `dp4a` small-T decode (#683). The card reached its power
 limit during the prefill runs, before and after alike; no run showed thermal slowdown.
 
 | | before (emulated int8 `mma`) | after |

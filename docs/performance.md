@@ -21,7 +21,7 @@
 
 Volta has no int8 tensor-core instructions, so every ternary (`T2_G128_FP16`) GEMM ran on emulated
 m16n8k32 s8 `mma`. Prefill now dequantises each ternary matrix to FP16 (exact) and runs cuBLAS
-(#659); decode, verify and draft widths run a native `dp4a` kernel (follow-up to #660). Both are
+(#659); decode, verify and draft widths run a native `dp4a` kernel (#683). Both are
 contributions from [jajmangold](https://github.com/jajmangold). Tesla V100-PCIE-32GB, 200 W, CUDA
 12.9, the published `bonsai2_5_27b.ninfer`, `ninfer_bench --kv-dtype int8 -r 2 --warmup 1`, no
 thermal slowdown:
