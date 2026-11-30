@@ -158,7 +158,7 @@ BF16; the recipe accepts them only when every value is BF16-exact.
 The published 2.5 artifact nevertheless takes Bonsai 2's MTP head and DFlash2 adapter (ProCreations'),
 like the Bonsai 2 artifact: on a Tesla V100 (`ninfer_bench -pg 2048,256 --spec mtp --draft-tokens 3`,
 INT8 KV, 2026-11-30) ProCreations' head drafts for 2.5 at 75% acceptance, 3.24 tokens per round
-and 85.9 tok/s, against 48%, 2.44 and 64.0 tok/s for PrismML's block-64 head (other NInfer ports of
+and 85.1 tok/s (the published artifact), against 48%, 2.44 and 64.0 tok/s for PrismML's block-64 head (other NInfer ports of
 the block-64 head report the same 0.49-0.51 acceptance). No DFlash2 adapter has been trained
 against 2.5. Drop `--source mtp` to build with PrismML's head instead:
 

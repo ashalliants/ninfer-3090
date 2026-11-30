@@ -104,9 +104,9 @@ slowdown in any run:
 
 Prefill of the same 2,048-token prompt: 326 tok/s. On this card MTP is the drafter to use.
 Prefill and plain decode are slow on Volta because the ternary GEMMs emulate int8 tensor-core
-instructions the card lacks; two open pull requests (#659, #660) measured 3.3x prefill
-(1,093 tok/s at 1,024 tokens) and 2.0x plain decode (69.2 tok/s) on this card, and these figures
-will be updated when they merge.
+instructions the card lacks. #659 (merged after these runs) moves ternary prefill to FP16
+cuBLAS, 3.3x (1,093 tok/s at 1,024 tokens on this card), and a follow-up to #660 puts decode on
+native `dp4a`, 2.0x plain decode; these figures will be replaced when that lands.
 
 ### Bonsai 2 on an RTX 3090 (previous artifact)
 
