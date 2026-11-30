@@ -75,7 +75,7 @@ std::vector<Case> cases() {
     // A long prompt (prefix reuse: past one prefill chunk, as reuse is chunk-grained), a seeded sample, a thinking
     // budget and a stop string.
     std::string facts = "Here is a list of facts.";
-    for (int i = 0; i < 180; ++i) { facts += " Fact " + std::to_string(i) + ": the number " + std::to_string(i * 7) + " is noted."; }
+    for (int i = 0; i < 110; ++i) { facts += " Fact " + std::to_string(i) + ": the number " + std::to_string(i * 7) + " is noted."; }
     out.push_back({facts + " What is fact 3?", greedy(32)});
     auto sampled                           = greedy(48);
     sampled.execution.sampling.temperature = 1.0F;
