@@ -96,6 +96,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_public_api_test
   ninfer_qwen3_5_frontend_test
   ninfer_qwen3_5_context_rows_test
+  ninfer_qwen3_5_prefill_state_cuts_test
   ninfer_qwen3_5_graft_loader_test
   ninfer_qwen3_5_lora_loader_test
   ninfer_qwen3_5_control_vector_test

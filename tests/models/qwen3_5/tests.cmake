@@ -391,6 +391,10 @@ ninfer_add_test(ninfer_qwen3_5_draft_window_policy_test
 ninfer_add_test(ninfer_qwen3_5_context_rows_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_rows.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
+# Host only: the columns a prefill chunk's GDN layers are cut at, with more than eight state-split
+# boundaries in one chunk (#656).
+ninfer_add_test(ninfer_qwen3_5_prefill_state_cuts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_state_cuts.cpp")
 # STANDALONE: the Python schema oracle drives this probe by executable path.
 ninfer_add_test(ninfer_qwen3_5_tool_constraints_test
   STANDALONE

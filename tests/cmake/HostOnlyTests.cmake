@@ -72,6 +72,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_qwen3_5_lossy_selection_test
   ninfer_qwen3_5_ngram_proposer_test
   ninfer_qwen3_5_overlay_staging_test
+  ninfer_qwen3_5_prefill_state_cuts_test
   ninfer_qwen3_5_text_positions_test
   ninfer_qwen4_exp_constrained_window_test
   ninfer_qwen4_exp_cpu_error_word_test
