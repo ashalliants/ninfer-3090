@@ -3,6 +3,7 @@
 #include "ninfer/ops/relative_bias_attention.h"
 
 #include "core/device.h"
+#include "ops/kernel/paged_kv_address.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -96,6 +97,12 @@ bool fp16_ring(DType dtype, const char* op) {
     return dtype == DType::FP16;
 }
 
+// Paged global KV (KvPages): the pool column of `position` through one sequence's table row.
+__device__ __forceinline__ int paged_column(const std::int32_t* table, std::int64_t position) {
+    const auto p = static_cast<std::int32_t>(position);
+    return paged_kv_physical_page(table, p) * kPagedKVPageSize + (p & kPagedKVPageMask);
+}
+
 __device__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffU, v, o); }
     return v;
@@ -120,6 +127,9 @@ struct HeadArgs {
     bool rotate[kHeadNormMaxJobs];     // the job's result is rotated by the normalized Hadamard-128 (queries of a lowbit ring)
     std::int64_t cache_start[kHeadNormMaxJobs], capacity[kHeadNormMaxJobs], cache_rows[kHeadNormMaxJobs];
     const std::int64_t* cache_offset[kHeadNormMaxJobs];
+    // Paged global KV (KvPages), or null: the job's cache is a pool, position p at column table[row][p / 64] * 64 + p % 64.
+    const std::int32_t* page_table[kHeadNormMaxJobs];
+    std::int32_t page_stride[kHeadNormMaxJobs], page_row[kHeadNormMaxJobs];
     int count, total;
     std::int64_t lowbit_heads; // KV heads of a lowbit ring
     // Batched decode (ColumnSequences), or null: column t's position, and its rings at + slots[t] * slot_stride bytes.
@@ -307,6 +317,8 @@ __device__ __forceinline__ void head_norm(const HeadArgs& a, int t, int g, int l
     bool rotate = a.rotate[0];
     std::int64_t cache_start = a.cache_start[0], capacity = a.capacity[0], cache_rows = a.cache_rows[0];
     const std::int64_t* cache_offset = a.cache_offset[0];
+    const std::int32_t* page_table = a.page_table[0];
+    std::int32_t page_stride = a.page_stride[0], page_row = a.page_row[0];
 #pragma unroll
     for (int i = 1; i < kHeadNormMaxJobs; ++i) {
         if (j == i) {
@@ -315,6 +327,7 @@ __device__ __forceinline__ void head_norm(const HeadArgs& a, int t, int g, int l
             begin = a.head_begin[i];
             cache = a.cache[i], fp16 = a.cache_fp16[i], quant = a.quant[i], lowbit = a.lowbit[i], rotate = a.rotate[i], cache_start = a.cache_start[i], capacity = a.capacity[i], cache_offset = a.cache_offset[i];
             cache_rows = a.cache_rows[i];
+            page_table = a.page_table[i], page_stride = a.page_stride[i], page_row = a.page_row[i];
         }
     }
     const int h = g - begin;
@@ -336,18 +349,26 @@ __device__ __forceinline__ void head_norm(const HeadArgs& a, int t, int g, int l
         for (int i = 0; i < 4; ++i) { v[lane + 32 * i] = y[i]; }
     }
     if (cache != nullptr) {
-        // relative_bias_sink_attention's append: slot (start + offset + t) mod capacity of a [rows, capacity] ring.
+        // relative_bias_sink_attention's append: slot (start + offset + t) mod capacity of a [rows, capacity] ring, or
+        // the position's pool column through the table (paged: columns pick their table row, the pool is not offset).
         // Each lane reads back the values it wrote.
         const std::int64_t position =
             a.col_pos != nullptr ? a.col_pos[t] : cache_start + (cache_offset != nullptr ? *cache_offset : 0) + t;
-        const std::int64_t at = (position % capacity) * cache_rows + static_cast<std::int64_t>(h) * head_dim;
-        if (a.col_slot != nullptr) { cache = static_cast<char*>(cache) + a.col_slot[t] * a.slot_stride; }
+        std::int64_t column;
+        if (page_table != nullptr) {
+            const std::int32_t table_row = a.col_slot != nullptr ? a.col_slot[t] : page_row;
+            column = paged_column(page_table + static_cast<std::int64_t>(table_row) * page_stride, position);
+        } else {
+            column = position % capacity;
+            if (a.col_slot != nullptr) { cache = static_cast<char*>(cache) + a.col_slot[t] * a.slot_stride; }
+        }
+        const std::int64_t at = column * cache_rows + static_cast<std::int64_t>(h) * head_dim;
         if (lowbit != 0) {
             float y[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) { y[i] = v[lane + 32 * i]; }
             // cache_rows: the row's bytes; kv heads = the job's rows / 128.
-            lowbit_store(static_cast<unsigned char*>(cache) + (position % capacity) * cache_rows, static_cast<int>(a.lowbit_heads), h, quant, y, lane);
+            lowbit_store(static_cast<unsigned char*>(cache) + column * cache_rows, static_cast<int>(a.lowbit_heads), h, quant, y, lane);
         } else if (fp16 && quant != 0) {
             float y[4];
 #pragma unroll
@@ -405,7 +426,32 @@ struct AttentionArgs {
     // Lowbit, beside the group kernel: the single-block kernel takes only the columns that do not split (the group
     // kernel the rest), so every column has the bits of its one-column call.
     bool short_only;
+    // Paged global KV (KvPages), or null: the caches are pool planes, key position p of a column in pool column
+    // pages[row * page_stride + p / 64] * 64 + p % 64, row = col_slot[t] with columns, else page_row. `capacity` is
+    // then the table's span (page_stride * 64: only column_splits reads it), and the caches are not offset by slots.
+    const std::int32_t* pages;
+    std::int32_t page_stride, page_row;
 };
+
+// Paged: column t's table row.
+__device__ __forceinline__ const std::int32_t* column_table(const AttentionArgs& a, int t) {
+    return a.pages + static_cast<std::int64_t>(a.col_slot != nullptr ? a.col_slot[t] : a.page_row) * a.page_stride;
+}
+
+// Pages a tile of kTile keys can touch (a tile need not start on a page).
+constexpr int kTilePages = kTile / kPagedKVPageSize + 1;
+
+// Paged: the pool columns of the pages under the tile's keys [base, base + n), page_cols[i] for the page holding
+// base / 64 * 64 + 64 i (times 64: its first column); key j then sits at page_cols[(base % 64 + j) / 64] + (base + j) % 64.
+// Reads after the barrier; the caller's barriers order the previous tile's reads before the writes.
+__device__ __forceinline__ void load_tile_pages(const std::int32_t* table, std::int64_t base, int n, int* page_cols) {
+    const int p0 = static_cast<int>(base >> kPagedKVPageShift), np = static_cast<int>((base + n - 1) >> kPagedKVPageShift) - p0 + 1;
+    for (int i = threadIdx.x; i < np; i += blockDim.x) { page_cols[i] = table[p0 + i] * kPagedKVPageSize; }
+    __syncthreads();
+}
+__device__ __forceinline__ int tile_column(const int* page_cols, int base_in_page, int j) {
+    return page_cols[(base_in_page + j) >> kPagedKVPageShift] + ((base_in_page + j) & kPagedKVPageMask);
+}
 
 // Whether column `pos` splits its keys: exactly when its one-column call would (it sees more than kSplitMinKeys).
 __device__ __forceinline__ bool column_splits(const AttentionArgs& a, std::int64_t pos) {
@@ -422,6 +468,10 @@ __device__ __forceinline__ std::int64_t column_position(const AttentionArgs& a, 
     } else {
         return a.start + (a.start_offset != nullptr ? *a.start_offset : 0) + t;
     }
+}
+// Column t's position, batched or not (the lowbit kernels take columns at run time).
+__device__ __forceinline__ std::int64_t any_column_position(const AttentionArgs& a, int t) {
+    return a.col_pos != nullptr ? a.col_pos[t] : column_position<false>(a, t);
 }
 
 // The block's maximum (kMax) or sum of v; every thread gets it. `scratch` holds kWarps floats.
@@ -451,7 +501,7 @@ __device__ __forceinline__ void store_out(__nv_bfloat16* p, float v) { *p = __fl
 template <typename Out, bool Columns>
 __device__ void combine_parts(const AttentionArgs& a, int t, int h, int splits) {
     if (threadIdx.x >= kHeadDim) { return; } // one thread a dimension
-    const std::int64_t pos = column_position<Columns>(a, t);
+    const std::int64_t pos = Columns ? column_position<true>(a, t) : any_column_position(a, t);
     const std::int64_t lo  = a.window > 0 ? (pos - a.window + 1 > 0 ? pos - a.window + 1 : 0) : 0;
     const int used = static_cast<int>((pos - lo) / kSplitKeys) + 1;
     const float* parts = a.split + (static_cast<std::int64_t>(t) * a.heads + h) * splits * (kHeadDim + 2);
@@ -494,10 +544,13 @@ __device__ void finish_split(const AttentionArgs& a, int t, int h, int used) {
 // its maximum, denominator and unnormalized sums to a.split (the sink counts in split 0); a split past the column's
 // keys does nothing. The last split block to finish combines the parts (finish_split). The keys of one split
 // are one tile, so a column of at most kSplitKeys keys folds them the same way either way.
-// Fp16: the rings hold FP16 values, widened to FP32 as they are read.
-template <typename Out, bool Fp16, bool Split, bool Columns>
+// Fp16: the rings hold FP16 values, widened to FP32 as they are read. Paged (FP16 only): the caches are a pool read
+// through the column's table row (KvPages); each key's address changes, nothing else (the same loads in the same order).
+template <typename Out, bool Fp16, bool Split, bool Columns, bool Paged = false>
 __global__ void __launch_bounds__(kThreads, 2) attention_kernel(AttentionArgs a) {
+    static_assert(!Paged || Fp16, "paged KV is FP16 (or lowbit)");
     __shared__ __align__(16) float q[kHeadDim]; // read as float4
+    __shared__ int page_cols[Paged ? kTilePages : 1]; // Paged: the tile's pages (load_tile_pages)
     __shared__ float r[kMaxRel];
     __shared__ float scores[kTile];
     __shared__ __align__(16) float chains[4][kHeadDim]; // the value fold's four chains per dimension
@@ -515,10 +568,12 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(AttentionArgs a)
     const void* k_ring = a.k;
     const void* v_ring = a.v;
     bool split = Split;
-    if constexpr (Columns) {
+    if constexpr (Columns && !Paged) {
         k_ring = static_cast<const char*>(a.k) + a.col_slot[t] * a.slot_stride;
         v_ring = static_cast<const char*>(a.v) + a.col_slot[t] * a.slot_stride;
     }
+    const std::int32_t* page_table = nullptr;
+    if constexpr (Paged) { page_table = column_table(a, t); }
     if (Split) { split = column_splits(a, pos); }
     const float inv_sqrt_d = rsqrtf(static_cast<float>(kHeadDim));
     const int z = Split ? static_cast<int>(blockIdx.z) : 0;
@@ -555,20 +610,41 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(AttentionArgs a)
     for (std::int64_t base = first; base <= last; base += kTile) {
         const int n = static_cast<int>(last - base + 1 < kTile ? last - base + 1 : kTile);
         // Key j of the tile sits in ring slot base_slot + i, less one capacity when it wraps (i < n <= capacity).
-        const std::int64_t base_slot = base % a.capacity;
+        // Paged: in pool column tile_column(page_cols, base_in_page, j) instead (the tile's pages staged first).
+        std::int64_t base_slot = 0;
+        int wrap = n, base_in_page = 0;
+        if constexpr (Paged) {
+            load_tile_pages(page_table, base, n, page_cols);
+            base_in_page = static_cast<int>(base & kPagedKVPageMask);
+        } else {
+            base_slot = base % a.capacity;
+            wrap = static_cast<int>(a.capacity - base_slot < n ? a.capacity - base_slot : n);
+        }
         const int base_slot32 = static_cast<int>(base_slot), pos_from_base = static_cast<int>(pos - base);
         // Values: warp w folds chain w % 4 (below). Key j of the tile sits at slot base_slot + j, less one capacity from
         // key `wrap` on. The chain's first batch is loaded before the scores, so its trip overlaps them.
-        const int wrap = static_cast<int>(a.capacity - base_slot < n ? a.capacity - base_slot : n);
         const Elem* before = v_lane + base_slot * row;
         const Elem* after  = v_lane + (base_slot - a.capacity) * row;
+        const auto value_at = [&](int j) { // key j's value words (Paged: through the tile's pages)
+            if constexpr (Paged) {
+                return v_lane + static_cast<std::int64_t>(tile_column(page_cols, base_in_page, j)) * row;
+            } else {
+                return (j < wrap ? before : after) + j * row;
+            }
+        };
         const int n4 = n & ~3, chain_keys = n4 / 4; // chain c: keys c, c + 4, ... below n4
         // Loads key chain + 4 * k of the chain for k = k0 .. k0 + kValueBatch - 1, unpredicated (past the chain's last key
         // it re-reads that key, which is not folded).
         const auto load_values = [&](int k0, ValueWord (&out)[kValueBatch]) {
             const int last_k = chain_keys - 1;
             const int j0 = chain_id + 4 * k0, j1 = chain_id + 4 * (k0 + kValueBatch - 1 < last_k ? k0 + kValueBatch - 1 : last_k);
-            if (j1 < wrap || j0 >= wrap) { // one side of the wrap: a pointer and a stride
+            if constexpr (Paged) { // per key through the staged pages
+#pragma unroll
+                for (int u = 0; u < kValueBatch; ++u) {
+                    const int j = chain_id + 4 * (k0 + u < last_k ? k0 + u : last_k);
+                    out[u] = __ldg(reinterpret_cast<const ValueWord*>(value_at(j)));
+                }
+            } else if (j1 < wrap || j0 >= wrap) { // one side of the wrap: a pointer and a stride
                 const Elem* p = (j0 < wrap ? before : after) + j0 * row;
                 const std::int64_t step = 4 * row;
 #pragma unroll
@@ -601,8 +677,13 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(AttentionArgs a)
             for (int u = 0; u < kScoreSteps; ++u) {
                 // 32-bit ring and table offsets (the host checks capacity * kv_width and extent * d_rel fit).
                 const int i = i00 + u * kKeysPerStep + lane / kKeyLanes;
-                int slot = base_slot32 + (i < n ? i : 0);
-                slot -= slot >= capacity32 ? capacity32 : 0;
+                int slot;
+                if constexpr (Paged) {
+                    slot = tile_column(page_cols, base_in_page, i < n ? i : 0);
+                } else {
+                    slot = base_slot32 + (i < n ? i : 0);
+                    slot -= slot >= capacity32 ? capacity32 : 0;
+                }
                 const KeyWord* key = reinterpret_cast<const KeyWord*>(k_lane + slot * row32);
 #pragma unroll
                 for (int m = 0; m < kKeyWords; ++m) { words[u][m] = __ldg(key + kKeyLanes * m); }
@@ -680,7 +761,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(AttentionArgs a)
             }
         }
         if (chain_id == 0) {
-            for (int j = n4; j < n; ++j) { fold(scores[j], __ldg(reinterpret_cast<const ValueWord*>((j < wrap ? before : after) + j * row))); }
+            for (int j = n4; j < n; ++j) { fold(scores[j], __ldg(reinterpret_cast<const ValueWord*>(value_at(j)))); }
         }
 #pragma unroll
         for (int e = 0; e < kLaneDims; ++e) { chains[chain_id][lane_dim + e] = chain[e]; }
@@ -710,12 +791,15 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(AttentionArgs a)
 // attention_kernel over lowbit rings (the rk4v4 coding, lowbit_store): the queries are rotated as the keys were. The
 // scores take 8 lanes a key as above, lane `sub` the 16 rotated dimensions 16 sub .. + 16 (8 code bytes, one load,
 // one scale); the value fold runs 8 chains, warp w the keys j = w mod 8 below n & ~7 (the rest in chain 0), each lane 4
-// dimensions (2 code bytes). Split and the store as attention_kernel. One column of the call at a time, no batching.
-// KB, VB: the key and value bits (4 or 8; lowbit_store's layouts).
-template <typename Out, bool Split, int KB, int VB>
+// dimensions (2 code bytes). Split and the store as attention_kernel. Batched columns (a.col_pos, at run time) as
+// attention_kernel's Columns: each column at its own position over its own rings (or table row), splitting exactly
+// where its one-column call would. KB, VB: the key and value bits (4 or 8; lowbit_store's layouts). Paged: the rings
+// are pool planes read through the column's table row, only the addresses change.
+template <typename Out, bool Split, int KB, int VB, bool Paged = false>
 __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(AttentionArgs a) {
     constexpr int kKeyCode = KB * kHeadDim / 8, kValueCode = VB * kHeadDim / 8; // code bytes per head
     __shared__ __align__(16) float q[kHeadDim];
+    __shared__ int page_cols[Paged ? kTilePages : 1];
     __shared__ float r[kMaxRel];
     __shared__ float scores[kTile];
     __shared__ __align__(16) float chains[kWarps][kHeadDim];
@@ -725,7 +809,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
     if (threadIdx.x < kHeadDim) { q[threadIdx.x] = a.q[t * a.qs + static_cast<std::int64_t>(h) * kHeadDim + threadIdx.x]; }
     if (threadIdx.x < a.d_rel) { r[threadIdx.x] = a.r[t * a.rs + static_cast<std::int64_t>(h) * a.d_rel + threadIdx.x]; }
     __syncthreads();
-    const std::int64_t pos = column_position<false>(a, t);
+    const std::int64_t pos = any_column_position(a, t);
     const std::int64_t lo  = a.window > 0 ? (pos - a.window + 1 > 0 ? pos - a.window + 1 : 0) : 0;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(kHeadDim));
     // A column splits only where its one-column call would; beside the group kernel this one takes only the others.
@@ -753,6 +837,12 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
     for (int e = 0; e < kRelPerLane; ++e) { rel_col[e] = sub + kKeyLanes * e < a.d_rel ? sub + kKeyLanes * e : a.d_rel - 1; }
     const auto* kb = static_cast<const unsigned char*>(a.k);
     const auto* vb = static_cast<const unsigned char*>(a.v);
+    const std::int32_t* page_table = nullptr;
+    if constexpr (Paged) {
+        page_table = column_table(a, t);
+    } else if (a.col_slot != nullptr) { // batched: the column's own rings
+        kb += a.col_slot[t] * a.slot_stride, vb += a.col_slot[t] * a.slot_stride;
+    }
     const int k_code = g * kKeyCode + 2 * KB * sub, k_scale = a.kv_heads * kKeyCode + g * 4 + (sub >> 2) * 2;
     const int v_code = g * kValueCode + (VB / 2) * lane;
     const int v_scale = a.kv_heads * kValueCode + (VB == 4 ? g * 8 + (lane >> 3) * 2 : g * 4 + (lane >> 4) * 2);
@@ -761,7 +851,23 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
     const int capacity32 = static_cast<int>(a.capacity);
     for (std::int64_t base = first; base <= last; base += kTile) {
         const int n = static_cast<int>(last - base + 1 < kTile ? last - base + 1 : kTile);
-        const int base_slot32 = static_cast<int>(base % a.capacity), pos_from_base = static_cast<int>(pos - base);
+        int base_slot32 = 0, base_in_page = 0;
+        if constexpr (Paged) {
+            load_tile_pages(page_table, base, n, page_cols);
+            base_in_page = static_cast<int>(base & kPagedKVPageMask);
+        } else {
+            base_slot32 = static_cast<int>(base % a.capacity);
+        }
+        const int pos_from_base = static_cast<int>(pos - base);
+        // Key j of the tile: its ring slot (base_slot + j less one capacity past the wrap), or its pool column.
+        const auto slot_of = [&](int j) {
+            if constexpr (Paged) {
+                return tile_column(page_cols, base_in_page, j);
+            } else {
+                int slot = base_slot32 + j;
+                return slot - (slot >= capacity32 ? capacity32 : 0);
+            }
+        };
         for (int i00 = warp * (32 / kKeyLanes); i00 < n; i00 += kKeysPerStep * kScoreSteps) {
             KeyWord words[kScoreSteps];
             float kscale[kScoreSteps];
@@ -769,8 +875,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
 #pragma unroll
             for (int u = 0; u < kScoreSteps; ++u) {
                 const int i = i00 + u * kKeysPerStep + lane / kKeyLanes;
-                int slot = base_slot32 + (i < n ? i : 0);
-                slot -= slot >= capacity32 ? capacity32 : 0;
+                const int slot = slot_of(i < n ? i : 0);
                 const unsigned char* row = kb + static_cast<std::int64_t>(slot) * a.k_row;
                 words[u]  = __ldg(reinterpret_cast<const KeyWord*>(row + k_code));
                 kscale[u] = __half2float(__ldg(reinterpret_cast<const __half*>(row + k_scale)));
@@ -829,11 +934,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
 #pragma unroll
             for (int e = 0; e < 4; ++e) { chain[e] = fmaf(w, VB == 4 ? s4_at(codes, e) : s8_at(codes, e), chain[e]); }
         };
-        const auto row_of = [&](int j) {
-            int slot = base_slot32 + j;
-            slot -= slot >= capacity32 ? capacity32 : 0;
-            return vb + static_cast<std::int64_t>(slot) * a.v_row;
-        };
+        const auto row_of = [&](int j) { return vb + static_cast<std::int64_t>(slot_of(j)) * a.v_row; };
         const int n8 = n & ~7, chain_keys = n8 / 8;
         for (int k0 = 0; k0 < chain_keys; k0 += 8) {
             ValueWord codes[8];
@@ -883,10 +984,12 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
 // dequantized once for the three. Scores as attention_lowbit_kernel (8 lanes a key, 16 rotated dimensions a lane), the
 // value fold 8 chains (warp w the keys j = w mod 8), parts in the split layout per head; the last of the column's
 // group blocks to finish (one counter per column and group, head g * kGroupHeads's) combines each head's parts.
+// Batched columns and Paged as attention_lowbit_kernel.
 constexpr int kGroupHeads = 3;
-template <typename Out, int KB, int VB>
+template <typename Out, int KB, int VB, bool Paged = false>
 __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(AttentionArgs a) {
     constexpr int G = kGroupHeads, kKeyCode = KB * kHeadDim / 8, kValueCode = VB * kHeadDim / 8;
+    __shared__ int page_cols[Paged ? kSplitKeys / kPagedKVPageSize + 1 : 1];
     __shared__ __align__(16) float q[G][kHeadDim];
     __shared__ float r[G][kMaxRel];
     __shared__ float scores[G][kSplitKeys];
@@ -903,7 +1006,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
         r[hh][c] = c < a.d_rel ? a.r[t * a.rs + static_cast<std::int64_t>(h0 + hh) * a.d_rel + c] : 0.0F;
     }
     __syncthreads();
-    const std::int64_t pos = column_position<false>(a, t);
+    const std::int64_t pos = any_column_position(a, t);
     if (!column_splits(a, pos)) { return; } // the single-block kernel's column (launched beside this one)
     const std::int64_t lo  = a.window > 0 ? (pos - a.window + 1 > 0 ? pos - a.window + 1 : 0) : 0;
     const std::int64_t first = lo + static_cast<std::int64_t>(z) * kSplitKeys;
@@ -925,13 +1028,29 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
     for (int e = 0; e < kRelPerLane; ++e) { rel_col[e] = sub + kKeyLanes * e < a.d_rel ? sub + kKeyLanes * e : a.d_rel - 1; }
     const auto* kb = static_cast<const unsigned char*>(a.k);
     const auto* vb = static_cast<const unsigned char*>(a.v);
+    int base_slot32 = 0, base_in_page = 0;
+    if constexpr (Paged) {
+        load_tile_pages(column_table(a, t), first, n, page_cols);
+        base_in_page = static_cast<int>(first & kPagedKVPageMask);
+    } else {
+        if (a.col_slot != nullptr) { kb += a.col_slot[t] * a.slot_stride, vb += a.col_slot[t] * a.slot_stride; }
+        base_slot32 = static_cast<int>(first % a.capacity);
+    }
     const int k_code = g * kKeyCode + 2 * KB * sub, k_scale = a.kv_heads * kKeyCode + g * 4 + (sub >> 2) * 2;
     const int v_code = g * kValueCode + (VB / 2) * lane;
     const int v_scale = a.kv_heads * kValueCode + (VB == 4 ? g * 8 + (lane >> 3) * 2 : g * 4 + (lane >> 4) * 2);
     using KeyWord = std::conditional_t<KB == 4, uint2, uint4>;
     using ValueWord = std::conditional_t<VB == 4, unsigned short, unsigned>;
-    const int capacity32 = static_cast<int>(a.capacity), base_slot32 = static_cast<int>(first % a.capacity);
+    const int capacity32 = static_cast<int>(a.capacity);
     const int pos_from_base = static_cast<int>(pos - first);
+    const auto slot_of = [&](int j) { // key j's ring slot or pool column
+        if constexpr (Paged) {
+            return tile_column(page_cols, base_in_page, j);
+        } else {
+            int slot = base_slot32 + j;
+            return slot - (slot >= capacity32 ? capacity32 : 0);
+        }
+    };
     constexpr int kSteps = 2;
     for (int i00 = warp * (32 / kKeyLanes); i00 < n; i00 += kKeysPerStep * kSteps) {
         KeyWord words[kSteps];
@@ -939,9 +1058,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
 #pragma unroll
         for (int u = 0; u < kSteps; ++u) {
             const int i = i00 + u * kKeysPerStep + lane / kKeyLanes;
-            int slot = base_slot32 + (i < n ? i : 0);
-            slot -= slot >= capacity32 ? capacity32 : 0;
-            const unsigned char* row = kb + static_cast<std::int64_t>(slot) * a.k_row;
+            const unsigned char* row = kb + static_cast<std::int64_t>(slot_of(i < n ? i : 0)) * a.k_row;
             words[u]  = __ldg(reinterpret_cast<const KeyWord*>(row + k_code));
             kscale[u] = __half2float(__ldg(reinterpret_cast<const __half*>(row + k_scale)));
             int dist = pos_from_base - i;
@@ -1007,11 +1124,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
         denom[hh] = (z == 0 ? expf(m0 - top) : 0.0F) + sum;
     }
     float chain[G][4] = {};
-    const auto row_of = [&](int j) {
-        int slot = base_slot32 + j;
-        slot -= slot >= capacity32 ? capacity32 : 0;
-        return vb + static_cast<std::int64_t>(slot) * a.v_row;
-    };
+    const auto row_of = [&](int j) { return vb + static_cast<std::int64_t>(slot_of(j)) * a.v_row; };
     for (int j0 = warp; j0 < n; j0 += 8 * kWarps) {
         ValueWord codes[8];
         float sc[8];
@@ -1116,7 +1229,8 @@ __global__ void __launch_bounds__(kTileThreads) attention_tiled_kernel(Attention
             const int j = i / kHeadDim, d = i % kHeadDim;
             float kv = 0.0F, vv = 0.0F;
             if (j < nk) {
-                const std::int64_t slot = (k0 + j) % a.capacity;
+                // Paged (a.pages, FP16): the key's pool column through the sequence's table row.
+                const std::int64_t slot = a.pages != nullptr ? paged_column(column_table(a, 0), k0 + j) : (k0 + j) % a.capacity;
                 const std::int64_t at = slot * a.kv_width + static_cast<std::int64_t>(g) * kHeadDim + d;
                 if constexpr (Fp16) {
                     kv = __half2float(static_cast<const __half*>(a.k)[at]), vv = __half2float(static_cast<const __half*>(a.v)[at]);
@@ -1302,7 +1416,7 @@ __global__ void __launch_bounds__(G * kFlashQueries * 2) attention_flash_kernel(
             uint4 v = make_uint4(0, 0, 0, 0);
             if constexpr (Lowbit) {
                 if (j < nk) {
-                    const std::int64_t slot = (k0 + j) % a.capacity;
+                    const std::int64_t slot = a.pages != nullptr ? paged_column(column_table(a, 0), k0 + j) : (k0 + j) % a.capacity;
                     const unsigned char* rowp = static_cast<const unsigned char*>(which == 0 ? a.k : a.v) + slot * (which == 0 ? a.k_row : a.v_row);
                     const int bits = which == 0 ? KB : VB, code = bits * kHeadDim / 8;
                     const int scale_at = a.kv_heads * code + (which == 0 || VB == 8 ? g * 4 + (c >> 6) * 2 : g * 8 + (c >> 5) * 2);
@@ -1331,7 +1445,8 @@ __global__ void __launch_bounds__(G * kFlashQueries * 2) attention_flash_kernel(
                     v = make_uint4(hv[0], hv[1], hv[2], hv[3]);
                 }
             } else if (j < nk) {
-                const std::int64_t at = ((k0 + j) % a.capacity) * a.kv_width + gofs + c;
+                const std::int64_t slot = a.pages != nullptr ? paged_column(column_table(a, 0), k0 + j) : (k0 + j) % a.capacity;
+                const std::int64_t at = slot * a.kv_width + gofs + c;
                 v = *reinterpret_cast<const uint4*>(static_cast<const __half*>(which == 0 ? a.k : a.v) + at);
             }
             *reinterpret_cast<uint4*>(which == 0 ? &Ks[j][c] : &Vs[j][c]) = v;
@@ -1454,13 +1569,42 @@ void launch_flash(const AttentionArgs& a, int cols, int kv_heads, cudaStream_t s
     attention_flash_kernel<Out, 3, Lowbit, KB, VB><<<dim3((cols + kFlashQueries - 1) / kFlashQueries, kv_heads), 3 * kFlashQueries * 2, kBytes, stream>>>(a, cols);
 }
 
+// f.template operator()<KB, VB>() for the key and value bits.
+template <typename F>
+void with_bits(int kb, int vb, F&& f) {
+    if (kb == 4 && vb == 4) { f.template operator()<4, 4>(); } else if (kb == 8 && vb == 8) { f.template operator()<8, 8>(); }
+    else if (kb == 8) { f.template operator()<8, 4>(); } else { f.template operator()<4, 8>(); }
+}
+
 template <bool Split>
 void launch_lowbit(const AttentionArgs& a, dim3 grid, bool bf16, int kb, int vb, cudaStream_t stream) {
-    const auto go = [&]<int KB, int VB>() {
-        if (bf16) { attention_lowbit_kernel<__nv_bfloat16, Split, KB, VB><<<grid, kThreads, 0, stream>>>(a); } else { attention_lowbit_kernel<float, Split, KB, VB><<<grid, kThreads, 0, stream>>>(a); }
+    const auto go = [&]<int KB, int VB, bool Paged>() {
+        if (bf16) { attention_lowbit_kernel<__nv_bfloat16, Split, KB, VB, Paged><<<grid, kThreads, 0, stream>>>(a); } else { attention_lowbit_kernel<float, Split, KB, VB, Paged><<<grid, kThreads, 0, stream>>>(a); }
     };
-    if (kb == 4 && vb == 4) { go.template operator()<4, 4>(); } else if (kb == 8 && vb == 8) { go.template operator()<8, 8>(); }
-    else if (kb == 8) { go.template operator()<8, 4>(); } else { go.template operator()<4, 8>(); }
+    with_bits(kb, vb, [&]<int KB, int VB>() {
+        if (a.pages != nullptr) { go.template operator()<KB, VB, true>(); } else { go.template operator()<KB, VB, false>(); }
+    });
+}
+
+void launch_lowbit_group(const AttentionArgs& a, dim3 grid, bool bf16, int kb, int vb, cudaStream_t stream) {
+    const auto go = [&]<int KB, int VB, bool Paged>() {
+        if (bf16) { attention_lowbit_group_kernel<__nv_bfloat16, KB, VB, Paged><<<grid, kThreads, 0, stream>>>(a); } else { attention_lowbit_group_kernel<float, KB, VB, Paged><<<grid, kThreads, 0, stream>>>(a); }
+    };
+    with_bits(kb, vb, [&]<int KB, int VB>() {
+        if (a.pages != nullptr) { go.template operator()<KB, VB, true>(); } else { go.template operator()<KB, VB, false>(); }
+    });
+}
+
+// attention_kernel<Out, Fp16, Split, Columns, Paged> (Paged only over FP16 caches).
+template <typename Out, bool Fp16, bool Split>
+void launch_attention(const AttentionArgs& a, dim3 grid, bool columns, cudaStream_t stream) {
+    if constexpr (Fp16) {
+        if (a.pages != nullptr) {
+            if (columns) { attention_kernel<Out, true, Split, true, true><<<grid, kThreads, 0, stream>>>(a); } else { attention_kernel<Out, true, Split, false, true><<<grid, kThreads, 0, stream>>>(a); }
+            return;
+        }
+    }
+    if (columns) { attention_kernel<Out, Fp16, Split, true><<<grid, kThreads, 0, stream>>>(a); } else { attention_kernel<Out, Fp16, Split, false><<<grid, kThreads, 0, stream>>>(a); }
 }
 
 } // namespace
@@ -1493,9 +1637,16 @@ void head_norms_fp32(std::span<const HeadNormJob> jobs, cudaStream_t stream, con
         if (job.append != nullptr) {
             const KvAppend& ap = *job.append;
             require(ap.cache != nullptr && ap.cache->data != nullptr && ap.cache->is_contiguous() &&
-                        (ap.cache->ne[0] == x.ne[0] || ap.cache->dtype == DType::U8) && ap.cache->ne[1] >= cols && ap.cache->ne[2] == 1 && ap.cache->ne[3] == 1 &&
-                        ap.start >= 0,
+                        (ap.cache->ne[0] == x.ne[0] || ap.cache->dtype == DType::U8) && (ap.pages != nullptr || ap.cache->ne[1] >= cols) &&
+                        ap.cache->ne[2] == 1 && ap.cache->ne[3] == 1 && ap.start >= 0,
                     op, "an append's cache must be contiguous FP32 or FP16 [rows, capacity >= T]");
+            if (ap.pages != nullptr) {
+                // Paged global KV: the cache is a pool, written through the table (the table's bound is the caller's).
+                require(ap.pages->tables != nullptr && ap.pages->table_stride > 0 && ap.pages->row >= 0 &&
+                            (ap.cache->dtype == DType::FP16 || ap.cache->dtype == DType::U8),
+                        op, "a paged append needs a table, table_stride > 0, a row >= 0 and an FP16 or lowbit pool");
+                a.page_table[j] = ap.pages->tables, a.page_stride[j] = ap.pages->table_stride, a.page_row[j] = ap.pages->row;
+            }
             a.cache[j]        = ap.cache->data;
             a.cache_start[j]  = ap.start;
             a.cache_offset[j] = ap.start_offset;
@@ -1505,10 +1656,10 @@ void head_norms_fp32(std::span<const HeadNormJob> jobs, cudaStream_t stream, con
                 const std::int64_t heads = x.ne[0] / 128;
                 const bool keys = ap.quant == kLowbitKeys4 || ap.quant == kLowbitKeys8, values = ap.quant == kLowbitValues4 || ap.quant == kLowbitValues8;
                 const int bits = ap.quant == kLowbitKeys4 || ap.quant == kLowbitValues4 ? 4 : 8;
-                require(head_dim == 128 && (keys ? !job.unit_rms : values && job.unit_rms) && columns == nullptr &&
+                require(head_dim == 128 && (keys ? !job.unit_rms : values && job.unit_rms) &&
                             ap.cache->ne[0] == heads * (keys ? lowbit_key_bytes(bits) : lowbit_value_bytes(bits)) &&
                             (j == 0 || a.lowbit_heads == 0 || a.lowbit_heads == heads),
-                        op, "a lowbit ring takes keys (clip) or values (unit rms) of heads of 128, its row bytes, no batched columns");
+                        op, "a lowbit ring takes keys (clip) or values (unit rms) of heads of 128 and its row bytes");
                 a.lowbit[j] = 1, a.quant[j] = ap.quant, a.lowbit_heads = heads;
                 a.cache_rows[j] = ap.cache->ne[0];
             } else {
@@ -1575,7 +1726,7 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
                                   const Tensor* k_new, const Tensor* v_new, const Tensor& table, Tensor& k_cache, Tensor& v_cache,
                                   std::int64_t start, const std::int64_t* start_offset, const Tensor* gate, Tensor& out,
                                   cudaStream_t stream, const Tensor* split_workspace, std::int32_t* split_counters, bool tiled,
-                                  const ColumnSequences* columns) {
+                                  const ColumnSequences* columns, const KvPages* pages) {
     const char* op = "relative_bias_sink_attention";
     require(s.head_dim == kHeadDim, op, "head_dim must be 128");
     require(s.d_rel > 0 && s.d_rel <= kMaxRel, op, "d_rel must be 1..32");
@@ -1603,63 +1754,76 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
     }
     require(table.dtype == DType::FP32 && table.is_contiguous() && table.ne[0] == s.d_rel && table.ne[1] > 0, op,
             "table must be contiguous FP32 [d_rel, E]");
+    require((split_workspace == nullptr) == (split_counters == nullptr), op, "split_workspace and split_counters come together");
+    const bool paged = pages != nullptr;
+    if (paged) {
+        // Paged global KV: pool planes read (and appended by head_norms_fp32) through the table. The table must map every
+        // position a column sees (the caller's bound); a.capacity becomes the table's span, which bounds the split grid.
+        require(pages->tables != nullptr && pages->table_stride > 0 && pages->row >= 0, op,
+                "pages need a table, table_stride > 0 and a row >= 0");
+        require(s.window == 0, op, "paged KV is global attention (window 0)");
+        require(k_new == nullptr && v_new == nullptr, op, "paged KV is appended by head_norms_fp32 (k_new and v_new null)");
+        require(k_cache.dtype == DType::FP16 || k_cache.dtype == DType::U8, op, "paged KV is FP16 or lowbit");
+        a.pages = pages->tables, a.page_stride = pages->table_stride, a.page_row = pages->row;
+    }
+    // The keys a column can see at most: the ring's capacity, or the table's span (paged).
+    const std::int64_t span = paged ? static_cast<std::int64_t>(pages->table_stride) * kPagedKVPageSize : k_cache.ne[1];
+    if (columns != nullptr) {
+        require(columns->positions != nullptr && columns->slots != nullptr && cols <= kSplitMaxColumns && k_new == nullptr && !tiled, op,
+                "columns need positions and slots, at most kSplitMaxColumns columns, pre-appended rings and no tiled route");
+        // Both rings move by slot_stride: the key loads and the value loads stay aligned (a pool does not move).
+        require(paged || columns->slot_stride % 16 == 0, op, "columns->slot_stride must be a multiple of 16 bytes (vector key and value loads)");
+        a.col_pos = columns->positions, a.col_slot = columns->slots, a.slot_stride = paged ? 0 : columns->slot_stride;
+    }
     if (k_cache.dtype == DType::U8 || v_cache.dtype == DType::U8) {
         // Lowbit rings (the rk4v4 coding, appended by head_norms_fp32; the queries rotated).
         const int kb = k_cache.ne[0] == s.kv_heads * lowbit_key_bytes(4) ? 4 : k_cache.ne[0] == s.kv_heads * lowbit_key_bytes(8) ? 8 : 0;
         const int vb = v_cache.ne[0] == s.kv_heads * lowbit_value_bytes(4) ? 4 : v_cache.ne[0] == s.kv_heads * lowbit_value_bytes(8) ? 8 : 0;
         require(k_cache.dtype == DType::U8 && v_cache.dtype == DType::U8 && k_cache.is_contiguous() && v_cache.is_contiguous() && kb != 0 &&
                     vb != 0 && k_cache.ne[1] == v_cache.ne[1] && k_cache.data != nullptr && v_cache.data != nullptr && k_new == nullptr &&
-                    v_new == nullptr && columns == nullptr && reinterpret_cast<std::uintptr_t>(k_cache.data) % 16 == 0 &&
+                    v_new == nullptr && reinterpret_cast<std::uintptr_t>(k_cache.data) % 16 == 0 &&
                     reinterpret_cast<std::uintptr_t>(v_cache.data) % 16 == 0,
-                op, "lowbit rings: U8 [kv_heads * lowbit_key_bytes | lowbit_value_bytes, capacity], pre-appended, aligned, not batched");
+                op, "lowbit rings: U8 [kv_heads * lowbit_key_bytes | lowbit_value_bytes, capacity], pre-appended, aligned");
         const std::int64_t capacity = k_cache.ne[1];
-        require(s.window > 0 ? capacity >= s.window - 1 + cols : capacity >= start + cols, op, "the KV ring cannot hold the visible keys");
+        require(paged || (s.window > 0 ? capacity >= s.window - 1 + cols : capacity >= start + cols), op, "the KV ring cannot hold the visible keys");
         require(capacity * k_cache.ne[0] <= std::numeric_limits<std::int32_t>::max() &&
+                    capacity * v_cache.ne[0] <= std::numeric_limits<std::int32_t>::max() &&
                     static_cast<std::int64_t>(table.ne[1]) * s.d_rel <= std::numeric_limits<std::int32_t>::max(),
                 op, "a lowbit ring and table must fit 32-bit offsets");
         a.q = static_cast<const float*>(q.data), a.r = static_cast<const float*>(r.data), a.sink = static_cast<const float*>(sink.data);
         a.table = static_cast<const float*>(table.data);
         a.k = k_cache.data, a.v = v_cache.data, a.out = out.data;
         a.heads = s.heads, a.group = s.heads / s.kv_heads, a.d_rel = s.d_rel, a.extent = table.ne[1], a.window = s.window;
-        a.start = start, a.start_offset = start_offset, a.capacity = capacity, a.kv_width = kv_width;
+        a.start = start, a.start_offset = start_offset, a.capacity = span, a.kv_width = kv_width;
         a.k_row = static_cast<int>(k_cache.ne[0]), a.v_row = static_cast<int>(v_cache.ne[0]), a.kv_heads = s.kv_heads;
-        std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(capacity, s.window) : capacity;
-        if (start_offset == nullptr) { keys = std::min<std::int64_t>(keys, start + cols); }
+        std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(span, s.window) : span;
+        if (start_offset == nullptr && columns == nullptr) { keys = std::min<std::int64_t>(keys, start + cols); }
         const int splits = static_cast<int>((keys + kSplitKeys - 1) / kSplitKeys);
-        require((split_workspace == nullptr) == (split_counters == nullptr), op, "split_workspace and split_counters come together");
         const bool bf16 = out.dtype == DType::BF16;
         if (split_workspace != nullptr && cols <= kSplitMaxColumns && keys > kSplitMinKeys) {
             require(split_workspace->dtype == DType::FP32 && split_workspace->is_contiguous() &&
-                        split_workspace->bytes() >= relative_bias_attention_split_bytes(s, cols, capacity),
+                        split_workspace->bytes() >= relative_bias_attention_split_bytes(s, cols, span),
                     op, "split_workspace must be contiguous FP32 of relative_bias_attention_split_bytes");
             a.split = static_cast<float*>(split_workspace->data), a.counters = split_counters;
             static const bool per_head = std::getenv("NINFER_LOWBIT_PER_HEAD") != nullptr; // the per-head kernel, for comparison
             if (a.group == kGroupHeads && !per_head) {
-                const dim3 parts(cols, s.kv_heads, splits);
-                const auto go = [&]<int KB, int VB>() {
-                    if (bf16) { attention_lowbit_group_kernel<__nv_bfloat16, KB, VB><<<parts, kThreads, 0, stream>>>(a); } else { attention_lowbit_group_kernel<float, KB, VB><<<parts, kThreads, 0, stream>>>(a); }
-                };
-                if (kb == 4 && vb == 4) { go.template operator()<4, 4>(); } else if (kb == 8 && vb == 8) { go.template operator()<8, 8>(); }
-                else if (kb == 8) { go.template operator()<8, 4>(); } else { go.template operator()<4, 8>(); }
-                // The columns that see at most kSplitMinKeys keys (any, when the start is on the device) run the
+                launch_lowbit_group(a, dim3(cols, s.kv_heads, splits), bf16, kb, vb, stream);
+                // The columns that see at most kSplitMinKeys keys (any, when the positions are on the device) run the
                 // single block, as their one-column calls do.
-                if (start_offset != nullptr || start < kSplitMinKeys) {
+                if (start_offset != nullptr || columns != nullptr || start < kSplitMinKeys) {
                     check_launch(op);
                     AttentionArgs single = a;
                     single.short_only = true;
                     launch_lowbit<false>(single, dim3(cols, s.heads), bf16, kb, vb, stream);
                 }
             } else {
-                const dim3 parts(cols, s.heads, splits);
-                launch_lowbit<true>(a, parts, bf16, kb, vb, stream);
+                launch_lowbit<true>(a, dim3(cols, s.heads, splits), bf16, kb, vb, stream);
             }
         } else if (tiled && cols > kSplitMaxColumns) {
             require(a.group == 3 && s.d_rel <= 16, op, "the lowbit tensor-core route takes groups of 3 and d_rel <= 16");
-            const auto flash = [&]<int KB, int VB>() {
+            with_bits(kb, vb, [&]<int KB, int VB>() {
                 if (bf16) { launch_flash<__nv_bfloat16, true, KB, VB>(a, cols, s.kv_heads, stream); } else { launch_flash<float, true, KB, VB>(a, cols, s.kv_heads, stream); }
-            };
-            if (kb == 4 && vb == 4) { flash.template operator()<4, 4>(); } else if (kb == 8 && vb == 8) { flash.template operator()<8, 8>(); }
-            else if (kb == 8) { flash.template operator()<8, 4>(); } else { flash.template operator()<4, 8>(); }
+            });
         } else {
             launch_lowbit<false>(a, dim3(cols, s.heads), bf16, kb, vb, stream);
         }
@@ -1678,17 +1842,10 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
     // reads them one at a time.
     const bool v_aligned = reinterpret_cast<std::uintptr_t>(v_cache.data) % 16 == 0;
     const std::int64_t capacity = k_cache.ne[1];
-    require(s.window > 0 ? capacity >= s.window - 1 + cols : capacity >= start + cols, op, "the KV ring cannot hold the visible keys");
+    require(paged || (s.window > 0 ? capacity >= s.window - 1 + cols : capacity >= start + cols), op, "the KV ring cannot hold the visible keys");
     require((k_new == nullptr) == (v_new == nullptr), op, "k_new and v_new come together");
-    if (columns != nullptr) {
-        require(columns->positions != nullptr && columns->slots != nullptr && cols <= kSplitMaxColumns && k_new == nullptr && !tiled, op,
-                "columns need positions and slots, at most kSplitMaxColumns columns, pre-appended rings and no tiled route");
-        // Both rings move by slot_stride: the key loads (float4 or uint2) and the value loads stay aligned.
-        require(columns->slot_stride % 16 == 0, op, "columns->slot_stride must be a multiple of 16 bytes (vector key and value loads)");
-        a.col_pos = columns->positions, a.col_slot = columns->slots, a.slot_stride = columns->slot_stride;
-    }
-    // attention_kernel (every route but the wide tiled one): 32-bit ring and table offsets, and kLaneDims values a lane
-    // in one load. Checked before the append, so a refused call leaves the caches as they were.
+    // attention_kernel (every route but the wide tiled one): 32-bit ring (pool) and table offsets, and kLaneDims values
+    // a lane in one load. Checked before the append, so a refused call leaves the caches as they were.
     if (!(tiled && cols > kSplitMaxColumns)) {
         const std::size_t word = (fp16 ? 2 : 4) * kLaneDims;
         require(capacity * kv_width <= std::numeric_limits<std::int32_t>::max() &&
@@ -1718,44 +1875,39 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
     a.window = s.window;
     a.start = start;
     a.start_offset = start_offset;
-    a.capacity = capacity;
+    a.capacity = span;
     a.kv_width = kv_width;
     const dim3 grid(cols, s.heads);
     // A few columns over a long ring split their keys across blocks. The grid covers the most keys a column of this
-    // call can see: with a host start, its last column's (at most start + T); with a device start, the ring's.
-    std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(capacity, s.window) : capacity;
+    // call can see: with a host start, its last column's (at most start + T); with a device start, the ring's (the
+    // table's span, paged).
+    std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(span, s.window) : span;
     if (start_offset == nullptr && columns == nullptr) { keys = std::min<std::int64_t>(keys, start + cols); }
     const int splits = static_cast<int>((keys + kSplitKeys - 1) / kSplitKeys);
-    require((split_workspace == nullptr) == (split_counters == nullptr), op, "split_workspace and split_counters come together");
+    const bool bf16 = out.dtype == DType::BF16, batched = columns != nullptr;
+    const auto attend = [&]<bool Split>(dim3 g) {
+        if (bf16) {
+            if (fp16) { launch_attention<__nv_bfloat16, true, Split>(a, g, batched, stream); } else { launch_attention<__nv_bfloat16, false, Split>(a, g, batched, stream); }
+        } else {
+            if (fp16) { launch_attention<float, true, Split>(a, g, batched, stream); } else { launch_attention<float, false, Split>(a, g, batched, stream); }
+        }
+    };
     if (split_workspace != nullptr && cols <= kSplitMaxColumns && keys > kSplitMinKeys) {
         require(split_workspace->dtype == DType::FP32 && split_workspace->is_contiguous() &&
-                    split_workspace->bytes() >= relative_bias_attention_split_bytes(s, cols, capacity),
+                    split_workspace->bytes() >= relative_bias_attention_split_bytes(s, cols, span),
                 op, "split_workspace must be contiguous FP32 of relative_bias_attention_split_bytes");
         a.split    = static_cast<float*>(split_workspace->data);
         a.counters = split_counters;
-        const dim3 parts(cols, s.heads, splits);
-        if (out.dtype == DType::BF16) {
-            if (fp16) {
-                if (columns != nullptr) { attention_kernel<__nv_bfloat16, true, true, true><<<parts, kThreads, 0, stream>>>(a); } else { attention_kernel<__nv_bfloat16, true, true, false><<<parts, kThreads, 0, stream>>>(a); }
-            } else {
-                if (columns != nullptr) { attention_kernel<__nv_bfloat16, false, true, true><<<parts, kThreads, 0, stream>>>(a); } else { attention_kernel<__nv_bfloat16, false, true, false><<<parts, kThreads, 0, stream>>>(a); }
-            }
-        } else {
-            if (fp16) {
-                if (columns != nullptr) { attention_kernel<float, true, true, true><<<parts, kThreads, 0, stream>>>(a); } else { attention_kernel<float, true, true, false><<<parts, kThreads, 0, stream>>>(a); }
-            } else {
-                if (columns != nullptr) { attention_kernel<float, false, true, true><<<parts, kThreads, 0, stream>>>(a); } else { attention_kernel<float, false, true, false><<<parts, kThreads, 0, stream>>>(a); }
-            }
-        }
+        attend.template operator()<true>(dim3(cols, s.heads, splits));
     } else if (tiled && cols > kSplitMaxColumns && fp16 && v_aligned && a.group == 3 && s.d_rel <= 16) {
-        if (out.dtype == DType::BF16) {
+        if (bf16) {
             launch_flash<__nv_bfloat16>(a, cols, s.kv_heads, stream);
         } else {
             launch_flash<float>(a, cols, s.kv_heads, stream);
         }
     } else if (tiled && cols > kSplitMaxColumns) {
         const dim3 tiles((cols + kTileQueries - 1) / kTileQueries, s.heads);
-        if (out.dtype == DType::BF16) {
+        if (bf16) {
             if (fp16) {
                 attention_tiled_kernel<__nv_bfloat16, true><<<tiles, kTileThreads, 0, stream>>>(a, cols);
             } else {
@@ -1766,18 +1918,8 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
         } else {
             attention_tiled_kernel<float, false><<<tiles, kTileThreads, 0, stream>>>(a, cols);
         }
-    } else if (out.dtype == DType::BF16) {
-        if (fp16) {
-            if (columns != nullptr) { attention_kernel<__nv_bfloat16, true, false, true><<<grid, kThreads, 0, stream>>>(a); } else { attention_kernel<__nv_bfloat16, true, false, false><<<grid, kThreads, 0, stream>>>(a); }
-        } else {
-            if (columns != nullptr) { attention_kernel<__nv_bfloat16, false, false, true><<<grid, kThreads, 0, stream>>>(a); } else { attention_kernel<__nv_bfloat16, false, false, false><<<grid, kThreads, 0, stream>>>(a); }
-        }
     } else {
-        if (fp16) {
-            if (columns != nullptr) { attention_kernel<float, true, false, true><<<grid, kThreads, 0, stream>>>(a); } else { attention_kernel<float, true, false, false><<<grid, kThreads, 0, stream>>>(a); }
-        } else {
-            if (columns != nullptr) { attention_kernel<float, false, false, true><<<grid, kThreads, 0, stream>>>(a); } else { attention_kernel<float, false, false, false><<<grid, kThreads, 0, stream>>>(a); }
-        }
+        attend.template operator()<false>(grid);
     }
     check_launch(op);
 }
