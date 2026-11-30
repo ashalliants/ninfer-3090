@@ -151,6 +151,9 @@ These are the model defaults it sets:
 | `NINFER_SM70_VERIFY_ATTN_HMMA=0` | 27B | Runs the INT8-KV small-T attention on the CUDA-core kernels (two-token launches for a verify) instead of the default FP16 tensor-core kernel: an MTP3 round at 172K tokens takes 110 ms instead of 52, at 43K 50 instead of 36 |
 | `NINFER_SM70_Q6_STREAM_WIDE=0` | 27B, DFlash2 | Runs the Q6 output head of a verify wider than eight columns (DFlash2 at two requests, or `--draft-tokens` 8-15) on the emulated `mma.sync` kernel instead of the default int8-activation `dp4a` passes of eight: 9.9 instead of 2.6 ms per 16-column round |
 | `NINFER_SM70_Q8_PREFILL_CUBLAS=0` | 35B-A3B | Prefills the Q8 mixer projections (GDN and attention input projections, both 2,048 x 4,096 output projections) on their emulated `mma.sync` kernels instead of the default cuBLAS FP16 route: 1,160 instead of 2,411 tok/s at 4.2K tokens |
+| `NINFER_SM70_T2_PREFILL_CUBLAS=0` | Ternary Bonsai | Prefills the ternary projections on the emulated int8 `mma` kernels instead of the default FP16 cuBLAS route: 325 instead of 1,095 tok/s at 1,024 tokens |
+| `NINFER_SM70_T2_DP4A=0` | Ternary Bonsai | Runs ternary decode, verify and draft widths on the emulated int8 `mma` kernel instead of native `dp4a`: about 34 instead of 68 tok/s plain decode |
+| `NINFER_SM70_T2_DP4A_ROWS=1\|2\|4\|8` | Ternary Bonsai | Rows per warp of the `dp4a` kernel (default 4); any other value is an error |
 | `NINFER_SM70_FLASH_PACKED_KV=0` | 27B, 35B-A3B | Runs prompt attention (17 or more columns, one sequence) over an `rk8v4` or `rk4v4` cache on the emulated FA2 prompt kernel instead of the default FP16 flash route that `int8` KV takes: 35B-A3B 1,098 instead of 3,117 tok/s at 40.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0` | 35B-A3B | Prefills the shared expert (Q8 gate/up and down) on its emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 2,402 instead of 2,836 tok/s at 4.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_HMMA=0` | 35B-A3B | Prefills the routed experts (Q4 gate/up, Q5/Q6 down) on the emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 765 instead of 1,160 tok/s at 4.2K tokens |
@@ -419,25 +422,32 @@ prefills fastest); the mixes are for when KV bytes are short. See
 
 ### Ternary Bonsai 2.5 27B
 
-Measured on an NVIDIA CMP 100-210 (V100 silicon: 68 SMs, 16 GB HBM2, 120 W power cap, 1,380 MHz
-max SM clock), not on the Tesla V100-PCIE-32GB the other sections use; driver 580.178.04, CUDA
-12.8. Model: Ternary Bonsai 2.5 27B (Hadamard-rotated Qwen3.8-27B, `T2_G128_FP16`, 6.70 GiB of
-weights), `ninfer-serve <model> --max-context 131072 --fit-context 1024 --kv-dtype int8
---max-concurrency 2`, OpenAI streaming requests, cold prompts (unique prefix), prompt from the
-repository's documentation, 128 output tokens, one run each. Throttle reasons were not sampled
-during these runs.
+Tesla V100-PCIE-32GB, 200 W limit, CUDA 12.9, 2026-11-30, the published artifact
+(`bonsai2_5_27b.ninfer`, 6.70 GiB of weights), `ninfer_bench --kv-dtype int8 -r 2 --warmup 1`
+(bench corpus, greedy). "Before" is master `ff334f836`. "After" is master with the ternary FP16
+cuBLAS prefill (#659) and the `dp4a` small-T decode (#683). The card reached its power
+limit during the prefill runs, before and after alike; no run showed thermal slowdown.
 
-| | before (emulated `mma`) | after |
+| | before (emulated int8 `mma`) | after |
 |---|---:|---:|
-| Prefill, 2K-token prompt | 216 tok/s | **626 tok/s** |
-| Prefill, 8K | 213 tok/s | **576 tok/s** (613 at `--prefill-chunk 2048`, 632 at 4096) |
-| Prefill, 36.5K | | **500 tok/s** |
+| Prefill, 1,024 / 4,096 / 16,384 tokens | 325 / 321 / 311 tok/s | **1,095 / 1,068 / 979 tok/s** |
+| Decode, plain (`-pg 2048,256`) | 34.0 tok/s | **67.6 tok/s** |
+| Decode, MTP 3 drafts (`-pg 2048,256`) | 85.1 tok/s | **112.8 tok/s** (78% accepted, 3.32 per round) |
 
-The capacity line is unchanged (`KV 131,072 tokens, int8, explicit | pages 2,048/4,096 | runtime
-5.64 GiB | free 3.15 GiB`). `NINFER_SM70_T2_PREFILL_CUBLAS=0` restores the previous route (same binary);
-design and quality in [the Volta port notes](maintainer/volta-port.md). The "after" column was
-measured with the small-T decode change (`perf(sm70): ternary small-T decode on dp4a`) also in the
-binary; it does not take prefill calls of 129+ tokens.
+Volta has no int8 tensor-core instructions, so the ternary kernels' m16n8k32 s8 `mma` was emulated.
+Prefill now dequantises each ternary matrix to FP16 (exact) and runs cuBLAS
+(`NINFER_SM70_T2_PREFILL_CUBLAS=0` restores the old route); decode, verify and draft widths run a
+native `dp4a` kernel (`NINFER_SM70_T2_DP4A=0` restores the emulated one). Quality: the FP16 route's
+prefill-scored perplexity moves by +0.03%; `dp4a` decode against the emulated kernel gives mean KLD
+7.3e-4 and the same top-1 token 98.8% of the time (8 chunks of 512 wikitext tokens, INT8 KV), and
+verify (3 tokens) matches decode exactly. Design and details are in
+[the Volta port notes](maintainer/volta-port.md).
+
+The contributor's own figures, on an NVIDIA CMP 100-210 (V100 silicon, 68 SMs, 120 W cap, CUDA 12.8,
+`ninfer-serve --fit-context 1024 --kv-dtype int8 --max-concurrency 2`, cold prompts, 128-token
+answers, one run each, throttle reasons not sampled): prefill 216 -> 626 tok/s at 2K and
+213 -> 576 at 8K (500 at 36.5K); decode one stream 23.2 -> 59.1 tok/s at 2K and 22.2 -> 54.7 at 8K
+(41.2 at 36.5K); two streams 39.6 -> 68.3 tok/s aggregate.
 
 ### Qwen3.8-27B, NVIDIA's NVFP4 QAD checkpoint
 

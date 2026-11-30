@@ -3,6 +3,7 @@
 // the eight-warp CTA that does not fit Volta's shared memory. Pure host: no device work.
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q4/q4_launch.h"
+#include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_dispatch.h"
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_i8_fa2_plan.h"
@@ -58,6 +59,10 @@ int main() {
     // Ternary under the registered integer-route policy (AllowPrefillCublas): from the cuBLAS
     // gate up the FP16 cuBLAS route (exact ternary materialisation), not the emulated s8 mma.
     expect(cublas_prefill_admits_t2(), "t2 prefill -> FP16 cuBLAS route");
+    // Ternary under the registered integer-route policy (AllowPrefillCublas): the small-T band
+    // (decode, verify, draft widths) on dp4a, not the emulated s8 mma.
+    expect(t2_a8_admits(ninfer::ops::LinearPolicy::AllowPrefillCublas), "t2 decode -> integer route");
+    expect(t2_a8_small_t_dp4a(), "t2 small-T band -> dp4a");
 #endif
 
     // FA2 INT8 prompt plan. Eight warps need 100,352 B (INT8 values) or 84,992 B (packed values).

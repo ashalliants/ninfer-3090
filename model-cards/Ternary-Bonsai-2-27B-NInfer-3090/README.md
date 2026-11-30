@@ -58,7 +58,8 @@ which older `download-model` scripts pin.
   from Bonsai 2 and nobody has trained a DFlash2 adapter against it. Prism ML ships its own MTP head
   inside the 2.5 GGUF, and this fork's converter can use it (`docs/weight-conversion.md`), but on a
   Tesla V100 ProCreations' head drafts far better for 2.5: 75% acceptance and 3.24 tokens per round
-  against 48% and 2.44, so 85.1 against 64.0 tok/s with 3 drafts. The adapter's
+  against 48% and 2.44, so 85.1 against 64.0 tok/s with 3 drafts (both measured before the `dp4a`
+  decode change). The adapter's
   feature, output and MLP projections are stored as Q4: against a 2.125-bit target the drafter is a
   large share of every draft step's bytes. On four prompts this decoded 4.5% faster than a Q8
   adapter, with acceptance length 3.97 against 4.00.
@@ -92,21 +93,22 @@ object, its sources, format and method).
 
 ### Bonsai 2.5 on a Tesla V100
 
-One Tesla V100-PCIE-32GB (sm_70, 200 W limit), Linux, CUDA 12.9, master `ff334f836`, 2026-11-30,
-`ninfer_bench -pg 2048,256 -r 2 --warmup 1 --kv-dtype int8` (bench corpus, greedy). No thermal
-slowdown in any run:
+One Tesla V100-PCIE-32GB (sm_70, 200 W limit), Linux, CUDA 12.9, 2026-11-30,
+`ninfer_bench --kv-dtype int8 -r 2 --warmup 1` (bench corpus, greedy). "Now" is a build with the
+`sm_70` ternary prefill on FP16 cuBLAS (#659) and decode on native `dp4a` (#683), both from
+[jajmangold](https://github.com/jajmangold); "before" is master `ff334f836`. The card reached its
+power limit during prefill; no run showed thermal slowdown:
 
-| Mode | Decode tok/s | Acceptance | Tokens per round |
-|---|---:|---:|---:|
-| Plain | 34.0 | | |
-| MTP, 3 drafts | **85.1** | 75% | 3.24 |
-| DFlash2, 7 drafts | 56.0 | 22% | 2.50 |
+| | Now | Before |
+|---|---:|---:|
+| Prefill, 1,024 / 4,096 / 16,384 tokens | **1,095 / 1,068 / 979 tok/s** | 325 / 321 / 311 |
+| Decode, MTP 3 drafts (`-pg 2048,256`) | **112.8 tok/s** (78% accepted, 3.32 per round) | 85.1 (75%, 3.24) |
+| Decode, plain | 67.6 tok/s | 34.0 |
+| Decode, DFlash2 7 drafts | NOT RUN | 56.0 (22%, 2.50) |
 
-Prefill of the same 2,048-token prompt: 326 tok/s. On this card MTP is the drafter to use.
-Prefill and plain decode are slow on Volta because the ternary GEMMs emulate int8 tensor-core
-instructions the card lacks. #659 (merged after these runs) moves ternary prefill to FP16
-cuBLAS, 3.3x (1,093 tok/s at 1,024 tokens on this card), and a follow-up to #660 puts decode on
-native `dp4a`, 2.0x plain decode; these figures will be replaced when that lands.
+On this card MTP is the drafter to use. Volta has no int8 tensor-core instructions, so these
+ternary GEMMs used to emulate them; prefill now dequantises each ternary matrix to FP16 exactly and
+runs cuBLAS, and decode runs a native `dp4a` kernel.
 
 ### Bonsai 2 on an RTX 3090 (previous artifact)
 
