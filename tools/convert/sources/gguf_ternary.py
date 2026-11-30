@@ -29,6 +29,7 @@ DEFAULT_ALIGNMENT = 32
 
 TYPE_F32 = 0
 TYPE_F16 = 1
+TYPE_Q4_0 = 2
 TYPE_BF16 = 30
 TYPE_PQ2_0 = 142
 TYPE_PTQ1_0 = 143
@@ -36,6 +37,7 @@ TYPE_PTQ1_0 = 143
 TYPE_NAMES = {
     TYPE_F32: "F32",
     TYPE_F16: "F16",
+    TYPE_Q4_0: "Q4_0",
     TYPE_BF16: "BF16",
     TYPE_PQ2_0: "PQ2_0",
     TYPE_PTQ1_0: "PTQ1_0",
@@ -46,6 +48,7 @@ TYPE_IDS = {name: type_id for type_id, name in TYPE_NAMES.items()}
 BLOCK_GEOMETRY = {
     TYPE_F32: (1, 4),
     TYPE_F16: (1, 2),
+    TYPE_Q4_0: (32, 18),
     TYPE_BF16: (1, 2),
     TYPE_PQ2_0: (128, 34),
     TYPE_PTQ1_0: (128, 28),
@@ -264,6 +267,20 @@ class GGUFFile:
             np.frombuffer(self.tensor_bytes(name), dtype="<u2").reshape(info.shape)
         )
 
+    def read_q4_0(self, name: str, row_begin: int = 0, row_end: int | None = None) -> np.ndarray:
+        """Decode rows ``[row_begin, row_end)`` of a Q4_0 matrix to float32, exactly."""
+
+        info = self.info(name)
+        if info.type_id != TYPE_Q4_0:
+            raise ValueError(f"{name}: expected Q4_0, got {info.type_name}")
+        rows, columns = info.shape
+        end = rows if row_end is None else row_end
+        if not 0 <= row_begin <= end <= rows:
+            raise ValueError(f"{name}: row range [{row_begin},{end}) is outside {rows}")
+        row_bytes = self._row_bytes(info)
+        raw = self.tensor_bytes(name, row_begin * row_bytes, end * row_bytes)
+        return decode_q4_0(np.asarray(raw).reshape(end - row_begin, columns // 32, 18))
+
     def read_ternary(
         self, name: str, row_begin: int = 0, row_end: int | None = None
     ) -> TernaryBlocks:
@@ -282,6 +299,31 @@ class GGUFFile:
         if info.type_id == TYPE_PQ2_0:
             return decode_pq2_0(blocks)
         return decode_ptq1_0(blocks)
+
+
+def decode_q4_0(blocks: np.ndarray) -> np.ndarray:
+    """Decode ``[rows, groups, 18]`` ggml Q4_0 blocks (binary16 ``d``, then 16 bytes whose low
+    nibbles hold elements 0-15 and high nibbles 16-31; value ``d * (q - 8)``) to float32
+    ``[rows, groups * 32]``, exactly."""
+
+    if blocks.ndim != 3 or blocks.shape[-1] != 18:
+        raise ValueError(f"Q4_0 blocks must be [rows, groups, 18], got {blocks.shape}")
+    blocks = np.ascontiguousarray(blocks, dtype=np.uint8)
+    rows, groups = blocks.shape[:2]
+    scales = blocks[:, :, :2].copy().view("<f2").reshape(rows, groups, 1).astype(np.float32)
+    packed = blocks[:, :, 2:]
+    codes = np.concatenate([packed & 0x0F, packed >> 4], axis=-1).astype(np.int8) - 8
+    return (codes.astype(np.float32) * scales).reshape(rows, groups * 32)
+
+
+def encode_q4_0(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Inverse of ``decode_q4_0`` for tests: ``codes`` int in [-8, 7] as ``[rows, groups, 32]``,
+    ``scales`` binary16 ``[rows, groups]``."""
+
+    q = (codes.astype(np.int16) + 8).astype(np.uint8)
+    packed = (q[:, :, :16] | (q[:, :, 16:] << 4)).astype(np.uint8)
+    head = np.ascontiguousarray(scales.astype("<f2")).view(np.uint8).reshape(*scales.shape, 2)
+    return np.concatenate([head, packed], axis=-1)
 
 
 def decode_pq2_0(blocks: np.ndarray) -> TernaryBlocks:
@@ -504,12 +546,15 @@ __all__ = [
     "TYPE_NAMES",
     "TYPE_PQ2_0",
     "TYPE_PTQ1_0",
+    "TYPE_Q4_0",
     "TensorInfo",
     "TernaryBlocks",
     "align_up",
     "decode_pq2_0",
     "decode_ptq1_0",
+    "decode_q4_0",
     "encode_pq2_0",
     "encode_ptq1_0",
+    "encode_q4_0",
     "write_gguf",
 ]

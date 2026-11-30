@@ -1399,6 +1399,7 @@ The endpoint supports:
   `chat_template_kwargs`;
 - the `graft` extension selecting a [prompt graft](#prompt-grafts);
 - the `thinking_budget` extension, a positive per-request [thinking cap](#openai-chat-completions);
+- the `append_system_prompt` extension: [text added to the system prompt](#appending-to-the-system-prompt);
 - Assistant `reasoning_content` and `reasoning` history aliases.
 
 Options whose observable behavior the Engine cannot provide are rejected when they request that
@@ -1406,6 +1407,31 @@ behavior. This includes nonzero `logit_bias`, log probabilities outside the non-
 [Chat form](#chat-log-probabilities), audio/file input or audio output, explicit low/high image detail, web search,
 moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
 Each capability rejection identifies the affected field and the guarantee NInfer cannot provide.
+
+### Appending to the system prompt
+
+`append_system_prompt` (a NInfer extension on Chat Completions, a string) adds text to the end of the
+request's system prompt. It is for a client that sends its own system prompt and cannot change it per
+model, such as [Pi](https://github.com/badlogic/pi-mono), whose `models.json` can still add fields to
+every request body through a model's `samplingParams`:
+
+```json
+{
+  "id": "inkling-3d-coder",
+  "samplingParams": {
+    "lora": "3d-coder",
+    "append_system_prompt": "Use only the Three.js core ES module from https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js. Do not import addons or legacy examples/js paths; implement any camera controls directly inside the HTML."
+  }
+}
+```
+
+- When the conversation starts with a system or developer message, the text goes at the end of that
+  message's last text part, after a blank line.
+- Otherwise it becomes a system message of its own at the start. A system message later in the
+  conversation is left as it is.
+- `""` and `null` add nothing; any other type is refused with the `append_system_prompt` parameter.
+- The same text on every request keeps prompt prefix reuse working: the system prompt is still the
+  same from one request to the next.
 
 ### Output constraints
 

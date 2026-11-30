@@ -45,6 +45,24 @@ against 3.80-3.81 s on master (about 4%). A prompt repeated after 110 s with no 
 both builds; the losses the issue reports after idle come from requests in between. Restart survival (the context
 store) is still not available for Inkling-2.
 
+## Tesla V100 (`sm_70`): Ternary Bonsai 2.5 27B, ternary prefill on cuBLAS and decode on `dp4a` (2026-11-30)
+
+Volta has no int8 tensor-core instructions, so every ternary (`T2_G128_FP16`) GEMM ran on emulated
+m16n8k32 s8 `mma`. Prefill now dequantises each ternary matrix to FP16 (exact) and runs cuBLAS
+(#659); decode, verify and draft widths run a native `dp4a` kernel (#683). Both are
+contributions from [jajmangold](https://github.com/jajmangold). Tesla V100-PCIE-32GB, 200 W, CUDA
+12.9, the published `bonsai2_5_27b.ninfer`, `ninfer_bench --kv-dtype int8 -r 2 --warmup 1`, no
+thermal slowdown:
+
+| | master `ff334f836` | after |
+|---|---:|---:|
+| Prefill 1,024 / 4,096 / 16,384 | 325 / 321 / 311 tok/s | **1,095 / 1,068 / 979** |
+| Decode, plain (`-pg 2048,256`) | 34.0 | **67.6** |
+| Decode, MTP3 | 85.1 | **112.8** (78% accepted, 3.32 per round) |
+
+Quality: FP16 prefill +0.03% prefill-scored perplexity; `dp4a` decode against the emulated kernel
+mean KLD 7.3e-4, same top-1 98.8%. Details in [docs/tesla-v100.md](tesla-v100.md#ternary-bonsai-25-27b).
+
 ## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B, MTP drafts by batch width (2026-11-29)
 
 `--mtp-batch-drafts` (on by default for the 35B-A3B on this card) drafts three tokens a round for one or two
