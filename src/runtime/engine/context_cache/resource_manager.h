@@ -901,13 +901,19 @@ public:
                 // The budget may have cut the demotion that keeps this history on Host. Deleting
                 // proven history costs its recomputation (a 100K-token session switch then prefills
                 // for a minute, #648), so before releasing it the step prices that checkpoint's own
-                // demotions once more, with a larger budget that still bounds the Engine thread
-                // (kProvenDemotionPricingWork). One found goes ahead of the release and is taken in
-                // its place. Unproven or superseded history, and a release that loses nothing,
-                // keep the step's budget.
-                if (bounded && evaluation.exhausted && action.rank.priority.reused &&
-                    !action.rank.superseded && action.rank.loss > 0 && !action.repriced) {
+                // demotions once more, with a budget scaled to what the release would cost
+                // (proven_repricing_work): a long session can justify a few thousand more priced
+                // unions on the Engine thread, a short chat almost none. One found goes ahead of
+                // the release and is taken in its place. Unproven or superseded history, and a
+                // release that loses nothing, keep the step's budget.
+                const auto repricing = bounded && evaluation.exhausted &&
+                                               action.rank.priority.reused &&
+                                               !action.rank.superseded && !action.repriced
+                                           ? proven_repricing_work(action.rank.loss)
+                                           : 0;
+                if (repricing > 0) {
                     const auto sources = action.release->sources;
+                    const auto limit   = evaluation.work + repricing;
                     std::optional<Action> keep;
                     for (const auto& plan : plans.demotions) {
                         const auto units = useful(plan.released, shortage);
@@ -915,9 +921,8 @@ public:
                                                    [&](Handle h) { return contains(sources, h); })) {
                             continue;
                         }
-                        keep = price_demotion(plan, units,
-                                              evaluation.work + proven_demotion_work_cap_);
-                        if (keep) { break; }
+                        keep = price_demotion(plan, units, limit);
+                        if (keep || evaluation.work >= limit) { break; }
                     }
                     actions[index].repriced = true;
                     if (keep) {
@@ -1619,11 +1624,26 @@ private:
     // simply not chosen this step. It never costs progress either: a step whose bounded pricing
     // finds nothing it can do prices again without the budget (see reclaim).
     static constexpr std::uint64_t kMaxReclaimPricingWork = 1024;
-    // The extra pricing a capped step may spend on one checkpoint's own demotions before it releases
-    // proven history instead (#648). A release of a session that later turns resume costs their
-    // recomputation (60-85 s for 108K-127K tokens on an RTX 3090); the repricing is bounded too, so
-    // a demotion that needs more than this many unions still gives way to the release.
+    // The most extra pricing a capped step may spend on one checkpoint's own demotions before it
+    // releases proven history instead (#648): a release of a session that later turns resume costs
+    // their recomputation (60-85 s for 108K-127K tokens on an RTX 3090), and a demotion that needs
+    // more than this many unions still gives way to the release.
     static constexpr std::uint64_t kProvenDemotionPricingWork = 16 * kMaxReclaimPricingWork;
+    // Prefill each extra priced union must be able to save. A union cost about 6 us on the RTX 3090
+    // host at 120-190 cached entries (many-user churn, Qwen3.8-27B), so this keeps the repricing
+    // under about 5% of the recomputation it may avoid: the whole budget for a 100K-token session,
+    // about 6,700 unions for a 2K-token chat, and nothing for history that costs under 120 us.
+    static constexpr std::uint64_t kRepricingPrefillNsPerUnion = 120'000;
+
+    // The repricing budget for a release whose recovery loss is `loss` prompt tokens (rank.loss,
+    // already scaled down when the store can restore it): the prefill those tokens would take,
+    // one union per kRepricingPrefillNsPerUnion of it, at most proven_demotion_work_cap_.
+    [[nodiscard]] std::uint64_t proven_repricing_work(std::uint64_t loss) const noexcept {
+        if (loss == 0) { return 0; }
+        const auto prefill = costs_.prefill_ns(make_prefill_work(0, loss, 0, 0, 0));
+        return std::min<std::uint64_t>(proven_demotion_work_cap_,
+                                       prefill / kRepricingPrefillNsPerUnion);
+    }
 
     [[nodiscard]] static CandidateMemo* candidate_memo(Evaluation& evaluation,
                                                        std::span<const Handle> sources) {

@@ -2775,8 +2775,9 @@ struct DeepSearchOutcome {
 
 DeepSearchOutcome run_deep_host_search(std::size_t residents, std::size_t demotable,
                                        std::size_t bytes, bool cheap_first,
-                                       bool releases_blocked, bool proven = false) {
-    Fixture f(residents * 10);
+                                       bool releases_blocked, bool proven = false,
+                                       std::uint64_t token_ns = 1) {
+    Fixture f(residents * 10, token_ns);
     auto& program            = f.program;
     std::uint32_t next_token = 1;
     for (std::size_t i = 0; i < residents; ++i) {
@@ -2843,30 +2844,41 @@ void test_reclaim_pricing_cap_bounds_the_first_search() {
 
 // #648: the same capped first search, but the long checkpoints are proven sessions (a later turn
 // resumed from each). Releasing one deletes history a session switch will recompute (60-85 s at
-// 108K-127K tokens on an RTX 3090). At 400 bytes a demotion needs 40 of the tiny entries, a
-// search past the step's budget but within kProvenDemotionPricingWork: the step prices the
-// released checkpoint's own demotion again and keeps the session on Host. At 1,500 bytes (150
-// victims, about 28,000 unions) the repricing gives up within its bound and the release stands.
+// 108K-127K tokens on an RTX 3090), so before releasing it the step prices that checkpoint's own
+// demotion again, with a budget scaled to the prefill the release would cost
+// (kRepricingPrefillNsPerUnion). At 400 us a token (Qwen3.8-27B prefill on the RTX 3090) a
+// checkpoint of about 2,000 tokens is worth 0.8 s, about 6,700 more priced unions. At 200 bytes its
+// demotion needs 20 of the tiny entries, a search past the step's budget but within that one, so
+// the session stays on Host. History as cheap to recompute as 1 ns a token buys no repricing, and a
+// demotion that needs 150 victims (about 28,000 unions) gives way to the release within the bound.
 void test_reclaim_pricing_cap_reprices_before_releasing_proven_history() {
-    const auto unproven = run_deep_host_search(260, 8, 400, false, false, false);
+    constexpr std::uint64_t kQwen27bTokenNs = 400'000;
+    const auto unproven = run_deep_host_search(260, 8, 200, false, false, false, kQwen27bTokenNs);
     require(unproven.demoted.empty() && unproven.released.size() == 1,
-            "fixture: the capped step should release unproven history at 400 bytes");
-    const auto kept = run_deep_host_search(260, 8, 400, false, false, true);
-    std::cout << "deep first search, proven sessions, 40 victims: host_bytes_released="
+            "fixture: the capped step should release unproven history at 200 bytes");
+    const auto kept = run_deep_host_search(260, 8, 200, false, false, true, kQwen27bTokenNs);
+    std::cout << "deep first search, proven sessions, 20 victims: host_bytes_released="
               << kept.host_bytes_released_calls << std::endl;
     require(kept.progress != ninfer::runtime::ReclaimProgress::Blocked,
             "a reclaim of proven sessions made no progress");
     require(kept.demoted.size() == 1,
             "the pricing cap released a proven session instead of pricing the demotion that keeps it");
-    const auto large = run_deep_host_search(260, 8, 1500, false, false, true);
+    const auto cheap = run_deep_host_search(260, 8, 200, false, false, true, 1);
+    std::cout << "deep first search, proven but cheap history: host_bytes_released="
+              << cheap.host_bytes_released_calls << std::endl;
+    // test_reclaim_pricing_cap_bounds_the_first_search's bound: the step's own pricing only.
+    require(cheap.demoted.empty() && cheap.released.size() == 1 &&
+                cheap.host_bytes_released_calls <= 6500,
+            "history too cheap to recompute was repriced before its release");
+    const auto large = run_deep_host_search(260, 8, 1500, false, false, true, kQwen27bTokenNs);
     std::cout << "deep first search, proven sessions, 150 victims: host_bytes_released="
               << large.host_bytes_released_calls << std::endl;
     require(large.progress == ninfer::runtime::ReclaimProgress::Changed && large.demoted.empty() &&
                 large.released.size() == 1,
-            "a demotion past the repricing bound did not give way to the release");
-    // The step's own 4,891 calls plus one bounded repricing (16,384 unions) and its revalidation.
-    require(large.host_bytes_released_calls <= 25000,
-            "repricing a proven release ran past its bound");
+            "a demotion past the repricing budget did not give way to the release");
+    // The step's own pricing plus one repricing of at most about 6,700 unions.
+    require(large.host_bytes_released_calls <= 6500 + 7000,
+            "repricing a proven release ran past its budget");
 }
 
 // The cap never turns progress into Blocked: when the bounded pricing finds nothing to do (here no
