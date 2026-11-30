@@ -201,6 +201,13 @@ struct ContextStoreStart {
 // warning for ContextStoreOff::TierSetupFailed.
 [[nodiscard]] std::string context_store_off_after_setup(const std::string& cause);
 
+// The Host tier sizes to pin, largest first: the planned `slabs`, then halves of it, down to
+// `minimum` (two checkpoints) as the last try. A pin the RAM ledger allowed can still fail (Windows
+// refused a 4 GiB cudaHostAlloc with 33.9 GiB of experts pinned and 48 GiB free, #503); a smaller
+// tier keeps prefix reuse on where turning it off would prefill every turn in full. Empty when the
+// plan is below the minimum.
+[[nodiscard]] std::vector<std::uint32_t> host_tier_pin_attempts(std::uint32_t slabs, std::uint32_t minimum);
+
 // --ngram-ram-mib: what the n-gram volume's RAM-held blocks (pageable) may take. They come last:
 // the ledger's reserve, every planned allocation, the experts' full need and the context cache
 // (`demand` as planned, its context_cache already fitted) come first, then `margin` more stays free

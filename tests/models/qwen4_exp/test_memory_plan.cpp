@@ -788,6 +788,22 @@ void test_context_store_start() {
             "a cache that did not open after the ledger turns the store off with its cause");
 }
 
+// #503: a Host tier whose pin is refused is retried at halves of its size, down to two checkpoints,
+// instead of turning prefix reuse off.
+void test_host_tier_pin_attempts() {
+    using V = std::vector<std::uint32_t>;
+    require(host_tier_pin_attempts(1000, 100) == V{1000, 500, 250, 125, 100}, "halves down to the minimum, minimum last");
+    require(host_tier_pin_attempts(400, 100) == V{400, 200, 100}, "an exact half that is the minimum is tried once");
+    require(host_tier_pin_attempts(100, 100) == V{100}, "a plan at the minimum is tried once");
+    require(host_tier_pin_attempts(99, 100).empty(), "a plan below the minimum tries nothing");
+    require(host_tier_pin_attempts(1000, 0).empty(), "no checkpoint geometry tries nothing");
+    // An odd-sized plan: every attempt is smaller than the last and the last holds two checkpoints.
+    const V real = host_tier_pin_attempts(4095, 80);
+    require(real.front() == 4095 && real.back() == 80, "first the plan, last two checkpoints");
+    require(std::is_sorted(real.rbegin(), real.rend()) && std::adjacent_find(real.begin(), real.end()) == real.end(),
+            "strictly decreasing");
+}
+
 int main() {
     try {
         test_context_store_start();
@@ -809,6 +825,7 @@ int main() {
         test_hot_embedding_ledgers();
         partial_plan_bytes();
         partial_plan_wddm_cap_warning();
+        test_host_tier_pin_attempts();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
