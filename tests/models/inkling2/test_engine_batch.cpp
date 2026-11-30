@@ -9,7 +9,11 @@
 // - the runtime stats report the slots as lanes, and the counters add up;
 // - sixteen slots (Inkling-2's limit, past the other models' 8) give every request its solo output; seventeen are refused;
 // - with max_concurrency 8 at a context that cannot fit 8 times, the Engine fits a smaller context per slot and
-//   reports it (options().max_context and the load note).
+//   reports it (options().max_context and the load note);
+// - the shared KV pool (--kv-capacity past --max-context): with room for every request, each gives its solo output
+//   (the pool's attention is bit-identical to the rings'), prefix reuse resumes from it, and the capacity, pages and
+//   gauges are reported; in a pool too small for the requests' growth, the youngest are preempted and recomputed, every
+//   request finishes, and those never preempted give their solo output.
 // Skips without NINFER_TEST_INKLING2_ARTIFACT. NINFER_INKLING2_BATCH_FIT=0 skips the fitting case (a slow startup).
 
 #include "ninfer/engine.h"
@@ -209,6 +213,104 @@ int main() {
             check(after.reused_prompt_tokens == again.reused_prompt_tokens && after.generated_token_ids == alone[6].generated_token_ids,
                   "after every slot ran other prompts the prompt still resumes (" + std::to_string(after.reused_prompt_tokens) +
                       " reused) and decodes the same");
+        }
+        {
+            // The shared KV pool with room for every request: 192 pages of 64 positions, under four rings of 4096.
+            auto options            = base_options(artifact);
+            options.max_concurrency = 4;
+            options.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(3U * 4096U);
+            ninfer::Engine engine(options);
+            const auto memory = engine.memory_summary();
+            check(engine.options().max_context == 4096 && engine.options().kv_capacity.explicit_tokens == 3U * 4096U &&
+                      memory.kv_capacity == 3U * 4096U && memory.kv_capacity_page_groups == 192U,
+                  "the pool holds 12,288 positions in 192 pages, and each request may still take 4096");
+            std::vector<ninfer::GenerationHandle> handles;
+            for (const Case& c : all) {
+                auto o                         = c.options;
+                o.execution.allow_prefix_reuse = false;
+                handles.push_back(engine.submit(engine.prepare(user_turn(c.prompt)), o, ninfer::OutputConsumerMode::Aggregate, {}));
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+            for (std::size_t i = 0; i < handles.size(); ++i) {
+                const auto r = handles[i].wait(nullptr);
+                check(r.generated_token_ids == alone[i].generated_token_ids && r.content == alone[i].content &&
+                          r.reasoning == alone[i].reasoning && r.finish_reason == alone[i].finish_reason,
+                      "pool: request " + std::to_string(i) + " gives its solo output");
+            }
+            const Case& longest = all[6];
+            const auto cold     = engine.generate(engine.prepare(user_turn(longest.prompt)), longest.options);
+            const auto again    = engine.generate(engine.prepare(user_turn(longest.prompt)), longest.options);
+            check(again.reused_prompt_tokens > 0 && again.generated_token_ids == alone[6].generated_token_ids &&
+                      cold.generated_token_ids == alone[6].generated_token_ids,
+                  "pool: a repeated prompt resumes (" + std::to_string(again.reused_prompt_tokens) + " reused) and decodes the same");
+            std::vector<ninfer::GenerationHandle> between;
+            for (std::size_t i = 0; i < 4; ++i) {
+                auto o                         = all[i].options;
+                o.execution.allow_prefix_reuse = false;
+                between.push_back(engine.submit(engine.prepare(user_turn(all[i].prompt)), o, ninfer::OutputConsumerMode::Aggregate, {}));
+            }
+            for (auto& h : between) { (void)h.wait(nullptr); }
+            const auto after = engine.generate(engine.prepare(user_turn(longest.prompt)), longest.options);
+            check(after.reused_prompt_tokens == again.reused_prompt_tokens && after.generated_token_ids == alone[6].generated_token_ids,
+                  "pool: after the slots ran other prompts the prompt still resumes and decodes the same");
+            const auto stats = engine.runtime_stats();
+            check(stats.preemptions == 0 && stats.running_requests == 0 && stats.device_main_kv_occupied_pages > 0 &&
+                      stats.device_main_kv_occupied_pages <= 192U,
+                  "pool: no preemption, and the finished requests' pages are kept as their slots' caches (" +
+                      std::to_string(stats.device_main_kv_occupied_pages) + " pages)");
+        }
+        {
+            // A pool too small for the requests' growth: four prompts of about 400 positions that each write 320 tokens
+            // (about 12 pages a request at the end, 48 in all) in 33 pages. All four are admitted (their prompts fit), so
+            // the youngest are preempted as they grow and come back to prefill their prompt and output again.
+            std::string facts = "Some facts.";
+            for (int i = 0; i < 25; ++i) { facts += " Fact " + std::to_string(i) + ": the number " + std::to_string(i * 7) + " is noted."; }
+            std::vector<Case> long_cases;
+            for (const char* ask : {"Count from 1 to 400, one number per line.", "List the numbers from 500 to 900, one per line.",
+                                    "Write the alphabet forwards and backwards twenty times.", "Count down from 300 to 1, one number per line."}) {
+                long_cases.push_back({facts + " " + ask, greedy(320)});
+            }
+            std::vector<ninfer::GenerationResult> solo;
+            {
+                ninfer::Engine engine(base_options(artifact));
+                for (const Case& c : long_cases) {
+                    auto o                         = c.options;
+                    o.execution.allow_prefix_reuse = false;
+                    solo.push_back(engine.generate(engine.prepare(user_turn(c.prompt)), o));
+                }
+            }
+            auto options            = base_options(artifact);
+            options.max_context     = 2048;
+            options.max_concurrency = 4;
+            options.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(33U * 64U);
+            ninfer::Engine engine(options);
+            std::vector<ninfer::GenerationHandle> handles;
+            for (const Case& c : long_cases) {
+                auto o                         = c.options;
+                o.execution.allow_prefix_reuse = false;
+                handles.push_back(engine.submit(engine.prepare(user_turn(c.prompt)), o, ninfer::OutputConsumerMode::Aggregate, {}));
+            }
+            std::size_t preempted = 0, preempted_same = 0;
+            for (std::size_t i = 0; i < handles.size(); ++i) {
+                const auto r = handles[i].wait(nullptr);
+                check(!r.generated_token_ids.empty() && (r.finish_reason == ninfer::FinishReason::OutputLimit || r.finish_reason == ninfer::FinishReason::StopToken),
+                      "pressure: request " + std::to_string(i) + " finishes");
+                if (r.scheduling.preemptions == 0) {
+                    check(r.generated_token_ids == solo[i].generated_token_ids, "pressure: request " + std::to_string(i) + ", never preempted, gives its solo output");
+                } else {
+                    ++preempted;
+                    check(r.scheduling.replay_restores == r.scheduling.preemptions, "pressure: every preemption of request " + std::to_string(i) + " was restored");
+                    // The replayed output's KV comes from the prefill route this time, so its later tokens may differ.
+                    preempted_same += r.generated_token_ids == solo[i].generated_token_ids ? 1 : 0;
+                }
+            }
+            const auto stats = engine.runtime_stats();
+            check(stats.preemptions > 0 && preempted > 0 && stats.replay_restores == stats.preemptions && stats.replayed_tokens > 0 &&
+                      stats.running_requests == 0,
+                  "pressure: the pool preempted and restored requests (" + std::to_string(stats.preemptions) + " preemptions)");
+            std::printf("pool pressure: %llu preemptions, %llu tokens recomputed, %zu of %zu preempted requests gave their solo output\n",
+                        static_cast<unsigned long long>(stats.preemptions), static_cast<unsigned long long>(stats.replayed_tokens), preempted_same,
+                        preempted);
         }
         {
             // The widest batch Inkling-2 takes (ninfer::kMaximumInkling2Concurrency, past the 8 of the other models'

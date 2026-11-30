@@ -75,6 +75,9 @@ public:
     [[nodiscard]] std::uint32_t max_concurrency() const noexcept { return static_cast<std::uint32_t>(slots_); }
     // The prefix-reuse pool's host budget (0: prefix reuse off).
     [[nodiscard]] std::size_t host_cache_bytes() const noexcept { return snapshot_host_bytes_; }
+    // With the shared KV pool (several slots and --kv-capacity): the positions its pages hold, which every request's
+    // global KV shares; 0 with a ring of max_context per slot.
+    [[nodiscard]] std::uint32_t kv_pool_tokens() const noexcept;
 
     Submission submit(models::inkling2::PreparedPrompt prompt, PromptSummary summary, double prepare_seconds,
                       ResolvedRequestOptions options, OutputConsumerMode consumer_mode,
@@ -97,6 +100,7 @@ private:
     struct Active;
     void worker_batched();
     bool start(Active& a);                       // admission to the first prefill chunk; false when already finished
+    void place(Active& a);                       // the slot's state for the prompt: a reused prefix loaded, or reset
     bool prefill_step(Active& a);                // one chunk; false when finished (cancelled)
     bool commit(Active& a, TokenId next, bool injected); // a chosen token; false when the request is finished
     void finish(Active& a);                      // the result and the job's end, after its last token
@@ -132,6 +136,8 @@ private:
     std::uint32_t requested_context_ = 0; // max_context as asked, before fitting the slots
     std::size_t snapshot_host_bytes_ = 0; // the prefix-reuse pool's host budget (build_programs)
     std::size_t free_after_weights_  = 0; // device memory free before the programs (measured with several slots)
+    bool kv_pool_ = false;                // several slots share one KV page pool (--kv-capacity N or auto)
+    std::atomic<std::uint32_t> kv_used_pages_{0}; // the pool's mapped pages, after the worker's last round
 
     mutable std::mutex mutex_;
     std::condition_variable wake_;
