@@ -134,6 +134,9 @@ struct BasePlanImpl {
     // -1: the forward removes its direction from this request's columns, and `identity_tag` is the
     // vector's, so only a request that selected the same vector reuses this one's context.
     std::int32_t steering = -1;
+    // The LoRA adapter the request selected (an index into ProgramOptions::loras), or -1; with
+    // `steering` it picks `identity_tag` (variant_tag).
+    std::int32_t lora = -1;
     std::vector<CaptureGroup> captures;
     std::uint32_t recovery = 0; // the typed rewrite's recovery frontier (0: none)
     // The capture groups' and the typed rewrite's execution frontiers inside the prompt, ascending:
@@ -412,6 +415,8 @@ struct IoLayout {
     // Refusal steering: each column's steering set (I32, -1 for none) for a call of up to `columns`
     // columns or one per lane, staged with the call's other inputs.
     std::size_t steer = 0;
+    // LoRA: the call's adapter slot (one word) or each lane's (I32, -1 for none).
+    std::size_t lora = 0;
     std::size_t ngram = 0, bytes = 0;
 
     static IoLayout plan(std::size_t columns, std::size_t row_bytes, std::size_t logits, std::size_t drafts,
@@ -428,6 +433,8 @@ struct IoLayout {
         at                = align(out.rows_block + 12 * lanes);
         out.steer         = at;
         at                = align(at + 4 * std::max(columns, lanes));
+        out.lora          = at;
+        at                = align(at + 4 * std::max<std::size_t>(lanes, 1));
         if (vision) {
             out.vision_columns = at;
             at                 = align(at + 4 * columns);
@@ -794,6 +801,7 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     b.hc_int8_bytes           = plan_hc_int8(o, c);
     b.mtp_draft_head          = plan_mtp_draft_head(o);
     b.steering                = plan_steering(o, c);
+    b.lora                    = plan_lora(o, c, std::max(widest, d.wide_chunk));
     b.ngram_flag_wait         = plan_ngram_flag_wait(o).device;
     b.staging   = d.staging;
     b.state     = d.state_total;
@@ -1058,6 +1066,8 @@ public:
         allocated += plan_.bytes.hc_int8_bytes;
         if (plan_.bytes.steering != 0) { build_steering_table(); }
         allocated += plan_.bytes.steering;
+        if (plan_.bytes.lora != 0) { build_lora_table(); }
+        allocated += plan_.bytes.lora;
 
         std::vector<const std::uint8_t*> banks;
         std::vector<std::uint64_t> bank_strides;
@@ -1364,35 +1374,61 @@ public:
         steering_table_.sets       = static_cast<std::int32_t>(sets);
         steering_table_.layers     = static_cast<std::int32_t>(layers);
         steering_table_.hidden     = static_cast<std::int32_t>(hidden);
-        derive_steering_tags(); // the context cache's own call, once its tag exists, replaces these
+        derive_variant_tags(); // the context cache's own call, once its tag exists, replaces these
     }
 
-    // A request that selects a steering vector computes different activations, so its checkpoints
-    // must never serve a request that selects another vector, or none. The context cache keeps a
-    // tag with every checkpoint (it is part of the prefix index's key, of the exact-reuse check and
-    // of a checkpoint image); each vector gets its own, derived from the configuration's tag and the
-    // vector's digest and made distinct from the configuration's and from every other vector's.
-    void derive_steering_tags() {
-        steering_tags_.clear();
-        for (const auto& vector : options_.steering) {
-            std::uint64_t mixed = (static_cast<std::uint64_t>(identity_tag_) ^ vector->digest) * 1099511628211ULL;
-            auto tag            = static_cast<std::uint32_t>(mixed ^ (mixed >> 32));
-            const auto taken    = [&](std::uint32_t candidate) {
-                return candidate == identity_tag_ ||
-                       std::find(steering_tags_.begin(), steering_tags_.end(), candidate) != steering_tags_.end();
-            };
-            while (taken(tag)) { ++tag; }
-            steering_tags_.push_back(tag);
+    // LoRA (--lora): every adapter's matrices and routed ablation as one device table, and the
+    // workspace its sites share (plan_lora).
+    void build_lora_table() {
+        lora_table_ = execution::load_lora_table(options_.loras, c_);
+        const std::size_t table = lora_table_->device_bytes();
+        if (table > plan_.bytes.lora) {
+            throw std::logic_error("Qwen3.8-Flash-Next: the LoRA table outgrew its plan");
         }
+        lora_workspace_ = DeviceBuffer(std::max<std::size_t>(plan_.bytes.lora - table, 256));
+        derive_variant_tags();
     }
 
-    // The context-cache tag of a request that selected steering vector `steering` (-1: none).
-    std::uint32_t request_tag(std::int32_t steering) const {
-        if (steering < 0) { return identity_tag_; }
-        if (static_cast<std::size_t>(steering) >= steering_tags_.size()) {
-            throw std::invalid_argument("prompt selects a steering vector this Program does not hold");
+    // A request that selects a steering vector or a LoRA adapter computes different activations, so
+    // its checkpoints must never serve a request that selects another vector or adapter, or none.
+    // The context cache keeps a tag with every checkpoint (it is part of the prefix index's key, of
+    // the exact-reuse check and of a checkpoint image); each selection (steering vector, adapter)
+    // other than (none, none) gets its own, derived from the configuration's tag and the selected
+    // digests and made distinct from the configuration's and from every other selection's. A
+    // vector alone keeps the tag it had before adapters existed (saved checkpoint images still match).
+    void derive_variant_tags() {
+        const std::size_t vectors = options_.steering.size(), adapters = options_.loras.size();
+        variant_tags_.assign((vectors + 1) * (adapters + 1), identity_tag_);
+        std::vector<std::uint32_t> taken_tags;
+        for (std::size_t v = 0; v <= vectors; ++v) {
+            for (std::size_t a = 0; a <= adapters; ++a) {
+                if (v == 0 && a == 0) { continue; }
+                std::uint64_t digest = 0;
+                if (v > 0) { digest ^= options_.steering[v - 1]->digest; }
+                if (a > 0) { digest ^= std::rotl(options_.loras[a - 1]->digest, 29) * 0x9e3779b97f4a7c15ULL; }
+                std::uint64_t mixed = (static_cast<std::uint64_t>(identity_tag_) ^ digest) * 1099511628211ULL;
+                auto tag            = static_cast<std::uint32_t>(mixed ^ (mixed >> 32));
+                const auto taken    = [&](std::uint32_t candidate) {
+                    return candidate == identity_tag_ ||
+                           std::find(taken_tags.begin(), taken_tags.end(), candidate) != taken_tags.end();
+                };
+                while (taken(tag)) { ++tag; }
+                taken_tags.push_back(tag);
+                variant_tags_[v * (adapters + 1) + a] = tag;
+            }
         }
-        return steering_tags_[static_cast<std::size_t>(steering)];
+        extra_tags_ = std::move(taken_tags);
+    }
+
+    // The context-cache tag of a request that selected steering vector `steering` and LoRA adapter
+    // `lora` (-1: none).
+    std::uint32_t request_tag(std::int32_t steering, std::int32_t lora) const {
+        const std::size_t vectors = options_.steering.size(), adapters = options_.loras.size();
+        if (steering >= static_cast<std::int32_t>(vectors) || lora >= static_cast<std::int32_t>(adapters)) {
+            throw std::invalid_argument("prompt selects a steering vector or LoRA adapter this Program does not hold");
+        }
+        if (variant_tags_.empty()) { return identity_tag_; }
+        return variant_tags_[static_cast<std::size_t>(steering + 1) * (adapters + 1) + static_cast<std::size_t>(lora + 1)];
     }
 
     execution::ForwardOptions forward_options() const {
@@ -1404,7 +1440,10 @@ public:
                                       .hc_int8               = hc_int8_.get(),
                                       .hc_fused_read         = options_.hc_fused_read,
                                       .ggml_decode_mma       = options_.ggml_decode_mma,
-                                      .steering = steering_table_.directions != nullptr ? &steering_table_ : nullptr};
+                                      .steering = steering_table_.directions != nullptr ? &steering_table_ : nullptr,
+                                      .lora     = lora_table_.get(),
+                                      .lora_workspace = lora_table_ ? DeviceSpan{lora_workspace_.p, lora_workspace_.bytes}
+                                                                    : DeviceSpan{}};
         if (draft_head_ids_ != nullptr) {
             out.draft_head     = draft_head_weight_;
             out.draft_head_ids = draft_head_ids_;
@@ -1666,9 +1705,13 @@ public:
         if (data.steering >= 0 && static_cast<std::size_t>(data.steering) >= options_.steering.size()) {
             throw std::invalid_argument("prompt selects a steering vector this Program does not hold");
         }
+        if (data.lora >= 0 && static_cast<std::size_t>(data.lora) >= options_.loras.size()) {
+            throw std::invalid_argument("prompt selects a LoRA adapter this Program does not hold");
+        }
         base->steering     = data.steering;
+        base->lora         = data.lora;
         // Every record the lane captures carries its request's tag, not only a reusable prompt's.
-        base->identity_tag = request_tag(data.steering);
+        base->identity_tag = request_tag(data.steering, data.lora);
         if (data.external_prefix_tokens != 0) {
             throw std::invalid_argument("Qwen3.8-Flash-Next has no prompt grafts (they need the context cache)");
         }
@@ -3397,10 +3440,10 @@ private:
             tag = (tag ^ v) * 1099511628211ULL;
         }
         identity_tag_ = static_cast<std::uint32_t>(tag ^ (tag >> 32));
-        derive_steering_tags();
+        derive_variant_tags();
         // What a checkpoint image must match (checkpoint_image.h).
         layout_               = CheckpointLayout{};
-        layout_.extra_tags    = steering_tags_;
+        layout_.extra_tags    = extra_tags_;
         layout_.slab_bytes    = record;
         layout_.plane_offsets = record_planes_;
         for (const auto& planes : plan_.kv.layers) {
@@ -3497,6 +3540,7 @@ private:
         auto* columns  = reinterpret_cast<std::int32_t*>(host + io.logit_columns);
         auto* steer    = reinterpret_cast<std::int32_t*>(host + io.steer);
         const std::int32_t selected = L().base != nullptr ? L().base->steering : -1;
+        reinterpret_cast<std::int32_t*>(host + io.lora)[0] = L().base != nullptr ? L().base->lora : -1;
         for (std::int32_t t = 0; t < width; ++t) {
             ids[t]   = L().history[static_cast<std::size_t>(begin + t)];
             pos[t]   = begin + t;
@@ -4027,6 +4071,7 @@ private:
         b.block_start_rope = Tensor(base + io.block_rope, DType::I32, {3});
         b.logit_columns    = Tensor(base + io.logit_columns, DType::I32, {round ? width : 1});
         if (steering_table_.directions != nullptr) { b.steer = Tensor(base + io.steer, DType::I32, {width}); }
+        if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {1}); }
         b.ngram_rows       = Tensor(base + io.ngram, DType::U8,
                                     {dim(c_.ple.table.row_bytes), dim(hash_.heads()), width});
         b.verify           = verify;
@@ -4260,9 +4305,11 @@ private:
         auto* row_rope   = reinterpret_cast<std::int32_t*>(host + io.rows_rope);
         auto* row_block  = reinterpret_cast<std::int32_t*>(host + io.rows_block);
         auto* steer      = reinterpret_cast<std::int32_t*>(host + io.steer);
+        auto* lora       = reinterpret_cast<std::int32_t*>(host + io.lora);
         for (std::int32_t b = 0; b < B; ++b) {
             const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
             steer[b]         = lane.base != nullptr ? lane.base->steering : -1;
+            lora[b]          = lane.base != nullptr ? lane.base->lora : -1;
             // state_tokens was advanced by the previous round only at commit time: the round's
             // position is the committed frontier.
             const std::uint32_t at = lane.state_tokens;
@@ -4294,6 +4341,7 @@ private:
         b.block_start_rope = Tensor(base + io.rows_block, DType::I32, {3, B});
         b.ngram_rows       = Tensor(base + io.ngram, DType::U8, {dim(c_.ple.table.row_bytes), dim(hash_.heads()), B});
         if (steering_table_.directions != nullptr) { b.steer = Tensor(base + io.steer, DType::I32, {B}); }
+        if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {B}); }
         if (plan_.drafts > 0) {
             b.residual_out = Tensor(spec_base() + plan_.spec.residuals, DType::BF16, {dim(c_.residual_width()), B});
         }
@@ -5299,6 +5347,7 @@ private:
         auto* block       = reinterpret_cast<std::int32_t*>(host + io.rows_block);
         auto* slots       = reinterpret_cast<std::int32_t*>(host + io.rows_slots);
         auto* steer       = reinterpret_cast<std::int32_t*>(host + io.steer);
+        auto* lora        = reinterpret_cast<std::int32_t*>(host + io.lora);
         const auto B      = static_cast<std::int32_t>(lanes.size());
         const auto total  = static_cast<std::int32_t>(B) * W;
         const std::size_t heads = hash_.heads(), row_bytes = c_.ple.table.row_bytes;
@@ -5306,6 +5355,7 @@ private:
         for (std::int32_t b = 0; b < B; ++b) {
             slots[b] = static_cast<std::int32_t>(lanes[static_cast<std::size_t>(b)]);
             select_lane(lanes[static_cast<std::size_t>(b)]);
+            lora[b] = L().base != nullptr ? L().base->lora : -1;
             const std::size_t history = L().history.size();
             const auto& drafts        = row_drafts[static_cast<std::size_t>(b)];
             L().history.insert(L().history.end(), drafts.begin(), drafts.end());
@@ -5355,6 +5405,7 @@ private:
         b.ngram_rows       = Tensor(base + io.ngram, DType::U8, {dim(c_.ple.table.row_bytes), dim(hash_.heads()), T});
         b.residual_out     = Tensor(spec_base() + plan_.spec.rows_residuals, DType::BF16, {dim(c_.residual_width()), T});
         if (steering_table_.directions != nullptr) { b.steer = Tensor(base + io.steer, DType::I32, {T}); }
+        if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {B}); }
         b.verify           = verify;
         return b;
     }
@@ -6296,10 +6347,18 @@ private:
     std::uint64_t kv_added_     = 0; // the bytes those growths mapped and not yet released
     DeviceBuffer io_device_;
     // Refusal steering (ProgramOptions::steering): the device table the Forward reads, and each
-    // vector's identity tag (steering_tags_[k]); both empty without a vector.
+    // vector's identity tag (variant_tags_); both empty without a vector.
     DeviceBuffer steering_backing_;
     execution::SteeringTable steering_table_;
-    std::vector<std::uint32_t> steering_tags_;
+    // LoRA (ProgramOptions::loras): the device table the Forward reads and its sites' workspace;
+    // null and empty without an adapter.
+    std::shared_ptr<const execution::LoraTable> lora_table_;
+    DeviceBuffer lora_workspace_;
+    // The context-cache tag of each (steering vector, LoRA adapter) selection, index
+    // (vector + 1) * (adapters + 1) + (adapter + 1) (derive_variant_tags), and every tag but the
+    // configuration's; empty without vectors and adapters.
+    std::vector<std::uint32_t> variant_tags_;
+    std::vector<std::uint32_t> extra_tags_;
     PinnedHostBuffer io_host_{1};
     PinnedHostBuffer host_token_{1};
     PinnedHostBuffer mask_host_{1};
@@ -6596,6 +6655,19 @@ std::uint64_t plan_hc_int8(const ProgramOptions& options, const TextConfig& conf
     const bool drafter = options.mtp_draft_tokens > 0;
     return (2ULL * config.num_hidden_layers + (drafter ? 2U : 0U)) * block + (drafter ? 2U : 1U) * final_mixer +
            execution::HcInt8Copies::kStatusBytes;
+}
+
+std::uint64_t plan_lora(const ProgramOptions& options, const TextConfig& config, std::int32_t columns) {
+    if (options.loras.empty()) { return 0; }
+    std::int32_t rank = 0;
+    for (const auto& adapter : options.loras) {
+        if (adapter->adapted_modules > 0) { rank = std::max(rank, (adapter->rank + 7) / 8 * 8); }
+    }
+    const std::int32_t widest_input = static_cast<std::int32_t>(
+        std::max({config.gdn.value_width(), config.attention.query_width(), config.moe.shared_intermediate}));
+    // The workspace of one site at the widest call, with room for the arena's alignment.
+    const std::size_t workspace = rank > 0 ? ops::lora_workspace_bytes(rank, widest_input, std::max(columns, 1)) + 256 : 0;
+    return execution::lora_table_bytes(options.loras, config) + workspace;
 }
 
 std::uint64_t plan_steering(const ProgramOptions& options, const TextConfig& config) {

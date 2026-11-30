@@ -74,6 +74,31 @@ struct LoraParameters {
     [[nodiscard]] std::size_t device_bytes() const noexcept { return storage.bytes; }
 };
 
+// Host staging of LoRA matrices as BF16 (round to nearest even) at 16-byte aligned element offsets,
+// uploaded as one device buffer; pointer slots are fixed up to the uploaded matrices (LoraFixup).
+// Shared by the models whose adapters fill LoraSites (Qwen3.5 dense, Qwen3.8-Flash-Next).
+struct LoraFixup {
+    const void** slot;
+    std::size_t offset; // in BF16 elements
+};
+
+class LoraPacker {
+public:
+    // Appends `rows` rows of `width` values from `source` (row-major, `source_width` values per
+    // row), padding every row to `width` and the matrix to `padded_rows` rows with zeros. Returns
+    // the offset in BF16 elements.
+    std::size_t add(const float* source, std::size_t rows, std::size_t source_width, std::size_t width,
+                    std::size_t padded_rows);
+    // A zero block of `count` values (an absent section of a stacked A).
+    std::size_t zeros(std::size_t count);
+    [[nodiscard]] const std::vector<std::uint16_t>& data() const noexcept { return data_; }
+    // One device buffer holding data(), with every fixup's slot pointed at its matrix.
+    [[nodiscard]] DeviceBuffer upload(const std::vector<LoraFixup>& fixups) const;
+
+private:
+    std::vector<std::uint16_t> data_;
+};
+
 // Loads every source, checks it against the model, and uploads the slots in source order. Throws
 // std::invalid_argument for an invalid adapter, more than eight, or a duplicate or empty name.
 [[nodiscard]] std::shared_ptr<const LoraParameters>

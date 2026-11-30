@@ -35,6 +35,10 @@ Per call of T consecutive positions of one sequence (`execution/forward.cpp`):
    With refusal steering loaded (`--graft`, below), each block ends with
    `R[s] -= (R[s] . v_l) v_l` for the four streams `s`, columns that selected a vector only
    (`ops::direction_project`; v_l is the unit direction of layer l, layers 1-47).
+   With LoRA adapters loaded (`--lora`, below), the selected adapter's update is added to the
+   mixer's output (`y += B (A x)` on the GDN `W_out` and the QSA `W_o` inputs), to the shared
+   expert's down projection, and its routed ablation is removed from each routed expert's output
+   before the combine.
 3. `x = mix(final_mixer, R)`; FP32 logits of the IQ4_XS head with the A8 activation cast.
 
 The mixer, injection and PLE are the `hyper_connection` and `ple` Ops; their formulas are in their
@@ -91,6 +95,45 @@ before the first steered request must already contain it).
   per-set `(project, add)` coefficients and one selector per row of columns. Flash-Next passes no
   coefficients (pure projection, `(1, 0)`) and one selector per column, which is bit-for-bit the
   projection it ran before the dense models shared it.
+
+## LoRA adapters
+
+`--lora NAME=DIR` loads a PEFT adapter (`models/qwen4_exp/lora.h`; the serving side is in
+[serving.md](../serving.md#lora-on-qwen38-flash-next)). The PEFT reading (settings, the safetensors
+table, the digest) is shared with the dense models (`models/qwen3_5/load/peft.h`), as are the device
+sites (`qwen3_5::execution::LoraSite`, `LoraPacker`) and the Op (`ops::lora_apply`).
+
+- **Targets.** The three residual writers outside the routed experts:
+  `linear_attn.out_proj` (GDN layers, input 6,144), `self_attn.o_proj` (QSA layers, input 4,096) and
+  `mlp.shared_expert.down_proj` (input 640). Anything else, `target_parameters` included, refuses.
+- **Head order.** PEFT names and shapes follow the Hugging Face checkpoint, whose GDN value heads
+  are grouped (value head i pairs with key head i / 3); the artifact keeps the GGUF's tiled order
+  (head j pairs with key head j mod 16, see GDN above). The loader moves an `out_proj` A's columns a
+  head (128 columns) at a time: artifact head j takes HF head `(j mod 16) * 3 + j / 16`
+  (`lora_tiled_gdn_columns`). Checked against the original weights: the converted huihui A and
+  Heretic's A are both `-d^T W_out` (cos 1.0000) in the HF order, 0.05 in the other.
+- **Routed experts.** A per-expert LoRA would need each expert's own update inside the expert
+  kernels. Published abliterations edit every expert as `W_e' = W_e - k d d^T W_e` (Heretic's MPOA
+  writes that as a rank-1 LoRA per expert with one B column `k d` and `A_e = -d^T W_e`; checked on
+  layer 5, relative error 0.25%), and since the combine is linear that equals
+  `y_e <- y_e - k d (d . y_e)` on each routed expert's output column. `routed_ablation.safetensors`
+  in the adapter directory holds `d` and `k` per layer; the forward applies it with
+  `ops::direction_project` (coefficients `(k, 0)`, one selector per sequence over its `top_k * width`
+  columns) between the experts (and the CPU miss service's wait) and the combine.
+  `tools/flash_next/lora_to_peft.py` writes it, and refuses an expert LoRA of any other form.
+- **Selection.** `ForwardBatch::lora` (I32 [1]), `ForwardRowsBatch::lora` (I32 [B]) and
+  `ForwardRowsVerifyBatch::lora` (I32 [B], each row's W columns) carry the adapter slot or -1,
+  staged in the call's pinned input block (`IoLayout::lora`), so captured graphs read each replay's
+  selection (`ops::LoraColumns::device_slot`). With adapters loaded every layer launches the sites
+  in every text-model call; a sequence that selects none keeps its columns bit for bit.
+  `Forward::LoraLayerScope` sets the running layer's selection and sites and clears them after it,
+  so the MTP drafter (`run_mtp`) never adapts; verification does.
+- **Workspace.** The sites share one device buffer (`ProgramDevicePlan::lora`: the adapters' BF16
+  matrices, FP32 ablations, and `ops::lora_workspace_bytes` at the widest call). They never overlap:
+  the mixer's site runs on the main stream before the shared expert forks, and the shared expert's
+  site runs on the side stream before the join.
+- **Context cache.** `identity_tag` is derived per (steering vector, adapter) selection
+  (`derive_variant_tags`); a vector alone keeps the tag it had before adapters existed.
 
 ## MTP drafter
 

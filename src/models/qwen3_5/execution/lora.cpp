@@ -14,12 +14,6 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-std::uint16_t to_bf16(float value) {
-    const auto bits = std::bit_cast<std::uint32_t>(value);
-    // Round to nearest even; every value here is finite (the loader refuses others).
-    return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
-}
-
 float from_bf16(std::uint16_t value) { return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16U); }
 
 // The +1/-1 signs of a rotated Use, read back from the device; empty for an ordinary matrix.
@@ -32,42 +26,8 @@ std::vector<float> host_signs(const Tensor& signs) {
     return out;
 }
 
-// Host staging of every matrix, 16-byte aligned offsets into one upload.
-class Packer {
-public:
-    // Appends `rows` rows of `width` values from `source` (row-major, `source_width` values per
-    // row), padding every row to `width` and the matrix to `padded_rows` rows with zeros. Returns
-    // the offset in BF16 elements.
-    std::size_t add(const float* source, std::size_t rows, std::size_t source_width, std::size_t width,
-                    std::size_t padded_rows) {
-        const std::size_t offset = data_.size();
-        data_.resize(offset + padded_rows * width, 0);
-        for (std::size_t r = 0; r < rows; ++r) {
-            for (std::size_t c = 0; c < source_width; ++c) {
-                data_[offset + r * width + c] = to_bf16(source[r * source_width + c]);
-            }
-        }
-        data_.resize((data_.size() + 7) / 8 * 8, 0);
-        return offset;
-    }
-    // A zero block of `count` values (an absent section of a stacked A).
-    std::size_t zeros(std::size_t count) {
-        const std::size_t offset = data_.size();
-        data_.resize((offset + count + 7) / 8 * 8, 0);
-        return offset;
-    }
-    [[nodiscard]] const std::vector<std::uint16_t>& data() const noexcept { return data_; }
-
-private:
-    std::vector<std::uint16_t> data_;
-};
-
-// Pending pointer fix-ups: an element offset into the upload, written into a pointer slot once the
-// device buffer exists.
-struct Fixup {
-    const void** slot;
-    std::size_t offset;
-};
+using Packer = LoraPacker;
+using Fixup  = LoraFixup;
 
 } // namespace
 
@@ -227,11 +187,7 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
         }
     }
 
-    const auto& data = packer.data();
-    out->storage     = DeviceBuffer(std::max<std::size_t>(data.size() * sizeof(std::uint16_t), 16));
-    if (!data.empty()) { out->storage.copy_from_host(data.data(), data.size() * sizeof(std::uint16_t)); }
-    auto* base = static_cast<std::uint16_t*>(out->storage.p);
-    for (const Fixup& fixup : fixups) { *fixup.slot = base + fixup.offset; }
+    out->storage = packer.upload(fixups);
     return out;
 }
 
@@ -262,6 +218,46 @@ void apply_lora_site(const LoraSite& site, const Tensor& x, std::span<Tensor> ou
     }
     ops::lora_apply(x, site.down, std::span<const ops::LoraUp>(up.data(), outputs.size()), columns,
                     workspace, stream);
+}
+
+} // namespace ninfer::models::qwen3_5::execution
+
+namespace ninfer::models::qwen3_5::execution {
+namespace {
+
+std::uint16_t round_bf16(float value) {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    // Round to nearest even; every value here is finite (the loaders refuse others).
+    return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+}
+
+} // namespace
+
+std::size_t LoraPacker::add(const float* source, std::size_t rows, std::size_t source_width, std::size_t width,
+                            std::size_t padded_rows) {
+    const std::size_t offset = data_.size();
+    data_.resize(offset + padded_rows * width, 0);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t c = 0; c < source_width; ++c) {
+            data_[offset + r * width + c] = round_bf16(source[r * source_width + c]);
+        }
+    }
+    data_.resize((data_.size() + 7) / 8 * 8, 0);
+    return offset;
+}
+
+std::size_t LoraPacker::zeros(std::size_t count) {
+    const std::size_t offset = data_.size();
+    data_.resize((offset + count + 7) / 8 * 8, 0);
+    return offset;
+}
+
+DeviceBuffer LoraPacker::upload(const std::vector<LoraFixup>& fixups) const {
+    DeviceBuffer storage(std::max<std::size_t>(data_.size() * sizeof(std::uint16_t), 16));
+    if (!data_.empty()) { storage.copy_from_host(data_.data(), data_.size() * sizeof(std::uint16_t)); }
+    auto* base = static_cast<std::uint16_t*>(storage.p);
+    for (const LoraFixup& fixup : fixups) { *fixup.slot = base + fixup.offset; }
+    return storage;
 }
 
 } // namespace ninfer::models::qwen3_5::execution

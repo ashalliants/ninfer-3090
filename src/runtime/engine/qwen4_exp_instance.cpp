@@ -16,6 +16,8 @@
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen4_exp/execution/lora.h"
+#include "models/qwen4_exp/lora.h"
 #include "models/qwen4_exp/memory_plan.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
@@ -269,8 +271,19 @@ void validate(const EngineOptions& options) {
             }
         }
     }
-    if (!options.loras.empty()) {
-        refuse("has no LoRA route: --lora adapters are for the dense Qwen3.5 / 3.6 / 3.8 models");
+    // --lora NAME=DIR: PEFT adapters on the mixer outputs and the shared expert (models/qwen4_exp/
+    // lora.h), selected per request.
+    if (options.loras.size() > models::qwen4_exp::execution::kMaxLoraAdapters) {
+        refuse("holds at most " + std::to_string(models::qwen4_exp::execution::kMaxLoraAdapters) +
+               " --lora adapters");
+    }
+    for (std::size_t i = 0; i < options.loras.size(); ++i) {
+        if (options.loras[i].name.empty()) { refuse("has a --lora adapter with no name (an empty request lora means none)"); }
+        for (std::size_t j = i + 1; j < options.loras.size(); ++j) {
+            if (options.loras[i].name == options.loras[j].name) {
+                refuse("has two --lora adapters named '" + options.loras[i].name + "'");
+            }
+        }
     }
     // A single --devices entry selects the card (Engine builds its DeviceContext from it), so it is
     // honored; more than one entry, or per-stage layer counts, would need pipeline stages.
@@ -330,6 +343,13 @@ std::vector<std::string> graft_names(const std::vector<GraftSource>& grafts) {
     return names;
 }
 
+std::vector<std::string> lora_names(const std::vector<LoraSource>& loras) {
+    std::vector<std::string> names;
+    names.reserve(loras.size());
+    for (const LoraSource& source : loras) { names.push_back(source.name); }
+    return names;
+}
+
 } // namespace
 
 Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> source, const EngineOptions& options)
@@ -344,7 +364,8 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
                                                .media_live_bytes         = options.media_live_bytes,
                                                .media_preprocess_threads = options.media_preprocess_threads,
                                                .vision_max_merged_tokens = options.vision_max_merged_tokens,
-                                               .steering_names           = graft_names(options.grafts)})),
+                                               .steering_names           = graft_names(options.grafts),
+                                               .lora_names               = lora_names(options.loras)})),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
@@ -382,6 +403,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             models::qwen4_exp::load_steering_vector(source, static_cast<std::int32_t>(config.hidden_size),
                                                     static_cast<std::int32_t>(config.num_hidden_layers))));
     }
+    // The LoRA adapters (--lora): read and checked before anything is pinned or loaded.
+    std::vector<std::shared_ptr<const models::qwen4_exp::LoraAdapter>> loras;
+    for (const LoraSource& source : options.loras) {
+        loras.push_back(std::make_shared<const models::qwen4_exp::LoraAdapter>(
+            models::qwen4_exp::load_lora_adapter(source, config)));
+    }
     const auto hot_embedding = models::qwen4_exp::plan_hot_embedding(config.vocab_size, config.hidden_size,
                                                                      next.hot_embedding_rows,
                                                                      plan.token_embedding_format());
@@ -389,6 +416,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The Program's options (the context cache's Host tier is set once the RAM ledger sized it).
     models::qwen4_exp::ProgramOptions program_options;
     program_options.steering        = steering;
+    program_options.loras           = loras;
     program_options.device          = device.device;
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;

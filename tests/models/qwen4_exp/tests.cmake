@@ -234,6 +234,12 @@ ninfer_add_test(ninfer_qwen4_exp_steering_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_steering.cpp"
   LIBRARIES ninfer_model_loading)
 
+# Host only: the LoRA adapter loader (--lora NAME=DIR on Qwen3.8-Flash-Next) on a small geometry: the
+# three targets, the GDN out_proj's value-head reorder, the routed ablation, the digest, every refusal.
+ninfer_add_test(ninfer_qwen4_exp_lora_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
+  LIBRARIES ninfer_model_loading ninfer::json)
+
 # GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT and NINFER_TEST_STEERING_VECTOR, a
 # GGUF control vector for the model): refusal steering (--graft NAME=PATH) through the Engine. The
 # steered and unsteered ids differ; the two decode side by side in two lanes with each one's solo
@@ -243,3 +249,12 @@ ninfer_add_test(ninfer_qwen4_exp_steering_real_test
   STANDALONE
   LIBRARIES ninfer_engine ninfer_core)
 set_tests_properties(ninfer_qwen4_exp_steering_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT and NINFER_TEST_FLASH_NEXT_LORA, a
+# PEFT adapter directory for the model): LoRA adapters (--lora NAME=DIR) through the Engine. A zero
+# adapter is bitwise the base model; the real one changes the ids, per row and per cache identity.
+ninfer_add_test(ninfer_qwen4_exp_lora_real_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_real.cpp"
+  LIBRARIES ninfer_engine ninfer_core)
+set_tests_properties(ninfer_qwen4_exp_lora_real_test PROPERTIES SKIP_RETURN_CODE 77)

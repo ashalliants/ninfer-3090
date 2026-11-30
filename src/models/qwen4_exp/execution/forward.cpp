@@ -79,10 +79,18 @@ void project_pair(const Tensor& x, const LinearParameters& a, const LinearParame
     project(x, b, out_b, work, s, ggml_decode_mma);
 }
 
+// The shared expert's LoRA site for one call (ForwardOptions::lora).
+struct SharedLora {
+    const qwen3_5::execution::LoraSite* site = nullptr;
+    const LoraCall* call                     = nullptr;
+    WorkspaceArena* workspace                = nullptr;
+};
+
 // A MoE block's shared expert: gate/up, SiLU-mul, down on `s`. Its tensors come from `tensors`, its
 // Linears' scratch from `scratch` (the same arena, or the side stream's carve of it).
+// `lora` (null: none) adapts its down projection: the selected sequences' LoRA (ForwardOptions::lora).
 Tensor shared_expert(const MoeParameters& p, const Tensor& x, std::int32_t I, std::int32_t H, WorkspaceArena& tensors,
-                     WorkspaceArena& scratch, cudaStream_t s, bool ggml_decode_mma) {
+                     WorkspaceArena& scratch, cudaStream_t s, bool ggml_decode_mma, const SharedLora* lora = nullptr) {
     const std::int32_t T = x.ne[1];
     Tensor g = tensors.alloc(DType::BF16, {I, T});
     Tensor u = tensors.alloc(DType::BF16, {I, T});
@@ -91,6 +99,10 @@ Tensor shared_expert(const MoeParameters& p, const Tensor& x, std::int32_t I, st
     ops::silu_mul(g, u, product, s);
     Tensor shared = tensors.alloc(DType::BF16, {H, T});
     project(product, p.shared_down, shared, scratch, s, ggml_decode_mma);
+    if (lora != nullptr) {
+        auto scope = lora->workspace->scope();
+        apply_lora(*lora->site, product, shared, *lora->call, *lora->workspace, s);
+    }
     return shared;
 }
 
@@ -153,6 +165,21 @@ void require_hc_int8(const Parameters& parameters, const HcInt8Copies* copies, b
             throw std::invalid_argument("Qwen4Exp forward: --hc-int8 needs an int8 copy of every hyper-connection mixer");
         }
     }
+}
+
+// ForwardOptions::lora: the table must match the model's blocks and hidden size and come with its
+// workspace; returns the workspace's arena (null without a table).
+std::unique_ptr<WorkspaceArena> require_lora(const Parameters& parameters, const LoraTable* table,
+                                             DeviceSpan workspace) {
+    if (table == nullptr) { return nullptr; }
+    const TextConfig& c = parameters.model.config();
+    if (table->layers.size() != c.num_hidden_layers || table->hidden != static_cast<std::int32_t>(c.hidden_size)) {
+        throw std::invalid_argument("Qwen4Exp forward: the LoRA table does not match the model's layers and hidden size");
+    }
+    if (table->rank > 0 && workspace.data == nullptr) {
+        throw std::invalid_argument("Qwen4Exp forward: LoRA adapters need ForwardOptions::lora_workspace");
+    }
+    return std::make_unique<WorkspaceArena>(workspace);
 }
 
 // ForwardOptions::steering: the table must match the model's blocks and hidden size.
@@ -279,11 +306,12 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
       cold_embedding_(options.cold_embedding), gdn_head_map_(options.gdn_head_map),
       moe_precast_input_(options.moe_precast_input), moe_gate_up_registers_(options.moe_gate_up_registers),
       moe_fused_route_(options.moe_fused_route), hc_int8_(options.hc_int8), hc_fused_read_(options.hc_fused_read),
-      ggml_decode_mma_(options.ggml_decode_mma), steering_(options.steering), draft_head_(options.draft_head),
-      draft_head_ids_(options.draft_head_ids) {
+      ggml_decode_mma_(options.ggml_decode_mma), steering_(options.steering), lora_(options.lora),
+      draft_head_(options.draft_head), draft_head_ids_(options.draft_head_ids) {
     require_hc_int8(parameters_, hc_int8_, hc_fused_read_);
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
+    lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
     if (state_.gdn_conv.size() != config_.gdn_layers || state_.gdn_recurrent.size() != config_.gdn_layers ||
         state_.ple_slot.dtype != DType::I32 || state_.ple_slot.numel() != 1 ||
         state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
@@ -313,11 +341,12 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
       cold_embedding_(options.cold_embedding), gdn_head_map_(options.gdn_head_map),
       moe_precast_input_(options.moe_precast_input), moe_gate_up_registers_(options.moe_gate_up_registers),
       moe_fused_route_(options.moe_fused_route), hc_int8_(options.hc_int8), hc_fused_read_(options.hc_fused_read),
-      ggml_decode_mma_(options.ggml_decode_mma), steering_(options.steering), draft_head_(options.draft_head),
-      draft_head_ids_(options.draft_head_ids) {
+      ggml_decode_mma_(options.ggml_decode_mma), steering_(options.steering), lora_(options.lora),
+      draft_head_(options.draft_head), draft_head_ids_(options.draft_head_ids) {
     require_hc_int8(parameters_, hc_int8_, hc_fused_read_);
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
+    lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
     if (mtp.has_value() != parameters_.mtp.has_value()) {
         throw std::invalid_argument("Qwen4Exp forward: the MTP drafter's parameters and state go together");
     }
@@ -767,6 +796,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     const std::int32_t T = batch.ids.ne[0];
     const auto& block    = parameters_.layers[layer];
     auto scope           = work_->scope();
+    const LoraLayerScope lora(*this, layer, batch.lora, T);
     if (block.ple) { ple(*block.ple, residual, batch); }
     Tensor inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), T});
     Tensor xa     = mix(block.attn_hc, residual, &inject);
@@ -795,6 +825,25 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         copy_tap(tap->moe_outputs, layer, ym, s);
         copy_tap(tap->residuals, layer, residual, s);
     }
+}
+
+Forward::LoraLayerScope::LoraLayerScope(Forward& forward, std::uint32_t layer, const Tensor& select,
+                                        std::int32_t width)
+    : forward_(forward) {
+    if (forward.lora_ == nullptr || select.data == nullptr) { return; }
+    forward.lora_call_  = lora_call(select, width);
+    forward.lora_block_ = &forward.lora_->layers.at(layer);
+}
+
+Forward::LoraLayerScope::~LoraLayerScope() {
+    forward_.lora_call_  = {};
+    forward_.lora_block_ = nullptr;
+}
+
+void Forward::adapt_mixer_output(const Tensor& x, Tensor& y) {
+    if (lora_block_ == nullptr || !lora_call_.any()) { return; }
+    auto scope = lora_work_->scope();
+    apply_lora(lora_block_->mixer_output, x, y, lora_call_, *lora_work_, device_.stream);
 }
 
 void Forward::steer(std::uint32_t layer, Tensor& residual, const Tensor& select) {
@@ -985,6 +1034,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                        config_.rms_norm_eps, normed, device_.execution_view());
     Tensor y = work_->alloc(DType::BF16, {H, T});
     project(normed.view({VW, T}), p.output, y, *work_, s, ggml_decode_mma_);
+    adapt_mixer_output(normed.view({VW, T}), y);
     return y;
 }
 
@@ -1062,6 +1112,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::ui
     ops::sigmoid_mul(gate, out, s);
     Tensor y = work_->alloc(DType::BF16, {H, T});
     project(out.view({QW, T}), p.output, y, *work_, s, ggml_decode_mma_);
+    adapt_mixer_output(out.view({QW, T}), y);
     return y;
 }
 
@@ -1079,6 +1130,13 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     const auto& m        = config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
     const std::int32_t I = dim(m.shared_intermediate);
+    // The selected sequences' LoRA on the shared expert's down projection (none in the drafter,
+    // which calls shared_expert itself).
+    std::optional<SharedLora> shared_lora_value;
+    if (lora_block_ != nullptr && lora_call_.any()) {
+        shared_lora_value = SharedLora{&lora_block_->shared_down, &lora_call_, lora_work_.get()};
+    }
+    const SharedLora* shared_lora = shared_lora_value ? &*shared_lora_value : nullptr;
     // With the side stream the shared expert is enqueued first, beside everything below: its tensors
     // and the carve its Linears take scratch from are allocated before the routed experts' and stay
     // live until the join, so neither stream reuses memory the other may still be reading.
@@ -1088,7 +1146,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         // After the fused read the side stream waits for x alone (the fork event the read recorded).
         fork.emplace(*side_, s, read != nullptr && read->forked);
         WorkspaceArena scratch(work_->alloc_bytes(shared_expert_scratch_bytes(p, T, T)));
-        shared = shared_expert(p, x, I, H, *work_, scratch, side_->stream, ggml_decode_mma_);
+        shared = shared_expert(p, x, I, H, *work_, scratch, side_->stream, ggml_decode_mma_, shared_lora);
     }
     ops::MoeRouting routing;
     ops::MoeDispatch dispatch;
@@ -1179,11 +1237,13 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     if (fork) {
         fork->join();
     } else {
-        shared = shared_expert(p, x, I, H, *work_, *work_, s, ggml_decode_mma_);
+        shared = shared_expert(p, x, I, H, *work_, *work_, s, ggml_decode_mma_, shared_lora);
     }
     // The CPU's outputs, before the combine reads them (the experts' workspace is still reserved: it
     // was allocated before the shared expert's tensors and the scope ends with the layer).
     if (cpu) { ops::moe_experts_cpu_wait(x, dispatch, source, max_jobs, expert_ws.data, outputs, s); }
+    // ForwardOptions::lora: the selected sequences' routed ablation on every routed expert's output.
+    if (lora_ != nullptr && lora_call_.any()) { apply_routed_ablation(*lora_, layer, outputs, K, lora_call_, s); }
     Tensor y = work_->alloc(DType::BF16, {H, T});
     if (inject != nullptr && residual != nullptr) {
         ops::moe_combine_inject(outputs, routing, shared, y, *inject, *residual, s);
@@ -1275,6 +1335,7 @@ void Forward::layer_rows(std::uint32_t layer, const ForwardRowsBatch& batch) {
     const std::int32_t B = residual_.ne[1];
     const auto& block    = parameters_.layers[layer];
     auto scope           = work_->scope();
+    const LoraLayerScope lora(*this, layer, batch.lora, 1);
     if (block.ple) {
         ple_inject(*block.ple, residual_, batch.ngram_rows, /*columnwise=*/true, nullptr, rows_->state.ple_conv,
                    batch.slot_ids, batch.slot_ids);
@@ -1352,6 +1413,7 @@ Tensor Forward::gdn_rows(const GdnParameters& p, const Tensor& x, std::uint32_t 
                        config_.rms_norm_eps, normed, device_.execution_view());
     Tensor y = work_->alloc(DType::BF16, {H, B});
     project(normed.view({VW, B}), p.output, y, *work_, s, ggml_decode_mma_);
+    adapt_mixer_output(normed.view({VW, B}), y);
     return y;
 }
 
@@ -1428,6 +1490,7 @@ Tensor Forward::attention_rows(const AttentionParameters& p, const Tensor& x, st
     ops::sigmoid_mul(gate, out, s);
     Tensor y = work_->alloc(DType::BF16, {H, B});
     project(out.view({QW, B}), p.output, y, *work_, s, ggml_decode_mma_);
+    adapt_mixer_output(out.view({QW, B}), y);
     return y;
 }
 
@@ -1514,6 +1577,8 @@ void Forward::layer_rows_verify(std::uint32_t layer, const ForwardRowsVerifyBatc
     const std::int32_t T = residual_.ne[1];
     const auto& block    = parameters_.layers[layer];
     auto scope           = work_->scope();
+    const LoraLayerScope lora(*this, layer, batch.lora,
+                              batch.lora.data != nullptr ? T / static_cast<std::int32_t>(batch.lora.numel()) : 1);
     if (block.ple) {
         // The round's inputs are recorded for the commit fold (per row, [C, W, B] -- matching what
         // ple_conv_commit wants later); the forward call here needs the same storage flattened to
@@ -1611,6 +1676,7 @@ Tensor Forward::gdn_rows_verify(const GdnParameters& p, const Tensor& x, std::ui
                        config_.rms_norm_eps, normed, device_.execution_view());
     Tensor y = work_->alloc(DType::BF16, {H, T});
     project(normed.view({VW, T}), p.output, y, *work_, s, ggml_decode_mma_);
+    adapt_mixer_output(normed.view({VW, T}), y);
     return y;
 }
 
@@ -1701,6 +1767,7 @@ Tensor Forward::attention_rows_verify(const AttentionParameters& p, const Tensor
     ops::sigmoid_mul(gate, out, s);
     Tensor y = work_->alloc(DType::BF16, {H, T});
     project(out.view({QW, T}), p.output, y, *work_, s, ggml_decode_mma_);
+    adapt_mixer_output(out.view({QW, T}), y);
     return y;
 }
 

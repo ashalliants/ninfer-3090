@@ -22,6 +22,7 @@
 #include "core/tensor.h"
 #include "models/qwen4_exp/execution/expert_stream.h"
 #include "models/qwen4_exp/execution/hc_int8_copies.h"
+#include "models/qwen4_exp/execution/lora.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "ninfer/ops/qsa.h"
@@ -150,6 +151,9 @@ struct ForwardBatch {
     // Refusal steering (ForwardOptions::steering): I32 [T], per column the steering set to remove
     // after each layer, or -1 for none. Unset: no column is steered.
     Tensor steer;
+    // LoRA (ForwardOptions::lora): I32 [1], the call's adapter slot or -1 for none, read by the
+    // kernels. Unset: no adapter.
+    Tensor lora;
 };
 
 // The MTP drafter's own QSA layer (a 13th attention layer through the same block table) and state.
@@ -250,6 +254,7 @@ struct ForwardRowsBatch {
     Tensor ngram_rows;               // U8 [row bytes, heads, B]: each column's n-gram rows
     Tensor residual_out;             // when set: BF16 [S*H, B], the final residual (the drafter's input)
     Tensor steer;                    // when set: I32 [B], each row's steering set or -1 (ForwardBatch::steer)
+    Tensor lora;                     // when set: I32 [B], each row's LoRA adapter slot or -1 (ForwardBatch::lora)
 };
 
 // Several rows, each verifying W consecutive speculative positions (the MTP drafter's anchor plus
@@ -295,6 +300,7 @@ struct ForwardRowsVerifyBatch {
     Tensor ngram_rows;               // U8 [row bytes, heads, B*W]: each column's n-gram rows
     Tensor residual_out;             // when set: BF16 [S*H, B*W], the drafter's next input
     Tensor steer;                    // when set: I32 [B*W], each column's steering set or -1
+    Tensor lora;                     // when set: I32 [B], each row's LoRA adapter slot or -1 (its W columns)
     const ForwardRowsVerify* verify = nullptr;
 };
 
@@ -407,6 +413,19 @@ struct ForwardOptions {
     // speculation then drafts without the direction and the target's verification, which does apply
     // it, accepts fewer drafts, never different tokens.
     const SteeringTable* steering = nullptr;
+    // LoRA adapters (--lora, models/qwen4_exp/lora.h): null (the default) runs no extra Op, and the
+    // outputs are bitwise those of a Forward without the option. Set, each layer of a call whose
+    // batch carries a selection (the batches' `lora`) adds the selected adapter's update to its
+    // mixer output (the GDN's or the attention's output projection) and the shared expert's down
+    // projection (ops::lora_apply, the device selection, so a captured graph serves every
+    // selection), and removes its routed ablation from the routed experts' outputs before the
+    // combine (ops::direction_project). A sequence that selects none (-1) keeps its columns bit for
+    // bit. Not applied to the MTP drafter: speculation drafts with the base model and the
+    // verification, which applies the adapter, accepts fewer drafts, never different tokens.
+    // `lora_workspace` holds LoraTable::site_workspace_bytes for the widest call; the LoRA sites run
+    // one at a time (the shared expert's on the side stream after the mixer's on the main stream).
+    const LoraTable* lora = nullptr;
+    DeviceSpan lora_workspace;
 };
 
 class Forward {
@@ -531,6 +550,20 @@ private:
     // just wrote (one launch); nothing when steering is off, the layer is not steered, or the call
     // selects no column.
     void steer(std::uint32_t layer, Tensor& residual, const Tensor& select);
+    // ForwardOptions::lora: the selection of the layer being run (lora_call_, lora_block_), set for
+    // the scope of one layer of the text model and cleared after it, so the drafter never adapts.
+    class LoraLayerScope {
+    public:
+        LoraLayerScope(Forward& forward, std::uint32_t layer, const Tensor& select, std::int32_t width);
+        ~LoraLayerScope();
+        LoraLayerScope(const LoraLayerScope&)            = delete;
+        LoraLayerScope& operator=(const LoraLayerScope&) = delete;
+
+    private:
+        Forward& forward_;
+    };
+    // Adds the selected adapter's mixer-output update to `y` from the projection's input `x`.
+    void adapt_mixer_output(const Tensor& x, Tensor& y);
     void ple(const PleParameters& p, Tensor& residual, const ForwardBatch& batch);
     // The PLE injection of a call's columns: n-gram rows to the projection (one column at a time
     // when `columnwise`), the gate, and the convolution over `states` from `source` to
@@ -640,6 +673,10 @@ private:
     const HcInt8Copies* hc_int8_ = nullptr; // ForwardOptions::hc_int8
     bool hc_fused_read_ = false; // ForwardOptions::hc_fused_read
     const SteeringTable* steering_ = nullptr; // ForwardOptions::steering
+    const LoraTable* lora_ = nullptr;          // ForwardOptions::lora
+    std::unique_ptr<WorkspaceArena> lora_work_; // over ForwardOptions::lora_workspace
+    LoraCall lora_call_;                        // the running layer's selection (LoraLayerScope)
+    const LoraBlock* lora_block_ = nullptr;     // the running layer's sites (LoraLayerScope)
     bool ggml_decode_mma_ = false; // ForwardOptions::ggml_decode_mma
     Weight draft_head_;                            // ForwardOptions::draft_head
     const std::int32_t* draft_head_ids_ = nullptr; // ForwardOptions::draft_head_ids (null: the full head)
