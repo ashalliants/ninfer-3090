@@ -106,6 +106,16 @@ ninfer_add_test(ninfer_json_schema_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_json_schema.cpp"
   LIBRARIES ninfer_grammar ninfer::json)
 
+# Qwen XML tool arguments straight from the vendored converter: free-form strings share one rule
+# (#538). Host only; reaches into xgrammar's private headers like ninfer_grammar does.
+ninfer_add_test(ninfer_qwen_xml_arguments_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_qwen_xml_arguments.cpp"
+  LIBRARIES ninfer_grammar ninfer_xgrammar ninfer::json)
+target_include_directories(ninfer_qwen_xml_arguments_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)
+target_include_directories(ninfer_qwen_xml_arguments_test SYSTEM PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
+
 add_test(NAME ninfer_json_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "PYTHONUTF8=1" "NINFER_SCHEMA_PROBE=$<TARGET_FILE:ninfer_json_schema_test>"

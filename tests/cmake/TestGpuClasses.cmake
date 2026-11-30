@@ -69,6 +69,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_jinja_test
   ninfer_json_schema_oracle_test
   ninfer_json_schema_test
+  ninfer_qwen_xml_arguments_test
   ninfer_kernel_bandwidth_test
   ninfer_kv_capacity_test
   ninfer_gpu_telemetry_test
