@@ -105,6 +105,16 @@ A B B A against master `c043c2069`:
 Plain decode is unchanged (42.7 tok/s, same output). Three of the five prompts give master's text; two differ at
 near-ties, as `--verify-a8` already allows. RTX 3090: not affected (the stream is compiled for `sm_70` only).
 
+## Tesla V100 (`sm_70`): Inkling-2-Mini shared KV pool (2026-11-30, opt-in)
+
+With `--max-concurrency` above 1, `--kv-capacity N|auto` now gives Inkling-2's lanes one pool of KV pages instead of a
+ring of `--max-context` each (issue #669). Decode speed is unchanged and so is every output: 200 W, 8,192 context, N
+different greedy chats of 256 tokens at once, A B B A against the rings, 215.4 / 215.1 tok/s rings and 215.6 / 215.4
+pooled at 8 lanes, 257.9 / 257.7 and 257.8 / 257.5 at 16. What changes is the context: at 16 lanes asking for
+131,072, the rings fit 20,992 positions per request (and a 256-token prefill chunk), while `--kv-capacity auto` shares
+287,104 positions (720,576 with `--kv-dtype rk8v4`) and lets each request take the full 131,072 at a 2,048 chunk.
+RTX 3090: NOT RUN. Details: [Inkling-2-Mini spec, "Shared KV pool"](maintainer/inkling2-model.md#shared-kv-pool---kv-capacity-issue-669).
+
 ## Tesla V100 (`sm_70`): Inkling-2-Mini batched decode of up to 16 requests (2026-11-28)
 
 `--max-concurrency` now takes up to 16 for Inkling-2 (other models stay at 8). The batched decode attends in groups of

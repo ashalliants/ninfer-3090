@@ -2164,3 +2164,21 @@ context).
   `--fit-context` with `--kv-capacity` is refused by the server, as on every route.
 - Reported: the Engine's `kv_capacity` and `/metrics` `device_kv_capacity_pages` are the pool's;
   `device_kv_used_pages` counts mapped pages, idle caches included.
+
+Measured on the V100 (32 GB, sm_70, Q8 artifact, 200 W, 2026-11-30; no thermal throttle samples, only the power cap):
+
+| | rings | shared pool |
+|---|---|---|
+| 8 lanes, 8,192 context, 8 greedy chats of 256 tokens (A B B A) | 215.4 / 215.1 tok/s | 215.6 / 215.4 tok/s (`--kv-capacity 65536`) |
+| 16 lanes, same (A B B A) | 257.9 / 257.7 tok/s | 257.8 / 257.5 tok/s (`--kv-capacity 131072`) |
+| 16 lanes asking `--max-context 131072` | 20,992 positions per request (fitted), prefill chunk 256 | `--kv-capacity auto`: 287,104 positions shared (4,486 pages), up to 131,072 a request, prefill chunk 2,048; 720,576 (11,259 pages) with `--kv-dtype rk8v4` |
+| 16 conversations of 3 turns at once (mixed prompts up to about 2,600 tokens, 192 tokens a turn), at those limits | 138.6 tok/s aggregate | 142.7 tok/s; 146.3 with `rk8v4` |
+
+- The pool's decode costs nothing measurable: the same aggregate at 8 and 16 lanes, and every output identical to the
+  rings' (the same 8 and 16 output hashes).
+- With 16 lanes the rings fit 20,992 positions per request; the pool lets any request take the full 131,072 while
+  the 16 share 287,104, and keeps the widest prefill chunk (the rings had to fall to 256 to fit). The multi-turn
+  replay's outputs differ from the rings' only on the conversations whose prompts are longer than 256 tokens, which
+  prefill in other chunks there.
+- No preemption in these runs (`/metrics` `preemptions_total` 0); the Engine test's pressure case covers it.
+- RTX 3090: NOT RUN.

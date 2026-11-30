@@ -736,6 +736,9 @@ Gen3 x4 eGPU) unless a figure says 200 W:
   are found. One request at a time; prefill past 100K is 5-8% slower. Off by default.
 - **Several requests:** `--max-concurrency` up to 16, **248.2 tok/s** aggregate at 16 (210.8 at 8, 179.4 at 4;
   2026-11-28), each request's tokens the same as alone. Requests at N > 1 decode without DSpark.
+  With `--kv-capacity N|auto` (opt-in) the requests share one KV pool, as the other models' lanes do: at 16 requests
+  asking for 131,072 context, each can take all 131,072 from 287,104 shared positions instead of 20,992 each, at the
+  same decode speed (257.8 against 257.9 tok/s, 2026-11-30).
 - **Adapters:** LoRAs on any linear module (attention, routed experts, head) and per-visit ablation grafts
   (`--lora`, `--graft`, selected per request). Two uncensoring adapters take the refusals on 20 harmful prompts from
   20/20 to 0/20 and decode 4-5% slower; [ccore's 3D Coder](https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder)
