@@ -10,10 +10,11 @@
 // the cursor and a restore resumes from it. Every call is appended to an event log, and a hook runs
 // on the worker thread before each execution unit so a test can hold the Engine at a known point.
 //
-// What it is not: the real Program. It has no memory, no speculation and no media, and its only
-// checkpoints are shared prefixes a test installs (add_shared_prefix); its pause always saves a
-// snapshot, restores always succeed and a context transaction takes exactly one poll. It checks
-// the Engine's logic and the order of its calls, not GPU behaviour.
+// What it is not: the real Program. It has no memory, no speculation and no media. Its only
+// checkpoints are shared prefixes, installed by a test (add_shared_prefix) or captured by a
+// capture_shared prompt at its shared_tokens, and continuations restored from an image; its pause
+// always saves a snapshot, restores always succeed and a context transaction takes exactly one
+// poll. It checks the Engine's logic and the order of its calls, not GPU behaviour.
 //
 // Lossy prefill (Program::enable_lossy, docs/maintainer/lossy-long-prefill.md) is modelled the
 // way the Engine sees it: a plan with lossy() prefills exactly to M, then scout steps report
@@ -79,6 +80,12 @@ struct PreparedPrompt {
     // installed add_shared_prefix checkpoint of that group serves.
     std::uint64_t shared_group  = 0;
     std::uint32_t shared_tokens = 0;
+    // The plan captures that shared prefix itself, as the real plan's SharedPrefix capture group
+    // does: its prefill stops at shared_tokens, offers the capture (capture_ready) and publishes a
+    // SharedPrefix checkpoint. Such a plan also publishes its continuation, as a real plan with a
+    // context cache does, so the cache adopts the request as an owner (ResourceManager::publish
+    // takes a checkpoint only from an owner).
+    bool capture_shared = false;
 };
 
 struct LossyPlan {
@@ -139,6 +146,11 @@ public:
         if (prompt.lossy_exact_end) { lossy_ = LossyPlan{*prompt.lossy_exact_end}; }
         shared_group_  = prompt.shared_group;
         shared_tokens_ = prompt.shared_tokens;
+        if (prompt.capture_shared && shared_group_ != 0 && shared_tokens_ != 0 &&
+            shared_tokens_ < prompt.tokens) {
+            capture_frontier_                = shared_tokens_;
+            summary_.publish_continuation    = true;
+        }
     }
     RequestBasePlan(std::uint64_t id, std::uint32_t prompt_tokens, std::uint32_t output_tokens) {
         id_                         = id;
@@ -152,8 +164,15 @@ public:
 
     [[nodiscard]] const RequestPlanSummary& summary() const noexcept { return summary_; }
     [[nodiscard]] const CacheAdvice& context_cache() const noexcept { return advice_; }
-    [[nodiscard]] std::vector<std::uint32_t> capture_frontiers() const { return {}; }
-    [[nodiscard]] std::vector<std::uint32_t> shared_prefix_frontiers() const { return {}; }
+    // The one capture group a capture_shared plan has: the shared prefix, role SharedPrefix.
+    [[nodiscard]] std::vector<std::uint32_t> capture_frontiers() const {
+        return capture_frontier_ ? std::vector<std::uint32_t>{capture_frontier_}
+                                 : std::vector<std::uint32_t>{};
+    }
+    [[nodiscard]] std::vector<std::uint32_t> shared_prefix_frontiers() const {
+        return capture_frontiers();
+    }
+    [[nodiscard]] std::uint32_t capture_frontier() const noexcept { return capture_frontier_; }
     [[nodiscard]] std::optional<Key> prefix_shortlist_key(std::uint32_t frontier) const noexcept {
         if (frontier > summary_.prompt_tokens) { return std::nullopt; }
         if (shared_group_ != 0 && frontier <= shared_tokens_) {
@@ -193,6 +212,7 @@ private:
     std::optional<LossyPlan> lossy_;
     std::uint64_t shared_group_  = 0;
     std::uint32_t shared_tokens_ = 0;
+    std::uint32_t capture_frontier_ = 0; // 0: no capture
     std::uint32_t gap_begin_     = 0;
     std::uint32_t gap_kept_      = 0;
     std::uint32_t gap_dropped_   = 0;
@@ -534,6 +554,7 @@ struct Event {
         ScoutEnd,    // a scout ended early and its lane was restored to M (abort, abort_lossy_scout)
         Reclaim,     // a reclaim step freed part of a binding's shortage (see
                      // set_admission_reclaim_steps)
+        Capture,     // a capture published a SharedPrefix checkpoint; position: its frontier
     } kind;
     std::uint32_t lane       = 0;
     std::uint64_t request    = 0; // the plan's id
@@ -577,6 +598,8 @@ public:
         shared_.push_back({group, frontier});
         return handle;
     }
+    // Set by a test: export_checkpoints throws, as a Program that cannot copy a point out would.
+    std::atomic<bool> export_throws{false};
     // Lossy prefill: the kept share of U a selection reports (1: keeps everything, so skipped),
     // whether enable_lossy takes anything at all, and the scout's cost share.
     void set_lossy_keep(double keep) noexcept { lossy_keep_ = keep; }
@@ -630,8 +653,8 @@ public:
         return source;
     }
 
-    // ---- checkpoints: installed shared prefixes (add_shared_prefix) and continuations restored
-    // from a checkpoint image (import_checkpoints) ----
+    // ---- checkpoints: shared prefixes, installed (add_shared_prefix) or captured, and
+    // continuations restored from a checkpoint image (import_checkpoints) ----
     [[nodiscard]] Key checkpoint_key(CheckpointHandle handle, std::uint32_t frontier) const {
         if (const auto* shared = shared_prefix(handle)) {
             return Key{{shared->group, 1}, frontier, 0};
@@ -684,7 +707,14 @@ public:
                (snapshots_.count(handle.index) != 0 || shared_prefix(handle) != nullptr ||
                 restored_point(handle) != nullptr);
     }
-    [[nodiscard]] bool release_checkpoint(CheckpointHandle) noexcept { return false; }
+    // Only a captured shared prefix can be released (the Engine never releases an installed one,
+    // which it pins); its handle is then no longer valid.
+    [[nodiscard]] bool release_checkpoint(CheckpointHandle handle) noexcept {
+        const auto* shared = shared_prefix(handle);
+        if (shared == nullptr || !shared->captured) { return false; }
+        shared_[handle.index - kSharedBase].released = true;
+        return true;
+    }
     [[nodiscard]] bool revoke_snapshot(ResumeState&) noexcept { return false; }
     [[nodiscard]] std::size_t pause_state_image_unplaced(SequenceHandle) const { return 0; }
     [[nodiscard]] ContextResourceUsage snapshot_resources(const ResumeState&) const { return {}; }
@@ -838,12 +868,26 @@ public:
                 lanes_[sequence.lane].cursor, save_snapshot});
         return true;
     }
-    [[nodiscard]] bool start_capture(SequenceHandle) { return false; }
+    // A capture offered by advance_prefill (capture_ready) opens a Capture transaction, whose poll
+    // publishes the SharedPrefix checkpoint. The fake's checkpoints take no memory, so there is
+    // nothing to reserve ahead of one: prepare_capture has nothing to prepare.
+    [[nodiscard]] bool start_capture(SequenceHandle sequence) {
+        if (transaction_ || !valid(sequence) || !lanes_[sequence.lane].capture_pending) {
+            return false;
+        }
+        Transaction tx;
+        tx.kind      = ContextOperationKind::Capture;
+        tx.lane      = sequence.lane;
+        transaction_ = tx;
+        return true;
+    }
     [[nodiscard]] bool capture_is_input(SequenceHandle) const { return false; }
     [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle) {
         return std::nullopt;
     }
-    void skip_capture(SequenceHandle) {}
+    void skip_capture(SequenceHandle sequence) {
+        if (valid(sequence)) { lanes_[sequence.lane].capture_pending = false; }
+    }
     [[nodiscard]] bool has_context_transaction() const noexcept { return transaction_.has_value(); }
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
 
@@ -892,6 +936,17 @@ public:
             progress.paused.emplace(lane.cursor, lane.generated, snapshot, lane.base, carried);
             record({Event::Kind::PauseDone, tx.lane, lane.plan, 0, 0, lane.cursor, tx.snapshot});
             lane = Lane{};
+        } else if (tx.kind == ContextOperationKind::Capture) {
+            // A new, unpinned SharedPrefix point over the lane's prefix: its key is the plan's
+            // shortlist key there, so a later request of the same group is served by it.
+            Lane& lane           = lanes_[tx.lane];
+            lane.capture_pending = false;
+            const CheckpointHandle handle{kSharedBase + static_cast<std::uint32_t>(shared_.size()), 1};
+            shared_.push_back({.group    = lane.base_plan.shared_group(),
+                               .frontier = lane.cursor,
+                               .captured = true});
+            progress.captured_checkpoints.push_back(handle);
+            record({Event::Kind::Capture, tx.lane, lane.plan, 0, 0, lane.cursor, false});
         }
         return progress;
     }
@@ -932,6 +987,10 @@ public:
             }
         }
         if (!resuming) {
+            // A step stops at the next capture frontier, as the real Program's chunks stop at a
+            // capture group.
+            const std::uint32_t capture = lane.base_plan.capture_frontier();
+            if (capture > lane.cursor) { exact_limit = std::min(exact_limit, capture - lane.cursor); }
             const std::uint32_t remaining = std::min(lane.prompt - lane.cursor, exact_limit);
             step                          = std::min(chunk_, remaining);
             const std::uint32_t uncapped = step;
@@ -971,7 +1030,13 @@ public:
         progress.cap_applied             = resuming ? lane.slice_cap_applied : cap_narrowed;
         lane.cursor += step;
         record(event);
-        if (lane.cursor >= lane.prompt) {
+        if (step != 0 && lane.cursor == lane.base_plan.capture_frontier() &&
+            lane.cursor < lane.prompt) {
+            // The step reached the capture group: offer it. The Engine starts the capture
+            // (start_capture) or skips it (skip_capture) before the next prefill step.
+            lane.capture_pending   = true;
+            progress.capture_ready = true;
+        } else if (lane.cursor >= lane.prompt) {
             progress.complete = true;
             PendingBatch batch;
             batch.rows_.push_back(sequence);
@@ -1105,11 +1170,12 @@ public:
 
     // ---- checkpoint images ----
     // An image of one point: a header (marker, group, frontier) and `image_payload_bytes` of bytes
-    // that differ between groups, so two images share no chunk. Only continuations restored here
-    // export a key; the store tests that write images use those.
-    // An image of one point: a marker, then (group, frontier), then the payload. Only images with
-    // the marker are imported; any other (a test's opaque bytes) finds no room, as a full cache.
+    // that differ between groups, so two images share no chunk. A restored continuation exports
+    // under the image marker and its continuation key; a shared prefix (installed or captured)
+    // under the shared marker and its SharedPrefix key, and imports back as one SharedPrefix
+    // point. Images with neither marker (a test's opaque bytes) find no room, as a full cache.
     static constexpr std::uint64_t kImageMarker   = 0x31474d494b414646ULL; // "FFAKIMG1"
+    static constexpr std::uint64_t kSharedImageMarker = 0x3152485341414646ULL; // "FFAASHR1"
     static constexpr std::size_t kImageHeaderBytes = 24;
     std::size_t image_payload_bytes                = 64 * 1024;
     [[nodiscard]] CheckpointImage export_checkpoints(std::span<const CheckpointHandle> points,
@@ -1117,12 +1183,17 @@ public:
                                                      std::string_view,
                                                      std::vector<std::uint8_t> buffer = {}) const {
         exports_.fetch_add(1, std::memory_order_relaxed);
+        if (export_throws.load(std::memory_order_acquire)) {
+            throw std::runtime_error("the fake export failed");
+        }
         const auto* restored = points.empty() ? nullptr : restored_point(points.front());
-        if (restored == nullptr) { return {}; }
+        const auto* shared   = points.empty() ? nullptr : shared_prefix(points.front());
+        if (restored == nullptr && shared == nullptr) { return {}; }
         {
             std::lock_guard lock(log_mutex_);
             export_buffers_.push_back(buffer.capacity() == 0 ? nullptr : buffer.data());
         }
+        if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier, std::move(buffer)); }
         return image_of(restored->group, restored->frontier, std::move(buffer));
     }
     // The data address of the buffer each export was given (nullptr: none).
@@ -1132,11 +1203,22 @@ public:
     }
     [[nodiscard]] CheckpointImage image_of(std::uint64_t group, std::uint32_t frontier,
                                            std::vector<std::uint8_t> buffer = {}) const {
+        return build_image(kImageMarker, Key{{group, 2}, frontier, 0}, std::move(buffer));
+    }
+    // The image export_checkpoints writes for the shared prefix of `group` at `frontier`.
+    [[nodiscard]] CheckpointImage shared_image_of(std::uint64_t group, std::uint32_t frontier,
+                                                  std::vector<std::uint8_t> buffer = {}) const {
+        return build_image(kSharedImageMarker, Key{{group, 1}, frontier, 0}, std::move(buffer));
+    }
+    [[nodiscard]] CheckpointImage build_image(std::uint64_t marker, Key key,
+                                              std::vector<std::uint8_t> buffer) const {
+        const std::uint64_t group    = key.digests[0];
+        const std::uint32_t frontier = key.frontier;
         CheckpointImage image;
         image.bytes = std::move(buffer);
         image.bytes.clear();
         image.bytes.resize(kImageHeaderBytes + image_payload_bytes);
-        std::memcpy(image.bytes.data(), &kImageMarker, sizeof kImageMarker);
+        std::memcpy(image.bytes.data(), &marker, sizeof marker);
         std::memcpy(image.bytes.data() + 8, &group, sizeof group);
         std::memcpy(image.bytes.data() + 16, &frontier, sizeof frontier);
         std::uint64_t state = group * 0x9e3779b97f4a7c15ULL + 1;
@@ -1145,7 +1227,7 @@ public:
             image.bytes[i] = static_cast<std::uint8_t>(state >> 56U);
         }
         image.regions.push_back({kImageHeaderBytes, image_payload_bytes});
-        image.keys.push_back(Key{{group, 2}, frontier, 0});
+        image.keys.push_back(key);
         image.tokens = frontier;
         return image;
     }
@@ -1163,6 +1245,14 @@ public:
         std::uint64_t marker = 0;
         if (image.size() < kImageHeaderBytes) { return std::nullopt; }
         std::memcpy(&marker, image.data(), sizeof marker);
+        if (marker == kSharedImageMarker) {
+            SharedPrefix shared{.captured = true};
+            std::memcpy(&shared.group, image.data() + 8, sizeof shared.group);
+            std::memcpy(&shared.frontier, image.data() + 16, sizeof shared.frontier);
+            const CheckpointHandle handle{kSharedBase + static_cast<std::uint32_t>(shared_.size()), 1};
+            shared_.push_back(shared);
+            return ImportedCheckpoints{.points = {handle}, .session = std::nullopt};
+        }
         if (marker != kImageMarker) { return std::nullopt; }
         RestoredPoint point;
         std::memcpy(&point.group, image.data() + 8, sizeof point.group);
@@ -1185,6 +1275,8 @@ private:
     struct SharedPrefix {
         std::uint64_t group    = 0;
         std::uint32_t frontier = 0;
+        bool captured          = false; // by a request (or imported), not installed
+        bool released          = false; // release_checkpoint: the handle is no longer valid
     };
     static constexpr std::uint32_t kRestoredBase = 2'000'000;
     struct RestoredPoint {
@@ -1209,6 +1301,7 @@ private:
         bool resumed         = false;
         std::optional<Lossy> lossy;
         std::uint32_t scouted = 0; // tokens of U the running scout has covered
+        bool capture_pending  = false; // advance_prefill offered a capture not yet taken
     };
     struct Transaction {
         ContextOperationKind kind = ContextOperationKind::Bind;
@@ -1233,7 +1326,8 @@ private:
     }
     [[nodiscard]] const SharedPrefix* shared_prefix(CheckpointHandle handle) const noexcept {
         if (handle.generation != 1 || handle.index < kSharedBase ||
-            handle.index - kSharedBase >= shared_.size()) {
+            handle.index - kSharedBase >= shared_.size() ||
+            shared_[handle.index - kSharedBase].released) {
             return nullptr;
         }
         return &shared_[handle.index - kSharedBase];
@@ -1329,7 +1423,8 @@ private:
     std::atomic<bool> snapshot_fits_{true};
     std::uint32_t next_snapshot_ = 1;
     std::set<std::uint32_t> snapshots_;
-    std::vector<SharedPrefix> shared_;
+    // A deque, like restored_: a capture or an import adds a point while others are being read.
+    std::deque<SharedPrefix> shared_;
     // A deque: a restore adds a point while the worker may be reading the others.
     std::deque<RestoredPoint> restored_;
     mutable std::atomic<std::size_t> exports_{0};
