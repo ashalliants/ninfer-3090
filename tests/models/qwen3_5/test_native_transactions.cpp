@@ -41,6 +41,41 @@ void require(bool condition, std::string_view message) {
     if (!condition) { throw std::runtime_error(std::string(message)); }
 }
 
+// Reserves and runs one decode round for `sequence` with `remaining` output tokens left, commits
+// every token the round produced and returns them. An ordinary round produces one token. A
+// speculative round (MTP, DFlash, DFlash2) produces its accepted drafts and the bonus token, and
+// ProgramImpl::commit takes a non-terminal round only whole (accepted_tokens == produced), so
+// accepting just the first token is an invalid decision under those backends. A lane still under
+// recovery protection (resumed, not yet past its paused frontier) decodes one token at a time, as
+// the Engine schedules it: its retained coverage is one decode token, and a speculative round's
+// wider unit would exceed it.
+std::vector<TokenId> commit_decode_round(qwen::detail::ProgramImpl& program,
+                                         qwen::SequenceHandle sequence, std::uint32_t remaining) {
+    if (program.recovery_pending(sequence)) { remaining = 1; }
+    const std::array<qwen::ExecutionUnit, 1> units{
+        {{sequence, qwen::ExecutionUnitKind::Decode, remaining}}};
+    require(static_cast<bool>(program.reserve_units(units)), "a decode round could not reserve");
+    const std::array<qwen::SequenceHandle, 1> rows{sequence};
+    const std::array<runtime::RoundBudget, 1> budgets{{{.generated_tokens_remaining = remaining}}};
+    auto pending      = program.decode(rows, budgets, nullptr, nullptr);
+    const auto counts = pending.row_counts();
+    const auto produced =
+        counts.empty() ? std::uint32_t{1} : static_cast<std::uint32_t>(counts.front());
+    require(produced >= 1 && produced <= remaining && produced <= pending.tokens().size(),
+            "a decode round produced no tokens or more than its budget");
+    std::vector<TokenId> tokens(pending.tokens().begin(), pending.tokens().begin() + produced);
+    const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = produced}}};
+    (void)program.commit(std::move(pending), accepted, {}, nullptr);
+    return tokens;
+}
+
+// The masked-draft backends (DFlash, DFlash2) tap the target's hidden states during prefill, so
+// the Program runs their chunks whole and ignores a layer-slice request (Program::advance_prefill).
+bool runs_chunks_whole(const EngineOptions& options) {
+    return options.speculative.backend == SpeculativeBackend::DFlash ||
+           options.speculative.backend == SpeculativeBackend::DFlash2;
+}
+
 bool transferred(const qwen::ContextProgress& progress, runtime::ContextTransferDirection direction,
                  std::optional<runtime::ContextResourceClass> resource = std::nullopt) {
     return std::any_of(progress.transfers.begin(), progress.transfers.end(),
@@ -2528,11 +2563,14 @@ void sliced_prefill_matches_whole(DeviceContext& device, const qwen::execution::
 
     const Outcome whole = run(0, false);
     require(whole.partial_calls == 0 && whole.first >= 0, "the unsliced reference run is wrong");
+    const bool whole_chunks = runs_chunks_whole(options);
     for (const std::uint32_t slices : {2U, 3U, 5U}) {
         const Outcome sliced = run(slices, false);
-        // Three chunks (128, 128, 40 tokens), each with slices-1 partial calls.
-        require(sliced.partial_calls == 3 * (slices - 1),
-                "a chunk did not run in the requested number of slices");
+        // Three chunks (128, 128, 40 tokens), each with slices-1 partial calls; none at all under
+        // a backend whose chunks run whole.
+        require(sliced.partial_calls == (whole_chunks ? 0U : 3 * (slices - 1)),
+                whole_chunks ? "a chunk was sliced under a backend that runs chunks whole"
+                             : "a chunk did not run in the requested number of slices");
         require(sliced.first == whole.first,
                 "a sliced prefill sampled a different first token than the same chunks run whole");
     }
@@ -2547,8 +2585,9 @@ void sliced_prefill_beside_a_decoding_lane(DeviceContext& device,
                                            const qwen::execution::Parameters& parameters,
                                            qwen::Frontend& frontend, EngineOptions options) {
     constexpr std::uint32_t kLongPrompt  = 2 * kChunk + 40;
-    // 62 tokens: the sibling's third decode round needs a new KV page (64 tokens per page), so it
-    // takes a page from the pool while the sliced lane's chunk is part-way through.
+    // 62 tokens: the sibling's third decode round (its first, under a speculative backend that
+    // verifies several columns) needs a new KV page (64 tokens per page), so it takes a page from
+    // the pool while the sliced lane's chunk is part-way through.
     constexpr std::uint32_t kShortPrompt = 62;
     constexpr unsigned kRounds           = 12;
     options.max_context                       = kCapacity;
@@ -2621,19 +2660,10 @@ void sliced_prefill_beside_a_decoding_lane(DeviceContext& device,
         require(processed == prompt_tokens && first >= 0, "two-lane prefill did not finish");
         return first;
     };
-    // One decode round for `sequence`; returns the token it produced.
-    const auto decode_round = [&](qwen::SequenceHandle sequence) {
-        const std::array<qwen::ExecutionUnit, 1> units{
-            {{sequence, qwen::ExecutionUnitKind::Decode, 64}}}; // 64: remaining output budget
-        require(static_cast<bool>(program.reserve_units(units)),
-                "the sibling could not reserve a decode unit");
-        const std::array<qwen::SequenceHandle, 1> rows{sequence};
-        const std::array<runtime::RoundBudget, 1> budgets{{{.generated_tokens_remaining = 64}}};
-        auto pending = program.decode(rows, budgets, nullptr, nullptr);
-        const TokenId token = pending.tokens().front();
-        const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        (void)program.commit(std::move(pending), accepted, {}, nullptr);
-        return token;
+    // One decode round for `sequence`; returns the tokens it produced (more than one under a
+    // speculative backend). `remaining` is the request's output budget left.
+    const auto decode_round = [&](qwen::SequenceHandle sequence, std::uint32_t remaining) {
+        return commit_decode_round(program, sequence, remaining);
     };
 
     const auto long_ids  = make_ids(kLongPrompt, 0);
@@ -2650,11 +2680,18 @@ void sliced_prefill_beside_a_decoding_lane(DeviceContext& device,
         (void)prefill(sibling, kShortPrompt, 0, [] {});
         std::optional<qwen::SequenceHandle> long_lane;
         if (with_long) { long_lane = bind(long_ids, 0); }
+        // The sibling's budget is 64 tokens, one of them sampled by its prefill. A speculative
+        // round can produce several tokens, so the sibling is compared on its first kRounds tokens.
+        std::uint32_t remaining = 63;
         const auto one_round = [&] {
-            if (outcome.sibling.size() < kRounds) { outcome.sibling.push_back(decode_round(sibling)); }
+            if (outcome.sibling.size() >= kRounds) { return; }
+            const auto tokens = decode_round(sibling, remaining);
+            remaining -= static_cast<std::uint32_t>(tokens.size());
+            outcome.sibling.insert(outcome.sibling.end(), tokens.begin(), tokens.end());
         };
         if (with_long) { outcome.long_first = prefill(*long_lane, kLongPrompt, slices, one_round); }
         while (outcome.sibling.size() < kRounds) { one_round(); }
+        outcome.sibling.resize(kRounds);
         if (long_lane) {
             require(program.abort(*long_lane).status == runtime::ConsumeStatus::Consumed,
                     "the long lane retained its resources");
@@ -3110,7 +3147,10 @@ std::vector<std::byte> text_kv_bytes(qwen::detail::ProgramImpl& program, std::ui
 
 struct PrefillImage {
     TokenId first = -1;
+    // The target's last-token logits. Under MTP the prefill's last chunk reuses that buffer for
+    // the draft head's proposal steps, so this is empty and `first_draft` is kept instead.
     std::vector<std::byte> logits;
+    TokenId first_draft = -1;
     std::vector<std::byte> kv;
     std::vector<std::byte> state;
 };
@@ -3186,7 +3226,18 @@ PrefillImage prefill_image(qwen::detail::ProgramImpl& program, DeviceContext& de
         if (!step.pending) { continue; }
         device.synchronize();
         image.first = step.pending->tokens().front();
-        append_device_bytes(image.logits, program.io.logits.slice(1, 0, 1));
+        if (program.speculative_backend == SpeculativeBackend::Mtp) {
+            // The MTP head's first proposal reads the prompt's last position (the explicit one
+            // when given) and leaves its token in draft_tokens[0]. Its later proposal steps run at
+            // generated positions, slot + rope_delta, and overwrite io.logits with their own draft
+            // logits; those positions legitimately depend on rope_delta, which the explicit and
+            // delta prompts of explicit_positions_match_rope_delta set differently.
+            require(program.io.mtp.has_value(), "an MTP Program has no MTP prefill state");
+            CUDA_CHECK(cudaMemcpy(&image.first_draft, program.io.mtp->draft_tokens.data,
+                                  sizeof(TokenId), cudaMemcpyDeviceToHost));
+        } else {
+            append_device_bytes(image.logits, program.io.logits.slice(1, 0, 1));
+        }
         image.kv = text_kv_bytes(program, 0, prompt_tokens);
         const auto& layout = program.state_images->host_layout();
         image.state.resize(layout.image_bytes);
@@ -3211,6 +3262,8 @@ void require_same_image(const PrefillImage& actual, const PrefillImage& expected
                         std::string_view what) {
     require(actual.first == expected.first, std::string(what) + ": first token differs");
     require(actual.logits == expected.logits, std::string(what) + ": last-token logits differ");
+    require(actual.first_draft == expected.first_draft,
+            std::string(what) + ": the MTP head's first proposal differs");
     require(actual.kv == expected.kv, std::string(what) + ": text KV differs");
     require(actual.state == expected.state, std::string(what) + ": GDN state differs");
 }
@@ -3245,8 +3298,9 @@ void explicit_positions_match_rope_delta(DeviceContext& device,
             auto slot_prompt = qwen::PreparedPromptAccess::take(frontend.prepare_tokens(ids));
             const PrefillImage slot =
                 prefill_image(*fixture.program, device, std::move(slot_prompt), 0);
-            require(slot.logits != reference.logits,
-                    "positions i + 17 produced the logits of positions i");
+            require(slot.kv != reference.kv &&
+                        (slot.logits.empty() || slot.logits != reference.logits),
+                    "positions i + 17 produced the keys or logits of positions i");
         }
     }
 }
@@ -3335,15 +3389,11 @@ void replay_preserves_gapped_positions(DeviceContext& device,
             }
             throw std::runtime_error("gapped prefill did not finish its prompt");
         };
-        const auto decode_round = [&](qwen::SequenceHandle sequence) {
-            reserve(sequence, qwen::ExecutionUnitKind::Decode, 64);
-            const std::array<qwen::SequenceHandle, 1> rows{sequence};
-            const std::array<runtime::RoundBudget, 1> budgets{{{.generated_tokens_remaining = 64}}};
-            auto pending        = program.decode(rows, budgets, nullptr, nullptr);
-            const TokenId token = pending.tokens().front();
-            const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-            (void)program.commit(std::move(pending), accepted, {}, nullptr);
-            return token;
+        // Appends one decode round's tokens (several under a speculative backend) to `tokens`.
+        const auto decode_round = [&](qwen::SequenceHandle sequence, std::vector<TokenId>& tokens) {
+            const auto remaining = static_cast<std::uint32_t>(64 - tokens.size());
+            const auto round     = commit_decode_round(program, sequence, remaining);
+            tokens.insert(tokens.end(), round.begin(), round.end());
         };
 
         // The unpaused reference.
@@ -3352,9 +3402,8 @@ void replay_preserves_gapped_positions(DeviceContext& device,
             auto base = program.plan_request(qwen::PreparedPromptData(gapped), request);
             const auto sequence = bind(base, 0, nullptr);
             unpaused.push_back(prefill(sequence));
-            while (unpaused.size() < kGeneratedTokens) {
-                unpaused.push_back(decode_round(sequence));
-            }
+            while (unpaused.size() < kGeneratedTokens) { decode_round(sequence, unpaused); }
+            unpaused.resize(kGeneratedTokens);
             require(program.abort(sequence).status == runtime::ConsumeStatus::Consumed,
                     "the unpaused gapped run retained its resources");
         }
@@ -3364,9 +3413,9 @@ void replay_preserves_gapped_positions(DeviceContext& device,
             auto base = program.plan_request(qwen::PreparedPromptData(gapped), request);
             const auto initial = bind(base, 0, nullptr);
             resumed_tokens.push_back(prefill(initial));
-            while (resumed_tokens.size() < kPauseAfter) {
-                resumed_tokens.push_back(decode_round(initial));
-            }
+            // A speculative round can pass kPauseAfter; the pause is at whatever frontier the
+            // committed rounds reached.
+            while (resumed_tokens.size() < kPauseAfter) { decode_round(initial, resumed_tokens); }
             require(program.start_pause(initial, false, nullptr), "gapped run could not pause");
             auto paused = settle_positions(program, device);
             require(paused.paused && !paused.paused->has_snapshot(),
@@ -3380,8 +3429,9 @@ void replay_preserves_gapped_positions(DeviceContext& device,
             }
             require(recovered, "gapped replay did not finish");
             while (resumed_tokens.size() < kGeneratedTokens) {
-                resumed_tokens.push_back(decode_round(resumed));
+                decode_round(resumed, resumed_tokens);
             }
+            resumed_tokens.resize(kGeneratedTokens);
             require(program.abort(resumed).status == runtime::ConsumeStatus::Consumed,
                     "the resumed gapped run retained its resources");
         }
@@ -3915,17 +3965,10 @@ LossyRun lossy_prefill(qwen::detail::ProgramImpl& program, DeviceContext& device
 std::vector<TokenId> greedy_tokens(qwen::detail::ProgramImpl& program, qwen::SequenceHandle sequence,
                                    std::uint32_t count) {
     std::vector<TokenId> tokens;
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const std::array<qwen::ExecutionUnit, 1> units{
-            {{sequence, qwen::ExecutionUnitKind::Decode, count - i}}};
-        require(static_cast<bool>(program.reserve_units(units)), "greedy decode could not reserve");
-        const std::array<qwen::SequenceHandle, 1> rows{sequence};
-        const std::array<runtime::RoundBudget, 1> budgets{
-            {{.generated_tokens_remaining = count - i}}};
-        auto pending = program.decode(rows, budgets, nullptr, nullptr);
-        tokens.push_back(pending.tokens().front());
-        const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        (void)program.commit(std::move(pending), accepted, {}, nullptr);
+    while (tokens.size() < count) {
+        const auto remaining = count - static_cast<std::uint32_t>(tokens.size());
+        const auto round     = commit_decode_round(program, sequence, remaining);
+        tokens.insert(tokens.end(), round.begin(), round.end());
     }
     return tokens;
 }

@@ -60,6 +60,16 @@ ninfer_add_test(ninfer_qwen3_5_context_store_test
 ninfer_add_test(ninfer_qwen3_5_native_transactions_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_native_transactions.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
+# The same transactions with a speculative backend's second KV pool, State image and decode rounds
+# (argument: the backend). DFlash v1 is not registered: the 27B artifact carries no `dflash`
+# component, so `ninfer_tests ninfer_qwen3_5_native_transactions_test dflash` runs only against an
+# artifact that has one.
+ninfer_bundle_command(ninfer_qwen3_5_native_transactions_command ninfer_tests
+  ninfer_qwen3_5_native_transactions_test)
+add_test(NAME ninfer_qwen3_5_native_transactions_mtp_test
+  COMMAND ${ninfer_qwen3_5_native_transactions_command} mtp)
+add_test(NAME ninfer_qwen3_5_native_transactions_dflash2_test
+  COMMAND ${ninfer_qwen3_5_native_transactions_command} dflash2)
 
 # The pause path's Host accounting on a real Program with MTP's second KV pool (#427):
 # pause_host_bytes per pool, pause_snapshot_fits and the real pause agree on shaped Host arenas
@@ -282,6 +292,8 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_loading_real_test
   ninfer_qwen3_5_native_transactions_test
   ninfer_qwen3_5_pause_fit_real_test
+  ninfer_qwen3_5_native_transactions_mtp_test
+  ninfer_qwen3_5_native_transactions_dflash2_test
   ninfer_qwen3_5_prefix_real_test
   ninfer_qwen3_5_agent_continuation_real_test
   ninfer_qwen3_5_lossy_prefill_real_test

@@ -247,6 +247,32 @@ std::optional<std::string> parse_lora_field(const RequestJson& body) {
     return body.at("lora").get<std::string>();
 }
 
+void apply_append_system_prompt(const RequestJson& body, std::vector<ChatTurn>& messages) {
+    constexpr const char* key = "append_system_prompt";
+    if (!body.contains(key) || body.at(key).is_null()) { return; }
+    if (!body.at(key).is_string()) { bad_request("append_system_prompt must be a string or null", key); }
+    const std::string text = body.at(key).get<std::string>();
+    if (text.empty()) { return; }
+    if (!messages.empty() && (messages.front().role == ChatRole::System || messages.front().role == ChatRole::Developer)) {
+        auto& parts = messages.front().content;
+        const auto last = std::find_if(parts.rbegin(), parts.rend(), [](const ContentPart& p) { return p.kind == ContentKind::Text; });
+        if (last != parts.rend()) {
+            last->text += last->text.empty() ? text : "\n\n" + text;
+            return;
+        }
+        ContentPart part;
+        part.kind = ContentKind::Text, part.type_raw = "text", part.text = text;
+        parts.push_back(std::move(part));
+        return;
+    }
+    ChatTurn turn;
+    turn.role = ChatRole::System;
+    ContentPart part;
+    part.kind = ContentKind::Text, part.type_raw = "text", part.text = text;
+    turn.content.push_back(std::move(part));
+    messages.insert(messages.begin(), std::move(turn));
+}
+
 std::optional<std::string> parse_graft_field(const RequestJson& body) {
     if (!body.contains("graft") || body.at("graft").is_null()) { return std::nullopt; }
     if (!body.at("graft").is_string()) { bad_request("graft must be a string or null", "graft"); }

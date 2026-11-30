@@ -22,10 +22,11 @@ set -euo pipefail
 #                    but slower to decode. Carries vision, MTP and (revision 2026-11-27) the Q4/Q5 build's
 #                    DFlash2 drafter (NINFER_SPEC=dflash2). Measured on the Tesla
 #                    V100; not yet on the RTX 3090. Needs a build from master after 2026-11-26.
-#   bonsai2-27b      Ternary Bonsai 2 27B, 8.9 GiB. Prism ML's ternary Qwen3.8-27B (2.125 bits per
+#   bonsai2-27b      Ternary Bonsai 2.5 27B, 8.9 GiB (Bonsai 2 until 2026-11-30). Prism ML's ternary
+#                    Qwen3.8-27B (2.125 bits per
 #                    weight, Hadamard-rotated) converted by this fork's bonsai2_27b_ternary recipe
 #                    (WarlaxZ/Ternary-Bonsai-2-27B-NInfer-3090), with the MTP and DFlash2 heads
-#                    ProCreations trained on it, the vision tower and a proposal head. Needs this
+#                    ProCreations trained on Bonsai 2, the vision tower and a proposal head. Needs this
 #                    fork's t2_g128_fp16 weight format: older executables refuse it at startup.
 #   qwen36-27b       Qwen3.6-27B groupwise-int, 16.3 GiB, target_key qwen3_6_27b. A different model
 #                    family from qwen3_8_27b, which is why having the latter does not satisfy the
@@ -93,13 +94,13 @@ case "${1:-}" in
     tests_variable=''  # no real-model test reads this artifact
     ;;
   bonsai2-27b)
-    artifact='bonsai2_27b.ninfer'
+    artifact='bonsai2_5_27b.ninfer'
     owner='WarlaxZ'
     repo='Ternary-Bonsai-2-27B-NInfer-3090'
-    revision='983a9be22f3623f3a2799655741d2a92db86d37d'
+    revision='31c41bc865cfbb6e32ec8d99708994c0061ae92b'
     expected_size=9520051456
-    expected_sha256='975126774d7e1f9ffa36b654c0a6fc0db42c773ba4dd5f1196a9ddc6a46d4634'
-    label='the Ternary Bonsai 2 27B model (8.9 GiB)'
+    expected_sha256='b3f240440abec21a4e59f9a826010a003689765acdc0bcf590f19f095b24a83d'
+    label='the Ternary Bonsai 2.5 27B model (8.9 GiB)'
     tests_variable='NINFER_TEST_ARTIFACT'
     ;;
   qwen36-27b)
