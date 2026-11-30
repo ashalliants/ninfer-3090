@@ -864,7 +864,8 @@ int main() {
         }
         failures += check(kv_help.find("--speed exact|fast") != std::string::npos, "serve help omits --speed");
     }
-    // --max-concurrency takes up to 16 (Inkling-2's batched decode; the Engine holds every other model to 8), not 0 or 17.
+    // --max-concurrency takes up to 16 (Inkling-2, and Qwen3.5-family models whose rounds above eight requests
+    // draft nothing; startup refuses the rest), not 0 or 17.
     failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "16"}).max_concurrency == 16,
                       "--max-concurrency 16 was refused");
     for (const char* n : {"0", "17"}) {

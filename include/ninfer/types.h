@@ -20,8 +20,14 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-inline constexpr std::uint32_t kMaximumConcurrency               = 8;
-// Inkling-2's batched decode takes more requests at once than the other routes (Inkling2Core).
+// The most requests one Engine decodes at once. Qwen3.5-family generation takes up to this many only while
+// every round above kMaximumDraftingConcurrency lanes drafts nothing (SpeculativeOptions::mtp_batch_drafts):
+// a wide plain round verifies one column a lane, while a drafting round of more lanes would reach the
+// cuBLAS prefill route's width gate. DeepSeek-V4.1-Flash takes kMaximumDraftingConcurrency, Flash-Next two.
+inline constexpr std::uint32_t kMaximumConcurrency               = 16;
+// The most lanes a speculative (drafting) round takes, and the most any route without wide plain rounds runs.
+inline constexpr std::uint32_t kMaximumDraftingConcurrency = 8;
+// Inkling-2's batched decode (Inkling2Core).
 inline constexpr std::uint32_t kMaximumInkling2Concurrency = 16;
 // The most lanes RuntimeStats reports: the widest route's.
 inline constexpr std::uint32_t kMaximumReportedLanes = kMaximumInkling2Concurrency;

@@ -41,6 +41,13 @@ constexpr std::int32_t kHeadDim             = 256;
 constexpr float kExpectedScale              = 0.0625f;
 constexpr std::int32_t kMaximumVerifyTokens = 16;
 constexpr std::int32_t kMaximumBatchSize    = 8;
+// One-column plain decode takes up to kMaximumConcurrency rows: each row is its own grid.z slice and
+// split-K partials scale with B, so the bound is a domain, not a tile.
+constexpr std::int32_t kMaximumPlainBatchSize = 16;
+
+constexpr std::int32_t maximum_batch(std::int32_t max_width) {
+    return max_width == 1 ? kMaximumPlainBatchSize : kMaximumBatchSize;
+}
 
 void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
@@ -252,7 +259,7 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
     const std::int32_t kv_heads = geometry.kv_heads;
     const std::int32_t width    = q.ne[2];
     const std::int32_t batch    = q.ne[3];
-    if (width <= 0 || batch <= 0 || batch > kMaximumBatchSize ||
+    if (width <= 0 || batch <= 0 || batch > maximum_batch(width) ||
         (batch > 1 && width > kMaximumVerifyTokens)) {
         throw std::invalid_argument(std::string(op) + ": unsupported B/W domain");
     }
@@ -637,7 +644,7 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     require_causal_geometry(geometry, "causal_softmax_attention workspace");
     const std::int32_t q_heads = geometry.query_heads;
     if (execution.multiprocessor_count <= 0 || !supported_cache_storage(cache_storage) ||
-        batch_size <= 0 || batch_size > kMaximumBatchSize || min_width <= 0 ||
+        batch_size <= 0 || batch_size > maximum_batch(max_width) || min_width <= 0 ||
         max_width < min_width || (batch_size > 1 && max_width > kMaximumVerifyTokens) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
@@ -748,7 +755,7 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
     require_causal_geometry(geometry, "causal_softmax_attention launch shape");
     if (execution.multiprocessor_count <= 0 || !supported_cache_storage(cache_storage) ||
         batch_size <= 0 ||
-        batch_size > kMaximumBatchSize || tokens <= 0 ||
+        batch_size > maximum_batch(tokens) || tokens <= 0 ||
         (batch_size > 1 && tokens > kMaximumVerifyTokens) || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {

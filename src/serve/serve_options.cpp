@@ -1636,9 +1636,11 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
                                         "--kv-capacity unset or equal to --max-context");
         }
     }
-    // The Engine refuses more than 8 for any model but Inkling-2 (up to kMaximumInkling2Concurrency).
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumInkling2Concurrency) {
-        throw std::invalid_argument("--max-concurrency must be in [1,16] (Inkling-2; other models [1,8])");
+    // The Engine and each model's startup refine this: above 8 lanes only Inkling-2 and Qwen3.5-family
+    // models whose rounds above 8 lanes draft nothing (--spec none, or --mtp-batch-drafts).
+    static_assert(kMaximumInkling2Concurrency == kMaximumConcurrency);
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
+        throw std::invalid_argument("--max-concurrency must be in [1,16]");
     }
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");

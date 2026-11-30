@@ -35,6 +35,11 @@ minute against 67.2-67.9 (171.6-171.8 against 135.9-138.9 with its prompts cache
 master at each width's setting. Every width and the method are in
 [tesla-v100.md](tesla-v100.md#qwen36-35b-a3b). RTX 3090 NOT RUN.
 
+`--max-concurrency` now takes up to 16 for the Qwen3.5 family when rounds above eight requests draft nothing (the
+35B-A3B's default on this card). Sixteen chats at once total 412-419 tok/s against 408-435 at eight, about 27 tok/s
+each: every request starts at once, but the total does not grow, because the routed experts' small-batch route
+costs about the same per token from eight tokens up. The router stays at eight. RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen3.8-27B NVFP4 QAD, the output head on the verify stream (2026-11-29)
 
 The QAD's NVFP4 output head (248,320 x 5,120) ran its verify widths (3 to 8 tokens) on the A16 sliced-K kernel:

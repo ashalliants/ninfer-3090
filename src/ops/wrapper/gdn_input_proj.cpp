@@ -74,7 +74,9 @@ ConvGeometry require_snapshot_input(const Tensor& x, std::int32_t hidden) {
     constexpr std::int32_t kMaximumWidth = 16;
     const std::int32_t width             = x.ne[1];
     const std::int32_t batch             = x.ne[2];
-    if (width <= 0 || batch <= 0 || batch > kMaximumBatch || (batch > 1 && width > kMaximumWidth)) {
+    // One-column plain decode takes up to 16 rows (require_snapshot_capacity_domain).
+    if (width <= 0 || batch <= 0 || batch > (width == 1 ? 16 : kMaximumBatch) ||
+        (batch > 1 && width > kMaximumWidth)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported B/W domain");
     }
     require_conv_tensor(x, hidden, width, batch, "gdn_input_proj_conv_snapshot", "x");
@@ -236,10 +238,12 @@ void require_parent_nonoverlap(const Weight& weight,
 
 void require_snapshot_capacity_domain(std::int32_t batch_size, std::int32_t min_width,
                                       std::int32_t max_width) {
-    constexpr std::int32_t kMaximumBatch = 8;
-    constexpr std::int32_t kMaximumWidth = 16;
-    if (batch_size <= 0 || batch_size > kMaximumBatch || min_width <= 0 || max_width < min_width ||
-        (batch_size > 1 && max_width > kMaximumWidth)) {
+    // Up to 8 rows at any verify width; up to 16 for one-column plain decode (kMaximumConcurrency).
+    constexpr std::int32_t kMaximumBatch      = 8;
+    constexpr std::int32_t kMaximumPlainBatch = 16;
+    constexpr std::int32_t kMaximumWidth      = 16;
+    if (batch_size <= 0 || batch_size > (max_width == 1 ? kMaximumPlainBatch : kMaximumBatch) ||
+        min_width <= 0 || max_width < min_width || (batch_size > 1 && max_width > kMaximumWidth)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot workspace: invalid B/W domain");
     }
 }

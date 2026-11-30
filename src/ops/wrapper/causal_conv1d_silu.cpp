@@ -42,11 +42,14 @@ void require_x_shape(const Tensor& x) {
 }
 
 void require_snapshot_x_shape(const Tensor& x) {
+    // Up to 8 rows at any verify width; up to 16 for one-column plain decode (kMaximumConcurrency).
+    // The kernels stride over C x W x B elements, so the batch bound is a domain, not a tile.
     constexpr std::int32_t kMaximumBatch = 8;
     constexpr std::int32_t kMaximumWidth = 16;
     const std::int32_t width             = x.ne[1];
     const std::int32_t batch             = x.ne[2];
-    if (x.ne[0] <= 0 || width <= 0 || batch <= 0 || batch > kMaximumBatch || x.ne[3] != 1 ||
+    if (x.ne[0] <= 0 || width <= 0 || batch <= 0 || batch > (width == 1 ? 16 : kMaximumBatch) ||
+        x.ne[3] != 1 ||
         (batch > 1 && width > kMaximumWidth)) {
         throw std::invalid_argument("causal_conv1d: unsupported snapshot [C,W,B] shape");
     }

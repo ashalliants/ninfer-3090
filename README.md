@@ -1142,7 +1142,9 @@ and the design are in `docs/maintainer/pipeline-parallel-plan.md`.
   tensor parallelism and no CPU/GPU weight offload. The pipeline on the current context engine has
   been verified only with stages sharing one GPU (`--devices 0,0`); distinct GPUs are unverified on
   this build.
-- Concurrency is fixed at startup and limited to 1-8; the compact 35B-A3B fits C1-C6 at 4K and
+- Concurrency is fixed at startup and limited to 1-8, or 1-16 for Inkling-2 and for Qwen3.6-35B-A3B
+  (mixture-of-experts) when rounds above eight requests decode plain (`--mtp-batch-drafts` ending in 0,
+  or no `--spec`); the compact 35B-A3B fits C1-C6 at 4K and
   Qwen3.8-27B fits C8/8K with MTP3 through ReplaySSM.
 - The shared KV pool is fixed at startup and is not divided statically among request lanes.
 - This is bounded small-scale batching, not preemptive large-scale continuous batching.
