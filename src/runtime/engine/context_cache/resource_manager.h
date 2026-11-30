@@ -717,6 +717,7 @@ public:
         }
         auto plans = program.plan_reclaim(allowed, excluded, shortage);
         Evaluation evaluation{.native = &plans};
+        evaluation.release_base_excluded.emplace(excluded.begin(), excluded.end());
         using Demotion = typename decltype(plans.demotions)::value_type;
         using Release  = typename decltype(plans.releases)::value_type;
 
@@ -1551,6 +1552,8 @@ private:
 
     using NativeReclaimPlan = decltype(std::declval<Program&>().plan_reclaim(
         std::span<const Handle>{}, std::span<const Handle>{}, ContextResourceUsage{}));
+    using ReleaseAction = typename decltype(std::declval<Program&>().plan_releases(
+        std::span<const Handle>{}, std::span<const Handle>{}, ContextResourceUsage{}))::value_type;
 
     struct ActionFacts {
         CacheRetentionPriority priority;
@@ -1602,6 +1605,10 @@ private:
         // The retained set's recovery-loss table (retained_loss).
         PreparedLoss prepared_loss;
         bool prepared_loss_tried = false;
+        // One Host release plan for every victim search of a reclaim (release_plan): the checkpoints
+        // the reclaim excludes, and the plan over its whole cursor once built.
+        std::optional<std::vector<Handle>> release_base_excluded;
+        std::optional<std::vector<ReleaseAction>> release_base;
     };
 
     // Each entry holds a copy of its source set, and the greedy loop offers a new union for every
@@ -2231,6 +2238,54 @@ private:
         }
     }
 
+    // The Host release actions one victim search chooses from. A reclaim step prices one Host
+    // victim search per demotion plan, and each used to ask the Program for a release plan over
+    // the whole cursor, which only its own sources (and the incoming checkpoint) leave out: about
+    // 0.7 ms each at 150 cached entries, five or so per step, most of a step's time on a full
+    // tier. A Program whose plans filter by exclusion (Model::kReleasePlansFilterByExclusion)
+    // is asked once per reclaim evaluation, over the cursor less the reclaim's own exclusions,
+    // and each search takes the actions none of whose sources it excludes. The candidate-memo
+    // switch turns this off too, so the equivalence tests compare it with asking every time.
+    [[nodiscard]] std::vector<ReleaseAction> release_plan(Program& program, std::span<const Handle> allowed,
+                                                    std::span<const Handle> excluded,
+                                                    std::optional<Handle> incoming,
+                                                    std::span<const Handle> later_snapshots,
+                                                    const ReclaimCursor& cursor,
+                                                    Evaluation& evaluation,
+                                                    std::size_t required) const {
+        bool shared = false;
+        if constexpr (requires { Model::kReleasePlansFilterByExclusion; }) {
+            shared = Model::kReleasePlansFilterByExclusion;
+        }
+        const auto& base_excluded = evaluation.release_base_excluded;
+        if (!shared || !candidate_memo_ || !base_excluded || !later_snapshots.empty() ||
+            !std::all_of(base_excluded->begin(), base_excluded->end(),
+                         [&](Handle handle) { return contains(excluded, handle); })) {
+            return program.plan_releases(allowed, excluded, {.host_bytes = required});
+        }
+        if (!evaluation.release_base) {
+            std::vector<Handle> everything;
+            for (const auto& victim : cursor.victims) {
+                if (!contains(*base_excluded, victim.handle) && references(victim.handle) &&
+                    program.valid_checkpoint(victim.handle)) {
+                    everything.push_back(victim.handle);
+                }
+            }
+            evaluation.release_base =
+                program.plan_releases(everything, *base_excluded, {.host_bytes = required});
+        }
+        std::vector<ReleaseAction> out;
+        out.reserve(evaluation.release_base->size());
+        for (const auto& action : *evaluation.release_base) {
+            if (std::all_of(action.sources.begin(), action.sources.end(), [&](Handle handle) {
+                    return handle != incoming && contains(allowed, handle);
+                })) {
+                out.push_back(action);
+            }
+        }
+        return out;
+    }
+
     [[nodiscard]] std::optional<std::vector<Handle>>
     host_victims_in_order(Program& program, std::size_t bytes, std::optional<Handle> incoming,
                           std::span<const Handle> later_snapshots, std::span<const Handle> excluded,
@@ -2273,7 +2328,8 @@ private:
                 }
             }
         }
-        auto actions = program.plan_releases(allowed, excluded, {.host_bytes = required});
+        auto actions = release_plan(program, allowed, excluded, incoming, later_snapshots, cursor,
+                                    evaluation, required);
         // Placeable bytes describe the current free runs and are not additive with the bytes of
         // arbitrary Host allocations: victims can free enough bytes yet leave every run shorter
         // than the destination needs. A Program that can simulate its allocator says whether the

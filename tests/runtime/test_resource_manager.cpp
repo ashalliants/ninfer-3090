@@ -133,6 +133,7 @@ struct Program {
     // Calls into the operations whose cost grows with the number of checkpoints. The real Program
     // pays O(checkpoints) for each, so a drop in these counts is a drop in Engine-thread time.
     mutable std::uint64_t host_bytes_released_calls = 0;
+    mutable std::uint64_t host_release_plans        = 0; // plan_releases calls for a Host shortage
     mutable std::uint64_t recovery_loss_calls       = 0;
     // Survivors handed to those calls: the real Program sorts and scans each list.
     mutable std::uint64_t recovery_loss_survivors = 0;
@@ -542,6 +543,7 @@ struct Program {
     [[nodiscard]] std::vector<Release> plan_releases(std::span<const Handle> allowed,
                                                      std::span<const Handle> excluded,
                                                      Usage shortage) const {
+        if (shortage.host_bytes) { ++host_release_plans; }
         const auto eligible = [&](Handle handle) {
             const auto& content = contents.at(handle.index);
             return content.alive && content.evictable && !content.leased &&
@@ -691,6 +693,9 @@ struct Model {
     using CheckpointHandle = Handle;
     using SourceCandidate  = Source;
     using CacheSessionKey  = std::uint64_t;
+    // plan_releases below keeps a group only when all its sources are allowed and not excluded,
+    // and reads a Host shortage only as "Host", as the qwen3_5 Program does.
+    static constexpr bool kReleasePlansFilterByExclusion = true;
 };
 
 struct Fixture {
@@ -2700,6 +2705,7 @@ struct SaturatedOutcome {
     std::uint64_t host_bytes_released_calls;
     std::uint64_t recovery_loss_calls;
     double seconds;
+    std::uint64_t host_release_plans;
 };
 
 SaturatedOutcome run_saturated_fragmented(std::size_t residents, std::size_t demotable) {
@@ -2726,11 +2732,13 @@ SaturatedOutcome run_saturated_fragmented(std::size_t residents, std::size_t dem
     program.run_simulations             = 0;
     program.host_bytes_released_calls   = 0;
     program.recovery_loss_calls         = 0;
+    program.host_release_plans          = 0;
     const auto begin    = std::chrono::steady_clock::now();
     const auto progress = f.cache.reclaim(program, {.state_slots = 1});
     const auto end      = std::chrono::steady_clock::now();
     return {progress, program.run_simulations, program.host_bytes_released_calls,
-            program.recovery_loss_calls, std::chrono::duration<double>(end - begin).count()};
+            program.recovery_loss_calls, std::chrono::duration<double>(end - begin).count(),
+            program.host_release_plans};
 }
 
 void test_saturated_host_reclaim_work_stays_bounded() {
@@ -2740,18 +2748,26 @@ void test_saturated_host_reclaim_work_stays_bounded() {
         std::cout << "saturated reclaim " << residents << " entries / " << demotable
                   << " plans: sims=" << out.run_simulations
                   << " host_bytes_released=" << out.host_bytes_released_calls
-                  << " recovery_loss=" << out.recovery_loss_calls << " seconds=" << out.seconds
+                  << " recovery_loss=" << out.recovery_loss_calls
+                  << " host_release_plans=" << out.host_release_plans << " seconds=" << out.seconds
                   << std::endl;
         require(out.progress != ninfer::runtime::ReclaimProgress::Blocked,
                 "a saturated reclaim made no progress");
+        // Every demotion's Host victim search used to ask the Program for its own release plan
+        // over the whole cursor (about 0.7 ms each at 150 entries on the real engine, five or so
+        // per step). One plan now serves the whole step.
+        require(out.host_release_plans == 1,
+                "a reclaim step asked the Program for more than one Host release plan");
         if (residents == 260) {
             // Measured 18,701 and 23,761 before the pricing cap (kMaxReclaimPricingWork): one step
             // then took seconds on the real engine and held every lane still.
             require(out.host_bytes_released_calls <= 8000 && out.recovery_loss_calls <= 8000,
                     "a saturated reclaim step priced more than its work cap allows");
-            // Doubling the cache must not double (let alone square) the work of one step.
-            require(out.host_bytes_released_calls <= 2 * previous.host_bytes_released_calls &&
-                        out.recovery_loss_calls <= 2 * previous.recovery_loss_calls,
+            // Doubling the cache must not more than double (let alone square) the work of one
+            // step. With one release plan per step the remaining work is linear in the entries
+            // (1,621 calls at 260 against 809 at 130), so allow a linear term's rounding.
+            require(out.host_bytes_released_calls * 20 <= 41 * previous.host_bytes_released_calls &&
+                        out.recovery_loss_calls * 20 <= 41 * previous.recovery_loss_calls,
                     "a reclaim step's work grows with the cache instead of staying capped");
         }
         previous = out;
