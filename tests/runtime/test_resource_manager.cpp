@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -2425,21 +2426,12 @@ void test_blocked_placement_search_work_is_bounded() {
             "a blocked placement search did unbounded extent simulations");
 }
 
-// The capped retries trade completeness for bounded cost, and this is the known miss. Only the
-// last of seven history entries joins the free hole into a page, and it is the dearest: every
-// cheaper opening dead-ends (its union with the joiner is refused by admission), and the retries
-// stop before the joiner is tried as the opening pick. The demotion is then reported blocked,
-// which is safe: nothing is released or demoted, and the caller releases the incoming checkpoint
-// instead of demoting it. Without the cap the same layout would place (see the recovery test).
-void test_placement_search_cap_misses_safely() {
-    // `decoys` cheap entries that never join a run, then the dear one that does.
+// The retried openings are ranked by what each action does for the destination alone (#432): the
+// one entry that joins the free hole into a page is the dearest, so the greedy order and the first
+// openings in list order all dead-end before it (every cheaper opening's union with the joiner is
+// refused by admission), yet it is tried first and the page is placed, however many decoys there are.
+void test_placement_search_tries_the_joiner_first() {
     const auto run = [](std::size_t decoys) {
-        struct Result {
-            ninfer::runtime::ReclaimProgress progress;
-            std::vector<Handle> demoted;
-            std::vector<Handle> released;
-            std::size_t placement_failures;
-        };
         Fixture f(100 * decoys + 100);
         auto& program    = f.program;
         program.run_unit = 100;
@@ -2462,14 +2454,58 @@ void test_placement_search_cap_misses_safely() {
         f.publish(incoming);
         program.contents[incoming.index].release_blocked = true;
         const auto progress = f.cache.reclaim(program, {.main_kv_pages = 1});
+        return std::tuple{progress, program.demoted, program.placement_failures};
+    };
+    for (const std::size_t decoys : {3U, 6U, 12U}) {
+        const auto [progress, demoted, failures] = run(decoys);
+        require(progress == ninfer::runtime::ReclaimProgress::Changed && failures == 0 && !demoted.empty(),
+                ("the joiner was not tried first among " + std::to_string(decoys) + " decoys").c_str());
+    }
+}
+
+// The search still trades completeness for bounded cost, and this is the known miss: a page that
+// only two adjacent entries open together, neither doing more alone than any decoy, each dearer
+// than a decoy, so every search either opens with a decoy (whose union with both of the pair
+// admission refuses) or opens with one of the pair and goes on with the cheaper decoy. The demotion is then reported blocked, which is
+// safe: nothing is released or demoted, and the caller releases the incoming checkpoint instead.
+void test_placement_search_cap_misses_safely() {
+    const auto run = [](std::size_t decoys) {
+        struct Result {
+            ninfer::runtime::ReclaimProgress progress;
+            std::vector<Handle> demoted;
+            std::vector<Handle> released;
+            std::size_t placement_failures;
+        };
+        Fixture f(100 * decoys + 100);
+        auto& program    = f.program;
+        program.run_unit = 100;
+        std::vector<Handle> history;
+        for (std::size_t i = 0; i < decoys; ++i) {
+            history.push_back(program.add(tokens(400, 5000 + 100 * static_cast<std::uint32_t>(i)),
+                                          {program.host_block_at(100 * i, 50)}));
+        }
+        const std::size_t pair_at = 100 * decoys;
+        history.push_back(program.add(tokens(410, 9000), {program.host_block_at(pair_at, 50)}));
+        history.push_back(program.add(tokens(410, 9500), {program.host_block_at(pair_at + 50, 50)}));
+        for (const auto handle : history) {
+            program.contents[handle.index].device_state = false;
+            program.contents[handle.index].main_pages   = 0;
+            f.publish(handle);
+        }
+        const auto incoming = program.add(tokens(1000));
+        program.contents[incoming.index].demotion_bytes  = 100;
+        f.publish(incoming);
+        program.contents[incoming.index].release_blocked = true;
+        const auto progress = f.cache.reclaim(program, {.main_kv_pages = 1});
         return Result{progress, program.demoted, program.released, program.placement_failures};
     };
-    // Within the cap the joiner is reached and the page is placed.
-    const auto within = run(3);
-    require(within.progress == ninfer::runtime::ReclaimProgress::Changed &&
-                within.placement_failures == 0 && !within.demoted.empty(),
-            "a placement inside the retry cap was missed");
-    // Past the cap the placement is missed, and reported blocked without side effects.
+    // Alone, the pair is found and the page is placed.
+    const auto alone = run(0);
+    require(alone.progress == ninfer::runtime::ReclaimProgress::Changed &&
+                alone.placement_failures == 0 && !alone.demoted.empty(),
+            "the pair alone did not place the page");
+    // Beside cheaper decoys the placement is missed (an opening with one of the pair goes on with a
+    // decoy), and reported blocked without side effects.
     const auto past = run(6);
     require(past.progress == ninfer::runtime::ReclaimProgress::Blocked && past.demoted.empty() &&
                 past.released.empty() && past.placement_failures == 0,
@@ -3560,6 +3596,7 @@ int main() {
         test_demotion_victims_account_for_post_release_extents();
         test_placement_search_recovers_from_an_unaffordable_union();
         test_blocked_placement_search_work_is_bounded();
+        test_placement_search_tries_the_joiner_first();
         test_placement_search_cap_misses_safely();
         test_state_demotion_releases_a_whole_image_when_no_run_fits();
         test_inherited_owner_heat_cannot_spend_a_full_other_continuation();

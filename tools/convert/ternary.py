@@ -8,9 +8,17 @@ norm and A_log values, and exposes the rotated projections as encoded T2 rows wh
 the sign vector of their input width, so the recipe stores them without rounding. The token table
 is stored the same way, inverse-rotated; the runtime restores each gathered row with the
 hidden-width signs. Vision and the frontend resources come from the
-checkpoint given to `--model`, which shares the geometry, except that the published artifact's MTP
-head and DFlash2 adapter are the Bonsai-trained ones: `--source mtp` and `--source dflash2` are both
-required to reproduce it.
+checkpoint given to `--model`, which shares the geometry.
+
+Ternary Bonsai 2.5 27B keeps the same layout. Its release differs in two ways the recipe accepts:
+the GDN A/B controls are F32 (each value BF16-exact, which is checked), and the `-mtp` GGUF adds
+PrismML's MTP head as block 64 (`qwen35.block_count` 65, `qwen35.nextn_predict_layers` 1): an
+unrotated full-attention layer and `nextn.eh_proj` in ggml Q4_0, with F32 norms. With `mtp` among
+the components and no `--source mtp`, the MTP head comes from that block, decoded exactly and
+stored in the MTP head's usual Q8 g32 format (Q4_0 also has one binary16 scale per 32 values, so
+little is lost; MTP only drafts, and the full model verifies every draft). Without block 64 the
+MTP head comes from `--source mtp` (the Bonsai 2 artifact used ProCreations' trained head) or,
+failing that, from the `--model` checkpoint. DFlash2 comes from `--source dflash2` as before.
 """
 
 from __future__ import annotations
@@ -21,7 +29,7 @@ import numpy as np
 import torch
 
 from .methods import AuxiliaryValue, cast_direct, grouped_absmax, import_encoded
-from .official_recipes import Q4, _optional
+from .official_recipes import Q4, Q8, _optional
 from .sources.gguf_ternary import GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
 
@@ -55,9 +63,11 @@ GDN_TAPS = 4
 HADAMARD_BLOCK = 1024
 SIGN_WIDTHS = (HIDDEN, ATTENTION_QUERY_ROWS, INTERMEDIATE)
 
+# Bonsai 2.5's `-mtp` GGUF stores its MTP head as one more block, after the 64 text blocks.
+MTP_BLOCK = LAYERS
+
 EXPECTED_HEADER = {
     "general.architecture": "qwen35",
-    "qwen35.block_count": LAYERS,
     "qwen35.embedding_length": HIDDEN,
     "qwen35.feed_forward_length": INTERMEDIATE,
     "qwen35.attention.head_count": ATTENTION_HEADS,
@@ -83,8 +93,40 @@ def full_attention(layer: int) -> bool:
     return layer % 4 == 3
 
 
-def expected_tensors() -> dict[str, tuple[tuple[int, ...], str]]:
-    """Row-major shape and GGUF type of every source tensor."""
+def mtp_tensors() -> dict[str, tuple[tuple[int, ...], str]]:
+    """Row-major shape and GGUF type of block 64's MTP head (a Bonsai 2.5 `-mtp` GGUF)."""
+
+    p = f"blk.{MTP_BLOCK}."
+    return {
+        p + "attn_norm.weight": ((HIDDEN,), "F32"),
+        p + "post_attention_norm.weight": ((HIDDEN,), "F32"),
+        p + "ffn_gate.weight": ((INTERMEDIATE, HIDDEN), "Q4_0"),
+        p + "ffn_up.weight": ((INTERMEDIATE, HIDDEN), "Q4_0"),
+        p + "ffn_down.weight": ((HIDDEN, INTERMEDIATE), "Q4_0"),
+        p + "attn_q.weight": ((2 * ATTENTION_QUERY_ROWS, HIDDEN), "Q4_0"),
+        p + "attn_k.weight": ((ATTENTION_KV_ROWS, HIDDEN), "Q4_0"),
+        p + "attn_v.weight": ((ATTENTION_KV_ROWS, HIDDEN), "Q4_0"),
+        p + "attn_output.weight": ((HIDDEN, ATTENTION_QUERY_ROWS), "Q4_0"),
+        p + "attn_q_norm.weight": ((ATTENTION_HEAD_DIM,), "F32"),
+        p + "attn_k_norm.weight": ((ATTENTION_HEAD_DIM,), "F32"),
+        p + "nextn.eh_proj.weight": ((HIDDEN, 2 * HIDDEN), "Q4_0"),
+        p + "nextn.enorm.weight": ((HIDDEN,), "F32"),
+        p + "nextn.hnorm.weight": ((HIDDEN,), "F32"),
+        p + "nextn.shared_head_norm.weight": ((HIDDEN,), "F32"),
+    }
+
+
+def has_mtp(gguf: GGUFFile) -> bool:
+    return f"blk.{MTP_BLOCK}.nextn.eh_proj.weight" in gguf.tensors
+
+
+# The GDN A/B controls: BF16 in Bonsai 2's release, F32 (BF16-exact values) in Bonsai 2.5's.
+GDN_CONTROL_TYPES = ("BF16", "F32")
+
+
+def expected_tensors(mtp: bool = False) -> dict[str, tuple[tuple[int, ...], str]]:
+    """Row-major shape and GGUF type of every source tensor (with block 64's MTP head if `mtp`).
+    The GDN A/B controls are listed as BF16; `validate` also accepts F32 for them."""
 
     out = {
         "token_embd.weight": ((VOCABULARY, HIDDEN), "PQ2_0"),
@@ -115,6 +157,8 @@ def expected_tensors() -> dict[str, tuple[tuple[int, ...], str]]:
             out[p + "ssm_dt.bias"] = ((GDN_VALUE_HEADS,), "F32")
             out[p + "ssm_conv1d.weight"] = ((GDN_CHANNELS, GDN_TAPS), "F32")
             out[p + "ssm_norm.weight"] = ((GDN_HEAD_DIM,), "F32")
+    if mtp:
+        out |= mtp_tensors()
     return out
 
 
@@ -141,8 +185,17 @@ def _exact_integers(gguf: GGUFFile, key: str, raw) -> np.ndarray:
 
 
 def validate(gguf: GGUFFile) -> None:
-    """Refuse any GGUF that is not the registered ternary Bonsai 2 27B layout."""
+    """Refuse any GGUF that is not the registered ternary Bonsai 2 / 2.5 27B layout."""
 
+    mtp = has_mtp(gguf)
+    blocks = gguf.kv.get("qwen35.block_count")
+    if blocks != LAYERS + (1 if mtp else 0):
+        raise ValueError(
+            f"{gguf.path}: qwen35.block_count = {blocks!r}, expected {LAYERS}"
+            + (" + 1 for the MTP block" if mtp else "")
+        )
+    if mtp and gguf.kv.get("qwen35.nextn_predict_layers") != 1:
+        raise ValueError(f"{gguf.path}: an MTP block needs qwen35.nextn_predict_layers = 1")
     for key, expected in EXPECTED_HEADER.items():
         if gguf.kv.get(key) != expected:
             raise ValueError(
@@ -163,7 +216,7 @@ def validate(gguf: GGUFFile) -> None:
         raise ValueError(
             f"{gguf.path}: sign values must be {sum(SIGN_WIDTHS)} entries of +-1"
         )
-    expected = expected_tensors()
+    expected = expected_tensors(mtp)
     rotated = {name for name, (_, kind) in expected.items() if kind == "PQ2_0"} - {
         "token_embd.weight"
     }
@@ -185,7 +238,11 @@ def validate(gguf: GGUFFile) -> None:
         )
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]
-        if info.shape != shape or info.type_name != kind:
+        if name.endswith(("ssm_alpha.weight", "ssm_beta.weight")):
+            kinds = GDN_CONTROL_TYPES
+        else:
+            kinds = (kind,)
+        if info.shape != shape or info.type_name not in kinds:
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     end = max(info.offset + info.nbytes for info in gguf.tensors.values())
     if gguf.data_bytes_available < end:
@@ -310,6 +367,73 @@ def _norm(gguf: GGUFFile, tensor: str, offset: bool) -> LogicalSource:
     return _direct(words - 1.0 if offset else words, torch.bfloat16, tensor)
 
 
+def gdn_control_words(gguf: GGUFFile, tensor: str) -> np.ndarray:
+    """A GDN A/B control as BF16 words: Bonsai 2 stores BF16; Bonsai 2.5 stores F32, accepted
+    only when every value is BF16-exact (its low 16 bits zero), so nothing is rounded."""
+
+    if gguf.info(tensor).type_name == "BF16":
+        return gguf.read_bf16_words(tensor)
+    bits = gguf.read_direct(tensor).astype("<f4").view("<u4")
+    if np.any(bits & 0xFFFF):
+        raise ValueError(f"{gguf.path}: {tensor} holds F32 values that BF16 cannot hold exactly")
+    return np.ascontiguousarray((bits >> 16).astype("<u2"))
+
+
+def q4_0_source(
+    gguf: GGUFFile, tensor: str, shape: tuple[int, int], row_map: RowMap
+) -> LogicalSource:
+    """Float values of a Q4_0 matrix's rows `row_map` (decoded exactly), for a recipe to
+    quantize into one of its own formats."""
+
+    k = shape[1]
+
+    def read_rows(begin: int, end: int) -> torch.Tensor:
+        selected = row_map(begin, end)
+        if selected.size == 0:
+            return torch.empty((0, k), dtype=torch.float32)
+        first, last = int(selected.min()), int(selected.max()) + 1
+        block = gguf.read_q4_0(tensor, first, last)
+        return torch.from_numpy(np.ascontiguousarray(block[selected - first]))
+
+    return LogicalSource(shape, f"{tensor}{list(shape)}", _flat(read_rows, k))
+
+
+def mtp_sources(
+    gguf: GGUFFile,
+) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
+    """Block 64's MTP head (Bonsai 2.5 `-mtp` GGUF): its Q4_0 projections as float sources and
+    its norms, with the text layers' conventions undone (interleaved query/gate rows, `1 + w`)."""
+
+    g, p = f"blk.{MTP_BLOCK}.", "mtp/layers/0/"
+    a = p + "attention/"
+    q_shape, kv_shape = (ATTENTION_QUERY_ROWS, HIDDEN), (ATTENTION_KV_ROWS, HIDDEN)
+    projections = {
+        "mtp/input_projection": q4_0_source(
+            gguf, g + "nextn.eh_proj.weight", (HIDDEN, 2 * HIDDEN), rows()
+        ),
+        p + "mlp/gate": q4_0_source(gguf, g + "ffn_gate.weight", (INTERMEDIATE, HIDDEN), rows()),
+        p + "mlp/up": q4_0_source(gguf, g + "ffn_up.weight", (INTERMEDIATE, HIDDEN), rows()),
+        p + "mlp/down": q4_0_source(gguf, g + "ffn_down.weight", (HIDDEN, INTERMEDIATE), rows()),
+        a + "query": q4_0_source(gguf, g + "attn_q.weight", q_shape, attention_rows(False)),
+        a + "gate": q4_0_source(gguf, g + "attn_q.weight", q_shape, attention_rows(True)),
+        a + "key": q4_0_source(gguf, g + "attn_k.weight", kv_shape, rows()),
+        a + "value": q4_0_source(gguf, g + "attn_v.weight", kv_shape, rows()),
+        a + "output": q4_0_source(
+            gguf, g + "attn_output.weight", (HIDDEN, ATTENTION_QUERY_ROWS), rows()
+        ),
+    }
+    direct = {
+        p + "input_norm": _norm(gguf, g + "attn_norm.weight", True),
+        p + "post_attention_norm": _norm(gguf, g + "post_attention_norm.weight", True),
+        a + "query_norm": _norm(gguf, g + "attn_q_norm.weight", True),
+        a + "key_norm": _norm(gguf, g + "attn_k_norm.weight", True),
+        "mtp/embedding_norm": _norm(gguf, g + "nextn.enorm.weight", True),
+        "mtp/hidden_norm": _norm(gguf, g + "nextn.hnorm.weight", True),
+        "mtp/final_norm": _norm(gguf, g + "nextn.shared_head_norm.weight", True),
+    }
+    return projections, direct
+
+
 def text_sources(
     gguf: GGUFFile,
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
@@ -384,7 +508,7 @@ def text_sources(
             ("a_projection", "ssm_alpha.weight"),
             ("b_projection", "ssm_beta.weight"),
         ):
-            words = untile(gguf.read_bf16_words(g + tensor), 1)
+            words = untile(gdn_control_words(gguf, g + tensor), 1)
             direct[d + role] = array_source(
                 torch.from_numpy(np.ascontiguousarray(words.view(np.int16))).view(
                     torch.bfloat16
@@ -414,7 +538,8 @@ def text_sources(
 
 
 def bonsai2_27b_ternary(model, recipe, sources):
-    """Ternary Bonsai 2 27B from `--source ternary=Ternary-Bonsai-2-27B-PQ2_0.gguf`."""
+    """Ternary Bonsai 2 or 2.5 27B from `--source ternary=<PQ2_0 GGUF>`; with a 2.5 `-mtp` GGUF
+    and no `--source mtp`, the MTP head comes from its block 64."""
 
     config = model.config
     if (
@@ -445,6 +570,17 @@ def bonsai2_27b_ternary(model, recipe, sources):
             method=cast_direct,
             source=source,
         )
+    if "mtp" in model.components and "mtp" not in sources and has_mtp(gguf):
+        projections, norms = mtp_sources(gguf)
+        for name, source in projections.items():
+            recipe.assign(name, format=Q8, method=grouped_absmax, source=source)
+        for name, source in norms.items():
+            recipe.assign(
+                name,
+                format=model.parameters[name].direct_format,
+                method=cast_direct,
+                source=source,
+            )
     # The runtime's T2 input projections take the Q/K + gate/V and q/k + v/z parent pairs.
     for layer in range(LAYERS):
         p = f"text/layers/{layer}/"
@@ -476,6 +612,10 @@ __all__ = [
     "bonsai2_27b_ternary",
     "expected_tensors",
     "sign_vectors",
+    "has_mtp",
+    "mtp_sources",
+    "mtp_tensors",
+    "q4_0_source",
     "ternary_source",
     "text_sources",
     "tiled_to_grouped_permutation",

@@ -2465,17 +2465,37 @@ private:
         // (1 + kMaxOpeningRetries) searches. Per-union facts are already shared through the
         // candidate memo, so a retry mostly re-ranks cached data.
         //
-        // The cap is a deliberate trade of completeness for bounded cost. Choosing a victim set
-        // whose freed extents join into a run of a page is a subset-selection problem, and the
-        // Program contract exposes only the runs left by a candidate set, not where each
-        // candidate sits, so no complete polynomial search is available here. What a miss costs:
-        // the demotion is reported blocked, nothing is released or demoted, and the caller
-        // releases the incoming checkpoint instead of demoting it. That loses a cache entry and
-        // never returns wrong data (test_placement_search_cap_misses_safely pins the miss).
+        // The retried openings are the actions that do the most for the destination on their own
+        // (#432): one extent simulation each ranks them by the placeable bytes (pages) or the
+        // longest run (a state image) their release alone leaves, so the action that joins a hole
+        // into a page is tried first however dear the greedy rank makes it. That adds N
+        // simulations to a blocked search, keeping it O(N^2).
+        //
+        // The cap is still a trade of completeness for bounded cost. Choosing a victim set whose
+        // freed extents join into a run of a page is a subset-selection problem, and the Program
+        // contract exposes only the runs left by a candidate set, not where each candidate sits,
+        // so a page that only two specific actions together can open, neither of which helps
+        // alone, can still be missed. What a miss costs: the demotion is reported blocked,
+        // nothing is released or demoted, and the caller releases the incoming checkpoint instead
+        // of demoting it. That loses a cache entry and never returns wrong data
+        // (test_placement_search_cap_misses_safely pins the miss).
         if (!found && placing) {
-            const auto retries = std::min<std::size_t>(actions.size(), kMaxOpeningRetries);
-            for (std::size_t first = 0; first < retries && !found; ++first) {
-                found = grow(first);
+            std::vector<std::pair<std::size_t, std::size_t>> openings; // (progress alone, action)
+            openings.reserve(actions.size());
+            for (std::size_t i = 0; i < actions.size(); ++i) {
+                std::size_t progress = 0;
+                if constexpr (requires { program.host_free_runs_after_release(actions[i].sources); }) {
+                    const HostFreeRuns runs = program.host_free_runs_after_release(actions[i].sources);
+                    progress = image_destination ? longest_host_run(runs.runs)
+                                                 : host_placeable_bytes(runs.runs, unit);
+                }
+                openings.emplace_back(progress, i);
+            }
+            std::stable_sort(openings.begin(), openings.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            const auto retries = std::min<std::size_t>(openings.size(), kMaxOpeningRetries);
+            for (std::size_t r = 0; r < retries && !found; ++r) {
+                found = grow(openings[r].second);
             }
         }
         return found;
