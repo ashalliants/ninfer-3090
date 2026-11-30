@@ -273,6 +273,10 @@ public:
     [[nodiscard]] std::uint32_t
     contiguous_run_count(std::span<const DeviceKVPageHandle> pages) const;
 
+    // The physical page id a live handle names (its column block in every plane, and the value a block table holds
+    // for it). Throws on a stale or foreign handle.
+    [[nodiscard]] std::int32_t physical_index(DeviceKVPageHandle handle) const;
+
     [[nodiscard]] std::optional<DeviceKVPageReservation> reserve(std::uint32_t pages) noexcept;
 
     [[nodiscard]] DeviceKVPageReservation make_empty_reservation() noexcept {
@@ -340,7 +344,6 @@ private:
     friend class KVExecutionTablePool;
 
     [[nodiscard]] bool valid_handle(DeviceKVPageHandle handle) const noexcept;
-    [[nodiscard]] std::int32_t physical_index(DeviceKVPageHandle handle) const;
     void validate_distinct_pages(std::span<const DeviceKVPageHandle> pages,
                                  const char* duplicate_message) const;
     void consume_free_run(std::size_t run_index, std::int32_t begin, std::uint32_t count) noexcept;

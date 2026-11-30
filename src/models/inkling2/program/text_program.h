@@ -11,6 +11,7 @@
 #include "models/inkling2/model.h"
 #include "models/inkling2/program/adapters.h"
 #include "models/inkling2/program/dense_q8.h"
+#include "models/inkling2/program/global_kv_pool.h"
 #include "ninfer/ops/column_sequences.h"
 #include "ninfer/ops/projection_fp32.h"
 
@@ -18,6 +19,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -71,6 +73,12 @@ struct ProgramLimits {
     // forward_batch() decodes one token for each of several slots in one forward. The taps and the rollback state
     // (max_rollback) are one copy, the selected slot's.
     std::int32_t slots = 1;
+    // Opt-in (--kv-capacity): the global visits' K and V of every slot in one shared pool of this many pages of
+    // kPagedKVPageSize positions (GlobalKvPool), each slot's sequence mapped page by page as it grows, instead of a ring
+    // of max_context positions per slot; max_context then bounds one sequence, not the memory. 0: per-slot rings.
+    // FP16 rings only (low-bit global rings too). A forward that needs pages the pool cannot give throws
+    // KvPoolExhausted before it runs; the Engine reserves ahead of each unit (kv_pool()).
+    std::uint32_t kv_pool_pages = 0;
     // Bytes at the top of the workspace that another Program may use between forwards (the DSpark drafter's workspace,
     // TextProgram::lent()): no forward leaves anything it returns there (its logits; the taps are in the state), and the
     // workspace grows if needed to keep the region clear of them.
@@ -108,6 +116,9 @@ void parse_kv_quant(const TextConfig& config, const std::string& spec, ProgramLi
 // FP32, FP16 or the low-bit codes kv_lowbit_k/_v name; sliding rings their window plus a chunk), padded as
 // TextProgram carves them.
 [[nodiscard]] std::size_t kv_ring_bytes(const TextConfig& config, const ProgramLimits& limits);
+// The shared pool's planes at these limits (ProgramLimits::kv_pool_pages): each global visit's K then V, in visit
+// order (kv_ring_bytes then counts only the sliding visits' rings).
+[[nodiscard]] std::vector<GlobalKvPool::Plane> global_kv_planes(const TextConfig& config, const ProgramLimits& limits);
 
 inline constexpr std::int32_t kTensorCoreMinColumns = 64;
 // The columns a forward's routed experts take at a time while a LoRA adapts them: on the CUDA-core route (narrow
@@ -149,7 +160,8 @@ public:
     TextProgram& operator=(const TextProgram&) = delete;
 
     // Layer visit v's K and V rings (diagnostics): [kv_heads * head_dim, capacity], FP32 or FP16 (ProgramLimits::kv_fp16),
-    // position p in column p % capacity.
+    // position p in column p % capacity. A global visit with the shared pool: the pool's planes (kv_pool()->columns()
+    // finds a slot's positions).
     [[nodiscard]] std::pair<Tensor, Tensor> kv_rings(std::uint32_t v) const {
         const VisitState& s = state_[v < state_.size() ? v : throw std::out_of_range("inkling2: no such visit")];
         return {s.k_cache, s.v_cache};
@@ -232,6 +244,10 @@ public:
     // a snapshot whose positions they are).
     void load_global_rows(std::span<const ConstGlobalRows> rows);
 
+    // The shared global-KV pool (ProgramLimits::kv_pool_pages), or null with per-slot rings.
+    [[nodiscard]] GlobalKvPool* kv_pool() noexcept { return pool_.get(); }
+    [[nodiscard]] const GlobalKvPool* kv_pool() const noexcept { return pool_.get(); }
+
     // Keeps only the first n tokens of the last forward (1 <= n <= its T, T <= max_rollback when n < T): the
     // sequence continues from position() = its start + n with every state as if only those tokens had been given.
     void keep(std::int32_t n);
@@ -281,6 +297,20 @@ private:
     ProgramLimits limits_;
     cudaStream_t stream_;
     DeviceBuffer state_memory_;
+    std::unique_ptr<GlobalKvPool> pool_; // with ProgramLimits::kv_pool_pages
+    // The pool's pages for positions [0, tokens) of the selected slot (throws KvPoolExhausted when it lacks them), and
+    // its positions [0, position_) marked written.
+    void map_pool(std::int32_t slot, std::int64_t tokens);
+    void commit_pool();
+    // Calls f(column, run) for the device columns holding positions [first, first + n) of a global visit's cache for
+    // the selected slot: one run of a ring, one per page of the pool.
+    template <class F> void global_columns(std::int64_t first, std::int64_t n, F&& f) const {
+        if (pool_) {
+            pool_->columns(slot_, first, n, f);
+        } else {
+            f(first, n);
+        }
+    }
     DeviceBuffer split_counters_; // the split attention's counters (ops::relative_bias_sink_attention), zero between calls
     DeviceArena workspace_;
     // Every slot's visit states, slot s's at [s * num_layer_visits, (s + 1) * num_layer_visits); slot s's tensors sit

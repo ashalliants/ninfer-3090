@@ -30,7 +30,8 @@ ninfer_add_op_test(ninfer_inkling2_engine_dspark_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dspark.cpp"
   LIBRARIES ninfer_engine ninfer_core)
 # Batched decode (TextProgram::forward_batch) against each request alone: staggered arrivals at 2, 4 and 8 in
-# flight, every logit byte-equal to the solo run's (real artifact; skips without it).
+# flight, every logit byte-equal to the solo run's, with per-slot rings and with the shared KV pool (real artifact;
+# skips without it).
 ninfer_add_op_test(ninfer_inkling2_batch_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_batch.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_ops ninfer_core)
@@ -47,7 +48,8 @@ ninfer_add_op_test(ninfer_inkling2_adapters_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_adapters.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_artifact ninfer_media_decode ninfer_ops ninfer_core)
 # Batched decode through the public Engine (max_concurrency 4): concurrent requests give their one-at-a-time
-# outputs; streaming, cancellation, per-slot prefix reuse, lanes; 8 slots fit a smaller context (skips without it).
+# outputs; streaming, cancellation, per-slot prefix reuse, lanes; 8 slots fit a smaller context; the shared KV pool
+# (--kv-capacity) with room and under pressure (preemption) (skips without it).
 ninfer_add_op_test(ninfer_inkling2_engine_batch_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_batch.cpp"
   LIBRARIES ninfer_engine ninfer_core)
@@ -74,3 +76,8 @@ ninfer_add_test(ninfer_inkling2_lora_loader_test
   LIBRARIES ninfer_artifact ninfer_core ninfer::json)
 # The same adapter through DeviceLora's upload: each site, expert matrix and the head read back from the device (gpu).
 add_test(NAME ninfer_inkling2_lora_loader_device_test COMMAND ninfer_inkling2_lora_loader_test --device)
+# The shared KV pool's bookkeeping (GlobalKvPool: page mapping, table rows, page runs, truncate and release); no
+# artifact.
+ninfer_add_op_test(ninfer_inkling2_kv_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_pool.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core)
