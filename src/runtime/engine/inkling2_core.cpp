@@ -1739,12 +1739,15 @@ void Inkling2Core::run(Job& job) {
             out.thinking.applied      = true;
             out.thinking.injected_tokens += kCloseTokens;
         }
-        if (!injected && decoder.in_reasoning() && forced.empty() && !out.thinking.applied &&
-            loop.fired(decoder.reasoning(), thinking_tokens)) {
+        const auto loop_step = !injected && decoder.in_reasoning() && forced.empty() && !out.thinking.applied
+                                   ? loop.after_token(decoder.reasoning(), thinking_tokens, out.generated_token_ids.size(),
+                                                      exec.requested_output_tokens, kCloseTokens, close_fits)
+                                   : ink::LoopWatch::Step::Continue;
+        if (loop_step != ink::LoopWatch::Step::Continue) {
             out.thinking.loop_detected        = true;
             out.thinking.loop_thinking_tokens = thinking_tokens;
             out.thinking.loop_coverage        = static_cast<float>(loop.coverage());
-            if (loop.action() == ReasoningLoopAction::Conclude && !no_room && close_fits) {
+            if (loop_step == ink::LoopWatch::Step::Conclude) {
                 forced                    = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
                 out.thinking.applied      = true;
                 out.thinking.injected_tokens += kCloseTokens;
@@ -2079,12 +2082,15 @@ bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
         out.thinking.applied = true;
         out.thinking.injected_tokens += kCloseTokens;
     }
-    if (a.loop && !injected && a.decoder->in_reasoning() && a.forced.empty() && !out.thinking.applied &&
-        a.loop->fired(a.decoder->reasoning(), a.thinking_tokens)) {
+    const auto loop_step = a.loop && !injected && a.decoder->in_reasoning() && a.forced.empty() && !out.thinking.applied
+                               ? a.loop->after_token(a.decoder->reasoning(), a.thinking_tokens, out.generated_token_ids.size(),
+                                                     exec.requested_output_tokens, kCloseTokens, close_fits)
+                               : ink::LoopWatch::Step::Continue;
+    if (loop_step != ink::LoopWatch::Step::Continue) {
         out.thinking.loop_detected        = true;
         out.thinking.loop_thinking_tokens = a.thinking_tokens;
         out.thinking.loop_coverage        = static_cast<float>(a.loop->coverage());
-        if (a.loop->action() == ReasoningLoopAction::Conclude && !no_room && close_fits) {
+        if (loop_step == ink::LoopWatch::Step::Conclude) {
             a.forced             = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
             out.thinking.applied = true;
             out.thinking.injected_tokens += kCloseTokens;

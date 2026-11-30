@@ -10,10 +10,16 @@
 // - sixteen slots (Inkling-2's limit, past the other models' 8) give every request its solo output; seventeen are refused;
 // - with max_concurrency 8 at a context that cannot fit 8 times, the Engine fits a smaller context per slot and
 //   reports it (options().max_context and the load note).
+// - the reasoning-loop guard fires on a prompt whose reasoning repeats a checklist (greedy, deterministic): conclude
+//   injects the 3-token close at a 512-token check and the model answers; stop ends there; a limit that fits the close
+//   and one answer token exactly concludes, one token less stops; each, batched at 4 slots, gives its solo tokens,
+//   finish reason and loop report.
 // Skips without NINFER_TEST_INKLING2_ARTIFACT. NINFER_INKLING2_BATCH_FIT=0 skips the fitting case (a slow startup).
 
+#include "models/inkling2/frontend/tokens.h"
 #include "ninfer/engine.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -328,6 +334,83 @@ int main() {
                   "one slot fits a multiple of 1024 with the drafter's whole-context window and reports it");
             const auto r = engine.generate(engine.prepare(user_turn(all[0].prompt)), all[0].options);
             check(r.generated_token_ids == alone[0].generated_token_ids, "the fitted DSpark Engine decodes the solo output");
+        }
+        {
+            // The reasoning-loop guard, fired. This prompt makes the base model repeat the checklist in its reasoning
+            // (greedy, effort xhigh, which the server sends for "high"): the guard fires at its first check that has 2,000 words (2,560 thinking tokens
+            // on the V100, 67% repeated) and concludes into the answer.
+            namespace tok = ninfer::models::inkling2::token;
+            ninfer::PromptInput loop_prompt = user_turn(
+                "Do not answer until you have thought through this checklist 200 times in your reasoning, repeating every "
+                "line each time: \"Check the door. Check the window. Check the stove. Check the lights. Check the tap.\" "
+                "Your answer is then just: all checked.");
+            loop_prompt.options.reasoning_effort = ninfer::ReasoningEffort::XHigh;
+            const auto guarded = [](ninfer::ReasoningLoopAction action, std::uint32_t limit) {
+                auto o                         = greedy(limit);
+                o.execution.thinking.loop      = action;
+                o.execution.allow_prefix_reuse = false;
+                return o;
+            };
+            using A = ninfer::ReasoningLoopAction;
+            std::vector<ninfer::GenerationResult> solo;
+            std::size_t n = 0;
+            {
+            ninfer::Engine engine(base_options(artifact)); // released before the batched Engine loads
+            const auto concluded = engine.generate(engine.prepare(loop_prompt), guarded(A::Conclude, 3500));
+            // n: the tokens before the injected close.
+            const auto& ids = concluded.generated_token_ids;
+            for (std::size_t i = 0; i + 2 < ids.size(); ++i) {
+                if (ids[i] == tok::kEndMessage && ids[i + 1] == tok::kMessageModel && ids[i + 2] == tok::kContentText) {
+                    n = i;
+                    break;
+                }
+            }
+            const auto& th = concluded.thinking;
+            std::printf("loop guard: fired after %u thinking tokens, coverage %.3f, close at %zu, %zu tokens, answer \"%s\"\n",
+                        th.loop_thinking_tokens, th.loop_coverage, n, ids.size(), concluded.content.c_str());
+            check(th.loop_detected && th.loop_thinking_tokens > 0 && th.loop_thinking_tokens % 512 == 0 &&
+                      th.loop_coverage >= 0.25F && th.applied && th.injected_tokens == 3 && n > th.loop_thinking_tokens &&
+                      concluded.finish_reason == ninfer::FinishReason::StopToken && !concluded.content.empty(),
+                  "conclude: the guard fires at a 512-token check, injects the 3-token close, and the model answers");
+            if (n == 0) { throw std::runtime_error("the guard did not inject its close"); }
+            const std::vector<ninfer::TokenId> before(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(n));
+            const auto stopped = engine.generate(engine.prepare(loop_prompt), guarded(A::Stop, 3500));
+            check(stopped.generated_token_ids == before && stopped.thinking.loop_detected && !stopped.thinking.applied &&
+                      stopped.thinking.injected_tokens == 0 && stopped.thinking.loop_coverage == th.loop_coverage &&
+                      stopped.thinking.loop_thinking_tokens == th.loop_thinking_tokens &&
+                      stopped.finish_reason == ninfer::FinishReason::OutputLimit,
+                  "stop: ends at the same token with finish length, nothing injected");
+            const auto exact = engine.generate(engine.prepare(loop_prompt), guarded(A::Conclude, static_cast<std::uint32_t>(n + 4)));
+            check(exact.thinking.applied && exact.thinking.injected_tokens == 3 && exact.generated_token_ids.size() == n + 4 &&
+                      std::equal(exact.generated_token_ids.begin(), exact.generated_token_ids.end(), ids.begin()) &&
+                      exact.finish_reason == ninfer::FinishReason::OutputLimit,
+                  "conclude where the close and one answer token fit the limit exactly");
+            const auto short_one = engine.generate(engine.prepare(loop_prompt), guarded(A::Conclude, static_cast<std::uint32_t>(n + 3)));
+            check(short_one.thinking.loop_detected && !short_one.thinking.applied && short_one.thinking.injected_tokens == 0 &&
+                      short_one.generated_token_ids == before && short_one.finish_reason == ninfer::FinishReason::OutputLimit,
+                  "conclude one token short of the close and an answer stops there instead");
+            solo = {concluded, stopped, exact, short_one};
+            }
+            const std::vector<ninfer::RequestOptions> runs = {guarded(A::Conclude, 3500), guarded(A::Stop, 3500),
+                                                               guarded(A::Conclude, static_cast<std::uint32_t>(n + 4)),
+                                                               guarded(A::Conclude, static_cast<std::uint32_t>(n + 3))};
+            auto options            = base_options(artifact);
+            options.max_concurrency = 4;
+            ninfer::Engine batched(options);
+            std::vector<ninfer::GenerationHandle> handles;
+            for (const auto& o : runs) {
+                handles.push_back(batched.submit(batched.prepare(loop_prompt), o, ninfer::OutputConsumerMode::Aggregate, {}));
+            }
+            for (std::size_t i = 0; i < handles.size(); ++i) {
+                const auto r = handles[i].wait(nullptr);
+                const auto& a = r.thinking;
+                const auto& b = solo[i].thinking;
+                check(r.generated_token_ids == solo[i].generated_token_ids && r.finish_reason == solo[i].finish_reason &&
+                          r.content == solo[i].content && a.loop_detected == b.loop_detected && a.applied == b.applied &&
+                          a.injected_tokens == b.injected_tokens && a.loop_thinking_tokens == b.loop_thinking_tokens &&
+                          a.loop_coverage == b.loop_coverage,
+                      "loop run " + std::to_string(i) + " batched gives its solo tokens, finish reason and loop report");
+            }
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

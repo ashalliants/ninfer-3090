@@ -38,6 +38,18 @@ public:
         fired_    = coverage_ >= loop::kLoopCoverage;
         return fired_;
     }
+    // What the core does after a model-origin thinking token, the guard's whole decision. `generated` counts the
+    // output tokens so far, this one included; `limit` is the request's output limit; `close_tokens` the close the
+    // core injects; `context_fits` whether forwarding this token and the close still fits the context. Conclude
+    // where the close and one answer token fit the limit exactly or with room; Stop where they do not, or under
+    // ReasoningLoopAction::Stop.
+    enum class Step : std::uint8_t { Continue, Conclude, Stop };
+    [[nodiscard]] Step after_token(const std::string& reasoning, std::uint32_t thinking_tokens, std::size_t generated,
+                                   std::uint32_t limit, std::uint32_t close_tokens, bool context_fits) {
+        if (!fired(reasoning, thinking_tokens)) { return Step::Continue; }
+        const bool close_and_answer_fit = generated + close_tokens + 1U <= limit;
+        return action_ == ReasoningLoopAction::Conclude && close_and_answer_fit && context_fits ? Step::Conclude : Step::Stop;
+    }
     [[nodiscard]] ReasoningLoopAction action() const noexcept { return action_; }
     [[nodiscard]] double coverage() const noexcept { return coverage_; }
 

@@ -671,7 +671,11 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   reasoning text with Qwen's measure and thresholds, after each model-origin thinking token, checking at every
   512th. `conclude` injects the same 3-token close; where the close and one answer token no longer fit (output
   limit or context) it stops, as `stop` does, with `finish_reason` `length`. Both decode paths (one request, and
-  batched slots) run it; `ninfer_inkling2_reasoning_loop_test` feeds it looping and varied reasoning on the CPU.
+  batched slots) run it, through one decision (`LoopWatch::after_token`): conclude where the close and one answer
+  token fit the limit exactly or with room. `ninfer_inkling2_reasoning_loop_test` feeds the watcher looping and varied
+  reasoning on the CPU and checks that boundary; `ninfer_inkling2_engine_batch_test` fires it on the real model (a
+  prompt that repeats a checklist in its reasoning: 2,560 thinking tokens, 66.5% repeated, V100) under conclude, stop,
+  an exact-fit limit and one token less, solo and at 4 slots, with the same tokens and loop report either way.
 
 **Execution** (`Inkling2Core`).
 - One worker thread takes requests in submission order. Each request:

@@ -4,6 +4,9 @@
 //     (a multiple of 512 thinking tokens), once, with coverage at or above 25 %.
 //  2. Varied reasoning of the same length never fires; neither does an Off guard on the looping text.
 //  3. Nothing is checked between two checks: a loop that starts after the check at 512 fires at a later multiple.
+//  4. after_token, the core's decision at the firing token: Conclude where the 3-token close and one answer token fit
+//     the output limit exactly or with room, Stop one token short, Stop when the context cannot take the close, Stop
+//     under ReasoningLoopAction::Stop; Continue at every other token.
 #include "models/inkling2/frontend/reasoning_loop.h"
 
 #include <cstdio>
@@ -94,6 +97,43 @@ int main() {
         const Run r = feed(watch, text);
         check(r.firings == 1 && r.fired_at > loop::kLoopCheckTokens && r.fired_at % loop::kLoopCheckTokens == 0,
               "a loop that starts after a check fires at a later check");
+    }
+    {
+        // The firing token of the looping text, then the decision at it under each limit.
+        const std::string text = looping(400);
+        const auto decide = [&](ReasoningLoopAction action, std::uint32_t extra, bool context_fits, std::uint32_t& at,
+                                int& continues) {
+            ink::LoopWatch watch(action);
+            std::string reasoning;
+            std::uint32_t tokens = 0;
+            continues            = 0;
+            for (std::size_t i = 0; i < text.size(); i += 4) {
+                reasoning += text.substr(i, 4);
+                ++tokens;
+                // `generated` here counts the turn opening (2) as well; the limit leaves `extra` after this token.
+                const std::size_t generated = tokens + 2;
+                const auto step = watch.after_token(reasoning, tokens, generated, static_cast<std::uint32_t>(generated + extra),
+                                                    3, context_fits);
+                if (step != ink::LoopWatch::Step::Continue) {
+                    at = tokens;
+                    return step;
+                }
+                ++continues;
+            }
+            return ink::LoopWatch::Step::Continue;
+        };
+        std::uint32_t at = 0;
+        int continues    = 0;
+        using Step       = ink::LoopWatch::Step;
+        check(decide(ReasoningLoopAction::Conclude, 4, true, at, continues) == Step::Conclude &&
+                  continues == static_cast<int>(at) - 1,
+              "conclude: the close and one answer token fit exactly -> Conclude, Continue at every earlier token");
+        check(decide(ReasoningLoopAction::Conclude, 1000, true, at, continues) == Step::Conclude, "conclude with room -> Conclude");
+        check(decide(ReasoningLoopAction::Conclude, 3, true, at, continues) == Step::Stop,
+              "conclude: the close fits but no answer token -> Stop");
+        check(decide(ReasoningLoopAction::Conclude, 1000, false, at, continues) == Step::Stop,
+              "conclude: the context cannot take the close -> Stop");
+        check(decide(ReasoningLoopAction::Stop, 1000, true, at, continues) == Step::Stop, "stop -> Stop");
     }
     std::printf(failures == 0 ? "PASS\n" : "FAIL\n");
     return failures == 0 ? 0 : 1;
