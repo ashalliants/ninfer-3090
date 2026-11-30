@@ -11,7 +11,7 @@
 // one snapshot per slot and left the global rows on the device, so any other request in that slot (a frontend's
 // title request, another user) overwrote them and every later turn prefilled from 0.
 //
-// Here the global rows are kept in host pages of one chunk each, keyed by the chain hash of every key before the
+// Here the global rows are kept in host pages of one chunk each, found by the chain hash of every key before the
 // page's end (and the adapters): pages are shared by every entry whose prompt starts the same way, so a conversation's
 // next turn adds only its new pages, and a system prompt many users share is held once. An entry is a resumable
 // position: its snapshot and the pages below it. A page the budget cannot hold stays "device only": usable while the
@@ -21,6 +21,15 @@
 // resumed from since (a conversation's earlier turns; "superseded"), oldest first; then the least recently used.
 // A position where a prompt leaves pages other prompts already hold (a shared prefix) gets an entry of its own
 // (branch_point): the next prompt that shares the prefix resumes there however it continues.
+//
+// Identity is exact, never a hash alone: an entry keeps its prompt keys and compares them on every hit; a host page
+// keeps its own chunk of keys, its adapters and the page before it (the chain), and is shared only when all of them
+// match; a slot's residency is the keys it computed. The hashes only find candidates.
+//
+// Memory: evicting an entry recycles its buffers (a spare of each kind is reused before anything new is pinned), and
+// the caller orders every copy into a recycled buffer after the copies that used it before (Inkling2Core: one stream,
+// or the copy stream waiting on it). Memory is freed only when spares of one kind make room for the other, or when
+// the pool goes; `before_free` runs first, and the caller waits there for every copy in flight.
 //
 // Pure bookkeeping, no CUDA: the caller copies the bytes (Inkling2Core) and provides the memory through the two
 // allocators, so the policy is tested on the host (tests/runtime/test_inkling2_prefix_pool.cpp).
@@ -68,10 +77,11 @@ public:
     };
     using EntryAllocator = std::function<EntryState()>;
     using PageAllocator  = std::function<Page()>;
+    using BeforeFree     = std::function<void()>;
 
     struct Stats {
         std::size_t entries = 0, host_pages = 0, allocated_bytes = 0, capacity_bytes = 0;
-        std::uint64_t evicted_entries = 0, superseded_evictions = 0, branch_points = 0, unsaved_pages = 0;
+        std::uint64_t evicted_entries = 0, superseded_evictions = 0, branch_points = 0, unsaved_pages = 0, freed_spares = 0;
     };
 
     // A position to resume from. `uploads` lists the pages (index j: positions [j * chunk, (j + 1) * chunk)) that the
@@ -90,13 +100,18 @@ public:
         std::vector<std::pair<std::int32_t, Page*>> fills;
     };
 
-    PrefixPool(Config config, EntryAllocator entry_allocator, PageAllocator page_allocator)
+    PrefixPool(Config config, EntryAllocator entry_allocator, PageAllocator page_allocator, BeforeFree before_free = {})
         : config_(config), entry_allocator_(std::move(entry_allocator)), page_allocator_(std::move(page_allocator)),
-          resident_(static_cast<std::size_t>(std::max(1, config.slots))) {
+          before_free_(std::move(before_free)), resident_(static_cast<std::size_t>(std::max(1, config.slots))) {
         if (config_.chunk <= 0 || config_.entry_bytes == 0 || config_.page_bytes == 0) {
             throw std::invalid_argument("inkling2 prefix pool: chunk, entry and page sizes must be positive");
         }
     }
+    ~PrefixPool() {
+        if (before_free_ && allocated_ > 0) { before_free_(); }
+    }
+    PrefixPool(const PrefixPool&)            = delete;
+    PrefixPool& operator=(const PrefixPool&) = delete;
 
     // Allocates n entries' memory up front (a server that starts can always keep one snapshot per slot); throws
     // what the allocator throws, or std::invalid_argument when n entries exceed the budget.
@@ -112,9 +127,9 @@ public:
 
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] Stats stats() const {
-        Stats s = stats_;
+        Stats s           = stats_;
         s.entries         = entries_.size();
-        s.host_pages      = pages_.size();
+        s.host_pages      = owned_.size();
         s.allocated_bytes = allocated_;
         s.capacity_bytes  = config_.capacity_bytes;
         return s;
@@ -129,28 +144,32 @@ public:
         for (std::size_t j = hashes.size(); j-- > 0;) {
             const std::size_t position = (j + 1) * static_cast<std::size_t>(config_.chunk);
             if (position >= n) { continue; } // a position must remain to compute the first token from
-            const auto it = by_hash_.find(hashes[j]);
-            if (it == by_hash_.end()) { continue; }
-            const Entry& e = *entries_.at(it->second);
-            if (e.adapter != adapter || (need_draft && !e.has_draft) || e.keys.size() != position ||
-                !std::equal(e.keys.begin(), e.keys.end(), keys.begin()) || !usable(e, slot)) {
-                continue;
+            const auto [lo, hi] = by_hash_.equal_range(hashes[j]);
+            for (auto it = lo; it != hi; ++it) {
+                const Entry& e = *entries_.at(it->second);
+                if (e.adapter != adapter || (need_draft && !e.has_draft) || e.keys.size() != position ||
+                    !std::equal(e.keys.begin(), e.keys.end(), keys.begin()) || !usable(e, slot)) {
+                    continue;
+                }
+                Hit hit{.entry = e.id, .position = static_cast<std::int32_t>(position), .state = &e.state, .has_draft = e.has_draft};
+                for (std::size_t p = resident_pages(e, slot); p < e.pages.size(); ++p) {
+                    hit.uploads.emplace_back(static_cast<std::int32_t>(p), e.pages[p]->page.get());
+                }
+                return hit;
             }
-            Hit hit{.entry = e.id, .position = static_cast<std::int32_t>(position), .state = &e.state, .has_draft = e.has_draft};
-            const auto& held = resident_.at(static_cast<std::size_t>(slot));
-            for (std::size_t p = 0; p < e.pages.size(); ++p) {
-                if (p < held.size() && held[p] == e.hashes[p]) { continue; }
-                hit.uploads.emplace_back(static_cast<std::int32_t>(p), e.pages[p]->page.get());
-            }
-            return hit;
         }
         return std::nullopt;
     }
 
-    // The longest run of leading pages the host already holds for these hashes (a prefix another prompt shared).
-    [[nodiscard]] std::size_t shared_pages(std::span<const std::uint64_t> hashes) const {
-        std::size_t j = 0;
-        while (j < hashes.size() && pages_.contains(hashes[j])) { ++j; }
+    // The longest run of leading pages of these keys the host already holds (a prefix another prompt shared).
+    [[nodiscard]] std::size_t shared_pages(std::span<const std::uint64_t> keys, std::span<const std::uint64_t> hashes,
+                                           std::uint64_t adapter) const {
+        const HostPage* prev = nullptr;
+        std::size_t j        = 0;
+        for (; j < hashes.size() && (j + 1) * static_cast<std::size_t>(config_.chunk) <= keys.size(); ++j) {
+            prev = indexed_page(keys, hashes[j], adapter, j, prev);
+            if (prev == nullptr) { break; }
+        }
         return j;
     }
 
@@ -158,8 +177,8 @@ public:
     void touch(std::uint64_t entry) {
         const auto it = entries_.find(entry);
         if (it == entries_.end()) { return; }
-        Entry& e    = *it->second;
-        e.last_use  = ++tick_;
+        Entry& e     = *it->second;
+        e.last_use   = ++tick_;
         e.superseded = false;
         ++e.resumes;
     }
@@ -167,48 +186,54 @@ public:
     // Saves the position keys.size() (a multiple of the chunk): its snapshot, and the pages below it the host does not
     // hold yet (each one a fill for the caller; a page the budget cannot hold stays device only, in `slot`).
     // `parent`: the entry this prompt resumed from, superseded by this one unless something else resumed from it too.
-    // Empty when there is nothing to save (the position is already an entry) or no room for the snapshot.
-    std::optional<Inserted> insert(std::span<const std::uint64_t> keys, std::span<const std::uint64_t> hashes, std::uint64_t adapter, bool has_draft,
-                                   std::int32_t slot, std::optional<std::uint64_t> parent, bool branch_point = false) {
+    // Empty when there is nothing to save (the position is already an entry `slot` can use) or no room for the snapshot.
+    std::optional<Inserted> insert(std::span<const std::uint64_t> keys, std::span<const std::uint64_t> hashes, std::uint64_t adapter,
+                                   bool has_draft, std::int32_t slot, std::optional<std::uint64_t> parent, bool branch_point = false) {
         const std::size_t pages = keys.size() / static_cast<std::size_t>(config_.chunk);
         if (pages == 0 || keys.size() % static_cast<std::size_t>(config_.chunk) != 0 || hashes.size() < pages) {
             throw std::invalid_argument("inkling2 prefix pool: an entry sits on a whole number of chunks");
         }
-        if (const auto it = by_hash_.find(hashes[pages - 1]); it != by_hash_.end()) {
+        const auto [lo, hi] = by_hash_.equal_range(hashes[pages - 1]);
+        for (auto it = lo; it != hi; ++it) {
             Entry& e = *entries_.at(it->second);
             if (e.adapter == adapter && e.keys.size() == keys.size() && std::equal(e.keys.begin(), e.keys.end(), keys.begin()) &&
                 (e.has_draft || !has_draft) && usable(e, slot)) {
                 e.last_use = ++tick_;
                 return std::nullopt;
             }
-            erase(it->second); // a stale entry at the same hash (other keys, or no longer usable): replaced
         }
-        auto entry      = std::make_unique<Entry>();
-        Entry& e        = *entry;
-        e.id            = ++next_id_;
-        e.adapter       = adapter;
-        e.has_draft     = has_draft;
-        e.slot          = slot;
-        e.last_use      = ++tick_;
+        // Another slot's device-only entry for the same keys (or a hash collision) stays: this one is added beside it.
+        auto entry  = std::make_unique<Entry>();
+        Entry& e    = *entry;
+        e.id        = ++next_id_;
+        e.adapter   = adapter;
+        e.has_draft = has_draft;
+        e.slot      = slot;
+        e.last_use  = ++tick_;
         e.keys.assign(keys.begin(), keys.end());
         e.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(pages));
         // The pages it shares first, so that making room for the rest never evicts them (they are referenced).
         e.pages.assign(pages, nullptr);
+        held_by_insert_ = 0;
         for (std::size_t j = 0; j < pages; ++j) {
-            if (const auto p = pages_.find(e.hashes[j]); p != pages_.end()) {
-                e.pages[j] = p->second.get();
-                ++e.pages[j]->refs;
-            }
+            HostPage* p = indexed_page(keys, e.hashes[j], adapter, j, j == 0 ? nullptr : e.pages[j - 1]);
+            if (p == nullptr) { break; }
+            e.pages[j] = p;
+            ++p->refs;
+            held_by_insert_ += config_.page_bytes;
         }
         protected_ = &e;
         std::optional<EntryState> state = obtain_entry();
         if (!state) {
             release_pages(e);
-            protected_ = nullptr;
+            protected_      = nullptr;
+            held_by_insert_ = 0;
             return std::nullopt;
         }
         e.state = std::move(*state);
+        held_by_insert_ += config_.entry_bytes;
         Inserted out{.entry = e.id, .state = &e.state};
+        const auto chunk = static_cast<std::size_t>(config_.chunk);
         for (std::size_t j = 0; j < pages; ++j) {
             if (e.pages[j] != nullptr) { continue; }
             std::optional<Page> page = obtain_page();
@@ -217,13 +242,24 @@ public:
                 continue; // device only
             }
             auto held   = std::make_unique<HostPage>();
-            held->page  = std::make_unique<Page>(std::move(*page));
-            held->refs  = 1;
-            e.pages[j]  = held.get();
-            out.fills.emplace_back(static_cast<std::int32_t>(j), held->page.get());
-            pages_.emplace(e.hashes[j], std::move(held));
+            HostPage& h = *held;
+            h.page      = std::make_unique<Page>(std::move(*page));
+            h.refs      = 1;
+            h.hash      = e.hashes[j];
+            h.adapter   = adapter;
+            h.parent    = j == 0 ? nullptr : e.pages[j - 1];
+            h.keys.assign(keys.begin() + static_cast<std::ptrdiff_t>(j * chunk), keys.begin() + static_cast<std::ptrdiff_t>((j + 1) * chunk));
+            // Shared only when its whole chain is in host memory: a page after a device-only one has no chain to check
+            // its prefix by.
+            h.indexed = j == 0 || h.parent != nullptr;
+            if (h.indexed) { page_index_.emplace(h.hash, &h); }
+            e.pages[j] = &h;
+            held_by_insert_ += config_.page_bytes;
+            out.fills.emplace_back(static_cast<std::int32_t>(j), h.page.get());
+            owned_.emplace(&h, std::move(held));
         }
-        protected_ = nullptr;
+        protected_      = nullptr;
+        held_by_insert_ = 0;
         if (parent) {
             if (const auto it = entries_.find(*parent); it != entries_.end() && it->second->resumes <= 1 && !it->second->branch) {
                 it->second->superseded = true;
@@ -231,23 +267,26 @@ public:
         }
         e.branch = branch_point;
         if (branch_point) { ++stats_.branch_points; }
-        by_hash_[e.hashes.back()] = e.id;
+        by_hash_.emplace(e.hashes.back(), e.id);
         entries_.emplace(e.id, std::move(entry));
         return out;
     }
 
-    // What `slot` now holds on the device: the hashes of its leading whole pages. Device-only entries of the slot that
-    // no longer match are dropped (the forwards since overwrote their rows).
-    void set_resident(std::int32_t slot, std::span<const std::uint64_t> hashes) {
-        auto& held = resident_.at(static_cast<std::size_t>(slot));
-        held.assign(hashes.begin(), hashes.end());
+    // What `slot` now holds on the device: the keys of its leading whole pages, computed with these adapters (a partial
+    // last page is ignored). Device-only entries of the slot that no longer match are dropped: the forwards since
+    // overwrote their rows.
+    void set_resident(std::int32_t slot, std::span<const std::uint64_t> keys, std::uint64_t adapter) {
+        auto& held        = resident_.at(static_cast<std::size_t>(slot));
+        const auto chunk  = static_cast<std::size_t>(config_.chunk);
+        held.adapter      = adapter;
+        held.keys.assign(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(keys.size() / chunk * chunk));
         std::vector<std::uint64_t> stale;
         for (const auto& [id, e] : entries_) {
             if (e->slot == slot && !usable(*e, slot)) { stale.push_back(id); }
         }
         for (const std::uint64_t id : stale) { erase(id); }
     }
-    [[nodiscard]] std::span<const std::uint64_t> resident(std::int32_t slot) const { return resident_.at(static_cast<std::size_t>(slot)); }
+    [[nodiscard]] std::span<const std::uint64_t> resident(std::int32_t slot) const { return resident_.at(static_cast<std::size_t>(slot)).keys; }
 
     // Drops an entry whose save failed (its copies never ran).
     void discard(std::uint64_t entry) {
@@ -258,40 +297,89 @@ private:
     struct HostPage {
         std::unique_ptr<Page> page;
         std::uint32_t refs = 0;
+        std::uint64_t hash = 0, adapter = 0;
+        const HostPage* parent = nullptr; // page j - 1 (null for page 0)
+        std::vector<std::uint64_t> keys;  // this page's chunk of prompt keys
+        bool indexed = false;             // in page_index_ (its chain is all in host memory)
     };
     struct Entry {
         std::uint64_t id = 0, adapter = 0, last_use = 0;
         std::uint32_t resumes = 0;
-        std::int32_t slot = 0;                // where its device-only pages live
+        std::int32_t slot = 0;            // where its device-only pages live
         bool has_draft = false, superseded = false, branch = false;
         std::vector<std::uint64_t> keys, hashes;
-        std::vector<HostPage*> pages;         // null: device only
+        std::vector<HostPage*> pages;     // null: device only
         EntryState state;
     };
+    struct Resident {
+        std::uint64_t adapter = 0;
+        std::vector<std::uint64_t> keys;  // the keys of the slot's leading whole pages
+    };
 
-    [[nodiscard]] bool usable(const Entry& e, std::int32_t slot) const {
-        const auto& held = resident_.at(static_cast<std::size_t>(slot));
-        for (std::size_t j = 0; j < e.pages.size(); ++j) {
-            if (e.pages[j] == nullptr && (e.slot != slot || j >= held.size() || held[j] != e.hashes[j])) { return false; }
+    // The indexed host page j of these keys after `prev` (page j - 1, null for j == 0): same hash, adapters, chain and
+    // keys, compared in full.
+    [[nodiscard]] HostPage* indexed_page(std::span<const std::uint64_t> keys, std::uint64_t hash, std::uint64_t adapter, std::size_t j,
+                                         const HostPage* prev) const {
+        if (j > 0 && prev == nullptr) { return nullptr; }
+        const auto chunk    = static_cast<std::size_t>(config_.chunk);
+        const auto [lo, hi] = page_index_.equal_range(hash);
+        for (auto it = lo; it != hi; ++it) {
+            HostPage* p = it->second;
+            if (p->adapter == adapter && p->parent == prev &&
+                std::equal(p->keys.begin(), p->keys.end(), keys.begin() + static_cast<std::ptrdiff_t>(j * chunk))) {
+                return p;
+            }
         }
-        return true;
+        return nullptr;
+    }
+
+    // How many of the entry's leading pages the slot holds: the keys they were computed from, compared in full.
+    [[nodiscard]] std::size_t resident_pages(const Entry& e, std::int32_t slot) const {
+        const Resident& held = resident_.at(static_cast<std::size_t>(slot));
+        if (held.adapter != e.adapter) { return 0; }
+        const std::size_t n = std::min(held.keys.size(), e.keys.size());
+        const auto diff     = std::mismatch(held.keys.begin(), held.keys.begin() + static_cast<std::ptrdiff_t>(n), e.keys.begin()).first;
+        return std::min(e.pages.size(), static_cast<std::size_t>(diff - held.keys.begin()) / static_cast<std::size_t>(config_.chunk));
+    }
+
+    // Every device-only page is in its slot, and this is that slot.
+    [[nodiscard]] bool usable(const Entry& e, std::int32_t slot) const {
+        std::size_t end = 0; // one past the last device-only page
+        for (std::size_t j = 0; j < e.pages.size(); ++j) {
+            if (e.pages[j] == nullptr) { end = j + 1; }
+        }
+        return end == 0 || (e.slot == slot && end <= resident_pages(e, slot));
     }
 
     void release_pages(Entry& e) {
-        for (std::size_t j = 0; j < e.pages.size(); ++j) {
+        for (std::size_t j = e.pages.size(); j-- > 0;) { // later pages before the pages they chain to
             HostPage* p = e.pages[j];
             if (p == nullptr || --p->refs > 0) { continue; }
-            const auto it = pages_.find(e.hashes[j]);
-            free_pages_.push_back(std::move(*it->second->page));
-            pages_.erase(it);
+            if (p->indexed) {
+                const auto [lo, hi] = page_index_.equal_range(p->hash);
+                for (auto it = lo; it != hi; ++it) {
+                    if (it->second == p) {
+                        page_index_.erase(it);
+                        break;
+                    }
+                }
+            }
+            free_pages_.push_back(std::move(*p->page));
+            owned_.erase(p);
         }
         e.pages.clear();
     }
 
     void erase(std::uint64_t id) {
-        const auto it = entries_.find(id);
-        Entry& e      = *it->second;
-        if (const auto h = by_hash_.find(e.hashes.back()); h != by_hash_.end() && h->second == id) { by_hash_.erase(h); }
+        const auto it       = entries_.find(id);
+        Entry& e            = *it->second;
+        const auto [lo, hi] = by_hash_.equal_range(e.hashes.back());
+        for (auto h = lo; h != hi; ++h) {
+            if (h->second == id) {
+                by_hash_.erase(h);
+                break;
+            }
+        }
         release_pages(e);
         free_entries_.push_back(std::move(e.state));
         entries_.erase(it);
@@ -311,16 +399,27 @@ private:
         return true;
     }
 
+    // Frees one spare: no entry uses it, but a copy issued before its entry was evicted may still, so before_free first.
+    template <class T> void free_spare(std::vector<T>& spares, std::size_t bytes) {
+        if (before_free_) { before_free_(); }
+        spares.pop_back();
+        allocated_ -= bytes;
+        ++stats_.freed_spares;
+    }
+
     // Memory for one more object of a kind: a recycled one, a new one within the budget, or room made by freeing the
-    // other kind's spares, then by evicting. A refused allocation lowers the budget to what is allocated.
-    template <class T>
-    std::optional<T> obtain(std::vector<T>& free, std::size_t bytes, const std::function<T()>& allocate, auto&& drop_other) {
+    // other kind's spares, then by evicting. A refused allocation lowers the budget to what is allocated. Nothing is
+    // evicted for an object that could not fit even then (beside what the entry being inserted already holds).
+    template <class T, class Other>
+    std::optional<T> obtain(std::vector<T>& free, std::size_t bytes, const std::function<T()>& allocate, std::vector<Other>& other,
+                            std::size_t other_bytes) {
         for (;;) {
             if (!free.empty()) {
                 T t = std::move(free.back());
                 free.pop_back();
                 return t;
             }
+            if (held_by_insert_ + bytes > config_.capacity_bytes) { return std::nullopt; }
             if (allocated_ + bytes <= config_.capacity_bytes) {
                 try {
                     T t = allocate();
@@ -330,37 +429,31 @@ private:
                     config_.capacity_bytes = allocated_;
                 }
             }
-            if (drop_other()) { continue; }
+            if (!other.empty()) {
+                free_spare(other, other_bytes);
+                continue;
+            }
             if (!evict_one()) { return std::nullopt; }
         }
     }
     std::optional<EntryState> obtain_entry() {
-        return obtain<EntryState>(free_entries_, config_.entry_bytes, entry_allocator_, [&] {
-            if (free_pages_.empty()) { return false; }
-            free_pages_.pop_back();
-            allocated_ -= config_.page_bytes;
-            return true;
-        });
+        return obtain(free_entries_, config_.entry_bytes, entry_allocator_, free_pages_, config_.page_bytes);
     }
-    std::optional<Page> obtain_page() {
-        return obtain<Page>(free_pages_, config_.page_bytes, page_allocator_, [&] {
-            if (free_entries_.empty()) { return false; }
-            free_entries_.pop_back();
-            allocated_ -= config_.entry_bytes;
-            return true;
-        });
-    }
+    std::optional<Page> obtain_page() { return obtain(free_pages_, config_.page_bytes, page_allocator_, free_entries_, config_.entry_bytes); }
 
     Config config_;
     EntryAllocator entry_allocator_;
     PageAllocator page_allocator_;
+    BeforeFree before_free_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Entry>> entries_;
-    std::unordered_map<std::uint64_t, std::uint64_t> by_hash_;            // the hash of an entry's last page -> entry id
-    std::unordered_map<std::uint64_t, std::unique_ptr<HostPage>> pages_;  // page hash -> its host copy
+    std::unordered_multimap<std::uint64_t, std::uint64_t> by_hash_;        // hash of an entry's last page -> entry ids
+    std::unordered_map<const HostPage*, std::unique_ptr<HostPage>> owned_; // every host page
+    std::unordered_multimap<std::uint64_t, HostPage*> page_index_;         // page hash -> shareable host pages
     std::vector<EntryState> free_entries_;
     std::vector<Page> free_pages_;
-    std::vector<std::vector<std::uint64_t>> resident_; // per slot: hashes of the leading pages it holds
+    std::vector<Resident> resident_; // per slot
     const Entry* protected_ = nullptr;
+    std::size_t held_by_insert_ = 0; // bytes the entry being inserted holds (its state and pages): never evicted for it
     std::size_t allocated_  = 0;
     std::uint64_t tick_ = 0, next_id_ = 0;
     Stats stats_;

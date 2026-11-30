@@ -71,9 +71,10 @@ template <class Page> auto global_rows(const std::vector<std::pair<std::int32_t,
 // Where a prompt resumed at `resume` and kept at `keep_at` leaves the pages the pool already holds from another prompt
 // (a prefix they share), when that is a position of its own between the two; 0 otherwise.
 template <class Pool>
-std::int32_t branch_point(const Pool& pool, std::span<const std::uint64_t> hashes, std::int32_t resume, std::int32_t keep_at, std::int32_t chunk) {
+std::int32_t branch_point(const Pool& pool, std::span<const std::uint64_t> keys, std::span<const std::uint64_t> hashes, std::uint64_t adapter,
+                          std::int32_t resume, std::int32_t keep_at, std::int32_t chunk) {
     const auto pages  = std::min(hashes.size(), static_cast<std::size_t>(keep_at / chunk));
-    const auto shared = static_cast<std::int32_t>(pool.shared_pages(hashes.first(pages))) * chunk;
+    const auto shared = static_cast<std::int32_t>(pool.shared_pages(keys, hashes.first(pages), adapter)) * chunk;
     return shared > resume && shared < keep_at ? shared : 0;
 }
 
@@ -400,7 +401,14 @@ void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink
                 if (draft_bytes > 0) { state.draft.memory = PinnedHostBuffer(draft_bytes); }
                 return state;
             },
-            [bytes = config.page_bytes] { return PinnedHostBuffer(bytes); });
+            [bytes = config.page_bytes] { return PinnedHostBuffer(bytes); },
+            // Spare memory is freed only to make room for the other kind (or with the pool): a copy issued before its
+            // entry was evicted may still read or write it, so every copy in flight ends first.
+            [this] {
+                for (cudaStream_t s : {copy_stream_, stream_}) {
+                    if (s != nullptr) { (void)cudaStreamSynchronize(s); } // also runs from the pool's destructor: no throw
+                }
+            });
         programs_->pool->reserve_entries(static_cast<std::size_t>(slots_));
         snapshot_host_bytes_ = capacity;
     }
@@ -1261,13 +1269,13 @@ void Inkling2Core::run(Job& job) {
         if (speculate) { drafter->reset(); }
     }
     // From here the slot's rows past the resumed position are this prompt's.
-    if (pool != nullptr) { pool->set_resident(0, std::span(hashes).first(static_cast<std::size_t>(resume / chunk_))); }
+    if (pool != nullptr) { pool->set_resident(0, std::span(keys).first(static_cast<std::size_t>(resume)), adapter_key); }
     // The state after the last whole chunk that leaves a position to compute, kept for the next prompt. Every cut is a
     // multiple of chunk_, so a prompt's forwards are the same whether it resumes or not (reuse is chunk-grained).
     const std::int32_t keep_at = pool != nullptr ? prefill_snapshot_at(n, chunk_) : 0;
     // Where this prompt leaves pages another prompt already left in the pool (a shared system prompt, say): a position
     // of its own, so the next prompt that shares the prefix resumes there however it goes on.
-    const std::int32_t branch_at = pool != nullptr ? branch_point(*pool, hashes, resume, keep_at, chunk_) : 0;
+    const std::int32_t branch_at = pool != nullptr ? branch_point(*pool, keys, hashes, adapter_key, resume, keep_at, chunk_) : 0;
     const std::optional<std::uint64_t> parent = hit ? std::optional(hit->entry) : std::nullopt;
     const auto prefill_start = Clock::now();
     const std::size_t hidden = text_cfg.hidden_size;
@@ -1297,8 +1305,7 @@ void Inkling2Core::run(Job& job) {
             // forwards wait only where they would write ring slots the copy still reads, visit by visit, and the
             // drafter's extends for its rings. The copy that the next forward needs first goes first: the text rings
             // when that forward is wide enough to reach them (a chunk past the rings' spare slots), else the drafter's.
-            const std::size_t pages = static_cast<std::size_t>(at / chunk_);
-            pool->set_resident(0, std::span(hashes).first(pages));
+            pool->set_resident(0, std::span(keys).first(static_cast<std::size_t>(at)), adapter_key);
             auto saved = pool->insert(std::span(keys).first(static_cast<std::size_t>(at)), hashes, adapter_key, speculate, 0,
                                       at == keep_at ? parent : std::nullopt, at == branch_at);
             if (saved) try {
@@ -1331,7 +1338,7 @@ void Inkling2Core::run(Job& job) {
         }
     }
     out.computed_prefill_tokens = static_cast<std::uint32_t>(n - resume);
-    if (pool != nullptr) { pool->set_resident(0, hashes); } // every whole page of the prompt is in the slot now
+    if (pool != nullptr) { pool->set_resident(0, keys, adapter_key); } // every whole page of the prompt is in the slot now
 
     // Decode.
     job.unit = "decode";
@@ -1859,10 +1866,10 @@ bool Inkling2Core::start(Active& a) {
     } else {
         program.reset();
     }
-    if (pool != nullptr) { pool->set_resident(a.slot, std::span(a.hashes).first(static_cast<std::size_t>(a.resume / chunk_))); }
+    if (pool != nullptr) { pool->set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(a.resume)), 0); }
     // The same chunk-multiple cuts as the single-request path (inkling2_prefill_plan.h): resumed forwards are the cold ones.
     a.keep_at       = pool != nullptr ? prefill_snapshot_at(a.n, chunk_) : 0;
-    a.branch_at     = pool != nullptr ? branch_point(*pool, a.hashes, a.resume, a.keep_at, chunk_) : 0;
+    a.branch_at     = pool != nullptr ? branch_point(*pool, a.keys, a.hashes, 0, a.resume, a.keep_at, chunk_) : 0;
     a.at            = a.resume;
     a.prefill_start = Clock::now();
     return true;
@@ -1895,7 +1902,7 @@ bool Inkling2Core::prefill_step(Active& a) {
     const Tensor logits = program.forward(std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len)), inputs);
     if (const std::int32_t at = s + len; (at == a.keep_at && a.keep_at > a.resume) || (at == a.branch_at && a.branch_at > a.resume)) {
         auto& pool = *programs_->pool;
-        pool.set_resident(a.slot, std::span(a.hashes).first(static_cast<std::size_t>(at / chunk_)));
+        pool.set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(at)), 0);
         auto saved = pool.insert(std::span(a.keys).first(static_cast<std::size_t>(at)), a.hashes, 0, false, a.slot,
                                  at == a.keep_at ? a.parent : std::nullopt, at == a.branch_at);
         if (saved) try {
@@ -1922,7 +1929,7 @@ bool Inkling2Core::prefill_step(Active& a) {
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - a.prefill_start).count())});
     }
     if (a.at < a.n) { return true; }
-    if (programs_->pool != nullptr) { programs_->pool->set_resident(a.slot, a.hashes); } // the prompt's whole pages are in the slot
+    if (programs_->pool != nullptr) { programs_->pool->set_resident(a.slot, a.keys, 0); } // the prompt's whole pages are in the slot
 
     // The prompt is in: the decode state, then the first token from the last column.
     out.computed_prefill_tokens = static_cast<std::uint32_t>(a.n - a.resume);
