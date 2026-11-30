@@ -699,9 +699,10 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   pool, in pinned host memory under `--host-context-mib` (default 8 GiB, lowered to the free host memory less 1 GiB),
   keeps:
   - **pages**: one prefill chunk of every global visit's K and V rows (`TextProgram::global_row_bytes()` per
-    position: 32 KiB at FP16, 64 MiB per page at chunk 2048), keyed by the chain hash of every prompt key before the
-    page's end and the adapters. Pages are shared: a conversation's next turn adds only its new pages, and a system
-    prompt many users share is held once;
+    position: 32 KiB at FP16, 64 MiB per page at chunk 2048), found by the chain hash of every prompt key before the
+    page's end and the adapters, and shared only when its own keys, its adapters and the page before it all match
+    (identity is exact; the hash only finds candidates). A conversation's next turn adds only its new pages, and a
+    system prompt many users share is held once. A slot's residency is likewise the keys it computed;
   - **entries**: a resumable position (a multiple of the chunk): the text snapshot (and the drafter's) and the pages
     below it, with the keys compared in full on a hit. A resume loads the pages the slot no longer holds
     (`TextProgram::load_global_rows`, before `restore`); a save copies the new pages in the same paced copy as the
@@ -710,7 +711,9 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
     it keeps an entry of its own, so the next prompt with that prefix resumes there however it goes on;
   - **eviction** under one budget for entries and pages: first superseded entries (a turn a longer one resumed from,
     which nothing else resumed from), oldest first, then the least recently used. A refused pin lowers the budget to
-    what is pinned instead of failing the request;
+    what is pinned instead of failing the request. Evicting recycles buffers; memory is freed only when spares of one
+    kind make room for the other (after both streams' copies finish), and nothing is evicted for a page that could
+    not fit anyway;
   - **device-only pages**: a page the budget cannot hold stays usable while the slot that computed it still holds it
     (`set_resident`), which is how every page worked before the pool, so a small budget never reuses less than one
     snapshot per slot did. One entry per slot is pinned at startup (refused when the host lacks it), the rest as the
