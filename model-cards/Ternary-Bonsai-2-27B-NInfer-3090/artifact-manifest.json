@@ -2,12 +2,12 @@
   "schema": "ninfer.artifact-manifest",
   "schema_version": 2,
   "artifact": {
-    "filename": "bonsai2_27b.ninfer",
+    "filename": "bonsai2_5_27b.ninfer",
     "bytes": 9520051456,
-    "sha256": "975126774d7e1f9ffa36b654c0a6fc0db42c773ba4dd5f1196a9ddc6a46d4634",
+    "sha256": "b3f240440abec21a4e59f9a826010a003689765acdc0bcf590f19f095b24a83d",
     "container_version": 3,
     "architecture": "Qwen3_5ForCausalLM",
-    "name": "bonsai2-27b",
+    "name": "bonsai2.5-27b",
     "components": [
       "text",
       "vision",
@@ -23,10 +23,10 @@
       "used_for": "Vision tower, frontend resources and config; no text weights"
     },
     "ternary": {
-      "repo_id": "prism-ml/Ternary-Bonsai-2-27B-gguf",
-      "revision": "b072e1d3b35a0a630cece372c2127528e0994386",
-      "filename": "Ternary-Bonsai-2-27B-PQ2_0.gguf",
-      "sha256": "3907dc1658db1f78a9826bf8d5bcb8dc65db0d466388937af57f2294fae62ec1",
+      "repo_id": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+      "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+      "filename": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "sha256": "ededc9fc0a8a6a8dd30914d107b2d2ce7674d789f1d05a1a481f240609aa6c23",
       "license": "Apache-2.0"
     },
     "mtp": {
@@ -47,11 +47,11 @@
   "conversion": {
     "recipe_id": "bonsai2_27b_ternary",
     "converter_repository": "https://github.com/ashalliants/ninfer-3090",
-    "command": "python -m tools.convert --model Qwen3.8-27B --recipe bonsai2_27b_ternary --source ternary=Ternary-Bonsai-2-27B-PQ2_0.gguf --source mtp=Ternary-Bonsai-2-27B-MTP/model_mtp.safetensors --source dflash2=Ternary-Bonsai-2-27B-DFlash2 --components text,vision,mtp,dflash2 --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja --proposal --name bonsai2-27b"
+    "command": "python -m tools.convert --model Qwen3.8-27B --recipe bonsai2_27b_ternary --source ternary=Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf --source mtp=Ternary-Bonsai-2-27B-MTP/model_mtp.safetensors --source dflash2=Ternary-Bonsai-2-27B-DFlash2 --components text,vision,mtp,dflash2 --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja --proposal --name bonsai2.5-27b"
   },
   "runtime": {
     "repository": "https://github.com/ashalliants/ninfer-3090",
-    "cuda_architecture": "sm_86",
+    "cuda_architecture": "sm_70, sm_86",
     "dflash2_draft_tokens": {
       "recommended": 7,
       "minimum": 1,
