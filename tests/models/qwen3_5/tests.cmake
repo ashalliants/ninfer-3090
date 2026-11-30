@@ -80,6 +80,12 @@ ninfer_add_test(ninfer_qwen3_5_pause_fit_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pause_fit_real.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
+# --admission-fit-check on a real Program (#347): live reservations, pages lent from the pool,
+# optional capture tails and per-source answers, each at a one-page boundary of a 14-page pool.
+ninfer_add_test(ninfer_qwen3_5_admission_fit_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_admission_fit_real.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
+
 ninfer_add_test(ninfer_qwen3_5_prefix_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_prefix_real.cpp"
   LIBRARIES ninfer_engine)
@@ -292,6 +298,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_loading_real_test
   ninfer_qwen3_5_native_transactions_test
   ninfer_qwen3_5_pause_fit_real_test
+  ninfer_qwen3_5_admission_fit_real_test
   ninfer_qwen3_5_native_transactions_mtp_test
   ninfer_qwen3_5_native_transactions_dflash2_test
   ninfer_qwen3_5_prefix_real_test
