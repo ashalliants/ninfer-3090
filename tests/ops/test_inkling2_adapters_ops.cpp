@@ -109,6 +109,77 @@ int main() {
             }
             check(err / mag < 2e-6 && padding, "low_rank_update_fp32 rank " + std::to_string(rank) + ": rel error " + rel(err / mag));
         }
+        // low_rank_update_fp32_batch: three jobs (two attention-sized, one head-sized N) at rank 16, T 1, 9 and 70
+        // (past one expand chunk of 32 columns), against FP64; every column of a wide call equals its T = 1 call.
+        {
+            constexpr std::int32_t rank = 16, Kb = 2304;
+            const std::int32_t ns[] = {3072, 1024, 50021};
+            const float scale = 2.0F;
+            std::vector<std::vector<float>> as, bs;
+            std::vector<DeviceBuffer> ads, bds;
+            for (const std::int32_t n : ns) {
+                std::vector<float> a(static_cast<std::size_t>(rank) * Kb), b(static_cast<std::size_t>(n) * rank);
+                for (auto& v : a) { v = 0.02F * normal(rng); }
+                for (auto& v : b) { v = 0.05F * normal(rng); }
+                ads.emplace_back(a.size() * 4), bds.emplace_back(b.size() * 4);
+                ads.back().copy_from_host(a.data(), a.size() * 4), bds.back().copy_from_host(b.data(), b.size() * 4);
+                as.push_back(std::move(a)), bs.push_back(std::move(b));
+            }
+            ninfer::DeviceArena arena(64U << 20);
+            std::vector<std::vector<float>> wide_out;
+            for (const std::int32_t T : {70, 1, 9}) {
+                const std::int32_t sx = Kb + 64;
+                std::vector<std::uint16_t> x(static_cast<std::size_t>(sx) * T);
+                std::mt19937 xr(5); // the same columns at every T, so T 1 and 9 are the first columns of T 70
+                std::normal_distribution<float> xn(0.0F, 1.0F);
+                for (auto& v : x) { v = to_bf16(xn(xr)); }
+                DeviceBuffer xd(x.size() * 2);
+                xd.copy_from_host(x.data(), xd.bytes);
+                const Tensor xt = strided(xd, DType::BF16, Kb, T, sx);
+                std::vector<DeviceBuffer> yds;
+                std::vector<std::vector<float>> y0s;
+                std::vector<Tensor> yts;
+                for (const std::int32_t n : ns) {
+                    std::vector<float> y0(static_cast<std::size_t>(n) * T);
+                    std::mt19937 yr(7);
+                    for (auto& v : y0) { v = xn(yr); }
+                    yds.emplace_back(y0.size() * 4);
+                    yds.back().copy_from_host(y0.data(), y0.size() * 4);
+                    y0s.push_back(std::move(y0));
+                }
+                for (std::size_t j = 0; j < yds.size(); ++j) { yts.push_back(strided(yds[j], DType::FP32, ns[j], T, ns[j])); }
+                ninfer::ops::LowRankJob jobs[3];
+                for (std::size_t j = 0; j < 3; ++j) { jobs[j] = {&xt, static_cast<const float*>(ads[j].p), static_cast<const float*>(bds[j].p), &yts[j]}; }
+                ninfer::ops::low_rank_update_fp32_batch(jobs, rank, scale, arena, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error("low_rank_update_fp32_batch failed"); }
+                double err = 0, mag = 0;
+                bool columns = true;
+                for (std::size_t j = 0; j < 3; ++j) {
+                    const auto got = host(yds[j]);
+                    if (T == 70) { wide_out.push_back(got); }
+                    for (std::int32_t t = 0; t < T; ++t) {
+                        std::vector<double> u(rank, 0.0);
+                        for (std::int32_t q = 0; q < rank; ++q) {
+                            for (std::int32_t k = 0; k < Kb; ++k) { u[q] += double(as[j][std::size_t(q) * Kb + k]) * from_bf16(x[std::size_t(t) * sx + k]); }
+                            u[q] *= scale;
+                        }
+                        for (std::int32_t n = 0; n < ns[j]; ++n) {
+                            double d = 0;
+                            for (std::int32_t q = 0; q < rank; ++q) { d += double(bs[j][std::size_t(n) * rank + q]) * u[q]; }
+                            const std::size_t i = std::size_t(t) * ns[j] + n;
+                            err = std::max(err, std::abs(got[i] - (y0s[j][i] + d)));
+                            mag = std::max(mag, std::abs(y0s[j][i] + d));
+                        }
+                    }
+                    if (T != 70) {
+                        // y0 differs per T only by length (same seed): compare the first T columns of the wide call.
+                        columns = columns && std::memcmp(got.data(), wide_out[j].data(), got.size() * 4) == 0;
+                    }
+                }
+                check(err / mag < 2e-6, "low_rank_update_fp32_batch T " + std::to_string(T) + ": rel error " + rel(err / mag));
+                if (T != 70) { check(columns, "low_rank_update_fp32_batch T " + std::to_string(T) + ": the columns of the T 70 call, bit for bit"); }
+            }
+        }
         constexpr std::int32_t C = 2304;
         std::vector<float> r(C);
         double norm = 0;

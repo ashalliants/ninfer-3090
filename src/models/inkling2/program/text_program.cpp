@@ -75,7 +75,7 @@ std::int32_t max_live_outputs(const TextConfig& c) {
 // what crosses a visit's stages (ffn_inp, a, the MoE's loop message), then the largest of the stages, whose
 // temporaries TextProgram::visit releases before the next one allocates its own, and of the output; with slack.
 std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t logit_cols, bool split, bool saving, std::int32_t max_context,
-                          const ProgramLimits::TensorCoreParts& tc, QType expert_format, const DenseWeightsQ8* dense) {
+                          const ProgramLimits::TensorCoreParts& tc, QType expert_format, const DenseWeightsQ8* dense, bool lora_experts) {
     const std::size_t h = c.hidden_size, q = std::size_t(c.heads) * c.head_dim, kv = std::size_t(c.kv_heads) * c.head_dim;
     const std::size_t t = static_cast<std::size_t>(cols), top_k = c.experts_per_token;
     const std::size_t dyn = std::size_t(c.kv_heads) * c.conv_kernel_size, rel = std::size_t(c.heads) * c.d_rel;
@@ -98,6 +98,7 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
     const std::size_t widest = std::max(q, h);
     const std::size_t attention =
         normed + (2 * q + rel + c.heads + 2 * (kv + dyn)) * 4 * t + 2 * (kv + dyn) * 4 * t + 2 * kv * 4 * t + q * 2 * t + col +
+        ops::low_rank_update_fp32_batch_workspace_bytes(5, cols) + // a LoRA's projections (selected or not: a few hundred KB)
         (dense_tc ? ops::projection_tc_workspace_bytes(i32(widest), i32(widest), cols) : 0) +
         (split ? ops::relative_bias_attention_split_bytes({i32(c.heads), i32(c.kv_heads), i32(c.head_dim), i32(c.d_rel), 0},
                                                           std::min(cols, ops::kSplitMaxColumns),
@@ -124,12 +125,18 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
                                      : ops::moe_situ_experts_tc_workspace_bytes(bank, entries, cols, false, blas ? tc.blas_experts : 0);
     const std::size_t experts  = tc.experts && wide ? experts_tc
                                                     : padded(top_k * t * c.moe_intermediate * 4) + padded(top_k * t * h * 4) + padded((1 + top_k * t) * 4);
-    const std::size_t moe      = routed + std::max(route, top_k * col + (saving ? col : 0) + experts);
+    // With a LoRA on the experts, its selection runs them on the CUDA-core route in pieces of kLoraExpertColumns, the
+    // LoRA's gate/up terms and projections beside each piece's activations and outputs.
+    const std::size_t piece      = top_k * static_cast<std::size_t>(std::min(cols, kLoraExpertColumns));
+    const std::size_t lora_route = lora_experts ? padded(piece * c.moe_intermediate * 4) + padded(piece * h * 4) + padded((1 + piece) * 4) +
+                                                      padded(piece * 2 * c.moe_intermediate * 4) + padded(piece * 3 * ops::kSituLoraMaxRank * 4)
+                                                : 0;
+    const std::size_t moe      = routed + std::max(route, top_k * col + (saving ? col : 0) + std::max(experts, lora_route));
     // The output: its mix and norm, the head's BF16 input and the logits (the head is the widest weight a tensor-core
     // call stages when every column's logits are kept; --dense-q8 re-encodes it, so nothing is staged then).
     const std::size_t lc = static_cast<std::size_t>(logit_cols);
     const bool head_tc   = tc.dense && logit_cols >= kTensorCoreMinColumns && dense == nullptr;
-    const std::size_t output = col + mix + h * 2 * lc + std::size_t(c.vocab_size) * 4 * lc +
+    const std::size_t output = col + mix + h * 2 * lc + std::size_t(c.vocab_size) * 4 * lc + ops::low_rank_update_fp32_batch_workspace_bytes(1, logit_cols) +
                                (head_tc ? ops::projection_tc_workspace_bytes(i32(h), i32(c.vocab_size), logit_cols) : 0);
     // Each allocation pads to 256 bytes; a visit makes about 60. The stages are each an upper bound (the golden test's
     // layout harness prints the peak against it), so the margin is small.
@@ -160,7 +167,7 @@ std::size_t workspace_bytes(const TextConfig& c, const ProgramLimits& l, QType e
         // A batched decode attends in groups of kSplitMaxColumns, each group splitting its keys.
         const bool batch = l.slots > 1 && cols <= kMaxBatchColumns;
         const bool split = l.split_attention && (cols <= ops::kSplitMaxColumns || batch), saving = cols >= 2 && cols <= l.max_rollback;
-        most = std::max(most, forward_bytes(c, cols, logit_cols(cols), split, saving, l.max_context, l.prefill_tc, expert_format, l.dense));
+        most = std::max(most, forward_bytes(c, cols, logit_cols(cols), split, saving, l.max_context, l.prefill_tc, expert_format, l.dense, l.lora_experts));
         // The lent region sits above every result.
         if (l.lend_bytes > 0) { most = std::max(most, result_bytes(c, cols, logit_cols(cols)) + padded(l.lend_bytes)); }
     }
@@ -824,6 +831,23 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
         }
         Tensor q_t = pq.slice(0, 0, q), r_t = pq.slice(0, q, rel), gate = pq.slice(0, q + rel, q), sink = pq.slice(0, 2 * q + rel, heads);
         const std::int32_t tail = 2 * q + rel + heads; // the first row after the q group
+        // A selected LoRA's terms on q, rel, gate, k and v (adapters.h), onto the projections' results before anything
+        // reads them: one batched call per visit.
+        const DeviceLora* lora = adapters_.lora;
+        const auto adapt_attention = [&](const Tensor& k_out, const Tensor& v_out) {
+            if (lora == nullptr) { return; }
+            const auto& sites = lora->sites.at(p);
+            Tensor outs[] = {q_t, r_t, gate, k_out, v_out};
+            const Tensor* ins[] = {&nq, &nq, &nq, &nk, &nv};
+            std::array<ops::LowRankJob, 5> jobs;
+            std::size_t n = 0;
+            for (int i = kLoraQ; i <= kLoraV; ++i) {
+                if (sites[static_cast<std::size_t>(i)].a != nullptr) {
+                    jobs[n++] = {ins[i], sites[static_cast<std::size_t>(i)].a, sites[static_cast<std::size_t>(i)].b, &outs[i]};
+                }
+            }
+            if (n > 0) { ops::low_rank_update_fp32_batch(std::span<const ops::LowRankJob>(jobs.data(), n), lora->rank, lora->scale, workspace_, stream_); }
+        };
         Tensor kconv = workspace_.alloc(DType::FP32, {kv, cols}), vconv = workspace_.alloc(DType::FP32, {kv, cols});
         if (local) {
             Tensor pk, pv;
@@ -836,6 +860,7 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
                 pk = project(nk, kw, kr);
                 pv = project(nv, vw, kr);
             }
+            adapt_attention(pk, pv);
             const Tensor kt = model_.tensor(w.k_conv, {k, kv}), vt = model_.tensor(w.v_conv, {k, kv});
             ops::ShortConvJob jobs[2];
             jobs[0].x = &pk, jobs[0].taps = &kt, jobs[0].history = &st.k_hist, jobs[0].out = &kconv;
@@ -856,6 +881,7 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
             }
             const Tensor kd = pk.slice(0, kv, dyn_rows), vd = pv.slice(0, kv, dyn_rows);
             const Tensor kx = pk.slice(0, 0, kv), vx = pv.slice(0, 0, kv);
+            adapt_attention(kx, vx);
             const Tensor kt = model_.tensor(w.k_conv, {k, kv}), vt = model_.tensor(w.v_conv, {k, kv});
             ops::ShortConvJob jobs[2];
             jobs[0].x = &kx, jobs[0].taps = &kt, jobs[0].dynamic = &kd, jobs[0].history = &st.k_hist, jobs[0].out = &kconv;
@@ -952,8 +978,9 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
         const std::int32_t orows[] = {h};
         Tensor a_in = project(gated, ow, orows);
         // A selected LoRA on this layer's wo_ud: a_in += scale B (A gated), in FP32 (adapters.h).
-        if (adapters_.lora != nullptr && adapters_.lora->a.at(p) != nullptr) {
-            ops::low_rank_update_fp32(gated, adapters_.lora->a[p], adapters_.lora->b[p], adapters_.lora->rank, adapters_.lora->scale, a_in, stream_);
+        if (lora != nullptr && lora->sites.at(p)[kLoraOutput].a != nullptr) {
+            const ops::LowRankJob job{&gated, lora->sites[p][kLoraOutput].a, lora->sites[p][kLoraOutput].b, &a_in};
+            ops::low_rank_update_fp32_batch(std::span<const ops::LowRankJob>(&job, 1), lora->rank, lora->scale, workspace_, stream_);
         }
         const Tensor post_taps = model_.tensor(w.post_conv, {k, h});
 
@@ -1011,7 +1038,19 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
     // The experts' outputs are combined by the output convolution's launch (the same FMAs as the experts' own
     // combine); the combined y is written out only when the convolution inputs are being saved.
     Tensor entries = workspace_.alloc(DType::FP32, {h, top_k * cols});
-    if (limits_.prefill_tc.experts && cols >= kTensorCoreMinColumns) {
+    // A selected LoRA on this layer's experts: the CUDA-core route (which adds its terms), kLoraExpertColumns at a time.
+    const ops::SituExpertLora* expert_lora =
+        adapters_.lora != nullptr && adapters_.lora->experts.at(p) ? &*adapters_.lora->experts[p] : nullptr;
+    if (expert_lora != nullptr) {
+        if (!limits_.lora_experts) { throw std::logic_error("inkling2: a LoRA on the experts without ProgramLimits::lora_experts"); }
+        for (std::int32_t c0 = 0; c0 < cols; c0 += kLoraExpertColumns) {
+            const std::int32_t n = std::min(kLoraExpertColumns, cols - c0);
+            const bool whole     = n == cols;
+            const Tensor zp = whole ? zn : zn.slice(1, c0, n), ip = whole ? ids : ids.slice(1, c0, n);
+            Tensor ep       = whole ? entries : entries.slice(1, c0 * top_k, n * top_k);
+            ops::moe_situ_experts(model_.expert_bank(p), zp, ip, nullptr, c.gate_softcap, c.up_softcap, workspace_, ep, stream_, expert_lora);
+        }
+    } else if (limits_.prefill_tc.experts && cols >= kTensorCoreMinColumns) {
         const ops::SituExpertBank& bank = model_.expert_bank(p);
         const std::int32_t split = !blas_wide(cols) ? 0 : bank.format == QType::BF16 ? limits_.prefill_tc.bank_experts : limits_.prefill_tc.blas_experts;
         ops::moe_situ_experts_tc(bank, zn, ids, nullptr, c.gate_softcap, c.up_softcap, workspace_, entries, stream_, split);
@@ -1445,6 +1484,11 @@ Tensor TextProgram::run(const Tensor& ids, std::int64_t start, const Trace* trac
     const WeightId head[] = {model_.weights().head};
     const std::int32_t head_rows[] = {i32(c.vocab_size)};
     Tensor logits = project(xb, head, head_rows);
+    // A selected LoRA on the output head: its term before the softcap.
+    if (adapters_.lora != nullptr && adapters_.lora->head.a != nullptr) {
+        const ops::LowRankJob job{&xb, adapters_.lora->head.a, adapters_.lora->head.b, &logits};
+        ops::low_rank_update_fp32_batch(std::span<const ops::LowRankJob>(&job, 1), adapters_.lora->rank, adapters_.lora->scale, workspace_, stream_);
+    }
     ops::tanh_softcap_fp32(logits, c.final_logit_softcap, logits, stream_);
     return logits;
 }

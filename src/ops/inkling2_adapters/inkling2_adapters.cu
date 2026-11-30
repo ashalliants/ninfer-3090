@@ -4,6 +4,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -68,6 +69,50 @@ __global__ void __launch_bounds__(kThreads) low_rank_kernel(const __nv_bfloat16*
     }
 }
 
+struct BatchJobs {
+    const __nv_bfloat16* x[kLowRankBatchMaxJobs];
+    std::int64_t xs[kLowRankBatchMaxJobs], ys[kLowRankBatchMaxJobs];
+    const float* a[kLowRankBatchMaxJobs];
+    const float* b[kLowRankBatchMaxJobs];
+    float* y[kLowRankBatchMaxJobs];
+    int k[kLowRankBatchMaxJobs], n[kLowRankBatchMaxJobs];
+};
+
+// grid (cols, jobs): u[(job * cols + t) * rank + j] = scale * sum_k a[j, k] x[k, t], one warp per j in turn.
+__global__ void __launch_bounds__(kThreads) batch_project_kernel(BatchJobs jobs, int rank, float scale, int cols, float* u) {
+    extern __shared__ float xs_shared[];
+    const int t = blockIdx.x, job = blockIdx.y, k_dim = jobs.k[job];
+    const __nv_bfloat16* xc = jobs.x[job] + static_cast<std::int64_t>(t) * jobs.xs[job];
+    for (int k = threadIdx.x; k < k_dim; k += kThreads) { xs_shared[k] = __bfloat162float(xc[k]); }
+    __syncthreads();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    for (int j = warp; j < rank; j += kWarps) {
+        const float* row = jobs.a[job] + static_cast<std::int64_t>(j) * k_dim;
+        float acc = 0.0F;
+        for (int k = lane; k < k_dim; k += 32) { acc = fmaf(row[k], xs_shared[k], acc); }
+        for (int o = 16; o > 0; o >>= 1) { acc += __shfl_xor_sync(0xffffffffU, acc, o); }
+        if (lane == 0) { u[(static_cast<std::int64_t>(job) * cols + t) * rank + j] = scale * acc; }
+    }
+}
+
+constexpr int kExpandCols = 32; // columns a thread of the expand launch takes
+
+// grid (ceil(max N / kThreads), jobs, ceil(cols / kExpandCols)): y[n, t] += sum_j b[n, j] u[j, t].
+__global__ void __launch_bounds__(kThreads) batch_expand_kernel(BatchJobs jobs, int rank, int cols, const float* u) {
+    const int job = blockIdx.y, n = blockIdx.x * kThreads + threadIdx.x;
+    if (n >= jobs.n[job]) { return; }
+    float br[kLowRankMaxRank];
+    const float* row = jobs.b[job] + static_cast<std::int64_t>(n) * rank;
+    for (int j = 0; j < rank; ++j) { br[j] = row[j]; }
+    const int t0 = blockIdx.z * kExpandCols, t1 = min(cols, t0 + kExpandCols);
+    for (int t = t0; t < t1; ++t) {
+        const float* ut = u + (static_cast<std::int64_t>(job) * cols + t) * rank;
+        float s = 0.0F;
+        for (int j = 0; j < rank; ++j) { s = fmaf(br[j], ut[j], s); }
+        jobs.y[job][static_cast<std::int64_t>(t) * jobs.ys[job] + n] += s;
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) ablate_kernel(float* y, std::int64_t ys, const float* r, float w, const float* residual,
                                                           std::int64_t rs, float* sum, std::int64_t ss, int channels) {
     __shared__ float scratch[kWarps];
@@ -99,6 +144,41 @@ void low_rank_update_fp32(const Tensor& x, const float* a, const float* b, std::
     const std::int64_t ys = column_stride(y, DType::FP32, n, cols, op, "y");
     low_rank_kernel<<<cols, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(x.data), xs, a, b, rank, scale, k, n,
                                                    static_cast<float*>(y.data), ys);
+    launched(op);
+}
+
+std::size_t low_rank_update_fp32_batch_workspace_bytes(std::int32_t jobs, std::int32_t cols) {
+    return (static_cast<std::size_t>(jobs) * cols * kLowRankMaxRank * 4 + 255) / 256 * 256;
+}
+
+void low_rank_update_fp32_batch(std::span<const LowRankJob> jobs, std::int32_t rank, float scale, DeviceArena& workspace,
+                                cudaStream_t stream) {
+    constexpr const char* op = "low_rank_update_fp32_batch";
+    require(!jobs.empty() && jobs.size() <= static_cast<std::size_t>(kLowRankBatchMaxJobs), op, "1..8 jobs");
+    require(rank >= 1 && rank <= kLowRankMaxRank, op, "rank outside 1.." + std::to_string(kLowRankMaxRank));
+    BatchJobs table{};
+    const std::int32_t cols = jobs[0].x != nullptr ? jobs[0].x->ne[1] : 0;
+    int k_max = 0, n_max = 0;
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        const LowRankJob& j = jobs[i];
+        require(j.x != nullptr && j.y != nullptr && j.a != nullptr && j.b != nullptr, op, "a job has a null operand");
+        const std::int32_t k = j.x->ne[0], n = j.y->ne[0];
+        require(j.x->ne[1] == cols && cols > 0 && k > 0 && n > 0, op, "every job takes the same nonzero T");
+        require(k <= kLowRankBatchMaxInput, op, "K above 8192");
+        table.xs[i] = column_stride(*j.x, DType::BF16, k, cols, op, "x");
+        table.ys[i] = column_stride(*j.y, DType::FP32, n, cols, op, "y");
+        table.x[i] = static_cast<const __nv_bfloat16*>(j.x->data), table.y[i] = static_cast<float*>(j.y->data);
+        table.a[i] = j.a, table.b[i] = j.b, table.k[i] = k, table.n[i] = n;
+        k_max = std::max(k_max, k), n_max = std::max(n_max, n);
+    }
+    const auto scope = workspace.scope();
+    auto* u = static_cast<float*>(workspace.alloc_bytes(low_rank_update_fp32_batch_workspace_bytes(static_cast<std::int32_t>(jobs.size()), cols)).data);
+    const auto count = static_cast<unsigned>(jobs.size());
+    batch_project_kernel<<<dim3(static_cast<unsigned>(cols), count), kThreads, static_cast<std::size_t>(k_max) * 4, stream>>>(table, rank, scale, cols, u);
+    launched(op);
+    batch_expand_kernel<<<dim3(static_cast<unsigned>((n_max + kThreads - 1) / kThreads), count,
+                               static_cast<unsigned>((cols + kExpandCols - 1) / kExpandCols)),
+                          kThreads, 0, stream>>>(table, rank, cols, u);
     launched(op);
 }
 

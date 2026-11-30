@@ -4,11 +4,14 @@
 // "Adapters"): a low-rank update of a projection's result (a PEFT LoRA on attn.wo_ud) and the removal of one
 // direction from a residual write (the per-visit ablation graft). Neither runs unless a request selects an adapter.
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -33,6 +36,31 @@ inline constexpr std::int32_t kLowRankMaxRank = 16;
  */
 void low_rank_update_fp32(const Tensor& x, const float* a, const float* b, std::int32_t rank, float scale, Tensor& y,
                           cudaStream_t stream);
+
+/**
+ * Op: low_rank_update_fp32_batch (several low_rank_update_fp32 calls with one rank and scale, in two launches)
+ *
+ * Math / indexing: for each job, low_rank_update_fp32(*x, a, b, rank, scale, *y)'s.
+ *
+ * Logical shapes: each job's x BF16 [K, T] and y FP32 [N, T] as low_rank_update_fp32's (K at most
+ *   kLowRankBatchMaxInput); every job the same T. Jobs' y must not overlap one another or any x.
+ * Supported domain: 1..kLowRankBatchMaxJobs jobs, 1 <= rank <= kLowRankMaxRank.
+ * Numeric: FP32 products and sums; oracle FP64. Each column's terms depend only on that column.
+ * Workspace: low_rank_update_fp32_batch_workspace_bytes(jobs, T) from `workspace`, released on return.
+ * Execution: stream-ordered; graph capturable. The first launch forms every job's rank-r projection (a warp per
+ *   value), the second the B rows over a grid of rows, so a wide N (an output head) spreads over the whole card.
+ */
+inline constexpr std::int32_t kLowRankBatchMaxJobs  = 8;
+inline constexpr std::int32_t kLowRankBatchMaxInput = 8192;
+struct LowRankJob {
+    const Tensor* x = nullptr;
+    const float* a  = nullptr;
+    const float* b  = nullptr;
+    Tensor* y       = nullptr;
+};
+[[nodiscard]] std::size_t low_rank_update_fp32_batch_workspace_bytes(std::int32_t jobs, std::int32_t cols);
+void low_rank_update_fp32_batch(std::span<const LowRankJob> jobs, std::int32_t rank, float scale, DeviceArena& workspace,
+                                cudaStream_t stream);
 
 /**
  * Op: direction_ablate_fp32 (y <- y - w r (r . y), then the residual add)

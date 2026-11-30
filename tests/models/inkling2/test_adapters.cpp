@@ -204,7 +204,7 @@ int main() {
             check(refused([&] { (void)ink::load_lora_adapter({"b", bdlora}, config); }, "use_bdlora"), "a block-diagonal LoRA adapter is refused");
             write(other / "adapter_config.json", R"({"peft_type":"LORA","r":2,"lora_alpha":2})");
             write(other / "adapter_model.safetensors",
-                  safetensors({{"base_model.model.model.llm.layers.4.attn.wq_du.lora_A.weight", {2, config.hidden_size}}}, "{}"));
+                  safetensors({{"base_model.model.model.llm.layers.4.attn.attn_sink_proj.lora_A.weight", {2, config.hidden_size}}}, "{}"));
             check(refused([&] { (void)ink::load_lora_adapter({"o", other}, config); }, "attn.wo_ud"), "a LoRA on another module is refused");
             fs::remove_all(tmp);
         }
