@@ -49,6 +49,8 @@ struct Journal {
     std::map<std::string, std::atomic<bool>> failing;
     // save_before_unload calls, with how many services of that model were alive at the time.
     std::vector<std::pair<std::string, int>> saves;
+    // How long an unload takes (the registry's lock is released meanwhile).
+    std::chrono::milliseconds unload_delay{0};
 };
 
 class FakeService final : public ModelService {
@@ -83,6 +85,7 @@ public:
 
     UnloadStoreSave save_before_unload() noexcept override {
         journal_.saves.emplace_back(id_, journal_.alive[id_]);
+        std::this_thread::sleep_for(journal_.unload_delay);
         UnloadStoreSave out;
         out.attempted = true;
         out.written   = 2;
@@ -464,6 +467,38 @@ void a_waiting_request_can_be_cancelled() {
            "it does not wait out the room timeout");
     expect(state_of(registry, "b") == ModelState::Unloaded, "the cancelled request loaded nothing");
     expect(journal.alive["b"] == 0, "and left no service behind");
+}
+
+void a_burst_for_a_cold_model_shares_its_load() {
+    // Two requests for b while a holds the only slot: the first evicts a (slowly) and loads b. The
+    // second was already waiting for room; once b is loading or loaded it must use b rather than
+    // wait for room that b itself now occupies (it used to wait out the whole room timeout).
+    Journal journal;
+    journal.unload_delay = std::chrono::milliseconds(300);
+    RegistryPolicy policy;
+    policy.models_max   = 1;
+    policy.room_timeout = std::chrono::seconds(10);
+    ModelRegistry registry({model("a"), model("b")}, policy, factory(journal, {"a"}), true);
+    { auto warm = registry.acquire("a"); }
+    std::string second_model, second_error;
+    std::thread second([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // a is unloading by now
+        try {
+            auto lease   = registry.acquire("b");
+            second_model = lease.model();
+        } catch (const std::exception& error) { second_error = error.what(); }
+    });
+    const auto started = std::chrono::steady_clock::now();
+    {
+        auto first = registry.acquire("b");
+        expect(first.model() == "b", "the first request of the burst loads b");
+    }
+    second.join();
+    expect(second_error.empty(), "the second request of the burst is served: " + second_error);
+    expect(second_model == "b", "the second request uses the b the first one loaded");
+    expect(std::chrono::steady_clock::now() - started < std::chrono::seconds(5),
+           "and does not wait out the room timeout");
+    expect(journal.alive["b"] == 1, "b loads once");
 }
 
 void selector_rewrite_changes_only_the_selector() {
@@ -956,6 +991,7 @@ int main() {
         store_names_never_collide();
         shared_state_files_are_refused();
         a_waiting_request_can_be_cancelled();
+        a_burst_for_a_cold_model_shares_its_load();
         empty_selector_survives_unloading();
         empty_selector_follows_requests_not_loads();
         empty_selector_prefers_last_served_over_other_residents();
