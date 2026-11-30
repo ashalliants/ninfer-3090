@@ -17,7 +17,8 @@
 //                 resume from the adapted request's checkpoints, and the reverse
 //   opt-out       "lora": "" selects none, as an unstated lora does
 //   refusal       an unknown name is refused
-//   long prompt   with --max-context 16384 or more, a prompt of about 12,000 tokens, whose prefill
+//   long prompt   a prompt of about 12,000 tokens (skipped, with a note, if --max-context is set below
+//                 16384, the default), whose prefill
 //                 calls give the routed ablation more columns than one launch takes: "zero" still
 //                 repeats the base ids and "red" still changes them
 
@@ -41,7 +42,8 @@ using namespace ninfer;
 namespace {
 
 struct Options {
-    std::uint32_t max_context = 4'096, tokens = 48, mtp = 0;
+    // 16,384 by default so the registered test runs the long-prompt checks (kLongContext).
+    std::uint32_t max_context = 16'384, tokens = 48, mtp = 0;
 };
 
 Options parse(const std::vector<std::string>& args) {
