@@ -3009,7 +3009,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--allowed-host NAME` | one more name the [Host check](#host-and-origin-checks) of a server without `--api-key` accepts; a host name or address without a scheme, port or wildcard; repeatable | none |
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name`, or architecture name |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
+| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context`. Inkling-2 with `--max-concurrency` above 1: above `--max-context` (or `auto`) its lanes share one KV page pool instead of a ring each | `8192` |
 | `--fit-context MIN` | treat `--max-context` as a ceiling: start at the largest context (multiple of 1,024, KV pool equal to it) that fits free GPU memory less 256 MiB (`--vram-headroom-mib N` changes the 256), never below `MIN`; requires `--kv-capacity` unset or equal to `--max-context` | off |
 | `--max-concurrency N` | resident execution lanes; valid range `1..8`, up to `16` on Inkling-2 and on Qwen3.6-35B-A3B with a quantised KV cache and no drafting above eight requests | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
@@ -3457,6 +3457,11 @@ outside the GPU executor and do not delay formation of the next batch.
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
 and leaves 1 GiB of sizing headroom; omitting the option makes it follow `--max-context`. Capacity
 resolves once at startup.
+
+Inkling-2 keeps a ring of `--max-context` per lane unless `--kv-capacity` is above `--max-context`
+(or `auto`) with `--max-concurrency` above 1: then its lanes share one pool of 64-position pages for
+the global layers' KV, and each request takes pages as it grows, with the paging, eviction and
+preemption below ([details](maintainer/inkling2-model.md#shared-kv-pool---kv-capacity-issue-669)).
 
 `--fit-context MIN` makes `--max-context` a ceiling instead of a demand: after the weights load, if
 the plan at `--max-context` does not fit the free device memory less 256 MiB (the spare the desktop
