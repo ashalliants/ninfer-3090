@@ -992,8 +992,12 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                               std::to_string(requested_context_) + ")");
     }
     if (slots_ > 1) {
-        load_.notes.push_back("batched decode | " + std::to_string(slots_) + " slots of " + std::to_string(options_.max_context) +
-                              " positions each" +
+        const std::uint32_t pooled = kv_pool_tokens();
+        load_.notes.push_back("batched decode | " + std::to_string(slots_) + " slots" +
+                              (pooled != 0 ? " sharing a KV pool of " + std::to_string(pooled) + " positions (" +
+                                                 std::to_string(pooled / static_cast<std::uint32_t>(kPagedKVPageSize)) + " pages), up to " +
+                                                 std::to_string(options_.max_context) + " a request"
+                                           : " of " + std::to_string(options_.max_context) + " positions each") +
                               (options_.max_context < requested_context_
                                    ? " (fitted to the device; asked " + std::to_string(requested_context_) + ")"
                                    : std::string()) +
