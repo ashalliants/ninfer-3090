@@ -120,7 +120,9 @@ sites (`qwen3_5::execution::LoraSite`, `LoraPacker`) and the Op (`ops::lora_appl
   in the adapter directory holds `d` and `k` per layer; the forward applies it with
   `ops::direction_project` (coefficients `(k, 0)`, one selector per sequence over its `top_k * width`
   columns) between the experts (and the CPU miss service's wait) and the combine.
-  `tools/flash_next/lora_to_peft.py` writes it, and refuses an expert LoRA of any other form.
+  `tools/flash_next/lora_to_peft.py` writes it, and refuses an expert LoRA of any other form: it
+  fits `A_e = -c d^T W_e` against the base checkpoint's `mlp.experts.down_proj` (`--base`, any
+  subset of shards) or, only with `--unchecked-experts`, assumes `c = 1`.
 - **Selection.** `ForwardBatch::lora` (I32 [1]), `ForwardRowsBatch::lora` (I32 [B]) and
   `ForwardRowsVerifyBatch::lora` (I32 [B], each row's W columns) carry the adapter slot or -1,
   staged in the call's pinned input block (`IoLayout::lora`), so captured graphs read each replay's

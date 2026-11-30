@@ -1,6 +1,6 @@
 """Convert a Qwen3.8-Flash-Next LoRA into the PEFT directory `ninfer-serve --lora NAME=DIR` reads.
 
-    python -I tools/flash_next/lora_to_peft.py SOURCE OUT_DIR
+    python -I tools/flash_next/lora_to_peft.py SOURCE OUT_DIR [--base PATH | --unchecked-experts]
 
 SOURCE is either
   * a llama.cpp LoRA GGUF (general.type = adapter, adapter.type = lora) on ssm_out, attn_output and
@@ -13,10 +13,13 @@ The engine applies LoRA on linear_attn.out_proj, self_attn.o_proj and mlp.shared
 W_e' = W_e - k d d^T W_e is instead written to routed_ablation.safetensors as each layer's unit
 direction d and strength k, which the engine applies to every routed expert's output exactly. The
 converter accepts an expert LoRA only in that form: rank 1, the same B column b for every expert
-(d = b / |b|) and, as Heretic writes it, A_e = -d^T W_e, so k = scale * |b|. The last condition
-needs the base weights to check; it was checked on layer 5 of the Hugging Face checkpoint (shared
-expert and experts 0-7: relative error 0.25%, the BF16 rounding) and is documented, not re-checked
-here.
+(d = b / |b|) and A_e = -c d^T W_e, so k = scale * |b| * c. The last condition needs the base
+model's expert weights: --base PATH (a Hugging Face .safetensors file, or a directory of them; any
+subset of the checkpoint's shards will do) checks it on every routed layer whose
+`mlp.experts.down_proj` PATH holds, fits c, and refuses an A it does not describe. Without the
+weights, --unchecked-experts converts with c = 1 (as Heretic writes it) and records in the output
+that nothing was checked. A PEFT adapter whose expert LoRA is its only content is refused: the
+engine loads an adapter's routed ablation beside its linear modules, not on its own.
 
 GGUF names map to the Hugging Face ones:
     blk.N.ssm_out         -> model.language_model.layers.N.linear_attn.out_proj
@@ -155,6 +158,55 @@ def as_float32(dtype, shape, raw):
     return np.frombuffer(raw, dtype=_ST_DTYPES[dtype]).astype(np.float32).reshape(shape)
 
 
+def base_expert_weights(path):
+    """{layer: (file, header entry, payload offset)} for each `layers.N.mlp.experts.down_proj` in a
+    Hugging Face .safetensors file or a directory of them (read lazily: the tensors are large)."""
+    files = [path] if os.path.isfile(path) else sorted(
+        os.path.join(path, name) for name in os.listdir(path) if name.endswith(".safetensors"))
+    if not files:
+        raise ConvertError(f"--base {path}: no .safetensors files")
+    found = {}
+    for file in files:
+        with open(file, "rb") as f:
+            (n,) = struct.unpack("<Q", f.read(8))
+            if n > 64 << 20:
+                raise ConvertError(f"{file}: header too large")
+            header = json.loads(f.read(n))
+        for name, entry in header.items():
+            m = re.fullmatch(r"model\.(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.down_proj", name)
+            if m:
+                found[int(m.group(1))] = (file, entry, 8 + n)
+    return found
+
+
+# A_e = -c d^T W_e must hold to within this relative residual (BF16 A and W: about 0.3%).
+FACTOR_TOLERANCE = 0.02
+
+
+def expert_factor(layer, d, a, weights):
+    """Fits c in A_e = -c d^T W_e over every expert of one layer and returns it; refuses an A whose
+    residual is above FACTOR_TOLERANCE. W is [experts, hidden, intermediate] (Hugging Face order)."""
+    file, entry, base = weights
+    shape = list(entry["shape"])
+    if entry["dtype"] not in _ST_DTYPES or len(shape) != 3 or shape[0] != a.shape[0] or shape[1:] != [d.shape[0], a.shape[1]]:
+        raise ConvertError(f"--base: layer {layer} mlp.experts.down_proj is {entry['dtype']} {shape}, expected "
+                           f"[{a.shape[0]}, {d.shape[0]}, {a.shape[1]}]")
+    begin, _ = entry["data_offsets"]
+    w = np.memmap(file, dtype=_ST_DTYPES[entry["dtype"]], mode="r", offset=base + begin, shape=tuple(shape))
+    predicted = np.empty_like(a, dtype=np.float64)
+    for e in range(shape[0]):  # one expert at a time keeps memory to one [hidden, intermediate] slice
+        we = np.asarray(w[e])
+        we = (we.astype(np.uint32) << 16).view(np.float32) if entry["dtype"] == "BF16" else we.astype(np.float32)
+        predicted[e] = -(d.astype(np.float64) @ we)
+    c = float(np.sum(a * predicted) / np.sum(predicted * predicted))
+    residual = float(np.linalg.norm(a - c * predicted) / np.linalg.norm(a))
+    if residual > FACTOR_TOLERANCE:
+        raise ConvertError(
+            f"layer {layer} mlp.experts A is not -c d^T W_e (relative residual {residual:.3f}); only an "
+            "abliteration's expert edit can be converted")
+    return c, residual
+
+
 def write_safetensors(path, tensors, metadata=None):
     """tensors: {name: (dtype string, shape, raw bytes)} or {name: float32 array}."""
     header = {}
@@ -248,10 +300,10 @@ def convert_gguf(path, out_dir):
     write_safetensors(os.path.join(out_dir, "adapter_model.safetensors"), out)
     with open(os.path.join(out_dir, "adapter_config.json"), "w") as f:
         json.dump(config_json(rank, alpha, targets, os.path.basename(path)), f, indent=2)
-    return {"modules": len(pairs), "rank": rank, "alpha": alpha, "routed_layers": 0}
+    return {"modules": len(pairs), "rank": rank, "alpha": alpha, "routed_layers": 0, "checked_layers": 0}
 
 
-def convert_peft(directory, out_dir):
+def convert_peft(directory, out_dir, base=None, unchecked_experts=False):
     with open(os.path.join(directory, "adapter_config.json")) as f:
         config = json.load(f)
     if config.get("peft_type") != "LORA":
@@ -269,6 +321,18 @@ def convert_peft(directory, out_dir):
             experts.setdefault(int(m.group(1)), {})[m.group(2)] = value
         else:
             linear[name] = value
+    if experts and not linear:
+        raise ConvertError("the adapter's only LoRA is on the routed experts; the engine loads a routed ablation "
+                           "beside an adapter's linear modules, not on its own")
+    if experts and base is None and not unchecked_experts:
+        raise ConvertError(
+            "the adapter has a routed-expert LoRA, which converts only if A_e = -c d^T W_e: pass --base with the "
+            "base model's mlp.experts.down_proj weights (any of its .safetensors shards) to check it, or "
+            "--unchecked-experts to convert without checking")
+    weights = base_expert_weights(base) if experts and base is not None else {}
+    if base is not None and experts and not set(weights) & set(experts):
+        raise ConvertError(f"--base {base} holds no mlp.experts.down_proj for the adapter's routed layers")
+    checked = []
     routed = {}
     for layer, halves in sorted(experts.items()):
         if set(halves) != {"A", "B"}:
@@ -288,9 +352,13 @@ def convert_peft(directory, out_dir):
                 "an abliteration's expert edit can be converted")
         if np.max(norms) / np.min(norms) > 1.01:
             raise ConvertError(f"layer {layer} mlp.experts B columns differ in length; only one strength per layer converts")
+        c = 1.0
+        if layer in weights:
+            c, residual = expert_factor(layer, d, a, weights[layer])
+            checked.append(f"{layer}:{residual:.4f}")
         routed[f"layers.{layer}.direction"] = d.astype(np.float32)
-        routed[f"layers.{layer}.strength"] = np.array([scale * float(np.mean(norms))], dtype=np.float32)
-    if not linear and not routed:
+        routed[f"layers.{layer}.strength"] = np.array([scale * float(np.mean(norms)) * c], dtype=np.float32)
+    if not linear:
         raise ConvertError("the adapter holds no tensors")
     targets = set()
     for name in linear:
@@ -301,15 +369,17 @@ def convert_peft(directory, out_dir):
     write_safetensors(os.path.join(out_dir, "adapter_model.safetensors"), linear)
     if routed:
         write_safetensors(os.path.join(out_dir, "routed_ablation.safetensors"), routed,
-                          {"source": os.path.basename(os.path.normpath(directory)), "form": "W' = W - k d d^T W"})
+                          {"source": os.path.basename(os.path.normpath(directory)), "form": "W' = W - k d d^T W",
+                           "checked_layers": ",".join(checked) if checked else "none (--unchecked-experts)"})
     with open(os.path.join(out_dir, "adapter_config.json"), "w") as f:
         json.dump(config_json(rank, alpha, targets, os.path.basename(os.path.normpath(directory))), f, indent=2)
-    return {"modules": len(linear) // 2, "rank": rank, "alpha": alpha, "routed_layers": len(routed) // 2}
+    return {"modules": len(linear) // 2, "rank": rank, "alpha": alpha, "routed_layers": len(routed) // 2,
+            "checked_layers": len(checked)}
 
 
-def convert(source, out_dir):
+def convert(source, out_dir, base=None, unchecked_experts=False):
     if os.path.isdir(source):
-        return convert_peft(source, out_dir)
+        return convert_peft(source, out_dir, base, unchecked_experts)
     return convert_gguf(source, out_dir)
 
 
@@ -317,14 +387,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("source", help="a llama.cpp LoRA GGUF, or a PEFT directory with a routed-expert LoRA")
     parser.add_argument("out_dir", help="the PEFT directory to write (created)")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--base", help="Hugging Face .safetensors file or directory holding the base model's "
+                        "mlp.experts.down_proj weights, to check a routed-expert LoRA against (any subset of shards)")
+    checks.add_argument("--unchecked-experts", action="store_true",
+                        help="convert a routed-expert LoRA without the base weights, assuming A_e = -d^T W_e")
     args = parser.parse_args(argv)
     try:
-        summary = convert(args.source, args.out_dir)
+        summary = convert(args.source, args.out_dir, args.base, args.unchecked_experts)
     except ConvertError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"wrote {args.out_dir}: {summary['modules']} LoRA modules at r={summary['rank']} "
-          f"alpha={summary['alpha']:g}, {summary['routed_layers']} routed-ablation layers")
+          f"alpha={summary['alpha']:g}, {summary['routed_layers']} routed-ablation layers"
+          + (f" ({summary['checked_layers']} checked against --base)" if args.base else
+             " (not checked against the base weights)" if summary["routed_layers"] else ""))
     return 0
 
 

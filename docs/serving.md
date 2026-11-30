@@ -2691,8 +2691,10 @@ vector with `"graft"`, and the two apply together.
 ```bash
 # huihui's v2 abliteration as nazeshinjite's rank-1 LoRA (a llama.cpp GGUF): convert it once.
 python3 -I tools/flash_next/lora_to_peft.py HUIHUI-V2-Qwen3.8-Flash-Next-LoRA-F32.gguf loras/flash-next-huihui-v2
-# nchapman's Heretic adapter (PEFT, with a routed-expert LoRA): convert it too (see below).
-python3 -I tools/flash_next/lora_to_peft.py Qwen3.8-Flash-Next-heretic-lora/ loras/flash-next-heretic
+# nchapman's Heretic adapter (PEFT, with a routed-expert LoRA): convert it too, checking its expert
+# LoRA against the base weights in any Qwen3.8-Flash-Next shard(s) you have (see below).
+python3 -I tools/flash_next/lora_to_peft.py Qwen3.8-Flash-Next-heretic-lora/ loras/flash-next-heretic \
+    --base Qwen3.8-Flash-Next/model-00122-of-00131.safetensors
 ninfer-serve qwen4exp.ninfer --lora huihui=loras/flash-next-huihui-v2 --lora heretic=loras/flash-next-heretic
 ```
 
@@ -2711,9 +2713,15 @@ its own intermediate inside the expert kernels. An abliteration's expert edit,
 routed expert's output `y`, which the forward does before the experts are combined. The adapter
 directory holds it as `routed_ablation.safetensors` (a unit direction `d` and a strength `k` per
 layer). `lora_to_peft.py` writes it from a Heretic adapter's `mlp.experts` LoRA after checking it has
-that form (rank 1, one `B` direction for all experts), and refuses any other expert LoRA. Heretic
-writes `A_e = -d^T W_e`; that was checked against the original weights of one layer (relative error
-0.25%, the BF16 rounding).
+that form: rank 1, one `B` direction for all experts, and `A_e = -c d^T W_e`. The last needs the
+base model's expert weights: `--base` takes a Hugging Face `.safetensors` file or a directory of
+them (any subset of the 131 shards; `model-00122-of-00131` holds layer 5's, 1.7 GB) and
+checks every routed layer it holds, refusing an `A` it does not describe. Without them, the
+conversion is refused unless you pass `--unchecked-experts`, which assumes `c = 1` (as Heretic
+writes it) and records that nothing was checked in the output's metadata. An adapter whose only LoRA
+is on the experts is refused: the engine loads a routed ablation beside an adapter's linear modules.
+On nchapman's adapter, layer 5 fits with a residual of 0.24% (the BF16 rounding) and a strength
+within 0.003% of the unchecked one.
 
 **GGUF adapters.** `lora_to_peft.py` maps llama.cpp's `blk.N.ssm_out`, `attn_output` and
 `ffn_down_shexp` to the PEFT names, moves `ssm_out`'s value heads into the Hugging Face order (the

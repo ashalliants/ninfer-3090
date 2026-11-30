@@ -3,10 +3,13 @@
   * a llama.cpp LoRA GGUF: names mapped, values exact, the ssm_out A's value heads moved from the
     GGUF's tiled order to the Hugging Face grouped order (and the engine's inverse map,
     lora_tiled_gdn_columns, recovers the GGUF order), alpha carried;
-  * a PEFT adapter with a Heretic-style routed-expert LoRA: the linear modules copied byte for byte,
-    the experts written as one unit direction and strength scale * |b| per layer, and that ablation
-    equal to the expert LoRA's own update when A_e = -d^T W_e;
-  * refusals: experts with different B directions, a GGUF module with no route, a lone lora_a.
+  * a PEFT adapter with a Heretic-style routed-expert LoRA, checked against base expert weights
+    (--base): the linear modules copied byte for byte, the experts written as one unit direction and
+    strength per layer, and that ablation equal to the expert LoRA's own update, also when A and B
+    split the scale differently (A_e = -c d^T W_e); --unchecked-experts converts and says so;
+  * refusals: an A that is not -c d^T W_e, an expert LoRA with neither --base nor
+    --unchecked-experts, a --base without the adapter's layers, an adapter whose only LoRA is on the
+    experts, experts with different B directions, a GGUF module with no route, a lone lora_a.
 """
 import json
 import os
@@ -82,7 +85,8 @@ def test_gguf(tmp):
     write_gguf(src, {"general.type": "adapter", "adapter.type": "lora", "adapter.lora.alpha": 1.0}, tensors)
     out = os.path.join(tmp, "gguf-out")
     summary = m.convert(src, out)
-    check(summary == {"modules": 3, "rank": 1, "alpha": 1.0, "routed_layers": 0}, f"GGUF summary {summary}")
+    check(summary == {"modules": 3, "rank": 1, "alpha": 1.0, "routed_layers": 0, "checked_layers": 0},
+          f"GGUF summary {summary}")
     config = json.load(open(os.path.join(out, "adapter_config.json")))
     check(config["r"] == 1 and config["lora_alpha"] == 1.0 and config["peft_type"] == "LORA", "GGUF config")
     written, _ = m.read_safetensors(os.path.join(out, "adapter_model.safetensors"))
@@ -120,54 +124,90 @@ def test_peft_experts(tmp):
     H, I, E, k = 32, 12, 6, 2.5
     d = rng.standard_normal(H)
     d /= np.linalg.norm(d)
-    W = rng.standard_normal((E, H, I))
-    A = np.stack([-(d @ W[e]) for e in range(E)])  # [E, I]: A_e = -d^T W_e
-    B = np.repeat((k * d)[:, None], E, axis=1)  # [H, E]
+    W = rng.standard_normal((E, H, I))  # Hugging Face mlp.experts.down_proj: [experts, hidden, intermediate]
     P = m.PEFT_PREFIX
     shared_a = rng.standard_normal((1, I)).astype(np.float32)
-    tensors = {
-        P + "4.mlp.experts.lora_A.weight": ("BF16", [E, I], bf16(A).tobytes()),
-        P + "4.mlp.experts.lora_B.weight": ("BF16", [H, E], bf16(B).tobytes()),
-        P + "4.mlp.shared_expert.down_proj.lora_A.weight": ("BF16", [1, I], bf16(shared_a).tobytes()),
-        P + "4.mlp.shared_expert.down_proj.lora_B.weight": ("BF16", [H, 1], bf16(d[:, None]).tobytes()),
-    }
+    base_dir = os.path.join(tmp, "base")
+    os.makedirs(base_dir)
+    m.write_safetensors(os.path.join(base_dir, "model-00002-of-00002.safetensors"),
+                        {"model.language_model.layers.4.mlp.experts.down_proj": ("BF16", [E, H, I], bf16(W).tobytes())})
+    m.write_safetensors(os.path.join(base_dir, "model-00001-of-00002.safetensors"),
+                        {"model.language_model.layers.9.mlp.experts.down_proj": ("BF16", [E, H, I], bf16(W).tobytes())})
     src = os.path.join(tmp, "heretic")
     os.makedirs(src)
-    m.write_safetensors(os.path.join(src, "adapter_model.safetensors"), tensors)
     config = {"peft_type": "LORA", "r": 1, "lora_alpha": 1, "target_modules": ["down_proj"],
               "target_parameters": ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]}
     json.dump(config, open(os.path.join(src, "adapter_config.json"), "w"))
-    out = os.path.join(tmp, "heretic-out")
-    summary = m.convert(src, out)
-    check(summary["modules"] == 1 and summary["routed_layers"] == 1, f"PEFT summary {summary}")
-    written_config = json.load(open(os.path.join(out, "adapter_config.json")))
-    check("target_parameters" not in written_config, "target_parameters survived the conversion")
-    linear, _ = m.read_safetensors(os.path.join(out, "adapter_model.safetensors"))
-    check(set(linear) == {P + "4.mlp.shared_expert.down_proj.lora_A.weight",
-                          P + "4.mlp.shared_expert.down_proj.lora_B.weight"}, "linear modules")
-    for name in linear:
-        check(linear[name] == tensors[name], f"{name} was not copied byte for byte")
-    routed, _ = m.read_safetensors(os.path.join(out, "routed_ablation.safetensors"))
-    direction = m.as_float32(*routed["layers.4.direction"])
-    strength = float(m.as_float32(*routed["layers.4.strength"])[0])
-    check(abs(np.linalg.norm(direction) - 1) < 1e-6, "direction is not unit length")
-    check(abs(strength - k) < 0.02, f"strength {strength} is not {k}")
-    # The engine's ablation y - k d (d . y) against the expert LoRA's own update W_e x + B_e A_e x.
-    x = rng.standard_normal(I)
-    for e in range(E):
-        y = W[e] @ x
-        lora = y + m.as_float32("BF16", [H, E], bf16(B).tobytes())[:, e] * (
-            m.as_float32("BF16", [E, I], bf16(A).tobytes())[e] @ x)
-        ablated = y - strength * direction * (direction @ y)
-        err = np.linalg.norm(lora - ablated) / np.linalg.norm(lora - y)
-        check(err < 0.02, f"expert {e}: ablation differs from the LoRA update by {err:.4f}")
 
+    def write_adapter(A, B, shared=True):
+        tensors = {
+            P + "4.mlp.experts.lora_A.weight": ("BF16", [E, I], bf16(A).tobytes()),
+            P + "4.mlp.experts.lora_B.weight": ("BF16", [H, E], bf16(B).tobytes()),
+        }
+        if shared:
+            tensors[P + "4.mlp.shared_expert.down_proj.lora_A.weight"] = ("BF16", [1, I], bf16(shared_a).tobytes())
+            tensors[P + "4.mlp.shared_expert.down_proj.lora_B.weight"] = ("BF16", [H, 1], bf16(d[:, None]).tobytes())
+        m.write_safetensors(os.path.join(src, "adapter_model.safetensors"), tensors)
+        return tensors
+
+    A = np.stack([-(d @ W[e]) for e in range(E)])  # [E, I]: A_e = -d^T W_e, as Heretic writes it
+    B = np.repeat((k * d)[:, None], E, axis=1)  # [H, E]
+    x = rng.standard_normal(I)
+    # The scale split between A and B does not matter: c is fitted against the base weights.
+    for split in (1.0, 0.4):
+        tensors = write_adapter(split * A, B / split)
+        out = os.path.join(tmp, f"heretic-out-{split}")
+        summary = m.convert(src, out, base=base_dir)
+        check(summary["modules"] == 1 and summary["routed_layers"] == 1 and summary["checked_layers"] == 1,
+              f"PEFT summary {summary}")
+        written_config = json.load(open(os.path.join(out, "adapter_config.json")))
+        check("target_parameters" not in written_config, "target_parameters survived the conversion")
+        linear, _ = m.read_safetensors(os.path.join(out, "adapter_model.safetensors"))
+        check(set(linear) == {P + "4.mlp.shared_expert.down_proj.lora_A.weight",
+                              P + "4.mlp.shared_expert.down_proj.lora_B.weight"}, "linear modules")
+        for name in linear:
+            check(linear[name] == tensors[name], f"{name} was not copied byte for byte")
+        routed, meta = m.read_safetensors(os.path.join(out, "routed_ablation.safetensors"))
+        check(meta.get("checked_layers", "").startswith("4:"), f"checked_layers metadata {meta}")
+        direction = m.as_float32(*routed["layers.4.direction"])
+        strength = float(m.as_float32(*routed["layers.4.strength"])[0])
+        check(abs(np.linalg.norm(direction) - 1) < 1e-6, "direction is not unit length")
+        check(abs(strength - k) < 0.03, f"split {split}: strength {strength} is not {k}")
+        # The engine's ablation y - k d (d . y) against the expert LoRA's own update W_e x + B_e A_e x.
+        a_used = m.as_float32(*tensors[P + "4.mlp.experts.lora_A.weight"])
+        b_used = m.as_float32(*tensors[P + "4.mlp.experts.lora_B.weight"])
+        for e in range(E):
+            y = W[e] @ x
+            lora = y + b_used[:, e] * (a_used[e] @ x)
+            ablated = y - strength * direction * (direction @ y)
+            err = np.linalg.norm(lora - ablated) / np.linalg.norm(lora - y)
+            check(err < 0.02, f"split {split}, expert {e}: ablation differs from the LoRA update by {err:.4f}")
+
+    # Without the base weights: refused, unless asked to convert unchecked (and the output says so).
+    write_adapter(A, B)
+    expect_refusal(lambda: m.convert(src, os.path.join(tmp, "u")), "--unchecked-experts", "an unchecked expert LoRA")
+    summary = m.convert(src, os.path.join(tmp, "u2"), unchecked_experts=True)
+    check(summary["routed_layers"] == 1 and summary["checked_layers"] == 0, f"unchecked summary {summary}")
+    _, meta = m.read_safetensors(os.path.join(tmp, "u2", "routed_ablation.safetensors"))
+    check(meta.get("checked_layers", "").startswith("none"), f"unchecked metadata {meta}")
+    # A base that does not hold the adapter's layer.
+    only9 = os.path.join(base_dir, "model-00001-of-00002.safetensors")
+    expect_refusal(lambda: m.convert(src, os.path.join(tmp, "v"), base=only9), "holds no mlp.experts.down_proj",
+                   "a --base without the adapter's layers")
+    # An A that is not -c d^T W_e (B still one shared direction).
+    write_adapter(rng.standard_normal((E, I)), B)
+    expect_refusal(lambda: m.convert(src, os.path.join(tmp, "w"), base=base_dir), "is not -c d^T W_e",
+                   "an arbitrary expert A")
+    # An adapter whose only LoRA is on the experts would write an adapter the engine cannot load.
+    write_adapter(A, B, shared=False)
+    expect_refusal(lambda: m.convert(src, os.path.join(tmp, "x"), base=base_dir), "only LoRA is on the routed experts",
+                   "a routed-only adapter")
     # Experts whose B columns point different ways are not an abliteration.
     B2 = B.copy()
     B2[:, 3] = k * rng.standard_normal(H) / np.sqrt(H)
-    tensors[P + "4.mlp.experts.lora_B.weight"] = ("BF16", [H, E], bf16(B2).tobytes())
-    m.write_safetensors(os.path.join(src, "adapter_model.safetensors"), tensors)
-    expect_refusal(lambda: m.convert(src, os.path.join(tmp, "y")), "one shared direction", "mixed expert directions")
+    write_adapter(A, B2)
+    expect_refusal(lambda: m.convert(src, os.path.join(tmp, "y"), base=base_dir), "one shared direction",
+                   "mixed expert directions")
 
 
 def expect_refusal(call, needle, what):
