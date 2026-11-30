@@ -357,7 +357,13 @@ CMP 100-210 = V100 silicon, 68 SMs, 120 W cap, `ninfer-serve --fit-context 1024 
 route (8 chunks of 512, half teacher-forced through decode): mean 5.6e-4, same top-1 98.5%, PPL
 7.9011 -> 7.9060 (measured with the ternary FP16 cuBLAS prefill change also in the binary, which
 moves the teacher-forced first halves). `NINFER_SM70_T2_DP4A=0` restores the emulated
-kernel.
+kernel. On a Tesla V100-PCIE-32GB (200 W, 2026-11-30, `ninfer_bench`, the published 2.5 artifact)
+plain decode goes 34.0 -> 67.6 tok/s (`-pg 2048,256`) and MTP3 85.1 -> 112.8; with the FP16 prefill route off on both
+sides, so only the decode kernel differs, the KLD against the emulated kernel is mean 7.3e-4, median
+4.0e-4, same top-1 98.8% (8 chunks of 512 wikitext tokens), so the difference is the dp4a kernel's
+own, not the prefill route's. Decode (T = 1) and verify (T = 3) score identically. A shape outside the kernel's
+contract (rows not whole `kT2Dp4aWarps` x rows blocks, or K not whole 1,024-value warp chunks) stays
+on the emulated kernel (`dp4a_admits`) instead of throwing at launch.
 
 ### Decode: Qwen3.8-Flash-Next
 
