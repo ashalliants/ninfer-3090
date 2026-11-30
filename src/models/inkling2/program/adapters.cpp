@@ -159,7 +159,8 @@ constexpr const char* kSupportedTargets =
     "model.llm.layers.N.mlp.experts.{w1, w3, w2} and the output head (lm_head / unembed)";
 
 // "base_model.model.model.llm.layers.N.attn.wo_ud.lora_A.weight" (PEFT), "language_model.layers.N.mlp.experts.w1.lora_B.weight"
-// (Tinker), "language_model.lm_head.lora_A.weight" and the like; any other name is refused.
+// (Tinker), "language_model.lm_head.lora_A.weight" and the like, and PEFT's top-level head
+// "base_model.model.lm_head.lora_A.weight" (a wrapper that holds the head outside the language model); any other name is refused.
 LoraTarget parse_lora_name(const std::string& name, std::uint32_t layers, const Refusal& refusal) {
     const auto unsupported = [&] { refusal.fail("tensor '" + name + "' targets a module Inkling-2 cannot adapt; " + kSupportedTargets); };
     std::string_view rest(name);
@@ -171,6 +172,11 @@ LoraTarget parse_lora_name(const std::string& name, std::uint32_t layers, const 
             prefixed = true;
             break;
         }
+    }
+    // PEFT's name for a head the wrapper holds itself: the output head, under no other prefix.
+    if (!prefixed && rest.substr(0, 25) == "base_model.model.lm_head.") {
+        rest.remove_prefix(17);
+        prefixed = true;
     }
     if (!prefixed) { unsupported(); }
     LoraTarget target;

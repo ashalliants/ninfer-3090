@@ -337,6 +337,18 @@ void test_other_forms(Scratch& scratch, const ink::TextConfig& config) {
               "the head alone (unembed): loads with nothing else set, scale alpha / sqrt(r) under use_rslora");
     }
     {
+        // PEFT's top-level head (a wrapper that holds lm_head itself) is the output head; nothing else takes that prefix.
+        const std::vector<Tensor> t = {make("base_model.model.lm_head.lora_A.weight", {r, s.hidden}, 1),
+                                       make("base_model.model.lm_head.lora_B.weight", {s.vocab, r}, 2)};
+        const auto lora = ink::load_lora_adapter({"top", scratch.adapter("top-head", t)}, config);
+        check(lora.head && lora.head->a == t[0].values && lora.head->b == t[1].values,
+              "PEFT's top-level base_model.model.lm_head is the output head");
+        const std::vector<Tensor> bad = {make("base_model.model.layers.0.attn.wq_du.lora_A.weight", {r, s.hidden}, 1),
+                                         make("base_model.model.layers.0.attn.wq_du.lora_B.weight", {s.hidden, r}, 2)};
+        check(refused([&] { (void)ink::load_lora_adapter({"bad", scratch.adapter("top-layer", bad)}, config); }, "cannot adapt"),
+              "base_model.model. with anything but lm_head is still refused");
+    }
+    {
         // A model of one expert: n 1 is the only n, and is not "per expert".
         const ink::TextConfig one = small_config(1);
         const std::vector<Tensor> t = {make(expert_name("language_model.", 0, ink::kLoraExpertUp, true), {1, r, s.hidden}, 1),
