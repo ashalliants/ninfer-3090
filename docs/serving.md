@@ -1793,7 +1793,8 @@ because every pass varies a little.
   other models; NInfer has not re-tuned them).
 - **`stop`** ends the reply there with `finish_reason` `length` (Anthropic `max_tokens`).
 - **`conclude`** commits the same control span a reached thinking budget does (Qwen's early-close
-  guidance plus `</think>`), so the model answers from the thinking it has; no prompt is read again.
+  guidance plus `</think>`; on Inkling-2 its three-token close of the reasoning, which opens the answer), so the
+  model answers from the thinking it has; no prompt is read again.
   When the remaining output budget cannot hold the span and one more token, or the request's
   thinking budget could not be enforced (early close unavailable, above), it stops instead.
 - It applies to constrained requests too (tool constraints, `response_format`): the control span

@@ -2,8 +2,8 @@
 //
 // Batched decode through the public Engine (Inkling2Core::worker_batched, max_concurrency > 1) on the real artifact:
 // - requests submitted together (staggered, more than the slots, so some wait) give each the output it gives alone
-//   on a one-request Engine: greedy ones token for token, a seeded sampled one too, a thinking budget's close and a
-//   stop string included;
+//   on a one-request Engine: greedy ones token for token, a seeded sampled one too, a thinking budget's close, a
+//   stop string and a reasoning-loop guard included;
 // - streaming gives the aggregate's text; cancellation ends one request and the others finish;
 // - prefix reuse: a repeated long prompt resumes and decodes what it did cold, also after every slot ran other prompts;
 // - the runtime stats report the slots as lanes, and the counters add up;
@@ -87,6 +87,10 @@ std::vector<Case> cases() {
     auto stop = greedy(64);
     stop.stop.strings.push_back({.text = "colour", .channel = ninfer::OutputChannel::Reasoning});
     out.push_back({"Name three primary colours.", stop});
+    // A reasoning-loop guard that never fires: the batched path carries it and gives the solo tokens.
+    auto guarded                     = greedy(56);
+    guarded.execution.thinking.loop  = ninfer::ReasoningLoopAction::Conclude;
+    out.push_back({"Describe a lighthouse at sunset.", guarded});
     return out;
 }
 

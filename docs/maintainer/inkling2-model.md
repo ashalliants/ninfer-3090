@@ -667,6 +667,11 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
 - Text that could still become a caller's stop string is held back.
 - A thinking budget closes the reasoning by injecting `<|end_message|><|message_model|><|content_text|>`.
   The budget applies only where the model's 2-token turn opening, the 3-token close and one answer token fit in the output limit.
+- The reasoning-loop guard (`--reasoning-loop`, `models/inkling2/frontend/reasoning_loop.h`) measures the decoder's
+  reasoning text with Qwen's measure and thresholds, after each model-origin thinking token, checking at every
+  512th. `conclude` injects the same 3-token close; where the close and one answer token no longer fit (output
+  limit or context) it stops, as `stop` does, with `finish_reason` `length`. Both decode paths (one request, and
+  batched slots) run it; `ninfer_inkling2_reasoning_loop_test` feeds it looping and varied reasoning on the CPU.
 
 **Execution** (`Inkling2Core`).
 - One worker thread takes requests in submission order. Each request:
