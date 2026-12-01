@@ -1,9 +1,7 @@
 // Real-artifact check of DFlash/DFlash2 prefill state handling. NINFER_TEST_ARTIFACT must be a Qwen3.8-27B
-// artifact with the DFlash2 component AND a Q8 (q8_g32_fp16) or FP8 output head: the fixture calls
-// linear_topk on the full head directly, which accepts only those layouts. neroued/Qwen3.8-27B-NInfer
-// at 1cbd84e7 (20,437,521,664 bytes, sha256 81f924d4...) qualifies; this fork's own 27B conversion, with
-// a 6-bit head, fails here with "linear_topk: unsupported head profile" (the server itself runs it, since
-// the serving route does not use that fixture). Argument "dflash" instead needs a DFlash (v1) artifact.
+// artifact with the DFlash2 component and its optimized proposal head, the head every --spec server
+// loads (the full head would need a Q8 or FP8 output head for linear_topk, which this fork's 27B
+// conversions, with a 6-bit head, do not have). Argument "dflash" instead needs a DFlash (v1) artifact.
 
 #include "core/device.h"
 #include "models/qwen3_5/load.h"
@@ -121,7 +119,7 @@ void run(const char* artifact, SpeculativeBackend backend) {
     DeviceContext device;
     models::LoadOptions selected;
     selected.speculative   = backend;
-    selected.proposal_head = ProposalHead::Full;
+    selected.proposal_head = ProposalHead::Optimized;
     auto model             = qwen::load_model(artifact, selected, device);
     const execution::Parameters parameters(*model);
     const auto window   = *model->config().draft->sliding_window;
@@ -137,7 +135,7 @@ void run(const char* artifact, SpeculativeBackend backend) {
     options.use_cuda_graph                    = false;
     options.speculative.backend               = backend;
     options.speculative.draft_tokens          = 3;
-    options.speculative.proposal_head         = ProposalHead::Full;
+    options.speculative.proposal_head         = ProposalHead::Optimized;
     auto planner = qwen::detail::make_sequence_planner_impl(parameters, device, options);
     auto plan    = qwen::detail::finalize_sequence_plan_impl(std::move(planner), 2 * pages);
     qwen::detail::ProgramImpl program(parameters, *plan, device, {});
