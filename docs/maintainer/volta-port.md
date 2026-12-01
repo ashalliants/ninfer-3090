@@ -852,11 +852,18 @@ measured shapes. Shorter matrices keep the WMMA tiles, which split K across warp
 there (both kernels are in `stream_tile_gemm.cuh`).
 `NINFER_STREAM_TILE_GEMM=0` turns the tiles off (passes of eight) for A/B measurement.
 
-**Merged checkpoint splits.** With prefix reuse on, a chat prompt's checkpoint (its recovery
-frontier, before the assistant opener) and the opener's rewrite execution frontiers cut the prompt
-into separate prefill calls, and on sm_70 every call costs a full read of the weights whatever its
-width (~70 ms for the 27B at 9-12 tokens): a 20-token message ran as 11 + 5 + 4 tokens. On sm_70 the
-prompt's last call now runs through its pending capture's frontier
+**Merged checkpoint splits (opt-in, `NINFER_MERGE_CAPTURE_SPLIT=1`).** With prefix reuse on, a chat
+prompt's checkpoint (its recovery frontier, before the assistant opener) and the opener's rewrite
+execution frontiers cut the prompt into separate prefill calls, and on sm_70 every call costs a full
+read of the weights whatever its width (~70 ms for the 27B at 9-12 tokens): a 20-token message ran as
+11 + 5 + 4 tokens. It is off by default since 2026-12-01: the sm_70 projection and attention routes
+are not bit-identical across call widths, so the columns past the frontier computed inside the merged
+call differ in the last bits from the same columns computed by a later request resuming from the
+published checkpoint, and a repeated greedy request answered differently once its checkpoint existed
+(`ninfer_qwen3_5_graft_real_test`: "repeating a direct request changed its output", first difference
+at token 18). Splitting at every capture frontier keeps each piece the same width whether or not the
+prefix was cached. With the variable set, the prompt's last call runs through its pending capture's
+frontier
 (`ProgramImpl::merge_capture_split`, `transactions/capture.cpp`): each GDN layer runs its
 convolution and recurrence over the columns before the frontier into the capture's reserved state
 slot and on from it (`TextContext::set_prefill_state_split`) -- the stateful steps the split calls
@@ -865,9 +872,8 @@ frontier's last column goes to that slot's continuation hidden. After the first 
 the capture publishes the written slot as the checkpoint (`StateImageStore::freeze_written_destination`)
 instead of freezing the lane's state and forking. It applies to text prompts whose last call holds
 the request's last capture group with a Device destination reserved (not lossy, sliced or DFlash);
-anything else splits as before, and `NINFER_MERGE_CAPTURE_SPLIT=0` turns it off. Server, MTP3:
-20-token message TTFT ~158 -> ~104 ms, 44 / 50 tokens 215 / 244 -> 179 / 198 ms, follow-up turns
-prefill in ~105 ms; greedy replies, cache hits and shared-prefix reuse unchanged. Before the
+anything else splits as before. Measured when it was on by default (server, MTP3): 20-token message
+TTFT ~158 -> ~104 ms, 44 / 50 tokens 215 / 244 -> 179 / 198 ms, follow-up turns prefill in ~105 ms. Before the
 streaming GEMV, wherever the narrow route's scratch did not fit (the bench, the server), 9..32
 tokens ran the emulated small-T mma kernels: `ninfer_bench -p 32` 93 -> 139 tok/s. (A narrow
 cuBLAS call needs its scratch planned: a bench whose largest prompt is under 129 tokens plans none,

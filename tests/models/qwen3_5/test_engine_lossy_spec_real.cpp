@@ -13,10 +13,21 @@
 // Speculative decoding after a lossy long-prompt prefill (docs/maintainer/lossy-long-prefill.md):
 // the draft state and the decode positions must follow the compacted lineage, so greedy tokens with
 // MTP or DFlash2 must equal those of the same lossy prefill decoded without speculation.
+// On sm_70 the verify routes differ from one-column decode by width (verify attention and the
+// Gated DeltaNet recurrence; docs/maintainer/volta-port.md), so logits agree only to the noise
+// floor and a flat distribution can flip. There the comparison covers the model's own answer, up
+// to its end of turn, rather than 128 forced tokens that continue past it.
 // NINFER_LOSSY_SPEC_REAL selects the backend: dflash2 (default) or mtp.
 namespace {
 constexpr std::uint32_t kContext = 45056;
 constexpr std::uint32_t kOutputs = 128;
+#if defined(NINFER_SM70)
+constexpr bool kForcedWindow = false;
+// The fixture's answer runs about 60 tokens; fewer would make the comparison close to vacuous.
+constexpr std::size_t kMinAnswerTokens = 32;
+#else
+constexpr bool kForcedWindow = true;
+#endif
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -80,7 +91,7 @@ Run run_lossy(const char* artifact, const Spec* spec, const char* label) {
     request.execution.sampling.temperature    = 0.0F;
     request.execution.sampling.seed           = 0;
     request.execution.allow_prefix_reuse      = true;
-    request.stop.include_model_defaults       = false;
+    request.stop.include_model_defaults       = !kForcedWindow;
     request.tool_choice.constraints           = ninfer::ToolConstraintMode::Automatic;
 
     auto prompt                     = engine.prepare(input);
@@ -98,9 +109,16 @@ Run run_lossy(const char* artifact, const Spec* spec, const char* label) {
                 result.computed_prefill_tokens + result.reused_prompt_tokens < tokens &&
                 after.lossy_prefills_completed == before.lossy_prefills_completed + 1,
             where + "lossy accounting does not show a thinned prompt");
-    require(result.generated_token_ids.size() == kOutputs &&
-                result.finish_reason == ninfer::FinishReason::OutputLimit,
-            where + "did not generate the requested " + std::to_string(kOutputs) + " tokens");
+    if constexpr (kForcedWindow) {
+        require(result.generated_token_ids.size() == kOutputs &&
+                    result.finish_reason == ninfer::FinishReason::OutputLimit,
+                where + "did not generate the requested " + std::to_string(kOutputs) + " tokens");
+    } else {
+        require(result.generated_token_ids.size() >= kMinAnswerTokens &&
+                    result.finish_reason == ninfer::FinishReason::StopToken,
+                where + "did not answer in at least " + std::to_string(kMinAnswerTokens) +
+                    " tokens and stop at its end of turn");
+    }
     std::cout << label << ": prompt=" << tokens << " kept=" << result.lossy_prefill->kept_tokens
               << " uncached=" << result.lossy_prefill->uncached_tokens
               << " computed=" << result.computed_prefill_tokens << '\n';
@@ -129,6 +147,8 @@ int exercise(const char* artifact, Spec spec) {
                                   std::to_string(i) + " (" + std::to_string(b[i]) + " vs " +
                                   std::to_string(a[i]) + ")");
     }
+    require(a.size() == b.size(), std::string(name) + " ended after " + std::to_string(b.size()) +
+                                      " tokens, plain decode after " + std::to_string(a.size()));
     std::cout << "ok " << name << " matches plain decode over " << a.size()
               << " tokens, accepted=" << stats.accepted_tokens << "/" << stats.drafted_tokens
               << " rounds=" << stats.rounds << " fallback=" << stats.fallback_steps << '\n';
