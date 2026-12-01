@@ -2897,6 +2897,30 @@ void test_prefill_batch_admits_a_burst_into_a_full_state_pool() {
     }
 }
 
+void test_prefill_batch_starts_a_members_capture_after_its_begin() {
+    // A batch where one member stops at its capture point (merging the split declined) while
+    // another finishes its prompt. The capture can start only once the finished member's Begin is
+    // committed; starting it before (start_capture refuses) skipped it, and the shared prefix was
+    // never captured.
+    Rig rig({.chunk = 4096, .lanes = 3, .context_cache = true, .batch_tokens = 4096});
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 9; });
+    std::vector<Result> results;
+    results.push_back(rig.run(9, 200, 4));
+    require(rig.wait_held(), "the first prompt never started its prefill\n" + rig.dump());
+    results.push_back(rig.run_prompt(system_prompt_request(1), 4));
+    results.push_back(rig.run(2, 200, 4));
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    const PrefillTally tally = prefill_tally(rig);
+    require(tally.batched.contains(1) && tally.batched.contains(2),
+            "the capturing prompt and the short one did not share a step\n" + rig.dump());
+    const auto captured = rig.events_of(1, Event::Kind::Capture);
+    require(captured.size() == 1 && captured.front().position == kSystemTokens,
+            "the batched member's capture was skipped\n" + rig.dump());
+}
+
 void test_prefill_batch_keeps_to_its_token_budget() {
     // 500 tokens hold two 200-token prompts, never three.
     Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(20),
@@ -2985,6 +3009,8 @@ int main() {
         test_prefill_batch_waits_for_binds_that_take_several_cycles);
     run("prefill batch admits a burst into a full state pool",
         test_prefill_batch_admits_a_burst_into_a_full_state_pool);
+    run("prefill batch starts a member's capture after its Begin",
+        test_prefill_batch_starts_a_members_capture_after_its_begin);
     run("prefill batch keeps to its token budget", test_prefill_batch_keeps_to_its_token_budget);
     run("a long prompt joins a batch only for its last chunk",
         test_a_long_prompt_joins_a_batch_only_for_its_last_chunk);

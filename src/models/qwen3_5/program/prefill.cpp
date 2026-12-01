@@ -136,6 +136,7 @@ runtime::ExecutionTiming prefill_text_batch(std::span<PrefillBatchRequest> membe
                          .length          = member.length,
                          .finalize_at_end = member.finalize_at_end,
                          .kv_table_row    = member.kv_table_row,
+                         .backend_kv_table_row = member.backend_kv_table_row,
                          .host_token      = member.host_token,
                          .host_drafts     = member.host_drafts});
         cards.push_back(std::move(card));
@@ -1223,6 +1224,10 @@ PrefillBatchProgress ProgramImpl::advance_prefill_batch(std::span<const Sequence
                 .prefill_hidden  = prefill_hidden.slice(1, static_cast<std::int32_t>(member.offset),
                                                         static_cast<std::int32_t>(member.length)),
                 .kv_table_row    = text_kv_addresses->bound_row(sequence.kv->text),
+                .backend_kv_table_row =
+                    sequence.kv->backend
+                        ? static_cast<std::int32_t>(backend_kv_addresses->bound_row(*sequence.kv->backend))
+                        : -1,
                 .host_token      = &host.batch_tokens[row],
                 .host_drafts     = host.batch_drafts[row].data(),
             };

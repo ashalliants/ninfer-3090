@@ -246,6 +246,9 @@ public:
         std::uint32_t length         = 0;
         bool finalize_at_end         = false;
         std::int32_t kv_table_row    = 0;
+        // The member's MTP (backend) KV row, or -1 without one. The round's io_ holds one such row
+        // for every card, so the MTP prompt tail sets it before each member's turn.
+        std::int32_t backend_kv_table_row = -1;
         // Pinned host destinations, filled when the call has synchronized: the sampled token (a
         // finalizing member) and the card's MTP proposal extent of drafts (one with MTP).
         std::int32_t* host_token  = nullptr;

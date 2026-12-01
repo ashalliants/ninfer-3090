@@ -397,6 +397,13 @@ frees a slot by giving up a resident's capture reservation binds with that slot 
 (`try_admit_one`): returning first let the resident take the slot back in its next
 `prepare_capture`, every cycle, and a warm server admitted one prompt per prefill step.
 
+A member whose step stops at a capture point (merging declined: not the last capture group, or no
+free destination) is resolved before the batch's Begin is committed, and `start_capture` refuses
+beside an uncommitted transaction. So `resolve_prefill_progress` only marks its capture pending, and
+`run_prefill_batch` starts it after the commit. The members' MTP prompt tails share the round's one
+`io_.backend_kv_table_row`, so each member writes its own MTP KV row there before its tail, as its
+solo step does.
+
 ## Control vectors
 
 A GGUF `--graft` is a control vector (`frontend/control_vector.h` reads and checks it; the serving

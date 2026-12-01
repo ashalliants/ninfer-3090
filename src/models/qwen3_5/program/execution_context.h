@@ -206,6 +206,7 @@ struct PrefillBatchRequest {
     bool finalize_at_end = false;
     Tensor prefill_hidden;
     std::int32_t kv_table_row = 0;
+    std::int32_t backend_kv_table_row = -1; // the MTP KV row; -1 without one
     TokenId* host_token       = nullptr;
     TokenId* host_drafts      = nullptr;
 };

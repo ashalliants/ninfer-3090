@@ -2314,6 +2314,12 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
             if (member.finalize_at_end) { card.sample_prompt_end(xf.slice(1, length - 1, 1), base + length); }
             const bool mtp = card.mtp_enabled() && card.io_.mtp.has_value();
             if (mtp) {
+                // The MTP attention reads and writes the row in io_.backend_kv_table_row, which
+                // the round's cards share: set it to this member's own, as its solo step does.
+                if (member.backend_kv_table_row < 0) {
+                    throw std::logic_error("batched prefill member with MTP has no MTP KV row");
+                }
+                ops::set_i32_scalar(card.io_.backend_kv_table_row, member.backend_kv_table_row, s);
                 const qwen3_5::MtpAlignmentWindow window = qwen3_5::plan_mtp_alignment_window(
                     static_cast<std::uint32_t>(member.prompt_ids.size()), card.text_kv_base_,
                     member.length);

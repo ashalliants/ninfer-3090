@@ -909,6 +909,10 @@ public:
         if (transaction_ || !valid(sequence) || !lanes_[sequence.lane].capture_pending) {
             return false;
         }
+        // The real Program refuses beside an uncommitted transaction (pending_transaction_).
+        for (const Lane& other : lanes_) {
+            if (other.pending) { return false; }
+        }
         Transaction tx;
         tx.kind      = ContextOperationKind::Capture;
         tx.lane      = sequence.lane;

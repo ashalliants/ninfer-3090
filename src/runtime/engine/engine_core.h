@@ -1974,6 +1974,14 @@ private:
             if (progress.complete || progress.pending) {
                 throw std::logic_error("prefill capture offer overlaps prompt completion");
             }
+            if (batched) {
+                // The batch's Begin transaction is still pending, and start_capture refuses beside
+                // it: run_prefill_batch starts this capture once the Begin is committed.
+                request->model_state        = EngineRequestState::Prefill;
+                request->post_capture_state = EngineRequestState::Prefill;
+                request->capture_pending    = true;
+                return false;
+            }
             reserve_active_capture(request, EngineRequestState::Prefill);
             return false;
         }
@@ -2142,6 +2150,15 @@ private:
                 commit_pending(std::move(*batch.pending),
                                std::span<const std::uint32_t>(finished.data(), finished_count), false,
                                cancelled_at_unit_start);
+            }
+            // Members that stopped at a capture point (one merge_capture_split declined) start it
+            // now. The first opens the context transaction; the others stay pending and the
+            // worker starts them one at a time after it, as it does any deferred capture.
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const auto& request = requests[row];
+                if (request->capture_pending && context_owner_ != request) {
+                    reserve_active_capture(request, request->post_capture_state);
+                }
             }
             publish_runtime_stats();
         } else {
