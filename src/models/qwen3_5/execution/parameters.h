@@ -139,11 +139,18 @@ struct SelectorParameters {
     Tensor predecessor_codebook, successor_codebook;
 };
 
+struct DSpineParameters {
+    std::vector<Tensor> read, write;
+    Tensor gate, predecessor_gate, prev, gate_bias;
+    Tensor codebook, tg, tsv;
+};
+
 struct DraftParameters {
     LinearParameters feature_projection;
     Tensor context_norm, final_norm;
     std::vector<DraftBlockParameters> layers;
     std::optional<SelectorParameters> selector;
+    std::optional<DSpineParameters> dspine;
     LinearParameters output_head;
 };
 

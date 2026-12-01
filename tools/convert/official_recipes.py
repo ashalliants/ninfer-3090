@@ -348,7 +348,15 @@ def qwen4_exp_gguf(model, recipe, sources):
         )
 
 
+def dspine_head(model, recipe, sources):
+    """A draft head alone (``--only-component dflash2``, merged with tools.artifact.add_component
+    --replace): the draft projections in Q8, every bridge tensor BF16 as Tencent trained it."""
+
+    _optional(model, recipe)
+
+
 RECIPES = {
+    "dspine_head": dspine_head,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,

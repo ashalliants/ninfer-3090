@@ -49,8 +49,9 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 SlidingWindowAttentionPlan
 sliding_window_attention_resolve_plan(std::uint32_t window, std::int32_t tokens, std::int32_t batch,
-                                      SlidingWindowAttentionExecutionEnvelope envelope) {
-    if (window != 2048 && window != 4096) {
+                                      SlidingWindowAttentionExecutionEnvelope envelope,
+                                      bool causal_query_block) {
+    if (window != 2048 && window != 4096 && window != 8192) {
         throw std::invalid_argument("sliding_window_attention plan: unsupported window");
     }
     if (tokens < 1 || tokens > 16 || batch < 1 || batch > 8) {
@@ -93,6 +94,7 @@ sliding_window_attention_resolve_plan(std::uint32_t window, std::int32_t tokens,
         .split_capacity = direct ? 1 : std::min(split_limit, std::max(1, context_tiles)),
         .max_context    = static_cast<std::int32_t>(envelope.max_context),
         .window         = static_cast<std::int32_t>(window),
+        .causal_query_block = causal_query_block,
     };
 }
 
@@ -114,7 +116,7 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                                      Tensor& partial_m, Tensor& partial_l, Tensor& out,
                                      cudaStream_t stream) {
     const bool direct = plan.route == SlidingWindowAttentionRoute::Direct;
-    if ((plan.window != 2048 && plan.window != 4096) ||
+    if ((plan.window != 2048 && plan.window != 4096 && plan.window != 8192) ||
         context.capacity != static_cast<std::uint32_t>(plan.window) ||
         plan.key_block != 32 || plan.reduce_warps != (plan.window == 2048 ? 4 : 1) ||
         plan.split_capacity < 1 || plan.split_capacity > kSlidingWindowMaxSplits ||
@@ -127,9 +129,9 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
         if (plan.warps != Warps)
             throw std::invalid_argument("sliding_window_attention: inconsistent query layout");
         // Window determines visibility and ring addressing, not the MMA storage layout.
-        const auto partial = [&]<bool Direct>() {
+        const auto partial = [&]<bool Direct, bool Causal>() {
             const dim3 grid(kContextQueryKVHeads, Direct ? 1 : plan.split_capacity, q.ne[3]);
-            sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, Direct>
+            sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, Direct, Causal>
                 <<<grid, Warps * 32, SmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(query_k.data),
@@ -146,12 +148,17 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
             CUDA_CHECK(cudaGetLastError());
         };
         if (direct) {
-            partial.template operator()<true>();
+            if (plan.causal_query_block) {
+                partial.template operator()<true, true>();
+            } else {
+                partial.template operator()<true, false>();
+            }
             return;
         }
 
         const dim3 partial_grid(kContextQueryKVHeads, plan.split_capacity, q.ne[3]);
-        sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, false>
+        const auto launch_split = [&]<bool Causal>() {
+        sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, false, Causal>
             <<<partial_grid, Warps * 32, SmemBytes, stream>>>(
                 static_cast<const __nv_bfloat16*>(q.data),
                 static_cast<const __nv_bfloat16*>(query_k.data),
@@ -165,6 +172,12 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                 plan.split_capacity, scale, static_cast<float*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                 static_cast<__nv_bfloat16*>(out.data));
+        };
+        if (plan.causal_query_block) {
+            launch_split.template operator()<true>();
+        } else {
+            launch_split.template operator()<false>();
+        }
         CUDA_CHECK(cudaGetLastError());
 
         // Honour plan.reduce_warps rather than hardcoding one warp. The planner sets four for
