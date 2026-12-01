@@ -26,6 +26,12 @@ release_notes="docs/release-notes/RELEASE_NOTES_$release_version.md"
     "$repo_root/$release_notes" "$release_tag" >&2
   exit 1
 }
+# The notes are copied into the archive byte for byte, so refuse a CRLF file (see package-release.ps1).
+if [[ -n "$(tr -cd '\r' < "$repo_root/$release_notes" | head -c 1)" ]]; then
+  printf '%s has CRLF line endings: convert it to LF (sed -i %s %s) and commit it\n' \
+    "$release_notes" "'s/\\r\$//'" "$release_notes" >&2
+  exit 1
+fi
 
 # One packager, two cards: the RTX 3090 archive (sm_86, the default) and the Tesla V100 archive (sm_70).
 # A build holds one architecture, so each card has its own tree and its own archive.

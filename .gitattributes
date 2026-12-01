@@ -27,6 +27,10 @@
 # The community rows file is checked byte for byte (LF line ends) by its ctest; a CRLF checkout
 # from core.autocrlf would fail that check on every Windows clone.
 /bench/community/rows.json text eol=lf
+# Release notes are embedded byte for byte in every archive, so they must be LF on every checkout.
+# A notes file written by a Windows tool (Python text mode, Notepad) is CRLF in the working tree and
+# put CRLF notes into the Linux archives in v0.22.0. The packagers refuse CRLF notes as well.
+/docs/release-notes/*.md text eol=lf
 artifacts/grafts/*.bin filter=lfs diff=lfs merge=lfs -text
 # Golden GGML decoder fixtures are raw little-endian bytes; never convert line endings.
 /tests/fixtures/ggml/** binary
