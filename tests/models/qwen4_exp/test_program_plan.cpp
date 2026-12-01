@@ -194,8 +194,12 @@ int main() {
 
         // The carve a block takes: the Op's capacity over its three Linears (never empty).
         const ex::MoeParameters block = shared_expert(QType::GGML_IQ3_S, QType::GGML_Q8_0);
-        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 8) == 256,
-              "decode widths take no Linear scratch (the carve is 256 bytes)");
+        // Decode widths take no Q8_1 rows: only the sm_70 staged GGML route's room (its builds), else nothing.
+        const std::size_t staged =
+            std::max(ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 8),
+                     ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, kHidden, kShared, ops::LinearPolicy::AllowA8, 1, 8));
+        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 8) == std::max<std::size_t>(256, staged),
+              "decode widths take only the staged route's room (the carve is at least 256 bytes)");
         check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) ==
                   ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 1024),
               "the carve is the widest input's Q8_1 rows (gate/up), as the Op reports");

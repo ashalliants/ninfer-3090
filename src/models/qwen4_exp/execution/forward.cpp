@@ -6,6 +6,7 @@
 // projections are BF16 rows projected in FP32.
 
 #include "ops/linear/common/sm70_tensor_core.h"
+#include "ops/linear/ggml/ggml_dispatch.h"
 #include "models/qwen4_exp/execution/forward.h"
 
 #include "core/side_stream_delay.h"
@@ -492,9 +493,14 @@ std::size_t Forward::shared_expert_workspace_bytes(const TextConfig& c, std::int
     const auto aligned = [](std::size_t n) { return (n + 255) / 256 * 256; };
     const std::size_t t = static_cast<std::size_t>(columns);
     const std::size_t k = std::max(c.hidden_size, c.moe.shared_intermediate);
-    // The sm_70 tensor-core route's staging instead, when it is on (ops/linear/common/sm70_tensor_core.h).
-    return std::max(aligned(k * t) + aligned(k / 32 * t * sizeof(float)),
-                    ops::detail::sm70_tensor_core_workspace_bound(static_cast<int>(k), columns));
+    // The sm_70 tensor-core route's staging instead, when it is on (ops/linear/common/sm70_tensor_core.h), and at
+    // decode widths the sm_70 staged GGML route's (its input cast once, plus the arena's alignment slack; zero
+    // elsewhere). Q8_0 stands for every format that route takes; the affine Q4_K and Q5_K take none.
+    return std::max({aligned(k * t) + aligned(k / 32 * t * sizeof(float)),
+                     ops::detail::sm70_tensor_core_workspace_bound(static_cast<int>(k), columns),
+                     ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(c.hidden_size), columns),
+                     ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(c.moe.shared_intermediate),
+                                                            columns)});
 }
 
 std::size_t Forward::tensor_core_workspace_bytes(const TextConfig& c, std::int32_t columns) {

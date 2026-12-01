@@ -276,10 +276,13 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
     return failures;
 }
 
-// One long segment (a 4-megapixel image's 16K patches), through the BF16 kernel (cu_seqlens form)
-// and the workspace form (on sm_70 the FP16 flash route, whose P x V sums in FP16), both checked
-// against an FP64 oracle on a sample of query rows: a full oracle would take minutes on the CPU.
-int run_long_segment_sampled(int tokens, std::uint32_t seed) {
+// Long segments (a 4-megapixel image's 16K patches), through the BF16 kernel (cu_seqlens form) and
+// the workspace form (on sm_70 the FP16 flash route, whose P x V sums in FP16), both checked against
+// an FP64 oracle on a sample of query rows: a full oracle would take minutes on the CPU. `segments`
+// equal segments split the tokens. On sm_70 a segment this long chunks its query rows (the
+// stream-K partials of a whole segment exceed the staging budget), so the sample spans chunks.
+int run_long_segment_sampled(int tokens, std::uint32_t seed, int segments = 1) {
+    const int length = tokens / segments;
     const std::size_t token_plane = static_cast<std::size_t>(kHeads) * kDim;
     const std::size_t value_count = static_cast<std::size_t>(tokens) * token_plane;
     std::vector<float> q(value_count), k(value_count), v(value_count);
@@ -299,7 +302,8 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed) {
     for (std::size_t r = 0; r < rows.size(); ++r) {
         for (int head = 0; head < kHeads; ++head) {
             double most = -std::numeric_limits<double>::infinity();
-            for (int key = 0; key < tokens; ++key) {
+            const int first_key = rows[r] / length * length;
+            for (int key = first_key; key < first_key + length; ++key) {
                 double dot = 0.0;
                 for (int d = 0; d < kDim; ++d) {
                     dot += static_cast<double>(q[index_of(rows[r], head, d)]) *
@@ -310,7 +314,7 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed) {
             }
             double sum = 0.0;
             std::vector<double> acc(kDim, 0.0);
-            for (int key = 0; key < tokens; ++key) {
+            for (int key = first_key; key < first_key + length; ++key) {
                 const double p = std::exp(logits[static_cast<std::size_t>(key)] - most);
                 sum += p;
                 for (int d = 0; d < kDim; ++d) acc[d] += p * v[index_of(key, head, d)];
@@ -327,11 +331,13 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed) {
     const Tensor q_tensor(d_q.p, DType::BF16, {kDim, kHeads, tokens});
     const Tensor k_tensor(d_k.p, DType::BF16, {kDim, kHeads, tokens});
     const Tensor v_tensor(d_v.p, DType::BF16, {kDim, kHeads, tokens});
-    const std::vector<int> cu_seqlens{0, tokens};
+    std::vector<int> cu_seqlens;
+    for (int segment = 0; segment <= segments; ++segment) { cu_seqlens.push_back(segment * length); }
     DeviceBuffer d_cu = to_device_i32(cu_seqlens);
-    const Tensor cu_tensor(d_cu.p, DType::I32, {2});
+    const Tensor cu_tensor(d_cu.p, DType::I32, {segments + 1});
     const std::size_t workspace_bytes = std::max(
-        ops::packed_softmax_attention_workspace_capacity_bytes(kGeometry, tokens, tokens, 1, 1),
+        ops::packed_softmax_attention_workspace_capacity_bytes(kGeometry, tokens, tokens, segments,
+                                                               segments),
         ops::packed_softmax_attention_uniform_workspace_capacity_bytes(kGeometry, tokens));
     DeviceArena workspace(std::max<std::size_t>(256, workspace_bytes));
 
@@ -340,7 +346,7 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed) {
         GuardedDeviceBuffer d_out(value_count * sizeof(std::uint16_t));
         Tensor out_tensor(d_out.data(), DType::BF16, {kDim, kHeads, tokens});
         if (uniform) {
-            ops::packed_softmax_attention(q_tensor, k_tensor, v_tensor, kGeometry, kScale, tokens,
+            ops::packed_softmax_attention(q_tensor, k_tensor, v_tensor, kGeometry, kScale, length,
                                           workspace, out_tensor, nullptr);
         } else {
             ops::packed_softmax_attention(q_tensor, k_tensor, v_tensor, kGeometry, kScale,
@@ -354,7 +360,8 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed) {
                         token_plane, sampled.begin() + static_cast<std::ptrdiff_t>(r * token_plane));
         }
         const std::string label = "packed_softmax_attention T=" + std::to_string(tokens) +
-                                  " S=1 sampled rows " + (uniform ? "uniform-arena" : "cu-arena");
+                                  " S=" + std::to_string(segments) + " sampled rows " +
+                                  (uniform ? "uniform-arena" : "cu-arena");
         failures += verify_reduction(label.c_str(), sampled, reference,
                                      kPackedAttentionBf16Criterion);
         failures += d_out.verify_guards((label + " output guards").c_str());
@@ -418,6 +425,14 @@ int run_softmax_attention_plain_and_packed_tests() {
     }
 
     failures += run_long_segment_sampled(16384, 106u);
+    failures += run_long_segment_sampled(2 * 12288, 108u, 2);
+    // The largest Vision item (16,384 merged tokens, 65,536 patches in one segment) stays within a
+    // bounded staging: whole-segment stream-K partials would take 1.4 GiB for one head on sm_70.
+    if (ops::packed_softmax_attention_uniform_workspace_capacity_bytes(kGeometry, 65536) >
+        (std::size_t{160} << 20)) {
+        std::cerr << "packed_softmax_attention: the 65,536-token workspace exceeds 160 MiB\n";
+        ++failures;
+    }
 
     if (failures != 0) {
         std::cerr << "packed_softmax_attention failures=" << failures << '\n';

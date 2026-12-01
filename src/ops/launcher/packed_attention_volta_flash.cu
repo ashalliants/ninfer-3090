@@ -24,7 +24,12 @@
 //     for 6% more time than no split at 16K;
 //   * segments are the kernel's sequence dimension (ne03) and K/V heads equal Q heads (ncols2 = 1,
 //     which needs no mask: the last key tile of a segment is bounds-checked);
-//   * heads go through in passes sized so the staging stays within kPassBudgetBytes.
+//   * heads go through in passes sized so the staging stays within kPassBudgetBytes. The stream-K
+//     partials grow with T x L (splits with L, output tiles with T), so a single long segment (a
+//     16K-token image is 65,536 patches) would need 1.4 GiB of them for even one head. When a
+//     one-head pass still exceeds the budget, it runs one segment at a time, its query rows in
+//     chunks of whole output tiles whose partials fit kChunkMetaBudgetBytes: every query row reads
+//     all of its segment's keys, so the result is unchanged.
 
 #include "fattn-mma-f16.cuh" // vendored; must precede ninfer headers (defines WARP_SIZE)
 
@@ -48,6 +53,10 @@ constexpr int kKeyTile    = 64; // the config's nbatch_fa at D = 80, 64 columns 
 // Keys one CTA sums at most, as whole key tiles (see the header comment).
 constexpr int kSplitKeys  = 1024;
 constexpr std::size_t kPassBudgetBytes = std::size_t{64} << 20;
+// The stream-K partials of one chunk of query rows (chunk_rows). 32 MiB is 23 output tiles of a
+// 65,536-key segment (1,472 CTAs a launch, enough to fill the card) and keeps the largest Vision
+// item's whole workspace within its 827 MiB bound (ninfer_qwen3_5_vision_workspace_test).
+constexpr std::size_t kChunkMetaBudgetBytes = std::size_t{32} << 20;
 
 std::size_t aligned(std::size_t n) { return (n + 255) / 256 * 256; }
 
@@ -84,6 +93,34 @@ int heads_per_pass(std::int32_t tokens, std::int32_t length) {
     int heads = kHeads;
     while (heads > 1 && pass_bytes(tokens, length, heads) > kPassBudgetBytes) heads /= 2;
     return heads;
+}
+
+// The stream-K partials of one output tile of one head when a segment of `length` keys splits.
+std::size_t tile_meta_bytes(std::int32_t length) {
+    return static_cast<std::size_t>(splits_for(length)) * kNcols1 * (2 + kPaddedDim / 2) *
+           sizeof(float2);
+}
+
+// FP32 Q and output, FP16 K and V for `heads` heads of `tokens` tokens, and the overflow flag.
+std::size_t staging_bytes(std::int32_t tokens, int heads) {
+    const std::size_t elements = static_cast<std::size_t>(tokens) * heads * kPaddedDim;
+    return 2 * aligned(elements * sizeof(float)) + 2 * aligned(elements * sizeof(half)) +
+           aligned(sizeof(int));
+}
+
+// A call whose one-head pass still exceeds the budget (only a split segment's partials can) runs
+// one segment at a time in chunks of `rows` query rows, whole output tiles whose partials fit
+// kChunkMetaBudgetBytes (at least one tile). Otherwise `rows` is 0 and each pass is one launch over
+// all segments.
+std::int32_t chunk_rows(std::int32_t tokens, std::int32_t length) {
+    if (splits_for(length) == 1 ||
+        pass_bytes(tokens, length, heads_per_pass(tokens, length)) <= kPassBudgetBytes) {
+        return 0;
+    }
+    const std::size_t tiles =
+        std::max<std::size_t>(1, kChunkMetaBudgetBytes / tile_meta_bytes(length));
+    return static_cast<std::int32_t>(
+        std::min<std::size_t>(static_cast<std::size_t>(length), tiles * kNcols1));
 }
 
 struct FlashConfig {
@@ -178,12 +215,15 @@ std::int64_t token_stride(const Tensor& t) {
 } // namespace
 
 std::size_t packed_attention_volta_workspace_bytes(std::int32_t max_tokens) {
-    // pass_bytes grows with T and with L (more splits, more partials); a call that fits 16 heads
-    // takes at most what T = L = max_tokens does, and one that halves its heads stays within the
-    // budget unless a single head is past it, which again peaks at T = L = max_tokens.
-    const int heads         = heads_per_pass(max_tokens, max_tokens);
-    const std::size_t bytes = pass_bytes(max_tokens, max_tokens, heads);
-    return heads == kHeads ? bytes : std::max(bytes, kPassBudgetBytes);
+    // pass_bytes grows with T and with L (more splits, more partials). A call that fits 16 heads
+    // takes at most what T = L = max_tokens does. Any other call runs passes within the budget, or
+    // one-head passes whose staging is at most staging_bytes(max_tokens, 1) plus a chunk's
+    // partials, which stay within kChunkMetaBudgetBytes.
+    const int heads = heads_per_pass(max_tokens, max_tokens);
+    if (heads == kHeads && chunk_rows(max_tokens, max_tokens) == 0) {
+        return pass_bytes(max_tokens, max_tokens, heads);
+    }
+    return std::max(kPassBudgetBytes, staging_bytes(max_tokens, 1) + aligned(kChunkMetaBudgetBytes));
 }
 
 void packed_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -193,6 +233,7 @@ void packed_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
     const std::int32_t segments = tokens / segment_length;
     const int heads             = heads_per_pass(tokens, segment_length);
     const int splits            = splits_for(segment_length);
+    const std::int32_t rows     = chunk_rows(tokens, segment_length);
     const std::size_t elements  = static_cast<std::size_t>(tokens) * heads * kPaddedDim;
     auto* base                  = static_cast<unsigned char*>(workspace);
     auto* q_f32                 = reinterpret_cast<float*>(base);
@@ -204,10 +245,12 @@ void packed_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
     auto* v_f16 = reinterpret_cast<half*>(base);
     base += aligned(elements * sizeof(half));
     auto* meta = splits > 1 ? reinterpret_cast<float2*>(base) : nullptr;
-    base += aligned(splits > 1 ? static_cast<std::size_t>(splits) *
-                                     output_tiles(tokens, segment_length) * heads * kNcols1 *
-                                     (2 + kPaddedDim / 2) * sizeof(float2)
-                               : 0);
+    base += aligned(splits == 1 ? 0
+                    : rows == 0
+                        ? static_cast<std::size_t>(output_tiles(tokens, segment_length)) * heads *
+                              tile_meta_bytes(segment_length)
+                        : static_cast<std::size_t>((rows + kNcols1 - 1) / kNcols1) * heads *
+                              tile_meta_bytes(segment_length));
     auto* overflow = reinterpret_cast<int*>(base);
     CUDA_CHECK(cudaMemsetAsync(overflow, 0, sizeof(int), stream));
 
@@ -215,16 +258,48 @@ void packed_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
     if (c.nbatch_fa != kKeyTile) {
         throw std::logic_error("packed attention volta flash: unexpected key tile");
     }
-    const int tiles_per_segment = (segment_length + kNcols1 - 1) / kNcols1;
-    const int ntiles_dst        = tiles_per_segment * heads * segments;
-    const int nblocks           = ntiles_dst * splits;
     const std::int32_t nb01 = heads * kPaddedDim * static_cast<std::int32_t>(sizeof(float));
     const std::int32_t nb02 = kPaddedDim * static_cast<std::int32_t>(sizeof(float));
-    const std::int32_t nb03 = segment_length * nb01;
     const std::int32_t nb11 = heads * kPaddedDim * static_cast<std::int32_t>(sizeof(half));
     const std::int32_t nb12 = kPaddedDim * static_cast<std::int32_t>(sizeof(half));
     const std::int64_t nb13 = static_cast<std::int64_t>(segment_length) * nb11;
-    const uint3 ne01        = init_fastdiv_values(segment_length);
+    const std::size_t row_elements = static_cast<std::size_t>(heads) * kPaddedDim;
+
+    // `count` sequences of `query_rows` query rows each, from staged row `first`, against the
+    // `segment_length` keys of their segments (from staged row `key_first`).
+    const auto attend = [&](std::int64_t first, std::int64_t key_first, std::int32_t query_rows,
+                            std::int32_t count) {
+        const int tiles      = (query_rows + kNcols1 - 1) / kNcols1;
+        const int ntiles_dst = tiles * heads * count;
+        const int nblocks    = ntiles_dst * splits;
+        const std::int32_t nb03 = query_rows * nb01;
+        const auto rows_at = static_cast<std::size_t>(first) * row_elements;
+        const auto keys_at = static_cast<std::size_t>(key_first) * row_elements;
+        flash_attn_ext_f16<kPaddedDim, kPaddedDim, kNcols1, kNcols2, false, false>
+            <<<nblocks, dim3(WARP_SIZE, c.nthreads / WARP_SIZE, 1), c.shared, stream>>>(
+                reinterpret_cast<const char*>(q_f32 + rows_at),
+                reinterpret_cast<const char*>(k_f16 + keys_at),
+                reinterpret_cast<const char*>(v_f16 + keys_at), nullptr, nullptr, nullptr,
+                dst + rows_at, meta,
+                /*scale=*/1.0f, 0.0f, 1.0f, 1.0f, /*n_head_log2=*/16u,
+                /*logit_softcap: the FP32 KQ scale*/ scale,
+                kPaddedDim, init_fastdiv_values(query_rows), heads, count, nb01, nb02, nb03,
+                kPaddedDim, segment_length, heads, count, nb11, nb12, nb13,
+                nb11, nb12, nb13,
+                0, 0, 0,
+                0, 0, 0);
+        CUDA_CHECK(cudaGetLastError());
+        if (splits > 1) {
+            const uint3 fd0 = init_fastdiv_values(tiles * heads);
+            const uint3 fd1 = init_fastdiv_values(tiles);
+            const uint3 fd2 = init_fastdiv_values(tiles);
+            flash_attn_stream_k_fixup_uniform<kPaddedDim, kNcols1, kNcols2>
+                <<<dim3(static_cast<unsigned>(ntiles_dst), kNcols1, kNcols2), dim3(kPaddedDim, 1, 1),
+                   0, stream>>>(dst + rows_at, meta, query_rows, heads, heads, nblocks, 1, splits,
+                                fd0, fd1, fd2);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
 
     constexpr int kThreads = 256;
     for (int head_begin = 0; head_begin < kHeads; head_begin += heads) {
@@ -236,27 +311,15 @@ void packed_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
                                  token_stride(k), token_stride(v), head_begin, heads, tokens,
                                  q_f32, k_f16, v_f16, overflow);
         CUDA_CHECK(cudaGetLastError());
-        flash_attn_ext_f16<kPaddedDim, kPaddedDim, kNcols1, kNcols2, false, false>
-            <<<nblocks, dim3(WARP_SIZE, c.nthreads / WARP_SIZE, 1), c.shared, stream>>>(
-                reinterpret_cast<const char*>(q_f32), reinterpret_cast<const char*>(k_f16),
-                reinterpret_cast<const char*>(v_f16), nullptr, nullptr, nullptr, dst, meta,
-                /*scale=*/1.0f, 0.0f, 1.0f, 1.0f, /*n_head_log2=*/16u,
-                /*logit_softcap: the FP32 KQ scale*/ scale,
-                kPaddedDim, ne01, heads, segments, nb01, nb02, nb03,
-                kPaddedDim, segment_length, heads, segments, nb11, nb12, nb13,
-                nb11, nb12, nb13,
-                0, 0, 0,
-                0, 0, 0);
-        CUDA_CHECK(cudaGetLastError());
-        if (splits > 1) {
-            const uint3 fd0 = init_fastdiv_values(tiles_per_segment * heads);
-            const uint3 fd1 = init_fastdiv_values(tiles_per_segment);
-            const uint3 fd2 = init_fastdiv_values(tiles_per_segment);
-            flash_attn_stream_k_fixup_uniform<kPaddedDim, kNcols1, kNcols2>
-                <<<dim3(static_cast<unsigned>(ntiles_dst), kNcols1, kNcols2), dim3(kPaddedDim, 1, 1),
-                   0, stream>>>(dst, meta, segment_length, heads, heads, nblocks, 1, splits, fd0,
-                                fd1, fd2);
-            CUDA_CHECK(cudaGetLastError());
+        if (rows == 0) {
+            attend(0, 0, segment_length, segments);
+        } else {
+            for (std::int32_t segment = 0; segment < segments; ++segment) {
+                const std::int64_t keys = static_cast<std::int64_t>(segment) * segment_length;
+                for (std::int32_t row = 0; row < segment_length; row += rows) {
+                    attend(keys + row, keys, std::min(rows, segment_length - row), 1);
+                }
+            }
         }
         const std::int64_t written = static_cast<std::int64_t>(tokens) * heads * kHeadDim;
         unstage_kernel<<<static_cast<unsigned>((written + kThreads - 1) / kThreads), kThreads, 0,

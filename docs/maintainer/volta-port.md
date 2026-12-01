@@ -1013,7 +1013,12 @@ patch count. On sm_70 the equal-length form of `packed_softmax_attention` with a
   (it is always launched and returns at once unless the flag is set);
 - the staging (FP32 Q and output, FP16 K and V, the split partials) goes through heads in passes of
   at most 64 MiB and comes from the QKV projection's scratch, which the vision workspace plan sizes
-  for it.
+  for it. The split partials grow with T x L, so a long single segment would need far more for even
+  one head (1.4 GiB at 65,536 patches, the largest Vision item, which took the whole Vision
+  workspace to 2.2 GB): such a one-head pass runs one segment at a time in chunks of query rows,
+  whole output tiles whose partials fit 32 MiB. Each query row still reads all its segment's keys,
+  so the output is unchanged; the 65,536-patch staging is ~95 MB and the Vision workspace stays
+  within its 827 MiB single-item bound.
 
 `ninfer_packed_softmax_attention_bench`, one segment (BF16 kernel -> FP16 flash): 1,024 patches
 1.55 -> 0.36 ms, 4,096 patches 19.5 -> 4.3 ms, 16,384 patches 283 -> 58 ms. Prompt time of an image
