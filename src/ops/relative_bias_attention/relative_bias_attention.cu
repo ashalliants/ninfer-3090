@@ -453,6 +453,13 @@ __device__ __forceinline__ int tile_column(const int* page_cols, int base_in_pag
     return page_cols[(base_in_page + j) >> kPagedKVPageShift] + ((base_in_page + j) & kPagedKVPageMask);
 }
 
+// The split grid's keys for batched columns with a host key_bound: the bound, but never at or under kSplitMinKeys (the
+// route stays the split one, with its short-column blocks, as without a bound). Extra depth only adds idle blocks.
+inline std::int64_t bound_column_keys(std::int64_t keys, const ColumnSequences* columns) {
+    if (columns == nullptr || columns->key_bound <= 0) { return keys; }
+    return std::min(keys, std::max(columns->key_bound, kSplitMinKeys + 1));
+}
+
 // Whether column `pos` splits its keys: exactly when its one-column call would (it sees more than kSplitMinKeys).
 __device__ __forceinline__ bool column_splits(const AttentionArgs& a, std::int64_t pos) {
     std::int64_t seen = pos + 1 < a.capacity ? pos + 1 : a.capacity;
@@ -1773,6 +1780,7 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
                 "columns need positions and slots, at most kSplitMaxColumns columns, pre-appended rings and no tiled route");
         // Both rings move by slot_stride: the key loads and the value loads stay aligned (a pool does not move).
         require(paged || columns->slot_stride % 16 == 0, op, "columns->slot_stride must be a multiple of 16 bytes (vector key and value loads)");
+        require(columns->key_bound >= 0, op, "columns->key_bound must be >= 0");
         a.col_pos = columns->positions, a.col_slot = columns->slots, a.slot_stride = paged ? 0 : columns->slot_stride;
     }
     if (k_cache.dtype == DType::U8 || v_cache.dtype == DType::U8) {
@@ -1798,6 +1806,7 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
         a.k_row = static_cast<int>(k_cache.ne[0]), a.v_row = static_cast<int>(v_cache.ne[0]), a.kv_heads = s.kv_heads;
         std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(span, s.window) : span;
         if (start_offset == nullptr && columns == nullptr) { keys = std::min<std::int64_t>(keys, start + cols); }
+        keys = bound_column_keys(keys, columns);
         const int splits = static_cast<int>((keys + kSplitKeys - 1) / kSplitKeys);
         const bool bf16 = out.dtype == DType::BF16;
         if (split_workspace != nullptr && cols <= kSplitMaxColumns && keys > kSplitMinKeys) {
@@ -1883,6 +1892,7 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
     // table's span, paged).
     std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(span, s.window) : span;
     if (start_offset == nullptr && columns == nullptr) { keys = std::min<std::int64_t>(keys, start + cols); }
+    keys = bound_column_keys(keys, columns);
     const int splits = static_cast<int>((keys + kSplitKeys - 1) / kSplitKeys);
     const bool bf16 = out.dtype == DType::BF16, batched = columns != nullptr;
     const auto attend = [&]<bool Split>(dim3 g) {

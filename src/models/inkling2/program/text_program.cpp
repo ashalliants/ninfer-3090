@@ -381,8 +381,10 @@ TextProgram::~TextProgram() {
     for (cudaGraphExec_t graph : decode_graph_) {
         if (graph != nullptr) { cudaGraphExecDestroy(graph); }
     }
-    for (cudaGraphExec_t graph : batch_graph_) {
-        if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+    for (auto& row : batch_graph_) {
+        for (cudaGraphExec_t graph : row) {
+            if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+        }
     }
 }
 
@@ -392,9 +394,11 @@ void TextProgram::set_adapters(AdapterSelection adapters) {
         if (graph != nullptr) { cudaGraphExecDestroy(graph); }
         graph = nullptr;
     }
-    for (cudaGraphExec_t& graph : batch_graph_) {
-        if (graph != nullptr) { cudaGraphExecDestroy(graph); }
-        graph = nullptr;
+    for (auto& row : batch_graph_) {
+        for (cudaGraphExec_t& graph : row) {
+            if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+            graph = nullptr;
+        }
     }
     adapters_ = adapters;
 }
@@ -1078,7 +1082,7 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
         if (columns_ != nullptr && cols > group) {
             for (std::int32_t g0 = 0; g0 < cols; g0 += group) {
                 const std::int32_t n = std::min(group, cols - g0);
-                const ops::ColumnSequences sub{columns_->positions + g0, columns_->slots + g0, columns_->slot_stride};
+                const ops::ColumnSequences sub{columns_->positions + g0, columns_->slots + g0, columns_->slot_stride, columns_->key_bound};
                 const Tensor qg = q_t.slice(1, g0, n), rg = r_t.slice(1, g0, n), sg = sink.slice(1, g0, n), gg = gate.slice(1, g0, n);
                 Tensor og = gated.slice(1, g0, n);
                 ops::relative_bias_sink_attention(shape, qg, rg, sg, nullptr, nullptr, rel_bias, st.k_cache, st.v_cache, start, start_offset_, &gg, og,
@@ -1501,20 +1505,26 @@ Tensor TextProgram::forward_batch(std::span<const std::int32_t> slots, std::span
         batch_columns_.slots       = reinterpret_cast<const std::int32_t*>(step + offsetof(Step, slots));
         batch_columns_.slot_stride = slot_stride_;
     }
+    // The step's key bucket: the smallest that holds every column's keys (its position + 1).
+    std::int64_t most_keys = 0;
+    for (std::int32_t i = 0; i < cols; ++i) { most_keys = std::max(most_keys, host.positions[i] + 1); }
+    std::int32_t bucket = 0;
+    while (bucket < kBatchKeyBuckets - 1 && (kBatchKeyBucketMin << bucket) < most_keys) { ++bucket; }
+    batch_columns_.key_bound = bucket < kBatchKeyBuckets - 1 ? kBatchKeyBucketMin << bucket : 0;
     // From pageable memory: the copy is staged before the call returns.
     if (cudaMemcpyAsync(batch_step_.p, &host, sizeof host, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
         throw std::runtime_error("inkling2: batch step upload failed");
     }
     Tensor logits;
     if (limits_.decode_graph && stream_ != nullptr) {
-        cudaGraphExec_t& exec = batch_graph_[cols - 1];
+        cudaGraphExec_t& exec = batch_graph_[cols - 1][bucket];
         if (exec == nullptr) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                 throw std::runtime_error("inkling2: cannot capture the batched decode graph");
             }
             cudaGraph_t graph = nullptr;
             try {
-                batch_logits_[cols - 1] = run_batch(cols);
+                batch_logits_[cols - 1][bucket] = run_batch(cols);
             } catch (...) {
                 if (cudaStreamEndCapture(stream_, &graph) == cudaSuccess && graph != nullptr) { cudaGraphDestroy(graph); }
                 throw;
@@ -1531,7 +1541,7 @@ Tensor TextProgram::forward_batch(std::span<const std::int32_t> slots, std::span
             }
         }
         if (cudaGraphLaunch(exec, stream_) != cudaSuccess) { throw std::runtime_error("inkling2: batched decode graph launch failed"); }
-        logits = batch_logits_[cols - 1];
+        logits = batch_logits_[cols - 1][bucket];
     } else {
         logits = run_batch(cols);
     }

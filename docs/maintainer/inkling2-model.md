@@ -2180,5 +2180,10 @@ Measured on the V100 (32 GB, sm_70, Q8 artifact, 200 W, 2026-11-30; no thermal t
   the 16 share 287,104, and keeps the widest prefill chunk (the rings had to fall to 256 to fit). The multi-turn
   replay's outputs differ from the rings' only on the conversations whose prompts are longer than 256 tokens, which
   prefill in other chunks there.
+- The batched decode's split attention sizes its grid by the step's longest column, rounded up to a power of two
+  from 1,024 (`ColumnSequences::key_bound`; one decode graph per batch width and bucket), not by the pool's
+  `--max-context` span. Without that, 16 short requests under `--max-context 131072` decoded at 241.4 tok/s
+  (empty split blocks for 131,072 keys every round); with it 258.0-258.2, the same as at 8,192 (A B B A, same
+  outputs). The rings gain the same way, by less at 8,192 (257.3-257.6 to 258.1-258.5).
 - No preemption in these runs (`/metrics` `preemptions_total` 0); the Engine test's pressure case covers it.
 - RTX 3090: NOT RUN.

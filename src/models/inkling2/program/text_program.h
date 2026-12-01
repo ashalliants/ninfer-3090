@@ -135,6 +135,11 @@ inline constexpr std::int32_t kLocalAttentionSlice = 256;
 // The most slots forward_batch() takes at once. Every column of a decode forward keeps its one-column bits: the
 // attention runs in groups of ops::kSplitMaxColumns columns, and the projections stay below kTensorCoreMinColumns.
 inline constexpr std::int32_t kMaxBatchColumns = 16;
+// forward_batch()'s attention split grid covers the most keys any column of the step sees, rounded up to a bucket:
+// kBatchKeyBuckets - 1 powers of two from kBatchKeyBucketMin, then the whole span. One decode graph per (columns,
+// bucket), so a round of short requests does not launch the blocks of a full-context grid.
+inline constexpr std::int32_t kBatchKeyBuckets    = 9;
+inline constexpr std::int64_t kBatchKeyBucketMin  = 1024;
 // The most drafts one DSpark round verifies (the drafter's block of 8 less its anchor); prompt lookup proposes as many.
 inline constexpr std::int32_t kMaxRoundDrafts = 7;
 
@@ -358,8 +363,8 @@ private:
     DeviceBuffer batch_step_;
     ops::ColumnSequences batch_columns_;
     const ops::ColumnSequences* columns_ = nullptr;
-    cudaGraphExec_t batch_graph_[kMaxBatchColumns] = {};
-    Tensor batch_logits_[kMaxBatchColumns];
+    cudaGraphExec_t batch_graph_[kMaxBatchColumns][kBatchKeyBuckets] = {};
+    Tensor batch_logits_[kMaxBatchColumns][kBatchKeyBuckets];
     AdapterSelection adapters_;
 };
 

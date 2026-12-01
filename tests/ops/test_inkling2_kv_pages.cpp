@@ -11,7 +11,8 @@
 //   - the wide prefill routes (T 33 and 100 from a nonzero start): FP16 flash (d_rel 16) and tiled (d_rel 32), low-bit
 //     flash;
 //   - batched ColumnSequences (columns on both sides of the split threshold, slots out of order), FP16 and low-bit:
-//     paged equals ring, and each column equals its own one-column call (low-bit batched columns are new);
+//     paged equals ring, and each column equals its own one-column call (low-bit batched columns are new); a host
+//     key_bound (a shorter split grid) changes no bits;
 //   - the host refusals (FP32 pool, sliding window, no table, k_new).
 // The page tables are shuffled permutations of the pool's pages, so no sequence's pages are contiguous or in order.
 
@@ -299,6 +300,22 @@ struct Fixture {
                     attend(true, 0, 0, cols, 0, false, split, false, 16, gated, &pool_cs, out_paged);
                     sync(f.name + " " + what);
                     same(out_ring.p, out_paged.p, bytes, f.name + " " + what);
+                    // A host key_bound (the most keys a column sees) shortens the split grid; the bits stay the same, paged
+                    // and ring.
+                    if (split) {
+                        const std::int64_t bound = *std::max_element(b.positions.begin(), b.positions.end()) + 1;
+                        ops::ColumnSequences ring_bound = ring_cs, pool_bound = pool_cs;
+                        ring_bound.key_bound = pool_bound.key_bound = bound;
+                        ninfer::DeviceBuffer bounded(out_paged.bytes);
+                        bounded.fill(0x3c);
+                        attend(true, 0, 0, cols, 0, false, split, false, 16, gated, &pool_bound, bounded);
+                        sync(f.name + " " + what + " key_bound");
+                        same(out_paged.p, bounded.p, bytes, f.name + " " + what + ", key_bound " + std::to_string(bound) + " (paged)");
+                        bounded.fill(0xc3);
+                        attend(false, 0, 0, cols, 0, false, split, false, 16, gated, &ring_bound, bounded);
+                        sync(f.name + " " + what + " key_bound ring");
+                        same(out_ring.p, bounded.p, bytes, f.name + " " + what + ", key_bound " + std::to_string(bound) + " (ring)");
+                    }
                     // Each column's one-column call (paged): the same bits.
                     for (int i = 0; i < cols; ++i) {
                         ninfer::DeviceBuffer one(std::size_t(kQw) * (gated ? 2 : 4));
