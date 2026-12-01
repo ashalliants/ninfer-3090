@@ -1,7 +1,9 @@
 # DSpine draft head (Qwen3.8-27B): port status and hand-off
 
-Status as of 2026-12-01: **works end to end, not yet faster than DFlash2.** This is a draft PR so
-the work survives; read "Findings" and "What to do next" before touching anything.
+Status as of 2026-12-01: **works end to end, measured, and not faster than DFlash2 on a 3090**
+(ties at K=7, loses at wider blocks; see "Findings"). This is a draft PR so the work survives;
+read "Findings" and "What to do next" before touching anything. Default recommendation: close it
+unless you have a card or workload where verify is cheaper than the draft.
 
 ## What this is
 
@@ -120,8 +122,25 @@ acceptance and tokens per round). Everything takes the GPU lock (`CLAUDE.md`).
 - A DSpine round costs ~39 ms at K=15 against ~29 ms for DFlash2 K=7. At K=7 the head itself is only
   ~1 ms slower, so the bridge kernels are not the problem; the extra ~10 ms looks like the target
   verifying 16 columns instead of 8. **This is inferred from round times, not profiled.**
-- Not measured: code-only prompts, agent traces, n-gram copying on (production default at C1, and
-  it already captures repetition), concurrency > 1, temperature > 0, long context.
+### Code-only prompts with `--ngram-draft-tokens 15` (production C1 setting), 12 prompts, 384 tokens, 2 reps interleaved
+
+| head | K | tokens/round | decode tok/s (rep 0 / rep 1) |
+|---|---|---|---|
+| DFlash2 | 7 | 5.18 | 176.9 / 174.1 |
+| DSpine | 7 | 5.39 | 175.7 / 173.9 |
+| DSpine | 11 | 6.22 | 164.6 / 164.9 |
+| DSpine | 15 | 6.40 | 161.7 / 162.3 |
+
+- DSpine accepts more per round (+4% at K=7, +24% at K=15) but every extra column costs more
+  verify time than it earns: K=7 ties DFlash2, wider blocks lose 6-8%. On this workload the
+  throughput optimum is the narrowest block, where DSpine has no advantage.
+
+**Verdict (2026-12-01): not worth shipping on a 3090 for the 27B.** No configuration measured beats
+DFlash2. It could only win where verify is cheap relative to the draft (a card with spare
+compute, or large batch) or on traces much more predictable than these prompts (Tencent's agent
+tasks). Neither was tested.
+
+- Not measured: agent traces, concurrency > 1, temperature > 0, long context, other cards.
 
 ## Known gaps and risks
 
@@ -142,8 +161,8 @@ acceptance and tokens per round). Everything takes the GPU lock (`CLAUDE.md`).
 
 ## What to do next
 
-1. Re-run the A/B on code-only prompts and with `--ngram-draft-tokens 15` (the production C1 setting)
-   at K = 7, 11, 15. If DSpine does not beat DFlash2 there, stop.
+1. (Done, see above: no win on code prompts with n-gram copying.) Worth redoing only on real agent
+   traces, at concurrency > 1, or on a card where verify is cheaper.
 2. Profile a DSpine round (nsys; `nsys launch` stays attached to the server, run it as its own
    process) and split draft time from verify time at K=15.
 3. If verify width is the cost, a narrower block (K=7..11) with the better acceptance per position is
