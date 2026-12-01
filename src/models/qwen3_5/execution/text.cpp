@@ -999,7 +999,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     }
     if (const LoraBlock* lora = lora_block()) {
         std::array<Tensor, 1> residual{x};
-        apply_lora_site(lora->attention_output, gated, residual, lora_columns(T), work_, s);
+        apply_lora_site(lora->mixer_output, gated, residual, lora_columns(T), work_, s);
     }
 }
 
@@ -1185,10 +1185,14 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         ops::gated_rmsnorm_hadamard(o, p.norm, z, config_.rms_norm_eps, p.output.hadamard_signs,
                                     normalized, s);
         project_add(normalized, p.output, x, work_, s, InputBasis::Rotated, ph == Phase::Prefill);
-        return;
+    } else {
+        ops::gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
+        project_add(normalized, p.output, x, work_, s, InputBasis::Primal, ph == Phase::Prefill);
     }
-    ops::gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
-    project_add(normalized, p.output, x, work_, s, InputBasis::Primal, ph == Phase::Prefill);
+    if (const LoraBlock* lora = lora_block()) {
+        std::array<Tensor, 1> residual{x};
+        apply_lora_site(lora->mixer_output, normalized, residual, lora_columns(T), work_, s);
+    }
 }
 
 ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
@@ -1227,6 +1231,11 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
     ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, ctx_.stream);
     ffn(h, weights.ffn, x, hints, work_, ctx_.execution_view(), false, phase == Phase::Verify,
         InputBasis::Primal, phase == Phase::Prefill);
+    if (const LoraBlock* lora = lora_block()) {
+        if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&weights.ffn)) {
+            moe_shared_lora(h, *moe, lora->shared_down, lora_columns(x.ne[1]), x, work_, ctx_.stream);
+        }
+    }
 }
 
 TextContext::GdnShard TextContext::gdn_shard(std::uint32_t layer) const {

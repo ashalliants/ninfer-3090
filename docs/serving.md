@@ -2633,8 +2633,9 @@ are bit-for-bit those of a server with no vector. With no `--graft`, nothing cha
 ## LoRA adapters
 
 `--lora NAME=PATH` loads a [PEFT](https://github.com/huggingface/peft) LoRA adapter for the dense
-Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts) and for
-Qwen3.8-Flash-Next ([its own targets](#lora-on-qwen38-flash-next)). `PATH` is the adapter
+Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Qwen3.6-35B-A3B
+([its targets](#lora-on-qwen36-35b-a3b)) and for Qwen3.8-Flash-Next
+([its own targets](#lora-on-qwen38-flash-next)). `PATH` is the adapter
 directory as PEFT saves it: `adapter_config.json` plus `adapter_model.safetensors` (F32, BF16 or
 F16). The flag repeats, up to eight adapters. A request selects one with the top-level
 `"lora": "NAME"` field on Chat Completions, Responses (create and input token count) and Anthropic
@@ -2659,11 +2660,12 @@ base model's; that combination fails with `400`.
 **What is applied.** The adapter runs unmerged: each adapted projection computes
 `y = W x + (alpha / r) * B (A x)` (`use_rslora`: `alpha / sqrt(r)`), with `A` and `B` in BF16 and
 the low-rank product accumulated in FP32. The supported targets are the full-attention `q_proj`,
-`k_proj`, `v_proj`, `o_proj` and the MLP `gate_proj`, `up_proj`, `down_proj` of the text layers,
-which is what a `target_modules: [q,k,v,o,gate,up,down]_proj` adapter trains on these models (PEFT
-matches `q_proj` only in the full-attention layers; the Gated DeltaNet layers have no such module).
-Startup refuses, naming the adapter and the problem: a Gated DeltaNet (`linear_attn.*`), Vision, MTP,
-embedding, head or MoE expert target; DoRA, `rank_pattern`/`alpha_pattern`, LoRA bias, trained
+`k_proj`, `v_proj`, `o_proj`, the Gated DeltaNet `linear_attn.out_proj` and the MLP `gate_proj`,
+`up_proj`, `down_proj` of the text layers, which covers what a
+`target_modules: [q,k,v,o,gate,up,down]_proj` adapter trains on these models (PEFT matches `q_proj`
+only in the full-attention layers; the Gated DeltaNet layers have no such module). Startup refuses,
+naming the adapter and the problem: any other Gated DeltaNet projection, a Vision, MTP, embedding,
+head or routed-expert target, PEFT `target_parameters`; DoRA, `rank_pattern`/`alpha_pattern`, LoRA bias, trained
 biases, `modules_to_save`, trainable tokens or aLoRA; a module with only one of `lora_A`/`lora_B`;
 another model's shapes; non-finite values; and a pickled `adapter_model.bin`. Pipeline (multi-GPU)
 runs and `--purpose score` refuse `--lora`. Inkling-2 takes LoRAs on every linear module, routed experts and head
@@ -2716,6 +2718,35 @@ template is byte-identical to the official Qwen3.8-27B one (NInfer's template is
 and its tokenizer has the same vocabulary, merges and added tokens. That adapter was trained with
 thinking off, so serve it with `--no-thinking` or send
 `"chat_template_kwargs": {"enable_thinking": false}`.
+
+### LoRA on Qwen3.6-35B-A3B
+
+The MoE model adapts its residual writers outside the routed experts: the attention `o_proj` (and
+`q_proj`, `k_proj`, `v_proj`), the Gated DeltaNet `linear_attn.out_proj`, and the shared expert's
+`mlp.shared_expert.down_proj`. That is exactly where the published uncensoring adapters for this
+model put their edit, e.g. [nchapman/Qwen3.6-35B-A3B-Heretic-LoRA](https://huggingface.co/nchapman/Qwen3.6-35B-A3B-Heretic-LoRA)
+(r=3, 80 modules), which loads as published:
+
+```bash
+ninfer-serve qwen3_6_35b_a3b.ninfer --spec mtp --lora heretic=/models/loras/qwen3.6-35b-heretic
+```
+
+The shared expert's update passes through the expert's sigmoid gate, as its own output does. The
+MoE layer runs as one fused kernel that keeps the shared expert's activation to itself, so an
+adapted pass recomputes that activation (one small projection per layer) to feed the adapter; base
+requests never do. Routed experts (`mlp.experts.*`, PEFT `target_parameters`) and the shared
+expert's `gate_proj`/`up_proj` are refused: changing them would change the fused kernel's inputs.
+That rules out the published huihui abliteration of this model, whose LoRA also edits every routed
+expert.
+
+Measured on a Tesla V100 (MTP3, `--kv-dtype rk4v4`, `--prefill-cublas`, thinking off, greedy) with
+the Heretic adapter: refusals on 100 harmful prompts (mlabonne/harmful_behaviors test split, 100
+tokens, Heretic's refusal markers) fall from 99 to 13 (the adapter's card: 11), refusals on 100
+harmless prompts are 1 (base 2). Adapted decode runs at 208 tok/s against the base model's 238 (a
+400-token code answer); adapted prefill of a 3,750-token prompt at 3.72k tok/s against 4.17k. Most
+of the decode difference is the fixed cost of an adapted round, not this adapter's size: an adapter
+of a single `o_proj` in one layer already decodes at 215 tok/s. Base requests on a server holding
+the adapter run at the base speed, bit for bit as without `--lora`.
 
 ### LoRA on Qwen3.8-Flash-Next
 

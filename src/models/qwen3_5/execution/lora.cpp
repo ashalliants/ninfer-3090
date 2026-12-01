@@ -90,17 +90,25 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
         const BlockParameters& block = parameters.text.layers[layer];
         LoraBlock& site              = out->layers[layer];
         const auto* attention_parameters = std::get_if<AttentionParameters>(&block.mixer);
+        const auto* gdn_parameters       = std::get_if<GdnParameters>(&block.mixer);
         const auto* dense                = std::get_if<DenseParameters>(&block.ffn);
-        if (dense == nullptr) { throw std::logic_error("LoRA on a MoE layer"); }
 
         // Section layout of every site, independent of which adapters fill it.
-        site.ffn_input.down.rank       = static_cast<std::int32_t>(2 * R);
-        site.ffn_input.output_count    = 2;
-        site.ffn_input.outputs[0]      = {.rank_offset = 0, .rank_count = rank};
-        site.ffn_input.outputs[1]      = {.rank_offset = rank, .rank_count = rank};
-        site.ffn_output.down.rank      = rank;
-        site.ffn_output.output_count   = 1;
-        site.ffn_output.outputs[0]     = {.rank_offset = 0, .rank_count = rank};
+        const auto single = [&](LoraSite& target) {
+            target.down.rank    = rank;
+            target.output_count = 1;
+            target.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
+        };
+        single(site.mixer_output);
+        if (dense != nullptr) {
+            site.ffn_input.down.rank    = static_cast<std::int32_t>(2 * R);
+            site.ffn_input.output_count = 2;
+            site.ffn_input.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
+            site.ffn_input.outputs[1]   = {.rank_offset = rank, .rank_count = rank};
+            single(site.ffn_output);
+        } else {
+            single(site.shared_down);
+        }
         if (attention_parameters != nullptr) {
             site.attention_input.down.rank    = static_cast<std::int32_t>(3 * R);
             site.attention_input.output_count = 4; // query, gate, key, value
@@ -108,18 +116,20 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
             site.attention_input.outputs[1]   = {.rank_offset = 0, .rank_count = rank};
             site.attention_input.outputs[2]   = {.rank_offset = rank, .rank_count = rank};
             site.attention_input.outputs[3]   = {.rank_offset = 2 * rank, .rank_count = rank};
-            site.attention_output.down.rank    = rank;
-            site.attention_output.output_count = 1;
-            site.attention_output.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
         }
 
         // The basis each site's input arrives in (the base projection's Use).
-        const std::vector<float> ffn_in_signs  = host_signs(dense->gate_up.hadamard_signs);
-        const std::vector<float> ffn_out_signs = host_signs(dense->down.hadamard_signs);
-        std::vector<float> attention_in_signs, attention_out_signs;
+        // The shared expert's projections are never rotated (ops::SparseMoeWeights has no signs).
+        std::vector<float> ffn_in_signs, ffn_out_signs, attention_in_signs, mixer_out_signs;
+        if (dense != nullptr) {
+            ffn_in_signs  = host_signs(dense->gate_up.hadamard_signs);
+            ffn_out_signs = host_signs(dense->down.hadamard_signs);
+        }
         if (attention_parameters != nullptr) {
-            attention_in_signs  = host_signs(projection_signs(attention_parameters->projection));
-            attention_out_signs = host_signs(attention_parameters->output.hadamard_signs);
+            attention_in_signs = host_signs(projection_signs(attention_parameters->projection));
+            mixer_out_signs    = host_signs(attention_parameters->output.hadamard_signs);
+        } else if (gdn_parameters != nullptr) {
+            mixer_out_signs = host_signs(gdn_parameters->output.hadamard_signs);
         }
         const auto basis_a = [](const LoraPair& pair, const std::vector<float>& signs) {
             return signs.empty() ? pair.a : lora_rotate_rows(pair.a, pair.rank, pair.in, signs);
@@ -172,17 +182,27 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
                 if (const auto& k = modules[LoraModule::Key]) { up(site.attention_input, 2, k->b, k->out, k->rank); }
                 if (const auto& v = modules[LoraModule::Value]) { up(site.attention_input, 3, v->b, v->out, v->rank); }
                 if (const auto& o = modules[LoraModule::Output]) {
-                    stacked(site.attention_output, {LoraModule::Output}, o->in, attention_out_signs);
-                    up(site.attention_output, 0, o->b, o->out, o->rank);
+                    stacked(site.mixer_output, {LoraModule::Output}, o->in, mixer_out_signs);
+                    up(site.mixer_output, 0, o->b, o->out, o->rank);
                 }
             }
-            stacked(site.ffn_input, {LoraModule::Gate, LoraModule::Up}, static_cast<std::int32_t>(text.hidden_size),
-                    ffn_in_signs);
-            if (const auto& g = modules[LoraModule::Gate]) { up(site.ffn_input, 0, g->b, g->out, g->rank); }
-            if (const auto& u = modules[LoraModule::Up]) { up(site.ffn_input, 1, u->b, u->out, u->rank); }
-            if (const auto& d = modules[LoraModule::Down]) {
-                stacked(site.ffn_output, {LoraModule::Down}, d->in, ffn_out_signs);
-                up(site.ffn_output, 0, d->b, d->out, d->rank);
+            if (const auto& o = modules[LoraModule::GdnOutput]) {
+                stacked(site.mixer_output, {LoraModule::GdnOutput}, o->in, mixer_out_signs);
+                up(site.mixer_output, 0, o->b, o->out, o->rank);
+            }
+            if (dense != nullptr) {
+                stacked(site.ffn_input, {LoraModule::Gate, LoraModule::Up},
+                        static_cast<std::int32_t>(text.hidden_size), ffn_in_signs);
+                if (const auto& g = modules[LoraModule::Gate]) { up(site.ffn_input, 0, g->b, g->out, g->rank); }
+                if (const auto& u = modules[LoraModule::Up]) { up(site.ffn_input, 1, u->b, u->out, u->rank); }
+                if (const auto& d = modules[LoraModule::Down]) {
+                    stacked(site.ffn_output, {LoraModule::Down}, d->in, ffn_out_signs);
+                    up(site.ffn_output, 0, d->b, d->out, d->rank);
+                }
+            }
+            if (const auto& d = modules[LoraModule::SharedDown]) {
+                stacked(site.shared_down, {LoraModule::SharedDown}, d->in, {});
+                up(site.shared_down, 0, d->b, d->out, d->rank);
             }
         }
     }

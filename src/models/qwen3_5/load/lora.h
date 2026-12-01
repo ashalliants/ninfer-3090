@@ -1,16 +1,20 @@
 #pragma once
 
-// LoRA adapters for the dense Qwen3.5 / 3.6 / 3.8 text model, read from a PEFT checkpoint
+// LoRA adapters for the Qwen3.5 / 3.6 / 3.8 text models, dense and MoE, read from a PEFT checkpoint
 // (adapter_config.json + adapter_model.safetensors).
 //
 // The adapter is applied unmerged: a targeted projection computes y = W x + s * B (A x) with
-// s = lora_alpha / r (use_rslora: lora_alpha / sqrt(r)). Supported targets are the full-attention
-// q_proj, k_proj, v_proj, o_proj and the dense MLP gate_proj, up_proj, down_proj of the text
-// layers. q_proj's rows interleave each head's query rows with that head's output-gate rows; the
-// model keeps them as two projections, so its B is split the same way (lora_split_query_gate).
-// GDN (linear_attn.*), MoE expert, embedding, head, Vision and MTP targets are refused, as are
-// PEFT variants that change the formula (DoRA, rank/alpha patterns, LoRA bias, aLoRA, trainable
-// tokens, modules_to_save).
+// s = lora_alpha / r (use_rslora: lora_alpha / sqrt(r)). Supported targets in the text layers:
+//   self_attn.q_proj, k_proj, v_proj, o_proj   the full-attention projections
+//   linear_attn.out_proj                       the Gated DeltaNet output projection
+//   mlp.gate_proj, up_proj, down_proj          the MLP of a dense model
+//   mlp.shared_expert.down_proj                the always-on shared expert of a MoE model
+// q_proj's rows interleave each head's query rows with that head's output-gate rows; the model
+// keeps them as two projections, so its B is split the same way (lora_split_query_gate). The shared
+// expert's update passes through the expert's sigmoid gate, as its own output does. The other GDN
+// projections, the routed experts, the shared expert's gate/up, embedding, head, Vision and MTP
+// targets are refused, as are PEFT variants that change the formula (DoRA, rank/alpha patterns,
+// LoRA bias, aLoRA, trainable tokens, modules_to_save, parameter targets).
 
 #include "models/qwen3_5/config.h"
 
@@ -25,10 +29,10 @@
 
 namespace ninfer::models::qwen3_5 {
 
-enum class LoraModule : std::uint8_t { Query, Key, Value, Output, Gate, Up, Down };
-inline constexpr std::size_t kLoraModuleCount = 7;
+enum class LoraModule : std::uint8_t { Query, Key, Value, Output, Gate, Up, Down, GdnOutput, SharedDown };
+inline constexpr std::size_t kLoraModuleCount = 9;
 
-// PEFT's module name of `module` ("q_proj", ...).
+// PEFT's module name of `module` ("q_proj", ..., "out_proj", "shared_expert.down_proj").
 [[nodiscard]] const char* lora_module_name(LoraModule module) noexcept;
 
 // One adapted projection: A [rank, in] and B [out, rank], both FP32 row-major, the scale already

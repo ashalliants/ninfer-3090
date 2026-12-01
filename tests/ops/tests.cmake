@@ -8,6 +8,7 @@ set(ninfer_op_tests
   direction_project
   lora
   sigmoid_mul
+  sigmoid_gated_add
   rmsnorm
   rmsnorm_pack_tail
   gated_rmsnorm
