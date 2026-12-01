@@ -617,11 +617,15 @@ std::vector<std::uint64_t> apply_media_plan(const MediaPlan& plan,
 // the text. A prompt context of max() means the caller imposes no context limit.
 std::uint64_t vision_budget_tokens(const ProcessorOptions& options, std::size_t prompt_context,
                                    std::size_t text_tokens) {
+    // Room left for the reply: 1,024 tokens, or half the context when that is smaller, so a small
+    // context (1,024 reserved of 1,024 left no room at all) still takes an image that fits.
     constexpr std::uint64_t kReserveTokens = 1024;
     std::uint64_t budget =
         std::min(options.max_vision_tokens, options.max_raw_patches / (kMerge * kMerge));
     if (prompt_context != std::numeric_limits<std::size_t>::max()) {
-        const std::uint64_t used = static_cast<std::uint64_t>(text_tokens) + kReserveTokens;
+        const std::uint64_t reserve =
+            std::min<std::uint64_t>(kReserveTokens, static_cast<std::uint64_t>(prompt_context) / 2);
+        const std::uint64_t used = static_cast<std::uint64_t>(text_tokens) + reserve;
         budget =
             std::min<std::uint64_t>(budget, prompt_context > used ? prompt_context - used : 0);
     }

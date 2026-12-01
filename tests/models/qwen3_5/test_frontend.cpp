@@ -2235,14 +2235,34 @@ int test_over_budget_images_drop_when_shrinking_is_not_enough() {
     options.vision_enabled  = true;
     options.max_context     = 1500;
     const Frontend frontend = make_frontend(resources(), options);
-    const auto prepared     = frontend.prepare(block_images_input(10));
+    // Twenty images shrunk to 64 tokens each (1,280) still exceed the budget: 1,500 less the text
+    // and 750 tokens of headroom (half the context).
+    const auto prepared     = frontend.prepare(block_images_input(20));
     const auto& data        = FrontendFactory::inspect(prepared);
     // Omitting every image is a valid outcome here: the fixture tokenizer spends one token per
     // byte of the omission note, so a note can cost nearly as much as a shrunk image.
-    int failures            = check(data.vision_items.size() < 10,
+    int failures            = check(data.vision_items.size() < 20,
                                     "images were not dropped when even shrunk they exceed the budget");
     failures += check(data.token_ids.size() <= options.max_context,
                       "prompt with dropped images does not fit max_context");
+    return failures;
+}
+
+int test_small_context_keeps_an_image_that_fits() {
+    // 512x512 is 256 merged tokens. At max_context 1024 the reply headroom is half the context, so
+    // the image fits beside its text; a fixed 1,024-token headroom left no budget and dropped it.
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled  = true;
+    options.max_context     = 1024;
+    const Frontend frontend = make_frontend(resources(), options);
+    const auto prepared     = frontend.prepare(block_images_input(1));
+    const auto& data        = FrontendFactory::inspect(prepared);
+    int failures = check(data.vision_items.size() == 1 &&
+                             data.vision_items[0].grid.height * data.vision_items[0].grid.width ==
+                                 32 * 32,
+                         "a small context dropped or shrank an image that fits");
+    failures += check(data.token_ids.size() <= options.max_context,
+                      "the small-context image prompt does not fit max_context");
     return failures;
 }
 
@@ -4042,6 +4062,7 @@ int main() {
     failures += test_media_admission_uses_aggregate_resources(frontend);
     failures += test_over_budget_images_shrink_oldest_first();
     failures += test_over_budget_images_drop_when_shrinking_is_not_enough();
+    failures += test_small_context_keeps_an_image_that_fits();
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);
