@@ -116,6 +116,9 @@ bool ProgramImpl::reserve_capture_destination(std::uint32_t lane, std::uint32_t 
 // checkpoint. A repeated greedy request then answers differently once its checkpoint exists
 // (ninfer_qwen3_5_graft_real_test, "repeating a direct request changed its output"). Splitting at
 // every capture frontier keeps each piece the same width whether the prefix was cached or not.
+// Batched prefill (--prefill-batch-tokens) turns it on (Program::set_merge_capture_splits): its
+// output is not bit-identical to solo prefill anyway, and on the 35B-A3B (V100) the extra short
+// steps took a burst of eight chat prompts from 506 to 642 ms mean time to first token.
 inline constexpr bool kMergeCaptureSplitDefault = false;
 
 bool ProgramImpl::merge_capture_split(const SequenceState& sequence, RequestControl& request,
@@ -125,7 +128,7 @@ bool ProgramImpl::merge_capture_split(const SequenceState& sequence, RequestCont
         if (value == nullptr || *value == '\0') { return kMergeCaptureSplitDefault; }
         return *value != '0';
     }();
-    if (!enabled || request.lossy || request.capture_prefilled ||
+    if ((!enabled && !merge_capture_splits) || request.lossy || request.capture_prefilled ||
         is_masked_draft_backend(speculative_backend) || !request.prefill ||
         frontier <= request.prefill->cursor || frontier >= prompt_tokens ||
         request.next_capture + 1 != request.capture_groups.size()) {

@@ -402,6 +402,14 @@ struct PrefillProgress {
     std::vector<runtime::ContextTransferObservation> landed_transfers;
 };
 
+// Program::advance_prefill_batch's result: one progress per member, in input order, and one Begin
+// transaction over the members that finished their prompts (their progress carries none), in input
+// order. The caller resolves every member's progress first, then commits the transaction.
+struct PrefillBatchProgress {
+    std::vector<PrefillProgress> members;
+    std::optional<PendingBatch> pending;
+};
+
 struct CommitRowResult {
     runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
     GenerationTimings timings;
@@ -704,6 +712,30 @@ public:
                                                   runtime::TokenMaskProvider* masks = nullptr,
                                                   std::uint32_t max_tokens = 0,
                                                   std::uint32_t layer_slices = 0);
+    // How many prompt tokens the sequence's next prefill step would run at most if it joined a
+    // batched step (advance_prefill_batch); 0 when it cannot: its step is not a whole-remaining-
+    // prompt text step that fits one prefill chunk, or it needs a solo-only feature (Vision, lossy
+    // prefill, a pending MTP bridge, logprobs, LoRA, a control vector, a DFlash backend, a split
+    // model, a chunk begun in layer slices). Grammar-constrained requests are the caller's to keep
+    // out: the batched step samples without masks.
+    [[nodiscard]] std::uint32_t batchable_prefill_tokens(SequenceHandle sequence) const noexcept;
+    // One prefill step for each of several sequences (each holding its Prefill unit, each
+    // batchable, their batchable tokens together within one prefill chunk), run as one pass over
+    // the layers: each layer's projections and FFN once over all their tokens, its attention and
+    // GDN recurrence per sequence (TextContext::prefill_batch). Each member runs what its solo step would, up to its next
+    // capture or rewrite frontier or its prompt's end. The first token of a member that finishes
+    // is sampled from the same logits a solo step computes, to rounding: the batch's total width
+    // picks the projection and FFN kernels' routes, so results match a solo step's to rounding,
+    // not bit for bit.
+    [[nodiscard]] PrefillBatchProgress
+    advance_prefill_batch(std::span<const SequenceHandle> sequences,
+                          runtime::ExecutionTiming* failed_timing = nullptr);
+    // Batched prefill sets this: a prompt's last prefill call runs through its pending capture's
+    // frontier and writes the checkpoint on the way, rather than ending there and running the few
+    // tokens after it as a step of their own (see merge_capture_split in capture.cpp). Batched
+    // output already matches solo prefill to rounding rather than bit for bit, which is the one
+    // thing merging gives up, and the short extra steps cost a batch more than they save.
+    void set_merge_capture_splits(bool on) noexcept;
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence,
                                                 runtime::ExecutionTiming* failed_timing = nullptr);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle> sequences,

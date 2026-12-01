@@ -33,6 +33,7 @@
 #include "models/qwen3_5/program/vision_prefill.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <array>
@@ -48,6 +49,10 @@
 namespace ninfer {
 class ScoreRowSink;
 } // namespace ninfer
+
+namespace ninfer::models::qwen3_5::execution {
+struct PrefillContext;
+} // namespace ninfer::models::qwen3_5::execution
 
 namespace ninfer::models::qwen3_5::detail {
 using execution::dimension;
@@ -520,6 +525,9 @@ public:
                                                   runtime::TokenMaskProvider*,
                                                   std::uint32_t max_tokens   = 0,
                                                   std::uint32_t layer_slices = 0);
+    [[nodiscard]] std::uint32_t batchable_prefill_tokens(SequenceHandle) const noexcept;
+    [[nodiscard]] PrefillBatchProgress advance_prefill_batch(std::span<const SequenceHandle>,
+                                                             runtime::ExecutionTiming*);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming*);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle>,
                                       std::span<const runtime::RoundBudget>,
@@ -552,6 +560,9 @@ public:
     const std::uint32_t max_concurrency;
     const ContextCacheOptions context_cache;
     const std::uint32_t prefill_chunk;
+    // Program::set_merge_capture_splits (batched prefill): merge_capture_split runs whatever
+    // NINFER_MERGE_CAPTURE_SPLIT says.
+    bool merge_capture_splits = false;
     // See SequencePlanImpl::prefill_tail_floor.
     const std::uint32_t prefill_tail_floor;
     // Spacing of private progress anchors on long prefills (0 off), see plan_request.
@@ -1034,6 +1045,23 @@ public:
     advance_prefill(SequenceState& sequence, RequestControl& request,
                     runtime::ExecutionTiming* failed_timing, std::uint32_t max_tokens,
                     std::uint32_t layer_slices);
+    // The pieces of a prefill step that the solo and batched steps share. The context of a prefill
+    // call for the sequence at its cursor (sampling, KV views, state slots, MTP extent, steering).
+    [[nodiscard]] execution::PrefillContext prefill_context(SequenceState&, RequestControl&,
+                                                            const StateImageSelectors&,
+                                                            Tensor* rewrite_capture_hidden);
+    // Commits one prefill call's `processed_tokens`: the cursor, KV frontiers, the state fork and
+    // the tail hidden state from `last_hidden` (the call's last column).
+    void commit_prefill_chunk(SequenceState&, RequestControl&, std::uint32_t processed_tokens,
+                              const Tensor& last_hidden);
+    // Takes a finished prompt's first token (`*token`, licensed in place; row `row` of the Begin
+    // transaction) and initial MTP drafts into the sequence and moves the request to Pending.
+    [[nodiscard]] runtime::PrefillStepResult
+    complete_prefill(SequenceState&, RequestControl&, const runtime::BeginSummary&,
+                     std::uint32_t processed_prompt_tokens, std::size_t row, TokenId* token,
+                     std::span<const TokenId> drafts,
+                     std::chrono::steady_clock::time_point started,
+                     runtime::ExecutionTimingRecorder& timing);
     void enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,
                                        std::span<const std::uint32_t> starts,
                                        std::span<const std::uint32_t> counts);

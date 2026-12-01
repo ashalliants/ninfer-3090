@@ -65,6 +65,8 @@ struct Settings {
     // Shared prefixes installed before the Engine starts: (group, frontier).
     std::vector<std::pair<std::uint64_t, std::uint32_t>> shared_prefixes;
     std::uint32_t max_pending        = 8;
+    // PrefillScheduleOptions::batch_tokens (0: off).
+    std::uint32_t batch_tokens       = 0;
 };
 
 class Rig {
@@ -101,6 +103,7 @@ public:
                                          .yield_remaining_ms   = settings.yield_ms,
                                          .decode_share_percent = settings.decode_share,
                                          .layer_slices         = settings.layer_slices,
+                                         .batch_tokens         = settings.batch_tokens,
                                          .order                = settings.prefill_order};
         ContextMachineCostModel costs;
         costs.prefill.chunk_ns     = kFixedNs;
@@ -2803,6 +2806,158 @@ void test_a_token_outside_the_vocabulary_ends_only_its_request() {
     (void)later.get();
 }
 
+
+// ---- batched prefill (PrefillScheduleOptions::batch_tokens) ----
+
+// Prompt tokens each request prefilled in batched steps, and in all steps.
+struct PrefillTally {
+    std::map<std::uint64_t, std::uint32_t> batched;
+    std::map<std::uint64_t, std::uint32_t> total;
+};
+
+PrefillTally prefill_tally(Rig& rig) {
+    PrefillTally tally;
+    for (const Event& event : rig.events()) {
+        if (event.kind != Event::Kind::Prefill) { continue; }
+        tally.total[event.request] += event.tokens;
+        if (event.batched) { tally.batched[event.request] += event.tokens; }
+    }
+    return tally;
+}
+
+void test_prefill_batch_runs_waiting_prompts_together() {
+    // A step takes 20 ms, so the later prompts are admitted while the first one prefills alone;
+    // they then prefill as one batched step.
+    Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(20),
+             .batch_tokens = 1024});
+    std::vector<Result> results;
+    for (std::uint64_t id = 1; id <= 4; ++id) { results.push_back(rig.run(id, 200, 4)); }
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+        require(result.get().generated_token_ids.size() == 4, "a request lost tokens\n" + rig.dump());
+    }
+    require(rig.program().merge_capture_splits, "batching left the capture splits unmerged");
+    const auto stats = rig.core().runtime_stats();
+    require(stats.batched_prefill_steps >= 1 &&
+                stats.batched_prefill_members >= 2 * stats.batched_prefill_steps,
+            "no batched step ran\n" + rig.dump());
+    const PrefillTally tally = prefill_tally(rig);
+    std::uint64_t batched_tokens = 0;
+    for (std::uint64_t id = 1; id <= 4; ++id) {
+        require(tally.total.at(id) == 200, "a prompt was not prefilled exactly once\n" + rig.dump());
+        batched_tokens += tally.batched.contains(id) ? tally.batched.at(id) : 0;
+    }
+    require(batched_tokens == 200 * stats.batched_prefill_members,
+            "the batched counters do not match the batched steps\n" + rig.dump());
+}
+
+void test_prefill_batch_waits_for_binds_that_take_several_cycles() {
+    // On a warm server a bind spans worker cycles (pages to map, a context to demote). The burst's
+    // first prompt must not start alone while the rest are still being admitted.
+    Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(20),
+             .batch_tokens = 1024});
+    rig.program().set_bind_polls(3);
+    std::vector<Result> results;
+    for (std::uint64_t id = 1; id <= 4; ++id) { results.push_back(rig.run(id, 200, 4)); }
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    const PrefillTally tally = prefill_tally(rig);
+    std::size_t batched = 0;
+    for (std::uint64_t id = 1; id <= 4; ++id) { batched += tally.batched.contains(id) ? 1 : 0; }
+    require(batched >= 3, "the burst prefilled one prompt at a time while its binds settled\n" +
+                              rig.dump());
+}
+
+void test_prefill_batch_admits_a_burst_into_a_full_state_pool() {
+    // Five state slots for four lanes, and each prompt reserves a slot for its capture as it binds.
+    // Prompt 1 is resident (two slots) when a burst of three arrives: prompt 2 takes two more and
+    // prompt 3 the last one, so prompt 4's bind finds the pool full. It gives up a capture
+    // reservation, and must use the freed slot at once: prompt 2, still prefilling, would otherwise
+    // reserve it again before the next admission attempt, every cycle, and prompt 4 would miss the
+    // burst's batched step.
+    Rig rig({.chunk = 1024, .lanes = 4, .batch_tokens = 1024});
+    rig.program().set_state_slots(5);
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+    std::vector<Result> results;
+    // Prompt 1 decodes for longer than the batching hold, so its slots stay taken throughout.
+    results.push_back(rig.run(1, 200, 200));
+    require(rig.wait_held(), "prompt 1 never started its prefill\n" + rig.dump());
+    for (std::uint64_t id = 2; id <= 4; ++id) { results.push_back(rig.run(id, 200, 4)); }
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    require(rig.program().capture_reservations_reclaimed() >= 1,
+            "no admission found the state pool full\n" + rig.dump());
+    const PrefillTally tally = prefill_tally(rig);
+    for (std::uint64_t id = 2; id <= 4; ++id) {
+        require(tally.batched.contains(id),
+                "prompt " + std::to_string(id) + " missed the burst's batched step\n" + rig.dump());
+    }
+}
+
+void test_prefill_batch_keeps_to_its_token_budget() {
+    // 500 tokens hold two 200-token prompts, never three.
+    Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(20),
+             .batch_tokens = 500});
+    std::vector<Result> results;
+    for (std::uint64_t id = 1; id <= 4; ++id) { results.push_back(rig.run(id, 200, 4)); }
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    const auto stats = rig.core().runtime_stats();
+    require(stats.batched_prefill_steps >= 1, "no batched step ran\n" + rig.dump());
+    require(stats.batched_prefill_members == 2 * stats.batched_prefill_steps,
+            "a batched step exceeded its token budget\n" + rig.dump());
+}
+
+void test_a_long_prompt_joins_a_batch_only_for_its_last_chunk() {
+    // 2,500 tokens at chunk 1,024: the first two chunks are not its whole remaining prompt.
+    Rig rig({.chunk = 1024, .lanes = 3, .prefill_sleep = std::chrono::milliseconds(20),
+             .batch_tokens = 1024});
+    auto long_prompt = rig.run(1, 2500, 4);
+    auto first       = rig.run(2, 100, 4);
+    auto second      = rig.run(3, 100, 4);
+    require(finished(long_prompt) && finished(first) && finished(second),
+            "a prompt did not finish\n" + rig.dump());
+    for (const Event& event : rig.events()) {
+        if (event.kind == Event::Kind::Prefill && event.request == 1 && event.batched) {
+            require(event.position >= 2048, "a non-final chunk was batched\n" + rig.dump());
+        }
+    }
+    require(rig.core().runtime_stats().batched_prefill_steps >= 1,
+            "the short prompts never batched\n" + rig.dump());
+}
+
+void test_prefill_batch_off_never_batches() {
+    Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(20)});
+    std::vector<Result> results;
+    for (std::uint64_t id = 1; id <= 4; ++id) { results.push_back(rig.run(id, 200, 4)); }
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    require(rig.core().runtime_stats().batched_prefill_steps == 0, "a step was batched");
+    require(!rig.program().merge_capture_splits, "capture splits merged without batching");
+    for (const Event& event : rig.events()) {
+        require(!event.batched, "a prefill event was batched\n" + rig.dump());
+    }
+}
+
+void test_prefill_batch_refuses_pacing_and_slices() {
+    for (const Settings settings : {Settings{.chunk = 1024, .lanes = 2, .stall_budget = 80, .batch_tokens = 512},
+                                    Settings{.chunk = 1024, .lanes = 2, .decode_share = 50, .batch_tokens = 512},
+                                    Settings{.chunk = 1024, .lanes = 2, .layer_slices = 4, .batch_tokens = 512}}) {
+        bool refused = false;
+        try {
+            Rig rig(settings);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "batched prefill was combined with pacing or layer slices");
+    }
+}
+
 int main() {
 #ifdef _WIN32
     // The fake Program sleeps 1 ms per decode step and the scenarios budget seconds of wall time on
@@ -2824,6 +2979,17 @@ int main() {
         }
     };
     run("a request runs to completion", test_a_request_runs_to_completion);
+    run("prefill batch runs waiting prompts together",
+        test_prefill_batch_runs_waiting_prompts_together);
+    run("prefill batch waits for binds that take several cycles",
+        test_prefill_batch_waits_for_binds_that_take_several_cycles);
+    run("prefill batch admits a burst into a full state pool",
+        test_prefill_batch_admits_a_burst_into_a_full_state_pool);
+    run("prefill batch keeps to its token budget", test_prefill_batch_keeps_to_its_token_budget);
+    run("a long prompt joins a batch only for its last chunk",
+        test_a_long_prompt_joins_a_batch_only_for_its_last_chunk);
+    run("prefill batch off never batches", test_prefill_batch_off_never_batches);
+    run("prefill batch refuses pacing and slices", test_prefill_batch_refuses_pacing_and_slices);
     run("token logprobs reach the result", test_token_logprobs_reach_the_result);
     run("stall budget caps steps next to a decoding lane",
         test_stall_budget_caps_steps_next_to_a_decoding_lane);

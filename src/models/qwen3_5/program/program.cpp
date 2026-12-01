@@ -375,6 +375,23 @@ PrefillProgress Program::advance_prefill(SequenceHandle h, runtime::ExecutionTim
     return progress;
 }
 
+void Program::set_merge_capture_splits(bool on) noexcept { impl_->merge_capture_splits = on; }
+
+std::uint32_t Program::batchable_prefill_tokens(SequenceHandle h) const noexcept {
+    return impl_->batchable_prefill_tokens(h);
+}
+
+PrefillBatchProgress Program::advance_prefill_batch(std::span<const SequenceHandle> s,
+                                                    runtime::ExecutionTiming* t) {
+    // Each member's landings move into its own progress inside the call (advance_prefill).
+    try {
+        return impl_->advance_prefill_batch(s, t);
+    } catch (...) {
+        impl_->landed_transfers_.clear();
+        throw;
+    }
+}
+
 ReplayProgress Program::advance_replay(SequenceHandle h, runtime::ExecutionTiming* t) {
     impl_->order_after_restores();
     return impl_->advance_replay(h, t);

@@ -1284,6 +1284,7 @@ server restarts.
 | `ninfer_prefill_yields_total` | prefills paused so a short request at the head of the queue could be admitted (`--yield-long-prefill-ms`) |
 | `ninfer_deferred_prefill_turns_total` | worker cycles that held the prefill step back for `--prefill-decode-share` |
 | `ninfer_sliced_prefill_steps_total`, `ninfer_prefill_slice_boundaries_total` | prefill steps run in layer slices (`--prefill-layer-slices`), and the boundaries between their slices where a neighbour's decode round ran |
+| `ninfer_batched_prefill_steps_total`, `ninfer_batched_prefill_members_total` | prefill steps that ran several prompts as one pass (`--prefill-batch-tokens`), and the prompt steps they carried |
 | `ninfer_lossy_prefill_total{outcome="completed\|skipped\|aborted"}` | experimental: requests that took the [lossy prefill](#lossy-long-prompt-prefill-experimental) path, by outcome. `skipped` also counts one that declined because another lane held the scout; the request log tells them apart |
 | `ninfer_lossy_prefill_scouted_tokens_total`, `ninfer_lossy_prefill_kept_tokens_total` | prompt tokens the scouts scored, and the scored tokens the selections kept (the rest never entered the KV cache) |
 | `ninfer_lossy_prefill_alias_hits_total` | prompts rewritten onto a lossy-prefilled lineage, so a follow-up turn reuses its kept checkpoints |
@@ -3110,6 +3111,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--yield-long-prefill-ms N` | let the request at the head of the queue pause a prefill with at least N ms of work left, when its own prefill costs at most a quarter of that; see [execution behavior](#execution-behavior) | off |
 | `--prefill-decode-share P` | after each prefill step, while another lane decodes, run decode rounds for P percent (0-90) of the step's time before the next step; see [execution behavior](#execution-behavior) | off |
 | `--prefill-layer-slices N` | while another lane decodes, run each text prefill chunk as N slices of layers with that lane's decode round between slices (2-16); see [execution behavior](#execution-behavior) | off |
+| `--prefill-batch-tokens N` | Qwen3.5/3.6: run the prefill steps of several waiting prompts as one step of at most N tokens (and one `--prefill-chunk`): the projections and FFN once over all of them, attention and recurrence per prompt. Cuts a burst's time to first token (35B-A3B on a V100: 8 chats of 250 tokens 707 → 502 ms mean). Output matches unbatched prefill to rounding, not bit for bit. Not with a stall budget, a decode share or layer slices; see [execution behavior](#execution-behavior) | off |
 | `--prefill-order rotate\|shortest` | which resident prefill runs next: `rotate` takes turns; `shortest` runs the earliest deadline first, a request's deadline being when it was submitted plus its own predicted prefill time, so short prompts overtake long ones and two long ones run one after the other instead of both finishing late; see [execution behavior](#execution-behavior). | `rotate` |
 | `--lossy-prefill-min-tokens N` | **experimental, opt-in, lossy.** Filter a cold prompt whose part after the product prompt (leading system/developer messages and tools) has more than N tokens: a scout scores it and only the kept blocks are prefilled, so the model never sees the dropped text. Text-only Qwen3.5 dense on one device; never when the conversation itself is cached. See [lossy long-prompt prefill](#lossy-long-prompt-prefill-experimental) | `0` (off) |
 | `--lossy-prefill-keep F` | share of the filtered part kept, (0, 1], at most `--lossy-prefill-skip` | `0.3` |
@@ -3399,8 +3401,8 @@ a 24.7K-token prompt prefilling at chunk 1024 took a concurrent stream from abou
 (1.6 s gaps). Ingesting a 4,900-token prompt behind four active streams, the largest inter-token gap
 measured 1,043 ms at chunk 1024, 515 ms at 512, and 312 ms at 256, against an 82 ms median decode
 interval; the ingesting request's own prefill rate fell only from 1,135 to 1,130 to 1,110 tok/s.
-Prefill units of different requests are never batched together, so a smaller chunk trades almost no
-ingestion throughput for a proportionally smaller stall. The shipped concurrent launcher uses 512.
+Prefill units of different requests are not batched together unless `--prefill-batch-tokens` is on
+(below), so a smaller chunk trades almost no ingestion throughput for a proportionally smaller stall. The shipped concurrent launcher uses 512.
 
 `--prefill-stall-budget-ms N` makes that choice per step instead of per server. While another lane is
 decoding, the Engine cuts a prefill step so the context-cost model predicts it to take at most N ms,
@@ -3439,6 +3441,39 @@ while the prompt took 61 s instead of 56 s (a 500 ms stall budget gets 528 ms at
 a sliced prefill matched the unsliced run token for token in the engine test
 (`sliced_prefill_matches_whole`) and in a served 56K-token prompt with a stream and a short request
 beside it.
+
+`--prefill-batch-tokens N` (Qwen3.5 and Qwen3.6 text models) runs the prefill steps of several
+waiting prompts as one step of at most N tokens, and at most one `--prefill-chunk`. A prefill step pays
+a fixed cost for reading the layers' weights, so a burst of short prompts prefilled one at a time reads
+every weight once per prompt, and the last prompt waits for all the others. In a batched step each
+layer's input and output projections and its FFN (on the 35B-A3B, the routed and shared experts) run
+once over every prompt's tokens; only the attention and the Gated DeltaNet convolution and recurrence,
+which carry each prompt's own state, run per prompt. When a burst arrives, the Engine admits as many of
+its prompts as there are free lanes before the first prefill step, holding that step for at most 50 ms
+while admission is still bringing prompts in, so they start together. A prompt joins only with its
+whole remaining prompt, as plain text (no images, logprobs, grammar, LoRA, control vector, lossy
+prefill, DFlash or pipeline split); a longer prompt runs its earlier chunks alone and joins for its
+last one. Its last step runs through its context-cache capture point and saves the checkpoint on the
+way, rather than ending there and running the few tokens after it as a separate step. It is refused
+beside a stall budget, a decode share or layer slices, which all cut one prompt's step.
+
+Measured on the 35B-A3B on a Tesla V100 (200 W, the router's MTP3 flags, `--prefill-batch-tokens 4096`,
+bursts of unique chat prompts through `ninfer-serve`, 32 tokens out, three runs each, no throttling):
+
+| Burst | Mean time to first token, off → on | p90 | Whole burst |
+|---|---|---|---|
+| 8 × 250 tokens | 707 → **502 ms** | 1,286 → 504 ms | 1.68 → 1.10 s |
+| 8 × 1,000 tokens | 1,375 → **1,148 ms** | 2,444 → 1,519 ms | 2.77 → 2.06 s |
+| 4 × 500 tokens | 498 → **456 ms** | 768 → 457 ms | 1.07 → 0.82 s |
+
+A lone request is not held: the hold applies only while other prompts are being admitted. Output
+matches unbatched prefill to rounding, not bit for bit, because the kernels pick their routes by the
+step's width, as they already do whenever a prompt is cut differently: in the engine's real-model
+test, one prompt whose first token sits at log-probability -1.31 moved 0.43 between prefix reuse on
+and off without batching, and 0.25-0.50 with it; first tokens matched exactly. The same applies to
+requests served alone on a batching server, whose capture splits are merged too.
+`ninfer_batched_prefill_steps_total` and `ninfer_batched_prefill_members_total` count the batched
+steps and the prompt steps they carried. Off by default. RTX 3090 NOT RUN.
 
 `--prefill-order shortest` changes which resident prefill takes each turn. In rotation, two prompts
 prefilling side by side share the card step by step, and since one prefill step already uses the whole

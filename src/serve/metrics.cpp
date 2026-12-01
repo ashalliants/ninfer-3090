@@ -391,6 +391,10 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready,
             "Prefill steps run in layer slices because another lane was decoding.");
     COUNTER(prefill_slice_boundaries, "prefill_slice_boundaries_total",
             "Boundaries between the layer slices of those steps, where the other lane's decode ran.");
+    COUNTER(batched_prefill_steps, "batched_prefill_steps_total",
+            "Prefill steps that ran several prompts as one pass (--prefill-batch-tokens).");
+    COUNTER(batched_prefill_members, "batched_prefill_members_total",
+            "Prompt steps those batched steps carried.");
     header("lossy_prefill_total", "counter",
            "Requests that took the lossy long-prompt prefill path, by outcome: the selection "
            "dropped tokens and the kept ones were prefilled (completed), nothing was dropped or "

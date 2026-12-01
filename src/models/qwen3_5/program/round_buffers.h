@@ -55,6 +55,11 @@ struct ScoreDecodeIngress {
 struct PrefillRoundHost {
     TokenId sampled_token = 0;
     ops::SamplingConfig sampling;
+    // A batched prefill call's (Program::advance_prefill_batch) first tokens, one per member that
+    // finished its prompt, in the order of its Begin transaction, and each member's initial MTP
+    // drafts by batch row.
+    std::array<TokenId, kMaximumConcurrency> batch_tokens{};
+    std::array<std::array<TokenId, kMtpDecodeMaximumDrafts>, kMaximumConcurrency> batch_drafts{};
 };
 
 // -1 in every row: the per-row selections a round carries in its ingress (a LoRA adapter slot, a

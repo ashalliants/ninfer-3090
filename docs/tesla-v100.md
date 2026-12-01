@@ -729,6 +729,20 @@ with the same chat alone about as far at 16 lanes as at 8 (greedy, numeric drift
 early, at 18 characters ("thinking thinking"), does so identically at 8 lanes and on master without
 speculation. RTX 3090 NOT RUN.
 
+**Batched prefill of a burst (2026-12-01, `--prefill-batch-tokens 4096`, opt-in).** Several waiting
+prompts prefill as one step: each layer's projections and FFN run once over all their tokens, and only
+attention and the Gated DeltaNet recurrence run per prompt. Bursts of unique chat prompts through
+`ninfer-serve` with the router's 35B flags, 32 tokens out, 200 W, three runs each, no throttling:
+
+| Burst | Mean time to first token, off → on | p90 | Whole burst |
+|---|---|---|---|
+| 8 × 250 tokens | 707 → **502 ms** | 1,286 → 504 ms | 1.68 → 1.10 s |
+| 8 × 1,000 tokens | 1,375 → **1,148 ms** | 2,444 → 1,519 ms | 2.77 → 2.06 s |
+| 4 × 500 tokens | 498 → **456 ms** | 768 → 457 ms | 1.07 → 0.82 s |
+
+Output matches unbatched prefill to rounding,
+not bit for bit (see [serving.md](serving.md#execution-behavior)). RTX 3090 NOT RUN.
+
 ### Qwen3.8-Flash-Next
 
 **2026-11-27: requests that offer tools, or ask for JSON, now use MTP** (#501). Such a request's whole

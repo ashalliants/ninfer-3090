@@ -195,6 +195,7 @@ inline constexpr std::uint32_t kMaximumPrefillYieldRemainingMs = 3'600'000;
 inline constexpr std::uint32_t kMaximumPrefillDecodeSharePercent = 90;
 // PrefillScheduleOptions::layer_slices: more slices than this leaves a few layers per slice.
 inline constexpr std::uint32_t kMaximumPrefillLayerSlices = 16;
+inline constexpr std::uint32_t kMaximumPrefillBatchTokens = 65536;
 // FlashNextOptions::ngram_keepalive_ms: keep-alive reads run for this long after the last request,
 // and the period between them is at most this (a longer one would never fire).
 inline constexpr std::uint32_t kNgramKeepaliveWindowMs = 60'000;
@@ -643,6 +644,16 @@ struct PrefillScheduleOptions {
     // while the neighbour lasts. A chunk with media, a DFlash backend or a pipeline split runs
     // whole. 0 or 1 (the default) never slices; at most 16.
     std::uint32_t layer_slices = 0;
+    // Qwen3.5/3.6 models: run the prefill steps of several waiting prompts as one batched step of
+    // at most this many prompt tokens (and at most one --prefill-chunk). Each layer's attention or
+    // Linear Attention runs per prompt and its FFN once over all of them, so its weights are read
+    // once per batch instead of once per prompt; on the MoE model, where they are most of a
+    // layer's bytes, a burst of short prompts prefills faster. A prompt joins only with its whole
+    // remaining text (no media, lossy prefill, logprobs, grammar, LoRA, control vector or DFlash
+    // backend), so long prompts still prefill alone. Batched results match solo prefill to the FFN
+    // kernels' rounding, not bit for bit: their routes depend on the batch's width. Not combined
+    // with a stall budget, a decode share or layer slices. 0 (the default) never batches.
+    std::uint32_t batch_tokens = 0;
     // Two prefills in rotation on one GPU finish no sooner than one after the other (a prefill
     // step already uses the whole card), so rotation only delays the first to finish. Shortest
     // runs them one at a time, shortest deadline first; see PrefillOrder. Rotate by default.
@@ -2293,6 +2304,9 @@ struct RuntimeStats {
     // (PrefillScheduleOptions::layer_slices): each boundary is a point where a neighbour decoded.
     std::uint64_t sliced_prefill_steps              = 0;
     std::uint64_t prefill_slice_boundaries          = 0;
+    // Batched prefill steps (PrefillScheduleOptions::batch_tokens) and the prompts they carried.
+    std::uint64_t batched_prefill_steps             = 0;
+    std::uint64_t batched_prefill_members           = 0;
     // Lossy long-prompt prefill (LossyPrefillOptions), one outcome per request that took the path:
     // its selection dropped tokens and the kept ones were prefilled (completed); the selection
     // kept everything, or the request found the one scout taken and prefilled in full (skipped);

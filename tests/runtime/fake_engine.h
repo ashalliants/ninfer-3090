@@ -331,6 +331,12 @@ struct PrefillProgress {
     std::vector<ContextTransferObservation> landed_transfers;
 };
 
+// Program::advance_prefill_batch's result (models/qwen3_5/program/program.h).
+struct PrefillBatchProgress {
+    std::vector<PrefillProgress> members;
+    std::optional<PendingBatch> pending;
+};
+
 struct ReplayProgress {
     bool capture_ready             = false;
     std::uint32_t processed_tokens = 0;
@@ -564,6 +570,7 @@ struct Event {
     bool snapshot            = false;
     std::uint32_t slice      = 0;     // prefill: which layer slice of its chunk this call ran
     bool partial             = false; // prefill: more slices of this chunk remain
+    bool batched             = false; // prefill: part of a batched step (advance_prefill_batch)
     // When the unit started: events are built before the fake sleeps out the unit's cost.
     std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
 };
@@ -615,6 +622,14 @@ public:
     void set_admission_reclaim_steps(std::uint32_t steps) noexcept {
         reclaim_steps_.store(steps, std::memory_order_release);
     }
+    // Every Bind settles only on its `polls + 1`-th poll, as a real one does across worker cycles
+    // when it has KV pages or state to set up (a warm server).
+    void set_bind_polls(std::uint32_t polls) noexcept { bind_polls_ = polls; }
+    // A device state pool of `slots` (0: unlimited), as the real Program's: a bound lane holds one,
+    // and a prefilling lane reserves one more for its prompt's capture as it binds, and again
+    // whenever the Engine prepares its next step and a slot is free (prepare_capture). A Bind finds the pool full as a state-slot
+    // shortage, which reclaim_capture_reservation can ease by giving up one such reservation.
+    void set_state_slots(std::uint32_t slots) noexcept { state_slots_ = slots; }
     [[nodiscard]] std::uint32_t scout_pause_refusals() const noexcept {
         return scout_pause_refusals_.load(std::memory_order_acquire);
     }
@@ -795,7 +810,20 @@ public:
         return {.reserved = true};
     }
     void release_units(std::span<const SequenceHandle>) noexcept {}
-    [[nodiscard]] bool reclaim_capture_reservation(ContextResourceUsage) { return false; }
+    [[nodiscard]] bool reclaim_capture_reservation(ContextResourceUsage shortage) {
+        if (!shortage.state_slots) { return false; }
+        for (Lane& lane : lanes_) {
+            if (lane.capture_reserved) {
+                lane.capture_reserved = false;
+                capture_reservations_reclaimed_.fetch_add(1, std::memory_order_acq_rel);
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] std::uint32_t capture_reservations_reclaimed() const noexcept {
+        return capture_reservations_reclaimed_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] ResourceReservation reserve_vision_window(SequenceHandle) { return {.reserved = true}; }
     [[nodiscard]] bool vision_pending(SequenceHandle) const noexcept { return false; }
     bool poll_vision() { return false; }
@@ -831,6 +859,9 @@ public:
         if (resume == nullptr && reclaim_steps_.load(std::memory_order_acquire) != 0) {
             return {.reserved = false, .shortage = {.main_kv_pages = 1}};
         }
+        if (state_slots_ != 0 && state_slots_used() >= state_slots_) {
+            return {.reserved = false, .shortage = {.state_slots = 1}};
+        }
         Transaction tx;
         tx.kind = ContextOperationKind::Bind;
         tx.lane = lane.value;
@@ -839,6 +870,7 @@ public:
         tx.base_plan     = base;
         tx.cursor        = source.reused_tokens;
         tx.base          = source.reused_tokens;
+        tx.polls_left    = bind_polls_;
         if (resume != nullptr) {
             tx.cursor    = resume->frontier();
             tx.generated = resume->generated();
@@ -884,8 +916,19 @@ public:
         return true;
     }
     [[nodiscard]] bool capture_is_input(SequenceHandle) const { return false; }
-    [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle) {
-        return std::nullopt;
+    // With set_state_slots: a prefilling lane without a capture reservation takes a free slot for
+    // one, as the real Program's reserve_capture_destination does each time the Engine prepares the
+    // lane's next prefill step. With the pool full it goes without (the real one reclaims or
+    // falls back to a Host destination; neither matters here).
+    [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle sequence) {
+        if (state_slots_ == 0 || !valid(sequence)) { return std::nullopt; }
+        Lane& lane = lanes_[sequence.lane];
+        if (lane.capture_reserved || lane.cursor >= lane.prompt ||
+            state_slots_used() >= state_slots_) {
+            return std::nullopt;
+        }
+        lane.capture_reserved = true;
+        return CapturePreparation{.frontier = lane.prompt, .reserved = true};
     }
     void skip_capture(SequenceHandle sequence) {
         if (valid(sequence)) { lanes_[sequence.lane].capture_pending = false; }
@@ -897,6 +940,12 @@ public:
         ContextProgress progress;
         if (!transaction_) {
             progress.complete = true;
+            return progress;
+        }
+        if (transaction_->kind == ContextOperationKind::Bind && transaction_->polls_left != 0) {
+            --transaction_->polls_left;
+            progress.kind     = transaction_->kind;
+            progress.advanced = true;
             return progress;
         }
         const Transaction tx = *transaction_;
@@ -918,6 +967,10 @@ public:
             lane.cursor     = tx.cursor;
             lane.generated  = tx.generated;
             lane.decoding   = tx.cursor >= tx.prompt_tokens && tx.generated != 0;
+            // A prompt still to prefill reserves its capture's slot as it binds (set_state_slots).
+            if (state_slots_ != 0 && lane.cursor < lane.prompt && state_slots_used() < state_slots_) {
+                lane.capture_reserved = true;
+            }
             if (tx.lossy) {
                 lane.lossy = Lossy{.phase = LossyPhase::Exact, .exact_end = tx.lossy->exact_end};
             }
@@ -1008,7 +1061,7 @@ public:
         const bool sliced = lane.slice_count != 0;
         const bool last   = !sliced || lane.slice_index + 1 >= lane.slice_count;
         Event event{Event::Kind::Prefill, sequence.lane, lane.plan, last ? step : 0U, max_tokens,
-                    lane.cursor, false, lane.slice_index, !last};
+                    lane.cursor, false, lane.slice_index, !last, batching_};
         hook(event);
         if (cost_.prefill_sleep.count() != 0) { std::this_thread::sleep_for(cost_.prefill_sleep); }
         PrefillProgress progress;
@@ -1049,6 +1102,52 @@ public:
             lane.pending     = true;
         }
         return progress;
+    }
+    // A step the real Program could batch: no lossy path, no chunk begun in slices, and the whole
+    // remaining prompt within one chunk.
+    // The real Program merges a prompt's last capture split under batched prefill; the fake's
+    // steps stop at no capture of their own, so it only records the request.
+    void set_merge_capture_splits(bool on) noexcept { merge_capture_splits = on; }
+    bool merge_capture_splits = false;
+    [[nodiscard]] std::uint32_t batchable_prefill_tokens(SequenceHandle sequence) const noexcept {
+        if (!valid(sequence)) { return 0; }
+        const Lane& lane = lanes_[sequence.lane];
+        if (lane.lossy || lane.slice_count != 0 || lane.capture_pending || lane.pending ||
+            lane.cursor >= lane.prompt) {
+            return 0;
+        }
+        const std::uint32_t remaining = lane.prompt - lane.cursor;
+        return remaining <= chunk_ ? remaining : 0;
+    }
+    // Each member's step, as advance_prefill runs it; the members that finish their prompts share
+    // one Begin transaction, in batch order. Every member's event says it was batched.
+    [[nodiscard]] PrefillBatchProgress advance_prefill_batch(std::span<const SequenceHandle> sequences,
+                                                           ExecutionTiming* = nullptr) {
+        std::uint32_t total = 0;
+        for (const auto sequence : sequences) {
+            const std::uint32_t tokens = batchable_prefill_tokens(sequence);
+            if (tokens == 0) { throw std::logic_error("fake program: a member is not batchable"); }
+            total += tokens;
+        }
+        if (sequences.size() < 2 || total > chunk_) {
+            throw std::logic_error("fake program: invalid batched prefill membership");
+        }
+        PrefillBatchProgress out;
+        PendingBatch pending;
+        batching_ = true;
+        for (const auto sequence : sequences) {
+            PrefillProgress progress = advance_prefill(sequence);
+            if (progress.pending) {
+                pending.rows_.push_back(progress.pending->rows_.front());
+                pending.tokens_.push_back(progress.pending->tokens_.front());
+                pending.logprobs_.push_back(std::move(progress.pending->logprobs_.front()));
+                progress.pending.reset();
+            }
+            out.members.push_back(std::move(progress));
+        }
+        batching_ = false;
+        if (!pending.rows_.empty()) { out.pending = std::move(pending); }
+        return out;
     }
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, ExecutionTiming* = nullptr) {
         throw std::logic_error("the fake never replays: its pause always saves a snapshot");
@@ -1304,7 +1403,17 @@ private:
         std::optional<Lossy> lossy;
         std::uint32_t scouted = 0; // tokens of U the running scout has covered
         bool capture_pending  = false; // advance_prefill offered a capture not yet taken
+        bool capture_reserved = false; // holds a state slot for its capture (set_state_slots)
     };
+    // Bound lanes, their capture reservations and a Bind in flight (set_state_slots).
+    [[nodiscard]] std::uint32_t state_slots_used() const noexcept {
+        std::uint32_t used = transaction_ && transaction_->kind == ContextOperationKind::Bind ? 1 : 0;
+        for (const Lane& lane : lanes_) {
+            used += (lane.bound ? 1U : 0U) + (lane.capture_reserved ? 1U : 0U);
+        }
+        return used;
+    }
+    bool batching_ = false; // advance_prefill is running a member of a batched step
     struct Transaction {
         ContextOperationKind kind = ContextOperationKind::Bind;
         std::uint32_t lane        = 0;
@@ -1317,6 +1426,7 @@ private:
         RequestBasePlan base_plan;
         std::uint32_t base        = 0;
         std::optional<CarriedLossy> lossy;
+        std::uint32_t polls_left  = 0; // set_bind_polls
     };
 
     [[nodiscard]] const RestoredPoint* restored_point(CheckpointHandle handle) const noexcept {
@@ -1436,6 +1546,9 @@ private:
     bool lossy_supported_                = true;
     bool decode_shortage_while_scouting_ = false;
     std::atomic<std::uint32_t> reclaim_steps_{0};
+    std::uint32_t bind_polls_ = 0;
+    std::uint32_t state_slots_ = 0;
+    std::atomic<std::uint32_t> capture_reservations_reclaimed_{0};
     std::atomic<std::uint32_t> scout_pause_refusals_{0};
     mutable std::mutex log_mutex_;
     std::vector<Event> log_;

@@ -934,22 +934,21 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
 }
 
 void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase ph) {
-    const auto& p  = std::get<AttentionParameters>(w.mixer);
-    cudaStream_t s = ctx_.stream;
-    const int T    = x.ne[1];
+    const int T                  = x.ne[1];
+    const AttentionInputs inputs = attention_inputs(w, x, ph == Phase::Prefill);
+    Tensor a = inputs.attention.view({dimension(config_.attention->head_dim),
+                                      dimension(config_.attention->num_attention_heads), T});
+    attention_core(fidx, inputs.query, inputs.key, inputs.value, a);
+    attention_output(w, inputs.gate, a, x, ph);
+}
+
+void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a) {
+    const int T = qn.ne[2];
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
     }
-    const AttentionInputs inputs = attention_inputs(w, x, ph == Phase::Prefill);
-    Tensor gate                  = inputs.gate;
-    Tensor v                     = inputs.value;
-    Tensor qn                    = inputs.query;
-    Tensor kn                    = inputs.key;
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
-
-    Tensor a = inputs.attention.view({dimension(config_.attention->head_dim),
-                                      dimension(config_.attention->num_attention_heads), T});
     const Tensor& kv_table_rows =
         active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
     if (active_sequence_batch_ != 0) {
@@ -989,7 +988,14 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
             ctx_.execution_view());
     }
-    Tensor gated = a.view({dimension(config_.attention->query_width()), T});
+}
+
+void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor a, Tensor& x,
+                                   Phase ph) {
+    const auto& p  = std::get<AttentionParameters>(w.mixer);
+    cudaStream_t s = ctx_.stream;
+    const int T    = x.ne[1];
+    Tensor gated   = a.view({dimension(config_.attention->query_width()), T});
     if (rotated(p.output.hadamard_signs)) {
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
         project_add(gated, p.output, x, work_, s, InputBasis::Rotated, ph == Phase::Prefill);
@@ -1004,6 +1010,12 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
 }
 
 void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase ph) {
+    if (ph != Phase::Verify) {
+        GdnColumns columns = gdn_columns(w, x, ph);
+        gdn_sequence(std::get<GdnParameters>(w.mixer), gidx, columns);
+        gdn_output(w, columns.output, columns.gate, x, gidx, ph);
+        return;
+    }
     const auto& p  = std::get<GdnParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
@@ -1021,77 +1033,45 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
-    if (ph == Phase::Verify) {
-        if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
-            throw std::logic_error(
-                "Verify GDN requires an explicit sequence batch and state slots");
-        }
-        const std::int32_t width = active_sequence_width_;
-        if (width <= 0 || width * active_sequence_batch_ != T) {
-            throw std::logic_error("GDN sequence batch binding does not match aggregate columns");
-        }
-        if (gdn_state_action_ == GdnStateAction::UpdateInPlace && width != 1) {
-            throw std::logic_error("In-place batched GDN update requires width one");
-        }
-        Tensor projection_input =
-            h.view({dimension(config_.hidden_size), width, active_sequence_batch_});
-        Tensor query_output =
-            qc.view({dimension(config_.gdn->key_width()), width, active_sequence_batch_});
-        Tensor key_output =
-            kc.view({dimension(config_.gdn->key_width()), width, active_sequence_batch_});
-        Tensor value_output =
-            vc.view({dimension(config_.gdn->value_width()), width, active_sequence_batch_});
-        Tensor gate_output =
-            z.view({dimension(config_.gdn->value_width()), width, active_sequence_batch_});
-        const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
-        Tensor conv_states         = gdn_pool.pool->layer_view(gdn_pool.local).conv;
-        const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
-        if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
-            if (replay_records_ == nullptr) {
-                throw std::logic_error("Replay-record GDN has no record storage");
-            }
-            GdnReplayRecordLayer records = replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_);
-            gdn_projection_record(projection_input, p, *config_.gdn, conv_states, valid,
-                                  *active_linear_state_source_slots_, records.conv, query_output,
-                                  key_output, value_output, gate_output, work_, s,
-                                  projection_basis);
-        } else {
-            gdn_projection_snapshot(
-                projection_input, p, *config_.gdn, conv_states, valid,
-                *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
-                query_output, key_output, value_output, gate_output, work_, s, projection_basis);
-        }
-    } else {
-        Tensor qkv    = workspace::gdn_prefill_conv(work_, config_, T);
-        Tensor z_flat = z.view({dimension(config_.gdn->value_width()), T});
-        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, ph == Phase::Prefill);
-        const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
-        Tensor conv_state_in       = gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_source_slot_);
-        Tensor conv_state_out =
-            gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_destination_slot_);
-        if (active_state_cut_count_ > 0) {
-            // A checkpoint inside the chunk (set_prefill_state_split): the columns run in pieces
-            // at every cut, the piece ending at the checkpoint into its slot and the others into
-            // the destination, each starting from the state the previous one left.
-            Tensor conv_state_at =
-                gdn_pool.pool->conv_slot(gdn_pool.local, prefill_state_split_slot_);
-            for_each_state_piece(T, [&](std::int32_t first, std::int32_t count, bool from_split,
-                                        bool into_split, bool from_source) {
-                const Tensor& in = from_source ? conv_state_in
-                                   : from_split ? conv_state_at
-                                                : conv_state_out;
-                Tensor& out      = into_split ? conv_state_at : conv_state_out;
-                Tensor x_part = qkv.slice(1, first, count), q_part = qc.slice(1, first, count),
-                       k_part = kc.slice(1, first, count), v_part = vc.slice(1, first, count);
-                ops::causal_conv1d_silu_split(x_part, p.convolution, in, out, q_part, k_part,
-                                              v_part, s);
-            });
-        } else {
-            ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state_in, conv_state_out, qc,
-                                          kc, vc, s);
-        }
+    if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
+        throw std::logic_error(
+            "Verify GDN requires an explicit sequence batch and state slots");
     }
-
+    const std::int32_t width = active_sequence_width_;
+    if (width <= 0 || width * active_sequence_batch_ != T) {
+        throw std::logic_error("GDN sequence batch binding does not match aggregate columns");
+    }
+    if (gdn_state_action_ == GdnStateAction::UpdateInPlace && width != 1) {
+        throw std::logic_error("In-place batched GDN update requires width one");
+    }
+    Tensor projection_input =
+        h.view({dimension(config_.hidden_size), width, active_sequence_batch_});
+    Tensor query_output =
+        qc.view({dimension(config_.gdn->key_width()), width, active_sequence_batch_});
+    Tensor key_output =
+        kc.view({dimension(config_.gdn->key_width()), width, active_sequence_batch_});
+    Tensor value_output =
+        vc.view({dimension(config_.gdn->value_width()), width, active_sequence_batch_});
+    Tensor gate_output =
+        z.view({dimension(config_.gdn->value_width()), width, active_sequence_batch_});
+    const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+    Tensor conv_states         = gdn_pool.pool->layer_view(gdn_pool.local).conv;
+    const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+    if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+        if (replay_records_ == nullptr) {
+            throw std::logic_error("Replay-record GDN has no record storage");
+        }
+        GdnReplayRecordLayer records = replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_);
+        gdn_projection_record(projection_input, p, *config_.gdn, conv_states, valid,
+                              *active_linear_state_source_slots_, records.conv, query_output,
+                              key_output, value_output, gate_output, work_, s,
+                              projection_basis);
+    } else {
+        gdn_projection_snapshot(
+            projection_input, p, *config_.gdn, conv_states, valid,
+            *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
+            query_output, key_output, value_output, gate_output, work_, s, projection_basis);
+    }
     Tensor q_recurrent = qc.view({dimension(config_.gdn->linear_key_head_dim),
                                   dimension(config_.gdn->linear_num_key_heads), T});
     Tensor k_recurrent = kc.view({dimension(config_.gdn->linear_key_head_dim),
@@ -1102,74 +1082,162 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor o  = workspace::gdn_recurrent_output(work_, config_, T)
                    .view({dimension(config_.gdn->linear_value_head_dim),
                           dimension(config_.gdn->linear_num_value_heads), T});
-    if (ph == Phase::Verify) {
-        const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
-        Tensor recurrent_states  = recurrent_pool.pool->layer_view(recurrent_pool.local).recurrent;
-        const std::int32_t width = active_sequence_width_;
-        Tensor q_batch           = q_recurrent.view({dimension(config_.gdn->linear_key_head_dim),
-                                                     dimension(config_.gdn->linear_num_key_heads), width,
-                                                     active_sequence_batch_});
-        Tensor k_batch           = k_recurrent.view({dimension(config_.gdn->linear_key_head_dim),
-                                                     dimension(config_.gdn->linear_num_key_heads), width,
-                                                     active_sequence_batch_});
-        Tensor v_batch           = vv.view({dimension(config_.gdn->linear_value_head_dim),
-                                            dimension(config_.gdn->linear_num_value_heads), width,
-                                            active_sequence_batch_});
-        Tensor g_batch =
-            g.view({dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
-        Tensor beta_batch = beta.view(
-            {dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
-        Tensor out_batch =
-            o.view({dimension(config_.gdn->linear_value_head_dim),
-                    dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
-        const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
-        if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
-            GdnReplayRecordLayer records = replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_);
-            ops::gated_delta_net_replay_record(
-                q_batch, k_batch, v_batch, g_batch, beta_batch,
-                static_cast<float>(
-                    1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
-                recurrent_states, valid, *active_linear_state_source_slots_, records.key,
-                records.value, records.gate, out_batch, s);
-        } else {
-            ops::gated_delta_net_batch_update(
-                q_batch, k_batch, v_batch, g_batch, beta_batch,
-                static_cast<float>(
-                    1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
-                /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
-                *active_linear_state_destination_slots_, out_batch, s);
-        }
+    const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+    Tensor recurrent_states  = recurrent_pool.pool->layer_view(recurrent_pool.local).recurrent;
+    Tensor q_batch           = q_recurrent.view({dimension(config_.gdn->linear_key_head_dim),
+                                                 dimension(config_.gdn->linear_num_key_heads), width,
+                                                 active_sequence_batch_});
+    Tensor k_batch           = k_recurrent.view({dimension(config_.gdn->linear_key_head_dim),
+                                                 dimension(config_.gdn->linear_num_key_heads), width,
+                                                 active_sequence_batch_});
+    Tensor v_batch           = vv.view({dimension(config_.gdn->linear_value_head_dim),
+                                        dimension(config_.gdn->linear_num_value_heads), width,
+                                        active_sequence_batch_});
+    Tensor g_batch =
+        g.view({dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
+    Tensor beta_batch = beta.view(
+        {dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
+    Tensor out_batch =
+        o.view({dimension(config_.gdn->linear_value_head_dim),
+                dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
+    if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+        GdnReplayRecordLayer records = replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_);
+        ops::gated_delta_net_replay_record(
+            q_batch, k_batch, v_batch, g_batch, beta_batch,
+            static_cast<float>(
+                1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
+            recurrent_states, valid, *active_linear_state_source_slots_, records.key,
+            records.value, records.gate, out_batch, s);
     } else {
-        const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
-        Tensor recurrent_state_in =
-            recurrent_pool.pool->recurrent_slot(recurrent_pool.local, linear_state_source_slot_);
-        Tensor recurrent_state_out = recurrent_pool.pool->recurrent_slot(
-            recurrent_pool.local, linear_state_destination_slot_);
-        const float scale = static_cast<float>(
-            1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim)));
-        if (active_state_cut_count_ > 0) {
-            // In the convolution's pieces (above).
-            Tensor recurrent_state_at =
-                recurrent_pool.pool->recurrent_slot(recurrent_pool.local, prefill_state_split_slot_);
-            for_each_state_piece(T, [&](std::int32_t first, std::int32_t count, bool from_split,
-                                        bool into_split, bool from_source) {
-                const Tensor& in = from_source ? recurrent_state_in
-                                   : from_split ? recurrent_state_at
-                                                : recurrent_state_out;
-                Tensor& out      = into_split ? recurrent_state_at : recurrent_state_out;
-                Tensor out_part  = o.slice(2, first, count);
-                ops::gated_delta_net(q_recurrent.slice(2, first, count),
-                                     k_recurrent.slice(2, first, count), vv.slice(2, first, count),
-                                     g.slice(1, first, count), beta.slice(1, first, count), scale,
-                                     /*normalize_qk=*/true, work_, in, out, out_part,
-                                     ctx_.execution_view());
-            });
-        } else {
-            ops::gated_delta_net(q_recurrent, k_recurrent, vv, g, beta, scale,
-                                 /*normalize_qk=*/true, work_, recurrent_state_in,
-                                 recurrent_state_out, o, ctx_.execution_view());
-        }
+        ops::gated_delta_net_batch_update(
+            q_batch, k_batch, v_batch, g_batch, beta_batch,
+            static_cast<float>(
+                1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
+            /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
+            *active_linear_state_destination_slots_, out_batch, s);
     }
+    gdn_output(w, o, z, x, gidx, ph);
+}
+
+TextContext::GdnColumns TextContext::gdn_columns(const BlockParameters& w, const Tensor& x,
+                                                  Phase ph) {
+    const auto& p  = std::get<GdnParameters>(w.mixer);
+    cudaStream_t s = ctx_.stream;
+    const int T    = x.ne[1];
+
+    const auto control = workspace::gdn_control(work_, config_, T);
+    Tensor h           = control.hidden;
+    GdnColumns out;
+    out.g    = control.g;
+    out.beta = control.beta;
+    const InputBasis projection_basis = gdn_norm_control(
+        x, w.input_norm, config_.rms_norm_eps, p, h, out.g, out.beta, work_, ctx_.execution_view());
+
+    const auto projection = workspace::gdn_projection(work_, config_, T);
+    out.gate  = projection.output_gate.view({dimension(config_.gdn->linear_value_head_dim),
+                                             dimension(config_.gdn->linear_num_value_heads), T});
+    out.query = projection.query;
+    out.key   = projection.key;
+    out.value = projection.value;
+    out.qkv   = workspace::gdn_prefill_conv(work_, config_, T);
+    Tensor z_flat = out.gate.view({dimension(config_.gdn->value_width()), T});
+    gdn_projection(h, p, out.qkv, z_flat, work_, s, projection_basis, ph == Phase::Prefill);
+    out.output = workspace::gdn_recurrent_output(work_, config_, T)
+                     .view({dimension(config_.gdn->linear_value_head_dim),
+                            dimension(config_.gdn->linear_num_value_heads), T});
+    return out;
+}
+
+TextContext::GdnColumns TextContext::GdnColumns::slice(std::int32_t first,
+                                                       std::int32_t count) const {
+    return {.g      = g.slice(1, first, count),
+            .beta   = beta.slice(1, first, count),
+            .qkv    = qkv.slice(1, first, count),
+            .query  = query.slice(1, first, count),
+            .key    = key.slice(1, first, count),
+            .value  = value.slice(1, first, count),
+            .gate   = gate.slice(2, first, count),
+            .output = output.slice(2, first, count)};
+}
+
+void TextContext::gdn_sequence(const GdnParameters& p, int gidx, GdnColumns& columns) {
+    cudaStream_t s = ctx_.stream;
+    const int T    = columns.qkv.ne[1];
+    Tensor& qkv    = columns.qkv;
+    Tensor& qc     = columns.query;
+    Tensor& kc     = columns.key;
+    Tensor& vc     = columns.value;
+    Tensor& g      = columns.g;
+    Tensor& beta   = columns.beta;
+    Tensor& o      = columns.output;
+    const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+    Tensor conv_state_in       = gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_source_slot_);
+    Tensor conv_state_out =
+        gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_destination_slot_);
+    if (active_state_cut_count_ > 0) {
+        // A checkpoint inside the chunk (set_prefill_state_split): the columns run in pieces
+        // at every cut, the piece ending at the checkpoint into its slot and the others into
+        // the destination, each starting from the state the previous one left.
+        Tensor conv_state_at =
+            gdn_pool.pool->conv_slot(gdn_pool.local, prefill_state_split_slot_);
+        for_each_state_piece(T, [&](std::int32_t first, std::int32_t count, bool from_split,
+                                    bool into_split, bool from_source) {
+            const Tensor& in = from_source ? conv_state_in
+                               : from_split ? conv_state_at
+                                            : conv_state_out;
+            Tensor& out      = into_split ? conv_state_at : conv_state_out;
+            Tensor x_part = qkv.slice(1, first, count), q_part = qc.slice(1, first, count),
+                   k_part = kc.slice(1, first, count), v_part = vc.slice(1, first, count);
+            ops::causal_conv1d_silu_split(x_part, p.convolution, in, out, q_part, k_part,
+                                          v_part, s);
+        });
+    } else {
+        ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state_in, conv_state_out, qc,
+                                      kc, vc, s);
+    }
+
+    Tensor q_recurrent = qc.view({dimension(config_.gdn->linear_key_head_dim),
+                                  dimension(config_.gdn->linear_num_key_heads), T});
+    Tensor k_recurrent = kc.view({dimension(config_.gdn->linear_key_head_dim),
+                                  dimension(config_.gdn->linear_num_key_heads), T});
+    Tensor vv = vc.view({dimension(config_.gdn->linear_value_head_dim),
+                         dimension(config_.gdn->linear_num_value_heads), T});
+    const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+    Tensor recurrent_state_in =
+        recurrent_pool.pool->recurrent_slot(recurrent_pool.local, linear_state_source_slot_);
+    Tensor recurrent_state_out = recurrent_pool.pool->recurrent_slot(
+        recurrent_pool.local, linear_state_destination_slot_);
+    const float scale = static_cast<float>(
+        1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim)));
+    if (active_state_cut_count_ > 0) {
+        // In the convolution's pieces (above).
+        Tensor recurrent_state_at =
+            recurrent_pool.pool->recurrent_slot(recurrent_pool.local, prefill_state_split_slot_);
+        for_each_state_piece(T, [&](std::int32_t first, std::int32_t count, bool from_split,
+                                    bool into_split, bool from_source) {
+            const Tensor& in = from_source ? recurrent_state_in
+                               : from_split ? recurrent_state_at
+                                            : recurrent_state_out;
+            Tensor& out      = into_split ? recurrent_state_at : recurrent_state_out;
+            Tensor out_part  = o.slice(2, first, count);
+            ops::gated_delta_net(q_recurrent.slice(2, first, count),
+                                 k_recurrent.slice(2, first, count), vv.slice(2, first, count),
+                                 g.slice(1, first, count), beta.slice(1, first, count), scale,
+                                 /*normalize_qk=*/true, work_, in, out, out_part,
+                                 ctx_.execution_view());
+        });
+    } else {
+        ops::gated_delta_net(q_recurrent, k_recurrent, vv, g, beta, scale,
+                             /*normalize_qk=*/true, work_, recurrent_state_in,
+                             recurrent_state_out, o, ctx_.execution_view());
+    }
+}
+
+void TextContext::gdn_output(const BlockParameters& w, Tensor o, Tensor z, Tensor& x, int gidx,
+                             Phase ph) {
+    const auto& p  = std::get<GdnParameters>(w.mixer);
+    cudaStream_t s = ctx_.stream;
+    const int T    = x.ne[1];
     // The new state is not read here, so the layer's output (computed from it) stands in for it:
     // a NaN or an FP16 overflow in the state reaches `o` in the same step.
     if (tripwire_ != nullptr && tripwire_probes_gdn_layer(static_cast<std::uint32_t>(gidx))) {
@@ -1643,18 +1711,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     for (; t0 < T;) {
         int len = std::min(chunk, T - t0);
         if (split_rel > 0 && t0 < split_rel && t0 + len > split_rel) { len = split_rel - t0; }
-        {
-            const std::int64_t state_split = prefill_state_split_frontier_ - base64 - t0;
-            active_state_split_column_ =
-                state_split > 0 && state_split < len ? static_cast<std::int32_t>(state_split) : -1;
-            active_state_cut_count_ = 0;
-            if (active_state_split_column_ > 0) {
-                // Every boundary inside the chunk is a cut, however many there are (#656).
-                prefill_state_cuts(active_state_split_column_, prefill_state_split_boundaries_,
-                                   base64 + t0, len, active_state_cuts_);
-                active_state_cut_count_ = static_cast<std::int32_t>(active_state_cuts_.size());
-            }
-        }
+        bind_state_split(base64 + t0, len);
         work_.reset();
 
         VisionChunk vision_chunk;
@@ -1822,32 +1879,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                             : work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
             ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, xf, s);
 
-            if (is_last) {
-                Tensor last_xf = xf.slice(1, len - 1, 1);
-                Tensor logits  = matrix_window(io_.logits, 1);
-                project(last_xf, *lm_head_, logits, work_, s);
-                // Set io_.pos to the bonus token's absolute position (base + T) before picking so
-                // the sampler RNG is keyed by it (prefill purpose keeps it distinct from the first
-                // decode step, which reuses the same io_.pos).
-                ops::set_i32_scalar(io_.pos, base_i + T, s);
-                ops::set_i32_scalar(io_.rope_pos, base_i + T + rope_delta_, s);
-                if (sampling_config_ != nullptr) {
-                    ops::sample(logits, io_.token,
-                                dimension(parameters_.model.resources().public_token_count),
-                                sampling_config_, io_.pos, ops::kSamplePurposePrefill, work_, s);
-                } else {
-                    ops::argmax(logits, io_.token,
-                                dimension(parameters_.model.resources().public_token_count), s);
-                }
-                if (logprobs_ != nullptr) {
-                    Tensor chosen       = logprobs_->chosen;
-                    Tensor top_ids      = logprobs_->top_ids;
-                    Tensor top_logprobs = logprobs_->top_logprobs;
-                    ops::top_logprobs(logits, io_.token,
-                                      dimension(parameters_.model.resources().public_token_count),
-                                      logprobs_->k, chosen, top_ids, top_logprobs, s);
-                }
-            }
+            if (is_last) { sample_prompt_end(xf.slice(1, len - 1, 1), base_i + T); }
 
             if (prepare_mtp_prompt) {
                 const std::uint32_t alignment_tokens =
@@ -1904,35 +1936,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     }
                     mtp_input_embeddings_ptr = &mtp_input_embeddings;
                 }
-                if (is_last && mtp_proposal_extent_ != 0) {
-                    Tensor logits = matrix_window(io_.logits, 1);
-                    Tensor draft0 = io_.mtp->draft_tokens.slice(0, 0, 1);
-                    mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, positions,
-                                      rope_positions, chunk_envelope, true, &io_.mtp->ar_hidden,
-                                      &logits, &draft0);
-
-                    Tensor ar_position = io_.mtp->position.slice(0, 0, 1);
-                    ops::set_i32_scalar(ar_position, base_i + T, s);
-                    for (int i = 1; i < static_cast<int>(mtp_proposal_extent_); ++i) {
-                        Tensor prev_token = io_.mtp->draft_tokens.slice(0, i - 1, 1);
-                        Tensor next_token = io_.mtp->draft_tokens.slice(0, i, 1);
-                        Tensor next_hidden =
-                            work_.alloc(DType::BF16, {dimension(config_.hidden_size), 1});
-                        const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i);
-                        const ops::CausalAttentionExecutionEnvelope ar_envelope{ar_visible,
-                                                                                ar_visible};
-                        mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position,
-                                            ar_envelope, next_hidden, logits, next_token);
-                        CUDA_CHECK(cudaMemcpyAsync(io_.mtp->ar_hidden.data, next_hidden.data,
-                                                   io_.mtp->ar_hidden.bytes(),
-                                                   cudaMemcpyDeviceToDevice, s));
-                        ops::increment_i32_scalar(ar_position, s);
-                    }
-                } else {
-                    mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, positions,
-                                      rope_positions, chunk_envelope, false, nullptr, nullptr,
-                                      nullptr);
-                }
+                mtp_prompt_tail(mtp_ids, xf, mtp_input_embeddings_ptr, positions, rope_positions,
+                                chunk_envelope, is_last, base_i + T);
             }
 
             if (active_state_split_column_ > 0 && rewrite_checkpoint_hidden_output_ != nullptr) {
@@ -1986,6 +1991,386 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     return PrefillChunkResult{.processed_tokens = static_cast<std::uint32_t>(t0),
                               .finalized        = finalize_at_end && t0 == T,
                               .timing           = timing.finish()};
+}
+
+void TextContext::bind_state_split(std::int64_t chunk_begin, std::int32_t length) {
+    const std::int64_t state_split = prefill_state_split_frontier_ - chunk_begin;
+    active_state_split_column_ =
+        state_split > 0 && state_split < length ? static_cast<std::int32_t>(state_split) : -1;
+    active_state_cut_count_ = 0;
+    if (active_state_split_column_ > 0) {
+        // Every boundary inside the chunk is a cut, however many there are (#656).
+        prefill_state_cuts(active_state_split_column_, prefill_state_split_boundaries_, chunk_begin,
+                           length, active_state_cuts_);
+        active_state_cut_count_ = static_cast<std::int32_t>(active_state_cuts_.size());
+    }
+}
+
+void TextContext::sample_prompt_end(const Tensor& last_hidden, std::int32_t position) {
+    cudaStream_t s = ctx_.stream;
+    Tensor logits  = matrix_window(io_.logits, 1);
+    project(last_hidden, *lm_head_, logits, work_, s);
+    // Set io_.pos to the bonus token's absolute position (base + T) before picking so the sampler
+    // RNG is keyed by it (prefill purpose keeps it distinct from the first decode step, which
+    // reuses the same io_.pos).
+    ops::set_i32_scalar(io_.pos, position, s);
+    ops::set_i32_scalar(io_.rope_pos, position + rope_delta_, s);
+    if (sampling_config_ != nullptr) {
+        ops::sample(logits, io_.token, dimension(parameters_.model.resources().public_token_count),
+                    sampling_config_, io_.pos, ops::kSamplePurposePrefill, work_, s);
+    } else {
+        ops::argmax(logits, io_.token, dimension(parameters_.model.resources().public_token_count),
+                    s);
+    }
+    if (logprobs_ != nullptr) {
+        Tensor chosen       = logprobs_->chosen;
+        Tensor top_ids      = logprobs_->top_ids;
+        Tensor top_logprobs = logprobs_->top_logprobs;
+        ops::top_logprobs(logits, io_.token,
+                          dimension(parameters_.model.resources().public_token_count), logprobs_->k,
+                          chosen, top_ids, top_logprobs, s);
+    }
+}
+
+void TextContext::mtp_prompt_tail(const Tensor& mtp_ids, const Tensor& hidden,
+                                  const Tensor* input_embeddings, const Tensor& positions,
+                                  const Tensor& rope_positions,
+                                  ops::CausalAttentionExecutionEnvelope envelope, bool is_last,
+                                  std::int32_t end_position) {
+    if (!is_last || mtp_proposal_extent_ == 0) {
+        mtp_prefill_chunk(mtp_ids, hidden, input_embeddings, positions, rope_positions, envelope,
+                          false, nullptr, nullptr, nullptr);
+        return;
+    }
+    cudaStream_t s = ctx_.stream;
+    Tensor logits  = matrix_window(io_.logits, 1);
+    Tensor draft0  = io_.mtp->draft_tokens.slice(0, 0, 1);
+    mtp_prefill_chunk(mtp_ids, hidden, input_embeddings, positions, rope_positions, envelope, true,
+                      &io_.mtp->ar_hidden, &logits, &draft0);
+
+    Tensor ar_position = io_.mtp->position.slice(0, 0, 1);
+    ops::set_i32_scalar(ar_position, end_position, s);
+    for (int i = 1; i < static_cast<int>(mtp_proposal_extent_); ++i) {
+        Tensor prev_token  = io_.mtp->draft_tokens.slice(0, i - 1, 1);
+        Tensor next_token  = io_.mtp->draft_tokens.slice(0, i, 1);
+        Tensor next_hidden = work_.alloc(DType::BF16, {dimension(config_.hidden_size), 1});
+        const auto ar_visible = static_cast<std::uint32_t>(end_position + i);
+        const ops::CausalAttentionExecutionEnvelope ar_envelope{ar_visible, ar_visible};
+        mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position, ar_envelope, next_hidden,
+                            logits, next_token);
+        CUDA_CHECK(cudaMemcpyAsync(io_.mtp->ar_hidden.data, next_hidden.data,
+                                   io_.mtp->ar_hidden.bytes(), cudaMemcpyDeviceToDevice, s));
+        ops::increment_i32_scalar(ar_position, s);
+    }
+}
+
+namespace {
+
+// The per-sequence control tensors of one batched prefill member, which its card's active
+// pointers name while the call runs.
+struct PrefillBatchBinding {
+    Tensor positions;
+    Tensor rope_positions;
+    Tensor kv_table_row;
+    ops::CausalAttentionExecutionEnvelope envelope{};
+    Tensor x;
+    std::int32_t offset = 0;
+};
+
+} // namespace
+
+runtime::ExecutionTiming
+TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
+    runtime::ExecutionTimingRecorder timing;
+    if (members.empty() || members.size() > kMaximumConcurrency) {
+        throw std::invalid_argument("batched prefill needs one to eight members");
+    }
+    if (members.front().card == nullptr) {
+        throw std::invalid_argument("batched prefill member has no card");
+    }
+    TextContext& lead = *members.front().card;
+    std::int64_t total = 0;
+    bool any_rope_delta = false;
+    for (const PrefillBatchMember& member : members) {
+        if (member.card == nullptr) {
+            throw std::invalid_argument("batched prefill member has no card");
+        }
+        const TextContext& card = *member.card;
+        if (&card.ctx_ != &lead.ctx_ || &card.work_ != &lead.work_ ||
+            &card.parameters_ != &lead.parameters_ || &card.io_ != &lead.io_) {
+            throw std::logic_error("batched prefill members do not share one device context");
+        }
+        const std::uint64_t end = static_cast<std::uint64_t>(card.text_kv_base_) + member.length;
+        if (member.length == 0 || member.length > card.prefill_chunk_ ||
+            end > member.prompt_ids.size() ||
+            end > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            throw std::invalid_argument("batched prefill member is outside its prompt");
+        }
+        if (member.finalize_at_end != (end == member.prompt_ids.size())) {
+            throw std::invalid_argument("batched prefill finalizes exactly at the prompt's end");
+        }
+        if ((card.prefill_slice_ != nullptr && card.prefill_slice_->count > 1) ||
+            card.stage_runtime_ != nullptr || card.parameters_.text.split_execution() ||
+            card.steering_rows_.data != nullptr || card.lora_.any() || card.logprobs_ != nullptr ||
+            card.prefill_gpu_timer_ != nullptr) {
+            throw std::logic_error("batched prefill member uses a solo-only feature");
+        }
+        const std::int64_t split = card.prefill_split_frontier_;
+        if (split > static_cast<std::int64_t>(card.text_kv_base_) &&
+            split < static_cast<std::int64_t>(end)) {
+            throw std::logic_error("batched prefill member runs past its split frontier");
+        }
+        if (card.prefill_hidden_.data == nullptr || card.prefill_hidden_.ne[1] <
+                                                         static_cast<std::int32_t>(member.length)) {
+            throw std::logic_error("batched prefill member's hidden window is too narrow");
+        }
+        const bool mtp = card.mtp_enabled() && card.io_.mtp.has_value();
+        if (member.finalize_at_end &&
+            (member.host_token == nullptr ||
+             (mtp && card.mtp_proposal_extent_ != 0 && member.host_drafts == nullptr))) {
+            throw std::invalid_argument("batched prefill member has no host destination");
+        }
+        if (mtp && card.mtp_proposal_extent_ >
+                       static_cast<std::uint32_t>(card.io_.mtp->draft_tokens.ne[0])) {
+            throw std::logic_error("MTP proposal extent exceeds the configured draft window");
+        }
+        total += member.length;
+        any_rope_delta = any_rope_delta || card.rope_delta_ != 0;
+    }
+    if (total > static_cast<std::int64_t>(lead.prefill_chunk_)) {
+        throw std::invalid_argument("batched prefill exceeds one prefill chunk");
+    }
+
+    cudaStream_t s       = lead.ctx_.stream;
+    WorkspaceArena& work = lead.work_;
+    const auto columns   = static_cast<std::int32_t>(total);
+    std::vector<PrefillBatchBinding> bindings(members.size());
+
+    // Every card's bindings and split state go back to idle however the call ends.
+    struct Restore {
+        std::span<const PrefillBatchMember> members;
+        ~Restore() {
+            for (const PrefillBatchMember& member : members) {
+                TextContext& card                       = *member.card;
+                card.active_cache_positions_            = nullptr;
+                card.active_rope_positions_             = nullptr;
+                card.active_kv_table_rows_              = nullptr;
+                card.active_causal_attention_envelope_  = nullptr;
+                card.layer_ready_                       = {};
+                card.prefill_split_frontier_            = -1;
+                card.prefill_state_split_frontier_      = -1;
+                card.prefill_state_split_boundaries_    = {};
+                card.active_state_split_column_         = -1;
+                card.active_state_cut_count_            = 0;
+            }
+        }
+    } restore{members};
+
+    try {
+        work.reset();
+        nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
+                                      static_cast<std::uint64_t>(columns));
+        const auto roots = workspace::text_prefill_roots(work, lead.config_, columns,
+                                                         any_rope_delta ? 1 : 0, 0, false);
+        std::vector<std::int32_t> ids;
+        std::vector<std::int32_t> kv_rows;
+        ids.reserve(static_cast<std::size_t>(columns));
+        kv_rows.reserve(members.size());
+        std::int32_t offset = 0;
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const PrefillBatchMember& member = members[i];
+            const auto begin = member.prompt_ids.begin() + member.card->text_kv_base_;
+            ids.insert(ids.end(), begin, begin + member.length);
+            kv_rows.push_back(member.kv_table_row);
+            bindings[i].offset = offset;
+            offset += static_cast<std::int32_t>(member.length);
+        }
+        Tensor ids_device = roots.ids;
+        copy_i32(ids.data(), ids_device, s);
+        Tensor kv_rows_device =
+            work.alloc(DType::I32, {static_cast<std::int32_t>(members.size())});
+        copy_i32(kv_rows.data(), kv_rows_device, s);
+
+        Tensor x = roots.residual;
+        embed_tokens(ids_device, *lead.embed_, x, s);
+
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const PrefillBatchMember& member = members[i];
+            TextContext& card                = *member.card;
+            PrefillBatchBinding& binding     = bindings[i];
+            const auto length = static_cast<std::int32_t>(member.length);
+            const auto base   = static_cast<std::int32_t>(card.text_kv_base_);
+            binding.positions = roots.positions.slice(0, binding.offset, length);
+            ops::fill_i32_positions(binding.positions, base, s);
+            binding.rope_positions = binding.positions;
+            if (any_rope_delta) {
+                // The batch's RoPE runs once over roots.rope_positions, so every member fills its
+                // share, an offset of zero included. io_.rope_delta is shared: each member's
+                // offset runs before the next one sets it.
+                ops::set_i32_scalar(card.io_.rope_delta, card.rope_delta_, s);
+                binding.rope_positions = roots.rope_positions.slice(0, binding.offset, length);
+                ops::offset_i32_positions(binding.positions, card.io_.rope_delta,
+                                          binding.rope_positions, s);
+            }
+            binding.kv_table_row = kv_rows_device.slice(0, static_cast<std::int32_t>(i), 1);
+            const auto visible   = static_cast<std::uint32_t>(base + length);
+            binding.envelope     = {visible, visible};
+            binding.x            = x.slice(1, binding.offset, length);
+            card.active_cache_positions_           = &binding.positions;
+            card.active_rope_positions_            = &binding.rope_positions;
+            card.active_kv_table_rows_             = &binding.kv_table_row;
+            card.active_causal_attention_envelope_ = &binding.envelope;
+            card.bind_state_split(base, length);
+        }
+
+        // Every member's RoPE positions, in batch order (the joint attention input's RoPE).
+        const Tensor batch_rope_positions = any_rope_delta ? roots.rope_positions : roots.positions;
+        const TextParameters& text  = lead.parameters_.text;
+        const std::uint32_t first   = text.stage_begin[0];
+        const std::uint32_t end     = text.stage_end(0);
+        for (std::uint32_t layer = first; layer < end; ++layer) {
+            const auto& block  = text.layers[layer];
+            const bool full    = lead.config_.layer_types[layer] == MixerKind::FullAttention;
+            const auto compact = dimension(lead.config_.compact_layer_indices[layer]);
+            nvtx::ScopedRange layer_range(full ? nvtx::Name::PrefillLayerFull
+                                               : nvtx::Name::PrefillLayerGdn,
+                                          full ? nvtx::Category::Attention : nvtx::Category::Gdn,
+                                          layer);
+            try {
+                // The mixer's projections run once over every member's columns (one read of the
+                // weights); only the attention and the GDN convolution and recurrence, which
+                // carry each sequence's own state, run per member.
+                auto mixer_scope = work.scope();
+                for (std::size_t i = 0; i < members.size(); ++i) {
+                    TextContext& card = *members[i].card;
+                    card.lora_layer_  = layer;
+                    if (full && compact < static_cast<std::int32_t>(card.layer_ready_.size())) {
+                        CUDA_CHECK(cudaStreamWaitEvent(
+                            s, card.layer_ready_[static_cast<std::size_t>(compact)], 0));
+                    }
+                }
+                if (full) {
+                    AttentionInputs inputs;
+                    {
+                        ScopedValue<const Tensor*> rope(lead.active_rope_positions_,
+                                                        &batch_rope_positions);
+                        inputs = lead.attention_inputs(block, x, true);
+                    }
+                    Tensor a = inputs.attention.view(
+                        {dimension(lead.config_.attention->head_dim),
+                         dimension(lead.config_.attention->num_attention_heads), columns});
+                    for (std::size_t i = 0; i < members.size(); ++i) {
+                        const auto first = bindings[i].offset;
+                        const auto count = static_cast<std::int32_t>(members[i].length);
+                        auto scope       = work.scope();
+                        members[i].card->attention_core(compact, inputs.query.slice(2, first, count),
+                                                        inputs.key.slice(2, first, count),
+                                                        inputs.value.slice(2, first, count),
+                                                        a.slice(2, first, count));
+                    }
+                    lead.attention_output(block, inputs.gate, a, x, Phase::Prefill);
+                } else {
+                    const auto& gdn = std::get<GdnParameters>(block.mixer);
+                    const GdnColumns all = lead.gdn_columns(block, x, Phase::Prefill);
+                    for (std::size_t i = 0; i < members.size(); ++i) {
+                        GdnColumns own = all.slice(bindings[i].offset,
+                                                   static_cast<std::int32_t>(members[i].length));
+                        auto scope = work.scope();
+                        members[i].card->gdn_sequence(gdn, compact, own);
+                    }
+                    lead.gdn_output(block, all.output, all.gate, x, compact, Phase::Prefill);
+                }
+            } catch (const std::exception& error) {
+                throw std::runtime_error("text/layers/" + std::to_string(layer) +
+                                         " batched prefill columns=" + std::to_string(columns) +
+                                         ": " + error.what());
+            }
+            try {
+                nvtx::ScopedRange range(nvtx::Name::PrefillPostMixer, nvtx::Category::PostMixer,
+                                        layer);
+                auto scope       = work.scope();
+                lead.lora_layer_ = layer;
+                lead.mlp_tail(block, x, Phase::Prefill,
+                              layer + 1 < end ? lead.next_projection_hints(static_cast<int>(layer))
+                                              : ops::SparseMoeHints{});
+            } catch (const std::exception& error) {
+                throw std::runtime_error("text/layers/" + std::to_string(layer) +
+                                         " batched prefill columns=" + std::to_string(columns) +
+                                         ": " + error.what());
+            }
+        }
+
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const PrefillBatchMember& member = members[i];
+            TextContext& card                = *member.card;
+            const PrefillBatchBinding& binding = bindings[i];
+            const auto length = static_cast<std::int32_t>(member.length);
+            const auto base   = static_cast<std::int32_t>(card.text_kv_base_);
+            auto tail_scope   = work.scope();
+            // The MTP draft steps offset their positions by io_.rope_delta: this member's own.
+            ops::set_i32_scalar(card.io_.rope_delta, card.rope_delta_, s);
+            Tensor xf         = matrix_window(card.prefill_hidden_, length);
+            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, true, xf, s);
+            if (member.finalize_at_end) { card.sample_prompt_end(xf.slice(1, length - 1, 1), base + length); }
+            const bool mtp = card.mtp_enabled() && card.io_.mtp.has_value();
+            if (mtp) {
+                const qwen3_5::MtpAlignmentWindow window = qwen3_5::plan_mtp_alignment_window(
+                    static_cast<std::uint32_t>(member.prompt_ids.size()), card.text_kv_base_,
+                    member.length);
+                const int prompt_columns =
+                    length - static_cast<int>(window.final_column_uses_generated_token);
+                Tensor mtp_ids = work.alloc(DType::I32, {length});
+                if (prompt_columns != 0) {
+                    Tensor prompt_mtp_ids = mtp_ids.slice(0, 0, prompt_columns);
+                    copy_i32(member.prompt_ids.data() + window.shifted_embedding_begin,
+                             prompt_mtp_ids, s);
+                }
+                if (window.final_column_uses_generated_token) {
+                    Tensor generated = mtp_ids.slice(0, length - 1, 1);
+                    CUDA_CHECK(cudaMemcpyAsync(generated.data, card.io_.token.data,
+                                               sizeof(std::int32_t), cudaMemcpyDeviceToDevice, s));
+                }
+                card.mtp_prompt_tail(mtp_ids, xf, nullptr, binding.positions,
+                                     binding.rope_positions, binding.envelope,
+                                     member.finalize_at_end, base + length);
+            }
+            if (Tensor* checkpoint = card.rewrite_checkpoint_hidden_output_) {
+                const std::int64_t split = card.prefill_split_frontier_ - base;
+                std::int32_t column      = -1;
+                if (card.active_state_split_column_ > 0) {
+                    column = card.active_state_split_column_ - 1;
+                } else if (split == length) {
+                    column = length - 1;
+                }
+                if (column >= 0) {
+                    require_tensor_shape(*checkpoint, DType::BF16,
+                                         {dimension(card.config_.hidden_size), 1},
+                                         "rewrite checkpoint hidden output");
+                    const Tensor hidden = xf.slice(1, column, 1);
+                    CUDA_CHECK(cudaMemcpyAsync(checkpoint->data, hidden.data, hidden.bytes(),
+                                               cudaMemcpyDeviceToDevice, s));
+                }
+            }
+            if (member.finalize_at_end) {
+                // io_.token and the draft window are shared: copy them out before the next member.
+                CUDA_CHECK(cudaMemcpyAsync(member.host_token, card.io_.token.data,
+                                           sizeof(std::int32_t), cudaMemcpyDeviceToHost, s));
+                if (mtp && card.mtp_proposal_extent_ != 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(member.host_drafts, card.io_.mtp->draft_tokens.data,
+                                               card.mtp_proposal_extent_ * sizeof(std::int32_t),
+                                               cudaMemcpyDeviceToHost, s));
+                }
+            }
+        }
+    } catch (...) {
+        work.reset();
+        throw;
+    }
+    timing.begin_wait();
+    lead.ctx_.synchronize();
+    timing.end_wait();
+    work.reset();
+    return timing.finish();
 }
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
