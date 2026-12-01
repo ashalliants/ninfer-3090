@@ -248,8 +248,12 @@ ccache, then 5 minutes for each repackage. Traps:
 - **Run the script by absolute path from the repository root.** A background shell that drifted into `dist/`
   failed instantly with `scripts/release-windows-wsl.sh: No such file or directory` (exit 127), which looks
   like a completed task.
-- **The notes inside the Windows zip have CRLF line endings** (the checkout on `C:` converts them). When
-  comparing them with the committed file use `diff --strip-trailing-cr`; the Linux copy matches byte for byte.
+- **Release notes must be LF.** A notes file written on Windows by Python text mode or Notepad is CRLF in
+  the working tree. The packagers copy it byte for byte, so CRLF notes would ship in the Linux archives and
+  differ from the committed file (v0.22.0). `.gitattributes` pins `docs/release-notes/*.md` to LF and both
+  packagers refuse a CRLF notes file. Fix one with `sed -i 's/\r$//' docs/release-notes/RELEASE_NOTES_X.Y.Z.md`
+  and commit it; write notes with `newline='\n'` (Python) or the Write tool. The notes in all three archives
+  then match the committed file byte for byte.
 - **Build the Windows zip first, then start the Linux run.** The Windows build is the only MSVC compile, so
   it is where a release-blocking error shows up, and fixing one changes the commit that Linux must be built
   from. v0.18.0 hit `C1061: blocks nested too deeply` again in `serve_options.cpp` (the main option chain,

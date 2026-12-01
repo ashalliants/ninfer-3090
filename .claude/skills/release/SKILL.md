@@ -361,5 +361,5 @@ un.bat" qwen38-27b'
   `release-windows-wsl.sh` (incremental, about 5 minutes).
 - **Use absolute paths for every background command.** The shell drifted into `dist/` and the Windows rerun
   died with exit 127 in a second.
-- **The Windows zip's embedded notes are CRLF:** compare with `diff --strip-trailing-cr`.
+- **Release notes must be LF.** v0.22.0 put CRLF notes in the Linux archives after a Python write on Windows. The packagers now refuse a CRLF notes file; write it with `newline='\n'` (or the Write tool) and check with `tr -cd '\r' < file | wc -c` (Git Bash's `grep` hides CRs).
 - The release PR merged with some checks still pending (none required); look at `gh pr checks` afterwards.

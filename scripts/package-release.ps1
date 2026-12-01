@@ -22,6 +22,11 @@ $ReleaseNotes = "docs/release-notes/RELEASE_NOTES_$ReleaseVersion.md"
 if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $ReleaseNotes))) {
     throw "Missing $(Join-Path $RepoRoot $ReleaseNotes): write the release notes for $ReleaseTag before packaging it"
 }
+# The notes are copied into the archive byte for byte, so a CRLF file (Python text mode and Notepad write
+# one on Windows) would ship CRLF notes in the Linux archives too. Refuse it before anything is built.
+if ([IO.File]::ReadAllText((Join-Path $RepoRoot $ReleaseNotes)).Contains("`r")) {
+    throw "$ReleaseNotes has CRLF line endings: convert it to LF (sed -i 's/\r$//' $ReleaseNotes) and commit it"
+}
 
 $BuildRoot = if ($env:NINFER_BUILD_ROOT) { $env:NINFER_BUILD_ROOT } else { Join-Path $RepoRoot 'build-ninja' }
 $DistRoot = Join-Path $RepoRoot 'dist'
