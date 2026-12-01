@@ -1085,6 +1085,11 @@ cards, V100 16 GB reports for Lapilli and Strata) are left out: only one 32 GB c
   each row gives its length.
 - **Drafted decode depends on the text.** Code and JSON accept more drafts than prose, so we compare
   per prompt, on one box, wherever we could.
-- **Exactness.** NInfer's MTP, DFlash2 and DSpark output equals plain greedy decode. Our Inkling-2-Mini
+- **Exactness.** NInfer's MTP, DFlash2 and DSpark verify every token against the target model, so
+  speculation never accepts a token the model would not have chosen in that round. On the V100 the
+  Qwen3.8-27B's verify rounds compute attention and the Gated DeltaNet recurrence at the round's
+  width, which differs from one-column decode at the noise floor, so long greedy text can part from
+  plain decode at a near-tie ([volta-port.md](maintainer/volta-port.md#validating-on-a-v100)); on the
+  RTX 3090 it is bit for bit the same. Our Inkling-2-Mini
   is a byte-exact repack of UD-Q8_K_XL, the largest quant listed; smaller quants usually decode faster.
 - **Power.** Our figures are at 200 W unless marked. Most third-party reports give no power limit.
