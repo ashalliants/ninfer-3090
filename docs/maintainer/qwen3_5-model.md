@@ -360,6 +360,50 @@ An optional proposal head supplies an indexed vocabulary subset for draft predic
 converts proposal rows to actual token IDs. Full target verification continues to use the full
 output head. Backend selection, draft width and proposal-head choice are fixed at startup.
 
+### Batched prefill (opt-in)
+
+`--prefill-batch-tokens N` lets the Engine run the prefill steps of several waiting prompts as one
+step (`Program::advance_prefill_batch`, `TextContext::prefill_batch`). The prompts' columns sit side
+by side in one residual stream. Each mixer runs in three stages (`attn_mix` and `gdn_mix` are the
+same three stages back to back): the input norm and projections over every column, through the lead
+card (`attention_inputs`, `gdn_columns`); then each member's core on its own columns through its own
+`TextContext` card, with its KV row, state slots, positions, RoPE delta and capture cuts
+(`attention_core`, `gdn_sequence`); then the gated norm and output projection over every column
+(`attention_output`, `gdn_output`). The FFN runs once over all the columns. Each member then takes
+its own final norm, head, sample and MTP prompt alignment, and its first token and drafts are copied
+out before the next member reuses the round's buffers. The members that finished their prompts
+commit their first tokens as one Begin transaction.
+
+A member joins only with its whole remaining prompt, within one chunk, as plain text at slot +
+RoPE-delta positions. Media, lossy prefill, logprobs, grammar masks, LoRA, control vectors, a DFlash
+backend, a pipeline split and a chunk begun in layer slices all keep the solo step. Batching turns on
+`Program::set_merge_capture_splits`, so a prompt's last step runs through its capture frontier
+(writing the checkpoint on the way, `merge_capture_split`) instead of ending there: the short steps
+after a frontier were a third of a burst's prefill steps and cost a batch more than they saved.
+
+Batched results match solo prefill to rounding, not bit for bit: the projection, MoE and
+shared-expert kernels pick their routes by the call's width. To rule out a binding error, a
+diagnostic ran each layer's old per-member mixer beside the joint one on the same input: they
+differed by a median 0.5% of the mixer's own update and at most 1-2 BF16 ulps, where a wrong
+column, position or state would differ by the whole update. `test_engine_prefill_batch_real.cpp`
+checks first tokens exactly, and a later turn's log-probability on the batched state within twice
+that prompt's own solo spread between prefix reuse on and off, plus 0.1.
+
+Admission: with batching on, the Engine keeps admitting from the queue within one worker cycle, and
+`hold_prefill_for_batch` holds the prefill turn (at most 50 ms) while admission is still making
+progress, so a burst's prompts are resident before the first step. `prefill_batch_members` then picks
+the companions in prefill order within the token budget. A bind that finds the state pool full and
+frees a slot by giving up a resident's capture reservation binds with that slot at once
+(`try_admit_one`): returning first let the resident take the slot back in its next
+`prepare_capture`, every cycle, and a warm server admitted one prompt per prefill step.
+
+A member whose step stops at a capture point (merging declined: not the last capture group, or no
+free destination) is resolved before the batch's Begin is committed, and `start_capture` refuses
+beside an uncommitted transaction. So `resolve_prefill_progress` only marks its capture pending, and
+`run_prefill_batch` starts it after the commit. The members' MTP prompt tails share the round's one
+`io_.backend_kv_table_row`, so each member writes its own MTP KV row there before its tail, as its
+solo step does.
+
 ## Control vectors
 
 A GGUF `--graft` is a control vector (`frontend/control_vector.h` reads and checks it; the serving

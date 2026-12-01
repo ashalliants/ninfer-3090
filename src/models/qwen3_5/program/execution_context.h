@@ -195,6 +195,25 @@ prefill_text_chunk(PrefillContext& state, std::span<const TokenId> ids,
                    PrefillSliceState* slice                     = nullptr,
                    std::span<const std::int32_t> rope_positions = {});
 
+// One sequence of prefill_text_batch: its prefill context (as for prefill_text_chunk, without
+// logprobs, a DFlash sink or a GPU timer), the call's tokens from state->text_kv_base on, and its
+// own window of the Program's prefill hidden buffer.
+struct PrefillBatchRequest {
+    PrefillContext* state = nullptr;
+    std::span<const TokenId> ids;
+    std::uint32_t length = 0;
+    std::optional<std::uint32_t> split_frontier;
+    bool finalize_at_end = false;
+    Tensor prefill_hidden;
+    std::int32_t kv_table_row = 0;
+    std::int32_t backend_kv_table_row = -1; // the MTP KV row; -1 without one
+    TokenId* host_token       = nullptr;
+    TokenId* host_drafts      = nullptr;
+};
+
+// Several sequences' text prefill calls as one pass over the layers (TextContext::prefill_batch).
+[[nodiscard]] runtime::ExecutionTiming prefill_text_batch(std::span<PrefillBatchRequest> members);
+
 [[nodiscard]] PrefillChunkResult
 prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
                          VisionPrefillSession& vision, std::uint32_t nominal_length,

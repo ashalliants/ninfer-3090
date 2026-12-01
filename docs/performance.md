@@ -17,6 +17,22 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B batched prefill of a burst (2026-12-01, opt-in)
+
+`--prefill-batch-tokens N` prefills several waiting prompts as one step: each layer's projections and
+FFN read their weights once for the whole burst, and only attention and the Gated DeltaNet recurrence
+run per prompt. Bursts of unique chat prompts through `ninfer-serve` with the router's 35B flags and
+`--prefill-batch-tokens 4096`, 32 tokens out, 200 W, three runs each, no throttling:
+
+| Burst | Mean time to first token, off → on | p90 | Whole burst |
+|---|---|---|---|
+| 8 × 250 tokens | 707 → **502 ms** | 1,286 → 504 ms | 1.68 → 1.10 s |
+| 8 × 1,000 tokens | 1,375 → **1,148 ms** | 2,444 → 1,519 ms | 2.77 → 2.06 s |
+| 4 × 500 tokens | 498 → **456 ms** | 768 → 457 ms | 1.07 → 0.82 s |
+
+Output matches unbatched prefill to rounding, not bit for bit (see
+[serving.md](serving.md#execution-behavior)). Off by default. RTX 3090 NOT RUN.
+
 ## RTX 3090 (`sm_86`): Inkling-2-Mini keeps its prefix cache across interleaved requests (2026-11-30)
 
 Before this change Inkling-2 kept one prefix snapshot per slot and left the global KV rows on the device, so any other

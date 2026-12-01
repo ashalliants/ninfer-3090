@@ -235,6 +235,42 @@ public:
                                                  std::uint32_t begin, std::uint32_t len,
                                                  std::uint32_t filter_layer,
                                                  ScoutScratch& scratch);
+    // One sequence of a batched prefill call (prefill_batch). `card` is configured exactly as its
+    // own prefill_chunk call would be (its KV views, state slots, sampling, MTP extent, rope delta,
+    // split frontiers, restore events), with its own prefill_hidden window of at least `length`
+    // columns. The call runs prompt_ids[card's text_kv_base, + length): text only, at slot +
+    // rope_delta positions, ending at or before the card's split frontier.
+    struct PrefillBatchMember {
+        TextContext* card = nullptr;
+        std::span<const int> prompt_ids;
+        std::uint32_t length         = 0;
+        bool finalize_at_end         = false;
+        std::int32_t kv_table_row    = 0;
+        // The member's MTP (backend) KV row, or -1 without one. The round's io_ holds one such row
+        // for every card, so the MTP prompt tail sets it before each member's turn.
+        std::int32_t backend_kv_table_row = -1;
+        // Pinned host destinations, filled when the call has synchronized: the sampled token (a
+        // finalizing member) and the card's MTP proposal extent of drafts (one with MTP).
+        std::int32_t* host_token  = nullptr;
+        std::int32_t* host_drafts = nullptr;
+    };
+
+    // Several sequences' prefill chunks as one pass over the layers. Each layer runs every
+    // member's mixer (attention or GDN, its projections included) on that member's columns with
+    // its own card, which is the single-sequence code at the member's width, then the layer's FFN
+    // once over all members' columns, so the FFN weights (on a MoE model, most of a layer's bytes)
+    // are read once for the batch instead of once per sequence. Each member then takes its own
+    // final norm, head, sample and MTP prompt alignment, as its solo call does.
+    //
+    // The FFN's arithmetic on a column does not depend on the other columns in exact arithmetic,
+    // but its kernels choose their routes (and so their rounding) by total width: a member's
+    // result matches its solo call to rounding, not bit for bit. The members share the first
+    // card's device, workspace, parameters and round buffers; their total length fits one prefill
+    // chunk. No layer slices, pipeline stages, DFlash feature tap, LoRA, control vectors, logprobs,
+    // vision or explicit RoPE positions. Returns the call's timing, which every member reports.
+    [[nodiscard]] static runtime::ExecutionTiming
+    prefill_batch(std::span<const PrefillBatchMember> members);
+
     void ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
                                const Tensor& rope_positions, const Tensor& kv_table_rows,
                                const Tensor& linear_state_source_slots,
@@ -285,6 +321,34 @@ private:
                                                    bool prefill = false);
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     void gdn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
+    // attn_mix in its three stages, which prefill_batch runs apart: the inputs and the output
+    // work column by column, so one call covers every member; the core attends one sequence's
+    // columns (this card's bindings) to its own cache. `a` is the core's output [head_dim,
+    // q_heads, T], which attention_output gates, projects and adds to the residual `x`.
+    void attention_core(int index, Tensor query, Tensor key, Tensor value, Tensor a);
+    void attention_output(const BlockParameters& weights, Tensor gate, Tensor a, Tensor& x,
+                          Phase phase);
+    // A prefill or decode gdn_mix in the same three stages: gdn_columns runs the input norm, the
+    // gates and the projections over every column; gdn_sequence runs this card's convolution and
+    // recurrence over its own columns (its state slots and checkpoint cuts); gdn_output runs the
+    // gated norm and the output projection. The tensors are workspace views in the caller's scope.
+    struct GdnColumns {
+        Tensor g;      // [v_heads, T] FP32
+        Tensor beta;   // [v_heads, T] FP32
+        Tensor qkv;    // the projection before the convolution [conv_channels, T]
+        Tensor query;  // the convolution's outputs [key_width, T]
+        Tensor key;
+        Tensor value;  // [value_width, T]
+        Tensor gate;   // z [v_head_dim, v_heads, T]
+        Tensor output; // the recurrence's output [v_head_dim, v_heads, T]
+        // Columns [first, first + count): one member's share of a batched call.
+        [[nodiscard]] GdnColumns slice(std::int32_t first, std::int32_t count) const;
+    };
+    [[nodiscard]] GdnColumns gdn_columns(const BlockParameters& weights, const Tensor& x,
+                                         Phase phase);
+    void gdn_sequence(const GdnParameters& parameters, int index, GdnColumns& columns);
+    void gdn_output(const BlockParameters& weights, Tensor output, Tensor gate, Tensor& x,
+                    int index, Phase phase);
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                   const ops::SparseMoeHints& hints);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
@@ -336,6 +400,21 @@ private:
                            ops::CausalAttentionExecutionEnvelope envelope, bool final_chunk,
                            Tensor* final_hidden, Tensor* logits, Tensor* draft_token);
     void proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& proposal_tokens);
+    // A prompt's last column: the head over `last_hidden` [hidden, 1], the first token sampled (or
+    // argmaxed) into io_.token at absolute position `position`, with its log-probabilities when
+    // asked for; io_.pos and io_.rope_pos are left at that position.
+    void sample_prompt_end(const Tensor& last_hidden, std::int32_t position);
+    // A prefill chunk's MTP prompt alignment: the MTP layer's KV over the chunk and, for the
+    // prompt's last chunk with a proposal extent, its first drafts into io_.mtp->draft_tokens
+    // (the first from the chunk's last column, the rest autoregressively from `end_position`).
+    void mtp_prompt_tail(const Tensor& mtp_ids, const Tensor& hidden,
+                         const Tensor* input_embeddings, const Tensor& positions,
+                         const Tensor& rope_positions,
+                         ops::CausalAttentionExecutionEnvelope envelope, bool is_last,
+                         std::int32_t end_position);
+    // The chunk-local cuts of the card's state split (set_prefill_state_split) for a chunk of
+    // `length` columns from absolute `chunk_begin`: sets active_state_split_column_ and the cuts.
+    void bind_state_split(std::int64_t chunk_begin, std::int32_t length);
 
     struct MultimodalPrefill {
         std::span<const int> token_ids;

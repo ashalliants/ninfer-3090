@@ -208,6 +208,12 @@ ninfer_add_test(ninfer_qwen3_5_lora_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_lora_real.cpp"
   LIBRARIES ninfer_engine ninfer::json)
 
+# Batched prefill (--prefill-batch-tokens): eight concurrent prompts, ordinary and MTP, against
+# solo prefill; a second wave reuses cached prefixes and runs through capture frontiers.
+ninfer_add_test(ninfer_qwen3_5_prefill_batch_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_prefill_batch_real.cpp"
+  LIBRARIES ninfer_engine)
+
 # Control vectors (GGUF --graft) on the 27B: a zero additive vector selected is bit-identical to the
 # base, and a loaded but unselected vector changes nothing. NINFER_TEST_CONTROL_VECTOR=<GGUF> also
 # checks the real vector's output under graphs on/off, MTP and a concurrent base request.
@@ -332,6 +338,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_dflash_real_test
   ninfer_qwen3_5_graft_real_test
   ninfer_qwen3_5_lora_real_test
+  ninfer_qwen3_5_prefill_batch_real_test
   ninfer_qwen3_5_control_vector_real_test
   ninfer_qwen3_5_stages_real_test
   ninfer_qwen3_5_suspend_real_test)

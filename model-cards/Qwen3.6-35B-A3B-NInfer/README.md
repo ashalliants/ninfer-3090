@@ -274,6 +274,22 @@ responses. Output-limit samples remain in the reported results.
 See the [complete performance report](https://github.com/Neroued/ninfer/blob/master/docs/performance/qwen3.6-35b-a3b.md)
 for DFlash greedy results, corpus token totals, termination counts, resource settings, and commands.
 
+### Burst prefill on a Tesla V100 (opt-in)
+
+Measured on 2026-12-01 on a Tesla V100 32 GB (200 W), not the RTX 5090 above. `--prefill-batch-tokens 4096`
+prefills several waiting prompts as one step, so a burst of requests reads each layer's weights once
+instead of once per prompt. Bursts of unique chat prompts through `ninfer-serve` with MTP3, 32 tokens
+out, three runs each:
+
+| Burst | Mean time to first token, off → on | p90 | Whole burst |
+| --- | --- | --- | --- |
+| 8 × 250 tokens | 707 → **502 ms** | 1,286 → 504 ms | 1.68 → 1.10 s |
+| 8 × 1,000 tokens | 1,375 → **1,148 ms** | 2,444 → 1,519 ms | 2.77 → 2.06 s |
+| 4 × 500 tokens | 498 → **456 ms** | 768 → 457 ms | 1.07 → 0.82 s |
+
+Output matches unbatched prefill to rounding, not bit for bit. Off by default; RTX 3090 not run.
+[Conditions](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#qwen36-35b-a3b).
+
 ## Evaluation
 
 The artifact was evaluated through NInfer's OpenAI-compatible serving route with thinking enabled,

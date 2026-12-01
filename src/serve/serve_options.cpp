@@ -238,7 +238,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--prefill-chunk N] [--prefill-stall-budget-ms N] [--yield-long-prefill-ms N] "
-           "[--prefill-decode-share P] [--prefill-layer-slices N] [--prefill-order rotate|shortest] "
+           "[--prefill-decode-share P] [--prefill-layer-slices N] [--prefill-batch-tokens N] "
+           "[--prefill-order rotate|shortest] "
            "[--lossy-prefill-min-tokens N] [--lossy-prefill-strategy select|summary] "
            "[--log-stats-interval-ms N] "
            "[--device N] "
@@ -350,6 +351,13 @@ std::string serve_usage_text(const char* argv0) {
            "gap shrinks to a slice while the chunk keeps its size (so the prompt is not slowed "
            "the way a smaller --prefill-chunk or a stall budget slows it). Not for media, DFlash "
            "or a pipeline split; 0 or 1 is off, at most 16. Off by default\n"
+           "       --prefill-batch-tokens N (Qwen3.5/3.6) runs the prefill steps of several waiting "
+           "prompts as one step of at most N tokens (and one --prefill-chunk): attention per "
+           "prompt, the FFN once over all of them, so a burst of short prompts on the MoE model "
+           "prefills faster. A prompt joins with its whole remaining text only (no media, lossy "
+           "prefill, logprobs, grammar, LoRA, control vector or DFlash); results match solo "
+           "prefill to rounding, not bit for bit. Not with a stall budget, a decode share or "
+           "layer slices. Off (0) by default\n"
            "       --prefill-order rotate|shortest picks which resident prefill runs next. rotate "
            "(the default) takes turns, so two long prompts both finish late; shortest runs the "
            "earliest deadline first, a request's deadline being when it arrived plus its own "
@@ -949,6 +957,10 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             } else {
                 throw std::invalid_argument("--prefill-order must be rotate or shortest");
             }
+        } else if (arg == "--prefill-batch-tokens") {
+            options.prefill_schedule.batch_tokens = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-batch-tokens"),
+                                      "prefill-batch-tokens"));
         } else if (arg == "--prefill-layer-slices") {
             options.prefill_schedule.layer_slices = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-layer-slices"),
@@ -1677,6 +1689,17 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     }
     if (options.prefill_schedule.layer_slices > kMaximumPrefillLayerSlices) {
         throw std::invalid_argument("--prefill-layer-slices must be at most 16");
+    }
+    if (options.prefill_schedule.batch_tokens > kMaximumPrefillBatchTokens) {
+        throw std::invalid_argument("--prefill-batch-tokens must be at most 65536");
+    }
+    if (options.prefill_schedule.batch_tokens != 0 &&
+        (options.prefill_schedule.stall_budget_ms != 0 ||
+         options.prefill_schedule.decode_share_percent != 0 ||
+         options.prefill_schedule.layer_slices > 1)) {
+        throw std::invalid_argument("--prefill-batch-tokens cannot be combined with "
+                                    "--prefill-stall-budget-ms, --prefill-decode-share or "
+                                    "--prefill-layer-slices");
     }
     models::qwen3_5::validate_lossy_prefill_options(options.lossy_prefill);
     if (options.speed_fast) {

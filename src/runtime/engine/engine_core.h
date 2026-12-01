@@ -100,6 +100,15 @@ public:
             progress.compacted_plan;
             progress.lossy;
         };
+    // Batched prefill steps (PrefillScheduleOptions::batch_tokens) need a Program that runs
+    // several sequences' steps as one (the Qwen3.5 one).
+    static constexpr bool kPrefillBatchCapable =
+        requires(ProgramType& program, const ProgramType& view, SequenceHandle sequence,
+                 std::span<const SequenceHandle> sequences) {
+            view.batchable_prefill_tokens(sequence);
+            program.advance_prefill_batch(sequences, static_cast<runtime::ExecutionTiming*>(nullptr));
+            program.set_merge_capture_splits(true);
+        };
 
     // A frontier of the plan's prompt in the client's prompt tokens: what usage and prompt
     // progress report. Only a Program that rewrites prompts (lossy prefill) can make them differ.
@@ -146,6 +155,8 @@ public:
           yield_min_remaining_ns_(
               static_cast<std::uint64_t>(options.prefill_schedule.yield_remaining_ms) * 1'000'000ULL),
           layer_slices_(options.prefill_schedule.layer_slices),
+          prefill_batch_tokens_(std::min(options.prefill_schedule.batch_tokens,
+                                         std::min(options.prefill_chunk, options.max_context))),
           lossy_options_(options.lossy_prefill),
           progress_anchor_tokens_(options.progress_anchors_shared ? options.progress_anchor_tokens : 0),
           fault_listener_(options.fault_listener),
@@ -155,6 +166,18 @@ public:
             throw std::invalid_argument("Engine core bounds are invalid");
         }
         scheduler_.set_prefill_order(options.prefill_schedule.order);
+        if (prefill_batch_tokens_ != 0 &&
+            (!kPrefillBatchCapable || pacing_.options().active() || layer_slices_ > 1)) {
+            throw std::invalid_argument(
+                kPrefillBatchCapable
+                    ? "--prefill-batch-tokens cannot be combined with prefill pacing or layer slices"
+                    : "--prefill-batch-tokens is not supported for this model");
+        }
+        if constexpr (kPrefillBatchCapable) {
+            // A prompt's last step runs through its capture point instead of stopping there, so
+            // a burst prefills in one batched step, not that step and a few short ones after it.
+            if (prefill_batch_tokens_ != 0) { instance_.program->set_merge_capture_splits(true); }
+        }
         suspend_options_ = options.suspend;
         if (options.suspend.enabled) {
             if constexpr (kInstanceSuspendable) {
@@ -1913,11 +1936,13 @@ private:
         return true;
     }
 
-    void
+    // Returns whether the step finished the prompt. A batched step's member (`batched`) carries no
+    // pending token of its own: its caller commits the batch's one Begin transaction afterwards.
+    bool
     resolve_prefill_progress(const std::shared_ptr<Request>& request,
                              typename ModelContract::PrefillProgress&& progress,
                              const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start,
-                             std::uint64_t step_elapsed_ns = 0) {
+                             std::uint64_t step_elapsed_ns = 0, bool batched = false) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
@@ -1949,11 +1974,19 @@ private:
             if (progress.complete || progress.pending) {
                 throw std::logic_error("prefill capture offer overlaps prompt completion");
             }
+            if (batched) {
+                // The batch's Begin transaction is still pending, and start_capture refuses beside
+                // it: run_prefill_batch starts this capture once the Begin is committed.
+                request->model_state        = EngineRequestState::Prefill;
+                request->post_capture_state = EngineRequestState::Prefill;
+                request->capture_pending    = true;
+                return false;
+            }
             reserve_active_capture(request, EngineRequestState::Prefill);
-            return;
+            return false;
         }
-        if (!progress.complete) { return; }
-        if (!request->lane || !progress.pending) {
+        if (!progress.complete) { return false; }
+        if (!request->lane || progress.pending.has_value() == batched) {
             throw std::logic_error("completed prefill has no lane or pending token");
         }
         if (!request->admitted_begin || progress.summary != *request->admitted_begin) {
@@ -1962,10 +1995,177 @@ private:
         finish_lossy_prefill(*request);
         const std::uint32_t lane = request->lane->value;
         request->begin           = progress.summary;
+        if (batched) { return true; }
         const std::array<std::uint32_t, 1> lanes{lane};
         phase.finish();
         commit_pending(std::move(*progress.pending), lanes, false, cancelled_at_unit_start);
         progress.pending.reset();
+        return true;
+    }
+
+    // Batched prefill: hold the prefill turn while admission is still bringing in waiting prompts
+    // that could share the step. A burst's prompts arrive together, but on a warm server each bind
+    // spans worker cycles (pages to map, a cached context to demote), so without the hold the first
+    // one prefills alone, then the next, and nothing is ever batched. The hold lasts while every
+    // cycle makes admission progress (a lane bound, a bind or decision in flight), and at most
+    // kPrefillBatchAdmissionHold; once it ends it is not taken again until the queue changes (a new
+    // arrival or a freed lane), so a prompt that cannot be admitted costs one cycle, not a stall.
+    // Decode rounds run throughout: only the prefill turn waits.
+    [[nodiscard]] bool hold_prefill_for_batch() {
+        if (prefill_batch_tokens_ == 0) { return false; }
+        bool waiting = false;
+        {
+            std::lock_guard lock(queue_mutex_);
+            waiting = !pending_.empty();
+        }
+        const bool admitting = (waiting && free_lane().has_value()) ||
+                               (materializing_ && !materializing_->resumed);
+        if (!admitting) {
+            batch_hold_.reset();
+            return false;
+        }
+        const auto resident = static_cast<std::uint32_t>(std::count_if(
+                                  slots_.begin(), slots_.end(),
+                                  [](const auto& request) { return request != nullptr; })) +
+                              (materializing_ ? 1U : 0U);
+        const auto now = std::chrono::steady_clock::now();
+        if (!batch_hold_) {
+            if (batch_hold_spent_generation_ == admission_generation_) { return false; }
+            batch_hold_ = BatchAdmissionHold{.since = now, .resident = resident};
+            return true;
+        }
+        const bool progress = resident > batch_hold_->resident || admission_decision_.has_value() ||
+                              instance_.program->has_context_transaction();
+        if (!progress || now - batch_hold_->since > kPrefillBatchAdmissionHold) {
+            batch_hold_.reset();
+            batch_hold_spent_generation_ = admission_generation_;
+            return false;
+        }
+        batch_hold_->resident = resident;
+        return true;
+    }
+
+    // The lanes a batched prefill step runs with `primary` (Program::advance_prefill_batch), primary
+    // first and then in the scheduler's own order: lanes whose next step can join a batch, while
+    // the batch's tokens fit --prefill-batch-tokens (which is at most one prefill chunk). `slots`
+    // holds the lanes that may join (a copy the selection consumes). Empty when fewer than two
+    // would run, so the primary runs its ordinary step.
+    template <class Slots>
+    [[nodiscard]] std::vector<std::uint32_t> prefill_batch_members(std::uint32_t primary,
+                                                                   Slots slots) const {
+        std::vector<std::uint32_t> members;
+        if constexpr (kPrefillBatchCapable) {
+            if (prefill_batch_tokens_ == 0) { return members; }
+            const auto tokens = [&](std::uint32_t lane) -> std::uint32_t {
+                const auto& request = slots[lane];
+                if (!request || !request->is_prefilling() || request->is_replaying() ||
+                    request->capture_pending || request->slice_in_flight || !request->sequence ||
+                    request->cancelled.load(std::memory_order_acquire) ||
+                    request->output.constrained()) {
+                    return 0;
+                }
+                return instance_.program->batchable_prefill_tokens(*request->sequence);
+            };
+            std::uint32_t total = tokens(primary);
+            if (total == 0 || total > prefill_batch_tokens_) { return members; }
+            members.push_back(primary);
+            slots[primary].reset();
+            while (members.size() < max_concurrency_) {
+                const auto next = scheduler_.next_prefill(slots, max_concurrency_);
+                if (!next) { break; }
+                const std::uint32_t lane_tokens = tokens(*next);
+                slots[*next].reset();
+                if (lane_tokens == 0 || lane_tokens > prefill_batch_tokens_ - total) { continue; }
+                members.push_back(*next);
+                total += lane_tokens;
+            }
+            if (members.size() < 2) { members.clear(); }
+        }
+        return members;
+    }
+
+    // One batched prefill step over `lanes` (prefill_batch_members), each holding its Prefill unit.
+    // Each member's progress resolves as its own step would; the members that finished their
+    // prompts then commit their first tokens as one Begin transaction.
+    void run_prefill_batch(std::span<const std::uint32_t> lanes,
+                           const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+        if constexpr (kPrefillBatchCapable) {
+            nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill,
+                                            static_cast<std::uint64_t>(lanes.size()));
+            if (lanes.size() < 2 || lanes.size() > max_concurrency_) {
+                throw std::logic_error("batched prefill membership is invalid");
+            }
+            std::array<std::shared_ptr<Request>, kMaximumConcurrency> requests{};
+            std::vector<SequenceHandle> sequences;
+            sequences.reserve(lanes.size());
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                requests[row] = slots_[lanes[row]];
+                if (requests[row] == nullptr || !requests[row]->is_prefilling() ||
+                    requests[row]->capture_pending || !requests[row]->sequence) {
+                    throw std::logic_error("batched prefill lane has invalid request state");
+                }
+                sequences.push_back(*requests[row]->sequence);
+            }
+            ProgramCallScope program_call(*this);
+            auto batch = instance_.program->advance_prefill_batch(sequences,
+                                                                  &program_call.failed_timing());
+            if (batch.members.size() != lanes.size()) {
+                if (batch.pending) { (void)instance_.program->abort_pending(std::move(*batch.pending)); }
+                throw std::logic_error("batched prefill returned another membership");
+            }
+            const runtime::ExecutionTiming timing = batch.members.front().timing;
+            program_call.finish(timing);
+            ++cumulative_stats_.batched_prefill_steps;
+            cumulative_stats_.batched_prefill_members += lanes.size();
+            cumulative_stats_.prefill_seconds_total += static_cast<double>(timing.elapsed_ns()) * 1e-9;
+            std::array<std::uint32_t, kMaximumConcurrency> finished{};
+            std::size_t finished_count = 0;
+            try {
+                consume_armed_worker_failure();
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    auto& progress      = batch.members[row];
+                    const auto& request = requests[row];
+                    if (!progress.landed_transfers.empty()) {
+                        typename ModelContract::ContextProgress landed;
+                        landed.transfers = std::move(progress.landed_transfers);
+                        record_context_work(landed, request);
+                    }
+                    if (!request->first_output_timing) {
+                        record_execution_work(request->prefill_work, progress.timing);
+                    }
+                    if (resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start,
+                                                 timing.elapsed_ns(), true)) {
+                        finished[finished_count++] = lanes[row];
+                    }
+                }
+            } catch (...) {
+                if (batch.pending) { (void)instance_.program->abort_pending(std::move(*batch.pending)); }
+                throw;
+            }
+            if (batch.pending.has_value() != (finished_count != 0)) {
+                if (batch.pending) { (void)instance_.program->abort_pending(std::move(*batch.pending)); }
+                throw std::logic_error("batched prefill's Begin transaction does not match its members");
+            }
+            if (batch.pending) {
+                commit_pending(std::move(*batch.pending),
+                               std::span<const std::uint32_t>(finished.data(), finished_count), false,
+                               cancelled_at_unit_start);
+            }
+            // Members that stopped at a capture point (one merge_capture_split declined) start it
+            // now. The first opens the context transaction; the others stay pending and the
+            // worker starts them one at a time after it, as it does any deferred capture.
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const auto& request = requests[row];
+                if (request->capture_pending && context_owner_ != request) {
+                    reserve_active_capture(request, request->post_capture_state);
+                }
+            }
+            publish_runtime_stats();
+        } else {
+            (void)lanes;
+            (void)cancelled_at_unit_start;
+            throw std::logic_error("this model cannot batch prefill steps");
+        }
     }
 
     // `decode_ran` is whether this cycle ran a decode round: only then does the step owe it a share.
@@ -3238,6 +3438,15 @@ private:
                     const auto excluded         = protected_source
                                                       ? std::span<const Checkpoint>(&*protected_source, 1)
                                                       : std::span<const Checkpoint>{};
+                    // A resident's capture reservation is only reserved, not written: giving it
+                    // up moves nothing, and the resident would take the freed slot straight back
+                    // when its next unit is reserved, so this bind takes it now. Returning first
+                    // let the two trade the slot every cycle, and a warm server admitted one
+                    // prompt per prefill step.
+                    if (instance_.program->reclaim_capture_reservation(shortage)) {
+                        request_admission_check();
+                        continue;
+                    }
                     if (reclaim(shortage, restoring && !has_older_resident(request->id), excluded,
                                 &decision.reclaim,
                                 restoring ? std::optional(request->id) : std::nullopt)) {
@@ -3465,6 +3674,22 @@ private:
                                             slots_[*recovering]->is_replaying())
                                  ? recovering
                                  : scheduler_.next_prefill(slots_, max_concurrency_);
+        // The lanes a batched step would run with the prefill lane hold Prefill units too.
+        std::vector<std::uint32_t> batch_lanes;
+        if (prefill_batch_tokens_ != 0 && prefill && !recovering) {
+            auto joinable = slots_;
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                if (joinable[lane] && joinable[lane]->sequence &&
+                    instance_.program->context_blocks(*joinable[lane]->sequence)) {
+                    joinable[lane].reset();
+                }
+            }
+            batch_lanes = prefill_batch_members(*prefill, std::move(joinable));
+        }
+        const auto batch_companion = [&](std::uint32_t lane) {
+            return lane != prefill &&
+                   std::find(batch_lanes.begin(), batch_lanes.end(), lane) != batch_lanes.end();
+        };
         std::vector<std::uint32_t> candidates;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
@@ -3473,7 +3698,7 @@ private:
                 instance_.program->context_blocks(*request->sequence)) {
                 continue;
             }
-            if (prefill == lane || (scope == ReservationScope::Round &&
+            if (prefill == lane || batch_companion(lane) || (scope == ReservationScope::Round &&
                                     (request->is_control_ready() || request->is_decode_ready()))) {
                 candidates.push_back(lane);
             }
@@ -3547,6 +3772,12 @@ private:
         }
         if (prefill && runnable_units_[*prefill] && slots_[*prefill]->is_prefilling()) {
             reserve_vision_window(*slots_[*prefill]);
+        }
+        for (const std::uint32_t lane : batch_lanes) {
+            if (batch_companion(lane) && runnable_units_[lane] &&
+                !prepare_semantic_capture(slots_[lane])) {
+                runnable_units_[lane] = false;
+            }
         }
         // A pause may have selected an already licensed younger row. Its permit belongs
         // to Native cleanup, and it must not enter this cycle's compact execution batch.
@@ -5227,6 +5458,29 @@ private:
                     if (admission_decision_ || scheduler_.admission_scan_pending()) {
                         unit = "admission";
                         admit_or_contain(false, device_fault);
+                        // With batched prefill, keep admitting this cycle while each bind
+                        // settles at once, so a burst's prompts are resident together and prefill
+                        // as one step instead of the first one starting alone.
+                        bool settled_binds = false;
+                        for (std::uint32_t extra = 1;
+                             prefill_batch_tokens_ != 0 && extra < max_concurrency_ &&
+                             !device_fault && !admission_decision_ &&
+                             scheduler_.admission_scan_pending() && free_lane();
+                             ++extra) {
+                            if (instance_.program->has_context_transaction()) {
+                                unit = "boundary";
+                                executed |= progress_context_transaction(boundary);
+                                unit = "admission";
+                                if (instance_.program->has_context_transaction()) { break; }
+                                settled_binds = true;
+                            }
+                            admit_or_contain(false, device_fault);
+                        }
+                        // The lanes bound above take their prefill units now, as a bind settled
+                        // below does, so they can join this cycle's batch.
+                        if (settled_binds && !instance_.program->has_context_transaction()) {
+                            reserve_resident_units();
+                        }
                         unit = "boundary";
                     }
                 }
@@ -5319,12 +5573,14 @@ private:
                 if (!decode_ran) { pacing_.reset_decode_debt(); }
                 // A decode share holds the prefill turn back while the rounds since the last step
                 // have not yet used their share of its time.
+                if (prefill_lane && hold_prefill_for_batch()) { prefill_lane.reset(); }
                 if (prefill_lane && pacing_.defer_prefill(decode_ran)) {
                     ++cumulative_stats_.deferred_prefill_turns;
                     prefill_lane.reset();
                 }
                 if (const auto lane = prefill_lane) {
                     const auto request = slots_[*lane];
+                    std::uint32_t last_prefill_lane = *lane;
                     set_host_work_class(HostWorkClass::Prefill);
                     unit = "prefill";
                     if (request->is_replaying()) {
@@ -5350,10 +5606,20 @@ private:
                             observe_scheduling(request,
                                                GenerationSchedulingTransition::ReplayComplete);
                         }
+                    } else if (const auto batch_lanes = prefill_batch_members(*lane, prefill_slots);
+                               !batch_lanes.empty()) {
+                        run_prefill_batch(batch_lanes, snapshot_cancellations());
+                        for (const std::uint32_t member : batch_lanes) {
+                            if (member != *lane && slots_[member]) {
+                                update_recovery(slots_[member]);
+                            }
+                        }
+                        // The rotation goes on after the last lane the batch carried.
+                        last_prefill_lane = batch_lanes.back();
                     } else {
                         run_prefill_step(*lane, snapshot_cancellations(), decode_ran);
                     }
-                    scheduler_.prefill_executed(*lane, max_concurrency_);
+                    scheduler_.prefill_executed(last_prefill_lane, max_concurrency_);
                     update_recovery(request);
                     executed = true;
                 }
@@ -5425,6 +5691,16 @@ private:
     const std::uint64_t yield_min_remaining_ns_;
     // Layer slices per prefill chunk while a neighbour decodes; 0 or 1: whole chunks.
     const std::uint32_t layer_slices_;
+    // At most this many prompt tokens per batched prefill step; 0 never batches.
+    const std::uint32_t prefill_batch_tokens_;
+    // hold_prefill_for_batch: the hold in progress, and the admission generation whose hold ended.
+    struct BatchAdmissionHold {
+        std::chrono::steady_clock::time_point since;
+        std::uint32_t resident = 0;
+    };
+    static constexpr std::chrono::milliseconds kPrefillBatchAdmissionHold{50};
+    std::optional<BatchAdmissionHold> batch_hold_;
+    std::uint64_t batch_hold_spent_generation_ = 0;
     // Lossy long-prompt prefill; off unless min_tokens is set.
     const LossyPrefillOptions lossy_options_;
     // The request a prefill was last paused for, so it cannot pause a second one for the same

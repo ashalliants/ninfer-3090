@@ -91,6 +91,7 @@ inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
          "--kv-capacity (the context is --max-context)");
     note(!options.use_cuda_graph, "--no-cuda-graph");
     note(options.prefill_schedule.layer_slices != 0, "--prefill-layer-slices");
+    note(options.prefill_schedule.batch_tokens != 0, "--prefill-batch-tokens");
     note(options.progress_anchor_tokens != 0, "--progress-anchor-tokens");
     note(options.relaxed_drafting.has_value(), "--relaxed-drafting");
     note(options.numeric_tripwire.enabled, "--numeric-tripwire");
