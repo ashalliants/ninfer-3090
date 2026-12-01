@@ -564,6 +564,8 @@ struct Event {
     bool snapshot            = false;
     std::uint32_t slice      = 0;     // prefill: which layer slice of its chunk this call ran
     bool partial             = false; // prefill: more slices of this chunk remain
+    // When the unit started: events are built before the fake sleeps out the unit's cost.
+    std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
 };
 
 struct Cost {

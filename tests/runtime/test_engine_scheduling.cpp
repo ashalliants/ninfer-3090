@@ -443,16 +443,29 @@ std::vector<std::size_t> decode_rounds_between_steps(const Rig& rig, std::uint64
     return gaps;
 }
 
-// The wall time of one fake decode round, as this host delivers it. The Program sleeps 1 ms per round,
-// which takes about 1.06 ms on Linux and about 1.8 ms on Windows even with a 1 ms timer period, so a
-// scenario that owes decode a number of milliseconds has to turn that into rounds with this.
-double decode_round_ms() {
-    constexpr int kSamples = 40;
-    const auto start       = Clock::now();
-    for (int sample = 0; sample < kSamples; ++sample) {
-        std::this_thread::sleep_for(std::chrono::microseconds(1000));
+// The wall time from the first decode round after each of `id`'s prefill steps to its next step: how
+// long the decoding lane had the card between steps. Rounds count for less than time on a slow or
+// loaded host (each round is the fake's 1 ms sleep plus the worker's own cycle), so a decode share,
+// which is owed in time, is checked in time.
+std::vector<double> decode_ms_between_steps(const Rig& rig, std::uint64_t id) {
+    std::vector<double> gaps;
+    bool after_step = false;
+    std::optional<std::chrono::steady_clock::time_point> first_round;
+    for (const Event& event : rig.events()) {
+        if (event.kind == Event::Kind::Prefill && event.request == id) {
+            if (after_step) {
+                gaps.push_back(first_round ? std::chrono::duration<double, std::milli>(
+                                                 event.at - *first_round)
+                                                 .count()
+                                           : 0.0);
+            }
+            after_step = true;
+            first_round.reset();
+        } else if (event.kind == Event::Kind::Decode && after_step && !first_round) {
+            first_round = event.at;
+        }
     }
-    return std::chrono::duration<double, std::milli>(Clock::now() - start).count() / kSamples;
+    return gaps;
 }
 
 void test_decode_share_gives_the_stream_a_burst_per_step() {
@@ -466,17 +479,20 @@ void test_decode_share_gives_the_stream_a_burst_per_step() {
     auto prompt = shared.run(2, 4096, 1);
     require(finished(prompt), "the long prompt did not finish\n" + shared.dump());
     (void)prompt.get();
-    const auto gaps = decode_rounds_between_steps(shared, 2);
+    const auto gaps = decode_ms_between_steps(shared, 2);
     require(gaps.size() == 3, "expected four prefill steps\n" + shared.dump());
-    // At least 60 ms of decode between steps (54% of the 112 ms owed), whatever the round length.
-    const auto needed = std::max<std::size_t>(1, static_cast<std::size_t>(60.0 / decode_round_ms()));
-    for (const std::size_t rounds : gaps) {
-        require(rounds >= needed, "a 50% share ran only " + std::to_string(rounds) +
-                                      " decode rounds between steps, fewer than the " +
-                                      std::to_string(needed) + " that 60 ms takes\n" + shared.dump());
+    // At least 60 ms of decode between steps (54% of the 112 ms owed).
+    for (const double ms : gaps) {
+        require(ms >= 60.0, "a 50% share gave the stream only " + std::to_string(ms) +
+                                " ms between steps, less than 60\n" + shared.dump());
     }
-    require(shared.core().runtime_stats().deferred_prefill_turns > 150,
-            "deferred turns were not counted");
+    // Every round in a gap but the one after which the step ran was a turn held back.
+    std::size_t rounds = 0;
+    for (const std::size_t gap : decode_rounds_between_steps(shared, 2)) { rounds += gap; }
+    require(rounds > 3 && shared.core().runtime_stats().deferred_prefill_turns >= rounds - 3,
+            "deferred turns were not counted: " +
+                std::to_string(shared.core().runtime_stats().deferred_prefill_turns) + " for " +
+                std::to_string(rounds) + " rounds between steps");
 
     Rig plain({.chunk = 1024, .lanes = 2});
     auto plain_stream = plain.run(1, 64, 2000);
