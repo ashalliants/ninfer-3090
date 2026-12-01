@@ -104,16 +104,19 @@ bool ProgramImpl::reserve_capture_destination(std::uint32_t lane, std::uint32_t 
 
 // sm_70: a prefill call re-reads every weight whatever its width (~70 ms for the 27B at 9-12
 // tokens), so a short chat prompt cut at its prompt checkpoint and the rewrite's execution
-// frontiers (11 + 5 + 4 tokens for a 20-token message) paid three passes for one prompt. Its last
-// call now runs whole and writes the checkpoint's state on the way: each GDN layer runs its
-// convolution and recurrence up to the frontier into the reserved slot and on from it -- the same
-// stateful steps as the split calls -- while every projection runs once. Off elsewhere (and with
-// NINFER_MERGE_CAPTURE_SPLIT=0): the projections there have native routes at every width.
-#if defined(NINFER_SM70)
-inline constexpr bool kMergeCaptureSplitDefault = true;
-#else
+// frontiers (11 + 5 + 4 tokens for a 20-token message) paid three passes for one prompt. With
+// NINFER_MERGE_CAPTURE_SPLIT=1 its last call runs whole and writes the checkpoint's state on the
+// way: each GDN layer runs its convolution and recurrence up to the frontier into the reserved slot
+// and on from it -- the same stateful steps as the split calls -- while every projection and the
+// attention run once over the whole call.
+//
+// Off by default, on every card: the sm_70 projection and attention routes are not bit-identical
+// across call widths, so the columns after the frontier computed inside the merged call differ in
+// the last bits from the same columns computed by a later request that resumes from the published
+// checkpoint. A repeated greedy request then answers differently once its checkpoint exists
+// (ninfer_qwen3_5_graft_real_test, "repeating a direct request changed its output"). Splitting at
+// every capture frontier keeps each piece the same width whether the prefix was cached or not.
 inline constexpr bool kMergeCaptureSplitDefault = false;
-#endif
 
 bool ProgramImpl::merge_capture_split(const SequenceState& sequence, RequestControl& request,
                                       std::uint32_t frontier, std::uint32_t prompt_tokens) {
