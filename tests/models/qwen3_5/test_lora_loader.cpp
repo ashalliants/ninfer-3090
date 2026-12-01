@@ -54,6 +54,8 @@ q::TextConfig model() {
     text.layer_types       = {q::MixerKind::LinearAttention, q::MixerKind::FullAttention};
     text.attention = q::AttentionConfig{.num_attention_heads = 2, .num_key_value_heads = 1,
                                         .head_dim = 4};
+    text.gdn = q::GdnConfig{.linear_num_key_heads = 1, .linear_key_head_dim = 4, .linear_num_value_heads = 2,
+                            .linear_value_head_dim = 4, .linear_conv_kernel_dim = 4};
     text.ffn = q::DenseConfig{.intermediate_size = 24};
     return text;
 }
@@ -267,6 +269,13 @@ int main() {
         Adapter rslora                = mlp_only;
         rslora.config["use_rslora"]   = true;
         failures += check(load(rslora).scale == 4.0f, "use_rslora scales by alpha / sqrt(r)");
+
+        Adapter gdn_output;
+        add_pair(gdn_output, 0, "linear_attn", "out_proj", 16, 8, 6);
+        const q::LoraAdapter gdn = load(gdn_output);
+        failures += check(gdn.adapted_modules == 1 && gdn.layers[0][q::LoraModule::GdnOutput] &&
+                              gdn.layers[0][q::LoraModule::GdnOutput]->in == 8,
+                          "linear_attn.out_proj on a GDN layer of a dense model is [hidden, value width]");
     }
 
     // Refusals, each named.
@@ -330,7 +339,16 @@ int main() {
         refused(a, "not a lora_A or lora_B weight", "a DoRA magnitude tensor");
         a = full_adapter();
         a.tensors["base_model.model.model.language_model.layers.1.mlp.experts.0.gate_proj.lora_A.weight"] = {"F32", {4, 16}, values(64, 1)};
-        refused(a, "MoE", "an expert target");
+        refused(a, "routed experts", "an expert target");
+        a = full_adapter();
+        add_pair(a, 1, "linear_attn", "out_proj", 16, 8, 93);
+        refused(a, "full-attention layer", "linear_attn on a full-attention layer");
+        a = full_adapter();
+        add_pair(a, 0, "mlp.shared_expert", "down_proj", 16, 8, 94);
+        refused(a, "dense model", "a shared expert on a dense model");
+        a = full_adapter();
+        a.config["target_parameters"] = {"model.language_model.layers.0.mlp.experts.down_proj"};
+        refused(a, "target_parameters", "parameter targets (routed experts)");
 
         const std::string missing = refusal(
             [&] { (void)q::load_lora_adapter({.name = "pi", .path = root / "nowhere"}, text); });
@@ -339,10 +357,39 @@ int main() {
         q::TextConfig moe = text;
         moe.ffn           = q::MoeConfig{.num_experts = 4, .num_experts_per_tok = 2,
                                          .moe_intermediate_size = 8, .shared_expert_intermediate_size = 8};
-        const fs::path dir = root / "moe";
-        write(dir, full_adapter());
-        const std::string message = refusal([&] { (void)q::load_lora_adapter({.name = "pi", .path = dir}, moe); });
-        failures += check(contains(message, "dense model"), "a MoE model is refused");
+        const auto load_moe = [&](const Adapter& a, const std::string& leaf) {
+            const fs::path dir = root / leaf;
+            write(dir, a);
+            return q::load_lora_adapter({.name = "pi", .path = dir}, moe);
+        };
+        const std::string message = refusal([&] { (void)load_moe(full_adapter(), "moe-dense"); });
+        failures += check(contains(message, "MoE model") && contains(message, "'pi'"),
+                          "a dense MLP target on a MoE model is refused (got: " + message + ")");
+
+        // The residual writers a MoE model adapts (the published uncensoring adapters' targets).
+        Adapter writers;
+        add_pair(writers, 0, "linear_attn", "out_proj", 16, 8, 95);
+        add_pair(writers, 1, "self_attn", "o_proj", 16, 8, 96, "BF16");
+        for (std::uint32_t layer = 0; layer < 2; ++layer) {
+            add_pair(writers, layer, "mlp.shared_expert", "down_proj", 16, 8, 97 + layer);
+        }
+        const q::LoraAdapter adapter = load_moe(writers, "moe-writers");
+        failures += check(adapter.adapted_modules == 4, "four residual writers adapted on the MoE model");
+        failures += check(adapter.layers[0][q::LoraModule::GdnOutput] && adapter.layers[1][q::LoraModule::Output] &&
+                              adapter.layers[0][q::LoraModule::SharedDown] &&
+                              adapter.layers[1][q::LoraModule::SharedDown],
+                          "out_proj, o_proj and shared_expert.down_proj map to their modules");
+        const q::LoraPair& shared = *adapter.layers[1][q::LoraModule::SharedDown];
+        failures += check(shared.in == 8 && shared.out == 16 && shared.rank == 4, "shared down is [hidden, 8] at r=4");
+        failures += check(std::string(q::lora_module_name(q::LoraModule::GdnOutput)) == "out_proj" &&
+                              std::string(q::lora_module_name(q::LoraModule::SharedDown)) == "shared_expert.down_proj",
+                          "module names");
+
+        Adapter shared_gate = writers;
+        add_pair(shared_gate, 0, "mlp.shared_expert", "gate_proj", 8, 16, 99);
+        const std::string gate_message = refusal([&] { (void)load_moe(shared_gate, "moe-shared-gate"); });
+        failures += check(contains(gate_message, "shared-expert module other than down_proj"),
+                          "a shared expert gate_proj is refused (got: " + gate_message + ")");
     }
 
     // The rotated basis: A' x_r == A x where x_r = 2^-5 H (s * x) per 1024-block.

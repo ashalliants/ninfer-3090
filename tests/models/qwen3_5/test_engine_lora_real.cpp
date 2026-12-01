@@ -1,7 +1,10 @@
-// LoRA adapters on the real dense model (GPU). NINFER_TEST_ARTIFACT is a Qwen3.8-27B artifact;
-// skipped (77) without it.
+// LoRA adapters on a real Qwen3.5-family model (GPU). NINFER_TEST_ARTIFACT is a Qwen3.8-27B
+// artifact, or with NINFER_TEST_LORA an artifact that adapter fits (Qwen3.6-35B-A3B with its
+// Heretic adapter, whose targets are the GDN out_proj, attention o_proj and shared-expert
+// down_proj); skipped (77) without it.
 //
-//   zero      An attention-only adapter with B = 0, written here for the 27B geometry: a request
+//   zero      An adapter with B = 0: NINFER_TEST_LORA's own targets with its B tensors zeroed, or
+//             without it an attention-only adapter written here for the 27B geometry. A request
 //             selecting it must produce the base model's tokens bit for bit (the adapter's update
 //             is exactly zero), and a base request on an Engine holding it must match an Engine with
 //             no adapters (base rounds keep their graphs and arithmetic).
@@ -26,6 +29,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <stdexcept>
 #include <random>
 #include <tuple>
 #include <algorithm>
@@ -208,9 +213,34 @@ void write_zero_adapter(const fs::path& dir) {
     }
 }
 
-int zero_scenario(const char* artifact) {
+// `source`'s adapter with every lora_B tensor zeroed (all-zero bits are zero in every float dtype),
+// so the copy adapts the same modules and its update is exactly zero.
+void write_zeroed_copy(const fs::path& source, const fs::path& dir) {
+    fs::create_directories(dir);
+    fs::copy_file(source / "adapter_config.json", dir / "adapter_config.json", fs::copy_options::overwrite_existing);
+    std::ifstream in(source / "adapter_model.safetensors", std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 8) { throw std::runtime_error("adapter_model.safetensors is truncated"); }
+    std::uint64_t header_size = 0;
+    std::memcpy(&header_size, bytes.data(), 8);
+    const Json header = Json::parse(std::string(bytes.data() + 8, header_size));
+    for (const auto& [name, entry] : header.items()) {
+        if (name.find("lora_B") == std::string::npos) { continue; }
+        const auto range = entry.at("data_offsets").get<std::vector<std::uint64_t>>();
+        std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(8 + header_size + range[0]),
+                  bytes.begin() + static_cast<std::ptrdiff_t>(8 + header_size + range[1]), '\0');
+    }
+    std::ofstream(dir / "adapter_model.safetensors", std::ios::binary)
+        .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+int zero_scenario(const char* artifact, const char* adapter) {
     const fs::path dir = fs::temp_directory_path() / ("ninfer_lora_zero_" + std::to_string(current_process_id()));
-    write_zero_adapter(dir);
+    if (adapter != nullptr) {
+        write_zeroed_copy(adapter, dir);
+    } else {
+        write_zero_adapter(dir);
+    }
     int failures = 0;
     std::vector<ninfer::TokenId> plain;
     {
@@ -325,8 +355,9 @@ int main() {
     }
     int failures = 0;
     try {
-        failures += zero_scenario(artifact);
-        if (const char* adapter = std::getenv("NINFER_TEST_LORA")) {
+        const char* adapter = std::getenv("NINFER_TEST_LORA");
+        failures += zero_scenario(artifact, adapter);
+        if (adapter != nullptr) {
             failures += real_scenario(artifact, adapter);
         } else {
             std::cout << "NINFER_TEST_LORA is not set: the real-adapter scenario is skipped\n";

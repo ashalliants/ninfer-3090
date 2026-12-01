@@ -513,6 +513,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     }
                     (void)workspace::gdn_normalized_output(layout, config, last);
                     add_scratch(layout, gdn.output, first, last, prefill);
+                    lora_scratch(layout, 1, config.gdn->value_width(), last);
                 }
             }
             auto stage = layout.scope();
@@ -520,9 +521,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
                                                            phase == TextPhase::Verify, prefill));
             if (lora != nullptr) {
-                scratch(layout, execution::lora_ffn_workspace_bytes(
-                                    std::get<execution::DenseParameters>(block.ffn), *lora, first,
-                                    last, prefill));
+                if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
+                    scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
+                } else {
+                    scratch(layout, execution::moe_shared_lora_workspace_bytes(
+                                        std::get<ops::SparseMoeWeights>(block.ffn), *lora, first, last));
+                }
             }
         }
         if (!plan.causal_scoring) {

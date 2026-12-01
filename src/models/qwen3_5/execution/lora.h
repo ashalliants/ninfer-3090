@@ -1,15 +1,22 @@
 #pragma once
 
-// The device form of the loaded LoRA adapters (models/qwen3_5/load/lora.h) and the four places a
-// text layer applies them. Each adapter takes one slot; a call's ops::LoraColumns says which slot
-// each column (sequence) uses.
+// The device form of the loaded LoRA adapters (models/qwen3_5/load/lora.h) and the places a text
+// layer applies them. Each adapter takes one slot; a call's ops::LoraColumns says which slot each
+// column (sequence) uses.
 //
-// Per layer there are four sites, each one ops::lora_apply call sharing one input:
+// Per layer there are up to five sites, each one ops::lora_apply call sharing one input:
 //   attention input   x = the normalized mixer input   A = [q; k; v]  B: query, gate, key, value
-//   attention output  x = the gated attention output   A = o          B: the residual stream
+//   mixer output      x = the gated attention output   A = o          B: the residual stream
+//                       or the GDN's gated-norm output A = out_proj
 //   FFN input         x = the normalized FFN input     A = [gate; up] B: the gate and up halves of
-//                                                                        the SwiGLU plane
-//   FFN output        x = the SwiGLU activation        A = down       B: the residual stream
+//                                                                        the SwiGLU plane (dense)
+//   FFN output        x = the SwiGLU activation        A = down       B: the residual stream (dense)
+//   shared down       x = the shared expert's SwiGLU   A = down       B: an update the shared
+//                         activation (MoE)                               expert's sigmoid gate scales
+//                                                                        into the residual stream
+// The MoE layer's sparse-MoE Op is fused and keeps the shared expert's activation private, so the
+// shared-down site recomputes it from the normalized FFN input (moe_shared_lora); only a pass that
+// applies an adapter pays for that.
 // Every adapter's rank is padded with zero rows to R, the largest loaded rank rounded up to 8, so
 // the sections of a stacked A sit at multiples of R. A matrices are stored in the basis the base
 // projection reads (lora_rotate_rows for a Hadamard-rotated Use); B carries the alpha / r scale.
@@ -51,9 +58,10 @@ struct LoraSite {
 
 struct LoraBlock {
     LoraSite attention_input;
-    LoraSite attention_output;
+    LoraSite mixer_output;
     LoraSite ffn_input;
     LoraSite ffn_output;
+    LoraSite shared_down;
 };
 
 struct LoraAdapterInfo {

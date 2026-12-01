@@ -2,12 +2,14 @@
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/rotation.h"
 
+#include "core/device.h"
 #include "core/layout.h"
 #include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/sigmoid_gated_add.h"
 #include "ninfer/ops/silu_mul.h"
 
 #include <array>
@@ -163,6 +165,60 @@ void lora_ffn(const Tensor& hidden, const DenseParameters& p, const LoraBlock& l
     }
     std::array<Tensor, 1> out{residual};
     apply_lora_site(lora.ffn_output, activation, out, columns, workspace, stream);
+}
+
+namespace {
+
+// The shared expert's sigmoid gate: the last row of the router plane (ops::SparseMoeWeights,
+// BF16 [experts + 1, hidden]).
+Tensor shared_expert_gate_row(const ops::SparseMoeWeights& p) {
+    const Weight& router = p.router_shared_gate;
+    if (router.qtype != QType::BF16 || router.n < 2) {
+        throw std::logic_error("MoE shared LoRA: the router plane is not BF16 [experts + 1, hidden]");
+    }
+    const auto* rows = static_cast<const std::uint16_t*>(router.qdata);
+    return Tensor(const_cast<std::uint16_t*>(rows + static_cast<std::size_t>(router.n - 1) * router.k), DType::BF16,
+                  {router.k});
+}
+
+} // namespace
+
+std::size_t moe_shared_lora_workspace_bytes(const ops::SparseMoeWeights& p, const LoraParameters& lora,
+                                            std::int32_t first, std::int32_t last) {
+    const Weight& gu = p.shared_gate_up;
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {gu.n, last});
+    (void)layout.alloc(DType::BF16, {gu.n / 2, last});
+    (void)layout.alloc(DType::BF16, {p.shared_down.n, last});
+    {
+        auto call = layout.scope();
+        (void)layout.alloc_bytes(
+            ops::linear_workspace_capacity_bytes(gu.qtype, gu.n, gu.k, ops::LinearPolicy::A16Only, first, last));
+    }
+    (void)layout.alloc_bytes(ops::lora_workspace_bytes(lora.rank, gu.n / 2, last));
+    return layout.peak_bytes(1);
+}
+
+void moe_shared_lora(const Tensor& hidden, const ops::SparseMoeWeights& p, const LoraSite& site,
+                     const ops::LoraColumns& columns, Tensor& residual, WorkspaceArena& workspace,
+                     cudaStream_t stream) {
+    if (!site.applies(columns)) { return; }
+    auto scope               = workspace.scope();
+    const Weight& gu         = p.shared_gate_up;
+    const std::int32_t T     = hidden.ne[1];
+    const std::int32_t width = gu.n / 2;
+    Tensor plane             = workspace.alloc(DType::BF16, {gu.n, T});
+    Tensor activation        = workspace.alloc(DType::BF16, {width, T});
+    Tensor delta             = workspace.alloc(DType::BF16, {p.shared_down.n, T});
+    {
+        auto call = workspace.scope();
+        ops::linear(hidden, gu, plane, ops::LinearPolicy::A16Only, workspace, stream);
+    }
+    ops::silu_mul(plane.slice(0, 0, width), plane.slice(0, width, width), activation, stream);
+    CUDA_CHECK(cudaMemsetAsync(delta.data, 0, delta.bytes(), stream));
+    std::array<Tensor, 1> update{delta};
+    apply_lora_site(site, activation, update, columns, workspace, stream);
+    ops::sigmoid_gated_add(hidden, shared_expert_gate_row(p), delta, residual, stream);
 }
 
 std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,

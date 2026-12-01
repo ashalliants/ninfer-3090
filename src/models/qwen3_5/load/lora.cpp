@@ -30,7 +30,8 @@ struct ParsedName {
 };
 
 // "base_model.model." + ("model.language_model." | "model.") + "layers.N." +
-// ("self_attn." | "mlp.") + module + (".lora_A.weight" | ".lora_B.weight").
+// ("self_attn." | "linear_attn." | "mlp." | "mlp.shared_expert.") + module +
+// (".lora_A.weight" | ".lora_B.weight").
 ParsedName parse_name(const std::string& name, const AdapterError& error) {
     std::string_view rest(name);
     const auto take = [&](std::string_view prefix) {
@@ -56,38 +57,35 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
     ParsedName out;
     out.layer = static_cast<std::uint32_t>(std::stoul(std::string(rest.substr(0, digits))));
     rest.remove_prefix(digits + 1);
-    bool attention = false;
-    if (take("self_attn.")) {
-        attention = true;
-    } else if (take("linear_attn.")) {
-        refuse("adapts a Gated DeltaNet projection, which has no LoRA route (only the full-attention "
-               "q/k/v/o_proj and the MLP gate/up/down_proj are supported)");
-    } else if (!take("mlp.")) {
-        refuse("adapts no supported module");
-    }
-    static constexpr std::array<std::pair<std::string_view, LoraModule>, kLoraModuleCount> modules{{
-        {"q_proj", LoraModule::Query},
-        {"k_proj", LoraModule::Key},
-        {"v_proj", LoraModule::Value},
-        {"o_proj", LoraModule::Output},
-        {"gate_proj", LoraModule::Gate},
-        {"up_proj", LoraModule::Up},
-        {"down_proj", LoraModule::Down},
-    }};
-    bool found = false;
-    for (const auto& [text, module] : modules) {
-        const bool attention_module = module == LoraModule::Query || module == LoraModule::Key ||
-                                      module == LoraModule::Value || module == LoraModule::Output;
-        if (attention_module != attention) { continue; }
-        if (take(text)) {
-            out.module = module;
-            found      = true;
-            break;
+    const auto module = [&](std::initializer_list<std::pair<std::string_view, LoraModule>> modules,
+                            const char* otherwise) {
+        for (const auto& [text, m] : modules) {
+            if (take(text)) {
+                out.module = m;
+                return;
+            }
         }
-    }
-    if (!found) {
-        refuse(attention ? "adapts an attention module other than q/k/v/o_proj"
-                         : "adapts an MLP module other than gate/up/down_proj (MoE experts are not supported)");
+        refuse(otherwise);
+    };
+    if (take("self_attn.")) {
+        module({{"q_proj", LoraModule::Query},
+                {"k_proj", LoraModule::Key},
+                {"v_proj", LoraModule::Value},
+                {"o_proj", LoraModule::Output}},
+               "adapts an attention module other than q/k/v/o_proj");
+    } else if (take("linear_attn.")) {
+        module({{"out_proj", LoraModule::GdnOutput}},
+               "adapts a Gated DeltaNet projection other than out_proj, which has no LoRA route");
+    } else if (take("mlp.shared_expert.")) {
+        module({{"down_proj", LoraModule::SharedDown}},
+               "adapts a shared-expert module other than down_proj (its gate/up run inside the fused "
+               "MoE kernel, which has no LoRA route)");
+    } else if (take("mlp.")) {
+        module({{"gate_proj", LoraModule::Gate}, {"up_proj", LoraModule::Up}, {"down_proj", LoraModule::Down}},
+               "adapts an MLP module other than gate/up/down_proj or shared_expert.down_proj (routed "
+               "experts and the router are not supported)");
+    } else {
+        refuse("adapts no supported module");
     }
     if (rest == ".lora_A.weight") {
         out.is_a = true;
@@ -97,19 +95,28 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
     return out;
 }
 
+bool attention_module(LoraModule module) {
+    return module == LoraModule::Query || module == LoraModule::Key || module == LoraModule::Value ||
+           module == LoraModule::Output;
+}
+
+bool dense_module(LoraModule module) {
+    return module == LoraModule::Gate || module == LoraModule::Up || module == LoraModule::Down;
+}
+
 // The [out, in] geometry of `module` in this model.
 std::pair<std::uint64_t, std::uint64_t> module_shape(LoraModule module, const TextConfig& text) {
     const std::uint64_t hidden = text.hidden_size;
-    const auto& attention      = *text.attention;
-    const std::uint64_t ffn    = std::get<DenseConfig>(text.ffn).intermediate_size;
     switch (module) {
-    case LoraModule::Query: return {2 * attention.query_width(), hidden};
+    case LoraModule::Query: return {2 * text.attention->query_width(), hidden};
     case LoraModule::Key:
-    case LoraModule::Value: return {attention.key_width(), hidden};
-    case LoraModule::Output: return {hidden, attention.query_width()};
+    case LoraModule::Value: return {text.attention->key_width(), hidden};
+    case LoraModule::Output: return {hidden, text.attention->query_width()};
     case LoraModule::Gate:
-    case LoraModule::Up: return {ffn, hidden};
-    case LoraModule::Down: return {hidden, ffn};
+    case LoraModule::Up: return {std::get<DenseConfig>(text.ffn).intermediate_size, hidden};
+    case LoraModule::Down: return {hidden, std::get<DenseConfig>(text.ffn).intermediate_size};
+    case LoraModule::GdnOutput: return {hidden, text.gdn->value_width()};
+    case LoraModule::SharedDown: return {hidden, std::get<MoeConfig>(text.ffn).shared_expert_intermediate_size};
     }
     return {0, 0};
 }
@@ -125,6 +132,8 @@ const char* lora_module_name(LoraModule module) noexcept {
     case LoraModule::Gate: return "gate_proj";
     case LoraModule::Up: return "up_proj";
     case LoraModule::Down: return "down_proj";
+    case LoraModule::GdnOutput: return "out_proj";
+    case LoraModule::SharedDown: return "shared_expert.down_proj";
     }
     return "?";
 }
@@ -132,9 +141,8 @@ const char* lora_module_name(LoraModule module) noexcept {
 LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& text) {
     const AdapterError error(source.name);
     error.require(!source.name.empty(), "an adapter needs a name");
-    error.require(std::holds_alternative<DenseConfig>(text.ffn),
-                  "LoRA adapters need a dense model; MoE experts have no LoRA route");
     error.require(text.attention.has_value(), "the model has no attention configuration");
+    const bool moe = std::holds_alternative<MoeConfig>(text.ffn);
     peft::AdapterFiles files       = peft::open_adapter(source, error);
     const peft::Settings& settings = files.settings;
     const auto& tensors            = files.weights.tensors();
@@ -161,11 +169,19 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& text) 
         error.require(parsed.layer < text.num_hidden_layers,
                       "tensor '" + name + "' names layer " + std::to_string(parsed.layer) + "; the model has " +
                           std::to_string(text.num_hidden_layers));
-        const bool attention_module = parsed.module == LoraModule::Query || parsed.module == LoraModule::Key ||
-                                      parsed.module == LoraModule::Value || parsed.module == LoraModule::Output;
-        error.require(!attention_module || text.layer_types[parsed.layer] == MixerKind::FullAttention,
-                      "tensor '" + name + "' adapts self_attn in layer " + std::to_string(parsed.layer) +
+        const std::string where = "tensor '" + name + "' adapts ";
+        const bool full_attention = text.layer_types[parsed.layer] == MixerKind::FullAttention;
+        error.require(!attention_module(parsed.module) || full_attention,
+                      where + "self_attn in layer " + std::to_string(parsed.layer) +
                           ", which is a Gated DeltaNet layer in this model");
+        error.require(parsed.module != LoraModule::GdnOutput || !full_attention,
+                      where + "linear_attn in layer " + std::to_string(parsed.layer) +
+                          ", which is a full-attention layer in this model");
+        error.require(!dense_module(parsed.module) || !moe,
+                      where + "a dense MLP projection; this is a MoE model (only mlp.shared_expert.down_proj "
+                              "has a LoRA route there)");
+        error.require(parsed.module != LoraModule::SharedDown || moe,
+                      where + "a shared expert; this is a dense model");
         Halves& halves = found[{parsed.layer, parsed.module}];
         (parsed.is_a ? halves.a : halves.b)           = &entry;
         (parsed.is_a ? halves.a_name : halves.b_name) = name;

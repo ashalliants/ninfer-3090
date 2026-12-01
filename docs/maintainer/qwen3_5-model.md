@@ -265,9 +265,11 @@ carries.
 |---|---|---|---|
 | `self_attn.q_proj` | attention input | normalized mixer input | `query` and output `gate` |
 | `self_attn.k_proj`, `v_proj` | attention input | same | `key`, `value` |
-| `self_attn.o_proj` | attention output | gated attention output | residual |
+| `self_attn.o_proj` | mixer output | gated attention output | residual |
+| `linear_attn.out_proj` | mixer output | GDN gated-norm output | residual |
 | `mlp.gate_proj`, `up_proj` | FFN input | normalized FFN input | gate and up halves of the SwiGLU plane |
 | `mlp.down_proj` | FFN output | SwiGLU activation | residual |
+| `mlp.shared_expert.down_proj` (MoE) | shared down | shared expert's SwiGLU activation | residual, through the expert's sigmoid gate |
 
 - `q_proj`'s rows interleave per head `[query D | gate D]` (the converter's split), so its `B` is
   split into a query `B` and a gate `B` sharing one `A` (`lora_split_query_gate`).
@@ -286,6 +288,16 @@ carries.
   plain `ops::linear` would land on sm_70's emulated MMA kernels (5x slower prefill, half-speed
   decode on a V100). The workspace plan adds that route's peak and each site's Op scratch when
   adapters are loaded.
+- MoE models (Qwen3.6-35B-A3B) adapt the attention projections, the GDN `out_proj` and the shared
+  expert's `down_proj`: the residual writers outside the routed experts, which is where the published
+  uncensoring adapters edit. `ops::sparse_moe` is one fused Op that keeps the shared expert's
+  activation and gate private, so `moe_shared_lora` recomputes the activation from the Op's input
+  (shared gate/up with `ops::linear`, A16, then `silu_mul`), takes the adapter's update into a zeroed
+  plane, and adds it to the residual scaled by `sigmoid(gate . x)` (`ops::sigmoid_gated_add`, the
+  router plane's last row). The update is exact up to the recomputed activation's BF16 rounding; a
+  column that selects no adapter gets a zero update, which `sigmoid_gated_add` leaves bit for bit
+  untouched. Routed experts (`mlp.experts.*`, PEFT `target_parameters`) and the shared expert's
+  gate/up are refused: changing them would change the fused Op's own inputs.
 - Selection is per sequence: `PreparedPromptData::lora` (the frontend resolves the name) becomes
   `SequenceState::lora`. A prefill call passes it by value (`ExecutionCore::lora`, an
   `ops::LoraColumns` of one row) to `TextContext::set_lora`, and only the sites that adapter adapts
