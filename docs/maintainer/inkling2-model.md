@@ -2122,3 +2122,68 @@ for 262,144 at N = 8 with the desktop holding more, each slot got 9,984.
   reported by `/v1/models`. Lower N or a smaller `--max-context` keeps more context per slot. With `--vision` and
   the snapshots in host memory (2026-11-22): 29,696 at N = 8 and 66,048 at N = 4 (24,576 and 60,928 while they
   were on the device), with 8 x 163 and 4 x 163 MiB pinned.
+
+### Shared KV pool (`--kv-capacity`, issue #669)
+
+Opt-in. With `--max-concurrency N` above 1 and `--kv-capacity` above `--max-context` (or `--kv-capacity auto`), the
+slots stop holding a global ring of `--max-context` each. Every request's global KV (the 8 global visits' K and V)
+takes pages of one pool as it grows, so a pool sized for the traffic serves N mostly short requests at full context
+each, where the rings had to split memory into N equal contexts. `--max-context` stays each request's ceiling, at most
+what the pool holds. The sliding visits keep their per-slot rings (window 1,024; their memory does not depend on the
+context).
+
+- Storage: the shared paged-KV code (`core/paged_kv_cache.h`, `core/logical_kv_store.h`, `core/kv_address_space.h`,
+  the Qwen3.5 family's stores, moved to `src/core` for this). `GlobalKvPool`
+  (`src/models/inkling2/program/global_kv_pool.h`) holds one `DeviceKVPagePool` plane per global visit for K and one
+  for V, page-major, with one head of a whole ring row, so a page holds exactly what 64 consecutive columns of that
+  visit's ring held. A slot is an execution-table row. The attention Ops (`relative_bias_sink_attention`,
+  `head_norms_fp32`'s append) take `ops::KvPages` and read position p at
+  `table[row * stride + p / 64] * 64 + p % 64`: only the address changes, so the attention's bits are the rings'
+  (`ninfer_inkling2_batch_test` compares every logit byte for byte with the solo ring runs, with each sequence's pages
+  scattered through the pool). FP16 and low-bit (`--kv-dtype int8|rk8v4|rk4v4`) global KV; `--kv-dtype fp32` refuses
+  the pool.
+- Low-bit global KV now takes `--max-concurrency` above 1, with rings or the pool (batched columns over U8 rings).
+- Scheduling (`Inkling2Core::worker_batched`), the same policy as the Qwen routes' paged KV
+  ([serving.md](../serving.md#execution-behavior)):
+  - Admission: a request is admitted when the pages for its whole prompt, plus a page of growth for each running
+    request, are free or held by idle caches. The first request into an idle Engine always is. A request held back
+    counts once in `admission_fit_deferrals`.
+  - A finished request's slot keeps its pages as a cache of its context, so a follow-up turn resumes from it (prefix
+    reuse) until another request needs them; the least recently released goes first.
+  - Growth: before each prefill chunk and each decode round the needed pages are taken, evicting idle caches first,
+    then preempting the youngest running request (never the oldest, so one always finishes). A preempted request keeps
+    its decoder, sampler and stream, gives its pages back and waits ahead of the queue (oldest first, no fresh request
+    passes it). Readmitted, it resumes its prompt from the prefix pool where it can and prefills the rest and its
+    forwarded output again (recompute), then decodes on from the token it had chosen. Counted in `preemptions`,
+    `replay_restores` and `replayed_tokens` (per request in `scheduling`).
+  - A request never preempted gives its solo output bit for bit. A preempted one's recomputed output KV comes from the
+    prefill route (tensor-core GEMMs) instead of decode's, so its later tokens can differ from an unpreempted run.
+- Sizing: `--kv-capacity N` gives `ceil(N / 64)` pages (startup fails when they do not fit beside the programs).
+  `auto` first fits one sequence of `--max-context` (lowering it as with several slots when it does not fit), then
+  grows the pool into the memory still free, less the 256 MiB startup spare and the 1 GiB sizing headroom.
+  `--fit-context` with `--kv-capacity` is refused by the server, as on every route.
+- Reported: the Engine's `kv_capacity` and `/metrics` `device_kv_capacity_pages` are the pool's;
+  `device_kv_used_pages` counts mapped pages, idle caches included.
+
+Measured on the V100 (32 GB, sm_70, Q8 artifact, 200 W, 2026-11-30; no thermal throttle samples, only the power cap):
+
+| | rings | shared pool |
+|---|---|---|
+| 8 lanes, 8,192 context, 8 greedy chats of 256 tokens (A B B A) | 215.4 / 215.1 tok/s | 215.6 / 215.4 tok/s (`--kv-capacity 65536`) |
+| 16 lanes, same (A B B A) | 257.9 / 257.7 tok/s | 257.8 / 257.5 tok/s (`--kv-capacity 131072`) |
+| 16 lanes asking `--max-context 131072` | 20,992 positions per request (fitted), prefill chunk 256 | `--kv-capacity auto`: 287,104 positions shared (4,486 pages), up to 131,072 a request, prefill chunk 2,048; 720,576 (11,259 pages) with `--kv-dtype rk8v4` |
+| 16 conversations of 3 turns at once (mixed prompts up to about 2,600 tokens, 192 tokens a turn), at those limits | 138.6 tok/s aggregate | 142.7 tok/s; 146.3 with `rk8v4` |
+
+- The pool's decode costs nothing measurable: the same aggregate at 8 and 16 lanes, and every output identical to the
+  rings' (the same 8 and 16 output hashes).
+- With 16 lanes the rings fit 20,992 positions per request; the pool lets any request take the full 131,072 while
+  the 16 share 287,104, and keeps the widest prefill chunk (the rings had to fall to 256 to fit). The multi-turn
+  replay's outputs differ from the rings' only on the conversations whose prompts are longer than 256 tokens, which
+  prefill in other chunks there.
+- The batched decode's split attention sizes its grid by the step's longest column, rounded up to a power of two
+  from 1,024 (`ColumnSequences::key_bound`; one decode graph per batch width and bucket), not by the pool's
+  `--max-context` span. Without that, 16 short requests under `--max-context 131072` decoded at 241.4 tok/s
+  (empty split blocks for 131,072 keys every round); with it 258.0-258.2, the same as at 8,192 (A B B A, same
+  outputs). The rings gain the same way, by less at 8,192 (257.3-257.6 to 258.1-258.5).
+- No preemption in these runs (`/metrics` `preemptions_total` 0); the Engine test's pressure case covers it.
+- RTX 3090: NOT RUN.

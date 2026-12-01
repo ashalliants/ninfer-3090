@@ -29,6 +29,12 @@
 namespace ninfer::models::inkling2 {
 namespace {
 
+// The positions a pooled sequence's table row spans: max_context rounded up to whole pages (the bound a split
+// attention over the pool is sized for; a ring's is its capacity).
+std::int64_t kv_span(std::int64_t max_context) {
+    return (max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
+}
+
 constexpr std::size_t kAlign = 256;
 
 std::size_t padded(std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
@@ -102,7 +108,7 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
         (dense_tc ? ops::projection_tc_workspace_bytes(i32(widest), i32(widest), cols) : 0) +
         (split ? ops::relative_bias_attention_split_bytes({i32(c.heads), i32(c.kv_heads), i32(c.head_dim), i32(c.d_rel), 0},
                                                           std::min(cols, ops::kSplitMaxColumns),
-                                                          std::max<std::int64_t>(max_context, c.sliding_window))
+                                                          std::max<std::int64_t>(kv_span(max_context), c.sliding_window))
                : 0);
     // The MoE half: the normed input and the route throughout; z and its controller's output until routed; then the
     // entries' outputs, the combined y (saving) and the experts' own workspace: the tensor cores' route at prefill
@@ -203,8 +209,11 @@ ProgramLimits checked(ProgramLimits limits) {
     if (limits.slots < 1) { throw std::invalid_argument("inkling2: a Program holds at least one slot"); }
     const bool lowbit = std::any_of(limits.kv_lowbit_k.begin(), limits.kv_lowbit_k.end(), [](std::uint8_t b) { return b != 0; }) ||
                         std::any_of(limits.kv_lowbit_v.begin(), limits.kv_lowbit_v.end(), [](std::uint8_t b) { return b != 0; });
-    if (lowbit && (!limits.kv_fp16 || limits.slots > 1 || !limits.kv_quant_k.empty())) {
-        throw std::invalid_argument("inkling2: low-bit KV rings need FP16 rings elsewhere and one slot");
+    if (lowbit && (!limits.kv_fp16 || !limits.kv_quant_k.empty())) {
+        throw std::invalid_argument("inkling2: low-bit KV rings need FP16 rings elsewhere and no simulated coding");
+    }
+    if (limits.kv_pool_pages > 0 && !limits.kv_fp16) {
+        throw std::invalid_argument("inkling2: the shared KV pool holds FP16 (or low-bit) global KV, not FP32 rings");
     }
     if (!limits.kv_quant_k.empty() && !limits.kv_fp16) {
         throw std::invalid_argument("inkling2: simulated low-bit KV needs FP16 rings");
@@ -220,6 +229,7 @@ std::size_t kv_ring_bytes(const TextConfig& c, const ProgramLimits& limits) {
     std::size_t total = 0;
     for (std::uint32_t v = 0; v < c.num_layer_visits; ++v) {
         const bool global = !c.local[c.physical(v)];
+        if (global && limits.kv_pool_pages > 0) { continue; } // in the shared pool (global_kv_planes)
         const int kb = global && v < limits.kv_lowbit_k.size() ? int(limits.kv_lowbit_k[v]) : 0;
         const int vb = global && v < limits.kv_lowbit_v.size() ? int(limits.kv_lowbit_v[v]) : 0;
         const std::size_t capacity = global ? static_cast<std::size_t>(limits.max_context) : local_cap;
@@ -227,6 +237,23 @@ std::size_t kv_ring_bytes(const TextConfig& c, const ProgramLimits& limits) {
                          : 2 * padded(kv * capacity * value_bytes);
     }
     return total;
+}
+
+std::vector<GlobalKvPool::Plane> global_kv_planes(const TextConfig& c, const ProgramLimits& limits) {
+    std::vector<GlobalKvPool::Plane> planes;
+    for (std::uint32_t v = 0; v < c.num_layer_visits; ++v) {
+        if (c.local[c.physical(v)]) { continue; }
+        const int kb = v < limits.kv_lowbit_k.size() ? int(limits.kv_lowbit_k[v]) : 0;
+        const int vb = v < limits.kv_lowbit_v.size() ? int(limits.kv_lowbit_v[v]) : 0;
+        if (kb != 0) {
+            planes.push_back({DType::U8, i32(c.kv_heads * ops::lowbit_key_bytes(kb))});
+            planes.push_back({DType::U8, i32(c.kv_heads * ops::lowbit_value_bytes(vb))});
+        } else {
+            planes.push_back({DType::FP16, i32(std::size_t(c.kv_heads) * c.head_dim)});
+            planes.push_back({DType::FP16, i32(std::size_t(c.kv_heads) * c.head_dim)});
+        }
+    }
+    return planes;
 }
 
 TextProgram::TextProgram(const Model& model, ProgramLimits limits, cudaStream_t stream)
@@ -275,11 +302,19 @@ TextProgram::TextProgram(const Model& model, ProgramLimits limits, cudaStream_t 
         offset += padded(t.bytes());
         return t;
     };
+    const bool pooled = limits.kv_pool_pages > 0;
+    if (pooled) {
+        pool_ = std::make_unique<GlobalKvPool>(global_kv_planes(c, limits), limits.kv_pool_pages, limits.slots, limits.max_context, stream);
+    }
     for (std::size_t slot = 0; slot < slots; ++slot) {
         offset = slot * per_slot; // every slot's tensors in the same order: slot s's at slot_stride_ * s from slot 0's
+        std::size_t plane = 0;
         for (std::uint32_t v = 0; v < c.num_layer_visits; ++v) {
             VisitState s;
-            if (lowbit(v)) {
+            if (pooled && !c.local[c.physical(v)]) { // every slot's state views the same planes; the tables differ
+                s.k_cache = pool_->plane(plane++);
+                s.v_cache = pool_->plane(plane++);
+            } else if (lowbit(v)) {
                 s.k_cache = carve(i32(c.kv_heads * ops::lowbit_key_bytes(kbits(v))), i32(capacity[v]), DType::U8);
                 s.v_cache = carve(i32(c.kv_heads * ops::lowbit_value_bytes(vbits(v))), i32(capacity[v]), DType::U8);
             } else {
@@ -346,8 +381,10 @@ TextProgram::~TextProgram() {
     for (cudaGraphExec_t graph : decode_graph_) {
         if (graph != nullptr) { cudaGraphExecDestroy(graph); }
     }
-    for (cudaGraphExec_t graph : batch_graph_) {
-        if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+    for (auto& row : batch_graph_) {
+        for (cudaGraphExec_t graph : row) {
+            if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+        }
     }
 }
 
@@ -357,9 +394,11 @@ void TextProgram::set_adapters(AdapterSelection adapters) {
         if (graph != nullptr) { cudaGraphExecDestroy(graph); }
         graph = nullptr;
     }
-    for (cudaGraphExec_t& graph : batch_graph_) {
-        if (graph != nullptr) { cudaGraphExecDestroy(graph); }
-        graph = nullptr;
+    for (auto& row : batch_graph_) {
+        for (cudaGraphExec_t& graph : row) {
+            if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+            graph = nullptr;
+        }
     }
     adapters_ = adapters;
 }
@@ -373,6 +412,7 @@ void TextProgram::reset() {
     }
     position_  = 0;
     last_cols_ = 0;
+    if (pool_) { pool_->release(slot_); }
 }
 
 namespace {
@@ -424,15 +464,24 @@ template <class States, class Config, class F> void each_global_ring(States& sta
 void TextProgram::load_global_rows(std::span<const ConstGlobalRows> rows) {
     if (rows.empty()) { return; }
     wait_copy(); // a save may still be writing the host rows
-    CopyBatch copies(stream_);
+    std::int64_t end = 0;
     for (const ConstGlobalRows& r : rows) {
         if (r.first < 0 || r.count <= 0 || r.first + r.count > limits_.max_context) { throw std::invalid_argument("inkling2: global rows out of range"); }
+        end = std::max<std::int64_t>(end, r.first + r.count);
+    }
+    map_pool(slot_, end);
+    CopyBatch copies(stream_);
+    for (const ConstGlobalRows& r : rows) {
         each_global_ring(state_, config_, r.count, [&](Tensor& t, std::size_t at, std::size_t column) {
-            copies.add(static_cast<std::byte*>(t.data) + static_cast<std::size_t>(r.first) * column, static_cast<const std::byte*>(r.host) + at,
-                       column * static_cast<std::size_t>(r.count));
+            global_columns(r.first, r.count, [&](std::int64_t col, std::int64_t run) {
+                copies.add(static_cast<std::byte*>(t.data) + static_cast<std::size_t>(col) * column, static_cast<const std::byte*>(r.host) + at,
+                           column * static_cast<std::size_t>(run));
+                at += column * static_cast<std::size_t>(run);
+            });
         });
     }
     copies.flush();
+    if (pool_) { pool_->commit(slot_, end); }
 }
 
 void TextProgram::save(Snapshot& snapshot, std::span<const GlobalRows> rows) {
@@ -464,8 +513,11 @@ void TextProgram::save(Snapshot& snapshot, std::span<const GlobalRows> rows) {
     }
     for (const GlobalRows& r : rows) {
         each_global_ring(state_, config_, r.count, [&](const Tensor& t, std::size_t at, std::size_t column) {
-            copies.add(static_cast<std::byte*>(r.host) + at, static_cast<const std::byte*>(t.data) + static_cast<std::size_t>(r.first) * column,
-                       column * static_cast<std::size_t>(r.count));
+            global_columns(r.first, r.count, [&](std::int64_t col, std::int64_t run) {
+                copies.add(static_cast<std::byte*>(r.host) + at, static_cast<const std::byte*>(t.data) + static_cast<std::size_t>(col) * column,
+                           column * static_cast<std::size_t>(run));
+                at += column * static_cast<std::size_t>(run);
+            });
         });
     }
     copies.flush();
@@ -548,8 +600,11 @@ void TextProgram::save_async(Snapshot& snapshot, cudaStream_t copy, std::span<co
     // next sequence (copy_done_).
     for (const GlobalRows& r : rows) {
         each_global_ring(state_, config_, r.count, [&](const Tensor& t, std::size_t at, std::size_t column) {
-            add(static_cast<std::byte*>(r.host) + at, static_cast<const std::byte*>(t.data) + static_cast<std::size_t>(r.first) * column,
-                column * static_cast<std::size_t>(r.count));
+            global_columns(r.first, r.count, [&](std::int64_t col, std::int64_t run) {
+                add(static_cast<std::byte*>(r.host) + at, static_cast<const std::byte*>(t.data) + static_cast<std::size_t>(col) * column,
+                    column * static_cast<std::size_t>(run));
+                at += column * static_cast<std::size_t>(run);
+            });
         });
     }
     if (begin < copies.size()) {
@@ -598,6 +653,12 @@ void TextProgram::wait_copy() {
 void TextProgram::restore(const Snapshot& snapshot) {
     if (snapshot.position < 0 || snapshot.position > limits_.max_context) { throw std::invalid_argument("inkling2: an empty snapshot"); }
     wait_copy(); // never a half-copied snapshot, nor rings the copy still reads
+    if (pool_) {
+        if (pool_->mapped_tokens(slot_) < snapshot.position) {
+            throw std::logic_error("inkling2: restoring a snapshot past the positions the slot's KV pages hold");
+        }
+        pool_->truncate(slot_, snapshot.position);
+    }
     const auto* in = static_cast<const std::byte*>(snapshot.memory.data());
     CopyBatch copies(stream_);
     const std::int64_t first = std::max<std::int64_t>(0, snapshot.position - (config_.sliding_window - 1));
@@ -716,6 +777,7 @@ void TextProgram::keep(std::int32_t n) {
     }
     position_ -= last_cols_ - n;
     last_cols_ = n;
+    if (pool_) { pool_->truncate(slot_, position_); }
 }
 
 Tensor TextProgram::project_inputs(std::span<const Tensor* const> inputs, std::span<const WeightId> weights,
@@ -795,6 +857,9 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
     const LayerWeights& w = model_.weights().layers.at(p);
     VisitState& st        = state_[v];
     const bool local      = c.local[p];
+    // A global visit with the shared pool: the selected slot's table row (a batched forward's columns read theirs).
+    const ops::KvPages pool_pages = pool_ && !local ? pool_->pages(slot_) : ops::KvPages{};
+    const ops::KvPages* kv_pages  = pool_ && !local ? &pool_pages : nullptr;
     if (ring_wait_ && local && cudaStreamWaitEvent(stream_, ring_copied_[v], 0) != cudaSuccess) {
         throw std::runtime_error("inkling2: cannot wait for the snapshot copy");
     }
@@ -990,6 +1055,7 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
             // pieces, each piece's just before its attention (below).
             ops::KvAppend k_append{&st.k_cache, start, start_offset_}, v_append{&st.v_cache, start, start_offset_};
             if (!limits_.kv_quant_k.empty()) { k_append.quant = limits_.kv_quant_k[v], v_append.quant = limits_.kv_quant_v[v]; }
+            k_append.pages = v_append.pages = kv_pages;
             if (st.k_cache.dtype == DType::U8) {
                 k_append.quant = limits_.kv_lowbit_k[v] == 4 ? ops::kLowbitKeys4 : ops::kLowbitKeys8;
                 v_append.quant = limits_.kv_lowbit_v[v] == 4 ? ops::kLowbitValues4 : ops::kLowbitValues8;
@@ -1002,29 +1068,31 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
 
         // 3g: attention, output gate, output projection and its convolution.
         ops::RelativeBiasAttentionShape shape{heads, i32(c.kv_heads), d, i32(c.d_rel), local ? i32(c.sliding_window) : 0};
+        // A pooled global cache's columns are the whole pool's: the split covers a table row's span (the Op's bound).
+        const std::int64_t seen_bound = kv_pages != nullptr ? kv_span(limits_.max_context) : st.k_cache.ne[1];
         const Tensor rel_bias = model_.tensor(w.rel_bias, {i32(c.d_rel), i32(c.rel_extent_of(p))});
         Tensor gated = workspace_.alloc(DType::BF16, {q, cols}); // the attention output times sigmoid(gate)
         // A batched decode wider than the split attention's column limit attends in groups of that many columns:
         // every column's attention reads only its own slot, so a group computes each column's solo bits.
         const std::int32_t group = columns_ != nullptr ? std::min(cols, ops::kSplitMaxColumns) : cols;
         const std::size_t split_bytes =
-            limits_.split_attention && graph_split_ ? ops::relative_bias_attention_split_bytes(shape, group, st.k_cache.ne[1]) : 0;
+            limits_.split_attention && graph_split_ ? ops::relative_bias_attention_split_bytes(shape, group, seen_bound) : 0;
         const Tensor split = split_bytes > 0 ? workspace_.alloc(DType::FP32, {i32(split_bytes / 4)}) : Tensor{};
         const bool tiled = limits_.prefill_tc.attention && cols >= kTensorCoreMinColumns;
         if (columns_ != nullptr && cols > group) {
             for (std::int32_t g0 = 0; g0 < cols; g0 += group) {
                 const std::int32_t n = std::min(group, cols - g0);
-                const ops::ColumnSequences sub{columns_->positions + g0, columns_->slots + g0, columns_->slot_stride};
+                const ops::ColumnSequences sub{columns_->positions + g0, columns_->slots + g0, columns_->slot_stride, columns_->key_bound};
                 const Tensor qg = q_t.slice(1, g0, n), rg = r_t.slice(1, g0, n), sg = sink.slice(1, g0, n), gg = gate.slice(1, g0, n);
                 Tensor og = gated.slice(1, g0, n);
                 ops::relative_bias_sink_attention(shape, qg, rg, sg, nullptr, nullptr, rel_bias, st.k_cache, st.v_cache, start, start_offset_, &gg, og,
                                                   stream_, split_bytes > 0 ? &split : nullptr,
-                                                  split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, false, &sub);
+                                                  split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, false, &sub, kv_pages);
             }
         } else if (pieces.size() == 1) {
             ops::relative_bias_sink_attention(shape, q_t, r_t, sink, nullptr, nullptr, rel_bias, st.k_cache, st.v_cache, start, start_offset_, &gate,
                                               gated, stream_, split_bytes > 0 ? &split : nullptr,
-                                              split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, tiled, columns_);
+                                              split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, tiled, columns_, kv_pages);
         } else {
             for (const auto& piece : pieces) {
                 Tensor kp = piece_of(kconv, piece), vp = piece_of(vconv, piece);
@@ -1178,6 +1246,7 @@ Tensor TextProgram::forward(std::span<const std::int32_t> tokens, std::span<cons
         }
         next = e.column + e.values.ne[1];
     }
+    map_pool(slot_, position_ + cols);
     const bool tracing = trace != nullptr && *trace;
     // A save_async copy still reading the rings: a forward that writes a slot it reads (position copy_first_ + the
     // ring's capacity or later) waits for it, an eager one visit by visit, the decode graph all at once.
@@ -1204,7 +1273,9 @@ Tensor TextProgram::forward(std::span<const std::int32_t> tokens, std::span<cons
             const std::int32_t slot[] = {slot_};
             return forward_batch(slot, tokens);
         }
-        return forward_graph(tokens[0]);
+        Tensor logits = forward_graph(tokens[0]);
+        commit_pool();
+        return logits;
     }
     workspace_.reset();
     Tensor ids = workspace_.alloc(DType::I32, {cols});
@@ -1231,7 +1302,19 @@ Tensor TextProgram::forward(std::span<const std::int32_t> tokens, std::span<cons
     position_ += cols;
     last_cols_   = cols;
     last_tapped_ = taps_on_;
+    commit_pool();
     return logits;
+}
+
+void TextProgram::map_pool(std::int32_t slot, std::int64_t tokens) {
+    if (pool_ && !pool_->ensure(slot, tokens)) {
+        throw KvPoolExhausted("inkling2: the shared KV pool has " + std::to_string(pool_->free_pages()) + " free pages; slot " +
+                              std::to_string(slot) + " needs " + std::to_string(pool_->pages_needed(slot, tokens)) + " more");
+    }
+}
+
+void TextProgram::commit_pool() {
+    if (pool_) { pool_->commit(slot_, position_); }
 }
 
 namespace {
@@ -1405,6 +1488,16 @@ Tensor TextProgram::forward_batch(std::span<const std::int32_t> slots, std::span
         host.tokens[i]    = token;
         host.slots[i]     = slot;
     }
+    // Every column's page before anything runs (a column the pool cannot hold fails the whole step, unchanged).
+    if (pool_) {
+        std::uint32_t need = 0;
+        for (std::int32_t i = 0; i < cols; ++i) { need += pool_->pages_needed(host.slots[i], host.positions[i] + 1); }
+        if (need > pool_->free_pages()) {
+            throw KvPoolExhausted("inkling2: the shared KV pool has " + std::to_string(pool_->free_pages()) + " free pages; a batched step needs " +
+                                  std::to_string(need));
+        }
+        for (std::int32_t i = 0; i < cols; ++i) { map_pool(host.slots[i], host.positions[i] + 1); }
+    }
     if (batch_step_.bytes == 0) {
         batch_step_ = DeviceBuffer(sizeof(Step));
         auto* step  = static_cast<char*>(batch_step_.p);
@@ -1412,20 +1505,26 @@ Tensor TextProgram::forward_batch(std::span<const std::int32_t> slots, std::span
         batch_columns_.slots       = reinterpret_cast<const std::int32_t*>(step + offsetof(Step, slots));
         batch_columns_.slot_stride = slot_stride_;
     }
+    // The step's key bucket: the smallest that holds every column's keys (its position + 1).
+    std::int64_t most_keys = 0;
+    for (std::int32_t i = 0; i < cols; ++i) { most_keys = std::max(most_keys, host.positions[i] + 1); }
+    std::int32_t bucket = 0;
+    while (bucket < kBatchKeyBuckets - 1 && (kBatchKeyBucketMin << bucket) < most_keys) { ++bucket; }
+    batch_columns_.key_bound = bucket < kBatchKeyBuckets - 1 ? kBatchKeyBucketMin << bucket : 0;
     // From pageable memory: the copy is staged before the call returns.
     if (cudaMemcpyAsync(batch_step_.p, &host, sizeof host, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
         throw std::runtime_error("inkling2: batch step upload failed");
     }
     Tensor logits;
     if (limits_.decode_graph && stream_ != nullptr) {
-        cudaGraphExec_t& exec = batch_graph_[cols - 1];
+        cudaGraphExec_t& exec = batch_graph_[cols - 1][bucket];
         if (exec == nullptr) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                 throw std::runtime_error("inkling2: cannot capture the batched decode graph");
             }
             cudaGraph_t graph = nullptr;
             try {
-                batch_logits_[cols - 1] = run_batch(cols);
+                batch_logits_[cols - 1][bucket] = run_batch(cols);
             } catch (...) {
                 if (cudaStreamEndCapture(stream_, &graph) == cudaSuccess && graph != nullptr) { cudaGraphDestroy(graph); }
                 throw;
@@ -1442,11 +1541,15 @@ Tensor TextProgram::forward_batch(std::span<const std::int32_t> slots, std::span
             }
         }
         if (cudaGraphLaunch(exec, stream_) != cudaSuccess) { throw std::runtime_error("inkling2: batched decode graph launch failed"); }
-        logits = batch_logits_[cols - 1];
+        logits = batch_logits_[cols - 1][bucket];
     } else {
         logits = run_batch(cols);
     }
-    for (std::int32_t i = 0; i < cols; ++i) { ++positions_[static_cast<std::size_t>(host.slots[i])]; }
+    for (std::int32_t i = 0; i < cols; ++i) {
+        const auto slot = static_cast<std::size_t>(host.slots[i]);
+        ++positions_[slot];
+        if (pool_) { pool_->commit(host.slots[i], positions_[slot]); }
+    }
     position_    = positions_[static_cast<std::size_t>(slot_)];
     last_cols_   = 0;
     last_tapped_ = false;

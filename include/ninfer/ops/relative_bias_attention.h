@@ -4,6 +4,7 @@
 // clips and value normalization, and softmax attention with no RoPE, an additive relative-position bias from a
 // per-query profile, and a learned sink logit, over a per-layer-visit KV ring. Columns follow fp32_rows.h.
 
+#include "core/paged_kv_cache.h"
 #include "core/tensor.h"
 #include "ninfer/ops/column_sequences.h"
 
@@ -45,9 +46,29 @@ void head_l2_clip_fp32(Tensor& x, int head_dim, const Tensor* scale, float thres
  */
 void head_unit_rms_fp32(Tensor& x, int head_dim, float eps, cudaStream_t stream);
 
+/// Paged global KV (Inkling-2's shared KV pool, --kv-capacity): a cache tensor [rows, pool_pages * kPagedKVPageSize]
+/// whose column c is page c / kPagedKVPageSize's row c % kPagedKVPageSize, every KV head of one position (the same
+/// row a ring holds). A sequence's position p lives in column
+///   tables[row * table_stride + p / kPagedKVPageSize] * kPagedKVPageSize + p % kPagedKVPageSize
+/// instead of p mod capacity. `row` is the sequence's table row for a single-sequence call; with ColumnSequences each
+/// column t reads row slots[t] (and the cache is not offset by slot_stride: the pool is shared, the table is per
+/// slot). Only the address changes: a paged call gives the bits of the same call over a ring holding the same values
+/// (every route: the append, the single block, split, batched columns, the tiled and flash prefill routes, low-bit).
+/// FP16 or low-bit caches only, global visits only (window 0), appended by head_norms_fp32 (no k_new / v_new); the
+/// table must map every position a call writes or reads (the caller's bound, like a ring's), and its span
+/// table_stride * kPagedKVPageSize stands in for a ring's capacity in the split decision and the split workspace
+/// (relative_bias_attention_split_bytes(shape, T, table_stride * kPagedKVPageSize)). The pool's columns times the row
+/// (kv_heads * d, or the low-bit row bytes) must fit 32-bit offsets, as a ring's capacity does.
+struct KvPages {
+    const std::int32_t* tables = nullptr; // device [table rows, table_stride], physical page ids
+    std::int32_t table_stride  = 0;
+    std::int32_t row           = 0;
+};
+
 /// relative_bias_sink_attention's append done by head_norms_fp32: the job's normalized column t is also written
 /// to slot (start + (start_offset ? *start_offset : 0) + t) mod capacity of `cache` ([rows, capacity], contiguous):
-/// the same values in an FP32 ring, rounded to nearest in an FP16 ring.
+/// the same values in an FP32 ring, rounded to nearest in an FP16 ring. With `pages` (an FP16 or low-bit pool) the
+/// position's column through the table instead (KvPages; batched columns use table row slots[t], the pool not offset).
 struct KvAppend {
     Tensor* cache                    = nullptr;
     std::int64_t start               = 0;
@@ -56,6 +77,7 @@ struct KvAppend {
     // rotate << 4 | kind: rotate a normalized Hadamard-128 around the coding; kind 1 Lloyd-Max 4-bit per 64 (rk4v4's key
     // codec), 2 INT8 per 64, 3 signed int4 per 32 (rk8v4's values). 0: none.
     int quant = 0;
+    const KvPages* pages = nullptr; // paged global KV, or null (a ring)
 };
 /// Opt-in, lossy low-bit global rings: a KvAppend whose cache is U8 [kv_heads * row bytes, capacity] codes each
 /// position. Keys (the clip job) are rotated by the normalized Hadamard-128 first, then coded per 64 dimensions with an
@@ -89,7 +111,8 @@ inline constexpr int kHeadNormMaxJobs = 4;
  */
 void head_norms_fp32(std::span<const HeadNormJob> jobs, cudaStream_t stream, const ColumnSequences* columns = nullptr);
 // With `columns` (batched decode): column t's log scale is tau(positions[t]) and its append goes to slot
-// positions[t] mod capacity of the job's cache plus slots[t] * slot_stride bytes (the starts and offsets are not read).
+// positions[t] mod capacity of the job's cache plus slots[t] * slot_stride bytes (the starts and offsets are not read);
+// low-bit rings too. A paged append (KvAppend::pages) writes position positions[t] through table row slots[t] instead.
 
 struct RelativeBiasAttentionShape {
     int heads = 0, kv_heads = 0, head_dim = 0, d_rel = 0;
@@ -154,14 +177,26 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& shape, const
                                   Tensor& k_cache, Tensor& v_cache, std::int64_t start,
                                   const std::int64_t* start_offset, const Tensor* gate, Tensor& out, cudaStream_t stream,
                                   const Tensor* split_workspace = nullptr, std::int32_t* split_counters = nullptr,
-                                  bool tiled = false, const ColumnSequences* columns = nullptr);
-// columns (batched decode, at most kSplitMaxColumns columns, k_new and v_new null, not tiled): column t sits at
+                                  bool tiled = false, const ColumnSequences* columns = nullptr,
+                                  const KvPages* pages = nullptr);
+// pages (paged global KV, KvPages; FP16 or low-bit, window 0, k_new and v_new null, else refused before any launch):
+// k_cache and v_cache are pool planes and every route (single block, split, batched columns, tiled, flash, low-bit)
+// reads key position p of the sequence from its pool column, with the bits of the same call over a ring holding the
+// same values. attention_kernel stages a tile's pages (at most kTile / 64 + 1) in shared memory and addresses each key
+// (score) and value (fold) through them; the wide routes look the table up per staged key. The ring bound
+// (capacity >= start + T) is replaced by the caller's table bound; the split decision and workspace use the table's
+// span table_stride * 64 where a ring uses its capacity (see KvPages). With columns, column t reads table row slots[t]
+// and the pool is not offset by slot_stride.
+// columns (batched decode, at most kSplitMaxColumns columns, k_new and v_new null, not tiled; FP16, FP32 or low-bit
+// rings): column t sits at
 // positions[t] (start and start_offset are not read) and reads the rings at their addresses plus slots[t] * slot_stride
 // bytes, slot_stride a multiple of 16 (the key and value loads stay aligned); each ring must hold what its column can
 // see (the caller's bound). With a split workspace each column splits
 // exactly when a one-column call at its position would (when it sees more than kSplitMinKeys keys: min(position + 1,
 // window, capacity) > kSplitMinKeys) and otherwise runs the single block, so every column has the bits of its own
 // one-column call. The split workspace is sized for the ring: relative_bias_attention_split_bytes(shape, T, capacity).
+// Low-bit rings likewise (the group kernel and the single block each take the columns their one-column calls would),
+// so a batch of low-bit sequences needs no --max-concurrency 1.
 // tiled (not bit-exact): a call of more than kSplitMaxColumns columns takes a wide route. Over FP16 rings with a group of 3
 // and d_rel <= 16 it is one-pass flash attention on the FP16 tensor cores (FP32 accumulation; a block takes 32 columns
 // by the 3 heads of a KV group); otherwise key tiles staged in shared memory fold into 16 columns per block (FP32, the
@@ -173,7 +208,8 @@ inline constexpr std::int32_t kSplitMaxColumns = 8;
 inline constexpr std::int64_t kSplitMinKeys = 512;
 
 /// The split workspace relative_bias_sink_attention needs for `cols` columns over a ring of `capacity` (0 when
-/// such a call does not split): per column and head, one part of d + 2 floats per 256 keys it can see.
+/// such a call does not split): per column and head, one part of d + 2 floats per 256 keys it can see. Paged KV
+/// passes the table's span table_stride * kPagedKVPageSize (the most positions a sequence maps), not the pool size.
 [[nodiscard]] std::size_t relative_bias_attention_split_bytes(const RelativeBiasAttentionShape& shape, std::int32_t cols,
                                                               std::int64_t capacity);
 

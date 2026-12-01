@@ -428,6 +428,7 @@ struct Inkling2Core::Job {
     OutputConsumerMode mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
     Clock::time_point submitted, deadline;
+    bool fit_deferred = false;      // held back once for the shared KV pool's pages (admission_fit_deferrals)
     const char* unit = "admission"; // where run() is: admission, prefill or decode (EngineFaultEvent::unit)
 
     using Event = std::variant<GenerationStart, PromptProgress, GenerationTimingObservation, OutputDelta,
@@ -624,7 +625,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                          : options_.kv_cache == KvCacheStorage::Int8Group64 || options_.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ? 8 : 0;
             const int vb = options_.kv_cache == KvCacheStorage::Int8Group64 ? 8 : 4;
             if (kb != 0) {
-                if (slots_ > 1) { throw std::invalid_argument("--kv-dtype int8|rk8v4|rk4v4 (Inkling-2's low-bit global rings) takes --max-concurrency 1"); }
                 const ink::TextConfig& tc = model_->config();
                 limits.kv_lowbit_k.assign(tc.num_layer_visits, 0);
                 limits.kv_lowbit_v.assign(tc.num_layer_visits, 0);
@@ -654,6 +654,24 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
             }
         }
         limits.slots = slots_;
+        // The shared KV pool: several slots with --kv-capacity N (past --max-context) or auto. Every request's global KV
+        // takes pages of one pool as it grows, instead of each slot holding a ring of max_context; --max-context stays
+        // each request's ceiling. Sized below with the programs.
+        const bool pool_auto = options_.kv_capacity.mode == KvCapacityMode::Automatic;
+        kv_pool_             = slots_ > 1 && (pool_auto || options_.kv_capacity.explicit_tokens > options_.max_context);
+        if (kv_pool_ && options_.kv_rings == KvRings::FP32) {
+            throw std::invalid_argument("Inkling-2's shared KV pool (--kv-capacity with --max-concurrency above 1) holds FP16 or low-bit KV, "
+                                        "not --kv-dtype fp32");
+        }
+        const auto pool_pages = [](std::uint64_t tokens) {
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>((tokens + kPagedKVPageSize - 1) / kPagedKVPageSize,
+                                                                      std::numeric_limits<std::int32_t>::max() / kPagedKVPageSize));
+        };
+        if (kv_pool_ && !pool_auto) {
+            // A request never outgrows the pool: max_context is at most what its pages hold.
+            limits.kv_pool_pages = pool_pages(options_.kv_capacity.explicit_tokens);
+            options_.max_context = std::min<std::uint32_t>(options_.max_context, limits.kv_pool_pages * static_cast<std::uint32_t>(kPagedKVPageSize));
+        }
         limits.lora_experts = std::any_of(loras_.begin(), loras_.end(), [](const auto& l) {
             return std::any_of(l->experts.begin(), l->experts.end(), [](const auto& e) { return e.has_value(); });
         });
@@ -760,6 +778,7 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
         const auto fits = [&](std::int32_t chunk, std::uint32_t context) {
             chunk_            = std::min<std::int32_t>(chunk, static_cast<std::int32_t>(context));
             limits.max_context = static_cast<std::int32_t>(context);
+            if (kv_pool_ && pool_auto) { limits.kv_pool_pages = pool_pages(context); } // one sequence of the context, then grown
             if (dspark) {
                 drafter_head_copy_ = options_.dense_q8 != DenseQ8::Off;
                 drafter_window_    = auto_window ? (16384U < context ? 16384U : 0U) : asked;
@@ -787,6 +806,11 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                 }
             }
             const std::string who = slots_ > 1 ? "--max-concurrency " + std::to_string(slots_) + ": " : std::string();
+            if (!built && kv_pool_ && !pool_auto) {
+                throw std::runtime_error("inkling2: --kv-capacity " + std::to_string(options_.kv_capacity.explicit_tokens) +
+                                         ": the shared KV pool does not fit on the device beside the programs; lower it, or pass "
+                                         "--kv-capacity auto to fill the free memory");
+            }
             // One slot: --fit-context's contract, a multiple of kFitContextStepTokens (1024). Several slots: kFitStep.
             const std::uint32_t step = slots_ > 1 ? static_cast<std::uint32_t>(kFitStep) : kFitContextStepTokens;
             if (!built) {
@@ -831,6 +855,36 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                 options_.max_context = lo * step;
             }
             frontend_->set_max_context(options_.max_context);
+            if (kv_pool_ && pool_auto) {
+                // --kv-capacity auto: the pool grows into the memory still free, less the startup spare and the headroom
+                // (a quarter fewer pages per retry when the larger build misses).
+                std::size_t free_bytes = 0, total_bytes = 0;
+                check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "memory info");
+                const std::size_t page_bytes = ink::GlobalKvPool::page_bytes(ink::global_kv_planes(model_->config(), limits));
+                const std::size_t keep       = kStartupSpare + options_.kv_capacity.automatic_headroom_bytes;
+                const std::uint32_t base     = limits.kv_pool_pages;
+                std::uint32_t extra = free_bytes > keep ? static_cast<std::uint32_t>(std::min<std::size_t>((free_bytes - keep) / page_bytes, static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / kPagedKVPageSize) - base)) : 0;
+                while (extra > 0) {
+                    dense = std::move(programs_->dense);
+                    programs_.reset();
+                    limits.kv_pool_pages = base + extra;
+                    try {
+                        build_resident(false, true);
+                        break;
+                    } catch (const std::invalid_argument&) {
+                        throw;
+                    } catch (const std::exception&) {
+                        if (programs_ && programs_->dense) { dense = std::move(programs_->dense); }
+                        programs_.reset();
+                        (void)cudaGetLastError();
+                        extra = extra * 3 / 4;
+                    }
+                }
+                if (!programs_) {
+                    limits.kv_pool_pages = base;
+                    build_resident(false, false);
+                }
+            }
             if (slots_ > 1) {
                 attempts.clear(); // built: the programs of the last fit are kept
             } else {
@@ -938,8 +992,12 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                               std::to_string(requested_context_) + ")");
     }
     if (slots_ > 1) {
-        load_.notes.push_back("batched decode | " + std::to_string(slots_) + " slots of " + std::to_string(options_.max_context) +
-                              " positions each" +
+        const std::uint32_t pooled = kv_pool_tokens();
+        load_.notes.push_back("batched decode | " + std::to_string(slots_) + " slots" +
+                              (pooled != 0 ? " sharing a KV pool of " + std::to_string(pooled) + " positions (" +
+                                                 std::to_string(pooled / static_cast<std::uint32_t>(kPagedKVPageSize)) + " pages), up to " +
+                                                 std::to_string(options_.max_context) + " a request"
+                                           : " of " + std::to_string(options_.max_context) + " positions each") +
                               (options_.max_context < requested_context_
                                    ? " (fitted to the device; asked " + std::to_string(requested_context_) + ")"
                                    : std::string()) +
@@ -1832,6 +1890,11 @@ struct Inkling2Core::Active {
     std::unique_ptr<ink::LoopWatch> loop; // the reasoning-loop guard, set at start()
     bool argmax_on_device = false;
     TokenId next = 0;
+    // Preempted by the shared KV pool (recompute): the generated tokens already forwarded, prefilled again after the
+    // prompt on readmission, and whether decoding goes on from `next` once they are in (no new first token).
+    std::vector<TokenId> replay;
+    bool resumed = false;
+    [[nodiscard]] std::int32_t end() const noexcept { return n + static_cast<std::int32_t>(replay.size()); }
 };
 
 bool Inkling2Core::start(Active& a) {
@@ -1874,26 +1937,44 @@ bool Inkling2Core::start(Active& a) {
         totals_.prompt_tokens += static_cast<std::uint64_t>(a.n);
         totals_.reused_prompt_tokens += static_cast<std::uint64_t>(a.resume);
         if (a.resume > 0) { ++totals_.root_selections; }
+    }
+    job.unit       = "prefill";
+    a.vision_start = Clock::now();
+    place(a);
+    return true;
+}
+
+void Inkling2Core::place(Active& a) {
+    Job& job              = *a.job;
+    GenerationResult& out = job.result;
+    const auto& prompt    = job.prompt;
+    auto* pool            = programs_->pool.get();
+    const auto hit = pool != nullptr && job.options.execution.allow_prefix_reuse ? pool->find(a.keys, a.hashes, 0, false, a.slot) : std::nullopt;
+    a.resume       = hit ? hit->position : 0;
+    {
+        std::lock_guard lock(stats_mutex_);
         lanes_[static_cast<std::size_t>(a.slot)] = {.state                = RuntimeLaneStats::State::Prefill,
                                                     .request_id           = job.id,
                                                     .prompt_tokens        = a.n,
                                                     .reused_prompt_tokens = a.resume,
                                                     .context_tokens       = a.resume};
     }
-    job.unit       = "prefill";
-    a.vision_start = Clock::now();
-    for (const ink::PromptImage& image : prompt.images) {
-        if (image.column + image.image.tokens() <= a.resume) {
-            a.encoded.emplace_back();
-            continue;
-        }
+    // The images the forwards from the resumed position read (a preempted request's readmission may resume from less,
+    // so it encodes what its first admission skipped).
+    a.encoded.resize(prompt.images.size());
+    const auto vision_from = Clock::now();
+    bool encoded           = false;
+    for (std::size_t i = 0; i < prompt.images.size(); ++i) {
+        const ink::PromptImage& image = prompt.images[i];
+        if (image.column + image.image.tokens() <= a.resume || a.encoded[i].p != nullptr) { continue; }
         const Tensor emb = programs_->vision->encode(image.image, programs_->text.workspace());
-        a.encoded.emplace_back(emb.bytes());
-        check_cuda(cudaMemcpyAsync(a.encoded.back().p, emb.data, emb.bytes(), cudaMemcpyDeviceToDevice, stream_), "image copy");
+        a.encoded[i]     = DeviceBuffer(emb.bytes());
+        check_cuda(cudaMemcpyAsync(a.encoded[i].p, emb.data, emb.bytes(), cudaMemcpyDeviceToDevice, stream_), "image copy");
+        encoded = true;
     }
-    if (std::any_of(a.encoded.begin(), a.encoded.end(), [](const DeviceBuffer& b) { return b.p != nullptr; })) {
+    if (encoded) {
         check_cuda(cudaStreamSynchronize(stream_), "vision");
-        out.timings.vision_seconds = seconds_between(a.vision_start, Clock::now());
+        out.timings.vision_seconds += seconds_between(vision_from, Clock::now());
     }
     auto& program = programs_->text;
     program.select(a.slot);
@@ -1912,7 +1993,6 @@ bool Inkling2Core::start(Active& a) {
     a.branch_at     = pool != nullptr ? branch_point(*pool, a.keys, a.hashes, 0, a.resume, a.keep_at, chunk_) : 0;
     a.at            = a.resume;
     a.prefill_start = Clock::now();
-    return true;
 }
 
 bool Inkling2Core::prefill_step(Active& a) {
@@ -1929,7 +2009,7 @@ bool Inkling2Core::prefill_step(Active& a) {
     const auto& prompt = job.prompt;
     auto& program      = programs_->text;
     program.select(a.slot);
-    const std::int32_t s = a.at, len = prefill_call_width(s, a.n, chunk_);
+    const std::int32_t s = a.at, len = prefill_call_width(s, a.end(), chunk_);
     const auto hidden    = static_cast<std::int32_t>(model_->config().hidden_size);
     std::vector<ink::InputEmbeddings> inputs;
     for (std::size_t i = 0; i < prompt.images.size(); ++i) {
@@ -1939,7 +2019,15 @@ bool Inkling2Core::prefill_step(Active& a) {
         const Tensor all(a.encoded[i].p, DType::FP32, {hidden, count});
         inputs.push_back({lo - s, all.slice(1, lo - first, hi - lo)});
     }
-    const Tensor logits = program.forward(std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len)), inputs);
+    std::vector<std::int32_t> replayed; // a preempted request's positions past the prompt: its forwarded output
+    if (s + len > a.n) {
+        for (std::int32_t p = s; p < s + len; ++p) {
+            replayed.push_back(p < a.n ? prompt.tokens[static_cast<std::size_t>(p)] : a.replay[static_cast<std::size_t>(p - a.n)]);
+        }
+    }
+    const Tensor logits = program.forward(replayed.empty() ? std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len))
+                                                           : std::span<const std::int32_t>(replayed),
+                                          inputs);
     if (const std::int32_t at = s + len; (at == a.keep_at && a.keep_at > a.resume) || (at == a.branch_at && a.branch_at > a.resume)) {
         auto& pool = *programs_->pool;
         pool.set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(at)), 0);
@@ -1960,7 +2048,7 @@ bool Inkling2Core::prefill_step(Active& a) {
         lanes_[static_cast<std::size_t>(a.slot)].context_tokens         = a.at;
     }
     const bool streaming = job.mode == OutputConsumerMode::Streaming;
-    if (job.observation.prompt_progress && streaming) {
+    if (job.observation.prompt_progress && streaming && !a.resumed) {
         check_cuda(cudaStreamSynchronize(stream_), "prefill");
         job.post(PromptProgress{.total_prompt_tokens     = static_cast<std::uint32_t>(a.n),
                                 .reused_prompt_tokens    = static_cast<std::uint32_t>(a.resume),
@@ -1968,8 +2056,17 @@ bool Inkling2Core::prefill_step(Active& a) {
                                 .elapsed_ns = static_cast<std::uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - a.prefill_start).count())});
     }
-    if (a.at < a.n) { return true; }
+    if (a.at < a.end()) { return true; }
     if (programs_->pool != nullptr) { programs_->pool->set_resident(a.slot, a.keys, 0); } // the prompt's whole pages are in the slot
+    if (a.resumed) {
+        // A readmitted request: its context is back, and `next` (chosen before the preemption) is the token to forward.
+        std::lock_guard lock(stats_mutex_);
+        auto& lane            = lanes_[static_cast<std::size_t>(a.slot)];
+        lane.state            = RuntimeLaneStats::State::Decoding;
+        lane.generated_tokens = static_cast<std::uint32_t>(out.generated_token_ids.size());
+        a.decoding            = true;
+        return true;
+    }
 
     // The prompt is in: the decode state, then the first token from the last column.
     out.computed_prefill_tokens = static_cast<std::uint32_t>(a.n - a.resume);
@@ -2178,6 +2275,96 @@ void Inkling2Core::worker_batched() {
             if (failed_) { throw Latched{}; }
         }
     };
+    // The shared KV pool (kv_pool_; null with a ring of max_context per slot). A finished request's slot keeps its pages
+    // as a cache of its context (a later prompt can resume from it) until another request needs them, the least
+    // recently released first. Past those, the youngest running request is preempted (recompute): its pages go back
+    // and it waits in `parked`, ahead of the queue, to prefill its prompt and forwarded output again. The oldest running
+    // request is never preempted, so one always finishes (the pool holds at least one max_context sequence).
+    ink::GlobalKvPool* const kv = programs_->text.kv_pool();
+    std::deque<std::unique_ptr<Active>> parked; // preempted, oldest request first
+    const auto pages_for = [](std::int64_t tokens) {
+        return static_cast<std::uint32_t>((tokens + kPagedKVPageSize - 1) / kPagedKVPageSize);
+    };
+    const auto idle_pages = [&] {
+        std::uint32_t pages = 0;
+        for (std::int32_t s = 0; s < slots_; ++s) {
+            if (!used[static_cast<std::size_t>(s)]) { pages += kv->slot_pages(s); }
+        }
+        return pages;
+    };
+    // Gives back the pages of a slot no request runs in, and forgets what the prefix pool thought it held.
+    const auto forget_slot = [&](std::int32_t s) {
+        programs_->text.select(s);
+        programs_->text.reset();
+        if (programs_->pool != nullptr) { programs_->pool->set_resident(s, {}, 0); }
+    };
+    // Evicts idle caches, least recently released first, until `pages` are free; whether they are.
+    const auto free_up = [&](std::uint32_t pages) {
+        while (kv->free_pages() < pages) {
+            std::int32_t lru = -1;
+            for (std::int32_t s = 0; s < slots_; ++s) {
+                const auto i = static_cast<std::size_t>(s);
+                if (!used[i] && kv->slot_pages(s) > 0 && (lru < 0 || freed_at[i] < freed_at[static_cast<std::size_t>(lru)])) { lru = s; }
+            }
+            if (lru < 0) { return false; }
+            forget_slot(lru);
+        }
+        return true;
+    };
+    // Preempts the youngest running request (never the oldest): its pages go back and it is parked to be recomputed.
+    // Whether it was `requester`.
+    const auto preempt_youngest = [&](const Active* requester) {
+        if (active.size() < 2) { throw std::logic_error("inkling2: the KV pool cannot hold its oldest request"); }
+        std::size_t youngest = 0;
+        for (std::size_t i = 1; i < active.size(); ++i) {
+            if (active[i]->job->id > active[youngest]->job->id) { youngest = i; }
+        }
+        std::unique_ptr<Active> a = std::move(active[youngest]);
+        active.erase(active.begin() + static_cast<std::ptrdiff_t>(youngest));
+        const auto slot = static_cast<std::size_t>(a->slot);
+        used[slot]      = false;
+        freed_at[slot]  = ++releases;
+        forget_slot(a->slot);
+        if (a->decoding) {
+            // Every chosen token but the last (`next`) was forwarded: those are prefilled again after the prompt.
+            const auto& generated = a->job->result.generated_token_ids;
+            a->replay.assign(generated.begin(), generated.end() - 1);
+            a->resumed  = true;
+            a->decoding = false;
+        }
+        ++a->job->result.scheduling.preemptions;
+        {
+            std::lock_guard lock(stats_mutex_);
+            lanes_[slot]             = {};
+            lane_first_token_[slot] = {};
+            ++totals_.preemptions;
+        }
+        const bool self = a.get() == requester;
+        const auto at   = std::upper_bound(parked.begin(), parked.end(), a->job->id, [](std::uint64_t id, const auto& p) { return id < p->job->id; });
+        parked.insert(at, std::move(a));
+        return self;
+    };
+    // Frees `pages` for `requester`: idle caches first, then preemption. false when the requester was preempted.
+    const auto make_room = [&](std::uint32_t pages, const Active* requester) {
+        while (!free_up(pages)) {
+            if (preempt_youngest(requester)) { return false; }
+        }
+        return true;
+    };
+    // Ends a parked request (cancelled, or the Engine is going): it holds no slot.
+    const auto end_parked = [&](std::size_t i, std::exception_ptr error) {
+        std::unique_ptr<Active> a = std::move(parked[i]);
+        parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+        if (!error) {
+            try {
+                finish(*a);
+            } catch (...) { error = std::current_exception(); }
+        }
+        end_job(*a->job, std::move(error), 0);
+    };
+    const auto index_of = [&](const Active* a) {
+        return static_cast<std::size_t>(std::find_if(active.begin(), active.end(), [&](const auto& p) { return p.get() == a; }) - active.begin());
+    };
     // The free slot for a prompt: the one it resumes from the longest pool entry in (the fewest rows to load at a tie),
     // else one that holds nothing, else the one released longest ago (what it holds is the oldest).
     const auto choose_slot = [&](const Job& job) {
@@ -2199,7 +2386,8 @@ void Inkling2Core::worker_batched() {
         if (best >= 0) { return best; }
         for (std::int32_t s = 0; s < slots_; ++s) {
             const bool empty = pool == nullptr || pool->resident(s).empty();
-            if (!used[static_cast<std::size_t>(s)] && empty && freed_at[static_cast<std::size_t>(s)] == 0) { return s; }
+            const bool fresh = freed_at[static_cast<std::size_t>(s)] == 0 || (kv != nullptr && kv->slot_pages(s) == 0);
+            if (!used[static_cast<std::size_t>(s)] && empty && fresh) { return s; }
         }
         for (std::int32_t s = 0; s < slots_; ++s) {
             if (!used[static_cast<std::size_t>(s)] && (best < 0 || freed_at[static_cast<std::size_t>(s)] < freed_at[static_cast<std::size_t>(best)])) { best = s; }
@@ -2209,25 +2397,63 @@ void Inkling2Core::worker_batched() {
     active.reserve(static_cast<std::size_t>(slots_)); // an admission's push_back never allocates (see the catch below)
     for (;;) {
         std::vector<std::shared_ptr<Job>> taken;
+        std::vector<std::unique_ptr<Active>> back; // parked requests readmitted this round
         // Each request has its own boundary below; this one catches a host failure outside them (an allocation in the
         // scheduling, say). It fails every request this worker holds through end_job, so no handle is left unfinished,
         // and the worker goes on with what comes next.
         try {
             bool stopping = false, failed = false;
+            if (kv != nullptr) { kv_used_pages_.store(kv->capacity_pages() - kv->free_pages(), std::memory_order_relaxed); }
+            for (std::size_t i = parked.size(); i-- > 0;) {
+                if (parked[i]->job->cancelled) {
+                    parked[i]->job->result.finish_reason = FinishReason::Cancelled;
+                    end_parked(i, nullptr);
+                }
+            }
+            // With the pool, a request is admitted when the pages for its whole sequence (and a page of growth for each
+            // running request) are free or held by idle caches; the first one into an empty Engine always is. Preempted
+            // requests come back first, oldest first, and no fresh request passes a parked one.
+            std::uint32_t room = kv != nullptr ? kv->free_pages() + idle_pages() : 0;
+            const auto margin  = static_cast<std::uint32_t>(active.size());
+            while (kv != nullptr && !parked.empty() && active.size() + back.size() < static_cast<std::size_t>(slots_)) {
+                const std::uint32_t need = pages_for(parked.front()->end() + 1);
+                if (need + margin > room && !(active.empty() && back.empty())) { break; }
+                room -= std::min(need, room);
+                back.push_back(std::move(parked.front()));
+                parked.pop_front();
+            }
             {
                 std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return stop_ || !queue_.empty() || !active.empty(); });
+                wake_.wait(lock, [&] { return stop_ || !queue_.empty() || !active.empty() || !parked.empty() || !back.empty(); });
                 if (stop_ || failed_) {
                     fail_queued_locked(stop_ ? "the Inkling-2 Engine is shutting down" : "the Inkling-2 Engine has failed");
                     stopping = stop_, failed = true;
                 }
-                while (!failed && !queue_.empty() && active.size() + taken.size() < static_cast<std::size_t>(slots_)) {
+                while (!failed && parked.empty() && !queue_.empty() && active.size() + back.size() + taken.size() < static_cast<std::size_t>(slots_)) {
+                    if (kv != nullptr) {
+                        Job& next = *queue_.front();
+                        const std::uint32_t need = pages_for(static_cast<std::int64_t>(next.prompt.tokens.size()) + 1);
+                        if (need + margin > room && !(active.empty() && back.empty() && taken.empty())) {
+                            if (!next.fit_deferred) {
+                                next.fit_deferred = true;
+                                std::lock_guard stats_lock(stats_mutex_);
+                                ++totals_.admission_fit_deferrals;
+                            }
+                            break;
+                        }
+                        room -= std::min(need, room);
+                    }
                     taken.push_back(std::move(queue_.front()));
                     queue_.pop_front();
                     ++running_;
                 }
             }
             if (failed) {
+                for (auto& a : back) { parked.push_back(std::move(a)); }
+                while (!parked.empty()) {
+                    end_parked(parked.size() - 1, std::make_exception_ptr(RequestError(
+                                                      RequestErrorKind::Unavailable, stopping ? "the Inkling-2 Engine is shutting down" : "the Inkling-2 Engine has failed")));
+                }
                 // What runs is not finished: the Engine is going, or the device failed.
                 while (!active.empty()) {
                     (void)release(active.size() - 1, std::make_exception_ptr(RequestError(
@@ -2235,6 +2461,22 @@ void Inkling2Core::worker_batched() {
                 }
                 if (stopping) { return; }
                 continue;
+            }
+            for (auto& p : back) {
+                p->slot = choose_slot(*p->job);
+                used[static_cast<std::size_t>(p->slot)] = true;
+                active.push_back(std::move(p));
+                Active& a = *active.back();
+                try {
+                    (void)free_up(pages_for(a.end() + 1));
+                    place(a);
+                    const auto replayed = static_cast<std::uint64_t>(a.end() - a.resume);
+                    ++a.job->result.scheduling.replay_restores;
+                    a.job->result.scheduling.replayed_tokens += replayed;
+                    std::lock_guard lock(stats_mutex_);
+                    ++totals_.replay_restores;
+                    totals_.replayed_tokens += replayed;
+                } catch (...) { end(active.size() - 1, std::current_exception()); }
             }
             for (auto& job : taken) {
                 const std::int32_t slot = choose_slot(*job);
@@ -2245,6 +2487,8 @@ void Inkling2Core::worker_batched() {
                 active.push_back(std::move(a));
                 Active& added = *active.back();
                 try {
+                    // The slot is chosen (and held) first, so its cached prefix is not what gets evicted.
+                    if (kv != nullptr) { (void)free_up(pages_for(static_cast<std::int64_t>(added.job->prompt.tokens.size()) + 1)); }
                     if (!start(added)) { end(active.size() - 1, nullptr); }
                 } catch (...) { end(active.size() - 1, std::current_exception()); }
             }
@@ -2255,10 +2499,13 @@ void Inkling2Core::worker_batched() {
                 if (!active[i]->decoding) { prefilling.push_back(i); }
             }
             if (!prefilling.empty()) {
-                const std::size_t i = prefilling[prefill_turn++ % prefilling.size()];
+                Active* const p = active[prefilling[prefill_turn++ % prefilling.size()]].get();
                 try {
-                    if (!prefill_step(*active[i])) { end(i, nullptr); }
-                } catch (...) { end(i, std::current_exception()); }
+                    // The chunk's pages first: a preemption for them may be of this request itself (it waits, parked).
+                    if (kv == nullptr || make_room(kv->pages_needed(p->slot, p->at + prefill_call_width(p->at, p->end(), chunk_)), p)) {
+                        if (!prefill_step(*p)) { end(index_of(p), nullptr); }
+                    }
+                } catch (...) { end(index_of(p), std::current_exception()); }
             }
 
             // One decode step over every request with a token to forward.
@@ -2267,6 +2514,15 @@ void Inkling2Core::worker_batched() {
                     active[i]->job->result.finish_reason = FinishReason::Cancelled;
                     end(i, nullptr);
                 }
+            }
+            // The round's pages: a position for every decoding request (the youngest preempted until they fit).
+            while (kv != nullptr) {
+                std::uint32_t need = 0;
+                for (const auto& a : active) {
+                    if (a->decoding) { need += kv->pages_needed(a->slot, programs_->text.position_of(a->slot) + 1); }
+                }
+                if (free_up(need)) { break; }
+                (void)preempt_youngest(nullptr);
             }
             std::vector<std::int32_t> slots, tokens;
             std::vector<Active*> columns;
@@ -2344,6 +2600,10 @@ void Inkling2Core::worker_batched() {
             for (auto& job : taken) {
                 if (job) { end_job(*job, error, 0); }
             }
+            for (auto& a : back) {
+                if (a) { parked.push_back(std::move(a)); }
+            }
+            while (!parked.empty()) { end_parked(parked.size() - 1, error); }
             while (!active.empty()) { (void)release(active.size() - 1, error); }
         }
     }
@@ -2356,12 +2616,25 @@ bool artifact_is_inkling2(const std::filesystem::path& artifact) noexcept {
     } catch (...) { return false; }
 }
 
+std::uint32_t Inkling2Core::kv_pool_tokens() const noexcept {
+    const ink::GlobalKvPool* kv = kv_pool_ && programs_ ? programs_->text.kv_pool() : nullptr;
+    return kv != nullptr ? kv->capacity_pages() * static_cast<std::uint32_t>(kPagedKVPageSize) : 0U;
+}
+
 MemorySummary Inkling2Core::memory_summary() const {
     MemorySummary m;
     m.device                = options_.device;
     m.max_context           = options_.max_context;
     m.requested_max_context = requested_context_;
     m.kv_capacity           = options_.max_context * static_cast<std::uint32_t>(slots_); // slots_ rings of max_context
+    if (const std::uint32_t pooled = kv_pool_tokens(); pooled != 0) {
+        // The shared pool's pages of kPagedKVPageSize positions (the /metrics device_kv_capacity_pages).
+        m.kv_capacity_mode            = options_.kv_capacity.mode;
+        m.kv_capacity                 = pooled;
+        m.kv_capacity_page_groups     = pooled / static_cast<std::uint32_t>(kPagedKVPageSize);
+        m.kv_capacity_max_page_groups = m.kv_capacity_page_groups;
+        m.kv_capacity_increment_bytes = programs_->text.kv_pool()->bytes_per_page();
+    }
     // The weights on the device: the artifact's device backing (its allocations, alignment included; h2d_bytes is
     // the payload transferred), the MXFP8 expert banks and the BF16 banks' row exponents made at load, and any
     // --dense-q8 re-encoding kept beside it.
@@ -2383,6 +2656,7 @@ RuntimeStats Inkling2Core::runtime_stats() const {
         for (std::int32_t i = 0; i < slots_; ++i) { s.lanes[static_cast<std::size_t>(i)] = lanes_[static_cast<std::size_t>(i)]; }
     }
     s.lane_count = static_cast<std::uint32_t>(slots_);
+    s.device_main_kv_occupied_pages = kv_used_pages_.load(std::memory_order_relaxed); // the shared pool's (0 without)
     for (std::int32_t i = 0; i < slots_; ++i) {
         const auto state = s.lanes[static_cast<std::size_t>(i)].state;
         s.running_requests += state != RuntimeLaneStats::State::Idle ? 1U : 0U;

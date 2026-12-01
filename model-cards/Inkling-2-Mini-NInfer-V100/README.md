@@ -136,6 +136,11 @@ calls (`parallel_tool_calls` honoured), reasoning and thinking budgets, stop str
   draws the tokens plain sampling draws under the same seed. Both held on every DSpark request measured below.
 - **Several requests at once:** `--max-concurrency N` (2 to 16) decodes up to N requests together. Each request's
   tokens are its one-at-a-time tokens. At N > 1 requests decode without DSpark, and `--lora`/`--graft` are refused.
+- **Shared KV pool (opt-in):** with N > 1, `--kv-capacity N|auto` gives the requests one pool of KV pages instead of
+  `--max-context` each, so a long request can use room the short ones leave. At 16 requests asking for 131,072 context
+  on the V100, `--kv-capacity auto` lets each request take all 131,072 from a shared 287,104 (720,576 with
+  `--kv-dtype rk8v4`), where a ring per request fits 20,992. Decode speed and outputs are unchanged (257.8 against
+  257.9 tok/s at 16, 8,192 context). When the pool runs short, the newest request is paused and recomputed later.
 - **Prefix reuse** is on by default. A prompt that starts with the same tokens and images resumes from a pool in
   pinned host memory (`--host-context-mib`, default 8 GiB), and the result reports `reused_prompt_tokens`.
   Conversations keep their cache when other requests run in between (a frontend's title task, other users), and a

@@ -805,8 +805,11 @@ private:
         options.max_concurrency = generation->max_concurrency();
         // Resolved like every other route's options (the request log's server-start record reads it).
         options.context_cache.host_capacity_bytes = generation->host_cache_bytes();
-        // The KV is shared: max_concurrency rings of max_context each (the memory summary's kv_capacity).
-        if (options.max_concurrency > 1) {
+        // The KV is shared: one pool of pages every request's global KV grows into (--kv-capacity), or max_concurrency
+        // rings of max_context each (the memory summary's kv_capacity).
+        if (const std::uint32_t pooled = generation->kv_pool_tokens(); pooled != 0) {
+            options.kv_capacity = KvCapacityPolicy::explicit_capacity(pooled);
+        } else if (options.max_concurrency > 1) {
             options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_concurrency * options.max_context);
         }
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);

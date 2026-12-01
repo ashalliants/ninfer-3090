@@ -12,8 +12,13 @@
 // (so are its tokens). The prompt lengths put decode steps on both sides of the split attention's threshold
 // (ops::kSplitMinKeys) and past the sliding window.
 //
+// The same staggered runs then go through a Program whose global visits share one KV page pool
+// (ProgramLimits::kv_pool_pages): the slots' pages interleave as they grow, so a sequence's positions sit in scattered
+// pages, and every logit must still be byte-equal to the solo ring runs'.
+//
 // Environment: NINFER_TEST_INKLING2_ARTIFACT; skips (77) without it. NINFER_INKLING2_BATCH_TOKENS: tokens per
-// request (default 48). NINFER_INKLING2_KV=fp32: FP32 rings (default FP16, the Engine's). NINFER_INKLING2_BATCH_BENCH=1
+// request (default 48). NINFER_INKLING2_KV=fp32: FP32 rings (default FP16, the Engine's; no pool pass);
+// int8|rk8v4|rk4v4: the low-bit global KV (--kv-dtype), solo and batched, rings and pool. NINFER_INKLING2_BATCH_BENCH=1
 // also times full batches of B = 1, 2, 4, 8, 12, 16 (64 steps each after a warm-up step, at a context of about 1,000);
 // NINFER_INKLING2_BATCH_WIDTH=B times only that B and skips the comparison (for a profiler).
 
@@ -96,7 +101,15 @@ int main() {
         return 77;
     }
     const int n_tokens = std::getenv("NINFER_INKLING2_BATCH_TOKENS") ? std::atoi(std::getenv("NINFER_INKLING2_BATCH_TOKENS")) : 48;
-    const bool fp32    = std::getenv("NINFER_INKLING2_KV") != nullptr && std::string(std::getenv("NINFER_INKLING2_KV")) == "fp32";
+    const std::string kv = std::getenv("NINFER_INKLING2_KV") != nullptr ? std::getenv("NINFER_INKLING2_KV") : "";
+    const bool fp32      = kv == "fp32";
+    // --kv-dtype's low-bit global KV: K and V bits (0: FP16 or FP32).
+    const int kbits = kv == "rk4v4" ? 4 : kv == "int8" || kv == "rk8v4" ? 8 : 0;
+    const int vbits = kv == "int8" ? 8 : 4;
+    if (!kv.empty() && !fp32 && kbits == 0) {
+        std::fprintf(stderr, "NINFER_INKLING2_KV takes fp32, int8, rk8v4 or rk4v4\n");
+        return 2;
+    }
     const int only     = std::getenv("NINFER_INKLING2_BATCH_WIDTH") ? std::atoi(std::getenv("NINFER_INKLING2_BATCH_WIDTH")) : 0;
     const bool bench   = std::getenv("NINFER_INKLING2_BATCH_BENCH") != nullptr || only > 0;
     try {
@@ -114,7 +127,14 @@ int main() {
         limits.kv_fp16     = !fp32;
         limits.last_logits = true;
         limits.prefill_tc  = ink::ProgramLimits::TensorCoreParts::all();
-        std::printf("KV rings %s; %d tokens a request\n", fp32 ? "FP32" : "FP16", n_tokens);
+        if (kbits != 0) {
+            limits.kv_lowbit_k.assign(c.num_layer_visits, 0);
+            limits.kv_lowbit_v.assign(c.num_layer_visits, 0);
+            for (std::uint32_t v = 0; v < c.num_layer_visits; ++v) {
+                if (!c.local[c.physical(v)]) { limits.kv_lowbit_k[v] = static_cast<std::uint8_t>(kbits), limits.kv_lowbit_v[v] = static_cast<std::uint8_t>(vbits); }
+            }
+        }
+        std::printf("KV %s; %d tokens a request\n", kv.empty() ? "FP16" : kv.c_str(), n_tokens);
 
         // Prompts across the split threshold (512 keys) and the sliding window (1024), finishing at different lengths.
         const std::int32_t lengths[] = {37, 300, 470, 505, 700, 1030, 1500, 2100, 90, 260, 520, 610, 900, 1100, 1800, 2400};
@@ -152,8 +172,7 @@ int main() {
         ink::ProgramLimits batch_limits = limits;
         batch_limits.slots = ink::kMaxBatchColumns;
         ink::TextProgram program(*model, batch_limits, stream);
-        for (const std::int32_t in_flight : {2, 4, 8, 16}) {
-            if (only > 0) { break; }
+        const auto staggered = [&](ink::TextProgram& program, const std::string& label, const std::int32_t in_flight) {
             struct Active {
                 std::size_t request;
                 std::int32_t slot;
@@ -169,7 +188,7 @@ int main() {
                 const auto& want = solo[r].logits[static_cast<std::size_t>(k)];
                 if (std::memcmp(want.data(), got.data(), got.size() * 4) != 0) {
                     if (mismatched++ < 8) {
-                        check(false, "B " + std::to_string(in_flight) + ": request " + std::to_string(r) + " logits of token " +
+                        check(false, label + "B " + std::to_string(in_flight) + ": request " + std::to_string(r) + " logits of token " +
                                          std::to_string(k) + " differ from its solo run");
                     }
                 }
@@ -219,9 +238,34 @@ int main() {
                     }
                 }
             }
-            check(columns_max == in_flight, "B " + std::to_string(in_flight) + ": the batch never reached its width");
-            std::printf("B %d (%zu requests, %d steps, widest batch %d): %s\n", in_flight, prompts.size(), step, columns_max,
+            check(columns_max == in_flight, label + "B " + std::to_string(in_flight) + ": the batch never reached its width");
+            std::printf("%sB %d (%zu requests, %d steps, widest batch %d): %s\n", label.c_str(), in_flight, prompts.size(), step, columns_max,
                         mismatched == 0 ? "every logit byte-equal to the solo runs" : (std::to_string(mismatched) + " columns differ").c_str());
+        };
+        if (only == 0) {
+            for (const std::int32_t in_flight : {2, 4, 8, 16}) { staggered(program, "", in_flight); }
+        }
+        if (only == 0 && !fp32) {
+            // The shared pool, with room for every request at once (no request waits for pages here; the Engine test
+            // covers pressure). The slots grow in turn, so each sequence's pages are scattered through the pool.
+            ink::ProgramLimits pool_limits = batch_limits;
+            std::uint32_t pages            = 0;
+            for (const Prompt& p : prompts) {
+                pages += static_cast<std::uint32_t>((p.tokens.size() + static_cast<std::size_t>(p.decode) + ninfer::kPagedKVPageSize - 1) /
+                                                    ninfer::kPagedKVPageSize);
+            }
+            pool_limits.kv_pool_pages = pages;
+            ink::TextProgram pooled(*model, pool_limits, stream);
+            check(pooled.kv_pool() != nullptr && pooled.kv_pool()->capacity_pages() == pages, "the pooled Program has its pool");
+            for (const std::int32_t in_flight : {4, 16}) {
+                staggered(pooled, "pool ", in_flight);
+                // Every request's slot is reset before reuse; resetting them all now gives every page back.
+                for (std::int32_t s = 0; s < ink::kMaxBatchColumns; ++s) {
+                    pooled.select(s);
+                    pooled.reset();
+                }
+                check(pooled.kv_pool()->free_pages() == pages, "pool B " + std::to_string(in_flight) + ": every page is free again");
+            }
         }
 
         if (only == 0) {

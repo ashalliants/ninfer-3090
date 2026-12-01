@@ -15,6 +15,9 @@ struct ColumnSequences {
     // Bytes from a slot's state to the next one's: every state tensor the Op is given (its slot 0 copy) is read and
     // written at its address plus slots[t] * slot_stride for column t.
     std::int64_t slot_stride = 0;
+    // Host: no column sees more than this many keys (every positions[t] < key_bound), or 0 for no bound. Attention sizes
+    // its split grid by it instead of the whole ring or table span; a column's bits do not depend on the grid's depth.
+    std::int64_t key_bound = 0;
 };
 
 } // namespace ninfer::ops
