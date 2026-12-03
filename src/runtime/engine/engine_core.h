@@ -1427,6 +1427,7 @@ private:
                 throw std::logic_error("terminal-pending request has invalid ownership");
             }
             const FinishReason reason = *request->terminal_reason;
+            make_endpoint_room(request);
             auto finished             = instance_.program->finish(*request->sequence);
             if (finished.status != ConsumeStatus::Consumed) {
                 throw std::logic_error("terminal native sequence could not finish");
@@ -1866,6 +1867,43 @@ private:
             const Checkpoint stale = request->progress_anchors.front();
             request->progress_anchors.erase(request->progress_anchors.begin());
             (void)resources_.retire_unreused_shared(*instance_.program, stale);
+        }
+    }
+
+    // A Program whose finish() copies the endpoint into the Host tier (Qwen3.8-Flash-Next) says how
+    // many bytes it still has to allocate; this evicts for them as an optional capture of the
+    // request's continuation would, under the same admission: the dialogue's own reuse lets it take
+    // proven history only where it recovers more than it costs, and history the store holds costs
+    // its read. A refusal leaves finish() to skip the endpoint, as before.
+    void make_endpoint_room(const std::shared_ptr<Request>& request) {
+        auto& program = *instance_.program;
+        if constexpr (requires { program.endpoint_need(*request->sequence); }) {
+            if (!request->continuation_owner || !request->base_plan) { return; }
+            auto need = program.endpoint_need(*request->sequence);
+            if (!need || need->host_bytes == 0) { return; }
+            const auto free = [&] {
+                const auto usage = program.physical_usage();
+                return usage.capacity.host_bytes - usage.occupied.host_bytes;
+            };
+            if (need->host_bytes <= free()) { return; }
+            // Pages only other lanes' mirrors still hold go before any checkpoint, as for a prompt
+            // capture; this lane's mirror is what keeps its endpoint small, so it stays.
+            (void)program.release_redundant_host({}, request->sequence);
+            if (need->host_bytes <= free()) { return; }
+            // Then capture reservations, written nowhere yet, as the Engine's reclaim gives them up
+            // first. That releases this lane's endpoint reservation too, so the need is asked again.
+            if (program.reclaim_capture_reservation({.host_bytes = need->host_bytes - free()})) {
+                need = program.endpoint_need(*request->sequence);
+                if (!need || need->host_bytes == 0 || need->host_bytes <= free()) { return; }
+            }
+            const auto admission = resources_.capture_admission(program, request->continuation_owner,
+                                                                *request->base_plan, need->frontier);
+            auto decision = resources_.begin_reclaim(program, admission);
+            const auto victims =
+                resources_.host_victims(program, need->host_bytes, std::nullopt, {}, {}, admission, &decision);
+            if (!victims || victims->empty()) { return; }
+            resources_.commit_host_victims(program, *victims, decision);
+            scheduler_.capacity_released();
         }
     }
 

@@ -3137,6 +3137,65 @@ void test_stored_continuation_is_priced_as_a_disk_restore() {
     require(evicts_newer(true), "a stored continuation was priced as a full recomputation");
 }
 
+// An agent loop on a Program that copies its endpoint into the Host tier (Flash-Next): the loop
+// resumes from its own checkpoint at the loop's start, and the endpoint past it needs more Host
+// than any one cached conversation frees. Conversations restored from the store fill the tier.
+// The endpoint's write (Engine::make_endpoint_room) evicts restored ones for it, keeps the loop's
+// own checkpoint, and an endpoint that recovers little still cannot displace them.
+void test_agent_loop_endpoint_evicts_stored_history() {
+    struct Outcome {
+        std::optional<std::vector<Handle>> victims;
+        std::vector<Handle> restored;
+        Handle anchor;
+    };
+    const auto endpoint_victims = [](std::uint32_t endpoint_tokens, bool stored) {
+        Fixture f(100, 1'000'000); // 1 ms per prefill token
+        Outcome out;
+        std::vector<Fixture::Token> restored_owners;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            const auto handle = f.program.add(run(10'000 + i * 1'000, 900),
+                                              {f.program.host_block(30)}, Role::Continuation);
+            out.restored.push_back(handle);
+            restored_owners.push_back(f.cache.adopt_restored(f.program, {&handle, 1}, std::nullopt));
+        }
+        if (stored) {
+            f.cache.set_durability(
+                {.stored_bytes = [=](Fixture::Token token) -> std::optional<std::uint64_t> {
+                    if (std::find(restored_owners.begin(), restored_owners.end(), token) !=
+                        restored_owners.end()) {
+                        return 30;
+                    }
+                    return std::nullopt;
+                }});
+        }
+        // The loop's recovery point: its first turn published it at 120 tokens.
+        out.anchor = f.program.add(run(1, 120), {f.program.host_block(10)}, Role::InputReplay);
+        const auto owner = f.publish(out.anchor);
+        // The next turn resumes from it, so the dialogue has proven its reuse.
+        const Base turn{.tokens = run(1, 1'100)};
+        require(f.begin(turn, out.anchor) == owner && f.cache.retention(owner).reused,
+                "fixture: the loop's turn did not adopt its own checkpoint");
+        const auto admission = f.cache.capture_admission(f.program, owner, turn, endpoint_tokens);
+        auto decision        = f.cache.begin_reclaim(f.program, admission);
+        out.victims = f.cache.host_victims(f.program, 60, std::nullopt, {}, {}, admission, &decision);
+        return out;
+    };
+    const auto loop = endpoint_victims(1'150, true);
+    require(loop.victims && loop.victims->size() == 2 &&
+                std::all_of(loop.victims->begin(), loop.victims->end(),
+                            [&](Handle h) {
+                                return std::find(loop.restored.begin(), loop.restored.end(), h) !=
+                                       loop.restored.end();
+                            }),
+            "an agent loop's endpoint could not evict stored, restored conversations for its room");
+    require(!std::any_of(loop.victims->begin(), loop.victims->end(),
+                         [&](Handle h) { return h == loop.anchor; }),
+            "the endpoint's room evicted the loop's own recovery point");
+    const auto unstored = endpoint_victims(1'150, false);
+    require(!unstored.victims || unstored.victims->empty(),
+            "an endpoint recovering 1,030 tokens erased 1,800 tokens the store could not restore");
+}
+
 // A store read slower than the prefill it replaces is no discount: the loss stays the recompute.
 void test_slow_store_read_is_not_a_discount() {
     Fixture f(48, 1); // 1 ns per token: 100 tokens prefill far faster than a 5 ms read
@@ -3640,6 +3699,7 @@ int main() {
         test_failed_demotion_keeps_scanning_independent_history();
         test_failed_demotion_reports_prior_host_release();
         test_stored_continuation_is_priced_as_a_disk_restore();
+        test_agent_loop_endpoint_evicts_stored_history();
         test_slow_store_read_is_not_a_discount();
         test_release_offers_live_continuations_before_their_points_go();
         test_release_of_a_shallower_point_is_not_offered();
