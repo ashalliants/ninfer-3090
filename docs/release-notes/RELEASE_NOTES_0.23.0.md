@@ -1,6 +1,6 @@
 # NInfer-3090 v0.23.0
 
-**The 4-bit and 8-bit-value KV caches (`rk4v4`, `rk8v4`) lose about a third to a half of their quality cost on Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling-2-Mini at the same size, a burst of chats can be read as one batch (35B-A3B on a V100: first word 707 -> 502 ms for eight 250-token chats), Flash-Next agent loops stop re-reading the whole loop on every tool turn, and the engine now loads the expected Qwen4-27B and Qwen4-35B-A3B (no public checkpoint exists yet).** If you run one chat at a time on a 3090 with an `int8` or FP16 cache, your speed and output are unchanged; what moved is listed under "Breaking changes".
+**The 4-bit and 8-bit-value KV caches (`rk4v4`, `rk8v4`) lose about a third to a half of their quality gap to `int8` on Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling-2-Mini at the same size (Qwen is still 0.08-0.24% perplexity behind `int8`), a burst of chats can be read as one batch (35B-A3B on a V100: first word 707 -> 502 ms for eight 250-token chats), Flash-Next agent loops stop re-reading the whole loop on every tool turn, and the engine now loads the expected Qwen4-27B and Qwen4-35B-A3B (no public checkpoint exists yet).** If you run one chat at a time on a 3090 with an `int8` or FP16 cache, your speed and output are unchanged; what moved is listed under "Breaking changes".
 
 ## What this means for you
 
@@ -31,6 +31,8 @@ RTX 3090, `ninfer-perplexity`, context 4,096, stride 2,048, 261,167 tokens, mean
 | Qwen3.8-27B `rk8v4` | +0.148% | **+0.076%** |
 | Qwen3.6-35B-A3B `rk4v4` | +0.366% | **+0.236%** |
 | Qwen3.6-35B-A3B `rk8v4` | +0.203% | **+0.089%** |
+
+**How far off `int8` it still is.** Centring narrows the gap; it does not close it. After this release `rk4v4` is still 0.134% (27B) and 0.236% (35B-A3B) worse in perplexity than an `int8` cache, and `rk8v4` is still 0.076% and 0.089% worse. On the 27B the gap fell by about a third for `rk4v4` and about a half for `rk8v4`, but a cache that must match `int8` exactly should stay on `int8`. On Inkling-2-Mini the comparison is against FP16 rings, not `int8`: the centred `rk8v4` ring still has a KL divergence of 4.020e-3 and `rk4v4` 6.052e-3, and their top-1 agreement with FP16 is 97.7% and 97.1-97.3%. The `rk4v4` cache is the smaller one: on the 27B it is 31% smaller than `rk8v4`, and now sits only 0.058 percentage points behind it.
 
 The cache has the same size. Decode speed shows no measurable cost (27B `rk4v4`, three off/auto pairs: 48.3/49.3, 49.8/49.9, 50.0/49.9 tokens per second).
 
