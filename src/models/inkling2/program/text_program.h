@@ -59,6 +59,10 @@ struct ProgramLimits {
     // Opt-in, lossy: low-bit global KV rings (ops::kLowbitKeys4 ... : keys rotated and coded in 4 or 8 bits, values in
     // 4 or 8), the bits per layer visit (empty or 0: FP16; only global visits take them). Needs kv_fp16 and one slot.
     std::vector<std::uint8_t> kv_lowbit_k, kv_lowbit_v;
+    // KV value centring (docs/maintainer/kv-value-centring.md): device FP32 [num_layer_visits][kv_heads * head_dim]
+    // means subtracted from the coded global visits' values (low-bit rings, or a simulated coding) before coding and
+    // added back by the attention (low-bit) or the append (simulated). Local visits' rows are unread. Null: none.
+    const float* kv_value_means = nullptr;
     // A forward of more than max(1, max_rollback) tokens (a prefill chunk) returns its last column's logits only,
     // FP32 [vocab_size, 1], the same bits as that column of all of them; saves vocab_size * 4 bytes per chunk column
     // of workspace. false: every column's.

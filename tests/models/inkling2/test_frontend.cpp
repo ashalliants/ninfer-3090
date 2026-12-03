@@ -134,6 +134,19 @@ int main() {
                                               ink::parse_config(reader.directory()));
         }
         const ink::Frontend frontend(resources, {.max_context = 8192, .vision = vision ? &*vision : nullptr});
+        // NINFER_INKLING2_TOKENIZE=<text>;<ids>: writes the text's token ids, whitespace-separated, for the
+        // test_golden harnesses that read <ids> (the KV KLD trials), and stops.
+        if (const char* spec = std::getenv("NINFER_INKLING2_TOKENIZE"); spec != nullptr) {
+            const std::string s(spec);
+            const auto cut = s.find(';');
+            std::ifstream in(s.substr(0, cut), std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto ids = frontend.tokenize_text(text);
+            std::ofstream out(s.substr(cut + 1));
+            for (const auto id : ids) { out << id << '\n'; }
+            std::printf("tokenized %zu bytes to %zu ids\n", text.size(), ids.size());
+            return 0;
+        }
         if (vision) {
             // Preprocessing checks its checkpoint as it goes: a 2048x2048 image (resized, then normalized) stops early.
             const std::vector<std::uint8_t> big(std::size_t{2048} * 2048 * 3, 128);

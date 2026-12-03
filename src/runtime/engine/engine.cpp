@@ -357,6 +357,12 @@ public:
                 throw std::invalid_argument("--kv-dtype: Inkling-2 takes fp16 (default), fp32, or the opt-in lossy global rings int8, rk8v4 or rk4v4");
             }
         }
+        // KV value centring on Inkling-2 centres the int4 values of its rk8v4 and rk4v4 global rings; elsewhere a
+        // means file would be read for nothing.
+        if (runtime::artifact_is_inkling2(options.artifact_path) && options.kv_value_means != "auto" && options.kv_value_means != "off" &&
+            options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 && options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value) {
+            throw std::invalid_argument("--kv-value-means FILE centres int4 KV values: Inkling-2 needs --kv-dtype rk8v4 or rk4v4");
+        }
         if (options.prefill_math != PrefillMath::Default && !runtime::artifact_is_inkling2(options.artifact_path)) {
             throw std::invalid_argument("--prefill-math selects Inkling-2's prefill arithmetic; this model has its own prefill options");
         }

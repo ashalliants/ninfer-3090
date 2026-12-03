@@ -733,7 +733,9 @@ Gen3 x4 eGPU) unless a figure says 200 W:
   plain decode **41.1 tok/s at 200K** context against 34.8 (+18%), 53.2 against 47.8 at 100K; it frees 5,952 MiB at
   262,144 (`int8`: 3,968), so DSpark keeps its Q8 head and whole-context window beside vision (12 chats 93.4 against
   89.4 tok/s). KLD from FP16 is 2.8x the FP32 noise floor for `rk4v4` and 1.06x for `int8`; needles at 100K and 200K
-  are found. One request at a time; prefill past 100K is 5-8% slower. Off by default.
+  are found. One request at a time; prefill past 100K is 5-8% slower. Off by default. `rk8v4` and `rk4v4` centre
+  their values ([KV value centring](docs/maintainer/kv-value-centring.md#inkling-2), on by default with them), which
+  cuts their KLD by 14% and about 2%.
 - **Several requests:** `--max-concurrency` up to 16, **248.2 tok/s** aggregate at 16 (210.8 at 8, 179.4 at 4;
   2026-11-28), each request's tokens the same as alone. Requests at N > 1 decode without DSpark.
   With `--kv-capacity N|auto` (opt-in) the requests share one KV pool, as the other models' lanes do: at 16 requests

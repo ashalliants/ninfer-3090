@@ -400,15 +400,17 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     if (options.kv_value_means.empty()) {
         throw std::invalid_argument("kv_value_means must be auto, off or a means file");
     }
-    // Only the Qwen3.5-family program reads these options. Every other artifact's constructor
-    // would ignore them, so a means file or a capture there is refused rather than dropped;
-    // `auto` and `off` stay harmless no-ops.
+    // The Qwen3.5-family program reads both options, Inkling-2 (its low-bit rings) a means file but
+    // not the capture (it has no causal scoring; its means come from the KV KLD harness). Every
+    // other artifact's constructor would ignore them, so they are refused there rather than
+    // dropped; `auto` and `off` stay harmless no-ops.
     const bool qwen3_5_family = !artifact_is_qwen4_exp(options.artifact_path) &&
                                 !artifact_is_inkling2(options.artifact_path) &&
                                 !artifact_is_dsv4(options.artifact_path);
-    if (!qwen3_5_family && options.kv_value_means != "auto" && options.kv_value_means != "off") {
+    const bool reads_means = qwen3_5_family || artifact_is_inkling2(options.artifact_path);
+    if (!reads_means && options.kv_value_means != "auto" && options.kv_value_means != "off") {
         throw std::invalid_argument(
-            "KV value means files are for Qwen3.5-family models; drop --kv-value-means");
+            "KV value means files are for Qwen3.5-family and Inkling-2 models; drop --kv-value-means");
     }
     if (!qwen3_5_family && !options.kv_value_means_capture.empty()) {
         throw std::invalid_argument(

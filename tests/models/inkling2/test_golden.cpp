@@ -21,9 +21,11 @@
 
 #include "artifact/reader.h"
 #include "artifact/schema.h"
+#include "core/arena.h"
 #include "core/device.h"
 #include "models/inkling2/model.h"
 #include "models/inkling2/program/text_program.h"
+#include "models/qwen3_5/execution/value_centring.h"
 #include "ninfer/ops/tensor_core_fp32.h"
 
 #include <thread>
@@ -143,7 +145,10 @@ int main() {
         ninfer::artifact::Reader reader(artifact_path);
         ninfer::DeviceContext device(0);
         const auto t0 = std::chrono::steady_clock::now();
-        auto model    = ink::load_model(reader, device);
+        // The KV KLD trials run several programs side by side: text weights only, so they fit a 24 GB card too.
+        ink::LoadComponents components;
+        if (std::getenv("NINFER_INKLING2_KVQ_KLD") != nullptr) { components.vision = false, components.dspark = false; }
+        auto model    = ink::load_model(reader, device, components);
         std::printf("loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         const auto& c = model->config();
         const auto vocab = static_cast<std::int32_t>(c.unpadded_vocab_size);
@@ -564,10 +569,77 @@ int main() {
             ink::ProgramLimits base{n + chunk, chunk};
             base.decode_graph = false;
             base.kv_fp16 = true;
+            // NINFER_INKLING2_KVQ_MEANS=<ids>: KV value centring. The global visits' value means over that (other) text,
+            // from FP32 rings; a variant spec ending in "@mean" subtracts them before its coding and adds them back.
+            float* value_means = nullptr;
+            if (const char* mean_ids = std::getenv("NINFER_INKLING2_KVQ_MEANS"); mean_ids != nullptr) {
+                const auto& cfg = model->config();
+                const auto calib = read_ids(mean_ids);
+                const auto cn = static_cast<std::int32_t>(calib.size());
+                ink::ProgramLimits cl{cn + chunk, chunk};
+                cl.decode_graph = false;
+                ink::TextProgram cal(*model, cl, stream);
+                for (std::int32_t s0 = 0; s0 < cn; s0 += chunk) {
+                    const std::int32_t len = std::min(chunk, cn - s0);
+                    (void)cal.forward(std::span(calib).subspan(static_cast<std::size_t>(s0), static_cast<std::size_t>(len)));
+                }
+                cudaStreamSynchronize(stream);
+                const std::size_t row = static_cast<std::size_t>(cfg.kv_heads) * cfg.head_dim;
+                std::vector<float> means(row * cfg.num_layer_visits, 0.0F);
+                for (std::uint32_t v = 0; v < cfg.num_layer_visits; ++v) {
+                    if (cfg.local.at(cfg.physical(v))) { continue; }
+                    const ninfer::Tensor vr = cal.kv_rings(v).second;
+                    std::vector<float> host(row * static_cast<std::size_t>(cn));
+                    if (cudaMemcpy2D(host.data(), row * 4, vr.data, vr.nb[1], row * 4, static_cast<std::size_t>(cn),
+                                     cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        throw std::runtime_error("value ring copy failed");
+                    }
+                    std::vector<double> sum(row, 0.0);
+                    double energy = 0;
+                    for (std::int32_t t = 0; t < cn; ++t) {
+                        for (std::size_t r = 0; r < row; ++r) {
+                            const double x = host[static_cast<std::size_t>(t) * row + r];
+                            sum[r] += x, energy += x * x;
+                        }
+                    }
+                    double mean_sq = 0;
+                    for (std::size_t r = 0; r < row; ++r) {
+                        const double m = sum[r] / cn;
+                        means[v * row + r] = static_cast<float>(m), mean_sq += m * m;
+                    }
+                    std::printf("visit %u (layer %u): value mean holds %.1f%% of the value energy\n", v, cfg.physical(v),
+                                100.0 * mean_sq * cn / energy);
+                }
+                // NINFER_INKLING2_KVQ_MEANS_WRITE=<file>: also write them as a means file (the global visits in order),
+                // the form --kv-value-means reads and src/models/qwen3_5/data/kv_value_means/ bundles.
+                if (const char* out = std::getenv("NINFER_INKLING2_KVQ_MEANS_WRITE"); out != nullptr && *out != '\0') {
+                    ninfer::models::qwen3_5::execution::ValueMeans file;
+                    file.kv_heads = cfg.kv_heads, file.head_dim = cfg.head_dim, file.tokens = static_cast<std::uint64_t>(cn);
+                    for (std::uint32_t v = 0; v < cfg.num_layer_visits; ++v) {
+                        if (cfg.local.at(cfg.physical(v))) { continue; }
+                        ++file.layers;
+                        file.values.insert(file.values.end(), means.begin() + static_cast<std::ptrdiff_t>(v * row),
+                                           means.begin() + static_cast<std::ptrdiff_t>((v + 1) * row));
+                    }
+                    ninfer::models::qwen3_5::execution::write_value_means(out, file);
+                    std::printf("value means written to %s (%u global visits)\n", out, file.layers);
+                }
+                if (cudaMalloc(&value_means, means.size() * 4) != cudaSuccess ||
+                    cudaMemcpy(value_means, means.data(), means.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    throw std::runtime_error("value means upload failed");
+                }
+                std::printf("value means from %d tokens\n", cn);
+            }
             ink::TextProgram ref(*model, base, stream);
             std::vector<std::unique_ptr<ink::TextProgram>> variants;
-            for (const auto& spec : specs) {
+            for (auto spec : specs) {
                 ink::ProgramLimits l = base;
+                const bool centred = spec.size() > 5 && spec.ends_with("@mean");
+                if (centred) {
+                    if (value_means == nullptr) { throw std::runtime_error("@mean needs NINFER_INKLING2_KVQ_MEANS"); }
+                    spec.resize(spec.size() - 5);
+                    l.kv_value_means = value_means;
+                }
                 if (spec == "fp32") {
                     l.kv_fp16 = false;
                 } else {
@@ -606,6 +678,16 @@ int main() {
                 s += len;
                 if ((s / chunk) % 20 == 0) {
                     std::fprintf(stderr, "kvq kld: %d / %d tokens, %.0f s\n", s, n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }
+            }
+            // NINFER_INKLING2_KVQ_DUMP=<file>: every variant's per-token KLD, one line a token, for paired statistics.
+            if (const char* dump = std::getenv("NINFER_INKLING2_KVQ_DUMP"); dump != nullptr) {
+                std::ofstream out(dump);
+                for (std::size_t vi = 0; vi < specs.size(); ++vi) { out << (vi ? "\t" : "") << specs[vi]; }
+                out << '\n';
+                for (std::int32_t t = 0; t < n; ++t) {
+                    for (std::size_t vi = 0; vi < specs.size(); ++vi) { out << (vi ? "\t" : "") << klds[vi][static_cast<std::size_t>(t)]; }
+                    out << '\n';
                 }
             }
             const std::int32_t edges[] = {0, 1024, 4096, 16384, n};
@@ -784,8 +866,26 @@ int main() {
             if (tc) { limits.prefill_tc = ink::ProgramLimits::TensorCoreParts::all(); }
             const char* kvq = std::getenv("NINFER_INKLING2_KVQ");
             if (kvq != nullptr) { ink::parse_kv_quant(model->config(), kvq, limits); }
+            // NINFER_INKLING2_KV_MEANS=<.kvmeans>: KV value centring of the coded global visits (the Engine's
+            // --kv-value-means), for its speed beside the uncentred rings.
+            ninfer::DeviceBuffer bench_means;
+            const char* means_path = std::getenv("NINFER_INKLING2_KV_MEANS");
+            if (means_path != nullptr && *means_path != '\0') {
+                const auto& cfg = model->config();
+                const auto file = ninfer::models::qwen3_5::execution::read_value_means(means_path);
+                const std::size_t row = static_cast<std::size_t>(cfg.kv_heads) * cfg.head_dim;
+                std::vector<float> rows(row * cfg.num_layer_visits, 0.0F);
+                for (std::uint32_t v = 0, global = 0; v < cfg.num_layer_visits; ++v) {
+                    if (cfg.local.at(cfg.physical(v))) { continue; }
+                    std::copy_n(file.values.begin() + static_cast<std::ptrdiff_t>(global++ * row), row, rows.begin() + static_cast<std::ptrdiff_t>(v * row));
+                }
+                bench_means = ninfer::DeviceBuffer(rows.size() * sizeof(float));
+                bench_means.copy_from_host(rows.data(), rows.size() * sizeof(float));
+                limits.kv_value_means = static_cast<const float*>(bench_means.p);
+            }
             const std::string form = std::string(limits.split_attention ? "split attention" : "single-block attention") +
-                                     (limits.kv_fp16 ? ", FP16 KV" : ", FP32 KV") + (kvq != nullptr ? std::string(", KVQ ") + kvq : std::string()) + (tc ? ", TC prefill" : "") + ", chunks of " +
+                                     (limits.kv_fp16 ? ", FP16 KV" : ", FP32 KV") + (kvq != nullptr ? std::string(", KVQ ") + kvq : std::string()) +
+                                     (limits.kv_value_means != nullptr ? ", centred" : "") + (tc ? ", TC prefill" : "") + ", chunks of " +
                                      std::to_string(kChunk);
             ink::TextProgram bench(*model, limits, stream);
             for (const std::int32_t context : {1024, 16384, only > 0 ? only : n - kSteps - 1}) {

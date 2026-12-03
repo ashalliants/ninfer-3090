@@ -640,9 +640,11 @@ void test_split_threshold_columns() {
 // Opt-in low-bit global rings (ops::kLowbitKeys4 ...; kb, vb the key and value bits): head_norms_fp32 appends the clipped
 // keys and unit-rms values coded into U8 rings and rotates the queries; the host decodes the rings (FP64 Hadamard),
 // checks the codes against an FP64 encoder and the round-trip error, then relative_bias_sink_attention over the rings
-// against the FP64 oracle on the unrotated queries and the decoded keys and values.
+// against the FP64 oracle on the unrotated queries and the decoded keys and values. centre: KV value centring, the
+// append codes v - mu and the attention adds mu back (KvAppend::value_mean, value_mean), so the oracle's values are
+// the decoded codes plus mu.
 void test_lowbit_rings(int n, int chunk, const std::string& label, bool device_start, bool split, bool tiled, int check_from, double tol,
-                       int kb = 4, int vb = 4) {
+                       int kb = 4, int vb = 4, bool centre = false) {
     namespace ops = ninfer::ops;
     // Its own random inputs: the tests after it draw the same numbers as without it.
     struct KeepSeed {
@@ -655,6 +657,10 @@ void test_lowbit_rings(int n, int chunk, const std::string& label, bool device_s
     auto q = randoms(qw * n, -0.3F, 0.3F), r = randoms(heads * rel * n), sink = randoms(heads * n, -2, 2), table = randoms(extent * rel, -0.5, 0.5);
     auto k = randoms(kvw * n, -2.5F, 2.5F), v = randoms(kvw * n);
     for (int i = 0; i < kvw * n; i += 97) { k[i] *= 6.0F; } // a few outliers, and some heads past the clip
+    // Drawn after the others (and only when centring), so the uncentred calls keep their numbers.
+    const auto mu = centre ? randoms(kvw, -0.6F, 0.6F) : std::vector<float>(kvw, 0.0F);
+    Buf dmu(mu);
+    const float* value_mean = centre ? static_cast<const float*>(dmu.b.p) : nullptr;
     const int capacity = n;
     const std::int64_t krow = kvh * ops::lowbit_key_bytes(kb), vrow = kvh * ops::lowbit_value_bytes(vb);
     const int kcode = kb * 16, vcode = vb * 16; // code bytes per head
@@ -675,6 +681,7 @@ void test_lowbit_rings(int n, int chunk, const std::string& label, bool device_s
         Tensor qt = dq.tensor({qw, n}).slice(1, s, len), kt = dk.tensor({kvw, n}).slice(1, s, len), vt = dv.tensor({kvw, n}).slice(1, s, len);
         ops::KvAppend ka{&tk, device_start ? 0 : s, off}, va{&tv, device_start ? 0 : s, off};
         ka.quant = kb == 4 ? ops::kLowbitKeys4 : ops::kLowbitKeys8, va.quant = vb == 4 ? ops::kLowbitValues4 : ops::kLowbitValues8;
+        va.value_mean = value_mean;
         ops::HeadNormJob jobs[3];
         jobs[0].x = &qt, jobs[0].head_dim = d, jobs[0].threshold = 1e30F, jobs[0].rotate = true;
         jobs[1].x = &kt, jobs[1].head_dim = d, jobs[1].threshold = clip, jobs[1].append = &ka;
@@ -684,7 +691,7 @@ void test_lowbit_rings(int n, int chunk, const std::string& label, bool device_s
         ops::relative_bias_sink_attention(shape, qt, dr.tensor({heads * rel, n}).slice(1, s, len), ds.tensor({heads, n}).slice(1, s, len), nullptr,
                                           nullptr, dt.tensor({rel, extent}), tk, tv, device_start ? 0 : s, off, nullptr, to, nullptr,
                                           split_bytes > 0 ? &split_ws : nullptr, split_bytes > 0 ? static_cast<std::int32_t*>(counters.p) : nullptr,
-                                          tiled);
+                                          tiled, nullptr, nullptr, value_mean);
     }
     check(cudaDeviceSynchronize() == cudaSuccess, label + ": launch");
     // The normalized keys and values (in place), the rings, and an FP64 decode of them.
@@ -749,7 +756,7 @@ void test_lowbit_rings(int n, int chunk, const std::string& label, bool device_s
             for (int i = 0; i < 128; ++i) {
                 kd[(static_cast<std::size_t>(p) * kvh + g) * d + i] = dec[i];
                 kerr += (dec[i] - x[i]) * (dec[i] - x[i]), knorm += x[i] * x[i];
-                const double vx = vn[(static_cast<std::size_t>(p) * kvh + g) * d + i];
+                const double vx = vn[(static_cast<std::size_t>(p) * kvh + g) * d + i] - mu[static_cast<std::size_t>(g) * d + i];
                 double vdec;
                 if (vb == 4) {
                     const int nib = (vrp[g * vcode + i / 2] >> (4 * (i & 1))) & 15;
@@ -757,7 +764,7 @@ void test_lowbit_rings(int n, int chunk, const std::string& label, bool device_s
                 } else {
                     vdec = static_cast<std::int8_t>(vrp[g * vcode + i]) * half(vrp + kvh * vcode + g * 4 + (i / 64) * 2);
                 }
-                vd[(static_cast<std::size_t>(p) * kvh + g) * d + i] = vdec;
+                vd[(static_cast<std::size_t>(p) * kvh + g) * d + i] = vdec + mu[static_cast<std::size_t>(g) * d + i];
                 verr += (vdec - vx) * (vdec - vx), vnorm += vx * vx;
             }
         }
@@ -2590,6 +2597,14 @@ int main() {
             test_lowbit_rings(1300, 1, "lowbit rings" + form + ": split, decode, device start", true, true, false, 1296, 2e-5, kb, vb);
             test_lowbit_rings(40, 40, "lowbit rings" + form + ": single block", false, false, false, 0, 2e-5, kb, vb);
             test_lowbit_rings(1100, 100, "lowbit rings" + form + ": tensor cores (last 40)", false, false, true, 1060, 4e-3, kb, vb);
+        }
+        // KV value centring (rk8v4, rk4v4) on every route: the single block, the group kernel's splits, the tensor cores.
+        for (const auto [kb, vb] : {std::pair{8, 4}, std::pair{4, 4}}) {
+            const std::string form = " k" + std::to_string(kb) + "v" + std::to_string(vb) + ", centred";
+            test_lowbit_rings(40, 40, "lowbit rings" + form + ": single block", false, false, false, 0, 2e-5, kb, vb, true);
+            test_lowbit_rings(1300, 1, "lowbit rings" + form + ": split, decode", true, true, false, 1296, 2e-5, kb, vb, true);
+            test_lowbit_rings(1300, 4, "lowbit rings" + form + ": split, chunks of 4", false, true, false, 1296, 2e-5, kb, vb, true);
+            test_lowbit_rings(1100, 100, "lowbit rings" + form + ": tensor cores (last 40)", false, false, true, 1060, 4e-3, kb, vb, true);
         }
         test_kv_fp16();
         test_split_threshold_columns();

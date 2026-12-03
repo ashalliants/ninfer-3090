@@ -6,6 +6,7 @@
 // worker decodes every running request as a column of one batched forward, prefilling new ones a chunk at a time
 // between decode steps ("Batched decode"). Output is sampled on the host from each request's logits column.
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "models/inkling2/frontend/constraint.h"
 #include "models/inkling2/dflash2.h"
@@ -111,6 +112,9 @@ private:
     DeviceContext& device_;
     LoadSummary load_;
     std::unique_ptr<models::inkling2::Model> model_;
+    // KV value centring of the low-bit rings: FP32 [visits][kv_heads * 128] (ProgramLimits::kv_value_means), or empty.
+    // Declared before the programs, so it outlives them.
+    DeviceBuffer kv_value_means_;
     std::unique_ptr<models::inkling2::Frontend> frontend_;
     // Output constraints' grammars over the vocabulary, built on the first constrained request.
     std::unique_ptr<models::inkling2::ConstraintCompiler> constraints_;

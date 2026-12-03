@@ -123,6 +123,7 @@ struct HeadArgs {
     void* cache[kHeadNormMaxJobs];    // or null: the KV ring the normalized column is also written to
     bool cache_fp16[kHeadNormMaxJobs]; // the ring holds FP16 (round to nearest) rather than FP32
     int quant[kHeadNormMaxJobs];       // experimental: KvAppend::quant (FP16 rings, head_dim 128)
+    const float* mean[kHeadNormMaxJobs]; // KvAppend::value_mean, or null
     int lowbit[kHeadNormMaxJobs];      // a U8 ring in the rk4v4 coding: 1 keys (rotated Lloyd-Max), 2 values (int4), else 0
     bool rotate[kHeadNormMaxJobs];     // the job's result is rotated by the normalized Hadamard-128 (queries of a lowbit ring)
     std::int64_t cache_start[kHeadNormMaxJobs], capacity[kHeadNormMaxJobs], cache_rows[kHeadNormMaxJobs];
@@ -314,6 +315,7 @@ __device__ __forceinline__ void head_norm(const HeadArgs& a, int t, int g, int l
     void* cache = a.cache[0];
     bool fp16 = a.cache_fp16[0];
     int quant = a.quant[0], lowbit = a.lowbit[0];
+    const float* mean = a.mean[0];
     bool rotate = a.rotate[0];
     std::int64_t cache_start = a.cache_start[0], capacity = a.capacity[0], cache_rows = a.cache_rows[0];
     const std::int64_t* cache_offset = a.cache_offset[0];
@@ -325,7 +327,7 @@ __device__ __forceinline__ void head_norm(const HeadArgs& a, int t, int g, int l
             x = a.x[i], xs = a.xs[i], start = a.start[i], floor = a.floor[i], scale = a.scale[i], offset = a.start_offset[i];
             threshold = a.threshold[i], alpha = a.alpha[i], eps = a.eps[i], head_dim = a.head_dim[i], kind = a.kind[i];
             begin = a.head_begin[i];
-            cache = a.cache[i], fp16 = a.cache_fp16[i], quant = a.quant[i], lowbit = a.lowbit[i], rotate = a.rotate[i], cache_start = a.cache_start[i], capacity = a.capacity[i], cache_offset = a.cache_offset[i];
+            cache = a.cache[i], fp16 = a.cache_fp16[i], quant = a.quant[i], lowbit = a.lowbit[i], mean = a.mean[i], rotate = a.rotate[i], cache_start = a.cache_start[i], capacity = a.capacity[i], cache_offset = a.cache_offset[i];
             cache_rows = a.cache_rows[i];
             page_table = a.page_table[i], page_stride = a.page_stride[i], page_row = a.page_row[i];
         }
@@ -367,13 +369,26 @@ __device__ __forceinline__ void head_norm(const HeadArgs& a, int t, int g, int l
             float y[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) { y[i] = v[lane + 32 * i]; }
+            if (mean != nullptr) { // centred values: the attention adds the mean back (AttentionArgs::v_mean)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { y[i] -= mean[static_cast<std::int64_t>(h) * 128 + lane + 32 * i]; }
+            }
             // cache_rows: the row's bytes; kv heads = the job's rows / 128.
             lowbit_store(static_cast<unsigned char*>(cache) + column * cache_rows, static_cast<int>(a.lowbit_heads), h, quant, y, lane);
         } else if (fp16 && quant != 0) {
             float y[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) { y[i] = v[lane + 32 * i]; }
+            const float* mu = mean != nullptr ? mean + static_cast<std::int64_t>(h) * 128 : nullptr;
+            if (mu != nullptr) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { y[i] -= mu[lane + 32 * i]; }
+            }
             fake_quant_head(y, quant, lane);
+            if (mu != nullptr) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { y[i] += mu[lane + 32 * i]; }
+            }
             __half* copy = static_cast<__half*>(cache) + at;
 #pragma unroll
             for (int i = 0; i < 4; ++i) { copy[lane + 32 * i] = __float2half_rn(y[i]); }
@@ -431,6 +446,8 @@ struct AttentionArgs {
     // then the table's span (page_stride * 64: only column_splits reads it), and the caches are not offset by slots.
     const std::int32_t* pages;
     std::int32_t page_stride, page_row;
+    // Lowbit KV value centring, or null: [kv_heads * 128], added to a head's output as v_mean * (its keys' weight).
+    const float* v_mean;
 };
 
 // Paged: column t's table row.
@@ -830,6 +847,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
     if (split && first > pos) { return; }
     float m     = z == 0 ? a.sink[t * a.ss + h] : -INFINITY;
     float denom = z == 0 ? 1.0F : 0.0F;
+    float keys  = 0.0F; // denom less the sink: the keys' weight, for v_mean
     float acc   = 0.0F;
     const float4* q4 = reinterpret_cast<const float4*>(q);
     const int sub = lane & (kKeyLanes - 1);
@@ -935,6 +953,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
         }
         sum = block_reduce<false>(sum, reduce);
         denom = fmaf(denom, rescale, sum);
+        keys  = fmaf(keys, rescale, sum);
         float chain[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         const auto fold = [&](int j, ValueWord codes, float scale) {
             const float w = scores[j] * scale;
@@ -973,6 +992,8 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
         m = top;
         __syncthreads();
     }
+    // Centred values: the mean back, weighted as the keys were (linear in the parts, so splits combine as before).
+    if (a.v_mean != nullptr && threadIdx.x < kHeadDim) { acc = fmaf(a.v_mean[g * kHeadDim + threadIdx.x], keys, acc); }
     if (split) {
         if (threadIdx.x < kHeadDim) { part_out[2 + threadIdx.x] = acc; }
         if (threadIdx.x == 0) { part_out[0] = m, part_out[1] = denom; }
@@ -1119,7 +1140,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
         }
     }
     __syncthreads();
-    float m[G], denom[G];
+    float m[G], denom[G], keys[G]; // keys: denom less the sink, for v_mean
 #pragma unroll
     for (int hh = 0; hh < G; ++hh) {
         const float m0 = z == 0 ? a.sink[t * a.ss + h0 + hh] : -INFINITY;
@@ -1129,6 +1150,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
         const float sum = block_reduce<false>(e, reduce); // its barriers also publish the exponentials
         m[hh] = top;
         denom[hh] = (z == 0 ? expf(m0 - top) : 0.0F) + sum;
+        keys[hh] = sum;
     }
     float chain[G][4] = {};
     const auto row_of = [&](int j) { return vb + static_cast<std::int64_t>(slot_of(j)) * a.v_row; };
@@ -1169,6 +1191,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
         float part = 0.0F;
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) { part += chains[w][hh][d]; }
+        if (a.v_mean != nullptr) { part = fmaf(a.v_mean[g * kHeadDim + d], keys[hh], part); }
         float* out = a.split + ((static_cast<std::int64_t>(t) * a.heads + h0 + hh) * gridDim.z + z) * (kHeadDim + 2);
         out[2 + d] = part;
         if (d == 0) { out[0] = m[hh], out[1] = denom[hh]; }
@@ -1547,6 +1570,7 @@ __global__ void __launch_bounds__(G * kFlashQueries * 2) attention_flash_kernel(
         __syncthreads();
     }
     l += __shfl_xor_sync(0xFFFFFFFFU, l, 1);
+    const float keys = l; // the keys' weight, before the sink's: for v_mean
     l += expf(sink - m);
     // Out through the warp's rows of Ss, 32 dimensions at a time.
 #pragma unroll
@@ -1557,7 +1581,11 @@ __global__ void __launch_bounds__(G * kFlashQueries * 2) attention_flash_kernel(
         if (live) {
             for (int j = khalf; j < khalf + 16; ++j) {
                 const std::int64_t at = static_cast<std::int64_t>(h) * kHeadDim + c0 + j;
-                const float x = Ss[16 * warp + wrow][j] / l;
+                float acc = Ss[16 * warp + wrow][j];
+                if constexpr (Lowbit) {
+                    if (a.v_mean != nullptr) { acc = fmaf(a.v_mean[g * kHeadDim + c0 + j], keys, acc); }
+                }
+                const float x = acc / l;
                 const float y = a.gate != nullptr ? x / (1.0F + expf(-a.gate[t * a.gs + at])) : x;
                 store_out(static_cast<Out*>(a.out) + t * a.os + at, y);
             }
@@ -1669,11 +1697,16 @@ void head_norms_fp32(std::span<const HeadNormJob> jobs, cudaStream_t stream, con
                         op, "a lowbit ring takes keys (clip) or values (unit rms) of heads of 128 and its row bytes");
                 a.lowbit[j] = 1, a.quant[j] = ap.quant, a.lowbit_heads = heads;
                 a.cache_rows[j] = ap.cache->ne[0];
+                require(ap.value_mean == nullptr || values, op, "value means centre the values of a lowbit ring");
+                a.mean[j] = ap.value_mean;
             } else {
                 a.cache_fp16[j]   = fp16_ring(ap.cache->dtype, op);
                 a.cache_rows[j]   = x.ne[0];
                 a.quant[j]        = ap.quant;
                 require(ap.quant == 0 || (a.cache_fp16[j] && head_dim == 128), op, "a simulated low-bit append needs an FP16 ring and heads of 128");
+                require(ap.value_mean == nullptr || (ap.quant != 0 && job.unit_rms), op,
+                        "value means need a simulated coding of values (the unit-rms job)");
+                a.mean[j] = ap.value_mean;
             }
         }
         if (job.rotate) {
@@ -1733,8 +1766,9 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
                                   const Tensor* k_new, const Tensor* v_new, const Tensor& table, Tensor& k_cache, Tensor& v_cache,
                                   std::int64_t start, const std::int64_t* start_offset, const Tensor* gate, Tensor& out,
                                   cudaStream_t stream, const Tensor* split_workspace, std::int32_t* split_counters, bool tiled,
-                                  const ColumnSequences* columns, const KvPages* pages) {
+                                  const ColumnSequences* columns, const KvPages* pages, const float* value_mean) {
     const char* op = "relative_bias_sink_attention";
+    require(value_mean == nullptr || v_cache.dtype == DType::U8, op, "value_mean is for low-bit rings");
     require(s.head_dim == kHeadDim, op, "head_dim must be 128");
     require(s.d_rel > 0 && s.d_rel <= kMaxRel, op, "d_rel must be 1..32");
     require(s.heads > 0 && s.kv_heads > 0 && s.heads % s.kv_heads == 0, op, "heads must be a multiple of kv_heads");
@@ -1804,6 +1838,7 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& s, const Ten
         a.heads = s.heads, a.group = s.heads / s.kv_heads, a.d_rel = s.d_rel, a.extent = table.ne[1], a.window = s.window;
         a.start = start, a.start_offset = start_offset, a.capacity = span, a.kv_width = kv_width;
         a.k_row = static_cast<int>(k_cache.ne[0]), a.v_row = static_cast<int>(v_cache.ne[0]), a.kv_heads = s.kv_heads;
+        a.v_mean = value_mean;
         std::int64_t keys = s.window > 0 ? std::min<std::int64_t>(span, s.window) : span;
         if (start_offset == nullptr && columns == nullptr) { keys = std::min<std::int64_t>(keys, start + cols); }
         keys = bound_column_keys(keys, columns);

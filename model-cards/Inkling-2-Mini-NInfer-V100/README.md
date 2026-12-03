@@ -313,7 +313,10 @@ unchanged. See the [spec](https://github.com/ashalliants/ninfer-3090/blob/master
 (p99 7.92e-2, top-1 95.85%). Greedy text diverges from FP16 within a few hundred tokens, but the maths and code
 answers hold and needles at 100K and 200K are found. At 262,144 with DSpark and vision they free 3,968 (`int8`) to
 5,952 MiB (`rk4v4`), so DSpark keeps its Q8 head and whole-context window: 12 chats 92.8-93.4 tok/s against 89.4.
-One request at a time. See the [spec](https://github.com/ashalliants/ninfer-3090/blob/master/docs/maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in).
+One request at a time. Since 2026-12 `rk8v4` and `rk4v4` also centre their int4 values on calibrated per-channel
+means (`--kv-value-means auto`, the default with them), which cuts their KLD by 14% and about 2% on two other
+held-out texts; the figures above predate it. See the [spec](https://github.com/ashalliants/ninfer-3090/blob/master/docs/maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in)
+and [KV value centring](https://github.com/ashalliants/ninfer-3090/blob/master/docs/maintainer/kv-value-centring.md#inkling-2).
 ## License and credits
 
 Apache 2.0, as the base model. Model by [Thinking Machines](https://thinkingmachines.ai/); GGUF

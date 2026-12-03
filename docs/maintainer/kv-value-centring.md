@@ -69,8 +69,9 @@ plain 4-bit ones (attention-output error), so this does not open a narrower form
   (`--kv-dtype rk4v4x12,int8x4`) centres just its rk layers. `bf16`, `int8`, `fp8`, `nvfp4` and
   `k8v4` are untouched. `nvfp4` and `k8v4` also have 4-bit value planes and would probably gain too,
   but that is not measured, so they stay off.
-- Qwen3.5-family artifacts only. On Qwen4-exp, Inkling-2 and DSV4, `auto` and `off` do nothing, and
-  a means file or `--write-kv-value-means` is refused at startup (`normalize_engine_options`).
+- Qwen3.5-family artifacts and Inkling-2 (see "Inkling-2" below). On Qwen4-exp and DSV4, `auto`
+  and `off` do nothing, and a means file or `--write-kv-value-means` is refused at startup
+  (`normalize_engine_options`). Inkling-2 takes a means file but refuses the capture.
 - One device only. The device vectors live on the first GPU, so with `--devices` "auto" quietly
   leaves centring off, and an explicit means file is refused.
 
@@ -78,7 +79,8 @@ plain 4-bit ones (attention-output error), so this does not open a narrower form
 
 - `--kv-value-means auto|off|FILE` (serve, CLI, `ninfer-perplexity`; `EngineOptions::kv_value_means`).
   - `auto`, the default, uses the means bundled for the artifact's model name
-    (`InstanceInfo::name`). It does nothing for a model without them.
+    (`InstanceInfo::name`; Inkling-2 asks for `inkling2-mini`). It does nothing for a model without
+    them.
   - `off` stores values as they are.
   - A path loads a means file, which must match the model's attention geometry.
 - `ninfer-perplexity --write-kv-value-means FILE` (`EngineOptions::kv_value_means_capture`) is the
@@ -163,6 +165,7 @@ The means of a model do not depend on its weight quantization in any way that ma
 |---|---|---|
 | `qwen3.8-27b` | local `qwen3_8_27b.ninfer` | +0.207% → +0.134% |
 | `qwen3.6-35b-a3b` | local `qwen3_6_35b_a3b.ninfer` | +0.366% → +0.236% |
+| `inkling2-mini` | local `inkling2-mini-q8.ninfer` (8 global visits; see "Inkling-2") | KLD vs FP16 rings: `rk4v4` 6.18e-3 → 6.05e-3, `rk8v4` 4.67e-3 → 4.02e-3 |
 
 Other Qwen3.5-family models (Bonsai, Qwen3.6-27B, Qwen3.5-122B) have no means yet, so `auto` leaves
 them uncentred.
@@ -173,6 +176,80 @@ To add a model:
 3. Add its entry to `bundled_value_means`.
 4. Measure rk4v4 uncentred vs centred against int8 on `--quick`, and add the row here. Ship it only
    if centring helps.
+
+## Inkling-2
+
+Inkling-2-Mini's opt-in low-bit global rings (`--kv-dtype rk8v4 | rk4v4`, see
+[the Inkling-2 doc](inkling2-model.md#low-bit-global-kv-rings-opt-in)) store unit-RMS values as int4
+per 32, the same coding as above. Its 8 global visits' values carry a smaller offset than the 27B's:
+the mean holds 25.0% of the value energy at the first global visit (layer 5), 15-16% at the six
+middle ones and 8.1% at the last.
+
+**Where the mean comes back.** Inkling-2's attention has a learned sink, so a row's weights over the
+keys sum to `s = 1 - p_sink`, not 1, and adding `mu` to the output would be wrong. The low-bit
+kernels instead add `mu * s`:
+
+```
+sum_j p_j (v_j - mu) + s * mu = sum_j p_j v_j
+```
+
+- The append (`head_norms_fp32`, `KvAppend::value_mean`) subtracts `mu` before `lowbit_store`.
+- `relative_bias_sink_attention(..., value_mean)` carries the keys' weight (the softmax sum without
+  the sink's term) beside each accumulator and adds `mu` times it before the divide: in the single
+  block, in each split part of the group kernel (the parts combine linearly, so the splits merge as
+  before) and in the tensor-core prefill. It is refused on FP16 and FP32 rings.
+- `tests/ops/test_inkling2_fp32_ops.cpp` checks every route centred (`k8v4` and `k4v4`, single block,
+  split decode, split chunks, tensor cores) against the FP64 oracle on the decoded values plus `mu`,
+  at the same error as uncentred.
+
+**Options.** `auto` centres `rk8v4` and `rk4v4` with the bundled `inkling2-mini` means; `off` and
+the other forms (`fp16`, `fp32`, `int8`) are untouched. A means file needs `rk8v4` or `rk4v4` and is
+refused otherwise before the load; it must be 8 layers (the global visits, in visit order) x 8 KV
+heads x 128. `--write-kv-value-means` is refused: Inkling-2 has no causal scoring engine. Inkling-2
+has no context store, and its prefix pool lives in the process, so the means need no binding there;
+the digest is still reported in the load summary.
+
+**What it buys.** KLD(FP16 rings || low-bit rings), real coded rings, teacher-forced in chunks of
+256 (`ninfer_inkling2_golden_test`, `NINFER_INKLING2_KVQ_KLD`), RTX 3090, 2026-12-03. Two held-out
+texts of 23,774 and 24,105 tokens (the first 20 KB of files `00` and `01` of every
+`ninfer-ppl-1m-v1` domain); the means come from a third (the first 12 KB of each of the 12
+`perplexity-heldout-2026-09` streams, 41,879 tokens). The ratio's 95% interval is a bootstrap over
+256-token blocks.
+
+| `--kv-dtype` | KLD mean, uncentred → centred | ratio (95% CI) | blocks better | p99 | top-1 agrees |
+|---|---|---|---|---|---|
+| `rk8v4` | 4.670e-3 → **4.020e-3** | **0.861** (0.791-0.920) | 138 / 188 | 5.37e-2 → 4.90e-2 | 97.39 / 97.66% → 97.69 / 97.72% |
+| `rk4v4` | 6.181e-3 → **6.052e-3** | 0.979 (0.943-1.019) | 124 / 188 | 7.16e-2 → 6.90e-2 | 97.01 / 97.02% → 97.06 / 97.33% |
+
+(top-1 per text.) `rk8v4` loses 14% of its KLD. `rk4v4` gains about 2%, inside the noise of this
+sample on its own, but its median, p99 and top-1 all move the same way, and the simulated coding
+(`k4v4@mean`, the same arithmetic into FP16 rings) gave 0.960 (0.923-0.997) on the same texts. Its
+4-bit keys, which centring does not touch, are most of `rk4v4`'s error. Shipped on for both, as on
+the Qwen models.
+
+**Speed.** No measurable cost: one FMA per output dimension, once per call (or per split part).
+`ninfer_inkling2_golden_test` decode bench (`NINFER_INKLING2_DECODE_BENCH`, `NINFER_INKLING2_KVQ=k4v4:real`,
+FP16 sliding rings, TC prefill in chunks of 2048, 64 graph decode steps; `NINFER_INKLING2_KV_MEANS` for the
+centred arm), RTX 3090, 2026-12-03, off on on off in one GPU-lock hold per context; nvidia-smi sampled
+every second showed the usual power cap and one second of software thermal slowdown (in the last 102,400
+run, an `off` one):
+
+| context | decode off (runs 1, 4) | decode centred (runs 2, 3) | prefill off | prefill centred |
+|---|---|---|---|---|
+| 102,400 | 70.85 / 70.29 tok/s | 70.61 / 70.71 tok/s | 1459 / 1452 tok/s | 1461 / 1458 tok/s |
+| 204,800 | 56.07 / 55.92 tok/s | 56.05 / 55.66 tok/s | 1018 / 1031 tok/s | 1037 / 1032 tok/s |
+
+**Calibration.** The bundled file comes from the KLD harness:
+
+```
+NINFER_INKLING2_KVQ_KLD=<scoring ids> NINFER_INKLING2_KVQ_MEANS=<calibration ids> \
+NINFER_INKLING2_KVQ_MEANS_WRITE=src/models/qwen3_5/data/kv_value_means/inkling2-mini.kvmeans \
+NINFER_INKLING2_KVQ_VARIANTS="k8v4:real;k8v4:real@mean" ninfer_tests ninfer_inkling2_golden_test
+```
+
+The means are the global visits' values in an FP32-ring program over the calibration text.
+`NINFER_INKLING2_TOKENIZE='<text file>;<ids file>'` (`ninfer_inkling2_frontend_test`) writes a
+text's token ids, and `NINFER_INKLING2_KVQ_DUMP=<tsv>` the per-token KLD of each variant.
 
 ## Speed
 

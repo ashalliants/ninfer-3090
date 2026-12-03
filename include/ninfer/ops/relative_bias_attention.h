@@ -78,6 +78,11 @@ struct KvAppend {
     // codec), 2 INT8 per 64, 3 signed int4 per 32 (rk8v4's values). 0: none.
     int quant = 0;
     const KvPages* pages = nullptr; // paged global KV, or null (a ring)
+    // KV value centring (values of 128-dim heads with a quant: simulated, or a low-bit ring): device FP32
+    // [heads * 128], the mean subtracted from each normalized value before it is coded. A simulated coding adds it
+    // back after decoding; a low-bit ring's attention adds it back (relative_bias_sink_attention's value_mean).
+    // Null: none.
+    const float* value_mean = nullptr;
 };
 /// Opt-in, lossy low-bit global rings: a KvAppend whose cache is U8 [kv_heads * row bytes, capacity] codes each
 /// position. Keys (the clip job) are rotated by the normalized Hadamard-128 first, then coded per 64 dimensions with an
@@ -178,7 +183,11 @@ void relative_bias_sink_attention(const RelativeBiasAttentionShape& shape, const
                                   const std::int64_t* start_offset, const Tensor* gate, Tensor& out, cudaStream_t stream,
                                   const Tensor* split_workspace = nullptr, std::int32_t* split_counters = nullptr,
                                   bool tiled = false, const ColumnSequences* columns = nullptr,
-                                  const KvPages* pages = nullptr);
+                                  const KvPages* pages = nullptr, const float* value_mean = nullptr);
+// value_mean (low-bit rings only, else refused): device FP32 [kv_heads * 128], the KV value centring mean the append
+// subtracted before coding (KvAppend::value_mean). Every low-bit route adds it back to the output as
+// value_mean * (the softmax weight of the keys): the weights over keys do not sum to one beside the sink, so this is
+// exactly the attention of the decoded values plus the mean, in every route and split.
 // pages (paged global KV, KvPages; FP16 or low-bit, window 0, k_new and v_new null, else refused before any launch):
 // k_cache and v_cache are pool planes and every route (single block, split, batched columns, tiled, flash, low-bit)
 // reads key position p of the sequence from its pool column, with the bits of the same call over a ring holding the
