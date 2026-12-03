@@ -69,6 +69,8 @@ plain 4-bit ones (attention-output error), so this does not open a narrower form
   (`--kv-dtype rk4v4x12,int8x4`) centres just its rk layers. `bf16`, `int8`, `fp8`, `nvfp4` and
   `k8v4` are untouched. `nvfp4` and `k8v4` also have 4-bit value planes and would probably gain too,
   but that is not measured, so they stay off.
+- Qwen3.5-family artifacts only. On Qwen4-exp, Inkling-2 and DSV4, `auto` and `off` do nothing, and
+  a means file or `--write-kv-value-means` is refused at startup (`normalize_engine_options`).
 - One device only. The device vectors live on the first GPU, so with `--devices` "auto" quietly
   leaves centring off, and an explicit means file is refused.
 

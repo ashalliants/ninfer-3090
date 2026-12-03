@@ -108,8 +108,7 @@ and writes the means file that `--kv-value-means` reads. Run it on the held-out 
 cache, never on the corpus you will score:
 
 ```powershell
-.uildpps
-infer-perplexity.exe models\qwen3_8_27b.ninfer `
+.\build\apps\ninfer-perplexity.exe models\qwen3_8_27b.ninfer `
   --corpus eval\corpora\perplexity-heldout-2026-09\manifest.json `
   --context 4096 --stride 4095 --kv-dtype bf16 --write-kv-value-means qwen3.8-27b.kvmeans
 ```
