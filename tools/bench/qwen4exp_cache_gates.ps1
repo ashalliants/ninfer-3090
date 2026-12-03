@@ -12,13 +12,10 @@ param(
     [Parameter(Mandatory = $true)][string]$Tests,
     [string]$Model = 'C:\ninfer-fork\ninfer-3090\models\qwen4exp-iq2xs-mtp-vision.ninfer'
 )
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
 $t0 = Get-Date
-while (-not $lock) {
-    try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
-    catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 }
-}
+$lock = Enter-GpuLock
 "[gpu-lock] acquired after {0:N0} s" -f ((Get-Date) - $t0).TotalSeconds
 $failed = 0
 try {
@@ -40,7 +37,7 @@ try {
         if ($LASTEXITCODE -ne 0) { $failed++ }
     }
 } finally {
-    $lock.Dispose()
+    Exit-GpuLock $lock
     "[gpu-lock] released"
 }
 if ($failed -ne 0) { "$failed gate(s) failed"; exit 1 }

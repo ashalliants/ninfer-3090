@@ -13,14 +13,11 @@ $root   = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $server = Join-Path $root 'build-ninja\apps\ninfer-serve.exe'
 $client = Join-Path $PSScriptRoot 'burst_client.py'
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
 $exitCode = 0
 $t0 = Get-Date
-while (-not $lock) {
-  try   { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
-  catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 }
-}
+$lock = Enter-GpuLock
 try {
   "lock acquired after {0:N0} s" -f ((Get-Date) - $t0).TotalSeconds | Out-File "$OutDir\gate.log" -Encoding utf8
   $n = 0
@@ -55,5 +52,5 @@ try {
   } else {
     "ALL DONE" | Out-File "$OutDir\gate.log" -Append -Encoding utf8
   }
-} finally { $lock.Dispose() }
+} finally { Exit-GpuLock $lock }
 exit $exitCode

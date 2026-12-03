@@ -28,9 +28,9 @@ function Metric($name) {
   $m = (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/metrics").Content -split "`n" | Where-Object { $_ -match "^$name " }
   if ($m) { return [double]($m -split ' ')[1] } else { return 0 }
 }
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
-while (-not $lock) { try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') } catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 } }
+$lock = Enter-GpuLock
 "lock acquired at $(Get-Date -Format o)" | Tee-Object -FilePath "$out\lock.txt"
 try {
   if (Test-Path $seedStore) { Remove-Item -Recurse -Force $seedStore }
@@ -60,6 +60,6 @@ try {
   }
   Remove-Item -Recurse -Force $seedStore
 } finally {
-  $lock.Dispose()
+  Exit-GpuLock $lock
   "lock released at $(Get-Date -Format o)" | Tee-Object -Append -FilePath "$out\lock.txt"
 }

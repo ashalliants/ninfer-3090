@@ -86,6 +86,17 @@ jobs:
         shell: pwsh
         run: ./tests/release/test-package-release-cache.ps1
 
+  # The VRAM spill alarm's decisions and its lifecycle inside the shared GPU lock (tools/gpu-spill-watch.ps1,
+  # tools/gpu-lock.ps1), on made-up readings and a stand-in watcher: no GPU, so the hosted runner's pwsh does.
+  gpu-lock-scripts:
+    name: GPU lock and spill watch scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests/tools/test-gpu-spill-watch.ps1
+        shell: pwsh
+        run: ./tests/tools/test-gpu-spill-watch.ps1
+
   # The Tesla V100 (sm_70) port emulates the Ampere instructions in a few shared helpers. A kernel
   # that writes cp.async / mma.sync / ldmatrix as raw asm skips the emulation and only fails in a
   # 20-minute nvcc cross-compile for sm_70, so this catches it in a second.

@@ -18,13 +18,10 @@ $runs = if ($env:NINFER_DISK_TIER_RUNS) { $env:NINFER_DISK_TIER_RUNS } else { Jo
 $model = if ($env:NINFER_MODEL) { $env:NINFER_MODEL } else { "C:\ninfer-fork\ninfer-3090\models\qwen3_8_27b.ninfer" }
 $out = "$runs\$Tag"; New-Item -ItemType Directory -Force $out | Out-Null
 $port = 18200
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
 $waitStart = Get-Date
-while (-not $lock) {
-  try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
-  catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 }
-}
+$lock = Enter-GpuLock
 "lock acquired after $([int]((Get-Date) - $waitStart).TotalSeconds) s at $(Get-Date -Format o)" | Tee-Object -FilePath "$out\lock.txt"
 try {
   $i = 0
@@ -69,6 +66,6 @@ try {
     }
   }
 } finally {
-  $lock.Dispose()
+  Exit-GpuLock $lock
   "lock released at $(Get-Date -Format o)" | Tee-Object -Append -FilePath "$out\lock.txt"
 }

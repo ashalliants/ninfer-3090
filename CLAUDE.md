@@ -179,7 +179,7 @@ released, by the next.
 Invoke-WithGpuLock { ... GPU work ... }       # waits (polling every 0.5 s), runs, always releases
 ```
 
-The hand-written form, for a script that cannot dot-source the helper:
+The hand-written form, for a script that cannot dot-source the helper (it gets no VRAM spill watch):
 
 ```powershell
 $lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
@@ -234,6 +234,24 @@ Get-Process ninfer*, nsys* -ErrorAction SilentlyContinue | Select-Object Id, Pro
   about a minute near 40 W, reading the model into RAM.
 - **Stuck:** a held lock with an idle GPU and no `ninfer*` process means something is wrong. Find it
   by command line (`Get-CimInstance Win32_Process`).
+
+### VRAM spill
+
+The Windows driver lets CUDA allocations that do not fit the 24 GB card fall back to system RAM
+("CUDA - Sysmem Fallback Policy"). Nothing fails: the process keeps running, several times slower,
+and every timing it produces is wrong. On 2026-12-03 a KLD probe ran five model programs side by
+side, spilled 1.5 GB, and crawled at 176 W instead of 315 W until someone noticed in Task Manager.
+
+- Every hold taken through `tools/gpu-lock.ps1` is watched (`tools/gpu-spill-watch.ps1`): a
+  `GPU SPILL:` warning on stderr when a process starts spilling, repeated when the lock is
+  released. Every script in the tree takes the lock that way; a hand-written lock (the form under
+  "How to take it") is not watched, so a new script should dot-source the helper. Treat it as a failed run. Discard its timings, and run fewer programs at once or a
+  smaller context or batch.
+- `pwsh tools/gpu-spill-watch.ps1 -Once` checks on demand.
+- Plan the memory before a run that holds several programs or engines in one process (KLD harnesses,
+  A/B pairs): the 27B or Inkling-2 weights leave only a few GB for everything else.
+- Spill is the card being full *and* a process holding shared GPU memory. Shared memory on a card
+  with room is pinned host memory (ninfer-serve's host KV tier, for one), not spill.
 
 ### The user's own processes
 
