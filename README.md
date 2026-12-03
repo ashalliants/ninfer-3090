@@ -407,7 +407,7 @@ on the card).
 ### Qwen3.6-35B-A3B
 
 The MoE alternative, for more lanes. The launchers run `rk4v4` KV (twice INT8's context per GiB for
-+0.21% perplexity), MTP3 speculation plus the draft head, vision, and since 2026-10-02 the cuBLAS
++0.24% perplexity, with [KV value centring](docs/maintainer/kv-value-centring.md)), MTP3 speculation plus the draft head, vision, and since 2026-10-02 the cuBLAS
 prefill route at chunk 4096 (8,848 tok/s on a 4K prompt, against 5,470 on the old default route at
 chunk 512). That route's larger runtime reservation costs context beside a desktop:
 
@@ -993,10 +993,12 @@ has the 4K and 16K points and the same sweep for the 35B-A3B, Bonsai and Qwen3.6
   0.00002, below this harness's own reproducibility — and it has the flattest decode curve on the
   27B (−4.5% from 4K to 32K).
 - **`rk4v4`** is what the launchers use, for context: 31% smaller than `rk8v4` at nearly the same
-  decode and prefill speed, for +0.21% perplexity over `int8`. It is the format that reaches the
+  decode and prefill speed, for +0.13% perplexity over `int8` (+0.21% before
+  [KV value centring](docs/maintainer/kv-value-centring.md), on by default since 2026-12). It is the format that reaches the
   native 262,144-token context on the 27B, even alongside MTP3 and the draft head.
 - **`rk8v4`** is the fastest format at a 32K cache on both the 27B (46.3 tok/s) and the 35B
-  (187.6 tok/s), 23% smaller than `int8`, for +0.15% perplexity.
+  (187.6 tok/s), 23% smaller than `int8`, for +0.08% perplexity with value centring (+0.15%
+  without).
 - **`nvfp4`** is superseded by `rk4v4`, which is 3% smaller, scores better, and decodes 16% faster
   at 32K on both models.
 - **`fp8`** scores within 0.006% of `bf16`, better than any smaller format, but costs 26% more KV
@@ -1076,7 +1078,9 @@ most. It is opt-in and lossy like its members; nothing defaults to it.
 
 Measured on a Tesla V100 at 200 W (2026-11-23), `ninfer-perplexity` on the held-out corpus, `--quick`,
 context/stride 65,536/32,768 (391,000 tokens, 6 domains); ΔNLL is the paired per-domain difference
-from `int8` in millinats, with its standard error over the domains:
+from `int8` in millinats, with its standard error over the domains. These figures predate
+[KV value centring](docs/maintainer/kv-value-centring.md), which now applies to a mix's `rk` layers by
+default (`--kv-value-means off` reproduces them); they have not been re-measured with it:
 
 | KV | Bytes/token | Perplexity | ΔNLL vs `int8` |
 |---|---:|---:|---:|

@@ -36,6 +36,12 @@ ninfer_add_test(ninfer_qwen3_5_control_vector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_control_vector.cpp"
   LIBRARIES ninfer_engine ninfer_core)
 
+# KV value means files: round trip, malformed-file refusals, the bundled means' geometry and the
+# requests that resolve to no centring (CPU only).
+ninfer_add_test(ninfer_qwen3_5_value_centring_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_value_centring.cpp"
+  LIBRARIES ninfer_model_runtime)
+
 # The reasoning-loop guard's repeated-passage measure (CPU only).
 ninfer_add_test(ninfer_qwen3_5_reasoning_loop_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"
@@ -220,6 +226,12 @@ ninfer_add_test(ninfer_qwen3_5_prefill_batch_real_test
 ninfer_add_test(ninfer_qwen3_5_control_vector_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_control_vector_real.cpp"
   LIBRARIES ninfer_engine)
+# KV value centring (--kv-value-means) on the 27B: zero means are bit-identical to none on plain
+# decode and MTP, the bundled means are found and graph-invariant, mismatched files are refused,
+# and a scoring capture writes a well-formed means file.
+ninfer_add_test(ninfer_qwen3_5_value_centring_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_value_centring_real.cpp"
+  LIBRARIES ninfer_engine)
 ninfer_add_test(ninfer_qwen3_5_stages_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_stages_real.cpp"
   LIBRARIES ninfer_engine)
@@ -340,6 +352,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_lora_real_test
   ninfer_qwen3_5_prefill_batch_real_test
   ninfer_qwen3_5_control_vector_real_test
+  ninfer_qwen3_5_value_centring_real_test
   ninfer_qwen3_5_stages_real_test
   ninfer_qwen3_5_suspend_real_test)
 set_tests_properties(${ninfer_qwen3_5_real_tests} PROPERTIES

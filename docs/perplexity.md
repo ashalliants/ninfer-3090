@@ -97,6 +97,25 @@ aggregate.
 The schema-v2 report identifies the artifact's architecture, public name, actual weight formats
 and prefill signature alongside the workload and numerical results.
 
+`rk8v4` and `rk4v4` runs centre the KV values by default (`--kv-value-means auto`), which improves
+their perplexity. Use `--kv-value-means off` to reproduce figures measured before 2026-12. The
+report records which means were used (`execution.kv_value_means`: a digest, or `off`).
+
+## Calibrating KV value means
+
+`--write-kv-value-means FILE` averages each full-attention layer's values over every scored token
+and writes the means file that `--kv-value-means` reads. Run it on the held-out corpus with a BF16
+cache, never on the corpus you will score:
+
+```powershell
+.uildpps
+infer-perplexity.exe models\qwen3_8_27b.ninfer `
+  --corpus eval\corpora\perplexity-heldout-2026-09\manifest.json `
+  --context 4096 --stride 4095 --kv-dtype bf16 --write-kv-value-means qwen3.8-27b.kvmeans
+```
+
+See [KV value centring](maintainer/kv-value-centring.md) for how the shipped means were made.
+
 ## Decode-path KL-divergence gate
 
 `--corpus` and `--text` score every target from one prefill pass, so they cannot see changes to

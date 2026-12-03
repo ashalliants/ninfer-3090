@@ -39,3 +39,6 @@ artifacts/grafts/*.bin filter=lfs diff=lfs merge=lfs -text
 /model-cards/Qwen3.8-Flash-Next-NInfer-3090/LICENSE -text
 # Projector golden files compare byte for byte (trailing spaces included); never convert line endings.
 /tests/fixtures/vcc/** -text -whitespace
+
+# Calibrated KV value means (src/models/qwen3_5/data/kv_value_means): raw FP32, never text.
+*.kvmeans binary

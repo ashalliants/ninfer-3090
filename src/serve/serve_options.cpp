@@ -259,7 +259,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--context-store-s3-upload-delay-seconds N]]] "
            "[--no-exit-on-engine-failure] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--speed exact|fast (Inkling-2; fast is lossy)] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] "
+           "[--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--speed exact|fast (Inkling-2; fast is lossy)] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] "
            "[--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] "
            "[--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|3] [--mtp-batch-drafts auto|off|N,N,...] "
            "[--relaxed-drafting [P]] [--draft-context-rows N] "
@@ -1087,6 +1087,11 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
                 options.kv_layers.clear();
                 options.kv_rings          = KvRings::Default;
                 options.kv_cache_explicit = true;
+            }
+        } else if (arg == "--kv-value-means") {
+            options.kv_value_means = require_value("--kv-value-means");
+            if (options.kv_value_means.empty()) {
+                throw std::invalid_argument("--kv-value-means needs auto, off or a means file");
             }
         } else if (arg == "--prefill-math") {
             const std::string_view form = require_value("--prefill-math");

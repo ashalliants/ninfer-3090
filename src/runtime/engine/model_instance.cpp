@@ -3,6 +3,7 @@
 #include "artifact/formats.h"
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
+#include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/frontend/control_vector.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "runtime/engine/qwen4_exp_instance.h"
@@ -387,6 +388,24 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     default:
         throw std::invalid_argument("Engine purpose is invalid");
     }
+    if (!options.kv_value_means_capture.empty() &&
+        options.purpose != EnginePurpose::CausalScoring) {
+        throw std::invalid_argument("kv_value_means_capture requires a CausalScoring Engine");
+    }
+    if (!options.kv_value_means_capture.empty() && options.kv_value_means != "auto" &&
+        options.kv_value_means != "off") {
+        throw std::invalid_argument(
+            "a KV value mean capture runs uncentred; drop the KV value means file");
+    }
+    if (options.kv_value_means.empty()) {
+        throw std::invalid_argument("kv_value_means must be auto, off or a means file");
+    }
+    if (options.kv_value_means != "auto" && options.kv_value_means != "off" &&
+        (artifact_is_qwen4_exp(options.artifact_path) ||
+         artifact_is_inkling2(options.artifact_path))) {
+        throw std::invalid_argument(
+            "KV value means files are for Qwen3.5-family models; drop --kv-value-means");
+    }
     if (options.scoring_decode_window != 0) {
         if (options.purpose != EnginePurpose::CausalScoring) {
             throw std::invalid_argument("scoring_decode_window requires a CausalScoring Engine");
@@ -502,12 +521,28 @@ models::qwen3_5::Frontend make_instance_frontend(const models::qwen3_5::Model& m
                             .ngram_index = options.speculative.ngram_draft_tokens != 0});
 }
 
+// EngineOptions::kv_value_means for `model`: one cache storage per full-attention layer.
+models::qwen3_5::execution::ValueCentringRequest
+value_centring_request(const models::qwen3_5::Model& model, const EngineOptions& options) {
+    models::qwen3_5::execution::ValueCentringRequest request{
+        .means           = options.kv_value_means,
+        .capture         = options.kv_value_means_capture,
+        .layer_storage   = options.kv_layers,
+        .several_devices = options.devices.size() > 1,
+    };
+    if (request.layer_storage.empty()) {
+        request.layer_storage.assign(model.config().text.full_attention_layers, options.kv_cache);
+    }
+    return request;
+}
+
 } // namespace
 
 ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
                              const EngineOptions& options)
     : model(std::move(source)),
-      parameters(*model, options.loras, models::qwen3_5::control_vector_sources(options.grafts)),
+      parameters(*model, options.loras, models::qwen3_5::control_vector_sources(options.grafts),
+                 value_centring_request(*model, options)),
       frontend(make_instance_frontend(*model, options)), capacity(options.max_context) {}
 
 void ModelInstance::refit_context(const EngineOptions& options) {
@@ -775,6 +810,14 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     summary.model_name   = instance->model->info().name;
     summary.artifact_id  = artifact::artifact_id_hex(instance->model->info().artifact_id);
     summary.prefill_signature = signature;
+    if (const auto& centring = instance->parameters.value_centring) {
+        char digest[17];
+        std::snprintf(digest, sizeof(digest), "%016llx",
+                      static_cast<unsigned long long>(centring->digest));
+        summary.kv_value_means_digest = digest;
+        summary.notes.push_back("KV value centring: " + std::to_string(centring->centred_layers) +
+                                " attention layers, means " + centring->source);
+    }
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {
         for (const auto& part : weight.view.parts) {

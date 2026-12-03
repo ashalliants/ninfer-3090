@@ -646,9 +646,9 @@ const DATA = {
     fp8:   "Within 0.006% of bf16's perplexity, better than any smaller format, but 26% more " +
            "cache than rk8v4 and 14% slower than it at a 32K cache.",
     rk8v4: "The fastest format at depth on both the 27B and the 35B, 23% smaller than int8, " +
-           "for +0.15% perplexity.",
+           "for +0.08% perplexity (KV value centring on).",
     rk4v4: "The context choice, and what the launchers use: 31% smaller than rk8v4 and 3% " +
-           "smaller than nvfp4, with better perplexity than nvfp4 (+0.21%) and 16% faster " +
+           "smaller than nvfp4, with better perplexity than nvfp4 (+0.13%, KV value centring on) and 16% faster " +
            "decode than it at a 32K cache.",
     k8v4:  "Within 1.5% of rk8v4's size with slightly better perplexity (+0.11%), but the " +
            "worst decode falloff measured: -23% by 32K on both models. Prefer rk8v4.",
