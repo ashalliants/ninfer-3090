@@ -98,6 +98,7 @@
 #include <string_view>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <system_error>
 
 namespace ninfer::models::qwen4_exp {
@@ -2675,14 +2676,43 @@ public:
     std::size_t release_redundant_host(std::optional<SequenceHandle> pending_backup) {
         if (!cache_) { return 0; }
         const std::size_t before = cache_->occupied_bytes();
+        // A page only mirrors hold (its checkpoints are gone) has as many references as mirrors
+        // listing it; any more and a checkpoint still holds it, so dropping it frees nothing.
+        std::unordered_map<std::uint32_t, std::uint32_t> mirrored;
         for (std::uint32_t lane = 0; lane < plan_.lanes; ++lane) {
-            if (lanes_[lane].mirror.empty()) { continue; }
+            for (const std::uint32_t slab : lanes_[lane].mirror) { ++mirrored[slab]; }
+        }
+        for (std::uint32_t lane = 0; lane < plan_.lanes; ++lane) {
+            auto& mirror = lanes_[lane].mirror;
+            if (mirror.empty()) { continue; }
             // The lane a pending backup protects keeps its references.
             if (pending_backup && valid(*pending_backup) && ContractAccess::lane(*pending_backup) == lane) { continue; }
-            cache_->release(lanes_[lane].mirror);
-            lanes_[lane].mirror.clear();
+            // The mirror is the lane's leading pages, so it keeps the pages below the first one no
+            // checkpoint holds: those still save the next capture their copies (an endpoint past a
+            // 100K-token loop would otherwise copy all of it again, 1.6 GiB on Flash-Next).
+            const auto first = std::find_if(mirror.begin(), mirror.end(), [&](std::uint32_t slab) {
+                return cache_->references(slab) <= mirrored[slab];
+            });
+            if (first == mirror.end()) { continue; }
+            cache_->release(std::span<const std::uint32_t>(&*first, static_cast<std::size_t>(mirror.end() - first)));
+            mirror.erase(first, mirror.end());
         }
         return before - cache_->occupied_bytes();
+    }
+
+    // Program::endpoint_need: capture_endpoint()'s conditions and slab count, read without
+    // selecting the lane.
+    std::optional<Program::EndpointNeed> endpoint_need(SequenceHandle sequence) const {
+        if (!cache_ || pending_ != 0 || !valid(sequence)) { return std::nullopt; }
+        const Lane& lane = lanes_[ContractAccess::lane(sequence)];
+        if (lane.phase != Phase::Finishable || !lane.base || !lane.base->reuse || lane.state_tokens == 0 ||
+            lane.state_tokens <= lane.captured || lane.state_tokens < lane.prompt_tokens) {
+            return std::nullopt;
+        }
+        const std::uint32_t need     = capture_slabs(lane, lane.state_tokens);
+        const std::uint32_t reserved = std::min<std::uint32_t>(need, static_cast<std::uint32_t>(lane.endpoint.size()));
+        return Program::EndpointNeed{.frontier   = lane.state_tokens,
+                                     .host_bytes = static_cast<std::size_t>(need - reserved) * cache_->slab_bytes()};
     }
 
     // The prefill cost of prompt positions [begin, end): its tokens and calls (the wide route's
@@ -3094,9 +3124,11 @@ private:
     }
 
     // Slabs a capture at `frontier` takes on this lane: KV pages past the mirror and a state image.
-    std::uint32_t capture_slabs(std::uint32_t frontier) const {
-        const std::uint32_t pages = (frontier + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        return (pages > L().mirror.size() ? pages - static_cast<std::uint32_t>(L().mirror.size()) : 0U) + image_slabs_;
+    std::uint32_t capture_slabs(std::uint32_t frontier) const { return capture_slabs(L(), frontier); }
+    std::uint32_t capture_slabs(const Lane& lane, std::uint32_t frontier) const {
+        const std::uint32_t pages    = (frontier + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        const auto mirrored          = static_cast<std::uint32_t>(lane.mirror.size());
+        return (pages > mirrored ? pages - mirrored : 0U) + image_slabs_;
     }
 
     // Set aside at the prompt's capture for the endpoint: its image and the pages of up to
@@ -7084,6 +7116,9 @@ std::size_t Program::host_bytes_released(std::span<const CheckpointHandle> check
 }
 std::size_t Program::release_redundant_host(std::span<const CheckpointHandle>, std::optional<SequenceHandle> pending_backup) {
     return impl_->release_redundant_host(pending_backup);
+}
+std::optional<Program::EndpointNeed> Program::endpoint_need(SequenceHandle sequence) const {
+    return impl_->endpoint_need(sequence);
 }
 bool Program::reclaim_capture_reservation(runtime::ContextResourceUsage shortage) {
     return impl_->reclaim_capture_reservation(shortage);

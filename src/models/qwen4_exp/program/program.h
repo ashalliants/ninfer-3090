@@ -790,9 +790,21 @@ public:
     [[nodiscard]] std::size_t pause_state_image_unplaced(SequenceHandle) const { return 0; }
     [[nodiscard]] bool pause_snapshot_fits(SequenceHandle) const { return false; }
     // Drops the lane's references to Host pages no checkpoint holds (a capture then copies them
-    // again), except for `pending_backup`'s lane. Returns the bytes freed.
+    // again), except for `pending_backup`'s lane. Pages a checkpoint still holds stay mirrored:
+    // dropping them frees nothing and would make the next capture copy them again. Returns the
+    // bytes freed.
     [[nodiscard]] std::size_t release_redundant_host(std::span<const CheckpointHandle> excluded,
                                                      std::optional<SequenceHandle> pending_backup = std::nullopt);
+    // The endpoint checkpoint finish() would capture for a finishable sequence: its frontier and
+    // the Host bytes it still has to allocate beyond what the prompt's capture set aside for it.
+    // nullopt when finish() would capture none. The Engine evicts for these bytes before finish(),
+    // as it does for a prompt capture: in an agent loop the endpoint is the only checkpoint past the
+    // dialogue's recovery frontier, so without room every turn prefills the loop again.
+    struct EndpointNeed {
+        std::uint32_t frontier = 0;
+        std::size_t host_bytes = 0;
+    };
+    [[nodiscard]] std::optional<EndpointNeed> endpoint_need(SequenceHandle sequence) const;
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     [[nodiscard]] bool reclaim_capture_reservation(runtime::ContextResourceUsage shortage);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;

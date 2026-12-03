@@ -111,7 +111,10 @@ Full KV pages are immutable once every layer's 64 positions are final (main KV b
 reference count:
 
 - The lane keeps a *mirror*: the Host page of each leading full page its device KV equals (after a
-  restore, the source's pages; after a capture, the pages it copied).
+  restore, the source's pages; after a capture, the pages it copied). Under Host pressure
+  `release_redundant_host` drops only the mirror's pages no checkpoint still holds (and the pages
+  above the first of them); dropping a page a checkpoint holds frees nothing and would make the
+  endpoint copy it again.
 - A capture copies only pages past the mirror, plus the partial tail page, which belongs to that
   checkpoint alone. Repeated turns of one conversation therefore store each page once.
 - Host bytes freed by deleting a set of checkpoints are the slabs no other holder references
@@ -129,7 +132,7 @@ reference count:
 | `start_binding` / `poll_context` | backs the request's extent, pins the source, restores pages and state, sets `state_tokens = F`, the mirror and the drafter's position (below); a consumed source is released after the restore |
 | prefill | a call stops at the next capture frontier; reaching a mid-prompt one returns `capture_ready`; the prompt-end group is offered at the Begin commit |
 | `prepare_capture` / `start_capture` / `skip_capture` | reserves slabs (the Engine's capture admission evicts for it), copies, publishes the checkpoint in the next `poll_context` |
-| `finish` | the endpoint checkpoint E at `state_tokens` (Continuation role), when the Host tier has room |
+| `endpoint_need` / `finish` | the endpoint checkpoint E at `state_tokens` (Continuation role). Before `finish` the Engine reads its Host need (`endpoint_need`: pages past the mirror plus a state image, less the slabs the prompt-end capture set aside) and evicts for it under the continuation's capture admission; `finish` skips E only when that is refused. In an agent loop the prompt's recovery frontier is the loop's first assistant turn, so E is the only checkpoint past it: without room every turn prefills the whole loop again |
 | `plan_releases`, `plan_reclaim` | one release action per allowed checkpoint (Host bytes only); no demotion (nothing is on the device) |
 | `physical_usage` | Host capacity, occupancy and peak; one state slot, the lane's KV pages |
 | `checkpoint_recovery_loss`, `checkpoint_recovery_frontier` | Qwen3.5's lineage arithmetic over Flash-Next identities |
