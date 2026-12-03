@@ -18,13 +18,14 @@ using peft::AdapterError;
 // never reused.
 constexpr std::uint64_t kLoraDigestVersion = 1;
 
-enum class Module : std::uint8_t { GdnOutput, AttentionOutput, SharedDown };
+enum class Module : std::uint8_t { GdnOutput, AttentionOutput, SharedDown, DenseDown };
 
 const char* module_name(Module module) {
     switch (module) {
     case Module::GdnOutput: return "linear_attn.out_proj";
     case Module::AttentionOutput: return "self_attn.o_proj";
     case Module::SharedDown: return "mlp.shared_expert.down_proj";
+    case Module::DenseDown: return "mlp.down_proj";
     }
     return "?";
 }
@@ -62,12 +63,14 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
         out.module = Module::AttentionOutput;
     } else if (take("mlp.shared_expert.down_proj")) {
         out.module = Module::SharedDown;
+    } else if (take("mlp.down_proj")) {
+        out.module = Module::DenseDown;
     } else if (take("mlp.experts")) {
         refuse("adapts the routed experts, which have no LoRA route; tools/flash_next/lora_to_peft.py turns an "
                "abliteration's expert edit into routed_ablation.safetensors");
     } else {
-        refuse("adapts a module with no LoRA route on Qwen3.8-Flash-Next (only linear_attn.out_proj, "
-               "self_attn.o_proj and mlp.shared_expert.down_proj are supported)");
+        refuse("adapts a module with no LoRA route on Qwen4Exp (only linear_attn.out_proj, self_attn.o_proj, "
+               "and mlp.shared_expert.down_proj or, on a dense model, mlp.down_proj are supported)");
     }
     if (rest == ".lora_A.weight") {
         out.is_a = true;
@@ -80,6 +83,8 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
 // routed_ablation.safetensors: F32 layers.N.direction [hidden] and layers.N.strength [1] per layer.
 void read_routed_ablation(const std::filesystem::path& path, const TextConfig& config, LoraAdapter& adapter,
                           peft::Digest& digest, const AdapterError& error) {
+    error.require(config.moe.has_value(), "routed_ablation.safetensors ablates routed experts, which this dense "
+                                          "model does not have");
     const peft::SafetensorsFile file(path, "routed_ablation.safetensors", error);
     error.require(!file.tensors().empty(), "routed_ablation.safetensors holds no tensors");
     std::map<std::uint32_t, std::pair<bool, bool>> seen; // layer -> (direction, strength)
@@ -180,6 +185,10 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config
         error.require(parsed.module != Module::AttentionOutput || kind == MixerKind::Attention,
                       "tensor '" + name + "' adapts self_attn in layer " + std::to_string(parsed.layer) +
                           ", which is a Gated DeltaNet layer in this model");
+        error.require(parsed.module != Module::SharedDown || config.moe.has_value(),
+                      "tensor '" + name + "' adapts a shared expert, which this dense model does not have");
+        error.require(parsed.module != Module::DenseDown || config.dense.has_value(),
+                      "tensor '" + name + "' adapts a dense MLP, which this routed-expert model does not have");
         Halves& halves                      = found[{parsed.layer, parsed.module}];
         (parsed.is_a ? halves.a : halves.b) = name;
     }
@@ -192,7 +201,8 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config
                       where + " has only " + (!halves.a.empty() ? "lora_A" : "lora_B"));
         const std::uint64_t in = module == Module::GdnOutput         ? config.gdn.value_width()
                                  : module == Module::AttentionOutput ? config.attention.query_width()
-                                                                     : config.moe.shared_intermediate;
+                                 : module == Module::SharedDown      ? config.moe->shared_intermediate
+                                                                     : config.dense->intermediate;
         const auto& tensors = files.weights.tensors();
         const std::vector<std::uint64_t> a_shape{static_cast<std::uint64_t>(settings.rank), in};
         const std::vector<std::uint64_t> b_shape{hidden, static_cast<std::uint64_t>(settings.rank)};
@@ -213,7 +223,8 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config
         adapter.parameter_count += pair.a.size() + pair.b.size();
         ++adapter.adapted_modules;
         LoraLayer& target = adapter.layers[layer];
-        (module == Module::SharedDown ? target.shared_down : target.mixer_output) = std::move(pair);
+        (module == Module::SharedDown || module == Module::DenseDown ? target.ffn_down : target.mixer_output) =
+            std::move(pair);
     }
 
     const std::filesystem::path routed = files.directory / "routed_ablation.safetensors";

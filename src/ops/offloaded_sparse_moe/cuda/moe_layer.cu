@@ -61,7 +61,7 @@ constexpr int kRegistersRows = kWarps; // intermediates per register-kernel item
 
 // The narrow route's shape: hidden size H and intermediate size I of one expert record. Everything the kernels
 // derive from them is here, so a model with other dimensions is another instantiation, not another kernel.
-// QwenDims (Qwen3.8-Flash-Next: [E, 2560, 640]) is the only one built so far.
+// QwenDims (Qwen3.8-Flash-Next: [E, 2560, 640]), Qwen4A3bDims (Qwen4-35B-A3B: [E, 2048, 512]) and Dsv4Dims.
 template <int H, int I, bool KQuantDowns = false>
 struct Dims {
     static constexpr int kHidden             = H;
@@ -82,6 +82,9 @@ struct Dims {
     static_assert(kXGroups % 4 == 0, "a column's A8 scales must fill whole 16-byte vectors");
 };
 using QwenDims = Dims<moe::kHidden, moe::kIntermediate>;
+// Qwen4-35B-A3B: Qwen's record formats and plain SwiGLU at hidden 2048 (8 super-blocks of 256, 64 A8 groups) and
+// intermediate 512 (16 A8 groups). Served by moe_experts_narrow (and moe_experts, which hands it a 2048-wide call).
+using Qwen4A3bDims = Dims<offloaded_moe::kQwen4A3bShape.hidden, offloaded_moe::kQwen4A3bShape.intermediate>;
 
 // DeepSeek-V4.1-Flash: [E, 5120, 2304] records whose gate/up and down parts are IQ1_M, IQ2_XXS or IQ2_XS blocks
 // (256 values), and a SwiGLU clamped as in training: the up branch to [-10, 10], the gate branch from above. The
@@ -1651,9 +1654,17 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                  std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream, bool wait_for_cpu,
                  MoeA8Input input) {
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
+    if (x.ne[0] == moe::kQwen4A3bShape.hidden) {
+        // Qwen4-35B-A3B's [E, 2048, 512] records: the narrow kernels at that shape serve every width (a job of more
+        // than 8 columns takes several passes); no wide route, CPU channel or caller's cast is built for it.
+        require(input.codes == nullptr && input.scales == nullptr,
+                "the [E, 2048, 512] experts take no caller's A8 input (it is built for [E, 2560, 640] only)");
+        moe_experts_narrow(moe::kQwen4A3bShape, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream);
+        return;
+    }
     require(x.ne[0] == moe::kHidden && outputs.ne[0] == moe::kHidden && outputs.ne[1] == x.ne[1] * top_k &&
                 top_k > 0,
-            "experts geometry differs from the [E, 2560, 640] expert records");
+            "experts geometry differs from the [E, 2560, 640] and [E, 2048, 512] expert records");
     const moe::RecordGeometry geometry = moe::record_geometry(source.format);
     require(max_jobs > 0 && max_jobs <= 65535 && source.frames != nullptr && source.host_records != nullptr &&
                 source.record_stride >= geometry.bytes && source.record_stride % 16 == 0 &&
@@ -1770,8 +1781,86 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 
 namespace {
 
-bool known_shape(moe::MoeShape shape) noexcept {
-    return shape.hidden == Dsv4Dims::kHidden && shape.intermediate == Dsv4Dims::kIntermediate;
+template <class Dm>
+bool is_shape(moe::MoeShape shape) noexcept {
+    return shape.hidden == Dm::kHidden && shape.intermediate == Dm::kIntermediate;
+}
+
+bool known_shape(moe::MoeShape shape) noexcept { return is_shape<Dsv4Dims>(shape) || is_shape<Qwen4A3bDims>(shape); }
+
+// The record parts each narrow-shape instantiation decodes: DeepSeek-V4's 256-value K-quant blocks on both sides;
+// Qwen4's gate/up formats of launch_pass's Qwen list with Q2_0 or IQ4_NL downs (QwenDims's, at another shape).
+bool k_quant_part(QType f) noexcept {
+    return f == QType::GGML_IQ1_M || f == QType::GGML_IQ2_XXS || f == QType::GGML_IQ2_XS;
+}
+
+bool qwen_gate_up_part(QType f) noexcept {
+    switch (f) {
+    case QType::GGML_IQ2_S:
+    case QType::GGML_IQ2_XXS:
+    case QType::GGML_IQ1_M:
+    case QType::GGML_Q2_0:
+    case QType::GGML_IQ2_XS:
+    case QType::GGML_IQ3_XXS:
+    case QType::GGML_IQ3_S:
+    case QType::GGML_IQ4_XS: return true;
+    default: return false;
+    }
+}
+
+// The validated call of moe_experts_narrow for one instantiation, from its first launch on.
+template <class Dm>
+void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
+                         const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
+                         Tensor& outputs, cudaStream_t stream) {
+    const Geometry g  = device_geometry(geometry);
+    const auto layout = carve_workspace(workspace, max_jobs, outputs.ne[1], source.precast_input ? x.ne[1] : 0,
+                                        Dm::kHidden, Dm::kIntermediate);
+    const int pass_jobs = source.staging_slots > 0 ? std::min(source.staging_slots, kMaxPassJobs) : max_jobs;
+    MoeExpertSource stage_source = source;
+    if (x.ne[1] != 1) { stage_source.zero_copy_misses = 0; } // the zero-copy rule was measured on decode only
+    PrecastInput precast;
+    PrecastJob precast_job;
+    int precast_job_ctas = 0;
+    if (source.precast_input) {
+        const std::int64_t groups = static_cast<std::int64_t>(x.ne[1]) * Dm::kXGroups;
+        const int precast_ctas =
+            grid_blocks(groups * kPrecastLanes, kThreads, kGridMaxX, "precast input exceeds the launch grid");
+        if (source.staging_slots > 0) {
+            precast_job = PrecastJob{static_cast<const bf16*>(x.data), static_cast<int>(groups), layout.precast.q,
+                                     layout.precast.d};
+            precast_job_ctas = precast_ctas;
+        } else {
+            precast_kernel<<<precast_ctas, kThreads, 0, stream>>>(static_cast<const bf16*>(x.data), static_cast<int>(groups),
+                                                                  layout.precast.q, layout.precast.d);
+            check_launch("precast");
+        }
+        precast = layout.precast;
+    }
+    for (int base = 0; base < max_jobs; base += pass_jobs) {
+        const int jobs = std::min(pass_jobs, max_jobs - base);
+        const std::uint8_t* const* records = nullptr;
+        if (source.staging_slots > 0) {
+            stage_kernel<<<kStageCtas + precast_job_ctas, kThreads, 0, stream>>>(
+                dispatch, stage_source, static_cast<std::uint32_t>(geometry.bytes), base, jobs, nullptr,
+                layout.job_records, precast_job);
+            check_launch("stage");
+            precast_job      = PrecastJob{};
+            precast_job_ctas = 0;
+            records          = layout.job_records;
+        }
+        launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, g,
+                        top_k, records, nullptr, base, jobs, layout.h_rows, static_cast<bf16*>(outputs.data), precast,
+                        stream);
+    }
+}
+
+// The staged kernels' shared memory at the widest column count must fit the device's per-block limit.
+template <class Dm>
+bool narrow_slices_fit(const Geometry& g) noexcept {
+    return 2 * kUnitRows * static_cast<int>(g.gate_up_row_bytes) + static_cast<int>(sizeof(GateUpShared<Dm, 8>)) <=
+               kMaxDynamicSmem &&
+           kDownRows * static_cast<int>(g.down_row_bytes) + static_cast<int>(sizeof(DownShared<Dm, 8>)) <= kMaxDynamicSmem;
 }
 
 } // namespace
@@ -1799,64 +1888,36 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
                 source.staging_slots >= 0 && (source.staging_slots == 0 || source.staging_base != nullptr) &&
                 (!source.host_slots || source.staging_slots > 0) && workspace != nullptr,
             "experts source is incomplete");
-    require(source.cpu.max_jobs == 0, "this narrow route has no CPU-served misses");
-    require(source.gate_up_variant == GateUpVariant::Staged, "this narrow route has the staged gate/up kernel only");
+    require(source.cpu.max_jobs == 0,
+            "the narrow route of this expert shape has no CPU-served misses (they are built for [E, 2560, 640] only)");
+    require(source.gate_up_variant == GateUpVariant::Staged,
+            "the narrow route of this expert shape has the staged gate/up kernel only (GateUpVariant::Registers is "
+            "built for [E, 2560, 640] only)");
     // Everything that can refuse the call is checked here, before the first launch: launches are asynchronous, so a
     // refusal after one would leave queued writes to the caller's workspace and staging memory behind an exception.
-    const auto k_quant = [](QType f) {
-        return f == QType::GGML_IQ1_M || f == QType::GGML_IQ2_XXS || f == QType::GGML_IQ2_XS;
-    };
-    require(k_quant(geometry.gate_up) && k_quant(geometry.down),
-            "this narrow route serves record parts of IQ1_M, IQ2_XXS and IQ2_XS blocks only");
+    const bool dsv4 = is_shape<Dsv4Dims>(shape);
+    if (dsv4) {
+        require(k_quant_part(geometry.gate_up) && k_quant_part(geometry.down),
+                "this narrow route serves record parts of IQ1_M, IQ2_XXS and IQ2_XS blocks only");
+    } else {
+        require(qwen_gate_up_part(geometry.gate_up) &&
+                    (geometry.down == QType::GGML_Q2_0 || geometry.down == QType::GGML_IQ4_NL),
+                "the [E, 2048, 512] narrow route serves IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and IQ4_XS "
+                "gate/up parts with Q2_0 or IQ4_NL downs");
+    }
     const Geometry g = device_geometry(geometry);
-    // The staged kernels' shared memory at the widest column count must fit the device's per-block limit.
-    require(2 * kUnitRows * static_cast<int>(g.gate_up_row_bytes) + static_cast<int>(sizeof(GateUpShared<Dsv4Dims, 8>)) <=
-                    kMaxDynamicSmem &&
-                kDownRows * static_cast<int>(g.down_row_bytes) + static_cast<int>(sizeof(DownShared<Dsv4Dims, 8>)) <=
-                    kMaxDynamicSmem,
+    require(dsv4 ? narrow_slices_fit<Dsv4Dims>(g) : narrow_slices_fit<Qwen4A3bDims>(g),
             "a slice of this record format does not fit one block's shared memory");
     if (source.precast_input) {
         require(reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0, "precast input needs 16-byte aligned x");
+        require(static_cast<std::int64_t>(x.ne[1]) * (shape.hidden / canon::kA8Values) <=
+                    std::numeric_limits<int>::max(),
+                "precast input exceeds INT_MAX groups");
     }
-    const auto layout = carve_workspace(workspace, max_jobs, outputs.ne[1], source.precast_input ? x.ne[1] : 0,
-                                        shape.hidden, shape.intermediate);
-    const int pass_jobs = source.staging_slots > 0 ? std::min(source.staging_slots, kMaxPassJobs) : max_jobs;
-    MoeExpertSource stage_source = source;
-    if (x.ne[1] != 1) { stage_source.zero_copy_misses = 0; } // the zero-copy rule was measured on decode only
-    PrecastInput precast;
-    PrecastJob precast_job;
-    int precast_job_ctas = 0;
-    if (source.precast_input) {
-        const std::int64_t groups = static_cast<std::int64_t>(x.ne[1]) * Dsv4Dims::kXGroups;
-        require(groups <= std::numeric_limits<int>::max(), "precast input exceeds INT_MAX groups");
-        const int precast_ctas =
-            grid_blocks(groups * kPrecastLanes, kThreads, kGridMaxX, "precast input exceeds the launch grid");
-        if (source.staging_slots > 0) {
-            precast_job = PrecastJob{static_cast<const bf16*>(x.data), static_cast<int>(groups), layout.precast.q,
-                                     layout.precast.d};
-            precast_job_ctas = precast_ctas;
-        } else {
-            precast_kernel<<<precast_ctas, kThreads, 0, stream>>>(static_cast<const bf16*>(x.data), static_cast<int>(groups),
-                                                                  layout.precast.q, layout.precast.d);
-            check_launch("precast");
-        }
-        precast = layout.precast;
-    }
-    for (int base = 0; base < max_jobs; base += pass_jobs) {
-        const int jobs = std::min(pass_jobs, max_jobs - base);
-        const std::uint8_t* const* records = nullptr;
-        if (source.staging_slots > 0) {
-            stage_kernel<<<kStageCtas + precast_job_ctas, kThreads, 0, stream>>>(
-                dispatch, stage_source, static_cast<std::uint32_t>(geometry.bytes), base, jobs, nullptr,
-                layout.job_records, precast_job);
-            check_launch("stage");
-            precast_job      = PrecastJob{};
-            precast_job_ctas = 0;
-            records          = layout.job_records;
-        }
-        launch_pass<Dsv4Dims>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, g,
-                              top_k, records, nullptr, base, jobs, layout.h_rows, static_cast<bf16*>(outputs.data), precast,
-                              stream);
+    if (dsv4) {
+        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream);
+    } else {
+        narrow_shape_passes<Qwen4A3bDims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream);
     }
 }
 

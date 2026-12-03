@@ -99,7 +99,7 @@ def test_hash_derivation_reproduces_the_real_gguf_literals():
         ({"qwen4exp.ple.head_vocab_sizes": (9, (11, [101, 103, 109, 113]))}, "consecutive primes"),
         ({"qwen4exp.ple.layer_multipliers": (9, (11, [11, 13, 17]))}, "splitmix64"),
         ({"qwen4exp.ple.layers": (9, (5, [3]))}, "linear-attention"),
-        ({"qwen4exp.ple.layers": (9, (5, [0, 1]))}, "exactly one PLE layer"),
+        ({"qwen4exp.ple.layers": (9, (5, [0, 1]))}, "at most one PLE layer"),
         ({"qwen4exp.rope.dimension_count": (4, 10)}, "rope sections"),
         ({"qwen4exp.expert_used_count": (4, 5)}, "expert_used_count"),
         ({"qwen4exp.attention.indexer.top_k": (4, 6)}, "indexer"),
@@ -277,7 +277,7 @@ def test_conversion_stores_gguf_bytes_exactly(tmp_path):
         "text/layers/3/moe/experts": ("ggml_rec_iq2_s_q2_0", "ggml_expert_record_v1", shape),
     }
     formats = {item["format"] for item in report["methods"]}
-    assert {"ggml_q8_0", "ggml_iq4_nl", "ggml_q2_0", "bf16", "fp32"} <= formats
+    assert {"ggml_q8_0", "ggml_iq4_xs", "ggml_q6_k", "ggml_q2_0", "bf16", "fp32"} <= formats
 
 
 # The GSQ-RCO IQ3_XXS and IQ3_S packs choose a (gate/up, down) pair per layer, downs Q2_0 or IQ4_NL
@@ -768,3 +768,108 @@ def test_non_finite_sampling_values_are_rejected(tmp_path, changes):
     path = fixture.write(tmp_path / "s.gguf", metadata_changes=changes)
     with GgufModel(path) as gguf, pytest.raises(GgufError, match="finite|overflows FP32"):
         qwen4_exp.build_model(gguf)
+
+
+# ---------------------------------------------------------------- dense and PLE-free instances
+# The dense Qwen4 instances replace each block's routed experts with one SwiGLU (GGUF
+# feed_forward_length, tensors ffn_{gate,up,down}); an instance may have no PLE layer (no ple.*
+# metadata, no table, no n-gram volume).
+
+DENSE_KEYS = (INFERNIX_TEXT_KEYS - {
+    "num_experts", "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size",
+    "norm_topk_prob",
+}) | {"intermediate_size"}
+PLE_KEYS = {
+    "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
+    "make_ngram_vocab_size_divisible_by", "seed", "split_ngram_parts", "eos_token_id", "ngram_table",
+}
+
+
+@pytest.mark.parametrize("dense,ple", [(True, False), (True, True), (False, False)])
+def test_dense_and_ple_free_configs(tmp_path, dense, ple):
+    path = fixture.write(tmp_path / "v.gguf", dense=dense, ple=ple)
+    with GgufModel(path) as gguf:
+        model = qwen4_exp.build_model(gguf)
+    keys = DENSE_KEYS if dense else INFERNIX_TEXT_KEYS
+    assert set(model.config) == (keys if ple else keys - PLE_KEYS)
+    assert qwen4_exp.ffn_kind(model.config) == ("dense" if dense else "moe")
+    assert model.config["ple_layer_ids"] == ([2] if ple else [])
+    if dense:
+        assert model.config["intermediate_size"] == fixture.DENSE_F
+        assert not any("/moe/" in name for name in model.parameters)
+        assert {f"text/layers/0/ffn/{part}" for part in ("gate", "up", "down")} <= set(model.parameters)
+        assert model.parameters["text/layers/0/ffn/down"].inputs == ("text/layers/0/ffn/product",)
+    assert any(name.startswith("text/layers/1/ple/") for name in model.parameters) == ple
+
+
+def test_dense_ple_free_conversion_stores_gguf_bytes_exactly(tmp_path):
+    from tools.artifact.reader import Artifact
+
+    path = fixture.write(tmp_path / "dense.gguf", dense=True, ple=False)
+    mtp_path = fixture.write_mtp(tmp_path / "mtp.gguf", dense=True)
+    out = tmp_path / "dense.ninfer"
+    with GgufModel(path) as gguf, GgufModel(mtp_path) as mtp:
+        model = qwen4_exp.build_model(gguf, mtp=mtp)
+        recipe = Recipe(model)
+        qwen4_exp_gguf(model, recipe, {"base": gguf})
+        report = convert(model, recipe, out, device="cpu")
+        summary = verify(out, gguf, mtp=mtp)
+    assert "records" not in summary and "volume_rows" not in summary
+    assert summary["objects"] == len(report["methods"])
+    formats = {
+        tuple(m["parameters"]): m["format"] for m in report["methods"] if "/ffn/" in m["parameters"][0]
+    }
+    assert formats[("text/layers/0/ffn/gate",)] == "ggml_iq3_s"
+    assert formats[("text/layers/0/ffn/down",)] == "ggml_iq4_xs"
+    assert formats[("mtp/layers/0/ffn/down",)] == "bf16"
+    with Artifact(out) as artifact:
+        policies = {(u["parameter"], u["input"]): u["activation_policy"] for u in artifact.directory.uses}
+    assert policies[("text/layers/0/ffn/gate", "text/layers/0/ffn_input")] == "AllowA8"
+    assert policies[("text/layers/0/ffn/down", "text/layers/0/ffn/product")] == "AllowA8"
+    assert policies[("mtp/layers/0/ffn/down", "mtp/layers/0/ffn/product")] == "A16Only"
+    assert not os.path.exists(str(out) + ".ngram")
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        # Both feed-forward kinds, or neither.
+        ({"qwen4exp.feed_forward_length": (4, 512)}, "exactly one of expert_count"),
+        ({"qwen4exp.expert_count": (None, None)}, "exactly one of expert_count"),
+        # PLE metadata without a PLE layer.
+        ({"qwen4exp.ple.layers": (None, None)}, "PLE metadata without a PLE layer"),
+    ],
+)
+def test_feed_forward_kind_and_ple_metadata_are_checked(tmp_path, changes, message):
+    path = fixture.write(tmp_path / "bad.gguf", metadata_changes=changes)
+    with GgufModel(path) as gguf, pytest.raises(GgufError, match=message):
+        qwen4_exp.text_config(gguf.metadata)
+
+
+def test_dense_gguf_rejects_expert_tensors(tmp_path):
+    extra = [("blk.0.ffn_gate_inp.weight", fixture.BF16, (fixture.H, fixture.E))]
+    path = fixture.write(tmp_path / "bad.gguf", dense=True, extra=extra)
+    with GgufModel(path) as gguf, pytest.raises(GgufError, match="unexpected GGUF tensor"):
+        qwen4_exp.build_model(gguf)
+
+
+def test_ple_free_model_takes_no_ngram_volume(tmp_path):
+    path = fixture.write(tmp_path / "nople.gguf", ple=False)
+    with pytest.raises(ValueError, match="no PLE layer"):
+        main(["--model", str(path), "--recipe", "qwen4_exp_gguf", "--out", str(tmp_path / "x.ninfer"),
+              "--ngram-out", str(tmp_path / "x.ngram"), "--device", "cpu"])
+
+
+@pytest.mark.parametrize(
+    "name, kind",
+    [("blk.0.ffn_gate.weight", fixture.IQ2_XS), ("blk.0.ffn_down.weight", fixture.IQ3_XXS),
+     ("token_embd.weight", fixture.Q8_0), ("output.weight", fixture.IQ3_S)],
+)
+def test_formats_without_an_engine_route_are_refused(tmp_path, name, kind):
+    """A dense projection, head or embedding in a format the engine cannot run fails at conversion."""
+    specs = {spec[0]: spec for spec in fixture.tensors(dense=True, ple=False)}
+    _, _, ne, _ = specs[name]
+    extra = [(name, kind, ne)]
+    gguf = fixture.write(tmp_path / "bad.gguf", dense=True, ple=False, drop=(name,), extra=extra)
+    with pytest.raises(GgufError, match=f"{name}: .* has no engine route"):
+        qwen4_exp.build_model(GgufModel(gguf))

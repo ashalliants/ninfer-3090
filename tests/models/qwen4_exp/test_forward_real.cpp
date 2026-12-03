@@ -266,7 +266,7 @@ struct Harness {
         const std::size_t conv_bytes = std::size_t(c.gdn.conv_channels()) * (c.gdn.conv_kernel - 1) * 2;
         const std::size_t recurrent_bytes =
             std::size_t(c.gdn.key_head_dim) * c.gdn.value_head_dim * c.gdn.value_heads * 4;
-        const std::size_t ple_bytes = std::size_t(c.residual_width()) * c.ple.conv_span() * 2;
+        const std::size_t ple_bytes = c.ple ? std::size_t(c.residual_width()) * c.ple->conv_span() * 2 : 0;
         const std::int32_t di = static_cast<std::int32_t>(c.qsa.index_head_dim);
         const std::int32_t r  = static_cast<std::int32_t>(c.qsa.compress_ratio);
         const std::size_t tail_bytes = std::size_t(di) * (r - 1) * 2;
@@ -286,8 +286,10 @@ struct Harness {
                                                                                  static_cast<std::int32_t>(c.gdn.value_heads)});
             p += recurrent_bytes;
         }
-        state.ple_conv = Tensor(p, DType::BF16, {static_cast<std::int32_t>(c.residual_width()),
-                                                 static_cast<std::int32_t>(c.ple.conv_span()), 1});
+        if (c.ple) {
+            state.ple_conv = Tensor(p, DType::BF16, {static_cast<std::int32_t>(c.residual_width()),
+                                                     static_cast<std::int32_t>(c.ple->conv_span()), 1});
+        }
         p += ple_bytes;
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
             state.qsa_tails.emplace_back(p, DType::BF16, std::initializer_list<std::int32_t>{di, r - 1});
@@ -332,15 +334,18 @@ struct Harness {
             kvp += pooled;
         }
 
-        frames_backing = DeviceBuffer(sizeof(std::int32_t) * c.moe.experts * c.num_hidden_layers);
-        frames_backing.fill(0xFF); // -1: every expert served from the pinned host bank
+        // A dense model has no routed experts: no frame tables and no staging.
         ex::ForwardExperts experts;
-        for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
-            experts.frames.push_back(static_cast<const std::int32_t*>(frames_backing.p) + l * c.moe.experts);
+        if (c.moe) {
+            frames_backing = DeviceBuffer(sizeof(std::int32_t) * c.moe->experts * c.num_hidden_layers);
+            frames_backing.fill(0xFF); // -1: every expert served from the pinned host bank
+            for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+                experts.frames.push_back(static_cast<const std::int32_t*>(frames_backing.p) + l * c.moe->experts);
+            }
         }
         std::uint64_t stride = 0;
         for (const auto& bank : parameters.model.expert_banks()) { stride = std::max(stride, bank.record_stride); }
-        if (staging_slots > 0) {
+        if (c.moe && staging_slots > 0) {
             staging = DeviceBuffer(static_cast<std::size_t>(staging_slots) * stride);
             experts.staging_base  = static_cast<std::uint8_t*>(staging.p);
             experts.staging_slots = staging_slots;
@@ -375,22 +380,40 @@ void require_call_workspace(const Harness& harness, std::int32_t columns, std::i
     }
 }
 
+// The PLE n-gram volume (NINFER_TEST_QWEN4EXP_NGRAM, else <artifact>.ngram), opened only when the model
+// has a PLE layer (null otherwise). `keepalive`: Strata's defaults, a read after 100 ms of idleness, for
+// a minute after a request.
+std::unique_ptr<q4::NgramVolume> open_volume(const q4::TextConfig& c, const char* artifact_env, bool keepalive) {
+    if (!c.ple) { return nullptr; }
+    const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
+    auto volume           = std::make_unique<q4::NgramVolume>(
+        ngram_env != nullptr ? std::filesystem::path(ngram_env) : q4::default_ngram_volume(artifact_env), c.ple->table);
+    if (keepalive) { volume->set_keepalive(std::chrono::milliseconds(100), std::chrono::milliseconds(60000)); }
+    return volume;
+}
+
 // Device copies of one call's inputs: positions [first, first + width) of `tokens`.
 struct Call {
     DeviceBuffer buffer;
     ex::ForwardBatch batch;
 };
 
-Call make_call(const q4::TextConfig& c, const q4::NgramVolume& volume, const std::vector<std::int32_t>& tokens,
+// A model without a PLE layer reads no n-gram rows: `volume` is null and the batch's ngram_rows is empty.
+Call make_call(const q4::TextConfig& c, const q4::NgramVolume* volume, const std::vector<std::int32_t>& tokens,
                std::int32_t first, std::int32_t width, bool every_column) {
-    const q4::NgramHash hash(c.ple.ngram, 0);
-    const std::size_t row_bytes = c.ple.table.row_bytes, heads = hash.heads();
-    std::vector<std::int32_t> padded(c.ple.ngram.ngram_size - 1, c.eos_token_id);
-    padded.insert(padded.end(), tokens.begin(), tokens.begin() + first + width);
-    std::vector<std::uint32_t> row_ids(static_cast<std::size_t>(width) * heads);
-    hash.row_ids(padded, static_cast<std::size_t>(width), row_ids.data());
-    std::vector<std::byte> ngram(row_ids.size() * row_bytes);
-    volume.read_rows(row_ids, ngram);
+    std::size_t row_bytes = 0, heads = 0;
+    std::vector<std::byte> ngram;
+    if (c.ple) {
+        const q4::NgramHash hash(c.ple->ngram, 0);
+        row_bytes = c.ple->table.row_bytes;
+        heads     = hash.heads();
+        std::vector<std::int32_t> padded(c.ple->ngram.ngram_size - 1, c.eos_token_id);
+        padded.insert(padded.end(), tokens.begin(), tokens.begin() + first + width);
+        std::vector<std::uint32_t> row_ids(static_cast<std::size_t>(width) * heads);
+        hash.row_ids(padded, static_cast<std::size_t>(width), row_ids.data());
+        ngram.resize(row_ids.size() * row_bytes);
+        volume->read_rows(row_ids, ngram);
+    }
     std::vector<std::int32_t> ids(tokens.begin() + first, tokens.begin() + first + width), positions(width);
     std::iota(positions.begin(), positions.end(), first);
     // Text tokens: the three RoPE axes equal the position (axis-major [T, 3]).
@@ -427,8 +450,10 @@ Call make_call(const q4::TextConfig& c, const q4::NgramVolume& volume, const std
     call.batch.block_start_rope = Tensor(put(block_rope.data(), 3 * i32), DType::I32, {3});
     call.batch.logit_columns =
         Tensor(put(last.data(), last.size() * i32), DType::I32, {static_cast<std::int32_t>(last.size())});
-    call.batch.ngram_rows = Tensor(put(ngram.data(), ngram.size()), DType::U8,
-                                   {static_cast<std::int32_t>(row_bytes), static_cast<std::int32_t>(heads), width});
+    if (c.ple) {
+        call.batch.ngram_rows = Tensor(put(ngram.data(), ngram.size()), DType::U8,
+                                       {static_cast<std::int32_t>(row_bytes), static_cast<std::int32_t>(heads), width});
+    }
     return call;
 }
 
@@ -470,15 +495,17 @@ std::vector<std::int32_t> parse_prompt(const std::string& argument, const q4::Fr
 }
 
 // The n-gram rows of the last position of `history` (column-major [row bytes, heads]).
-std::vector<std::byte> last_rows(const q4::TextConfig& c, const q4::NgramVolume& volume,
+// None without a PLE layer.
+std::vector<std::byte> last_rows(const q4::TextConfig& c, const q4::NgramVolume* volume,
                                  const std::vector<std::int32_t>& history) {
-    const q4::NgramHash hash(c.ple.ngram, 0);
-    std::vector<std::int32_t> padded(c.ple.ngram.ngram_size - 1, c.eos_token_id);
+    if (!c.ple) { return {}; }
+    const q4::NgramHash hash(c.ple->ngram, 0);
+    std::vector<std::int32_t> padded(c.ple->ngram.ngram_size - 1, c.eos_token_id);
     padded.insert(padded.end(), history.begin(), history.end());
     std::vector<std::uint32_t> row_ids(hash.heads());
     hash.row_ids(padded, 1, row_ids.data());
-    std::vector<std::byte> rows(row_ids.size() * c.ple.table.row_bytes);
-    volume.read_rows(row_ids, rows);
+    std::vector<std::byte> rows(row_ids.size() * c.ple->table.row_bytes);
+    volume->read_rows(row_ids, rows);
     return rows;
 }
 
@@ -496,7 +523,7 @@ struct RowsHarness {
         const std::int32_t di = dims(c.qsa.index_head_dim), r = dims(c.qsa.compress_ratio);
         const std::size_t n         = static_cast<std::size_t>(slots);
         const std::size_t conv      = std::size_t(C) * K * 2 * n, recurrent = std::size_t(Dk) * Dv * Hv * 4 * n;
-        const std::size_t ple_bytes = std::size_t(c.residual_width()) * c.ple.conv_span() * 2 * n;
+        const std::size_t ple_bytes = c.ple ? std::size_t(c.residual_width()) * c.ple->conv_span() * 2 * n : 0;
         const std::size_t tail      = std::size_t(di) * (r - 1) * 2 * n;
         state_backing = DeviceBuffer(c.gdn_layers * (conv + recurrent) + ple_bytes + c.attention_layers * tail + 4096);
         state_backing.fill(0);
@@ -508,7 +535,7 @@ struct RowsHarness {
             state.gdn_recurrent.emplace_back(p, DType::FP32, std::initializer_list<std::int32_t>{Dk, Dv, Hv, slots});
             p += recurrent;
         }
-        state.ple_conv = Tensor(p, DType::BF16, {dims(c.residual_width()), dims(c.ple.conv_span()), slots});
+        if (c.ple) { state.ple_conv = Tensor(p, DType::BF16, {dims(c.residual_width()), dims(c.ple->conv_span()), slots}); }
         p += ple_bytes;
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
             state.qsa_tails.emplace_back(p, DType::BF16, std::initializer_list<std::int32_t>{di, r - 1, slots});
@@ -555,26 +582,29 @@ struct RowsHarness {
 
         // Expert sources: frame tables (all -1 until make_resident), the frame pool, staging, the
         // route log (every call's routed ids per layer).
-        const std::size_t E = c.moe.experts, L = c.num_hidden_layers;
+        // A dense model has none of these: no frames, staging or route log.
+        const std::size_t E = c.moe ? c.moe->experts : 0, L = c.moe ? c.num_hidden_layers : 0;
         tables_host.assign(L * E, -1);
-        frames_backing = DeviceBuffer(L * E * 4);
+        frames_backing = DeviceBuffer(std::max<std::size_t>(L * E * 4, 256));
         frames_backing.fill(0xFF);
         for (const auto& bank : parameters.model.expert_banks()) { frame_stride = std::max(frame_stride, bank.record_stride); }
-        staging = DeviceBuffer(static_cast<std::size_t>(staging_slots) * frame_stride);
-        route_stride = c.moe.top_k * static_cast<std::size_t>(kPrefillChunk);
-        route_log    = DeviceBuffer(L * route_stride * 4);
-        frame_capacity = static_cast<std::int32_t>(frame_budget_bytes / frame_stride);
+        staging = DeviceBuffer(std::max<std::size_t>(static_cast<std::size_t>(staging_slots) * frame_stride, 256));
+        route_stride = c.moe ? c.moe->top_k * static_cast<std::size_t>(kPrefillChunk) : 0;
+        route_log    = DeviceBuffer(std::max<std::size_t>(L * route_stride * 4, 256));
+        frame_capacity = frame_stride != 0 ? static_cast<std::int32_t>(frame_budget_bytes / frame_stride) : 0;
         if (frame_capacity > 0) { frame_pool = DeviceBuffer(static_cast<std::size_t>(frame_capacity) * frame_stride); }
         ex::ForwardExperts experts;
         for (std::size_t l = 0; l < L; ++l) {
             experts.frames.push_back(static_cast<const std::int32_t*>(frames_backing.p) + l * E);
         }
+        if (c.moe) {
         experts.frame_base    = static_cast<const std::uint8_t*>(frame_pool.p);
         experts.frame_stride  = frame_stride;
         experts.staging_base  = static_cast<std::uint8_t*>(staging.p);
         experts.staging_slots = staging_slots;
         experts.route_log     = static_cast<std::int32_t*>(route_log.p);
         experts.route_stride  = route_stride;
+        }
         work = std::make_unique<WorkspaceArena>(
             ex::Forward::workspace_bytes(c, kPrefillChunk, static_cast<std::uint32_t>(context), device.execution_view(),
                                          false));
@@ -596,11 +626,11 @@ struct RowsHarness {
 
     // Makes the given (layer, expert) pairs resident, in order, as far as the frames reach.
     std::int32_t make_resident(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& experts) {
-        const std::size_t E = config.moe.experts;
+        const std::size_t E = config.moe->experts;
         std::int32_t used   = 0;
         for (const auto& [l, e] : experts) {
             if (used == frame_capacity) { break; }
-            const ex::MoeParameters& moe = parameters.layers[l].moe;
+            const ex::MoeParameters& moe = *parameters.layers[l].moe;
             CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(frame_pool.p) + std::size_t(used) * frame_stride,
                                   moe.bank->host_records + std::size_t(e) * moe.bank->record_stride,
                                   moe.bank->record_stride, cudaMemcpyHostToDevice));
@@ -612,7 +642,8 @@ struct RowsHarness {
 
     // The routed ids of the last call of B columns: [layer][column][k].
     std::vector<std::int32_t> routes(std::int32_t columns) const {
-        const std::size_t L = config.num_hidden_layers, K = config.moe.top_k;
+        if (!config.moe) { return {}; }
+        const std::size_t L = config.num_hidden_layers, K = config.moe->top_k;
         std::vector<std::int32_t> all(L * route_stride), out(L * K * static_cast<std::size_t>(columns));
         route_log.copy_to_host(all.data(), all.size() * 4);
         for (std::size_t l = 0; l < L; ++l) {
@@ -638,8 +669,8 @@ struct RowsHarness {
 // Device inputs of one rows call at fixed addresses (a captured graph reads them every replay).
 struct RowsInputs {
     RowsInputs(const q4::TextConfig& c, std::int32_t rows) : rows(rows) {
-        const q4::NgramHash hash(c.ple.ngram, 0);
-        row_bytes = c.ple.table.row_bytes * hash.heads();
+        const std::uint32_t heads = c.ple ? q4::NgramHash(c.ple->ngram, 0).heads() : 0;
+        row_bytes = c.ple ? std::size_t(c.ple->table.row_bytes) * heads : 0;
         buffer    = DeviceBuffer(4096 + row_bytes * rows);
         auto* p   = static_cast<std::byte*>(buffer.p);
         batch.slot_ids         = Tensor(p, DType::I32, {rows});
@@ -648,8 +679,10 @@ struct RowsInputs {
         batch.rope_positions   = Tensor(p + 768, DType::I32, {rows, 3});
         batch.row_rope         = Tensor(p + 1024, DType::I32, {3, rows});
         batch.block_start_rope = Tensor(p + 1280, DType::I32, {3, rows});
-        batch.ngram_rows       = Tensor(p + 4096, DType::U8,
-                                        {static_cast<std::int32_t>(c.ple.table.row_bytes), static_cast<std::int32_t>(hash.heads()), rows});
+        if (c.ple) {
+            batch.ngram_rows = Tensor(p + 4096, DType::U8,
+                                      {static_cast<std::int32_t>(c.ple->table.row_bytes), static_cast<std::int32_t>(heads), rows});
+        }
         for (std::int32_t b = 0; b < rows; ++b) { batch.slots.push_back(b); }
     }
 
@@ -671,7 +704,7 @@ struct RowsInputs {
             }
         }
         buffer.copy_from_host(words.data(), words.size() * 4);
-        for (std::int32_t b = 0; b < rows; ++b) {
+        for (std::int32_t b = 0; b < rows && row_bytes > 0; ++b) {
             buffer.copy_from_host(ngram[b].data(), row_bytes, 4096 + row_bytes * b);
         }
     }
@@ -685,8 +718,8 @@ struct RowsInputs {
 // Device inputs of one single-sequence decode call at fixed addresses.
 struct SingleInputs {
     explicit SingleInputs(const q4::TextConfig& c) {
-        const q4::NgramHash hash(c.ple.ngram, 0);
-        row_bytes = c.ple.table.row_bytes * hash.heads();
+        const std::uint32_t heads = c.ple ? q4::NgramHash(c.ple->ngram, 0).heads() : 0;
+        row_bytes = c.ple ? std::size_t(c.ple->table.row_bytes) * heads : 0;
         buffer    = DeviceBuffer(4096 + row_bytes);
         auto* p   = static_cast<std::byte*>(buffer.p);
         batch.ids              = Tensor(p, DType::I32, {1});
@@ -694,8 +727,10 @@ struct SingleInputs {
         batch.rope_positions   = Tensor(p + 512, DType::I32, {1, 3});
         batch.block_start_rope = Tensor(p + 768, DType::I32, {3});
         batch.logit_columns    = Tensor(p + 1024, DType::I32, {1});
-        batch.ngram_rows       = Tensor(p + 4096, DType::U8,
-                                        {static_cast<std::int32_t>(c.ple.table.row_bytes), static_cast<std::int32_t>(hash.heads()), 1});
+        if (c.ple) {
+            batch.ngram_rows = Tensor(p + 4096, DType::U8,
+                                      {static_cast<std::int32_t>(c.ple->table.row_bytes), static_cast<std::int32_t>(heads), 1});
+        }
     }
 
     void stage(const q4::TextConfig& c, std::int32_t id, std::int32_t position, const std::vector<std::byte>& ngram) {
@@ -708,7 +743,7 @@ struct SingleInputs {
         words[192] = words[193] = words[194] = block;
         words[256] = 0;
         buffer.copy_from_host(words.data(), words.size() * 4);
-        buffer.copy_from_host(ngram.data(), row_bytes, 4096);
+        if (row_bytes > 0) { buffer.copy_from_host(ngram.data(), row_bytes, 4096); }
     }
 
     std::size_t row_bytes = 0;
@@ -762,10 +797,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
                 gib(model->storage_stats().device_capacity_bytes), gib(model->storage_stats().pinned_bytes));
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
-    const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-    q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env) : q4::default_ngram_volume(artifact_env),
-                           c.ple.table);
-    volume.set_keepalive(std::chrono::milliseconds(100), std::chrono::milliseconds(60000));
+    const auto volume = open_volume(c, artifact_env, true);
     const std::size_t vocab = c.vocab_size;
 
     std::vector<std::vector<std::int32_t>> prompts;
@@ -794,7 +826,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
         Harness harness(parameters, device, context, std::min(kPrefillChunk, n), staging_slots);
         Tensor one(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
         for (std::int32_t first = 0; first < n; first += kPrefillChunk) {
-            auto call = make_call(c, volume, tokens, first, std::min(kPrefillChunk, n - first), false);
+            auto call = make_call(c, volume.get(), tokens, first, std::min(kPrefillChunk, n - first), false);
             harness.forward->run(call.batch, one);
             device.synchronize();
         }
@@ -805,7 +837,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
         for (std::int32_t k = 0; k < steps; ++k) {
             tokens.push_back(ids.back());
             const auto ngram_start = std::chrono::steady_clock::now();
-            auto step = make_call(c, volume, tokens, n + k, 1, false);
+            auto step = make_call(c, volume.get(), tokens, n + k, 1, false);
             ngram_ms += seconds_since(ngram_start) * 1e3;
             ++ngram_reads;
             harness.forward->run(step.batch, one);
@@ -833,7 +865,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
         rows.forward->select_row(i);
         Tensor one(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
         for (std::int32_t first = 0; first < n; first += kPrefillChunk) {
-            auto call = make_call(c, volume, tokens, first, std::min(kPrefillChunk, n - first), false);
+            auto call = make_call(c, volume.get(), tokens, first, std::min(kPrefillChunk, n - first), false);
             rows.forward->run(call.batch, one);
             device.synchronize();
         }
@@ -851,7 +883,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
         auto tokens = prompts[static_cast<std::size_t>(i)];
         for (std::int32_t k = 0; k < steps; ++k) {
             tokens.push_back(reference[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)]);
-            ngram[static_cast<std::size_t>(i)].push_back(last_rows(c, volume, tokens));
+            ngram[static_cast<std::size_t>(i)].push_back(last_rows(c, volume.get(), tokens));
         }
     }
     const auto stage_round = [&](RowsInputs& inputs, std::int32_t k) {
@@ -879,7 +911,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
             rows.forward->run_rows(inputs.batch, out);
             device.synchronize();
             logits.copy_to_host(host.data(), vocab * B * 4);
-            if (B == P) { discovered.push_back(rows.routes(B)); }
+            if (B == P && c.moe) { discovered.push_back(rows.routes(B)); }
             for (std::int32_t b = 0; b < B; ++b) {
                 const float* row     = host.data() + vocab * b;
                 const auto& expected = reference_logits[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)];
@@ -902,9 +934,13 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
         std::printf("rows checks passed\n");
         return 0;
     }
+    if (!c.moe) {
+        std::printf("rows checks passed\nSKIP: --time needs routed experts (it places the routed ones in frames)\n");
+        return 0;
+    }
 
     // 3. Timing. Every expert the widest run routed, most used first, in device frames.
-    const std::size_t L = c.num_hidden_layers, K = c.moe.top_k, E = c.moe.experts;
+    const std::size_t L = c.num_hidden_layers, K = c.moe->top_k, E = c.moe->experts;
     std::vector<std::uint32_t> uses(L * E, 0);
     for (std::int32_t k = 0; k < time_rounds; ++k) {
         const auto& r = discovered[static_cast<std::size_t>(k)];
@@ -1103,7 +1139,7 @@ struct Verifier {
         ex::ForwardVerify v;
         v.gdn        = GdnReplayRecords(DeviceSpan{backing.p, records_bytes},
                                         plan_gdn_replay_records(builder, records_spec(W)));
-        v.ple_inputs = Tensor(ple_inputs, DType::BF16, {dim(c.residual_width()), W});
+        if (c.ple) { v.ple_inputs = Tensor(ple_inputs, DType::BF16, {dim(c.residual_width()), W}); }
         v.qsa_keys   = Tensor(qsa_keys, DType::BF16, {di, W, dim(c.attention_layers)});
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
             v.qsa_tails.emplace_back(tail_copies + tail_stride * l, DType::BF16,
@@ -1149,9 +1185,11 @@ struct Verifier {
         const Tensor count(reinterpret_cast<std::int32_t*>(commit_words) + W, DType::I32, {1});
         Tensor tail0 = h.views.qsa_tails[0];
         ops::qsa_commit_tails(view.qsa_keys, positions, count, tail0, static_cast<std::int64_t>(tail_stride), s);
-        Tensor ple_state = h.views.ple_conv;
-        ops::ple_conv_commit(view.ple_inputs.view({dim(c.residual_width()), W, 1}), count, ple_state,
-                             h.views.ple_slot, s);
+        if (c.ple) { // no PLE layer: no PLE history to commit
+            Tensor ple_state = h.views.ple_conv;
+            ops::ple_conv_commit(view.ple_inputs.view({dim(c.residual_width()), W, 1}), count, ple_state,
+                                 h.views.ple_slot, s);
+        }
     }
 
     const Harness& h;
@@ -1226,11 +1264,11 @@ int kld_mode(int argc, char** argv, const char* artifact_env) {
                 gib(model->storage_stats().device_capacity_bytes), gib(model->storage_stats().pinned_bytes));
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
-    const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-    q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env)
-                                                : q4::default_ngram_volume(artifact_env),
-                           c.ple.table);
-    volume.set_keepalive(std::chrono::milliseconds(100), std::chrono::milliseconds(60000));
+    const auto volume = open_volume(c, artifact_env, true);
+    if (hc_int8 && c.hidden_size != 2560) {
+        std::printf("SKIP: --hc-int8: the int8 mixer is built for hidden 2560 only\n");
+        return 77;
+    }
     // --hc-int8: the mixers' int8 copies, made once from the BF16 weights for every chunk's forward.
     std::unique_ptr<ex::HcInt8Copies> hc_int8_copies;
     ex::ForwardOptions options;
@@ -1271,14 +1309,14 @@ int kld_mode(int argc, char** argv, const char* artifact_env) {
         std::optional<Verifier> verifier;
         if (window > 1) { verifier.emplace(harness, window); }
         {
-            auto prompt = make_call(c, volume, tokens, 0, first - 1, false);
+            auto prompt = make_call(c, volume.get(), tokens, 0, first - 1, false);
             Tensor last(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
             harness.forward->run(prompt.batch, last);
             device.synchronize();
         }
         for (std::int32_t b = first; b < n_ctx; b += window) {
             const std::int32_t W = std::min(window, n_ctx - b);
-            auto call            = make_call(c, volume, tokens, b - 1, W, W > 1);
+            auto call            = make_call(c, volume.get(), tokens, b - 1, W, W > 1);
             Tensor out(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), W});
             if (W == 1) {
                 harness.forward->run(call.batch, out);
@@ -1363,18 +1401,19 @@ int hc_int8_prefill_mode(int argc, char** argv, const char* artifact_env) {
     device.synchronize();
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
-    const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-    q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env)
-                                                : q4::default_ngram_volume(artifact_env),
-                           c.ple.table);
+    const auto volume = open_volume(c, artifact_env, false);
+    if (c.hidden_size != 2560) {
+        std::printf("SKIP: --hc-int8-prefill: the int8 mixer is built for hidden 2560 only\n");
+        return 77;
+    }
     auto mixers = ex::HcInt8Copies::mixers(parameters.layers, parameters.final_mixer,
                                            parameters.mtp ? &*parameters.mtp : nullptr);
     const std::uint64_t bytes = ex::HcInt8Copies::bytes(mixers);
     const ex::HcInt8Copies copies(std::move(mixers), bytes, device.stream);
     const std::size_t vocab    = c.vocab_size;
     const std::int32_t context = std::max<std::int32_t>(256, (n + 63) / 64 * 64);
-    const Call prompt          = make_call(c, volume, tokens, 0, head, false);
-    const Call step            = make_call(c, volume, tokens, head, 1, false);
+    const Call prompt          = make_call(c, volume.get(), tokens, 0, head, false);
+    const Call step            = make_call(c, volume.get(), tokens, head, 1, false);
     DeviceBuffer logits(vocab * sizeof(float));
     std::printf("prompt %d tokens as one call, then one decode call; staging slots %d\n", head, staging_slots);
     const auto run = [&](bool on) {
@@ -1448,18 +1487,19 @@ int shared_expert_mode(int argc, char** argv, const char* artifact_env) {
     device.synchronize();
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
-    const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-    q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env)
-                                                : q4::default_ngram_volume(artifact_env),
-                           c.ple.table);
+    const auto volume = open_volume(c, artifact_env, false);
+    if (!c.moe) {
+        std::printf("SKIP: --shared-expert-stream needs routed experts (this model is dense)\n");
+        return 77;
+    }
     const std::size_t vocab    = c.vocab_size;
     const std::int32_t context = std::max<std::int32_t>(256, (n + 63) / 64 * 64);
     const std::int32_t head    = n - decode;
     // Every run reads the same device inputs: the prompt as one call (wider than 8 columns, the side
     // stream's Linears take their Q8_1 scratch from the carve), then one call per decode token.
-    const Call prompt = make_call(c, volume, tokens, 0, head, false);
+    const Call prompt = make_call(c, volume.get(), tokens, 0, head, false);
     std::vector<Call> steps;
-    for (std::int32_t p = head; p < n; ++p) { steps.push_back(make_call(c, volume, tokens, p, 1, false)); }
+    for (std::int32_t p = head; p < n; ++p) { steps.push_back(make_call(c, volume.get(), tokens, p, 1, false)); }
     DeviceBuffer logits(vocab * sizeof(float));
     Tensor out(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
     std::printf("prompt %d tokens as one call, then %d decode calls; staging slots %d\n", head, decode, staging_slots);
@@ -1552,18 +1592,27 @@ int identity_mode(int argc, char** argv, const char* artifact_env, const std::st
     device.synchronize();
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
-    const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-    q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env)
-                                                : q4::default_ngram_volume(artifact_env),
-                           c.ple.table);
+    const auto volume = open_volume(c, artifact_env, false);
+    // The MoE options act on routed experts; the register gate/up variant and the int8 / fused-read mixers are
+    // built for Qwen3.8-Flash-Next's [E, 2560, 640] experts and hidden 2560 only.
+    const bool flash_next_shape = c.hidden_size == 2560 && c.moe && c.moe->intermediate == 640;
+    if (flag != "--gdn-head-map" && !c.moe) {
+        std::printf("SKIP: %s needs routed experts (this model is dense)\n", flag.c_str());
+        return 77;
+    }
+    if ((flag == "--moe-gate-up-registers" || flag.rfind("--hc-fused-read", 0) == 0) && !flash_next_shape) {
+        std::printf("SKIP: %s is built for Qwen3.8-Flash-Next's geometry (hidden 2560, experts [E, 2560, 640]) only\n",
+                    flag.c_str());
+        return 77;
+    }
     const std::size_t vocab    = c.vocab_size;
     const std::int32_t context = std::max<std::int32_t>(256, (n + 63) / 64 * 64);
     // Every run reads the same device inputs: the prompt, the verification window (every column's
     // logits), then one call per decode token.
-    const Call prompt = make_call(c, volume, tokens, 0, head, false);
-    Call verify       = make_call(c, volume, tokens, head, window, true);
+    const Call prompt = make_call(c, volume.get(), tokens, 0, head, false);
+    Call verify       = make_call(c, volume.get(), tokens, head, window, true);
     std::vector<Call> steps;
-    for (std::int32_t p = head + window; p < n; ++p) { steps.push_back(make_call(c, volume, tokens, p, 1, false)); }
+    for (std::int32_t p = head + window; p < n; ++p) { steps.push_back(make_call(c, volume.get(), tokens, p, 1, false)); }
     DeviceBuffer logits(vocab * static_cast<std::size_t>(window) * sizeof(float));
     std::printf("prompt %d tokens as one call, a %d-column verification committed by the fold, %d decode calls; "
                 "staging slots %d\n",
@@ -1728,12 +1777,7 @@ int main(int argc, char** argv) {
         print_memory("materialized");
         const ex::Parameters parameters(*model);
         const auto& c         = model->config();
-        const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-        q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env)
-                                                    : q4::default_ngram_volume(artifact_env),
-                               c.ple.table);
-        // Strata's keep-alive defaults: a read after 100 ms of idleness, for a minute after a request.
-        volume.set_keepalive(std::chrono::milliseconds(100), std::chrono::milliseconds(60000));
+        const auto volume = open_volume(c, artifact_env, true);
         const std::size_t vocab = c.vocab_size;
         const auto H            = static_cast<std::int32_t>(c.hidden_size);
         const auto blocks       = static_cast<std::size_t>(c.num_hidden_layers);
@@ -1751,11 +1795,11 @@ int main(int argc, char** argv) {
                 out.write(reinterpret_cast<const char*>(header), sizeof(header));
                 double nll = 0.0;
                 std::int32_t scored = 0, same_top1 = 0;
-                const auto volume_before = volume.counters();
+                const auto volume_before = volume ? volume->counters() : q4::NgramVolume::Counters{};
                 t0 = std::chrono::steady_clock::now();
                 for (std::int32_t first = 0; first < n; first += chunk) {
                     const std::int32_t width = std::min(chunk, n - first);
-                    auto call                = make_call(c, volume, tokens, first, width, true);
+                    auto call                = make_call(c, volume.get(), tokens, first, width, true);
                     Tensor chunk_logits(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), width});
                     harness.forward->run(call.batch, chunk_logits);
                     device.synchronize();
@@ -1775,7 +1819,7 @@ int main(int argc, char** argv) {
                 }
                 if (!out) { throw std::runtime_error("cannot write " + job.dump_path); }
                 const double seconds = seconds_since(t0);
-                const auto volume_after = volume.counters();
+                const auto volume_after = volume ? volume->counters() : q4::NgramVolume::Counters{};
                 std::printf("%s: scored %d positions in %.1f s (%.1f tok/s in chunks of %d): mean NLL %.5f nats, "
                             "perplexity %.4f, top-1 = next %.1f%%; n-gram rows %llu, cache hits %llu, block reads %llu "
                             "in %.2f s\n",
@@ -1800,10 +1844,12 @@ int main(int argc, char** argv) {
         {
             // 1. Every token as one chunk: logits of the last position and the taps.
             Harness harness(parameters, device, context, n, staging_slots);
-            auto full = make_call(c, volume, tokens, 0, n, false);
+            auto full = make_call(c, volume.get(), tokens, 0, n, false);
             Tensor full_logits(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
             const auto W = static_cast<std::int32_t>(c.residual_width());
-            const auto K = static_cast<std::int32_t>(c.moe.top_k);
+            // A dense model routes nothing: no route taps (--routes writes an empty file).
+            const auto K = c.moe ? static_cast<std::int32_t>(c.moe->top_k) : 0;
+            if (!c.moe && !job.routes_path.empty()) { std::printf("SKIP: --routes needs routed experts; writing none\n"); }
             const std::size_t residual_bytes = static_cast<std::size_t>(W) * n * 2;
             const std::size_t route_bytes    = static_cast<std::size_t>(K) * n * 4;
             const std::size_t io_bytes       = static_cast<std::size_t>(H) * n * 2;
@@ -1815,15 +1861,18 @@ int main(int argc, char** argv) {
             if (tapped) {
                 for (std::size_t b = 0; b < blocks; ++b) {
                     residual_taps.emplace_back(base + b * residual_bytes, DType::BF16, std::initializer_list<std::int32_t>{W, n});
-                    route_taps.emplace_back(base + blocks * residual_bytes + b * route_bytes, DType::I32,
-                                            std::initializer_list<std::int32_t>{K, n});
+                    if (K > 0) {
+                        route_taps.emplace_back(base + blocks * residual_bytes + b * route_bytes, DType::I32,
+                                                std::initializer_list<std::int32_t>{K, n});
+                    }
                     for (std::size_t kind = 0; kind < 4; ++kind) {
                         io_taps[kind].emplace_back(base + io_offset + (b * 4 + kind) * io_bytes, DType::BF16,
                                                    std::initializer_list<std::int32_t>{H, n});
                     }
                 }
             }
-            ex::ForwardTap tap{&residual_taps, &route_taps, &io_taps[0], &io_taps[1], &io_taps[2], &io_taps[3]};
+            ex::ForwardTap tap{&residual_taps, K > 0 ? &route_taps : nullptr, &io_taps[0], &io_taps[1], &io_taps[2],
+                               &io_taps[3]};
             t0 = std::chrono::steady_clock::now();
             harness.forward->run(full.batch, full_logits, tapped ? &tap : nullptr);
             device.synchronize();
@@ -1853,13 +1902,13 @@ int main(int argc, char** argv) {
         // 2. All but the last N tokens, then one decode call per token (timed).
         Harness harness(parameters, device, context, std::max<std::int32_t>(n - job.decode, 1), staging_slots);
         const std::int32_t head = n - job.decode;
-        auto prompt             = make_call(c, volume, tokens, 0, head, false);
+        auto prompt             = make_call(c, volume.get(), tokens, 0, head, false);
         Tensor step_logits(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
         harness.forward->run(prompt.batch, step_logits);
         device.synchronize();
         std::vector<double> step_ms;
         for (std::int32_t p = head; p < n; ++p) {
-            auto step = make_call(c, volume, tokens, p, 1, false);
+            auto step = make_call(c, volume.get(), tokens, p, 1, false);
             t0        = std::chrono::steady_clock::now();
             harness.forward->run(step.batch, step_logits);
             device.synchronize();

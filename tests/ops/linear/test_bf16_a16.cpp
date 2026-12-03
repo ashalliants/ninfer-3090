@@ -12,6 +12,7 @@
 #include <array>
 #include <initializer_list>
 #include <limits>
+#include <random>
 #include <set>
 #include <cmath>
 #include <cstdint>
@@ -326,6 +327,7 @@ struct Geometry {
     int n, k;
     std::initializer_list<int> boundaries;
     ColumnDomain domain = ColumnDomain::Text;
+    bool generic        = false; // served by the untuned generic route (shapes/generic.cu)
 };
 
 constexpr std::array kNewGeometries{
@@ -347,6 +349,22 @@ constexpr std::array kNewGeometries{
     Geometry{1152, 4304, {16, 32, 40, 64, 116, 128, 256, 512, 1024, 2048}, ColumnDomain::RawPatch},
     Geometry{4608, 4608, {1, 2, 3, 4, 16, 32, 64, 96, 128, 256, 512}, ColumnDomain::Merger},
     Geometry{2560, 4608, {1, 2, 8, 24, 64, 96, 128, 256, 512}, ColumnDomain::Merger},
+    // The untuned generic route (shapes/generic.cu): Qwen4 hyper-connection and gating shapes with a
+    // K tail (640, 256), rows that are not a multiple of 4, and every token tier.
+    Geometry{24, 640, {1, 2, 8, 9, 12, 48, 49, 128, 129, 512}, ColumnDomain::Text, true},
+    Geometry{640, 20480, {1, 8, 12, 48, 128, 512}, ColumnDomain::Text, true},
+    Geometry{24, 256, {1, 8, 12, 48, 128, 512}, ColumnDomain::Text, true},
+    Geometry{48, 5120, {1, 8, 12, 48, 128, 512}, ColumnDomain::Text, true},
+    Geometry{6, 2048, {1, 8, 12, 48, 128, 512}, ColumnDomain::Text, true},
+    Geometry{7, 640, {1, 2, 8, 9, 48, 128}, ColumnDomain::Text, true}, // odd rows: the sliced-K tier at every T
+    // The shapes the Qwen4 instances run: hyper-connection down+inject [rank + S, S H] and up [S H, rank],
+    // the GDN gates [2 V, H] (27B: rank 640, H 5120, V 48; 35B-A3B: rank 256, H 2048, V 32).
+    Geometry{644, 20480, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    Geometry{20480, 640, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    Geometry{96, 5120, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    Geometry{260, 8192, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    Geometry{8192, 256, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    Geometry{64, 2048, {1, 8, 12, 48}, ColumnDomain::Text, true},
 };
 
 ninfer::test::quantized_weight::PackedWeight cancellation_weight(int n, int k, std::uint32_t seed) {
@@ -490,6 +508,48 @@ int run_new_bf16_geometry(const Geometry& shape) {
     return failures;
 }
 
+// MTP verification needs a T-column call's column t to equal the one-column call on x[:, t], bit for
+// bit, for every T up to 8 (the decode tiers). Checked on the generic route's shapes.
+int run_column_identity(int n, int k) {
+    constexpr int kMaxColumns = 8;
+    // Full-mantissa random weights: the patterned ones (multiples of 1/1024) make every FP32 sum exact,
+    // which hides a change of summation order.
+    auto host = make_patterned(n, k, 977U);
+    std::mt19937 rng(977U);
+    std::uniform_real_distribution<float> unit(-1.0F, 1.0F);
+    for (auto& value : host.bits) value = f32_to_bf16(unit(rng));
+    DeviceWeight weight(std::move(host));
+    const auto bits = make_activation_bits(k, kMaxColumns);
+    DeviceBuffer input = to_device(bits);
+    DeviceContext context;
+    DeviceArena scratch(1 << 20);
+    const auto run = [&](int first, int tokens) {
+        GuardedDeviceBuffer output(static_cast<std::size_t>(n) * tokens * 2);
+        Tensor x(static_cast<std::uint16_t*>(input.p) + static_cast<std::size_t>(first) * k, DType::BF16,
+                 {k, tokens});
+        Tensor out(output.data(), DType::BF16, {n, tokens});
+        ops::linear(x, weight.view(), out, ops::LinearPolicy::A16Only, scratch, context.stream);
+        cuda_synchronize(context.stream);
+        std::vector<std::uint16_t> host(static_cast<std::size_t>(n) * tokens);
+        CUDA_CHECK(cudaMemcpy(host.data(), output.data(), host.size() * 2, cudaMemcpyDeviceToHost));
+        return host;
+    };
+    std::vector<std::vector<std::uint16_t>> single;
+    for (int t = 0; t < kMaxColumns; ++t) single.push_back(run(t, 1));
+    int failures = 0;
+    for (int tokens = 2; tokens <= kMaxColumns; ++tokens) {
+        const auto wide = run(0, tokens);
+        for (int t = 0; t < tokens; ++t) {
+            if (!std::equal(single[t].begin(), single[t].end(), wide.begin() + static_cast<std::size_t>(t) * n)) {
+                std::cerr << "BF16 [" << n << "," << k << "] T=" << tokens << ": column " << t
+                          << " differs from the one-column call\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int run_new_bf16(int selected_n = 0, int selected_k = 0) {
     int failures = 0;
     bool found   = selected_n == 0;
@@ -497,6 +557,7 @@ int run_new_bf16(int selected_n = 0, int selected_k = 0) {
         if (selected_n && (shape.n != selected_n || shape.k != selected_k)) continue;
         found = true;
         failures += run_new_bf16_geometry(shape);
+        if (shape.generic) failures += run_column_identity(shape.n, shape.k);
     }
     if (!found) throw std::invalid_argument("BF16 test: unknown geometry");
     return failures;

@@ -60,7 +60,8 @@ q::TextConfig model() {
     text.gdn.value_head_dim = kHeadDim;
     text.attention.heads    = 3;
     text.attention.head_dim = 4; // query width 12
-    text.moe.shared_intermediate = kShared;
+    text.moe.emplace();
+    text.moe->shared_intermediate = kShared;
     return text;
 }
 
@@ -177,7 +178,7 @@ int main() {
         failures += check(loaded.parameter_count == 2 * (kValueWidth + kQueryWidth + 2 * kShared) + 4 * 2 * kHidden,
                           "parameter count");
         failures += check(loaded.layers.size() == 2 && loaded.layers[0].mixer_output && loaded.layers[1].mixer_output &&
-                              loaded.layers[0].shared_down && loaded.layers[1].shared_down,
+                              loaded.layers[0].ffn_down && loaded.layers[1].ffn_down,
                           "modules land in their layers");
         const auto& gdn = *loaded.layers[0].mixer_output;
         failures += check(gdn.in == static_cast<std::int32_t>(kValueWidth) && gdn.out == static_cast<std::int32_t>(kHidden),
@@ -200,7 +201,7 @@ int main() {
         for (std::size_t i = 0; i < b.size(); ++i) { scaled = scaled && loaded.layers[1].mixer_output->b[i] == 2.0f * b[i]; }
         failures += check(scaled, "B carries the scale");
         const std::vector<float>& a = source.tensors.at(name(1, "mlp.shared_expert.down_proj", "A")).values;
-        failures += check(loaded.layers[1].shared_down->a == a, "an A outside the GDN keeps its column order");
+        failures += check(loaded.layers[1].ffn_down->a == a, "an A outside the GDN keeps its column order");
 
         failures += check(loaded.digest != 0 && load(source).digest == loaded.digest, "digest nonzero and deterministic");
         Adapter changed = source;

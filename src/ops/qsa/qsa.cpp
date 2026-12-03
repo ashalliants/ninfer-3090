@@ -71,9 +71,8 @@ void require_pooled(const Tensor& pooled, const Tensor& block_table) {
 }
 
 void require_heads(AttentionHeadGeometry heads) {
-    require(heads.head_dim == kQsaHeadDim && heads.query_heads == kQsaQueryHeads &&
-                heads.kv_heads == kQsaKvHeads,
-            "unregistered attention geometry (registered: D256, Hq 24, Hkv 2)");
+    require(heads.head_dim == kQsaHeadDim && qsa_heads_registered(heads.query_heads, heads.kv_heads),
+            "unregistered attention geometry (registered: D256 with (Hq, Hkv) (24, 2), (24, 4) or (16, 2))");
 }
 
 void require_execution(DeviceExecutionView execution) {
@@ -207,8 +206,8 @@ std::size_t qsa_attention_workspace_capacity_bytes(AttentionHeadGeometry heads,
     require_execution(execution);
     std::size_t bytes = 0;
     for (std::int32_t tokens = min_tokens; tokens <= max_tokens; ++tokens) {
-        const QsaAttentionPlan plan = qsa_attention_plan(tokens, execution.multiprocessor_count);
-        bytes = std::max(bytes, align256(qsa_attention_partial_bytes(tokens, plan)));
+        const QsaAttentionPlan plan = qsa_attention_plan(tokens, heads.kv_heads, execution.multiprocessor_count);
+        bytes = std::max(bytes, align256(qsa_attention_partial_bytes(tokens, heads.query_heads, plan)));
         // Every wider extent runs the unsplit wide route, which needs no scratch.
         if (plan.splits == 1) { break; }
     }
@@ -223,13 +222,14 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
     require_geometry(geometry);
     require_execution(execution);
     require(std::isfinite(scale) && scale > 0.0F, "scale must be positive and finite");
-    require(contiguous(q, DType::BF16) && q.ne[0] == kQsaHeadDim && q.ne[1] == kQsaQueryHeads &&
-                q.ne[2] >= 1 && q.ne[3] == 1,
-            "q must be contiguous BF16 [256, 24, T]");
+    const std::int32_t hq = heads.query_heads, hkv = heads.kv_heads;
+    require(contiguous(q, DType::BF16) && q.ne[0] == kQsaHeadDim && q.ne[1] == hq && q.ne[2] >= 1 &&
+                q.ne[3] == 1,
+            "q must be contiguous BF16 [256, Hq, T]");
     const std::int32_t tokens = q.ne[2];
-    require(contiguous(out, DType::BF16) && out.ne[0] == kQsaHeadDim &&
-                out.ne[1] == kQsaQueryHeads && out.ne[2] == tokens && out.ne[3] == 1,
-            "out must be contiguous BF16 [256, 24, T]");
+    require(contiguous(out, DType::BF16) && out.ne[0] == kQsaHeadDim && out.ne[1] == hq &&
+                out.ne[2] == tokens && out.ne[3] == 1,
+            "out must be contiguous BF16 [256, Hq, T]");
     require_positions(positions, tokens);
     require(contiguous(selected, DType::I32) && selected.ne[0] == kQsaTopBlocks &&
                 selected.ne[1] == tokens && selected.ne[2] == 1 && selected.ne[3] == 1,
@@ -237,11 +237,11 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
     require(contiguous(counts, DType::I32) && counts.numel() == tokens,
             "counts must be contiguous I32 [T]");
     require(cache.storage == KvCacheStorage::Int8Group64 && cache.head_dim == kQsaHeadDim &&
-                cache.num_kv_heads == kQsaKvHeads,
-            "cache must be the Int8Group64 D256 Hkv2 profile");
-    const auto plane = [](const Tensor& t, DType dtype, std::int32_t leading) {
-        return contiguous(t, dtype) && t.ne[0] == leading && t.ne[1] == kPagedKVPageSize &&
-               t.ne[2] == kQsaKvHeads && t.ne[3] >= 1;
+                cache.num_kv_heads == hkv,
+            "cache must be the Int8Group64 D256 profile with the call's Hkv");
+    const auto plane = [hkv](const Tensor& t, DType dtype, std::int32_t leading) {
+        return contiguous(t, dtype) && t.ne[0] == leading && t.ne[1] == kPagedKVPageSize && t.ne[2] == hkv &&
+               t.ne[3] >= 1;
     };
     require(plane(cache.k_pages, DType::I8, kQsaHeadDim) &&
                 plane(cache.v_pages, DType::I8, kQsaHeadDim) &&
@@ -250,11 +250,11 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
                 cache.v_pages.ne[3] == cache.k_pages.ne[3] &&
                 cache.k_scale_pages.ne[3] == cache.k_pages.ne[3] &&
                 cache.v_scale_pages.ne[3] == cache.k_pages.ne[3],
-            "cache planes must be I8 [256, 64, 2, pages] with FP16 [4, 64, 2, pages] scales");
+            "cache planes must be I8 [256, 64, Hkv, pages] with FP16 [4, 64, Hkv, pages] scales");
     require(contiguous(cache.block_table, DType::I32) && cache.block_table.numel() >= 1,
             "cache block_table must be contiguous I32 [pages]");
 
-    const QsaAttentionPlan plan = qsa_attention_plan(tokens, execution.multiprocessor_count);
+    const QsaAttentionPlan plan = qsa_attention_plan(tokens, hkv, execution.multiprocessor_count);
     if (plan.splits == 1) {
         if (sm70_tensor_cores_enabled()) {
             qsa_attention_wide_hmma_launch(q, positions, selected, counts, scale, cache, out,
@@ -267,7 +267,7 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
     }
     auto scope     = workspace.scope();
     float* partial = static_cast<float*>(
-        workspace.alloc_bytes(align256(qsa_attention_partial_bytes(tokens, plan))).data);
+        workspace.alloc_bytes(align256(qsa_attention_partial_bytes(tokens, hq, plan))).data);
     qsa_attention_split_launch(q, positions, selected, counts, scale, cache, plan, partial, out,
                                execution.stream);
 }

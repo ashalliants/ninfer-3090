@@ -60,6 +60,12 @@ struct MoeWeights {
     WeightId experts; // ggml_expert_record_v1 bank, pinned host memory
 };
 
+// The dense instances' SwiGLU: down(SiLU(gate x) * up x). GGML projections in the text model, BF16
+// in the MTP drafter.
+struct DenseFfnWeights {
+    WeightId gate, up, down;
+};
+
 // key_projection and value_projection share a parent; the norms are stored FP32 multipliers and
 // the convolution FP32 [C, K] (the GGUF's F16 taps widened exactly).
 struct PleWeights {
@@ -67,10 +73,12 @@ struct PleWeights {
     WeightId key_norm, query_norm, conv_norm, convolution;
 };
 
+// Exactly one of moe and dense is set, the config's feed-forward kind (TextConfig::moe / dense).
 struct BlockWeights {
     HyperConnectionWeights attn_hc, mlp_hc;
     std::variant<AttentionWeights, GdnWeights> mixer;
-    MoeWeights moe;
+    std::optional<MoeWeights> moe;
+    std::optional<DenseFfnWeights> dense;
     std::optional<PleWeights> ple;
 };
 
@@ -81,8 +89,9 @@ struct TextWeights {
     std::vector<BlockWeights> layers;
 };
 
-// The MTP drafter (component mtp, from Strata's mtp-q2_0.gguf): one QSA block plus a routed MoE of
-// device-resident Q2_0 experts over the text model's token embedding and LM head. Projections are
+// The MTP drafter (component mtp, from Strata's mtp-q2_0.gguf): one QSA block plus the text model's
+// feed-forward kind (a routed MoE of device-resident Q2_0 experts, or a BF16 dense SwiGLU) over the
+// text model's token embedding and LM head. Projections are
 // BF16; embedding_norm and hidden_norm are BF16 gamma (unit offset); the mixer norms are FP32
 // multipliers. The attention's indexer projections are BF16 rows, as the text blocks'.
 struct MtpWeights {
@@ -90,7 +99,8 @@ struct MtpWeights {
     WeightId embedding_projection, hidden_projection;
     HyperConnectionWeights attn_hc, mlp_hc, final_mixer;
     AttentionWeights attention;
-    MoeWeights moe; // experts: a ggml_rec_q2_0_q2_0 bank in device memory
+    std::optional<MoeWeights> moe; // experts: a ggml_rec_q2_0_q2_0 bank in device memory
+    std::optional<DenseFfnWeights> dense;
 };
 
 // The vision tower (component vision, from the model's mmproj GGUF): Qwen3.5's encoder with its

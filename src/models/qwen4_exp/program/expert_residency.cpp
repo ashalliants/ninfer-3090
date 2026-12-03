@@ -47,9 +47,10 @@ std::atomic<std::uint64_t> g_process_refilled_promotions{0};
 } // namespace
 
 std::uint64_t ExpertResidency::table_bytes(const TextConfig& config, std::int32_t max_columns, bool partial) noexcept {
-    const std::uint64_t keys = static_cast<std::uint64_t>(config.num_hidden_layers) * config.moe.experts;
+    if (!config.moe) { return 0; } // a dense model has no routed experts and no residency
+    const std::uint64_t keys = static_cast<std::uint64_t>(config.num_hidden_layers) * config.moe->experts;
     const std::uint64_t route =
-        static_cast<std::uint64_t>(config.moe.top_k) * static_cast<std::uint64_t>(max_columns) * config.num_hidden_layers;
+        static_cast<std::uint64_t>(config.moe->top_k) * static_cast<std::uint64_t>(max_columns) * config.num_hidden_layers;
     return (keys + route) * sizeof(std::int32_t) + (partial ? keys * sizeof(void*) : 0);
 }
 
@@ -62,16 +63,17 @@ std::uint64_t ExpertResidency::process_written_back_promotions() noexcept {
 }
 
 std::uint32_t ExpertResidency::max_frames(const TextConfig& config) noexcept {
-    return config.num_hidden_layers * config.moe.experts - 1;
+    return config.moe ? config.num_hidden_layers * config.moe->experts - 1 : 0;
 }
 
 ExpertResidency::ExpertResidency(const TextConfig& config, std::vector<const std::uint8_t*> banks,
                                  std::vector<std::uint64_t> strides, std::int32_t max_columns, int device,
                                  std::optional<PartialSetup> partial)
     : c_(config), banks_(std::move(banks)), strides_(std::move(strides)) {
-    experts_ = config.moe.experts;
+    if (!config.moe) { throw std::invalid_argument("expert residency: the model has no routed experts"); }
+    experts_ = config.moe->experts;
     layers_  = config.num_hidden_layers;
-    top_k_   = config.moe.top_k;
+    top_k_   = config.moe->top_k;
     if (banks_.size() != layers_ || strides_.size() != layers_) {
         throw std::invalid_argument("expert residency: one bank and stride per layer");
     }

@@ -47,6 +47,9 @@ namespace {
 
 std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 
+// Layers with routed experts: every layer of a routed model, none of a dense one.
+std::size_t routed_layers(const TextConfig& c) { return c.moe ? c.num_hidden_layers : 0; }
+
 // ForwardOptions::moe_gate_up_registers as the routed experts' gate/up kernel.
 ops::GateUpVariant gate_up_variant(bool registers) {
     return registers ? ops::GateUpVariant::Registers : ops::GateUpVariant::Staged;
@@ -66,13 +69,14 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceA
 }
 
 // Two projections of one input: one linear_pair launch for decode-width calls over GGML weights
-// (the same outputs as two linears, bit for bit) when both policies admit A8 (the only GGML profile;
+// (the same outputs as two linears, bit for bit) when the pair's shape and formats are registered
+// (Qwen3.8-Flash-Next's; the Qwen4 shapes take two linears) and both policies admit A8 (the only GGML profile;
 // linear() rejects A16Only for them, so the pair must not bypass that), else two linears. Under
 // ForwardOptions::ggml_decode_mma always two linears: linear_pair is the dp4a route's.
 void project_pair(const Tensor& x, const LinearParameters& a, const LinearParameters& b, Tensor& out_a, Tensor& out_b,
                   WorkspaceArena& work, cudaStream_t s, bool ggml_decode_mma) {
-    if (!ggml_decode_mma && x.ne[1] <= 8 && a.weight.layout == QuantLayout::GgmlBlocks &&
-        b.weight.layout == QuantLayout::GgmlBlocks && ops::allows_a8(a.policy) && ops::allows_a8(b.policy)) {
+    if (!ggml_decode_mma && x.ne[1] <= 8 && ops::linear_pair_ggml_supported(a.weight, b.weight) &&
+        ops::allows_a8(a.policy) && ops::allows_a8(b.policy)) {
         ops::linear_pair(x, a.weight, b.weight, out_a, out_b, s);
         return;
     }
@@ -87,24 +91,31 @@ struct SharedLora {
     WorkspaceArena* workspace                = nullptr;
 };
 
-// A MoE block's shared expert: gate/up, SiLU-mul, down on `s`. Its tensors come from `tensors`, its
-// Linears' scratch from `scratch` (the same arena, or the side stream's carve of it).
-// `lora` (null: none) adapts its down projection: the selected sequences' LoRA (ForwardOptions::lora).
-Tensor shared_expert(const MoeParameters& p, const Tensor& x, std::int32_t I, std::int32_t H, WorkspaceArena& tensors,
-                     WorkspaceArena& scratch, cudaStream_t s, bool ggml_decode_mma, const SharedLora* lora = nullptr) {
+// A SwiGLU (a MoE block's shared expert, or a dense block's feed-forward): gate/up, SiLU-mul, down on
+// `s`. Its tensors come from `tensors`, its Linears' scratch from `scratch` (the same arena, or the
+// side stream's carve of it). `lora` (null: none) adapts its down projection: the selected
+// sequences' LoRA (ForwardOptions::lora).
+Tensor swiglu(const LinearParameters& gate, const LinearParameters& up, const LinearParameters& down, const Tensor& x,
+              std::int32_t I, std::int32_t H, WorkspaceArena& tensors, WorkspaceArena& scratch, cudaStream_t s,
+              bool ggml_decode_mma, const SharedLora* lora = nullptr) {
     const std::int32_t T = x.ne[1];
     Tensor g = tensors.alloc(DType::BF16, {I, T});
     Tensor u = tensors.alloc(DType::BF16, {I, T});
-    project_pair(x, p.shared_gate, p.shared_up, g, u, scratch, s, ggml_decode_mma);
+    project_pair(x, gate, up, g, u, scratch, s, ggml_decode_mma);
     Tensor product = tensors.alloc(DType::BF16, {I, T});
     ops::silu_mul(g, u, product, s);
-    Tensor shared = tensors.alloc(DType::BF16, {H, T});
-    project(product, p.shared_down, shared, scratch, s, ggml_decode_mma);
+    Tensor out = tensors.alloc(DType::BF16, {H, T});
+    project(product, down, out, scratch, s, ggml_decode_mma);
     if (lora != nullptr) {
         auto scope = lora->workspace->scope();
-        apply_lora(*lora->site, product, shared, *lora->call, *lora->workspace, s);
+        apply_lora(*lora->site, product, out, *lora->call, *lora->workspace, s);
     }
-    return shared;
+    return out;
+}
+
+Tensor shared_expert(const MoeParameters& p, const Tensor& x, std::int32_t I, std::int32_t H, WorkspaceArena& tensors,
+                     WorkspaceArena& scratch, cudaStream_t s, bool ggml_decode_mma, const SharedLora* lora = nullptr) {
+    return swiglu(p.shared_gate, p.shared_up, p.shared_down, x, I, H, tensors, scratch, s, ggml_decode_mma, lora);
 }
 
 void copy_tap(std::vector<Tensor>* targets, std::uint32_t layer, const Tensor& source, cudaStream_t s) {
@@ -221,8 +232,12 @@ void require_ggml_decode_mma(const Parameters& parameters, bool on) {
             const auto& gdn = std::get<GdnParameters>(block.mixer);
             for (const auto* p : {&gdn.qkv, &gdn.z, &gdn.control, &gdn.output}) { require(*p, "GDN"); }
         }
-        for (const auto* p : {&block.moe.shared_gate, &block.moe.shared_up, &block.moe.shared_down}) {
-            require(*p, "shared expert");
+        if (block.moe) {
+            for (const auto* p : {&block.moe->shared_gate, &block.moe->shared_up, &block.moe->shared_down}) {
+                require(*p, "shared expert");
+            }
+        } else {
+            for (const auto* p : {&block.dense->gate, &block.dense->up, &block.dense->down}) { require(*p, "FFN"); }
         }
         if (block.ple) { require(block.ple->projection, "PLE"); }
     }
@@ -314,18 +329,18 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     require_steering(parameters_, steering_);
     lora_work_ = require_lora(parameters_, lora_, options.lora_workspace);
     if (state_.gdn_conv.size() != config_.gdn_layers || state_.gdn_recurrent.size() != config_.gdn_layers ||
-        state_.ple_slot.dtype != DType::I32 || state_.ple_slot.numel() != 1 ||
+        (config_.ple && (state_.ple_slot.dtype != DType::I32 || state_.ple_slot.numel() != 1)) ||
         state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
-        kv_.pooled.size() != config_.attention_layers || experts_.frames.size() != config_.num_hidden_layers) {
+        kv_.pooled.size() != config_.attention_layers || experts_.frames.size() != routed_layers(config_)) {
         throw std::invalid_argument("Qwen4Exp forward: state, KV or expert residency is incomplete");
     }
-    require_cpu_channels(experts_, config_.num_hidden_layers);
+    require_cpu_channels(experts_, routed_layers(config_));
     if (mtp_.has_value() != parameters_.mtp.has_value()) {
         throw std::invalid_argument("Qwen4Exp forward: the MTP drafter's parameters and state go together");
     }
-    if (mtp_) {
+    if (mtp_ && config_.moe) {
         // Every drafter expert is resident: expert e's record is frame e of its device bank.
-        const auto E = static_cast<std::int32_t>(config_.moe.experts);
+        const auto E = static_cast<std::int32_t>(config_.moe->experts);
         std::vector<std::int32_t> identity(static_cast<std::size_t>(E));
         for (std::int32_t e = 0; e < E; ++e) { identity[static_cast<std::size_t>(e)] = e; }
         mtp_frames_backing_ = DeviceBuffer(identity.size() * sizeof(std::int32_t));
@@ -369,8 +384,8 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
                  state.qsa_tails.size() == c.attention_layers && kv.layers.size() == c.attention_layers &&
                  kv.pooled.size() == c.attention_layers && kv.block_tables.dtype == DType::I32 &&
                  kv.block_tables.is_contiguous() && kv.block_tables.ne[1] == slots && kv.block_tables.ne[2] == 1 &&
-                 experts_.frames.size() == c.num_hidden_layers &&
-                 shaped(state.ple_conv, DType::BF16, {dim(c.residual_width()), dim(c.ple.conv_span()), slots});
+                 experts_.frames.size() == routed_layers(c) &&
+                 (!c.ple || shaped(state.ple_conv, DType::BF16, {dim(c.residual_width()), dim(c.ple->conv_span()), slots}));
     for (std::uint32_t l = 0; valid && l < c.gdn_layers; ++l) {
         valid = shaped(state.gdn_conv[l], DType::BF16, {C, K, slots}) &&
                 shaped(state.gdn_recurrent[l], DType::FP32, {Dk, Dv, Hv, slots});
@@ -379,7 +394,7 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         valid = shaped(state.qsa_tails[l], DType::BF16, {Di, R - 1, slots});
     }
     if (!valid) { throw std::invalid_argument("Qwen4Exp forward: the slotted state, KV or expert residency is incomplete"); }
-    require_cpu_channels(experts_, c.num_hidden_layers);
+    require_cpu_channels(experts_, routed_layers(c));
     Rows rows{std::move(state), std::move(kv), {}, {}};
     const std::int32_t pages = rows.kv.block_tables.ne[0];
     for (std::int32_t s = 0; s < slots; ++s) {
@@ -417,9 +432,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         rows.slot_state.push_back(std::move(view));
         rows.slot_kv.push_back(std::move(table));
     }
-    if (mtp) {
+    if (mtp && config_.moe) {
         // Every drafter expert is resident: expert e's record is frame e of its device bank.
-        const auto E = static_cast<std::int32_t>(config_.moe.experts);
+        const auto E = static_cast<std::int32_t>(config_.moe->experts);
         std::vector<std::int32_t> identity(static_cast<std::size_t>(E));
         for (std::int32_t e = 0; e < E; ++e) { identity[static_cast<std::size_t>(e)] = e; }
         mtp_frames_backing_ = DeviceBuffer(identity.size() * sizeof(std::int32_t));
@@ -441,12 +456,14 @@ void Forward::select_row(std::int32_t slot) {
 
 std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t columns, bool moe_precast_input) {
     const std::size_t t = static_cast<std::size_t>(columns), bf = 2, f = 4;
-    const std::size_t h = c.hidden_size, k = c.moe.top_k;
-    const std::int32_t entries = dim(k * t), max_jobs = std::min(dim(c.moe.experts), entries);
-    return (c.moe.experts + 1) * t * f + k * t * (f * 2) + t * f +
-           ops::moe_dispatch_bytes(dim(c.moe.experts), entries) + h * k * t * bf +
+    const std::size_t h = c.hidden_size;
+    if (!c.moe) { return std::size_t(c.dense->intermediate) * t * bf * 3 + h * t * bf * 2; } // the dense SwiGLU
+    const std::size_t k = c.moe->top_k;
+    const std::int32_t entries = dim(k * t), max_jobs = std::min(dim(c.moe->experts), entries);
+    return (c.moe->experts + 1) * t * f + k * t * (f * 2) + t * f +
+           ops::moe_dispatch_bytes(dim(c.moe->experts), entries) + h * k * t * bf +
            ops::moe_experts_workspace_bytes(max_jobs, entries, columns, moe_precast_input) +
-           std::size_t(c.moe.shared_intermediate) * t * bf * 3 + h * t * bf * 2;
+           std::size_t(c.moe->shared_intermediate) * t * bf * 3 + h * t * bf * 2;
 }
 
 std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, std::uint32_t max_visible_keys,
@@ -470,7 +487,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
         ops::qsa_attention_workspace_capacity_bytes({dim(c.attention.head_dim), dim(c.attention.heads),
                                                      dim(c.attention.kv_heads)},
                                                     geometry, KvCacheStorage::Int8Group64, 1, columns, execution);
-    const std::size_t ple = std::size_t(c.ple.embed_dim) * t * bf + (w + h) * t * bf * 2 + w * t * bf * 2;
+    const std::size_t ple = c.ple ? std::size_t(c.ple->embed_dim) * t * bf + (w + h) * t * bf * 2 + w * t * bf * 2 : 0;
     const std::size_t moe = moe_workspace_bytes(c, columns, moe_precast_input);
     bytes += std::max({gdn, attention, ple, moe});
     // Linear's activation casts and the composed mixer route, plus alignment slack per allocation.
@@ -492,14 +509,15 @@ std::size_t Forward::shared_expert_workspace_bytes(const TextConfig& c, std::int
     // aligned as the GGML Linear allocates them); gate/up and down take their scratch in turn.
     const auto aligned = [](std::size_t n) { return (n + 255) / 256 * 256; };
     const std::size_t t = static_cast<std::size_t>(columns);
-    const std::size_t k = std::max(c.hidden_size, c.moe.shared_intermediate);
+    const std::uint32_t intermediate = c.moe ? c.moe->shared_intermediate : c.dense->intermediate;
+    const std::size_t k = std::max(c.hidden_size, intermediate);
     // The sm_70 tensor-core route's staging instead, when it is on (ops/linear/common/sm70_tensor_core.h), and at
     // decode widths the sm_70 staged GGML route's (its input cast once, plus the arena's alignment slack; zero
     // elsewhere). Q8_0 stands for every format that route takes; the affine Q4_K and Q5_K take none.
     return std::max({aligned(k * t) + aligned(k / 32 * t * sizeof(float)),
                      ops::detail::sm70_tensor_core_workspace_bound(static_cast<int>(k), columns),
                      ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(c.hidden_size), columns),
-                     ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(c.moe.shared_intermediate),
+                     ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(intermediate),
                                                             columns)});
 }
 
@@ -564,7 +582,7 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
         const auto& block = parameters_.layers[l];
         r.off = residual_end; // the layer's scope
         if (block.ple) {      // ple_inject's own scope
-            r.alloc(std::size_t(c.ple.embed_dim) * T * bf);
+            r.alloc(std::size_t(c.ple->embed_dim) * T * bf);
             r.alloc((W + H) * T * bf);
             r.scratch(linear(block.ple->projection));
             r.alloc(W * T * bf);
@@ -612,7 +630,7 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
             r.scratch(std::max(linear(p.key), linear(p.value)));
             r.alloc(ID * IH * T * bf);
             r.alloc(ID * T * bf);
-            if (!ops::projection_bf16_split_supported(columns)) {
+            if (!ops::projection_bf16_split_supported(columns, c.hidden_size)) {
                 r.alloc((IH * ID + ID) * T * f);
                 r.alloc((IH * ID + ID) * T * bf);
             }
@@ -628,12 +646,24 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
             r.alloc(H * T * bf);
             r.scratch(linear(p.output));
         }
-        // The MoE (above kHcInt8MaxColumns there is no fused read): its input mix, then moe().
+        // The feed-forward (above kHcInt8MaxColumns there is no fused read): its input mix, then
+        // moe() or dense_ffn().
         mix(block.mlp_hc);
-        const auto& m = c.moe;
+        if (block.dense) {
+            const auto& p       = *block.dense;
+            const std::size_t I = c.dense->intermediate;
+            r.alloc(I * T * bf);
+            r.alloc(I * T * bf);
+            r.scratch(std::max(linear(p.gate), linear(p.up)));
+            r.alloc(I * T * bf);
+            r.alloc(H * T * bf);
+            r.scratch(linear(p.down));
+            continue;
+        }
+        const auto& m = *c.moe;
         const std::size_t E = m.experts, K = m.top_k, I = m.shared_intermediate;
         const auto shared_tensors = [&](bool own_scratch) {
-            const auto& p = block.moe;
+            const auto& p = *block.moe;
             r.alloc(I * T * bf);
             r.alloc(I * T * bf);
             if (own_scratch) { r.scratch(std::max(linear(p.shared_gate), linear(p.shared_up))); }
@@ -642,7 +672,7 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
             if (own_scratch) { r.scratch(linear(p.shared_down)); }
         };
         if (side_) {
-            r.alloc(shared_expert_scratch_bytes(block.moe, columns, columns)); // the side stream's carve
+            r.alloc(shared_expert_scratch_bytes(*block.moe, columns, columns)); // the side stream's carve
             shared_tensors(false);
         }
         r.alloc((E + 1) * T * f);
@@ -695,7 +725,7 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
 std::size_t Forward::max_shared_expert_scratch_bytes(std::int32_t columns) const {
     std::size_t bytes = 0;
     for (const auto& block : parameters_.layers) {
-        bytes = std::max(bytes, shared_expert_scratch_bytes(block.moe, 1, columns));
+        if (block.moe) { bytes = std::max(bytes, shared_expert_scratch_bytes(*block.moe, 1, columns)); }
     }
     return bytes;
 }
@@ -810,19 +840,8 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     Tensor y = config_.layer_types[layer] == MixerKind::Gdn
                    ? gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch)
                    : attention(std::get<AttentionParameters>(block.mixer), xa, compact, batch);
-    Tensor* route_tap = tap != nullptr && tap->routes != nullptr ? &tap->routes->at(layer) : nullptr;
-    Tensor xm, ym, mlp_inject = inject;
-    if (fused_read(block.mlp_hc, T)) {
-        const MoeRead read = read_moe(block.mlp_hc, block.moe.router, block.moe.shared_score, residual, y, inject,
-                                      route_log(layer, static_cast<std::size_t>(config_.moe.top_k) * T));
-        xm         = read.x;
-        mlp_inject = read.inject;
-        ym         = moe(block.moe, xm, layer, route_tap, cpu_channels(batch), &read, &mlp_inject, &residual);
-    } else {
-        ops::hyper_connection_inject(y, inject, residual, s);
-        xm = mix(block.mlp_hc, residual, &inject);
-        ym = moe(block.moe, xm, layer, route_tap, cpu_channels(batch), nullptr, &inject, &residual);
-    }
+    Tensor* route_tap = tap != nullptr && tap->routes != nullptr && block.moe ? &tap->routes->at(layer) : nullptr;
+    const auto [xm, ym] = feed_forward(block, layer, y, inject, residual, route_tap, cpu_channels(batch));
     steer(layer, residual, batch.steer);
     if (tap != nullptr) {
         copy_tap(tap->mixer_inputs, layer, xa, s);
@@ -889,7 +908,7 @@ Forward::MoeRead Forward::read_moe(const HyperConnectionParameters& mixer, const
                                    const Tensor& shared_score, Tensor& residual, const Tensor& y, const Tensor& inject,
                                    std::int32_t* route_log) {
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size), S = dim(config_.hc.streams);
-    const std::int32_t E = dim(config_.moe.experts), K = dim(config_.moe.top_k);
+    const std::int32_t E = dim(config_.moe->experts), K = dim(config_.moe->top_k);
     MoeRead read;
     read.x       = work_->alloc(DType::BF16, {H, T});
     read.inject  = work_->alloc(DType::FP32, {S, T});
@@ -940,8 +959,8 @@ void Forward::ple_inject(const PleParameters& p, Tensor& residual, const Tensor&
     const cudaStream_t s = device_.stream;
     const std::int32_t T = residual.ne[1], W = residual.ne[0], H = dim(config_.hidden_size);
     auto scope = work_->scope();
-    Tensor e   = work_->alloc(DType::BF16, {dim(config_.ple.embed_dim), T});
-    ops::ple_embed(ngram_rows, config_.ple.table.format, e, s);
+    Tensor e   = work_->alloc(DType::BF16, {dim(config_.ple->embed_dim), T});
+    ops::ple_embed(ngram_rows, config_.ple->table.format, e, s);
     Tensor kv = work_->alloc(DType::BF16, {W + H, T});
     project_verify(e, p.projection, kv, columnwise);
     Tensor key   = work_->alloc(DType::BF16, {W, T});
@@ -954,7 +973,7 @@ void Forward::ple_inject(const PleParameters& p, Tensor& residual, const Tensor&
     Tensor normalized = normalized_out != nullptr ? *normalized_out : work_->alloc(DType::BF16, {W, T});
     ops::ple_gate(key, value, residual, p.key_norm, p.query_norm, p.conv_norm, dim(config_.hc.streams),
                   config_.rms_norm_eps, gated, normalized, s);
-    ops::ple_conv_inject(gated, normalized, p.convolution, dim(config_.ple.conv_dilation), states, source, destination,
+    ops::ple_conv_inject(gated, normalized, p.convolution, dim(config_.ple->conv_dilation), states, source, destination,
                          residual, s);
 }
 
@@ -1076,7 +1095,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::ui
     {
         const Tensor* rows[] = {&p.index_query, &p.index_key};
         Tensor iqf           = iq.view({IH * ID, T});
-        if (ops::projection_bf16_split_supported(T)) {
+        if (ops::projection_bf16_split_supported(T, x.ne[0])) {
             // Rounded and split in the projection's launch (the same bits).
             ops::projection_bf16_split(x, rows, iqf, ik, s);
         } else {
@@ -1129,18 +1148,45 @@ const std::vector<ops::MoeCpuChannel>* Forward::cpu_channels(const ForwardBatch&
     return batch.cpu_share ? &experts_.prefill_cpu : nullptr;
 }
 
+std::pair<Tensor, Tensor> Forward::feed_forward(const BlockParameters& block, std::uint32_t layer, const Tensor& y,
+                                                Tensor& inject, Tensor& residual, Tensor* route_tap,
+                                                const std::vector<ops::MoeCpuChannel>* cpu) {
+    const std::int32_t T = residual.ne[1];
+    if (block.moe && fused_read(block.mlp_hc, T)) {
+        const MoeRead read = read_moe(block.mlp_hc, block.moe->router, block.moe->shared_score, residual, y, inject,
+                                      route_log(layer, static_cast<std::size_t>(config_.moe->top_k) * T));
+        Tensor ym = moe(*block.moe, read.x, layer, route_tap, cpu, &read, &read.inject, &residual);
+        return {read.x, ym};
+    }
+    ops::hyper_connection_inject(y, inject, residual, device_.stream);
+    Tensor xm = mix(block.mlp_hc, residual, &inject);
+    Tensor ym = block.moe ? moe(*block.moe, xm, layer, route_tap, cpu, nullptr, &inject, &residual)
+                          : dense_ffn(*block.dense, xm, inject, residual);
+    return {xm, ym};
+}
+
+Tensor Forward::dense_ffn(const DenseFfnParameters& p, const Tensor& x, const Tensor& inject, Tensor& residual) {
+    const cudaStream_t s = device_.stream;
+    std::optional<SharedLora> lora;
+    if (lora_block_ != nullptr && lora_call_.any()) { lora = SharedLora{&lora_block_->ffn_down, &lora_call_, lora_work_.get()}; }
+    Tensor y = swiglu(p.gate, p.up, p.down, x, dim(config_.dense->intermediate), dim(config_.hidden_size), *work_,
+                      *work_, s, ggml_decode_mma_, lora ? &*lora : nullptr);
+    ops::hyper_connection_inject(y, inject, residual, s);
+    return y;
+}
+
 Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                     const std::vector<ops::MoeCpuChannel>* cpu_leg, const MoeRead* read, const Tensor* inject,
                     Tensor* residual) {
     const cudaStream_t s = device_.stream;
-    const auto& m        = config_.moe;
+    const auto& m        = *config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
     const std::int32_t I = dim(m.shared_intermediate);
     // The selected sequences' LoRA on the shared expert's down projection (none in the drafter,
     // which calls shared_expert itself).
     std::optional<SharedLora> shared_lora_value;
     if (lora_block_ != nullptr && lora_call_.any()) {
-        shared_lora_value = SharedLora{&lora_block_->shared_down, &lora_call_, lora_work_.get()};
+        shared_lora_value = SharedLora{&lora_block_->ffn_down, &lora_call_, lora_work_.get()};
     }
     const SharedLora* shared_lora = shared_lora_value ? &*shared_lora_value : nullptr;
     // With the side stream the shared expert is enqueued first, beside everything below: its tensors
@@ -1284,7 +1330,7 @@ void Forward::run_rows_front(const ForwardRowsBatch& batch) {
     if (!distinct || batch.slot_ids.numel() != B || batch.ids.ne[0] != B || batch.positions.ne[0] != B ||
         batch.rope_positions.ne[0] != B || batch.rope_positions.ne[1] != 3 || batch.row_rope.ne[0] != 3 ||
         batch.row_rope.ne[1] != B || batch.block_start_rope.ne[0] != 3 || batch.block_start_rope.ne[1] != B ||
-        batch.ngram_rows.ne[2] != B) {
+        (config_.ple && batch.ngram_rows.ne[2] != B)) { // no n-gram rows without a PLE layer
         throw std::invalid_argument("Qwen4Exp forward: rows batch geometry is invalid");
     }
     const cudaStream_t s = device_.stream;
@@ -1352,16 +1398,7 @@ void Forward::layer_rows(std::uint32_t layer, const ForwardRowsBatch& batch) {
     Tensor y = config_.layer_types[layer] == MixerKind::Gdn
                    ? gdn_rows(std::get<GdnParameters>(block.mixer), xa, compact, batch)
                    : attention_rows(std::get<AttentionParameters>(block.mixer), xa, compact, batch);
-    if (fused_read(block.mlp_hc, B)) {
-        const MoeRead read = read_moe(block.mlp_hc, block.moe.router, block.moe.shared_score, residual_, y, inject,
-                                      route_log(layer, static_cast<std::size_t>(config_.moe.top_k) * B));
-        moe(block.moe, read.x, layer, nullptr, /*cpu=*/nullptr, &read, &read.inject, &residual_);
-        steer(layer, residual_, batch.steer);
-        return;
-    }
-    ops::hyper_connection_inject(y, inject, residual_, s);
-    Tensor xm = mix(block.mlp_hc, residual_, &inject);
-    moe(block.moe, xm, layer, nullptr, /*cpu=*/nullptr, nullptr, &inject, &residual_);
+    feed_forward(block, layer, y, inject, residual_, nullptr, /*cpu=*/nullptr);
     steer(layer, residual_, batch.steer);
 }
 
@@ -1526,7 +1563,7 @@ void Forward::run_rows_verify_front(const ForwardRowsVerifyBatch& batch) {
     const std::int32_t T = B * W;
     if (!distinct || batch.slot_ids.numel() != B || batch.ids.ne[0] != T || batch.positions.ne[0] != T ||
         batch.rope_positions.ne[0] != T || batch.rope_positions.ne[1] != 3 || batch.block_start_rope.ne[0] != 3 ||
-        batch.block_start_rope.ne[1] != B || batch.ngram_rows.ne[2] != T) {
+        batch.block_start_rope.ne[1] != B || (config_.ple && batch.ngram_rows.ne[2] != T)) {
         throw std::invalid_argument("Qwen4Exp forward: rows verify batch geometry is invalid");
     }
     const cudaStream_t s = device_.stream;
@@ -1607,16 +1644,7 @@ void Forward::layer_rows_verify(std::uint32_t layer, const ForwardRowsVerifyBatc
     // it is unconditionally experts_.cpu -- passing nullptr here (as the original version did)
     // silently dropped every CPU-miss expert's contribution to a rows-verify round's logits instead
     // of routing it through the configured fallback (codepulse, PR #451).
-    if (fused_read(block.mlp_hc, T)) {
-        const MoeRead read = read_moe(block.mlp_hc, block.moe.router, block.moe.shared_score, residual_, y, inject,
-                                      route_log(layer, static_cast<std::size_t>(config_.moe.top_k) * T));
-        moe(block.moe, read.x, layer, nullptr, &experts_.cpu, &read, &read.inject, &residual_);
-        steer(layer, residual_, batch.steer);
-        return;
-    }
-    ops::hyper_connection_inject(y, inject, residual_, s);
-    Tensor xm = mix(block.mlp_hc, residual_, &inject);
-    moe(block.moe, xm, layer, nullptr, &experts_.cpu, nullptr, &inject, &residual_);
+    feed_forward(block, layer, y, inject, residual_, nullptr, &experts_.cpu);
     steer(layer, residual_, batch.steer);
 }
 
@@ -1971,84 +1999,97 @@ void Forward::mtp_block(const MtpCall& call) {
         // reads the block's input, routing and dispatch (no route log) in one Op.
         std::optional<MoeRead> read;
         Tensor xm, mlp_inject = inject;
-        if (fused_read(p.mlp_hc, T)) {
-            read       = read_moe(p.mlp_hc, p.router, p.shared_score, residual, y, inject, nullptr);
-            xm         = read->x;
-            mlp_inject = read->inject;
-        } else {
+        Tensor ym;
+        if (p.dense) {
+            // The dense drafter: its BF16 SwiGLU (Linears) on the block's mixed input.
             ops::hyper_connection_inject(y, inject, residual, s);
             xm = mix(p.mlp_hc, residual, &inject);
-        }
-        const auto& mc       = config_.moe;
-        const std::int32_t E = dim(mc.experts), K = dim(mc.top_k), SI = dim(mc.shared_intermediate);
-        // The shared expert (BF16 rows projected in FP32: no Linear scratch), on the side stream
-        // beside the routed experts or after them on `s`; its tensors are allocated where it is
-        // enqueued and stay live until the combine.
-        const auto shared_expert_rows = [&](cudaStream_t stream) {
-            Tensor gu = project_rows(xm, {&p.shared_gate, &p.shared_up}, 2 * SI, *work_, stream);
-            Tensor g  = work_->alloc(DType::BF16, {SI, T});
-            Tensor u  = work_->alloc(DType::BF16, {SI, T});
-            {
-                Tensor* parts[] = {&g, &u};
-                ops::split_rows(gu, parts, stream);
+            ym = swiglu(p.dense->gate, p.dense->up, p.dense->down, xm, dim(config_.dense->intermediate), H, *work_,
+                        *work_, s, /*ggml_decode_mma=*/false);
+            if (call.tap != nullptr) {
+                tap(call.tap->moe_in, xm);
+                tap(call.tap->moe_out, ym);
             }
-            Tensor product = work_->alloc(DType::BF16, {SI, T});
-            ops::silu_mul(g, u, product, stream);
-            return project_rows(product, {&p.shared_down}, H, *work_, stream);
-        };
-        Tensor shared;
-        std::optional<SideFork> fork;
-        if (side_) {
-            fork.emplace(*side_, s, read.has_value() && read->forked);
-            shared = shared_expert_rows(side_->stream);
-        }
-        ops::MoeRouting routing;
-        ops::MoeDispatch dispatch;
-        if (read) {
-            routing  = read->routing;
-            dispatch = read->dispatch;
         } else {
-            Tensor logits = work_->alloc(DType::FP32, {E + 1, T});
-            {
-                const Tensor* rows[] = {&p.router, &p.shared_score};
-                ops::projection_fp32(xm, rows, logits, s);
-            }
-            routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}),
-                       work_->alloc(DType::FP32, {T})};
-            if (!moe_fused_route_) { ops::moe_route(logits, K, routing, s); }
-            const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
-            dispatch                        = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);
-            if (moe_fused_route_) {
-                ops::moe_route_dispatch(logits, K, routing, dispatch, nullptr, s);
+            if (fused_read(p.mlp_hc, T)) {
+                read       = read_moe(p.mlp_hc, p.router, p.shared_score, residual, y, inject, nullptr);
+                xm         = read->x;
+                mlp_inject = read->inject;
             } else {
-                ops::moe_dispatch(routing, E, dispatch, nullptr, s);
+                ops::hyper_connection_inject(y, inject, residual, s);
+                xm = mix(p.mlp_hc, residual, &inject);
             }
-        }
-        const ops::MoeExpertSource source{.format        = p.bank->format,
-                                          .precast_input = moe_precast_input_,
-                                          .gate_up_variant = gate_up_variant(moe_gate_up_registers_),
-                                          .frame_base    = p.bank->device_records,
-                                          .frames        = static_cast<const std::int32_t*>(mtp_frames_.data),
-                                          .host_records  = p.bank->device_records,
-                                          .record_stride = p.bank->record_stride,
-                                          .frame_stride  = p.bank->record_stride};
-        Tensor outputs              = work_->alloc(DType::BF16, {H, K * T});
-        const std::int32_t max_jobs = std::min(E, K * T);
-        const DeviceSpan expert_ws  =
-            work_->alloc_bytes(ops::moe_experts_workspace_bytes(max_jobs, K * T, T, moe_precast_input_));
-        ops::moe_experts(xm, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/true,
-                         read ? read->cast : ops::MoeA8Input{});
-        if (fork) {
-            fork->join();
-        } else {
-            shared = shared_expert_rows(s);
-        }
-        Tensor ym     = work_->alloc(DType::BF16, {H, T});
-        ops::moe_combine(outputs, routing, shared, ym, s);
-        if (call.tap != nullptr) {
-            tap(call.tap->moe_in, xm);
-            tap(call.tap->routes, routing.ids);
-            tap(call.tap->moe_out, ym);
+            const auto& mc       = *config_.moe;
+            const std::int32_t E = dim(mc.experts), K = dim(mc.top_k), SI = dim(mc.shared_intermediate);
+            // The shared expert (BF16 rows projected in FP32: no Linear scratch), on the side stream
+            // beside the routed experts or after them on `s`; its tensors are allocated where it is
+            // enqueued and stay live until the combine.
+            const auto shared_expert_rows = [&](cudaStream_t stream) {
+                Tensor gu = project_rows(xm, {&p.shared_gate, &p.shared_up}, 2 * SI, *work_, stream);
+                Tensor g  = work_->alloc(DType::BF16, {SI, T});
+                Tensor u  = work_->alloc(DType::BF16, {SI, T});
+                {
+                    Tensor* parts[] = {&g, &u};
+                    ops::split_rows(gu, parts, stream);
+                }
+                Tensor product = work_->alloc(DType::BF16, {SI, T});
+                ops::silu_mul(g, u, product, stream);
+                return project_rows(product, {&p.shared_down}, H, *work_, stream);
+            };
+            Tensor shared;
+            std::optional<SideFork> fork;
+            if (side_) {
+                fork.emplace(*side_, s, read.has_value() && read->forked);
+                shared = shared_expert_rows(side_->stream);
+            }
+            ops::MoeRouting routing;
+            ops::MoeDispatch dispatch;
+            if (read) {
+                routing  = read->routing;
+                dispatch = read->dispatch;
+            } else {
+                Tensor logits = work_->alloc(DType::FP32, {E + 1, T});
+                {
+                    const Tensor* rows[] = {&p.router, &p.shared_score};
+                    ops::projection_fp32(xm, rows, logits, s);
+                }
+                routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}),
+                           work_->alloc(DType::FP32, {T})};
+                if (!moe_fused_route_) { ops::moe_route(logits, K, routing, s); }
+                const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
+                dispatch                        = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);
+                if (moe_fused_route_) {
+                    ops::moe_route_dispatch(logits, K, routing, dispatch, nullptr, s);
+                } else {
+                    ops::moe_dispatch(routing, E, dispatch, nullptr, s);
+                }
+            }
+            const ops::MoeExpertSource source{.format        = p.bank->format,
+                                              .precast_input = moe_precast_input_,
+                                              .gate_up_variant = gate_up_variant(moe_gate_up_registers_),
+                                              .frame_base    = p.bank->device_records,
+                                              .frames        = static_cast<const std::int32_t*>(mtp_frames_.data),
+                                              .host_records  = p.bank->device_records,
+                                              .record_stride = p.bank->record_stride,
+                                              .frame_stride  = p.bank->record_stride};
+            Tensor outputs              = work_->alloc(DType::BF16, {H, K * T});
+            const std::int32_t max_jobs = std::min(E, K * T);
+            const DeviceSpan expert_ws  =
+                work_->alloc_bytes(ops::moe_experts_workspace_bytes(max_jobs, K * T, T, moe_precast_input_));
+            ops::moe_experts(xm, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/true,
+                             read ? read->cast : ops::MoeA8Input{});
+            if (fork) {
+                fork->join();
+            } else {
+                shared = shared_expert_rows(s);
+            }
+            ym = work_->alloc(DType::BF16, {H, T});
+            ops::moe_combine(outputs, routing, shared, ym, s);
+            if (call.tap != nullptr) {
+                tap(call.tap->moe_in, xm);
+                tap(call.tap->routes, routing.ids);
+                tap(call.tap->moe_out, ym);
+            }
         }
         ops::hyper_connection_inject(ym, mlp_inject, residual, s);
         CUDA_CHECK(cudaMemcpyAsync(call.residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));

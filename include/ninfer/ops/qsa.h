@@ -184,18 +184,19 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
 /**
  * Op: QSA attention over selected blocks.
  *
- * Registered profile: [D, Hq, Hkv] = [256, 24, 2] (12 query heads per KV head), the
+ * Registered profiles: D 256 with (Hq, Hkv) = (24, 2) (Qwen3.8-Flash-Next, 12 query heads per KV
+ * head), (24, 4) (Qwen4-27B, 6 per KV head) or (16, 2) (Qwen4-35B-A3B, 8 per KV head); the
  * Int8Group64 paged cache (keys in the Hadamard-prepared physical representation written by
  * kv_cache_append), the indexer geometry above (it supplies R and top).
  *
- * Inputs: q BF16 [256, 24, T] contiguous (already normalized and rotated), positions I32 [T],
+ * Inputs: q BF16 [256, Hq, T] contiguous (already normalized and rotated), positions I32 [T],
  * selected I32 [top, T] and counts I32 [T] as produced by qsa_select_blocks (the caller guarantees
  * 0 <= count <= min(n(p), top) and strictly ascending ids below n(p)), cache a read-only
  * single-sequence paged view whose rows [0, p] are populated for every column.
  *
  * Math: column t at p = positions[t] attends the token set
  *   J_t = { R s + j : s in selected[:count[t], t], 0 <= j < R }  U  [R n(p), p]
- * and query head h reads KV head floor(h / 12) with the shared Softmax Attention oracle of
+ * and query head h reads KV head floor(h / (Hq / Hkv)) with the shared Softmax Attention oracle of
  * softmax_attention.h over J_t (keys and values decoded from their stored codes and scales, keys in
  * original coordinates). While n(p) <= top and the selection holds every block, J_t = [0, p] and
  * the result is causal attention. An empty J_t (count 0 at a block-aligned p, p + 1 = R n(p))
@@ -209,7 +210,7 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
  * eight columns a column's output bits do not depend on T or on the other columns (each column is
  * split as a one-column call is), so a speculative verification reproduces one-column decode.
  *
- * Effects: out BF16 [256, 24, T] contiguous is completely overwritten; the cache and every input
+ * Effects: out BF16 [256, Hq, T] contiguous is completely overwritten; the cache and every input
  * are unchanged; out, inputs, cache and workspace are pairwise non-overlapping.
  * Workspace: qsa_attention_workspace_capacity_bytes for T. Execution: stream-ordered and
  * graph-capturable; `execution` supplies the stream and the SM count used for planning, which must

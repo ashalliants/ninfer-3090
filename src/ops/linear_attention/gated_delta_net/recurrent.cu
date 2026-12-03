@@ -306,6 +306,17 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
                                                                     active_rows, stream);
             return;
         }
+        if (records.spec.qk_heads == FoldGeometry16x32Tiled::kQkHeads &&
+            records.spec.value_heads == FoldGeometry16x32Tiled::kValueHeads &&
+            records.spec.conv_channels == FoldGeometry16x32Tiled::kConvChannels) {
+            if (states.recurrent_layer0.dtype != DType::FP32) {
+                throw std::invalid_argument(
+                    "GDN replay fold: the tiled head map needs an FP32 state");
+            }
+            launch_replay_fold_typed<FoldGeometry16x32Tiled, float>(records, states, rows,
+                                                                    active_rows, stream);
+            return;
+        }
         throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
     }
     if (records.spec.qk_heads == FoldGeometry16x48::kQkHeads &&
@@ -324,6 +335,12 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
         records.spec.value_heads == FoldGeometry48x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry48x48::kConvChannels) {
         launch_replay_fold_fixed<FoldGeometry48x48>(records, states, rows, active_rows, stream);
+        return;
+    }
+    if (records.spec.qk_heads == FoldGeometry32x32::kQkHeads &&
+        records.spec.value_heads == FoldGeometry32x32::kValueHeads &&
+        records.spec.conv_channels == FoldGeometry32x32::kConvChannels) {
+        launch_replay_fold_fixed<FoldGeometry32x32>(records, states, rows, active_rows, stream);
         return;
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");

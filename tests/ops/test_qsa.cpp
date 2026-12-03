@@ -1,6 +1,8 @@
 // QSA Ops (include/ninfer/ops/qsa.h) against independent FP64 and exact oracles, at the real
-// registered geometry (24 query heads, 2 KV heads of 256, a 4 x 128 indexer, 64 rotary dimensions,
-// budget 2048 in blocks of 4, the Int8Group64 cache).
+// registered geometry (a 4 x 128 indexer, 64 rotary dimensions, budget 2048 in blocks of 4, the
+// Int8Group64 cache, heads of 256), attention at each registered (query, KV) head pair: Qwen3.8-
+// Flash-Next's (24, 2) through the whole suite, Qwen4-27B's (24, 4) and Qwen4-35B-A3B's (16, 2)
+// through decode, split, wide and column-invariance cases.
 //
 // Adapted from Infernix fd2aa93c9f8bc716d7ec1fea3c36abba067ad8de tests/ops/test_qsa.cpp and
 // tests/ops/test_qsa_select.cu (Apache-2.0): the FP64 key and attention oracles, the selection
@@ -45,6 +47,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -68,9 +71,9 @@ constexpr int kTop         = kBudget / kR;
 constexpr int kPage        = 64;
 constexpr int kSlot        = kDi / kR;
 constexpr int kD           = 256;
-constexpr int kHq          = 24;
-constexpr int kHkv         = 2;
-constexpr int kGroupHeads  = kHq / kHkv;
+// The attention head pair under test (set per pair by run()): query heads, KV heads.
+int kHq                    = 24;
+int kHkv                   = 2;
 constexpr double kTheta    = 1.0e7;
 constexpr float kEps       = 1.0e-6F;
 constexpr std::uint16_t kCanary = 0x7fc1;
@@ -86,7 +89,7 @@ ops::QsaIndexerGeometry geometry(bool unit_offset) {
             .unit_offset_norm = unit_offset};
 }
 
-constexpr ops::AttentionHeadGeometry kHeads{.head_dim = kD, .query_heads = kHq, .kv_heads = kHkv};
+ops::AttentionHeadGeometry heads() { return {.head_dim = kD, .query_heads = kHq, .kv_heads = kHkv}; }
 
 // Index queries and pooled keys are normalized, rotated vectors evaluated in FP32 and stored as
 // BF16: one RNE rounding (relative RMS about 2^-9 / sqrt(3) = 1.1e-3, at most 2^-9 of an element),
@@ -744,7 +747,7 @@ struct Cache {
 
 // FP64 attention of one column over token set J.
 void attention_oracle(const Cache& cache, const std::vector<std::uint16_t>& q, int column,
-                      const std::vector<int>& tokens, double scale, double* out /*[24][256]*/) {
+                      const std::vector<int>& tokens, double scale, double* out /*[Hq][256]*/) {
     for (int kvh = 0; kvh < kHkv; ++kvh) {
         std::vector<std::vector<double>> keys, values;
         keys.reserve(tokens.size());
@@ -753,8 +756,9 @@ void attention_oracle(const Cache& cache, const std::vector<std::uint16_t>& q, i
             keys.push_back(cache.key(p, kvh));
             values.push_back(cache.value(p, kvh));
         }
-        for (int r = 0; r < kGroupHeads; ++r) {
-            const int h = kvh * kGroupHeads + r;
+        const int group = kHq / kHkv;
+        for (int r = 0; r < group; ++r) {
+            const int h = kvh * group + r;
             const std::uint16_t* qh = q.data() + (static_cast<std::size_t>(column) * kHq + h) * kD;
             std::vector<double> s(tokens.size());
             double m = -INFINITY;
@@ -800,7 +804,7 @@ AttentionRun run_attention(const Cache& cache, const std::vector<std::uint16_t>&
     const int columns = static_cast<int>(positions.size());
     const auto exec   = execution();
     const std::size_t scratch = ops::qsa_attention_workspace_capacity_bytes(
-        kHeads, geometry(true), KvCacheStorage::Int8Group64, columns, columns, exec);
+        heads(), geometry(true), KvCacheStorage::Int8Group64, columns, columns, exec);
     WorkspaceArena arena(scratch + 256);
     t::cuda_check(cudaMemset(arena.base(), 0x5A, arena.capacity()), "garbage scratch");
     DeviceBuffer dq = upload(q), dp = upload(positions), ds = upload(selected), dc = upload(counts);
@@ -808,7 +812,7 @@ AttentionRun run_attention(const Cache& cache, const std::vector<std::uint16_t>&
     out.fill(0x7F);
     Tensor out_tensor(out.data(), DType::BF16, {kD, kHq, columns});
     ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHq, columns}), Tensor(dp.p, DType::I32, {columns}),
-                       Tensor(ds.p, DType::I32, {kTop, columns}), Tensor(dc.p, DType::I32, {columns}), kHeads,
+                       Tensor(ds.p, DType::I32, {kTop, columns}), Tensor(dc.p, DType::I32, {columns}), heads(),
                        geometry(true), static_cast<float>(scale), cache.view(), arena, out_tensor, exec);
     t::cuda_synchronize();
     AttentionRun run;
@@ -1006,7 +1010,7 @@ void test_attention_graph() {
     cudaStream_t stream = nullptr;
     t::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     const auto exec = execution(stream);
-    WorkspaceArena arena(ops::qsa_attention_workspace_capacity_bytes(kHeads, geometry(true),
+    WorkspaceArena arena(ops::qsa_attention_workspace_capacity_bytes(heads(), geometry(true),
                                                                      KvCacheStorage::Int8Group64, 1, 1, exec) + 256);
     DeviceBuffer dq = upload(q), dp(4), ds(4 * kTop), dc(4), dout(2 * kD * kHq);
     Tensor out(dout.p, DType::BF16, {kD, kHq, 1});
@@ -1014,7 +1018,7 @@ void test_attention_graph() {
     cudaGraphExec_t exec_graph = nullptr;
     t::cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
     ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHq, 1}), Tensor(dp.p, DType::I32, {1}),
-                       Tensor(ds.p, DType::I32, {kTop, 1}), Tensor(dc.p, DType::I32, {1}), kHeads, geometry(true),
+                       Tensor(ds.p, DType::I32, {kTop, 1}), Tensor(dc.p, DType::I32, {1}), heads(), geometry(true),
                        1.0F / 16.0F, cache.view(), arena, out, exec);
     t::cuda_check(cudaStreamEndCapture(stream, &graph), "end capture");
     t::cuda_check(cudaGraphInstantiate(&exec_graph, graph, 0), "instantiate");
@@ -1057,12 +1061,12 @@ void test_rejections() {
     expect(threw, "an unregistered indexer geometry is rejected");
     threw = false;
     try {
-        (void)ops::qsa_attention_workspace_capacity_bytes(kHeads, geometry(true), KvCacheStorage::BFloat16, 1, 1, exec);
+        (void)ops::qsa_attention_workspace_capacity_bytes(heads(), geometry(true), KvCacheStorage::BFloat16, 1, 1, exec);
     } catch (const std::invalid_argument&) { threw = true; }
     expect(threw, "a cache storage other than Int8Group64 is rejected");
     threw = false;
     try {
-        (void)ops::qsa_attention_workspace_capacity_bytes({256, 24, 4}, geometry(true), KvCacheStorage::Int8Group64, 1,
+        (void)ops::qsa_attention_workspace_capacity_bytes({256, 32, 4}, geometry(true), KvCacheStorage::Int8Group64, 1,
                                                           1, exec);
     } catch (const std::invalid_argument&) { threw = true; }
     expect(threw, "an unregistered head geometry is rejected");
@@ -1175,6 +1179,38 @@ int run(bool small) {
         test_end_to_end("prefill 64 at 20K", 20000, 64, seed++);
         test_attention_graph();
     }
+
+    // The Qwen4 head pairs: each attention route (one-column split, column-invariant widths, the
+    // split edge and the unsplit wide route across SM counts) and an empty set, against the same
+    // FP64 oracle.
+    for (const auto& [hq, hkv] : {std::pair{24, 4}, std::pair{16, 2}}) {
+        kHq  = hq;
+        kHkv = hkv;
+        const std::string pair = " (Hq " + std::to_string(hq) + ", Hkv " + std::to_string(hkv) + ")";
+        std::vector<AttentionCase> cases = {
+            {"decode p=0 dense" + pair, 0, 1, Selection::Dense},
+            {"decode p=2050 dense (2051 keys)" + pair, 2050, 1, Selection::Dense},
+            {"decode p=32767 selected" + pair, 32767, 1},
+            {"decode p=9000 short counts" + pair, 9000, 1, Selection::Short},
+            {"prefill 64 from 0 dense (= causal)" + pair, 0, 64, Selection::Dense},
+        };
+        if (!small) {
+            cases.push_back({"decode p=131071 selected" + pair, 131071, 1});
+            for (const int columns : {12, 20, 40, 41, 64}) {
+                cases.push_back({std::to_string(columns) + " columns at 6000" + pair, 6000, columns});
+            }
+            cases.push_back({"prefill 96 straddling the budget" + pair, 2000, 96});
+            cases.push_back({"prefill 48 short counts" + pair, 30000, 48, Selection::Short});
+        }
+        for (const auto& c : cases) { test_attention(c, seed++); }
+        for (const int columns : {2, 8}) { test_attention_column_invariance(9000 + columns, columns, seed++); }
+        test_attention_empty(1, seed++);
+        test_attention_empty(41, seed++);
+        test_end_to_end("decode p=5000" + pair, 5000, 1, seed++);
+        if (!small) { test_attention_graph(); }
+    }
+    kHq  = 24;
+    kHkv = 2;
 
     if (g_failures != 0) {
         std::fprintf(stderr, "qsa: %d check(s) failed\n", g_failures);

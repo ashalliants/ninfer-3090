@@ -155,7 +155,8 @@ Parameters::Parameters(const Model& source) : model(source) {
     output_head     = prepare.linear({w.output_head}).weight;
     final_mixer     = prepare.hc(w.final_mixer);
     const auto banks = source.expert_banks();
-    if (banks.size() != w.layers.size()) { throw std::logic_error("Qwen4Exp: one expert bank per layer"); }
+    const std::size_t routed = source.config().moe ? w.layers.size() : 0;
+    if (banks.size() != routed) { throw std::logic_error("Qwen4Exp: one expert bank per routed layer"); }
     for (std::size_t i = 0; i < w.layers.size(); ++i) {
         const auto& layer = w.layers[i];
         BlockParameters out;
@@ -183,12 +184,16 @@ Parameters::Parameters(const Model& source) : model(source) {
                                           prepare.tensor(g.convolution),
                                           prepare.tensor(g.norm)};
         }
-        out.moe.router       = prepare.tensor(layer.moe.router);
-        out.moe.shared_score = prepare.tensor(layer.moe.shared_score);
-        out.moe.shared_gate  = prepare.linear({layer.moe.shared_gate});
-        out.moe.shared_up    = prepare.linear({layer.moe.shared_up});
-        out.moe.shared_down  = prepare.linear({layer.moe.shared_down});
-        out.moe.bank         = &banks[i];
+        if (layer.moe) {
+            const auto& m = *layer.moe;
+            out.moe = MoeParameters{prepare.tensor(m.router), prepare.tensor(m.shared_score),
+                                    prepare.linear({m.shared_gate}), prepare.linear({m.shared_up}),
+                                    prepare.linear({m.shared_down}), &banks[i]};
+        } else {
+            const auto& d = *layer.dense;
+            out.dense     = DenseFfnParameters{prepare.linear({d.gate}), prepare.linear({d.up}),
+                                               prepare.linear({d.down})};
+        }
         if (layer.ple) {
             const auto& p = *layer.ple;
             out.ple       = PleParameters{prepare.linear({p.key_projection, p.value_projection}),
@@ -217,13 +222,18 @@ Parameters::Parameters(const Model& source) : model(source) {
         p.index_key            = prepare.tensor(a.index_key);
         p.index_query_norm     = prepare.tensor(a.index_query_norm);
         p.index_key_norm       = prepare.tensor(a.index_key_norm);
-        p.router               = prepare.tensor(m->moe.router);
-        p.shared_score         = prepare.tensor(m->moe.shared_score);
-        p.shared_gate          = prepare.tensor(m->moe.shared_gate);
-        p.shared_up            = prepare.tensor(m->moe.shared_up);
-        p.shared_down          = prepare.tensor(m->moe.shared_down);
-        p.bank                 = source.mtp_bank();
-        if (p.bank == nullptr) { throw std::logic_error("Qwen4Exp: the MTP drafter has no expert bank"); }
+        if (m->moe) {
+            p.router       = prepare.tensor(m->moe->router);
+            p.shared_score = prepare.tensor(m->moe->shared_score);
+            p.shared_gate  = prepare.tensor(m->moe->shared_gate);
+            p.shared_up    = prepare.tensor(m->moe->shared_up);
+            p.shared_down  = prepare.tensor(m->moe->shared_down);
+            p.bank         = source.mtp_bank();
+            if (p.bank == nullptr) { throw std::logic_error("Qwen4Exp: the MTP drafter has no expert bank"); }
+        } else {
+            p.dense = DenseFfnParameters{prepare.linear({m->dense->gate}), prepare.linear({m->dense->up}),
+                                         prepare.linear({m->dense->down})};
+        }
         mtp = std::move(p);
     }
     if (const auto& v = source.vision()) {

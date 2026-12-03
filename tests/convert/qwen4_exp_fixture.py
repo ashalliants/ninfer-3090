@@ -93,17 +93,45 @@ def metadata(**changes) -> list[tuple[str, int, object]]:
     return [(key, kind, value) for key, (kind, value) in items.items() if kind is not None]
 
 
+# The dense variant's SwiGLU width (a multiple of 256, so the IQ formats can store its down rows).
+DENSE_F = 512
+
+
+def dense_changes() -> dict:
+    """Metadata changes of the dense variant: feed_forward_length instead of the expert keys."""
+    a = "qwen4exp."
+    return {
+        a + "expert_count": (None, None),
+        a + "expert_used_count": (None, None),
+        a + "expert_feed_forward_length": (None, None),
+        a + "expert_shared_feed_forward_length": (None, None),
+        a + "feed_forward_length": (4, DENSE_F),
+    }
+
+
+def no_ple_changes() -> dict:
+    """Metadata changes of a variant without a PLE layer."""
+    a = "qwen4exp."
+    keys = ("ple.layers", "ple.ngram_size", "ple.heads_per_ngram", "ple.conv_kernel", "ple.eos_token_id",
+            "ple.image_token_id", "embedding_length_per_layer_input", "ple.layer_multipliers",
+            "ple.head_offsets", "ple.head_vocab_sizes")
+    return {a + key: (None, None) for key in keys}
+
+
 def tensors(
-    drop=(), extra=(), experts=EXPERT_TYPES
+    drop=(), extra=(), experts=EXPERT_TYPES, *, dense=False, ple=True, dense_types=(IQ3_S, IQ4_XS)
 ) -> list[tuple[str, int, tuple[int, ...], bytes]]:
+    """Every tensor of the tiny model; *dense* replaces each block's experts with a SwiGLU whose
+    gate/up and down take *dense_types*, and *ple* = False leaves the PLE layer and table out."""
     specs = [
-        ("token_embd.weight", Q8_0, (H, 16)),
-        ("output.weight", Q8_0, (H, 16)),
+        ("token_embd.weight", IQ4_XS, (H, 16)),
+        ("output.weight", Q6_K, (H, 16)),
         ("output_hc_down.weight", BF16, (HC * H, LOW)),
         ("output_hc_up.weight", BF16, (LOW, HC * H)),
         ("output_hc_norm.weight", F32, (HC * H,)),
-        ("per_layer_token_embd.weight", IQ4_NL, (PLE_DIM, PLE_ROWS)),
     ]
+    if ple:
+        specs.append(("per_layer_token_embd.weight", IQ4_NL, (PLE_DIM, PLE_ROWS)))
     for layer in range(4):
         p = f"blk.{layer}."
         for part in ("attn", "ffn"):
@@ -113,21 +141,28 @@ def tensors(
                 (p + f"hc_{part}_inject.weight", BF16, (HC * H, HC)),
                 (p + f"hc_{part}_norm.weight", F32, (HC * H,)),
             ]
-        specs += [
-            (p + "ffn_gate_inp.weight", BF16, (H, E)),
-            (p + "ffn_gate_inp_shexp.weight", BF16, (H,)),
-            (p + "ffn_gate_shexp.weight", Q8_0, (H, F)),
-            (p + "ffn_up_shexp.weight", IQ4_NL, (H, F)),
-            (p + "ffn_down_shexp.weight", Q2_0, (F, H)),
-            (p + "ffn_gate_exps.weight", experts[layer][0], (H, F, E)),
-            (p + "ffn_up_exps.weight", experts[layer][0], (H, F, E)),
-            (p + "ffn_down_exps.weight", experts[layer][1], (F, H, E)),
-        ]
+        if dense:
+            specs += [
+                (p + "ffn_gate.weight", dense_types[0], (H, DENSE_F)),
+                (p + "ffn_up.weight", dense_types[0], (H, DENSE_F)),
+                (p + "ffn_down.weight", dense_types[1], (DENSE_F, H)),
+            ]
+        else:
+            specs += [
+                (p + "ffn_gate_inp.weight", BF16, (H, E)),
+                (p + "ffn_gate_inp_shexp.weight", BF16, (H,)),
+                (p + "ffn_gate_shexp.weight", Q8_0, (H, F)),
+                (p + "ffn_up_shexp.weight", IQ4_XS, (H, F)),
+                (p + "ffn_down_shexp.weight", Q2_0, (F, H)),
+                (p + "ffn_gate_exps.weight", experts[layer][0], (H, F, E)),
+                (p + "ffn_up_exps.weight", experts[layer][0], (H, F, E)),
+                (p + "ffn_down_exps.weight", experts[layer][1], (F, H, E)),
+            ]
         if layer == 3:
             specs += [
                 (p + "attn_q.weight", Q8_0, (H, 128)),
                 (p + "attn_k.weight", Q8_0, (H, 32)),
-                (p + "attn_v.weight", IQ4_NL, (H, 32)),
+                (p + "attn_v.weight", Q6_K, (H, 32)),
                 (p + "attn_output.weight", Q8_0, (64, H)),
                 (p + "attn_q_norm.weight", F32, (32,)),
                 (p + "attn_k_norm.weight", F32, (32,)),
@@ -148,7 +183,7 @@ def tensors(
                 (p + "ssm_norm.weight", F32, (16,)),
                 (p + "ssm_out.weight", Q8_0, (64, H)),
             ]
-        if layer == 1:
+        if layer == 1 and ple:
             specs += [
                 (p + "ple_key.weight", BF16, (PLE_DIM * PLE_HEADS, HC * H)),
                 (p + "ple_value.weight", BF16, (PLE_DIM * PLE_HEADS, H)),
@@ -187,11 +222,14 @@ def _bytes(name: str, kind: int, ne: tuple[int, ...], seed: int) -> bytes:
     return (np.float32(1.0) + words if rule == "gamma" else words).astype("<f4").tobytes()
 
 
-def write(path: Path, *, metadata_changes=None, drop=(), extra=(), experts=EXPERT_TYPES) -> Path:
-    return write_gguf(path, metadata(**(metadata_changes or {})), tensors(drop, extra, experts))
+def write(path: Path, *, metadata_changes=None, drop=(), extra=(), experts=EXPERT_TYPES, dense=False,
+          ple=True) -> Path:
+    changes = {**(dense_changes() if dense else {}), **({} if ple else no_ple_changes()),
+               **(metadata_changes or {})}
+    return write_gguf(path, metadata(**changes), tensors(drop, extra, experts, dense=dense, ple=ple))
 
 
-def mtp_tensors(drop=()) -> list[tuple[str, int, tuple[int, ...], bytes]]:
+def mtp_tensors(drop=(), *, dense=False) -> list[tuple[str, int, tuple[int, ...], bytes]]:
     """The MTP drafter GGUF of the tiny model (Strata's mtp-q2_0.gguf layout): BF16 matrices,
     F32 raw-gamma norms (BF16 words), Q2_0 experts with gate and up fused per expert."""
     w, heads, kv, d, index = HC * H, 2, 1, 32, 3 * 16
@@ -213,14 +251,23 @@ def mtp_tensors(drop=()) -> list[tuple[str, int, tuple[int, ...], bytes]]:
         (p + "self_attn.indexer.index_qk_proj.weight", BF16, (H, index)),
         (p + "self_attn.indexer.q_layernorm.weight", F32, (16,)),
         (p + "self_attn.indexer.k_layernorm.weight", F32, (16,)),
-        (p + "mlp.gate.weight", BF16, (H, E)),
-        (p + "mlp.shared_expert_gate.weight", BF16, (H, 1)),
-        (p + "mlp.shared_expert.gate_proj.weight", BF16, (H, F)),
-        (p + "mlp.shared_expert.up_proj.weight", BF16, (H, F)),
-        (p + "mlp.shared_expert.down_proj.weight", BF16, (F, H)),
-        (p + "mlp.experts.gate_up_proj", Q2_0, (H, 2 * F, E)),
-        (p + "mlp.experts.down_proj", Q2_0, (F, H, E)),
     ]
+    if dense:
+        specs += [
+            (p + "mlp.gate_proj.weight", BF16, (H, DENSE_F)),
+            (p + "mlp.up_proj.weight", BF16, (H, DENSE_F)),
+            (p + "mlp.down_proj.weight", BF16, (DENSE_F, H)),
+        ]
+    else:
+        specs += [
+            (p + "mlp.gate.weight", BF16, (H, E)),
+            (p + "mlp.shared_expert_gate.weight", BF16, (H, 1)),
+            (p + "mlp.shared_expert.gate_proj.weight", BF16, (H, F)),
+            (p + "mlp.shared_expert.up_proj.weight", BF16, (H, F)),
+            (p + "mlp.shared_expert.down_proj.weight", BF16, (F, H)),
+            (p + "mlp.experts.gate_up_proj", Q2_0, (H, 2 * F, E)),
+            (p + "mlp.experts.down_proj", Q2_0, (F, H, E)),
+        ]
     for mixer in ("attn_hyper_connection", "mlp_hyper_connection"):
         q = p + mixer + "."
         specs += [
@@ -241,9 +288,9 @@ def mtp_tensors(drop=()) -> list[tuple[str, int, tuple[int, ...], bytes]]:
     return out
 
 
-def write_mtp(path: Path, *, architecture="qwen4exp-mtp", drop=()) -> Path:
+def write_mtp(path: Path, *, architecture="qwen4exp-mtp", drop=(), dense=False) -> Path:
     items = [("general.architecture", 8, architecture), ("strata.mtp.expert_format", 8, "q2_0")]
-    return write_gguf(path, items, mtp_tensors(drop))
+    return write_gguf(path, items, mtp_tensors(drop, dense=dense))
 
 
 # The tiny vision tower: llama.cpp's qwen3vl_merger mmproj layout at width VH (two heads of 16),

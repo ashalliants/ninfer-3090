@@ -57,6 +57,12 @@ struct MoeParameters {
     const ExpertBank* bank = nullptr;
 };
 
+// The dense instances' SwiGLU: down(SiLU(gate x) * up x).
+struct DenseFfnParameters {
+    LinearParameters gate, up; // [I, H]
+    LinearParameters down;     // [H, I]
+};
+
 struct PleParameters {
     LinearParameters projection;            // BF16 [S*H + H, embed]: key rows, then value rows
     Tensor key_norm, query_norm, conv_norm; // FP32 [S*H] multipliers
@@ -66,7 +72,9 @@ struct PleParameters {
 struct BlockParameters {
     HyperConnectionParameters attn_hc, mlp_hc;
     std::variant<AttentionParameters, GdnParameters> mixer;
-    MoeParameters moe;
+    // Exactly one is set: the config's feed-forward kind.
+    std::optional<MoeParameters> moe;
+    std::optional<DenseFfnParameters> dense;
     std::optional<PleParameters> ple;
 };
 
@@ -84,10 +92,12 @@ struct MtpParameters {
     Tensor query_norm, key_norm;                        // BF16 [D], gamma
     Tensor index_query, index_key;                      // BF16 rows [H, index_heads * Di], [H, Di]
     Tensor index_query_norm, index_key_norm;            // BF16 [Di], gamma
+    // The routed feed-forward (bank set), or the dense one (dense set): the text model's kind.
     Tensor router, shared_score;                        // BF16 rows [H, E], [H, 1]
     Tensor shared_gate, shared_up;                      // BF16 rows [H, I_shared]
     Tensor shared_down;                                 // BF16 rows [I_shared, H]
     const ExpertBank* bank = nullptr;                   // ggml_rec_q2_0_q2_0, device memory
+    std::optional<DenseFfnParameters> dense;            // BF16 Linears
 };
 
 class Parameters {

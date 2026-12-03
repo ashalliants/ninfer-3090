@@ -50,8 +50,9 @@ inline constexpr int kProjectionMaxWeights = 8;
 /// projection_fp32 with each FP32 result rounded to BF16 (round to nearest even, as
 /// cast_fp32_to_bf16 rounds) and the rows split in order: first [N1, T] then second [N2, T],
 /// N1 + N2 the weights' rows. The same bits as projection_fp32, cast_fp32_to_bf16 and split_rows.
-/// T from 1 to 8 (projection_bf16_split_supported); one launch.
-[[nodiscard]] bool projection_bf16_split_supported(std::int32_t columns) noexcept;
+/// T from 1 to 8 and K at most 3072 (projection_bf16_split_supported); one launch. A wider K (Qwen4 27B's hidden
+/// 5120) takes projection_fp32, cast_fp32_to_bf16 and split_rows instead, which give the same bits.
+[[nodiscard]] bool projection_bf16_split_supported(std::int32_t columns, std::int32_t k) noexcept;
 void projection_bf16_split(const Tensor& x, std::span<const Tensor* const> weights, Tensor& first, Tensor& second,
                            cudaStream_t stream);
 
@@ -60,7 +61,7 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
 
 /// projection_fp32 with an input per weight: out's rows of weight i are weight i by inputs[i], each the same bits as
 /// projection_fp32(inputs[i], weight i). One launch for a layer's projections of different inputs. Every input has
-/// the same K and T, with T from 1 to 8 (projection_bf16_split_supported) and K at most 3072; with more than one
+/// the same K and T, with T from 1 to 8 and K at most 3072 (projection_bf16_split_supported); with more than one
 /// distinct input every weight's N is a multiple of 4 (a CTA's rows come from one input).
 void projection_fp32_inputs(std::span<const Tensor* const> inputs, std::span<const Tensor* const> weights, Tensor& out,
                             cudaStream_t stream);

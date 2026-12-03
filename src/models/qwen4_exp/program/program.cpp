@@ -515,7 +515,7 @@ struct SpecLayout {
             at                     = align(at + bytes);
             return here;
         };
-        out.ple       = take(w * W * 2);
+        out.ple       = take(c.ple ? w * W * 2 : 0);
         out.qsa_keys  = take(di * W * c.attention_layers * 2);
         out.mtp_keys  = take(di * W * 2);
         out.tails     = take(align(tail_bytes) * c.attention_layers);
@@ -556,7 +556,7 @@ struct SpecLayout {
             out.rows_gdn       = plan_gdn_replay_records(rows_builder, rows_spec);
             out.rows_gdn_bytes = align(out.rows_gdn.payload_bytes());
             out.rows_gdn_offset      = take(out.rows_gdn_bytes);
-            out.rows_ple             = take(w * W * lanes * 2);
+            out.rows_ple             = take(c.ple ? w * W * lanes * 2 : 0);
             out.rows_qsa_keys_stride = align(di * W * c.attention_layers * 2);
             out.rows_qsa_keys        = take(out.rows_qsa_keys_stride * lanes);
             out.rows_tails_layer_stride = align(tail_bytes * lanes);
@@ -613,72 +613,134 @@ std::size_t logit_columns_for(std::int32_t max_width, std::uint32_t lanes, bool 
                            : std::max<std::size_t>(static_cast<std::size_t>(max_width), lanes);
 }
 
+// The bytes of one column's n-gram rows (every head's row of the PLE volume); 0 without a PLE layer.
+std::size_t ngram_column_bytes(const TextConfig& c) {
+    if (!c.ple) { return 0; }
+    return static_cast<std::size_t>(c.ple->table.row_bytes) * NgramHash(c.ple->ngram, 0).heads();
+}
+
+// Options that act on parts the model does not have are refused rather than ignored: a dense model
+// (no routed experts) has no expert cache, frames, CPU miss service or expert-specific kernels, and
+// a model without a PLE layer reads no n-gram volume.
+void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
+    const auto refuse = [&c](const std::string& what) {
+        throw std::invalid_argument(model_label(c) + ": " + what);
+    };
+    if (!c.moe) {
+        const std::string dense = " acts on routed experts, which this dense model does not have: remove it";
+        if (o.partial_ram_residency) { refuse("--partial-ram-residency" + dense); }
+        if (o.cpu_verify_misses) { refuse("--cpu-verify-misses" + dense); }
+        if (o.prefill_cpu_share_num != 0) { refuse("--prefill-cpu-share" + dense); }
+        if (o.shared_expert_stream) { refuse("--shared-expert-stream" + dense); }
+        if (o.moe_precast_input) { refuse("--moe-precast-input" + dense); }
+        if (o.moe_gate_up_registers) { refuse("--moe-gate-up-registers" + dense); }
+        if (o.moe_fused_route) { refuse("--moe-fused-route" + dense); }
+        if (o.expert_cache_bytes) { refuse("--expert-cache-mib" + dense); }
+        if (!o.expert_state.empty()) { refuse("--expert-state" + dense); }
+        if (o.kv_base_tokens != 0) {
+            refuse("kv_base_tokens: a dense model maps its whole KV pool at startup (there are no expert frames for "
+                   "it to grow into): leave it at 0");
+        }
+        if (o.vision) {
+            refuse("--vision encodes images in lent expert-cache frames, and this dense model has no expert cache: "
+                   "remove --vision");
+        }
+    }
+    // The CPU expert path (miss service, worker team), the register gate/up variant and the int8 and
+    // fused-read mixer routes are built for Qwen3.8-Flash-Next's geometry only: experts [E, 2560, 640]
+    // and hidden 2560. The routed Qwen4-35B-A3B ([256, 2048, 512]) runs its experts on the GPU's narrow
+    // route alone (ops::offloaded_moe::kQwen4A3bShape).
+    if (c.moe && (c.hidden_size != 2560 || c.moe->intermediate != 640)) {
+        const std::string shape = " is built for Qwen3.8-Flash-Next's [E, 2560, 640] experts only, not this model's [" +
+                                  std::to_string(c.moe->experts) + ", " + std::to_string(c.hidden_size) + ", " +
+                                  std::to_string(c.moe->intermediate) + "]: remove it";
+        if (o.cpu_verify_misses) { refuse("--cpu-verify-misses" + shape); }
+        if (o.prefill_cpu_share_num != 0) { refuse("--prefill-cpu-share" + shape); }
+        if (o.moe_gate_up_registers) { refuse("--moe-gate-up-registers" + shape); }
+    }
+    if (c.hidden_size != 2560) {
+        const std::string width = " is built for hidden size 2560 (Qwen3.8-Flash-Next) only, not this model's " +
+                                  std::to_string(c.hidden_size) + ": remove it";
+        if (o.hc_fused_read) { refuse("--hc-fused-read" + width); }
+        if (o.hc_int8) { refuse("--hc-int8" + width); }
+    }
+    if (!c.ple) {
+        const std::string none = " reads the PLE n-gram volume, and this model has no PLE layer: remove it";
+        if (!o.ngram_volume.empty()) { refuse("an n-gram volume was given (--ngram-volume), but this model has no PLE layer"); }
+        if (o.ngram_ram_bytes != 0) { refuse("--ngram-ram-mib" + none); }
+        if (o.ngram_prefetch) { refuse("--ngram-prefetch" + none); }
+        if (o.ngram_flag_wait) { refuse("--ngram-flag-wait" + none); }
+    }
+}
+
 Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t public_tokens,
                    std::span<const std::uint64_t> strides) {
+    const std::string M = model_label(c); // the model in messages
     if (o.max_concurrency < 1 || o.max_concurrency > kMaximumLanes) {
         throw std::invalid_argument(
-            "Qwen3.8-Flash-Next serves one or two requests at once: use --max-concurrency 1 or 2 "
+            M + " serves one or two requests at once: use --max-concurrency 1 or 2 "
             "(three or more lanes lose to two on one RTX 3090: docs/maintainer/flash-next-lanes-spike.md)");
     }
     if (o.max_context == 0 || o.prefill_chunk == 0) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: max_context and prefill_chunk must be nonzero");
+        throw std::invalid_argument(M + ": max_context and prefill_chunk must be nonzero");
     }
     if (o.max_context > c.max_position_embeddings) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: max_context " + std::to_string(o.max_context) +
+        throw std::invalid_argument(M + ": max_context " + std::to_string(o.max_context) +
                                     " exceeds the model's " + std::to_string(c.max_position_embeddings) +
                                     " positions");
     }
     if (public_tokens == 0 || public_tokens > c.vocab_size) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: the tokenizer's domain exceeds the vocabulary");
+        throw std::invalid_argument(M + ": the tokenizer's domain exceeds the vocabulary");
     }
     if (o.mtp_draft_tokens > 7) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next verifies at most 7 MTP drafts per round: use --draft-tokens 1..7");
+        throw std::invalid_argument(M + " verifies at most 7 MTP drafts per round: use --draft-tokens 1..7");
     }
     if (o.mtp_joint_acceptance && o.mtp_fixed_drafts) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --mtp-joint-acceptance chooses how many drafts each round "
+        throw std::invalid_argument(M + ": --mtp-joint-acceptance chooses how many drafts each round "
                                     "verifies and --mtp-fixed always verifies --draft-tokens: use one of them");
     }
     if (o.cpu_verify_misses && o.mtp_draft_tokens == 0) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --cpu-verify-misses computes MTP verification rounds' misses "
+        throw std::invalid_argument(M + ": --cpu-verify-misses computes MTP verification rounds' misses "
                                     "on the CPU and needs --spec mtp: add --spec mtp or remove --cpu-verify-misses");
     }
     if (o.cpu_verify_workers < 1 || o.cpu_verify_workers > 64) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --cpu-verify-workers must be in [1, 64]");
+        throw std::invalid_argument(M + ": --cpu-verify-workers must be in [1, 64]");
     }
     if (o.prefill_cpu_share_den < 1 || o.prefill_cpu_share_den > 32767 ||
         o.prefill_cpu_share_num > o.prefill_cpu_share_den) {
         throw std::invalid_argument(
-            "Qwen3.8-Flash-Next: --prefill-cpu-share must be a fraction in [0, 1] (denominator 1..32767)");
+            M + ": --prefill-cpu-share must be a fraction in [0, 1] (denominator 1..32767)");
     }
     if (o.prefill_cpu_max_columns < 1 ||
         o.prefill_cpu_max_columns > static_cast<std::uint32_t>(ops::offloaded_moe::kMaxCpuSplitColumns)) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --prefill-cpu-max-columns must be 1..64");
+        throw std::invalid_argument(M + ": --prefill-cpu-max-columns must be 1..64");
     }
     if (o.gdn_async_commit && o.mtp_draft_tokens == 0) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --gdn-async-commit folds MTP verification commits on a side "
+        throw std::invalid_argument(M + ": --gdn-async-commit folds MTP verification commits on a side "
                                     "stream and needs --spec mtp: add --spec mtp or remove --gdn-async-commit");
     }
     // Refused here too, not only by the serve parser and Qwen4ExpInstance: a Program built without
     // them would otherwise throw at its first MoE call, possibly inside a graph capture.
     if (o.moe_gate_up_registers && !o.moe_precast_input) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --moe-gate-up-registers reads the input that "
+        throw std::invalid_argument(M + ": --moe-gate-up-registers reads the input that "
                                     "--moe-precast-input casts once per call: add --moe-precast-input or remove "
                                     "--moe-gate-up-registers");
     }
     if (o.hc_fused_read && !o.hc_int8) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --hc-fused-read reads the int8 mixer copies that --hc-int8 "
+        throw std::invalid_argument(M + ": --hc-fused-read reads the int8 mixer copies that --hc-int8 "
                                     "makes: add --hc-int8 or remove --hc-fused-read");
     }
     (void)plan_hot_embedding(c.vocab_size, c.hidden_size, o.hot_embedding_rows,
                              o.hot_embedding_format); // refuses N above the vocabulary
     if (o.partial_ram_residency && o.vision) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --partial-ram-residency lends no expert frames, and images are "
+        throw std::invalid_argument(M + ": --partial-ram-residency lends no expert frames, and images are "
                                     "encoded in lent frames: remove --vision or --partial-ram-residency");
     }
     if (o.partial_ram_residency && o.kv_base_tokens != 0) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: --partial-ram-residency maps the whole KV at startup (it "
+        throw std::invalid_argument(M + ": --partial-ram-residency maps the whole KV at startup (it "
                                     "takes no expert frames): leave kv_base_tokens at 0");
     }
+    refuse_absent_parts(o, c);
     Layout d;
     d.drafts       = static_cast<std::int32_t>(o.mtp_draft_tokens);
     d.max_width    = 1 + d.drafts;
@@ -697,11 +759,11 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     d.base_pages = std::min(d.pool_pages, std::max(1U, base_tokens / kPagedKVPageSize));
     // Partial RAM residency backs the whole pool at startup: a growth would take frames whose
     // experts may live only in VRAM.
-    if (o.partial_ram_residency) { d.base_pages = d.pool_pages; }
+    // A dense model does too: it has no frames for the pool to grow into.
+    if (o.partial_ram_residency || !c.moe) { d.base_pages = d.pool_pages; }
     // The drafter's KV is one more attention layer through the same block table.
     d.kv         = KvLayout::plan(c, d.pool_pages, c.attention_layers + (d.drafts > 0 ? 1U : 0U),
                                   static_cast<std::size_t>(d.pages) * d.lanes);
-    const NgramHash hash(c.ple.ngram, 0);
     // stage_rows_verify_inputs writes B * W columns of ids/positions/rope/ngram (B <= lanes, W <=
     // max_width) into the same io.ids/io.positions/io.rope/io.ngram regions IoLayout::plan sizes
     // from `columns` -- with --mtp-rows-verify the IO arena must be sized for at least that product,
@@ -714,15 +776,15 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
                                     static_cast<std::size_t>(d.max_width) * d.lanes)
             : static_cast<std::size_t>(d.columns);
     d.expert_route_columns = static_cast<std::int32_t>(io_columns);
-    d.io = IoLayout::plan(io_columns, static_cast<std::size_t>(c.ple.table.row_bytes) * hash.heads(),
+    d.io = IoLayout::plan(io_columns, ngram_column_bytes(c),
                           static_cast<std::size_t>(d.max_width), static_cast<std::size_t>(d.drafts), o.vision,
                           d.lanes);
     d.gdn_conv      = std::size_t(c.gdn.conv_channels()) * (c.gdn.conv_kernel - 1) * 2;
     d.gdn_recurrent = std::size_t(c.gdn.key_head_dim) * c.gdn.value_head_dim * c.gdn.value_heads * 4;
-    d.ple           = std::size_t(c.residual_width()) * c.ple.conv_span() * 2;
+    d.ple           = c.ple ? std::size_t(c.residual_width()) * c.ple->conv_span() * 2 : 0;
     d.tail          = std::size_t(c.qsa.index_head_dim) * (c.qsa.compress_ratio - 1) * 2;
-    // One lane's state image: GDN, PLE and QSA tail state, the PLE slot word, then (with MTP) the
-    // drafter's tail. The device backing holds every lane's copy of each piece next to each other
+    // One lane's state image: GDN, PLE (a model with a PLE layer) and QSA tail state, the PLE slot
+    // word, then (with MTP) the drafter's tail. The device backing holds every lane's copy of each piece next to each other
     // (the slotted Ops index the pieces by slot).
     {
         std::size_t image = 0, at = 0;
@@ -738,7 +800,7 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
             section(d.gdn_conv);
             section(d.gdn_recurrent);
         }
-        section(d.ple);
+        if (c.ple) { section(d.ple); }
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) { section(d.tail); }
         image += align(sizeof(std::int32_t)); // the slot word: not part of a lane's image
         if (d.drafts > 0) { section(d.tail); }
@@ -748,14 +810,18 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     }
     if (d.drafts > 0) { d.spec = SpecLayout::plan(c, d.drafts, d.tail, d.gdn_conv, d.lanes, o); }
     for (const std::uint64_t stride : strides) { d.frame_stride = std::max(d.frame_stride, stride); }
-    if (d.frame_stride == 0) { throw std::invalid_argument("Qwen3.8-Flash-Next: no expert banks"); }
+    // A routed model has one expert bank per layer; a dense model has none (no frames, no staging).
+    if (c.moe && d.frame_stride == 0) { throw std::invalid_argument(M + ": no expert banks"); }
+    if (!c.moe && !strides.empty()) {
+        throw std::invalid_argument("Qwen4Exp: a dense model has no expert banks, but expert strides were given");
+    }
     d.staging    = static_cast<std::size_t>(kStagingSlots) * d.frame_stride;
     d.mask_words = (static_cast<std::size_t>(public_tokens) + 31) / 32;
     // The forward at the widest call, sampling and the logits cast; the static arena covers prefill
     // chunks too (no wide arena lent from the frames).
     int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, o.device) != cudaSuccess || sms <= 0) {
-        throw std::runtime_error("Qwen3.8-Flash-Next: cannot read the device's multiprocessor count");
+        throw std::runtime_error(M + ": cannot read the device's multiprocessor count");
     }
     // A rows round decodes and samples one row per lane, so neither a --prefill-chunk below the lane
     // count nor a one-row sampling profile may size the workspace below that round. Under
@@ -926,19 +992,23 @@ public:
 
     ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options)
         : parameters_(parameters), device_(device), c_(parameters.model.config()), options_(std::move(options)),
-          volume_(options_.ngram_volume, c_.ple.table), hash_(c_.ple.ngram, 0),
           plan_(plan_layout(options_, c_, parameters.model.resources().public_token_count, strides(parameters))) {
         exempt_process_from_power_throttling();
         // Relaxed drafting's tokenizer facts, refused here when the tokenizer cannot give them.
         if (options_.relaxed_drafting) {
             relaxed_tokens_ = qwen3_5::frontend::relaxed_drafting_tokens(*parameters.model.resources().tokenizer);
         }
-        // A read after ngram_keepalive_ms of idleness within a minute of a request keeps the volume's
-        // drive awake (a zero period leaves the keep-alive off).
-        volume_.set_keepalive(std::chrono::milliseconds(options_.ngram_keepalive_ms),
-                              std::chrono::milliseconds(kNgramKeepaliveWindowMs));
-        // --ngram-ram-mib: a prefix of the volume's blocks loads into RAM in the background.
-        volume_.hold_in_ram(options_.ngram_ram_bytes);
+        if (c_.ple) {
+            // The PLE layer's n-gram volume (a model without a PLE layer reads none).
+            volume_.emplace(options_.ngram_volume, c_.ple->table);
+            hash_.emplace(c_.ple->ngram, 0);
+            // A read after ngram_keepalive_ms of idleness within a minute of a request keeps the
+            // volume's drive awake (a zero period leaves the keep-alive off).
+            volume_->set_keepalive(std::chrono::milliseconds(options_.ngram_keepalive_ms),
+                                   std::chrono::milliseconds(kNgramKeepaliveWindowMs));
+            // --ngram-ram-mib: a prefix of the volume's blocks loads into RAM in the background.
+            volume_->hold_in_ram(options_.ngram_ram_bytes);
+        }
         vocab_ = dim(c_.vocab_size);
 
         // Every fixed allocation is checked against the plan and against device free memory (an
@@ -1069,14 +1139,17 @@ public:
         if (plan_.bytes.lora != 0) { build_lora_table(); }
         allocated += plan_.bytes.lora;
 
-        std::vector<const std::uint8_t*> banks;
-        std::vector<std::uint64_t> bank_strides;
-        for (const auto& bank : parameters_.model.expert_banks()) {
-            banks.push_back(bank.host_records);
-            bank_strides.push_back(bank.record_stride);
+        if (c_.moe) {
+            // A dense model has no routed experts: no residency, frames, expert cache or stream.
+            std::vector<const std::uint8_t*> banks;
+            std::vector<std::uint64_t> bank_strides;
+            for (const auto& bank : parameters_.model.expert_banks()) {
+                banks.push_back(bank.host_records);
+                bank_strides.push_back(bank.record_stride);
+            }
+            residency_ = std::make_unique<ExpertResidency>(c_, std::move(banks), std::move(bank_strides),
+                                                           plan_.expert_route_columns, device_.device, partial_setup());
         }
-        residency_ = std::make_unique<ExpertResidency>(c_, std::move(banks), std::move(bank_strides),
-                                                       plan_.expert_route_columns, device_.device, partial_setup());
         allocated += plan_.bytes.residency;
         // Partial RAM residency: the CPU miss service reads the residency's host slot tables.
         if (options_.partial_ram_residency && plan_.bytes.cpu_misses != 0) { start_cpu_misses(); }
@@ -1092,7 +1165,7 @@ public:
 
         // The VRAM expert cache takes what the fixed allocations, the reserve for graph executables
         // and the display headroom leave.
-        if (options_.expert_cache) {
+        if (options_.expert_cache && residency_) {
             VramDemand demand;
             demand.headroom    = options_.vram_headroom;
             // Partial RAM residency keeps the pool's startup size: a shrink would evict experts held
@@ -1161,7 +1234,10 @@ public:
                     std::initializer_list<std::int32_t>{dim(c_.gdn.key_head_dim), dim(c_.gdn.value_head_dim),
                                                         dim(c_.gdn.value_heads), slots});
             }
-            state.ple_conv = Tensor(piece(), DType::BF16, {dim(c_.residual_width()), dim(c_.ple.conv_span()), slots});
+            if (c_.ple) {
+                state.ple_conv =
+                    Tensor(piece(), DType::BF16, {dim(c_.residual_width()), dim(c_.ple->conv_span()), slots});
+            }
             for (std::uint32_t l = 0; l < c_.attention_layers; ++l) {
                 state.qsa_tails.emplace_back(piece(), DType::BF16, std::initializer_list<std::int32_t>{di, r - 1, slots});
             }
@@ -1177,7 +1253,7 @@ public:
         {
             // Layer l's tail of lane s: its section's base plus s tails; the sections of consecutive
             // layers sit one section apart.
-            const std::size_t first_tail = 2ULL * c_.gdn_layers + 1;
+            const std::size_t first_tail = 2ULL * c_.gdn_layers + (c_.ple ? 1 : 0);
             tail_layer_stride_ = c_.attention_layers > 1
                                      ? plan_.sections.at(first_tail + 1).at - plan_.sections.at(first_tail).at
                                      : plan_.tail;
@@ -1215,6 +1291,7 @@ public:
         }
         if (plan_.drafts > 0) { bind_speculation(); }
         execution::ForwardExperts experts;
+        if (residency_) {
         experts.frame_base    = residency_->frame_base();
         experts.frame_stride  = residency_->frame_stride();
         experts.route_log     = residency_->route_log();
@@ -1271,12 +1348,14 @@ public:
             for (const auto& bank : parameters_.model.expert_banks()) {
                 stream_banks.push_back({bank.host_records, bank.record_stride});
             }
-            stream_ = std::make_unique<execution::ExpertStream>(c_.num_hidden_layers, c_.moe.experts, std::move(stream_banks),
+            stream_ = std::make_unique<execution::ExpertStream>(c_.num_hidden_layers, c_.moe->experts, std::move(stream_banks),
                                                                 const_cast<std::uint8_t*>(residency_->frame_base()),
                                                                 residency_->frame_stride());
             experts.stream = stream_.get();
         }
-        ngram_next_ = PinnedHostBuffer(plan_.io.bytes - plan_.io.ngram);
+        } // residency_
+        // A model without a PLE layer reads no rows: a one-byte stand-in (a pinned buffer is never empty).
+        ngram_next_ = PinnedHostBuffer(std::max<std::size_t>(1, plan_.io.bytes - plan_.io.ngram));
         forward_ = std::make_unique<execution::Forward>(
             parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts), std::move(drafter),
             forward_options());
@@ -1296,7 +1375,7 @@ public:
         select_lane(0);
         warm_vision();
         warm_start_experts();
-        if (options_.expert_cache && !options_.partial_ram_residency && residency_->frames() != 0) {
+        if (options_.expert_cache && !options_.partial_ram_residency && expert_frames() != 0) {
             fill_free_frames_on_slow_link();
         }
         device_.synchronize();
@@ -1319,7 +1398,7 @@ public:
         }
         if (residency_ && residency_->partial()) {
             try {
-                diagnostic("partial RAM residency: " + std::to_string(residency_->stats().write_backs) +
+                diagnostic("partial RAM residency: " + std::to_string(cache_stats().write_backs) +
                            " experts held only in VRAM were written back to RAM");
             } catch (...) {}
         }
@@ -1561,7 +1640,7 @@ public:
         const cudaStream_t s = device_.stream;
         wait_flag_sequence(ngram_flag_device_, static_cast<std::uint32_t*>(ngram_sequence_.p), ngram_error_device_,
                            s);
-        const std::size_t rows = static_cast<std::size_t>(width) * hash_.heads() * c_.ple.table.row_bytes;
+        const std::size_t rows = static_cast<std::size_t>(width) * ngram_column_bytes(c_);
         upload_pinned(static_cast<std::byte*>(io_device_.p) + plan_.io.ngram,
                       static_cast<std::byte*>(io_host_.data()) + plan_.io.ngram, rows, s);
     }
@@ -1674,13 +1753,37 @@ public:
         check_cpu_misses("--prefill-cpu-share", "a prefill call");
     }
 
+    // The n-gram volume's counters (zero without a PLE layer).
+    NgramVolume::Counters ngram_counters() const noexcept { return volume_ ? volume_->counters() : NgramVolume::Counters{}; }
+
+    // A call's n-gram rows, [row bytes, heads, columns] U8; empty without a PLE layer (the forward
+    // reads none).
+    Tensor ngram_rows_view(std::byte* at, std::int32_t columns) const {
+        if (!hash_) { return {}; }
+        return Tensor(at, DType::U8, {dim(c_.ple->table.row_bytes), dim(hash_->heads()), columns});
+    }
+
+    // The expert cache's counters and frames (zero for a dense model, which has no expert cache).
+    ExpertResidency::Stats cache_stats() const noexcept { return residency_ ? residency_->stats() : ExpertResidency::Stats{}; }
+    std::uint32_t expert_frames() const noexcept { return residency_ ? residency_->frames() : 0; }
+    // A round's expert cache steps; a dense model's rounds have none.
+    void cache_before_round(cudaStream_t s) {
+        if (residency_) { residency_->before_round(s); }
+    }
+    void cache_route_download(cudaStream_t s, std::int32_t columns) {
+        if (residency_) { residency_->enqueue_route_download(s, columns); }
+    }
+    void cache_after_round(cudaStream_t s, std::int32_t columns, std::size_t per_layer_budget) {
+        if (residency_) { residency_->after_round(s, columns, per_layer_budget); }
+    }
+
     const ProgramDevicePlan& device_plan() const noexcept { return plan_.bytes; }
     const VramSizing& vram_sizing() const noexcept { return sizing_; }
 
     Program::ExpertCacheCounters cache_counters() const noexcept {
-        const auto& s = residency_->stats();
+        const auto& s = cache_stats();
         return {.routed = s.routed, .hits = s.hits, .promotions = s.promotions, .seeded = s.seeded,
-                .frames = residency_->frames()};
+                .frames = expert_frames()};
     }
 
     static ProgramDevicePlan plan_device(const ProgramOptions& options, const TextConfig& config,
@@ -1999,8 +2102,8 @@ public:
                 if (group.frontier > L().reused) { L().captures.push_back(group); }
             }
         }
-        L().cache_at_admission = residency_->stats();
-        L().ngram_at_admission = volume_.counters();
+        L().cache_at_admission = cache_stats();
+        L().ngram_at_admission = ngram_counters();
         L().phase              = Phase::Prefill;
         out.published            = true;
         out.sequence             = handle();
@@ -2095,12 +2198,12 @@ public:
                 !any_lease() && width <= kServedCallColumns ? decode_budget(static_cast<std::uint32_t>(width)) : 0;
             if (last) {
                 const bool failed_constraint = sample(begin + width - 1, masks);
-                residency_->enqueue_route_download(device_.stream, width);
+                cache_route_download(device_.stream, width);
                 const auto wait = Clock::now();
                 device_.synchronize();
                 out.timing.device_wait_ns = elapsed_ns(wait);
                 const TokenId token = sampled_token();
-                residency_->after_round(device_.stream, width, promotions);
+                cache_after_round(device_.stream, width, promotions);
                 check_cpu_prefill(); // before anything of the call is kept
                 if (owns_lease) { return_lease(); }
                 return_vision();
@@ -2112,11 +2215,11 @@ public:
                 out.pending.emplace(ContractAccess::make_pending(this, pending_, handle(), {&pending_token_, 1}, out.timing,
                                                                  failed_constraint));
             } else {
-                residency_->enqueue_route_download(device_.stream, width);
+                cache_route_download(device_.stream, width);
                 const auto wait = Clock::now();
                 device_.synchronize();
                 out.timing.device_wait_ns = elapsed_ns(wait);
-                residency_->after_round(device_.stream, width, promotions);
+                cache_after_round(device_.stream, width, promotions);
                 check_cpu_prefill();
                 apply_vram_target(false);
                 out.timing.submit_host_ns = elapsed_ns(start) - out.timing.device_wait_ns;
@@ -2175,7 +2278,7 @@ public:
             // the volume; the rest of the forward follows their upload (--ngram-flag-wait: in the
             // same graph, behind the flag the host raises once the rows are in the pinned block).
             upload_inputs(position, 1);
-            residency_->before_round(device_.stream);
+            cache_before_round(device_.stream);
             join_gdn_fold(); // the front reads and writes the recurrent state
             if (rows_in_graph(G().front_runs > 0 && G().back_runs > 0)) {
                 run_decode_round();
@@ -2191,7 +2294,7 @@ public:
             }
             L().state_tokens += 1;
             const bool failed_constraint = sample(position, masks);
-            residency_->enqueue_route_download(device_.stream, 1);
+            cache_route_download(device_.stream, 1);
             const auto wait = Clock::now();
             {
                 const nvtx::ScopedRange waiting(nvtx::Name::DecodeOrdinaryWait, nvtx::Category::Decode);
@@ -2260,9 +2363,9 @@ public:
             while (begin < end) {
                 const std::int32_t width = std::min(plan_.chunk, end - begin);
                 run_call(begin, width, false);
-                residency_->enqueue_route_download(device_.stream, width);
+                cache_route_download(device_.stream, width);
                 device_.synchronize();
-                residency_->after_round(device_.stream, width, kDecodePromotionsPerLayer);
+                cache_after_round(device_.stream, width, kDecodePromotionsPerLayer);
                 check_cpu_prefill();
                 L().state_tokens += static_cast<std::uint32_t>(width);
                 begin += width;
@@ -2341,8 +2444,8 @@ public:
             const bool first = L().history.size() == L().prompt_tokens;
             if (first) {
                 L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
-                L().cache_at_decode     = residency_->stats();
-                L().ngram_at_decode     = volume_.counters();
+                L().cache_at_decode     = cache_stats();
+                L().ngram_at_decode     = ngram_counters();
             }
             L().history.push_back(pending_token_);
             // The drafter's cell of the round's position, from its exported residual.
@@ -3568,19 +3671,20 @@ private:
 
     // Reads the n-gram rows each column reads into the pinned block; returns their bytes.
     std::size_t read_rows(std::int32_t begin, std::int32_t width) {
+        if (!volume_) { return 0; } // no PLE layer: no rows
         const auto& io = plan_.io;
         auto* host     = static_cast<std::byte*>(io_host_.data());
         // n-gram rows: the window of ngram_size - 1 earlier tokens, EOS-padded at the start.
-        row_ids_.resize(static_cast<std::size_t>(width) * hash_.heads());
-        ngram_window_rows(hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
-        const std::size_t row_bytes = c_.ple.table.row_bytes;
-        const std::size_t rows      = static_cast<std::size_t>(width) * hash_.heads() * row_bytes;
+        row_ids_.resize(static_cast<std::size_t>(width) * hash_->heads());
+        ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
+        const std::size_t row_bytes = c_.ple->table.row_bytes;
+        const std::size_t rows      = static_cast<std::size_t>(width) * hash_->heads() * row_bytes;
         if (next_begin_ == begin && next_width_ == width && next_lane_ == cur_) {
             std::memcpy(host + io.ngram, ngram_next_.data(), rows);
             next_begin_ = -1;
         } else {
             // Another lane's prefetched call stays for that lane's next call.
-            volume_.read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+            volume_->read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
         }
         return rows;
     }
@@ -3588,27 +3692,29 @@ private:
     // The n-gram rows of one decode column per row (the lane's token at its state position) into
     // the pinned block; returns their bytes.
     std::size_t read_rows_of(std::span<const std::uint32_t> rows_lanes) {
+        if (!volume_) { return 0; } // no PLE layer: no rows
         const auto& io = plan_.io;
         auto* host     = static_cast<std::byte*>(io_host_.data());
-        const std::size_t heads = hash_.heads();
+        const std::size_t heads = hash_->heads();
         row_ids_.resize(rows_lanes.size() * heads);
         for (std::size_t b = 0; b < rows_lanes.size(); ++b) {
             const Lane& lane = lanes_[rows_lanes[b]];
-            ngram_window_rows(hash_, lane.history, {}, static_cast<std::int64_t>(lane.state_tokens), 1,
+            ngram_window_rows(*hash_, lane.history, {}, static_cast<std::int64_t>(lane.state_tokens), 1,
                               ngram_window_, std::span<std::uint32_t>(row_ids_).subspan(b * heads, heads));
         }
-        const std::size_t row_bytes = c_.ple.table.row_bytes;
-        volume_.read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+        const std::size_t row_bytes = c_.ple->table.row_bytes;
+        volume_->read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
         return row_ids_.size() * row_bytes;
     }
 
     // Reads the n-gram rows of positions [begin, begin + width) into ngram_next_ (the next call's
     // stage takes them from there).
     void prefetch_rows(std::int32_t begin, std::int32_t width) {
-        row_ids_.resize(static_cast<std::size_t>(width) * hash_.heads());
-        ngram_window_rows(hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
-        volume_.read_rows(row_ids_, std::span<std::byte>(static_cast<std::byte*>(ngram_next_.data()),
-                                                         row_ids_.size() * c_.ple.table.row_bytes));
+        if (!volume_) { return; } // no PLE layer: nothing to read ahead
+        row_ids_.resize(static_cast<std::size_t>(width) * hash_->heads());
+        ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
+        volume_->read_rows(row_ids_, std::span<std::byte>(static_cast<std::byte*>(ngram_next_.data()),
+                                                          row_ids_.size() * c_.ple->table.row_bytes));
         next_begin_ = begin;
         next_width_ = width;
         next_lane_  = cur_;
@@ -3619,10 +3725,11 @@ private:
     // on the history, so this runs on the Program thread while the draft graph runs on the device;
     // the volume's read is not reentrant, so no other thread may do it.
     void prefetch_anchor_rows() {
+        if (!volume_) { return; } // refused at startup without a PLE layer; kept safe here
         const std::vector<std::uint32_t> rows =
-            ngram_window_rows(hash_, L().history, {}, static_cast<std::int64_t>(L().state_tokens), 1);
-        prefetch_sink_.resize(rows.size() * c_.ple.table.row_bytes);
-        volume_.read_rows(rows, prefetch_sink_);
+            ngram_window_rows(*hash_, L().history, {}, static_cast<std::int64_t>(L().state_tokens), 1);
+        prefetch_sink_.resize(rows.size() * c_.ple->table.row_bytes);
+        volume_->read_rows(rows, prefetch_sink_);
     }
 
     // The width of a prefill call. A half-width first call (to start the GPU after fewer n-gram
@@ -3698,7 +3805,7 @@ private:
         const std::uint32_t can     = residency_->lendable();
         if (can < work_frames + 2) { return false; } // a small cache: static calls through staging
         const std::uint32_t ring =
-            std::min({2 * c_.moe.experts, (can - work_frames) & ~1U, ring_need(widest, work_frames)});
+            std::min({2 * c_.moe->experts, (can - work_frames) & ~1U, ring_need(widest, work_frames)});
         lease_          = residency_->lend(work_frames + ring, device_.stream);
         lease_owner_    = cur_;
         auto* base      = static_cast<std::byte*>(lease_.memory.data);
@@ -3741,7 +3848,7 @@ private:
             num = all ? 1 : static_cast<int>(options_.prefill_cpu_share_num);
             den = all ? 1 : static_cast<int>(options_.prefill_cpu_share_den);
         }
-        const std::uint32_t E = c_.moe.experts, layers = c_.num_hidden_layers;
+        const std::uint32_t E = c_.moe->experts, layers = c_.num_hidden_layers;
         const std::int32_t* table = residency_->host_table();
         std::uint32_t most = 0;
         for (std::uint32_t l = 0; l < layers; ++l) {
@@ -3798,7 +3905,7 @@ private:
         // device_.synchronize() does not cover the expert copy stream: an aborted wide call can leave
         // its copies running into the ring frames give_back is about to hand to the cache.
         auto drain  = [&] { if (stream_) { stream_->drain(); } };
-        auto give   = [&] { refilled_ += residency_->give_back(lease_, device_.stream); };
+        auto give   = [&] { refilled_ += residency_->give_back(lease_, device_.stream); }; // a lease implies a residency
         auto frames = [&] { frames_now_ = residency_->frames(); };
         run_all(drain, give, frames);
     }
@@ -3973,7 +4080,7 @@ private:
     // lent frames like a request's: the tower's kernels and Linear routes set themselves up here
     // (2-7 s measured on the first image of a process) instead of in the first request.
     void warm_vision() {
-        if (!parameters_.vision || residency_->frames() == 0) { return; }
+        if (!parameters_.vision || expert_frames() == 0) { return; }
         const auto& model  = parameters_.model;
         const auto& config = *model.vision_config();
         const std::int32_t side = 16;
@@ -4086,8 +4193,7 @@ private:
         b.logit_columns    = Tensor(base + io.logit_columns, DType::I32, {round ? width : 1});
         if (steering_table_.directions != nullptr) { b.steer = Tensor(base + io.steer, DType::I32, {width}); }
         if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {1}); }
-        b.ngram_rows       = Tensor(base + io.ngram, DType::U8,
-                                    {dim(c_.ple.table.row_bytes), dim(hash_.heads()), width});
+        b.ngram_rows       = ngram_rows_view(base + io.ngram, width);
         b.verify           = verify;
         if (round && plan_.drafts > 0) {
             b.residual_out = Tensor(static_cast<std::byte*>(spec_backing_.p) + plan_.spec.residuals, DType::BF16,
@@ -4101,7 +4207,7 @@ private:
     // the call also writes the drafter's cells of its positions.
     void run_call(std::int32_t begin, std::int32_t width, bool wide) {
         stage_inputs(begin, width);
-        residency_->before_round(device_.stream);
+        cache_before_round(device_.stream);
         auto b = batch(width);
         // --prefill-cpu-share: the call hands the CPU its share of each layer's misses (a call wider
         // than the prefill channel's columns stays on the GPU). A streamed call first leaves each
@@ -4264,7 +4370,7 @@ private:
                 }
             }
             stage_rows_inputs(lanes);
-            residency_->before_round(device_.stream);
+            cache_before_round(device_.stream);
             run_rows_part(lanes, Part::Front);
             {
                 const nvtx::ScopedRange rows(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode);
@@ -4275,7 +4381,7 @@ private:
             run_rows_part(lanes, Part::Back);
             for (std::int32_t b = 0; b < B; ++b) { ++lanes_[lanes[static_cast<std::size_t>(b)]].state_tokens; }
             sample_rows(lanes, masks, constraint_failed);
-            residency_->enqueue_route_download(device_.stream, B);
+            cache_route_download(device_.stream, B);
             const auto wait = Clock::now();
             {
                 const nvtx::ScopedRange waiting(nvtx::Name::DecodeOrdinaryWait, nvtx::Category::Decode);
@@ -4353,7 +4459,7 @@ private:
         b.rope_positions   = Tensor(base + io.rope, DType::I32, {B, 3});
         b.row_rope         = Tensor(base + io.rows_rope, DType::I32, {3, B});
         b.block_start_rope = Tensor(base + io.rows_block, DType::I32, {3, B});
-        b.ngram_rows       = Tensor(base + io.ngram, DType::U8, {dim(c_.ple.table.row_bytes), dim(hash_.heads()), B});
+        b.ngram_rows       = ngram_rows_view(base + io.ngram, B);
         if (steering_table_.directions != nullptr) { b.steer = Tensor(base + io.steer, DType::I32, {B}); }
         if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {B}); }
         if (plan_.drafts > 0) {
@@ -4539,8 +4645,8 @@ private:
             const bool first = L().history.size() == L().prompt_tokens;
             if (first) {
                 L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
-                L().cache_at_decode     = residency_->stats();
-                L().ngram_at_decode     = volume_.counters();
+                L().cache_at_decode     = cache_stats();
+                L().ngram_at_decode     = ngram_counters();
             }
             L().history.push_back(round_tokens_[b]);
             // The drafter's cell of the round's position, from the row's exported residual.
@@ -4657,7 +4763,7 @@ private:
         const auto& s = plan_.spec;
         execution::ForwardVerify v;
         v.gdn        = *records;
-        v.ple_inputs = Tensor(spec_base() + s.ple, DType::BF16, {dim(c_.residual_width()), W});
+        if (c_.ple) { v.ple_inputs = Tensor(spec_base() + s.ple, DType::BF16, {dim(c_.residual_width()), W}); }
         v.qsa_keys   = Tensor(spec_base() + s.qsa_keys, DType::BF16,
                               {dim(c_.qsa.index_head_dim), W, dim(c_.attention_layers)});
         const std::int32_t di = dim(c_.qsa.index_head_dim), r = dim(c_.qsa.compress_ratio);
@@ -4689,7 +4795,9 @@ private:
         const std::int32_t di = dim(c_.qsa.index_head_dim), r = dim(c_.qsa.compress_ratio);
         execution::ForwardRowsVerify v;
         v.gdn        = *records;
-        v.ple_inputs = Tensor(spec_base() + s.rows_ple, DType::BF16, {dim(c_.residual_width()), W, lanes});
+        if (c_.ple) {
+            v.ple_inputs = Tensor(spec_base() + s.rows_ple, DType::BF16, {dim(c_.residual_width()), W, lanes});
+        }
         for (std::uint32_t l = 0; l < c_.attention_layers; ++l) {
             v.qsa_tails.emplace_back(spec_base() + s.rows_tails + s.rows_tails_layer_stride * l, DType::BF16,
                                      std::initializer_list<std::int32_t>{di, r - 1, lanes});
@@ -5010,7 +5118,7 @@ private:
         words[sp.w_lengths] = S;
         words[sp.w_anchors] = L().history[history - 1];
         upload_pinned(spec_words_device(), words, 4 * sp.w_mtp_ids, s);
-        residency_->before_round(s);
+        cache_before_round(s);
         const execution::ForwardVerify view = verify_view(W);
         const std::uint32_t split          = forward_->rows_layer();
         const Tensor wide32(logits32_.data, DType::FP32, {vocab_, W});
@@ -5052,7 +5160,7 @@ private:
             replay(G().verify_back.at(w), G().verify_back_exec.at(w), G().verify_back_runs.at(w), back);
         }
         L().history.resize(history);
-        residency_->enqueue_route_download(s, W);
+        cache_route_download(s, W);
         // A constrained row's masks, filled on the host while the forward runs (the drafts are
         // already here) and uploaded ahead of acceptance.
         ops::SamplingMask mask;
@@ -5251,8 +5359,8 @@ private:
         }
         if (L().history.size() == L().prompt_tokens) {
             L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
-            L().cache_at_decode     = residency_->stats();
-            L().ngram_at_decode     = volume_.counters();
+            L().cache_at_decode     = cache_stats();
+            L().ngram_at_decode     = ngram_counters();
         }
         for (std::int32_t j = 0; j < k; ++j) { L().history.push_back(pending_tokens_[static_cast<std::size_t>(j)]); }
         L().state_tokens += static_cast<std::uint32_t>(k);
@@ -5278,8 +5386,10 @@ private:
         ops::qsa_commit_tails(Tensor(spec_base() + sp.qsa_keys, DType::BF16,
                                      {dim(c_.qsa.index_head_dim), W, dim(c_.attention_layers)}),
                               positions, commit, tail0, static_cast<std::int64_t>(tail_layer_stride_), s);
-        ops::ple_conv_commit(Tensor(spec_base() + sp.ple, DType::BF16, {dim(c_.residual_width()), W, 1}), commit,
-                             ple_state_, ple_slot_, s);
+        if (c_.ple) {
+            ops::ple_conv_commit(Tensor(spec_base() + sp.ple, DType::BF16, {dim(c_.residual_width()), W, 1}), commit,
+                                 ple_state_, ple_slot_, s);
+        }
         // The catch-up's RoPE words: the committed cells' positions, [k, 3] axis-major over the
         // round's (a k-column prefix of the round's [W, 3] words is not one); the next round stages
         // its own.
@@ -5364,7 +5474,7 @@ private:
         auto* lora        = reinterpret_cast<std::int32_t*>(host + io.lora);
         const auto B      = static_cast<std::int32_t>(lanes.size());
         const auto total  = static_cast<std::int32_t>(B) * W;
-        const std::size_t heads = hash_.heads(), row_bytes = c_.ple.table.row_bytes;
+        const std::size_t heads = hash_ ? hash_->heads() : 0, row_bytes = c_.ple ? c_.ple->table.row_bytes : 0;
         row_ids_.resize(static_cast<std::size_t>(total) * heads);
         for (std::int32_t b = 0; b < B; ++b) {
             slots[b] = static_cast<std::int32_t>(lanes[static_cast<std::size_t>(b)]);
@@ -5390,12 +5500,16 @@ private:
             // a few hundred lines above).
             const RopePosition block_start = block_start_rope(L().rope, first, c_.qsa.compress_ratio);
             for (std::size_t a = 0; a < 3; ++a) { block[3 * static_cast<std::size_t>(b) + a] = block_start[a]; }
-            ngram_window_rows(hash_, L().history, {}, static_cast<std::int64_t>(first), W, ngram_window_,
-                              std::span<std::uint32_t>(row_ids_).subspan(static_cast<std::size_t>(b * W) * heads,
-                                                                         static_cast<std::size_t>(W) * heads));
+            if (hash_) {
+                ngram_window_rows(*hash_, L().history, {}, static_cast<std::int64_t>(first), W, ngram_window_,
+                                  std::span<std::uint32_t>(row_ids_).subspan(static_cast<std::size_t>(b * W) * heads,
+                                                                             static_cast<std::size_t>(W) * heads));
+            }
             L().history.resize(history);
         }
-        volume_.read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+        if (volume_) {
+            volume_->read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+        }
         upload_pinned(io_device_.p, io_host_.data(), io.ngram + row_ids_.size() * row_bytes, device_.stream);
     }
 
@@ -5416,7 +5530,7 @@ private:
         b.positions        = Tensor(base + io.positions, DType::I32, {T});
         b.rope_positions   = Tensor(base + io.rope, DType::I32, {T, 3});
         b.block_start_rope = Tensor(base + io.rows_block, DType::I32, {3, B});
-        b.ngram_rows       = Tensor(base + io.ngram, DType::U8, {dim(c_.ple.table.row_bytes), dim(hash_.heads()), T});
+        b.ngram_rows       = ngram_rows_view(base + io.ngram, T);
         b.residual_out     = Tensor(spec_base() + plan_.spec.rows_residuals, DType::BF16, {dim(c_.residual_width()), T});
         if (steering_table_.directions != nullptr) { b.steer = Tensor(base + io.steer, DType::I32, {T}); }
         if (lora_table_) { b.lora = Tensor(base + io.lora, DType::I32, {B}); }
@@ -5594,7 +5708,7 @@ private:
                 throw std::logic_error("Qwen3.8-Flash-Next: rows-verify round exceeds the logits scratch capacity");
             }
             stage_rows_verify_inputs(lanes, row_drafts, W);
-            residency_->before_round(device_.stream);
+            cache_before_round(device_.stream);
             join_gdn_fold();
             const execution::ForwardRowsVerify view = rows_verify_view(W);
             auto batch                              = rows_verify_batch(lanes, W, &view);
@@ -5609,7 +5723,7 @@ private:
             // column count -- without this download, after_round() reads the previous round's
             // stale host route buffer instead, corrupting cache hit/promotion decisions on every
             // batched round (codepulse, PR #451).
-            residency_->enqueue_route_download(device_.stream, B * W);
+            cache_route_download(device_.stream, B * W);
             std::array<std::int32_t, kMaximumLanes> counts{};
             std::array<bool, kMaximumLanes> constraint_failed{};
             // accept_row's own device_.synchronize() (once per row) is this round's device wait;
@@ -5756,8 +5870,8 @@ private:
             const std::int32_t S = static_cast<std::int32_t>(L().state_tokens);
             if (L().history.size() == L().prompt_tokens) {
                 L().first_token_seconds = std::chrono::duration<double>(Clock::now() - L().admitted).count();
-                L().cache_at_decode     = residency_->stats();
-                L().ngram_at_decode     = volume_.counters();
+                L().cache_at_decode     = cache_stats();
+                L().ngram_at_decode     = ngram_counters();
             }
             for (std::int32_t j = 0; j < k; ++j) {
                 L().history.push_back(
@@ -5804,8 +5918,11 @@ private:
             Tensor tail0(tails_base_, DType::BF16, {dim(c_.qsa.index_head_dim), dim(c_.qsa.compress_ratio) - 1});
             ops::qsa_commit_tails(rows_verify_view(W).qsa_keys[static_cast<std::size_t>(b)], positions, commit, tail0,
                                   static_cast<std::int64_t>(tail_layer_stride_), s);
-            ops::ple_conv_commit(rows_verify_view(W).ple_inputs.slice(2, b, 1).view({dim(c_.residual_width()), W, 1}),
-                                 commit, ple_state_, ple_slot_, s);
+            if (c_.ple) {
+                ops::ple_conv_commit(
+                    rows_verify_view(W).ple_inputs.slice(2, b, 1).view({dim(c_.residual_width()), W, 1}), commit,
+                    ple_state_, ple_slot_, s);
+            }
             mtp_catch_up_row_rows(b, S, k, W);
             out.rows[static_cast<std::size_t>(b)].timings              = timings();
             out.rows[static_cast<std::size_t>(b)].speculative          = speculative_stats();
@@ -5840,7 +5957,7 @@ private:
     // Promotions follow the tokens a round advances. The fill phase (fewer promotions than frames
     // so far) promotes every round; afterwards every promotion_interval-th.
     std::size_t decode_budget(std::uint32_t tokens) {
-        const ExpertResidency::Stats& stats = residency_->stats();
+        const ExpertResidency::Stats& stats = cache_stats();
         if (stats.promotions < residency_->frames()) { return kDecodePromotionsPerLayer * tokens; }
         budget_tokens_ += tokens;
         const std::uint64_t interval = promotion_interval();
@@ -5860,8 +5977,10 @@ private:
         if (!deferred_) { return; }
         deferred_ = false;
         // No promotion while another prompt's frames are lent (see advance_prefill).
-        residency_->after_round(device_.stream, columns,
-                                tokens > 0 && !any_lease() ? decode_budget(static_cast<std::uint32_t>(tokens)) : 0);
+        if (residency_) {
+            residency_->after_round(device_.stream, columns,
+                                    tokens > 0 && !any_lease() ? decode_budget(static_cast<std::uint32_t>(tokens)) : 0);
+        }
         apply_vram_target(false);
     }
 
@@ -5881,7 +6000,7 @@ private:
         // 8K-token prompt on a 3.3 GB/s link, decode 64.0 -> 75.7-76.9 tok/s at a higher hit rate
         // (2026-11-18). A fast link refills as before.
         const bool slow_link = link_ > 0.0 && link_ < kSlowLinkShare * kReferenceLinkBytesPerSecond;
-        residency_->set_refill_on_return(!slow_link);
+        if (residency_) { residency_->set_refill_on_return(!slow_link); }
         // Wide prefill calls of kWideChunk columns on a slow link only (see kWideChunk).
         wide_call_ = slow_link ? plan_.wide_chunk : std::min(plan_.wide_chunk, kFastLinkWideChunk);
         char text[300];
@@ -5952,7 +6071,7 @@ private:
     // --partial-ram-residency: every expert into its frame or RAM slot, before the first request,
     // with the warm start's counts (when a state loads) seeded into the LFRU.
     void place_partial_experts() {
-        const auto keys = c_.num_hidden_layers * c_.moe.experts;
+        const auto keys = c_.num_hidden_layers * c_.moe->experts;
         std::optional<expert_cache::WarmStartLoad> warm;
         if (!options_.expert_state.empty() && !options_.partial_state) {
             warm.emplace(expert_cache::load_warm_start({options_.expert_state, options_.expert_state_identity,
@@ -5977,7 +6096,7 @@ private:
                       static_cast<double>(residency_->ram_pool_bytes()) / (1ULL << 30),
                       std::chrono::duration<double>(Clock::now() - start).count());
         diagnostic(line);
-        expert_state_routed_ = residency_->stats().routed;
+        expert_state_routed_ = cache_stats().routed;
     }
 
     // On a slow link the frames a warm start leaves free fill in the background now, while the
@@ -6002,8 +6121,8 @@ private:
             place_partial_experts();
             return;
         }
-        if (options_.expert_state.empty() || !options_.expert_cache || residency_->frames() == 0) { return; }
-        const auto keys = c_.num_hidden_layers * c_.moe.experts;
+        if (options_.expert_state.empty() || !options_.expert_cache || expert_frames() == 0) { return; }
+        const auto keys = c_.num_hidden_layers * c_.moe->experts;
         const auto warm = expert_cache::load_warm_start(
             {options_.expert_state, options_.expert_state_identity, options_.default_expert_state,
              options_.default_expert_state_identity},
@@ -6026,7 +6145,7 @@ private:
                       "expert cache: restored the %u most-used experts from %s (%.1f GiB in %.2f s)", loaded,
                       source, gib, std::chrono::duration<double>(Clock::now() - start).count());
         diagnostic(line);
-        expert_state_routed_ = residency_->stats().routed;
+        expert_state_routed_ = cache_stats().routed;
     }
 
     void save_expert_state() noexcept {
@@ -6041,13 +6160,13 @@ private:
                 diagnostic("expert state not saved: " + error);
                 return;
             }
-            expert_state_routed_ = residency_->stats().routed;
+            expert_state_routed_ = cache_stats().routed;
         } catch (...) {}
     }
 
     // Between requests: saves when rounds ran since the last save and 10 minutes have passed.
     void maintain_expert_state() noexcept {
-        if (options_.expert_state.empty() || residency_->stats().routed == expert_state_routed_) { return; }
+        if (options_.expert_state.empty() || cache_stats().routed == expert_state_routed_) { return; }
         if (Clock::now() - expert_state_saved_ < kExpertStateInterval) { return; }
         save_expert_state();
     }
@@ -6096,7 +6215,7 @@ private:
     // the OS paged device memory (128K prefill at 447 tok/s) and, with the VRAM monitor reading
     // free memory meanwhile, cuMemSetAccess failed with CUDA_ERROR_NOT_READY.
     void ensure_kv(std::uint32_t need) {
-        if (!kv_vmm_) { return; }
+        if (!kv_vmm_ || !residency_) { return; } // a dense model backs its whole pool at startup
         need = std::min(need, plan_.pool_pages);
         std::uint32_t target = std::max(plan_.base_pages, (need + kKvGrowPages - 1) / kKvGrowPages * kKvGrowPages);
         target               = std::min(target, plan_.pool_pages);
@@ -6204,7 +6323,7 @@ private:
     // ---------------------------------------------------------------- reporting
     void diagnostic(const std::string& text) const noexcept {
         try {
-            std::fprintf(stderr, "[qwen3.8-flash-next] %s\n", text.c_str());
+            std::fprintf(stderr, "[%s] %s\n", log_tag(c_).c_str(), text.c_str());
             std::fflush(stderr);
         } catch (...) {}
     }
@@ -6212,15 +6331,22 @@ private:
     void report_startup() {
         const double gib = 1ULL << 30;
         char line[400];
+        if (!c_.moe) {
+            std::snprintf(line, sizeof(line), "dense model: no expert cache; KV %u tokens INT8, %.0f MiB backed",
+                          plan_.pool_pages * kPagedKVPageSize,
+                          static_cast<double>(kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes) / (1 << 20));
+            diagnostic(line);
+        } else {
         std::snprintf(line, sizeof(line),
                       "expert cache: %u frames (%.2f GiB, %.1f%% of the %u routed experts); KV %u tokens INT8, %.0f MiB "
                       "backed (grows to %.0f MiB from the frames)",
                       residency_->frames(), static_cast<double>(residency_->frames()) * plan_.frame_stride / gib,
-                      100.0 * residency_->frames() / (c_.num_hidden_layers * c_.moe.experts),
-                      c_.num_hidden_layers * c_.moe.experts, plan_.pool_pages * kPagedKVPageSize,
+                      100.0 * residency_->frames() / (c_.num_hidden_layers * c_.moe->experts),
+                      c_.num_hidden_layers * c_.moe->experts, plan_.pool_pages * kPagedKVPageSize,
                       static_cast<double>(kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes) / (1 << 20),
                       static_cast<double>(plan_.kv.mapped_bytes(plan_.pool_pages)) / (1 << 20));
         diagnostic(line);
+        }
         diagnostic(sizing_.describe());
     }
 
@@ -6230,7 +6356,7 @@ private:
             // Checked once per request (cheap: an atomic load), not per n-gram read. A 2026-11-11
             // session measured this collapsing decode speed on one rented box when it fires; see
             // ReadOnlyFile::serial_fallback_calls.
-            if (!ngram_fallback_warned_ && volume_.used_serial_fallback()) {
+            if (!ngram_fallback_warned_ && volume_ && volume_->used_serial_fallback()) {
                 ngram_fallback_warned_ = true;
                 diagnostic("n-gram volume: kernel AIO is unavailable (or failed) for its reads, so every "
                            "read falls back to one block at a time with no overlap; this has been measured "
@@ -6268,9 +6394,9 @@ private:
                               per.c_str());
                 diagnostic(line);
             }
-            const auto& s = residency_->stats();
+            const auto& s = cache_stats();
             const auto& a = L().cache_at_admission;
-            const auto n  = volume_.counters();
+            const auto n  = ngram_counters();
             const auto& m = L().ngram_at_admission;
             const std::uint64_t routed = s.routed - a.routed, hits = s.hits - a.hits;
             const auto& d = L().cache_at_decode;
@@ -6287,7 +6413,7 @@ private:
                           "decode %llu block reads, %.2f s); VRAM free %zu MiB",
                           L().prompt_tokens, generated, seconds(L().prefill_ns), seconds(L().decode_ns),
                           L().decode_ns ? (generated > 1 ? (generated - 1) / seconds(L().decode_ns) : 0.0) : 0.0,
-                          residency_->frames(), routed ? 100.0 * static_cast<double>(hits) / static_cast<double>(routed) : 0.0,
+                          expert_frames(), routed ? 100.0 * static_cast<double>(hits) / static_cast<double>(routed) : 0.0,
                           static_cast<unsigned long long>(routed),
                           static_cast<unsigned long long>(s.promotions - a.promotions),
                           decode_routed ? 100.0 * static_cast<double>(decode_hits) / static_cast<double>(decode_routed) : 0.0,
@@ -6296,9 +6422,10 @@ private:
                           s.routed ? 100.0 * static_cast<double>(s.hits) / static_cast<double>(s.routed) : 0.0,
                           static_cast<unsigned long long>(n.rows - m.rows), static_cast<unsigned long long>(n.hits - m.hits),
                           static_cast<unsigned long long>(n.ram - m.ram),
-                          c_.ple.table.blocks ? 100.0 * static_cast<double>(volume_.ram_blocks_loaded()) /
-                                                    static_cast<double>(c_.ple.table.blocks)
-                                              : 0.0,
+                          c_.ple && c_.ple->table.blocks
+                              ? 100.0 * static_cast<double>(volume_->ram_blocks_loaded()) /
+                                    static_cast<double>(c_.ple->table.blocks)
+                              : 0.0,
                           static_cast<unsigned long long>(n.reads - m.reads), seconds(n.read_ns - m.read_ns),
                           static_cast<unsigned long long>(n.reads - L().ngram_at_decode.reads),
                           seconds(n.read_ns - L().ngram_at_decode.read_ns), free_vram >> 20);
@@ -6334,9 +6461,10 @@ private:
     DeviceContext& device_;
     const TextConfig& c_;
     ProgramOptions options_;
-    NgramVolume volume_;
+    std::optional<NgramVolume> volume_; // without a PLE layer: none
+
     mutable bool ngram_fallback_warned_ = false;
-    NgramHash hash_;
+    std::optional<NgramHash> hash_;
     Layout plan_;
     std::int32_t vocab_ = 0;
 
@@ -6678,7 +6806,8 @@ std::uint64_t plan_lora(const ProgramOptions& options, const TextConfig& config,
         if (adapter->adapted_modules > 0) { rank = std::max(rank, (adapter->rank + 7) / 8 * 8); }
     }
     const std::int32_t widest_input = static_cast<std::int32_t>(
-        std::max({config.gdn.value_width(), config.attention.query_width(), config.moe.shared_intermediate}));
+        std::max({config.gdn.value_width(), config.attention.query_width(),
+                  config.moe ? config.moe->shared_intermediate : config.dense->intermediate}));
     // The workspace of one site at the widest call, with room for the arena's alignment.
     const std::size_t workspace = rank > 0 ? ops::lora_workspace_bytes(rank, widest_input, std::max(columns, 1)) + 256 : 0;
     return execution::lora_table_bytes(options.loras, config) + workspace;

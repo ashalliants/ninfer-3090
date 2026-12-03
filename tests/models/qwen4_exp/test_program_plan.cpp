@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -62,8 +63,9 @@ constexpr std::int32_t kHidden = 2560, kShared = 640;
 
 q4::TextConfig config() {
     q4::TextConfig c;
-    c.hidden_size             = kHidden;
-    c.moe.shared_intermediate = kShared;
+    c.hidden_size = kHidden;
+    c.moe.emplace();
+    c.moe->shared_intermediate = kShared;
     return c;
 }
 
@@ -106,6 +108,209 @@ bool refused(std::uint64_t need, std::uint64_t planned) {
         return std::string(error.what()).find("--shared-expert-stream") != std::string::npos;
     }
     return false;
+}
+
+// Qwen4 dense (27B-like: no routed experts, no PLE layer) and Qwen4-35B-A3B-like (routed experts
+// and one PLE layer) plans. The host checks run before the plan reads the device, so the refusals
+// are checked here without a GPU; a full plan needs one (its multiprocessor count).
+// Everything but the feed-forward and PLE: the shared Qwen4 shape (QSA heads of 256, rotary 64,
+// GDN heads of 128, indexer 4 x 128, ratio 4, budget 2048, 4 streams), three GDN layers per QSA layer.
+void fill_geometry(q4::TextConfig& c, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t value_heads,
+                   std::uint32_t rank) {
+    c.rms_norm_eps = 1e-6F;
+    c.layer_types.clear();
+    c.compact_layer_indices.clear();
+    c.attention_layers = c.gdn_layers = 0;
+    for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+        const auto kind = (l + 1) % 4 == 0 ? q4::MixerKind::Attention : q4::MixerKind::Gdn;
+        c.layer_types.push_back(kind);
+        c.compact_layer_indices.push_back(kind == q4::MixerKind::Attention ? c.attention_layers++ : c.gdn_layers++);
+    }
+    c.attention      = {heads, kv_heads, 256};
+    c.rope.theta     = 1e7F;
+    c.rope.rotary_dim = 64;
+    c.rope.mrope_section = {32, 0, 0};
+    c.gdn.key_heads      = 16;
+    c.gdn.key_head_dim   = 128;
+    c.gdn.value_heads    = value_heads;
+    c.gdn.value_head_dim = 128;
+    c.gdn.conv_kernel    = 4;
+    c.qsa            = {4, 128, 2048, 4};
+    c.hc             = {4, rank};
+}
+
+q4::TextConfig dense_config() {
+    q4::TextConfig c;
+    c.hidden_size             = 5120;
+    c.num_hidden_layers       = 64;
+    c.gdn_layers              = 48;
+    c.attention_layers        = 16;
+    c.vocab_size              = 248320;
+    c.max_position_embeddings = 262144;
+    fill_geometry(c, 24, 4, 48, 640);
+    c.dense.emplace();
+    c.dense->intermediate = 14336;
+    return c;
+}
+
+q4::TextConfig routed_ple_config() {
+    q4::TextConfig c;
+    c.hidden_size             = 2048;
+    c.num_hidden_layers       = 40;
+    c.gdn_layers              = 30;
+    c.attention_layers        = 10;
+    c.vocab_size              = 248320;
+    c.max_position_embeddings = 262144;
+    fill_geometry(c, 16, 2, 32, 256);
+    c.moe.emplace();
+    c.moe->experts             = 256;
+    c.moe->top_k               = 8;
+    c.moe->intermediate        = 512;
+    c.moe->shared_intermediate = 512;
+    c.ple.emplace();
+    c.ple->layer                 = 1;
+    c.ple->embed_dim             = 2048;
+    c.ple->conv_kernel           = 4;
+    c.ple->conv_dilation         = 3;
+    c.ple->ngram.ngram_size      = 3;
+    c.ple->ngram.heads_per_ngram = 8;
+    c.ple->ngram.vocab_size      = 248320;
+    c.ple->ngram.eos_token_id    = 26;
+    c.ple->ngram.ngram_vocab_size_base              = 4099;
+    c.ple->ngram.make_ngram_vocab_size_divisible_by = 128;
+    c.ple->table.row_bytes       = 72; // one IQ4_NL row of 128 values
+    c.eos_token_id               = 26;
+    return c;
+}
+
+// Whether planning refuses `o` with a message that names `flag` (any other outcome is false: a
+// plan that goes on to read the device fails differently, or succeeds with a GPU).
+bool plan_refuses(const q4::ProgramOptions& o, const q4::TextConfig& c, const std::string& flag,
+                  std::span<const std::uint64_t> strides = {}) {
+    try {
+        (void)q4::Program::plan_device(o, c, 248077, strides);
+    } catch (const std::invalid_argument& error) {
+        return std::string(error.what()).find(flag) != std::string::npos;
+    } catch (const std::exception&) {
+    }
+    return false;
+}
+
+// Whether planning gets past every host check: it either plans (a GPU) or stops only at reading the
+// device's multiprocessor count (none).
+bool plan_passes_host_checks(const q4::ProgramOptions& o, const q4::TextConfig& c,
+                             std::span<const std::uint64_t> strides = {}) {
+    try {
+        (void)q4::Program::plan_device(o, c, 248077, strides);
+        return true;
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "  refused: %s\n", error.what());
+        return false;
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("multiprocessor") != std::string::npos;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void dense_and_ple_free_plans() {
+    const q4::TextConfig dense = dense_config();
+    check(q4::ExpertResidency::table_bytes(dense, 4096) == 0 && q4::ExpertResidency::table_bytes(dense, 4096, true) == 0,
+          "a dense model plans no expert residency tables");
+    check(q4::ExpertResidency::max_frames(dense) == 0, "a dense model has no expert frames");
+    // The dense SwiGLU's workspace: gate, up and product [I, T] and the input and output [H, T], BF16.
+    check(ex::Forward::moe_workspace_bytes(dense, 4, false) == 14336ULL * 4 * 2 * 3 + 5120ULL * 4 * 2 * 2,
+          "the dense FFN's workspace is the SwiGLU's");
+    check(ex::Forward::moe_workspace_bytes(dense, 4, true) == ex::Forward::moe_workspace_bytes(dense, 4, false),
+          "the precast input changes nothing on a dense model");
+
+    q4::ProgramOptions o;
+    o.max_context = 32768;
+    check(plan_passes_host_checks(o, dense), "a dense, PLE-free model with default options passes the host checks");
+    const std::uint64_t stride = 4096;
+    check(plan_refuses(o, dense, "expert strides", std::span<const std::uint64_t>(&stride, 1)),
+          "expert strides for a dense model are refused");
+
+    const auto refused = [&](const char* flag, auto set) {
+        q4::ProgramOptions bad = o;
+        set(bad);
+        check(plan_refuses(bad, dense, flag), std::string("a dense model refuses ") + flag);
+    };
+    refused("--partial-ram-residency", [](q4::ProgramOptions& x) { x.partial_ram_residency = true; });
+    refused("--cpu-verify-misses", [](q4::ProgramOptions& x) {
+        x.cpu_verify_misses = true;
+        x.mtp_draft_tokens  = 1;
+    });
+    refused("--prefill-cpu-share", [](q4::ProgramOptions& x) {
+        x.prefill_cpu_share_num = 1;
+        x.prefill_cpu_share_den = 2;
+    });
+    refused("--shared-expert-stream", [](q4::ProgramOptions& x) { x.shared_expert_stream = true; });
+    refused("--moe-precast-input", [](q4::ProgramOptions& x) { x.moe_precast_input = true; });
+    refused("--moe-fused-route", [](q4::ProgramOptions& x) { x.moe_fused_route = true; });
+    refused("--expert-cache-mib", [](q4::ProgramOptions& x) { x.expert_cache_bytes = 1ULL << 30; });
+    refused("--expert-state", [](q4::ProgramOptions& x) { x.expert_state = "state.bin"; });
+    refused("--vision", [](q4::ProgramOptions& x) { x.vision = true; });
+    refused("kv_base_tokens", [](q4::ProgramOptions& x) { x.kv_base_tokens = 4096; });
+    // No PLE layer: the n-gram volume's options.
+    refused("--ngram-volume", [](q4::ProgramOptions& x) { x.ngram_volume = "volume.ngram"; });
+    refused("--ngram-ram-mib", [](q4::ProgramOptions& x) { x.ngram_ram_bytes = 1ULL << 30; });
+    refused("--ngram-prefetch", [](q4::ProgramOptions& x) { x.ngram_prefetch = true; });
+    refused("--ngram-flag-wait", [](q4::ProgramOptions& x) { x.ngram_flag_wait = true; });
+
+    // A routed model with a PLE layer keeps its expert and n-gram options.
+    const q4::TextConfig routed = routed_ple_config();
+    check(q4::ExpertResidency::max_frames(routed) == 40U * 256 - 1, "a routed model's frame limit is unchanged");
+    check(q4::ExpertResidency::table_bytes(routed, 16) == (40ULL * 256 + 8ULL * 16 * 40) * 4,
+          "a routed model's residency tables are unchanged");
+    const std::vector<std::uint64_t> strides(40, 4096);
+    q4::ProgramOptions kept = o;
+    kept.ngram_volume       = "volume.ngram";
+    kept.ngram_prefetch     = true;
+    kept.mtp_draft_tokens   = 1;
+    kept.moe_precast_input  = true;
+    kept.expert_state       = "state.bin";
+    check(plan_passes_host_checks(kept, routed, strides),
+          "a routed model with a PLE layer keeps its expert and n-gram options");
+    check(plan_refuses(o, routed, "no expert banks"), "a routed model still needs its expert banks");
+    // The CPU expert path, the register gate/up variant and the int8 / fused-read mixers are built for
+    // Flash-Next's [E, 2560, 640] experts and hidden 2560 only.
+    const auto routed_refuses = [&](const char* flag, auto set) {
+        q4::ProgramOptions bad = o;
+        set(bad);
+        check(plan_refuses(bad, routed, flag, strides), std::string("the 35B-A3B shape refuses ") + flag);
+    };
+    routed_refuses("--cpu-verify-misses", [](q4::ProgramOptions& x) {
+        x.cpu_verify_misses = true;
+        x.mtp_draft_tokens  = 1;
+    });
+    routed_refuses("--prefill-cpu-share", [](q4::ProgramOptions& x) {
+        x.prefill_cpu_share_num = 1;
+        x.prefill_cpu_share_den = 2;
+    });
+    routed_refuses("--moe-gate-up-registers", [](q4::ProgramOptions& x) {
+        x.moe_precast_input     = true;
+        x.moe_gate_up_registers = true;
+    });
+    routed_refuses("--hc-int8", [](q4::ProgramOptions& x) { x.hc_int8 = true; });
+    routed_refuses("--hc-fused-read", [](q4::ProgramOptions& x) {
+        x.hc_int8       = true;
+        x.hc_fused_read = true;
+    });
+    {
+        q4::ProgramOptions bad = o;
+        bad.hc_int8            = true;
+        check(plan_refuses(bad, dense, "--hc-int8"), "the 27B's hidden 5120 refuses --hc-int8");
+    }
+    // Routed experts without a PLE layer (the n-gram options alone are refused).
+    q4::TextConfig routed_only = routed;
+    routed_only.ple.reset();
+    q4::ProgramOptions moe_only = o;
+    moe_only.moe_precast_input  = true;
+    check(plan_passes_host_checks(moe_only, routed_only, strides), "a routed model without PLE keeps its expert options");
+    moe_only.ngram_prefetch = true;
+    check(plan_refuses(moe_only, routed_only, "--ngram-prefetch", strides),
+          "a routed model without PLE refuses --ngram-prefetch");
 }
 
 } // namespace
@@ -441,8 +646,8 @@ int main() {
         // a wide call past the narrow route, a prefill chunk), and the forward's MoE term with it.
         check(!q4::ProgramOptions{}.moe_precast_input, "the MoE precast input is off by default");
         q4::TextConfig experts = flash;
-        experts.moe.experts    = 512;
-        experts.moe.top_k      = 10;
+        experts.moe->experts   = 512;
+        experts.moe->top_k     = 10;
         for (const std::int32_t t : {1, 8, 9, 1024}) {
             const auto plane          = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
             const std::uint64_t cast  = plane(2560ULL * t) + plane(320ULL * t);
@@ -696,8 +901,8 @@ int main() {
         {
             q4::TextConfig moe = config();
             moe.num_hidden_layers = 48;
-            moe.moe.experts       = 512;
-            moe.moe.top_k         = 10;
+            moe.moe->experts      = 512;
+            moe.moe->top_k        = 10;
             const std::uint64_t off_bytes = q4::ExpertResidency::table_bytes(moe, 4096);
             check(q4::ExpertResidency::table_bytes(moe, 4096, true) - off_bytes == 48ULL * 512 * 8,
                   "partial RAM residency's host slot table is 8 bytes per expert in the residency term");
@@ -727,6 +932,7 @@ int main() {
         }
 
         hc_int8_plan_bytes();
+        dense_and_ple_free_plans();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

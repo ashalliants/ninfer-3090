@@ -40,14 +40,15 @@ void pack(const std::vector<std::shared_ptr<const LoraAdapter>>& adapters, const
     out.layer_count  = static_cast<std::int32_t>(L);
     out.hidden       = static_cast<std::int32_t>(H);
     out.widest_input = static_cast<std::int32_t>(
-        std::max({config.gdn.value_width(), config.attention.query_width(), config.moe.shared_intermediate}));
+        std::max({config.gdn.value_width(), config.attention.query_width(),
+                  config.moe ? config.moe->shared_intermediate : config.dense->intermediate}));
     out.layers.resize(L);
     out.routed_active.assign(L, 0);
     if (routed) { packed.routed.assign(slots * L * H + slots * L * 2, 0.0f); }
 
     for (std::size_t layer = 0; layer < L; ++layer) {
         LoraBlock& block = out.layers[layer];
-        for (LoraSite* site : {&block.mixer_output, &block.shared_down}) {
+        for (LoraSite* site : {&block.mixer_output, &block.ffn_down}) {
             site->down.rank    = rank;
             site->output_count = 1;
             site->outputs[0]   = {.rank_offset = 0, .rank_count = rank};
@@ -61,7 +62,7 @@ void pack(const std::vector<std::shared_ptr<const LoraAdapter>>& adapters, const
                 packed.fixups.push_back({&site.outputs[0].b[slot], packed.packer.add(pair.b.data(), n, r, R, n)});
             };
             if (modules.mixer_output) { add(block.mixer_output, *modules.mixer_output); }
-            if (modules.shared_down) { add(block.shared_down, *modules.shared_down); }
+            if (modules.ffn_down) { add(block.ffn_down, *modules.ffn_down); }
             if (modules.routed) {
                 out.routed_active[layer] = 1;
                 std::copy(modules.routed->direction.begin(), modules.routed->direction.end(),

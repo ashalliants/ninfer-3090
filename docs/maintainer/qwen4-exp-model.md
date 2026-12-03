@@ -21,6 +21,126 @@ decoding).
 | PLE | one injection before layer 1 (zero-based): 16 n-gram rows of 160 values (bigram heads 0-7, trigram 8-15), conv kernel 4, dilation 3 |
 | Vocabulary | 248,320; the n-gram EOS is 248044 |
 
+## Qwen4 instances (dense 27B, 35B-A3B)
+
+The same `qwen4exp` architecture also loads the expected Qwen4 open-weight models. Their configs are
+not published yet, so the geometry below is a pre-release assumption; every value is read from the
+GGUF metadata (nothing below is a constant in the engine), and the synthetic geometries in
+`tests/convert/qwen4_exp_synthetic.py` are the one place that spells them out.
+
+| Quantity | Qwen4-27B | Qwen4-35B-A3B |
+|---|---|---|
+| Hidden H, streams S, hyper-connection rank | 5120, 4, 640 (320 is also reported; read from `hyper_connection.low_rank`) | 2048, 4, 256 |
+| Blocks | 64: 3 GDN + 1 QSA per 4 | 40: 3 GDN + 1 QSA per 4 |
+| GDN | 16 key / 48 value heads of 128 | 16 key / 32 value heads of 128 (Qwen3.6-35B-A3B's; not stated by the leaked config) |
+| QSA | 24 query / 4 KV heads of 256, rotary 64, indexer 4 x 128, ratio 4, budget 2048 tokens (512 blocks) | 16 query / 2 KV heads of 256, rotary 64 (partial 0.25), indexer 4 x 128, ratio 4, budget 2048 tokens |
+| Feed-forward | dense SwiGLU, intermediate 14336 (`feed_forward_length`) | 256 experts (intermediate 512), top 8, shared expert 512 |
+| PLE | none | one layer (its 1-indexed id from `ple.layers`), embedding 2048, n-gram 3, 8 heads per order |
+| RoPE | plain (no `rope.dimension_sections`), theta 1e7 | plain, theta 1e7 |
+| Vocabulary | 248,320 | 248,320 |
+
+What differs from Flash-Next, and where:
+
+- **Feed-forward kind.** `TextConfig` holds exactly one of `moe` and `dense`. A dense block runs
+  `ffn/gate`, `ffn/up` (GGML), SiLU-mul, `ffn/down` (GGML) where the MoE ran; its LoRA site is
+  `mlp.down_proj` (`ffn_down`; the routed model's is `mlp.shared_expert.down_proj`). The dense MTP
+  drafter's SwiGLU is BF16 (`mtp.layers.0.mlp.{gate,up,down}_proj`). A dense model has no expert
+  banks, so the Program builds no expert residency, cache, staging, stream or CPU miss service, and
+  startup refuses the expert-only options (`--partial-ram-residency`, `--cpu-verify-misses`,
+  `--prefill-cpu-share`, `--shared-expert-stream`, `--moe-*`, `--expert-cache-mib`,
+  `--expert-state`, and `--vision`, whose encoder borrows expert-cache frames).
+- **No PLE layer.** `TextConfig::ple` is empty: no n-gram volume, hash, PLE state section or
+  `ple_conv_commit`; the `--ngram-*` options are refused and the converter writes no volume.
+- **Head counts and widths.** The QSA attention kernels are instantiated for (24, 2), (24, 4) and
+  (16, 2) query/KV heads (`kQsaHeadPairs`). The GGML registry (`ggml_shapes.h`) holds the Qwen4
+  projections at K 5120, 6144 and 14336 (27B) and 2048, 4096 and 512 (35B-A3B); the decode chains
+  compile K 512, 2048 and 14336 too, and the GGML head serves K 2048, 2560 and 5120. Pairs other
+  than Flash-Next's run as two linears (`linear_pair_ggml_supported`), bit for bit the same.
+  BF16 projections without a tuned table (the hyper-connection mixers at S*H 20480 and 8192, GDN
+  a/b, the indexer, the drafter) take the untuned generic BF16 route (`shapes/generic.cu`); the
+  composed hyper-connection mixer serves H up to 6144 (the fused and int8 mixer routes remain
+  S = 4, H = 2560 only).
+- **Formats.** The dense projections must be in a registered linear format: IQ4_XS, IQ3_S, Q4_K,
+  Q5_K, Q6_K or Q8_0 (IQ4_NL and Q2_0 for the shared-expert down). There is no linear route for
+  IQ2_*, IQ3_XXS or IQ1_M, so an "IQ2" or "IQ3_XXS" mix may use those types only for routed
+  experts, in a pair an expert record holds (`GGML_RECORD_FORMATS`: IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS,
+  IQ3_S or IQ4_XS gate/up with a Q2_0 or IQ4_NL down, and a few all-IQ2/IQ1 pairs). The 27B, being
+  dense, therefore needs at least IQ3_S for its projections: an IQ2 27B needs IQ2 linear kernels first.
+
+### Making a GGUF from the Hugging Face checkpoint
+
+llama.cpp's `convert_hf_to_gguf.py` writes the BF16 GGUF; `llama-quantize` then sets the mix. Keep
+the precision-critical control tensors (`BF16_PARAMETERS` in `tools/convert/qwen4_exp.py`) BF16 and
+the dense projections in a registered format, for example:
+
+```bash
+# Qwen4-27B (dense): IQ3_S projections, IQ4_XS embedding, Q6_K head; controls BF16.
+llama-quantize --token-embedding-type iq4_xs --output-tensor-type q6_k \
+  --tensor-type 'hc_.*=bf16' --tensor-type 'output_hc_.*=bf16' --tensor-type 'ssm_(alpha|beta)=bf16' \
+  --tensor-type 'indexer\..*_proj=bf16' --tensor-type 'ffn_down=q4_k' --tensor-type 'attn_(k|v)=q6_k' \
+  Qwen4-27B-BF16.gguf Qwen4-27B-IQ3_S.gguf IQ3_S
+
+# Qwen4-35B-A3B (routed): IQ2_S expert gate/up with IQ4_NL downs (the ggml_rec_iq2_s_iq4_nl record;
+# use iq3_s for the IQ3 mix), dense parts IQ4_XS, controls BF16.
+llama-quantize --token-embedding-type iq4_xs --output-tensor-type q6_k \\
+  --tensor-type 'hc_.*=bf16' --tensor-type 'output_hc_.*=bf16' --tensor-type 'ssm_(alpha|beta)=bf16' \\
+  --tensor-type 'ffn_gate_inp.*=bf16' --tensor-type 'ple_(key|value)=bf16' --tensor-type 'indexer\\..*_proj=bf16' \\
+  --tensor-type 'ffn_(gate|up)_exps=iq2_s' --tensor-type 'ffn_down_exps=iq4_nl' \\
+  --tensor-type 'attn_.*=iq4_xs' --tensor-type 'ffn_.*_shexp=iq4_xs' --tensor-type 'ssm_out=iq4_xs' \\
+  Qwen4-35B-A3B-BF16.gguf Qwen4-35B-A3B-IQ2_S.gguf IQ2_S
+```
+
+These command lines are untested: no Qwen4 checkpoint exists yet, and llama.cpp's support for the
+architecture (its tensor names and which tensors it keeps F32) has to be checked against the release.
+The converter refuses a dense projection, head or embedding in a format with no engine route, naming
+the tensor, so a wrong mix fails at conversion, not at load.
+
+### Status
+
+No Qwen4 checkpoint exists yet, so everything below ran on synthetic checkpoints of the full geometry
+with random weights: they prove the engine computes these models correctly and exactly, not how
+fast or how well the real ones run.
+
+- **Conversion.** `tests/convert/test_qwen4_exp.py` (tiny dense and PLE-free GGUFs) and
+  `tests/convert/test_qwen4_exp_synthetic.py` (both full geometries, metadata and shapes). The
+  synthetic generator (`python -m tests.convert.qwen4_exp_synthetic --geometry 27b|35b-a3b --layers 4
+  --out <stem>`) writes 4 layers of either model, random blocks calibrated to unit gain, and a GPT-2
+  byte-level tokenizer so `ninfer-serve` can encode text; both convert (27B: 3.9 GB artifact, no
+  volume; 35B-A3B: 2.2 GB and a 4.9 MB volume). The converter refuses a dense projection, head or
+  token embedding in a format the engine has no route for, naming the tensor.
+- **Against the FP64 reference** (`tools/flash_next/reference.py`, Tesla V100, 12 tokens; 2026-12-03):
+  top-1 equal at all 12 scored positions on the 27B and at 11 of 12 on the 35B-A3B (the one
+  difference is a near tie: 0.007 apart in the reference, 0.00004 in the engine), top-5 overlap 4-5
+  of 5, logits relative L2 2.5-3.9% (27B) and 1.7-7.3% (35B-A3B). `tools/flash_next/block_check.py`
+  per op: every mix, dense FFN, MoE and residual within 0.2%, the QSA mixer 1.3%. Decode matches
+  prefill.
+- **MTP is exact.** `ninfer_qwen4_exp_mtp_real_test` (40 tokens, prompt 30): every verify width gives
+  the plain decode's tokens bit for bit, 43 checks on the 27B and 46 on the 35B-A3B. Two kernels had
+  to change for that, and both now carry a column-identity test (column t of a T-column call equals the
+  one-column call bit for bit, T 2..8, full-mantissa random weights): the generic BF16 route runs a
+  column GEMV for T <= 8 (`test_bf16_a16.cpp`), and the GGML decode route is checked for every
+  registered format and shape (`test_ggml.cpp`).
+- **Serving.** `ninfer-serve` starts both synthetic models (27B with and without `--spec mtp`;
+  `--kv-dtype int8` is required, as for Flash-Next), names them Qwen4-27B and Qwen4-35B-A3B, tags their
+  log lines with those names, and answers chat requests with identical text with and without MTP.
+- **Flash-Next is unchanged.** On the shipped IQ2_XS artifact, prefill (300 tokens) and decode logits
+  are bit-identical to master, `ninfer_qwen4_exp_mtp_real_test` passes (46 checks), and serving with
+  the router's flags (MTP 7) gives 88.0 / 122.7 / 79.7 / 84.3 tok/s (story / code / zh / fr) against
+  master's 88.3 / 123.0 / 79.7 / 84.3, with the same MTP acceptance sequence.
+- **Speed (synthetic, 4 layers, V100, not a model figure).** The 27B decode step is dominated by the
+  GGML GEMVs. The K = 14336 down projection spilled 400-680 bytes of stack per thread; walking a row in
+  chunks of at most 6 sub-blocks per lane (`kMmvqMaxSubsLane`, same accumulation order, same bits)
+  took it from 323 to 64 us (IQ4_XS), 725 to 120 us (Q6_K) and 514 to 64 us (Q4_K) at T = 1, and the
+  synthetic step from 6.4 to 4.9 ms. The same change speeds up DeepSeek-V4.1-Flash's registered Q5_K
+  shapes at K 8192 (131 to 54 us) and 2304 (46 to 17 us); every other registered K holds 6 or fewer
+  sub-blocks per lane and compiles to the same code as before. The 35B-A3B test step is the expert
+  staging copy (host RAM over the V100's PCIe x4 link), which the serving expert cache removes.
+- **Not done:** the RTX 3090 has not run any of this (the changed kernels compile for sm_86); the generic
+  BF16 route is untuned (its column GEMV re-reads the weight per column, a cost at MTP widths); the
+  fused and int8 hyper-connection mixers, the wide MoE route and CPU expert service remain H = 2560
+  only; the `llama-quantize` recipes above are untested; quality (KLD, perplexity) and real decode
+  speed wait for the release.
+
 ## Forward
 
 Per call of T consecutive positions of one sequence (`execution/forward.cpp`):

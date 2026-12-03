@@ -38,10 +38,29 @@ __host__ __device__ constexpr int mmvq_lanes_per_row(int sub_blocks) {
     return 1;
 }
 
+// Sub-blocks a lane holds decoded at once. A row with more per lane (K = 14336: 14) is walked in
+// equal chunks of at most this many: holding all 14 spilled 400-680 bytes of stack per thread under
+// the 80-register cap and ran the down projection at a tenth of DRAM bandwidth. Each lane still
+// accumulates its sub-blocks in the same order, so the chunked kernel's bits are the whole-row ones.
+inline constexpr int kMmvqMaxSubsLane = 6;
+
+__host__ __device__ constexpr int mmvq_chunks(int subs_lane) {
+    for (int chunks = 1; chunks <= subs_lane; ++chunks) {
+        if (subs_lane % chunks == 0 && subs_lane / chunks <= kMmvqMaxSubsLane) { return chunks; }
+    }
+    return subs_lane;
+}
+
+template <QType F>
+constexpr std::size_t mmvq_shared_bytes_for(int k, int t) {
+    const auto columns = static_cast<std::size_t>(t);
+    return columns * k + columns * (k / 32) * 4 + (kNeedsIq3sGrid<F> ? 512 * 4 : 0) +
+           (kAffine<F> ? columns * (k / 32) * 4 : 0);
+}
+
 template <QType F, int K, int T>
 constexpr std::size_t mmvq_shared_bytes() {
-    return static_cast<std::size_t>(T) * K + static_cast<std::size_t>(T) * (K / 32) * 4 +
-           (kNeedsIq3sGrid<F> ? 512 * 4 : 0) + (kAffine<F> ? static_cast<std::size_t>(T) * (K / 32) * 4 : 0);
+    return mmvq_shared_bytes_for<F>(K, T);
 }
 
 // x is BF16 [K,T] (column t at x + t K); out is BF16 [N,T]. The cast stores sub-block s of column
@@ -73,6 +92,8 @@ __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, co
     constexpr int kLanes      = mmvq_lanes_per_row(kSubs);
     constexpr int kRowsWarp   = 32 / kLanes;
     constexpr int kSubsLane   = kSubs / kLanes;
+    constexpr int kChunks     = mmvq_chunks(kSubsLane);
+    constexpr int kChunkSubs  = kSubsLane / kChunks;
     constexpr int kRowBytes   = K / Fmt::kBlockValues * Fmt::kBlockBytes;
     static_assert(K % Fmt::kBlockValues == 0 && kSubs % kLanes == 0);
 
@@ -100,15 +121,21 @@ __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, co
     // of the group it will compute next, then finishes the previous pass's group (or, on the first
     // pass, casts x, which overlaps the first group's DRAM trip), then computes the new group. The
     // order of loads and arithmetic per group is the two-site form's, so the bits are unchanged.
-    SubBlockOf<F> sb[kSubsLane];
+    // A pass is one chunk of one row group (one pass per group when kChunks is 1); a group's
+    // result is reduced and stored in the pass after its last chunk.
+    SubBlockOf<F> sb[kChunkSubs];
     float acc[T];
-    int row = 0;
+    int row         = 0;
+    int chunk       = 0;
+    bool store_prev = true;
     for (bool first = true;; first = false) {
         if (rg < groups) {
             const std::uint8_t* wrow =
                 w + static_cast<std::size_t>(rg * kRowsWarp + lane / kLanes) * kRowBytes;
 #pragma unroll
-            for (int i = 0; i < kSubsLane; ++i) Fmt::decode(wrow, sub_lane + kLanes * i, tables, sb[i]);
+            for (int i = 0; i < kChunkSubs; ++i) {
+                Fmt::decode(wrow, sub_lane + kLanes * (chunk * kChunkSubs + i), tables, sb[i]);
+            }
         }
         if (first && !Direct) {
             // The Q8_1 cast: four lanes per 32-value group (eight values each), eight groups per
@@ -154,7 +181,7 @@ __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, co
                 }
             }
             __syncthreads();
-        } else if (!first) {
+        } else if (!first && store_prev) {
             // The previous group: reduce and store while this pass's loads are in flight.
 #pragma unroll
             for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
@@ -177,11 +204,13 @@ __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, co
         }
         if (rg >= groups) { break; }
         row = rg * kRowsWarp + lane / kLanes;
+        if (chunk == 0) {
 #pragma unroll
-        for (int t = 0; t < T; ++t) acc[t] = 0.0F;
+            for (int t = 0; t < T; ++t) acc[t] = 0.0F;
+        }
 #pragma unroll
-        for (int i = 0; i < kSubsLane; ++i) {
-            const int s = sub_lane + kLanes * i;
+        for (int i = 0; i < kChunkSubs; ++i) {
+            const int s = sub_lane + kLanes * (chunk * kChunkSubs + i);
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 const int4 a   = *reinterpret_cast<const int4*>(xq_r + t * K + 16 * s);
@@ -210,7 +239,11 @@ __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, co
                 }
             }
         }
-        rg += stride;
+        store_prev = chunk == kChunks - 1;
+        if (++chunk == kChunks) {
+            chunk = 0;
+            rg += stride;
+        }
     }
 }
 
@@ -318,18 +351,84 @@ void launch_mmvq_pair_instance(const std::uint8_t* w1, const std::uint8_t* w2, c
     mmvq_check(cudaGetLastError(), "pair launch");
 }
 
+// The most columns one launch stages in shared memory: 96 KiB is the sm_70 opt-in ceiling (sm_86
+// allows 99 KiB). Every registered K up to 8192 fits all 8 columns; K = 14336 (Qwen4 27B's dense down
+// projection) fits 6, or 5 for the affine K-quants.
+inline constexpr std::size_t kMmvqMaxShared = 96 * 1024;
+
+template <QType F, int K>
+constexpr int mmvq_max_columns() {
+    int t = 8;
+    while (t > 1 && mmvq_shared_bytes_for<F>(K, t) > kMmvqMaxShared) { --t; }
+    return t;
+}
+
 template <QType F, int K, bool Residual, class Out = __nv_bfloat16>
 void launch_mmvq_k(const std::uint8_t* w, const __nv_bfloat16* x, Out* out, int n, int t,
+                   cudaStream_t stream);
+
+// T columns in launches of at most mmvq_max_columns: a column's arithmetic does not depend on the
+// others in its launch, so the split changes no output.
+template <QType F, int K, bool Residual, class Out>
+void launch_mmvq_columns(const std::uint8_t* w, const __nv_bfloat16* x, Out* out, int n, int t,
+                         cudaStream_t stream) {
+    constexpr int kMax = mmvq_max_columns<F, K>();
+    for (int c = 0; c < t; c += kMax) {
+        const int cols = t - c < kMax ? t - c : kMax;
+        launch_mmvq_k<F, K, Residual, Out>(w, x + static_cast<std::size_t>(c) * K,
+                                           out + static_cast<std::size_t>(c) * n, n, cols, stream);
+    }
+}
+
+template <QType F, int K, bool Residual, class Out>
+void launch_mmvq_k(const std::uint8_t* w, const __nv_bfloat16* x, Out* out, int n, int t,
                    cudaStream_t stream) {
+    if constexpr (mmvq_max_columns<F, K>() < 8) {
+        if (t > mmvq_max_columns<F, K>()) {
+            return launch_mmvq_columns<F, K, Residual, Out>(w, x, out, n, t, stream);
+        }
+    }
     switch (t) {
-    case 1: return launch_mmvq_instance<F, K, 1, Residual, Out>(w, x, out, n, stream);
-    case 2: return launch_mmvq_instance<F, K, 2, Residual, Out>(w, x, out, n, stream);
-    case 3: return launch_mmvq_instance<F, K, 3, Residual, Out>(w, x, out, n, stream);
-    case 4: return launch_mmvq_instance<F, K, 4, Residual, Out>(w, x, out, n, stream);
-    case 5: return launch_mmvq_instance<F, K, 5, Residual, Out>(w, x, out, n, stream);
-    case 6: return launch_mmvq_instance<F, K, 6, Residual, Out>(w, x, out, n, stream);
-    case 7: return launch_mmvq_instance<F, K, 7, Residual, Out>(w, x, out, n, stream);
-    case 8: return launch_mmvq_instance<F, K, 8, Residual, Out>(w, x, out, n, stream);
+    case 1:
+        if constexpr (1 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 1, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 2:
+        if constexpr (2 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 2, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 3:
+        if constexpr (3 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 3, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 4:
+        if constexpr (4 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 4, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 5:
+        if constexpr (5 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 5, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 6:
+        if constexpr (6 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 6, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 7:
+        if constexpr (7 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 7, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
+    case 8:
+        if constexpr (8 <= mmvq_max_columns<F, K>()) {
+            return launch_mmvq_instance<F, K, 8, Residual, Out>(w, x, out, n, stream);
+        }
+        break;
     default: break;
     }
     throw std::invalid_argument("ggml mmvq: T must be in [1, 8]");

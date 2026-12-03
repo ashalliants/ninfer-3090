@@ -1,5 +1,5 @@
 // QSA attention, split route (launch.h): calls too narrow to fill the SMs split each column's key
-// list; Int8Group64 cache, D256/Hq24/Hkv2.
+// list; Int8Group64 cache, D256, one instance per registered (Hq, Hkv) pair (launch.h).
 // Adapted from Infernix fd2aa93c9f8bc716d7ec1fea3c36abba067ad8de src/ops/qsa/qsa_prompt.cu and
 // src/ops/qsa/qsa.cu (Apache-2.0): one CTA per (split, KV head, column) computes the KV head's
 // query heads padded to 16 MMA rows, each warp sweeping its own 16-token tiles with its own online
@@ -33,9 +33,6 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kD        = kQsaHeadDim;
-constexpr int kHq       = kQsaQueryHeads;
-constexpr int kHkv      = kQsaKvHeads;
-constexpr int kGroup    = kQsaGroup; // 12 query heads per KV head
 constexpr int kR        = kQsaBlockTokens;
 constexpr int kTop      = kQsaTopBlocks;
 constexpr int kWarps    = 4;
@@ -62,7 +59,8 @@ struct alignas(16) Stage {
     __half v_scale[kTile][kGroups];
 };
 
-template <int Stages>
+// kGroup: the query heads per KV head (12, 6 or 8), padded to 16 MMA rows.
+template <int Stages, int kGroup>
 struct Shared {
     __half q[16][kQRow];
     union {
@@ -114,6 +112,7 @@ struct Planes {
 };
 
 // Stage tile `tile` of the list into `st` (zero-filled past the list).
+template <int kHkv>
 __device__ __forceinline__ void stage_tile(Stage& st, const Planes& planes, int kv_head,
                                            const std::int32_t* __restrict__ ids, int count,
                                            int tail_begin, int length, int tile, int lane) {
@@ -184,14 +183,16 @@ __device__ __forceinline__ void stage_tile(Stage& st, const Planes& planes, int 
     }
 }
 
-template <int Stages>
+template <int Stages, int kHq, int kHkv>
 __global__ void __launch_bounds__(kThreads)
     attention_kernel(const bf16* __restrict__ q, const std::int32_t* __restrict__ positions,
                      const std::int32_t* __restrict__ selected,
                      const std::int32_t* __restrict__ counts, Planes planes, float scale_log2,
                      int tiles_per_split, float* __restrict__ partial, bf16* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    auto& sh            = *reinterpret_cast<Shared<Stages>*>(smem_raw);
+    constexpr int kGroup = kHq / kHkv;
+    static_assert(kGroup * kHkv == kHq && kGroup <= 16, "a KV head's query heads fill at most 16 MMA rows");
+    auto& sh            = *reinterpret_cast<Shared<Stages, kGroup>*>(smem_raw);
     const int split     = blockIdx.x;
     const int kv_head   = blockIdx.y;
     const int column    = blockIdx.z;
@@ -225,7 +226,7 @@ __global__ void __launch_bounds__(kThreads)
         return;
     }
 
-    // Query rows: Hadamard-prepared, FP16; rows 12..15 are zero.
+    // Query rows: Hadamard-prepared, FP16; rows kGroup..15 are zero.
 #if defined(NINFER_SM70)
     // The warp's rows' loads first, then their transforms (one latency instead of one per row).
     {
@@ -282,7 +283,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (int s = 0; s < Stages - 1; ++s) {
         if (issued + s * kWarps < tile_end) {
-            stage_tile(stages[s], planes, kv_head, ids, count, tail_begin, length,
+            stage_tile<kHkv>(stages[s], planes, kv_head, ids, count, tail_begin, length,
                        issued + s * kWarps, lane);
         }
         cp_commit();
@@ -292,13 +293,13 @@ __global__ void __launch_bounds__(kThreads)
         if constexpr (Stages > 1) {
             const int ahead = tile + (Stages - 1) * kWarps;
             if (ahead < tile_end) {
-                stage_tile(stages[(slot + Stages - 1) % Stages], planes, kv_head, ids, count,
+                stage_tile<kHkv>(stages[(slot + Stages - 1) % Stages], planes, kv_head, ids, count,
                            tail_begin, length, ahead, lane);
             }
             cp_commit();
             cp_wait<Stages - 1>();
         } else {
-            stage_tile(stages[0], planes, kv_head, ids, count, tail_begin, length, tile, lane);
+            stage_tile<kHkv>(stages[0], planes, kv_head, ids, count, tail_begin, length, tile, lane);
             cp_commit();
             cp_wait<0>();
         }
@@ -628,6 +629,7 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // One CTA per (head, column), one thread per dimension.
+template <int kHq>
 __global__ void __launch_bounds__(kD) merge_kernel(const float* __restrict__ partial, int splits,
                                                     int columns, bf16* __restrict__ out) {
     const int head = blockIdx.x, column = blockIdx.y, d = threadIdx.x;
@@ -651,35 +653,55 @@ __global__ void __launch_bounds__(kD) merge_kernel(const float* __restrict__ par
         __float2bfloat16_rn(sum > 0.0F ? value / sum : 0.0F);
 }
 
-template <int Stages>
+template <int Stages, int kHq, int kHkv>
 void launch_attention(const dim3& grid, const bf16* q, const std::int32_t* positions,
                       const std::int32_t* selected, const std::int32_t* counts,
                       const Planes& planes, float scale_log2, int tiles_per_split, float* partial,
                       bf16* out, cudaStream_t stream) {
-    constexpr int kBytes = static_cast<int>(sizeof(Shared<Stages>));
+    constexpr int kBytes = static_cast<int>(sizeof(Shared<Stages, kHq / kHkv>));
     static_assert(kBytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     const bool reserved = cuda_device_value_once([] {
-        return cudaFuncSetAttribute(attention_kernel<Stages>,
+        return cudaFuncSetAttribute(attention_kernel<Stages, kHq, kHkv>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kBytes) == cudaSuccess;
     });
     if (!reserved) { throw std::runtime_error("qsa attention: cannot reserve shared memory"); }
-    attention_kernel<Stages><<<grid, kThreads, kBytes, stream>>>(
+    attention_kernel<Stages, kHq, kHkv><<<grid, kThreads, kBytes, stream>>>(
         q, positions, selected, counts, planes, scale_log2, tiles_per_split, partial, out);
 }
 
 constexpr int kStages = 2;
 
+template <int kHq, int kHkv>
+void launch_split(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts,
+                  float scale, const Planes& planes, const QsaAttentionPlan& plan, float* partial, Tensor& out,
+                  cudaStream_t stream) {
+    const int tokens = q.ne[2];
+    const dim3 grid(static_cast<unsigned>(plan.splits), kHkv, static_cast<unsigned>(tokens));
+    launch_attention<kStages, kHq, kHkv>(grid, static_cast<const bf16*>(q.data),
+                                         static_cast<const std::int32_t*>(positions.data),
+                                         static_cast<const std::int32_t*>(selected.data),
+                                         static_cast<const std::int32_t*>(counts.data), planes,
+                                         scale * kLog2e, plan.tiles_per_split, partial,
+                                         static_cast<bf16*>(out.data), stream);
+    check_launch("attention");
+    if (plan.splits > 1) {
+        merge_kernel<kHq><<<dim3(kHq, tokens), kD, 0, stream>>>(partial, plan.splits, tokens,
+                                                               static_cast<bf16*>(out.data));
+        check_launch("attention merge");
+    }
+}
+
 } // namespace
 
-QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t multiprocessor_count) {
+QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t kv_heads, std::int32_t multiprocessor_count) {
     // Columns x KV heads that already fill the SMs run unsplit; otherwise split the key list so
     // that about two CTAs land on every SM, keeping at least one tile per warp. Calls of at most
     // kQsaColumnInvariantTokens columns take the one-column split, so a column's splits, and with
     // them its bits, are those of a one-column decode call (a speculative verification of a few
     // columns reproduces plain decode exactly).
     QsaAttentionPlan plan;
-    const std::int32_t ctas = (tokens <= kQsaColumnInvariantTokens ? 1 : tokens) * kHkv;
+    const std::int32_t ctas = (tokens <= kQsaColumnInvariantTokens ? 1 : tokens) * kv_heads;
     const std::int32_t max_splits = (kMaxTiles + kWarps - 1) / kWarps;
     if (ctas >= multiprocessor_count) {
         plan.splits = 1;
@@ -691,9 +713,10 @@ QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t multiproce
     return plan;
 }
 
-std::size_t qsa_attention_partial_bytes(std::int32_t tokens, const QsaAttentionPlan& plan) {
+std::size_t qsa_attention_partial_bytes(std::int32_t tokens, std::int32_t query_heads,
+                                        const QsaAttentionPlan& plan) {
     if (plan.splits <= 1) { return 0; }
-    const std::size_t rows = static_cast<std::size_t>(tokens) * plan.splits * kHq;
+    const std::size_t rows = static_cast<std::size_t>(tokens) * plan.splits * query_heads;
     return rows * (kD + 2) * sizeof(float);
 }
 
@@ -701,24 +724,20 @@ void qsa_attention_split_launch(const Tensor& q, const Tensor& positions, const 
                                 const Tensor& counts, float scale, const PagedKVLayerView& cache,
                                 const QsaAttentionPlan& plan, float* partial, Tensor& out,
                                 cudaStream_t stream) {
-    const int tokens = q.ne[2];
     const Planes planes{static_cast<const std::int8_t*>(cache.k_pages.data),
                         static_cast<const std::int8_t*>(cache.v_pages.data),
                         static_cast<const __half*>(cache.k_scale_pages.data),
                         static_cast<const __half*>(cache.v_scale_pages.data),
                         static_cast<const std::int32_t*>(cache.block_table.data)};
-    const dim3 grid(static_cast<unsigned>(plan.splits), kHkv, static_cast<unsigned>(tokens));
-    launch_attention<kStages>(grid, static_cast<const bf16*>(q.data),
-                              static_cast<const std::int32_t*>(positions.data),
-                              static_cast<const std::int32_t*>(selected.data),
-                              static_cast<const std::int32_t*>(counts.data), planes,
-                              scale * kLog2e, plan.tiles_per_split, partial,
-                              static_cast<bf16*>(out.data), stream);
-    check_launch("attention");
-    if (plan.splits > 1) {
-        merge_kernel<<<dim3(kHq, tokens), kD, 0, stream>>>(partial, plan.splits, tokens,
-                                                          static_cast<bf16*>(out.data));
-        check_launch("attention merge");
+    const int query_heads = q.ne[1], kv_heads = cache.num_kv_heads;
+    if (query_heads == 24 && kv_heads == 2) {
+        launch_split<24, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
+    } else if (query_heads == 24 && kv_heads == 4) {
+        launch_split<24, 4>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
+    } else if (query_heads == 16 && kv_heads == 2) {
+        launch_split<16, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
+    } else {
+        throw std::invalid_argument("qsa attention: no split instance for these head counts");
     }
 }
 

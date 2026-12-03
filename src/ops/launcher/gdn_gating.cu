@@ -12,8 +12,8 @@ namespace ninfer::ops::detail {
 
 void gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& rate, const Tensor& dt_bias,
                        bool decay, Tensor& g, Tensor& beta, cudaStream_t stream) {
-    gdn_gating_launch(static_cast<const __nv_bfloat16*>(a.data), static_cast<const __nv_bfloat16*>(b.data), 48, rate,
-                      dt_bias, decay, g, beta, stream);
+    gdn_gating_launch(static_cast<const __nv_bfloat16*>(a.data), static_cast<const __nv_bfloat16*>(b.data),
+                      static_cast<int>(a.ne[0]), rate, dt_bias, decay, g, beta, stream);
 }
 
 void gdn_gating_launch(const __nv_bfloat16* av, const __nv_bfloat16* bv, int ab_stride, const Tensor& rate,
@@ -28,9 +28,9 @@ void gdn_gating_launch(const __nv_bfloat16* av, const __nv_bfloat16* bv, int ab_
     auto* gv          = static_cast<float*>(g.data);
     auto* betav       = static_cast<float*>(beta.data);
     if (decay) {
-        gdn_gating_kernel<true><<<grid, kBlock, 0, stream>>>(av, bv, rv, bias, gv, betav, n, ab_stride);
+        gdn_gating_kernel<true><<<grid, kBlock, 0, stream>>>(av, bv, rv, bias, gv, betav, n, ab_stride, static_cast<int>(g.ne[0]));
     } else {
-        gdn_gating_kernel<false><<<grid, kBlock, 0, stream>>>(av, bv, rv, bias, gv, betav, n, ab_stride);
+        gdn_gating_kernel<false><<<grid, kBlock, 0, stream>>>(av, bv, rv, bias, gv, betav, n, ab_stride, static_cast<int>(g.ne[0]));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -41,7 +41,7 @@ void gdn_gate_job_launch(const GdnGateJob& job, cudaStream_t stream) {
     const int grid =
         static_cast<int>(std::max<std::int64_t>(1, div_up(job.n, static_cast<std::int64_t>(kBlock))));
     gdn_gating_kernel<true><<<grid, kBlock, 0, stream>>>(job.a, job.b, job.decay, job.dt_bias, job.g, job.beta,
-                                                         job.n, job.ab_stride);
+                                                         job.n, job.ab_stride, job.heads);
     CUDA_CHECK(cudaGetLastError());
 }
 

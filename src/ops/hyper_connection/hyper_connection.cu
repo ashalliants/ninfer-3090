@@ -60,7 +60,9 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
 
 // One CTA per (stream, column). Each thread loads its elements d = tid, tid + 256, ... and their
 // weights before any arithmetic and keeps the same per-thread order and block reduction.
-constexpr int kNormPerThread = 16; // hidden <= 4096
+// hidden <= 6144 (Qwen4-27B: 5120). Out-of-range slots add nothing, so the sums of narrower
+// streams are unchanged.
+constexpr int kNormPerThread = 24;
 __global__ void __launch_bounds__(kThreads)
     norm_kernel(const bf16* __restrict__ residual, const float* __restrict__ weight, int hidden,
                 int width, float eps, bf16* __restrict__ out) {
@@ -162,7 +164,7 @@ __global__ void expand_kernel(const bf16* __restrict__ x, int hidden, int stream
 void hyper_connection_norm(const Tensor& residual, const Tensor& weight, std::int32_t streams,
                            float eps, Tensor& out, cudaStream_t stream) {
     const int width = residual.ne[0], columns = residual.ne[1];
-    require(width / streams <= kThreads * kNormPerThread, "norm streams are wider than 4096");
+    require(width / streams <= kThreads * kNormPerThread, "norm streams are wider than 6144");
     norm_kernel<<<dim3(streams, columns), kThreads, 0, stream>>>(
         static_cast<const bf16*>(residual.data), static_cast<const float*>(weight.data),
         width / streams, width, eps, static_cast<bf16*>(out.data));

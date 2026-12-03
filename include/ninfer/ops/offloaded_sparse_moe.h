@@ -155,12 +155,17 @@ struct RecordGeometry {
 
 /// The size of one expert: hidden size H and intermediate size I of a [E, H, I] bank. The Op's original
 /// geometry is [2560, 640] (kHidden, kIntermediate, Qwen3.8-Flash-Next); moe_experts_narrow serves
-/// kDsv4Shape too.
+/// kDsv4Shape and kQwen4A3bShape too.
 struct MoeShape {
     std::int32_t hidden       = kHidden;
     std::int32_t intermediate = kIntermediate;
 };
 inline constexpr MoeShape kDsv4Shape{5120, 2304}; // DeepSeek-V4.1-Flash
+// Qwen4-35B-A3B (qwen4exp): Qwen's record formats (IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S or IQ4_XS
+// gate/up; Q2_0 or IQ4_NL down) at hidden 2048 and intermediate 512. moe_experts_narrow serves it, and so does
+// moe_experts for a call with x.ne[0] == 2048 (it hands the call over): the narrow kernels at every width, staged
+// gate/up only, no CPU-served misses and no caller's A8 input.
+inline constexpr MoeShape kQwen4A3bShape{2048, 512};
 
 /// record_geometry for a bank of this shape. Unlike record_geometry(format), which keeps to the Qwen3.8 formats
 /// (Q2_0 and IQ4_NL downs), this accepts every registered record format whose parts tile the shape (hidden a
@@ -363,6 +368,10 @@ inline void set_host_slots(MoeExpertSource& source, const std::uint8_t* const* t
 
 /// x: BF16 [H, T]. outputs: BF16 [H, k*T], column t*k + slot receives expert ids[slot, t]'s
 /// output for column t. max_jobs bounds the job count the grid covers (min(E, k*T)).
+///
+/// H is 2560 ([E, 2560, 640] records, everything below) or 2048: a call with x.ne[0] == 2048 is
+/// moe_experts_narrow at offloaded_moe::kQwen4A3bShape (the narrow kernels at every width; no wide route, CPU
+/// channel, register variant or `input`, each refused), and moe_experts_workspace_bytes covers it.
 ///
 /// Non-resident records are first copied to `staging_slots` device slots by a few CTAs that keep
 /// their reads within a compact address window, then read from there; the jobs run in passes of

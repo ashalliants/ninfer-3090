@@ -456,25 +456,47 @@ inline void mma_check(cudaError_t error, const char* what) {
     }
 }
 
+// The most columns one launch takes: its shared memory must fit the sm_70 opt-in ceiling of 96 KiB
+// (sm_86 allows 99 KiB). Every registered K up to 8192 takes all 8; K = 14336 (Qwen4 27B's dense down
+// projection) takes fewer, and a wider call runs as several launches. Each column's MMA output and
+// its reduction are independent of the other columns, so the split changes no output.
+inline constexpr std::size_t kMmaMaxShared = 96 * 1024;
+
+template <QType F, int K>
+constexpr int mma_max_columns() {
+    int t = kMmaColumns;
+    while (t > 1 && mma_shared_bytes<F, K>(t) > kMmaMaxShared) { --t; }
+    return t;
+}
+
 // Persistent CTAs: as many as fit at once at this T, never more than there are tiles.
 template <QType F, int K, bool Residual>
 void launch_mma_decode(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, int n, int t,
                        cudaStream_t stream) {
     if (t < 1 || t > kMmaColumns) { throw std::invalid_argument("ggml mma decode: T must be in [1, 8]"); }
+    constexpr int kMax = mma_max_columns<F, K>();
+    if (t > kMax) {
+        for (int c = 0; c < t; c += kMax) {
+            const int cols = t - c < kMax ? t - c : kMax;
+            launch_mma_decode<F, K, Residual>(w, x + static_cast<std::size_t>(c) * K,
+                                              out + static_cast<std::size_t>(c) * n, n, cols, stream);
+        }
+        return;
+    }
     struct Resident {
         int ctas[kMmaColumns + 1] = {};
     };
     const Resident& resident = cuda_device_value_once([] {
         auto kernel = ggml_mma_decode_kernel<F, K, Residual>;
         mma_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       static_cast<int>(mma_shared_bytes<F, K>(kMmaColumns))),
+                                       static_cast<int>(mma_shared_bytes<F, K>(kMax))),
                   "shared memory opt-in");
         int device = 0;
         int sms    = 0;
         mma_check(cudaGetDevice(&device), "device");
         mma_check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "SMs");
         Resident out;
-        for (int c = 1; c <= kMmaColumns; ++c) {
+        for (int c = 1; c <= kMax; ++c) {
             int per_sm = 0;
             mma_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kMmaThreads, mma_shared_bytes<F, K>(c)),
                       "occupancy");
