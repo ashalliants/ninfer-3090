@@ -179,7 +179,7 @@ released, by the next.
 Invoke-WithGpuLock { ... GPU work ... }       # waits (polling every 0.5 s), runs, always releases
 ```
 
-The hand-written form, for a script that cannot dot-source the helper:
+The hand-written form, for a script that cannot dot-source the helper (it gets no VRAM spill watch):
 
 ```powershell
 $lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
@@ -242,9 +242,10 @@ The Windows driver lets CUDA allocations that do not fit the 24 GB card fall bac
 and every timing it produces is wrong. On 2026-12-03 a KLD probe ran five model programs side by
 side, spilled 1.5 GB, and crawled at 176 W instead of 315 W until someone noticed in Task Manager.
 
-- Every lock hold is watched (`tools/gpu-spill-watch.ps1`, started by `tools/gpu-lock.ps1`): a
+- Every hold taken through `tools/gpu-lock.ps1` is watched (`tools/gpu-spill-watch.ps1`): a
   `GPU SPILL:` warning on stderr when a process starts spilling, repeated when the lock is
-  released. Treat it as a failed run. Discard its timings, and run fewer programs at once or a
+  released. Every script in the tree takes the lock that way; a hand-written lock (the form under
+  "How to take it") is not watched, so a new script should dot-source the helper. Treat it as a failed run. Discard its timings, and run fewer programs at once or a
   smaller context or batch.
 - `pwsh tools/gpu-spill-watch.ps1 -Once` checks on demand.
 - Plan the memory before a run that holds several programs or engines in one process (KLD harnesses,

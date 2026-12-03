@@ -15,10 +15,16 @@ long one, so take it per test (tools/run-tests.ps1 does) and let other waiters i
 
 Every hold is watched for VRAM spill (tools/gpu-spill-watch.ps1): a process that overflows the card
 into system RAM runs several times slower with no error. The watch warns on stderr as it happens,
-and the release repeats it with Write-Warning. NINFER_GPU_SPILL_WATCH=0 turns the watch off.
+and the release repeats it with Write-Warning. NINFER_GPU_SPILL_WATCH=0 turns the watch off. Every
+script in the tree that takes the lock does so through this helper, so every hold is watched; a new
+one should too, rather than opening the file itself.
 #>
 
-$script:GpuLockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+# %TEMP%, exactly as every other holder opens it (not GetTempPath(), which prefers %TMP%); a temp folder only
+# where TEMP is unset (the Linux runner of tests/tools/test-gpu-lock.ps1).
+$script:GpuTemp = if ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
+$script:GpuLockPath = Join-Path $script:GpuTemp 'ninfer-gpu.lock'
+$script:GpuSpillWatcher = Join-Path $PSScriptRoot 'gpu-spill-watch.ps1'
 $script:GpuSpillWatches = @{}   # lock handle -> its watch process and flag file
 
 function Enter-GpuLock {
@@ -30,31 +36,34 @@ function Enter-GpuLock {
   while ($true) {
     try {
       $lock = [IO.File]::Open($script:GpuLockPath, 'OpenOrCreate', 'ReadWrite', 'None')
-      Start-GpuSpillWatch $lock
-      return $lock
     } catch [System.IO.IOException] {
       if (-not $told -and $OnWait) { & $OnWait; $told = $true }
       Start-Sleep -Milliseconds $PollMilliseconds
+      continue
     }
+    # Held: a watch that fails to start costs the warning, never the lock.
+    try { Start-GpuSpillWatch $lock } catch { Write-Warning "GPU spill watch not started: $_" }
+    return $lock
   }
 }
 
 function Exit-GpuLock {
   param($Lock)
   if ($Lock) {
-    Stop-GpuSpillWatch $Lock
-    $Lock.Dispose()
+    # The release happens whatever the watch's cleanup does.
+    try { Stop-GpuSpillWatch $Lock } catch { Write-Warning "GPU spill watch cleanup failed: $_" } finally { $Lock.Dispose() }
   }
 }
 
 # The spill watch of one hold: a separate pwsh that polls until this process exits or the hold ends.
 function Start-GpuSpillWatch($Lock) {
   if ($env:NINFER_GPU_SPILL_WATCH -eq '0') { return }
-  $watcher = Join-Path $PSScriptRoot 'gpu-spill-watch.ps1'
-  if (-not (Test-Path $watcher)) { return }
-  $flag = Join-Path $env:TEMP ("ninfer-gpu-spill-{0}-{1}.log" -f $PID, [guid]::NewGuid().ToString('N').Substring(0, 8))
-  $process = Start-Process pwsh -NoNewWindow -PassThru -ArgumentList @(
-    '-NoProfile', '-File', $watcher, '-Watch', $PID, '-Flag', $flag)
+  if (-not (Test-Path $script:GpuSpillWatcher)) { return }
+  $flag = Join-Path $script:GpuTemp ("ninfer-gpu-spill-{0}-{1}.log" -f $PID, [guid]::NewGuid().ToString('N').Substring(0, 8))
+  # One command line, the paths quoted: Start-Process joins an argument array with spaces, so a path with a
+  # space in it (a user profile's temp folder) would split.
+  $arguments = "-NoProfile -File `"$script:GpuSpillWatcher`" -Watch $PID -Flag `"$flag`""
+  $process = Start-Process pwsh -NoNewWindow -PassThru -ArgumentList $arguments
   $script:GpuSpillWatches[$Lock] = @{ Process = $process; Flag = $flag }
 }
 
@@ -62,8 +71,12 @@ function Stop-GpuSpillWatch($Lock) {
   $watch = $script:GpuSpillWatches[$Lock]
   if (-not $watch) { return }
   $script:GpuSpillWatches.Remove($Lock)
-  # The watch is this hold's own child, stopped through the handle Start-Process returned.
-  if (-not $watch.Process.HasExited) { $watch.Process.Kill() }
+  # The watch is this hold's own child, stopped through the handle Start-Process returned. Kill() returns
+  # before the child has gone: wait, so its flag file is complete and closed before it is read and removed.
+  if (-not $watch.Process.HasExited) {
+    $watch.Process.Kill()
+    $null = $watch.Process.WaitForExit(10000)
+  }
   if (Test-Path $watch.Flag) {
     foreach ($line in Get-Content $watch.Flag) { Write-Warning $line }
     Write-Warning 'GPU work in this lock hold spilled out of VRAM: its timings are not valid.'

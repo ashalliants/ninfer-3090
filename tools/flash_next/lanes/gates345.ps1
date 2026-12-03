@@ -9,15 +9,12 @@ param(
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 $build = Join-Path $root 'build-ninja'
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
 $exitCode = 0
 $failed = @()
 $t0 = Get-Date
-while (-not $lock) {
-  try   { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
-  catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 }
-}
+$lock = Enter-GpuLock
 function Log($s) { $s | Out-File $Log -Append -Encoding utf8 }
 function Done($name) {
   $code = $LASTEXITCODE
@@ -52,5 +49,5 @@ try {
   } else {
     Log 'ALL DONE'
   }
-} finally { $lock.Dispose() }
+} finally { Exit-GpuLock $lock }
 exit $exitCode

@@ -1,13 +1,10 @@
 param([string]$Log, [string]$Exe, [string]$ArgsFile)
 # Holds the shared GPU lock (an open handle with no sharing) for the whole run of $Exe.
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
 $exitCode = 0
 $waitStart = Get-Date
-while (-not $lock) {
-  try   { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
-  catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 }
-}
+$lock = Enter-GpuLock
 try {
   "lock acquired after {0:N0} s" -f ((Get-Date) - $waitStart).TotalSeconds | Out-File $Log -Encoding utf8
   $os = Get-CimInstance Win32_OperatingSystem
@@ -17,7 +14,7 @@ try {
   $exitCode = $LASTEXITCODE
   "exit code $exitCode" | Out-File $Log -Append -Encoding utf8
 } finally {
-  $lock.Dispose()
+  Exit-GpuLock $lock
 }
 exit $exitCode
 

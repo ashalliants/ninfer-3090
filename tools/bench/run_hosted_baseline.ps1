@@ -66,13 +66,10 @@ function Run-Gen($cfg, $dir, [string[]]$extra) {
   Log "generator exit $LASTEXITCODE for $($cfg.name)"
 }
 
-$lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
+. (Join-Path $PSScriptRoot '../gpu-lock.ps1')   # the shared GPU lock (Enter-GpuLock, Exit-GpuLock), spill-watched
 $lock = $null
 Log "waiting for GPU lock"
-while (-not $lock) {
-  try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
-  catch [System.IO.IOException] { Start-Sleep -Milliseconds 500 }
-}
+$lock = Enter-GpuLock
 Log "lock acquired"
 try {
   foreach ($cfg in $runs) {
@@ -102,6 +99,6 @@ try {
     finally { Stop-Server $p }
   }
 } finally {
-  $lock.Dispose()
+  Exit-GpuLock $lock
   Log "lock released"
 }
