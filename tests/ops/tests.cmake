@@ -112,6 +112,12 @@ ninfer_add_op_test(ninfer_offloaded_moe_layer_test
 ninfer_add_op_test(ninfer_offloaded_moe_dsv4_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_dsv4.cu"
   LIBRARIES ninfer_ops)
+# The routed experts at Qwen4-35B-A3B's [256, 2048, 512] top-8 (moe_experts hands a 2048-wide call to the narrow
+# route of that shape): every Qwen record format against FP64 and bit for bit between placements and entries,
+# routing and the combine at k = 8, plus the refusals.
+ninfer_add_op_test(ninfer_offloaded_moe_qwen4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen4.cu"
+  LIBRARIES ninfer_ops)
 # The wide expert route (experts with more than 8 columns in a call): bit for bit against the CPU
 # engine at T in {9, 64, 65, 2048, 4096} in every placement, FP64 on a sample of entries, and with
 # NINFER_TEST_ARTIFACT the real expert banks.

@@ -426,6 +426,14 @@ python -m tools.convert \
   --recipe qwen4_exp_gguf --device cpu --out out/qwen4exp.ninfer
 ```
 
+The same recipe takes the expected Qwen4 models of this architecture: a dense one (the 27B, whose GGUF
+has `feed_forward_length` and `ffn_{gate,up,down}` tensors instead of experts) and models with no PLE
+layer (no `ple.*` metadata; the converter then writes no n-gram volume and refuses `--ngram-*`).
+Their dense projections must be in a format the engine has a linear route for (IQ4_XS, IQ3_S,
+Q4_K-Q6_K, Q8_0); IQ2 and IQ3_XXS types are accepted only for routed experts. The geometry
+assumptions and example `llama-quantize` mixes are in
+[docs/maintainer/qwen4-exp-model.md](maintainer/qwen4-exp-model.md#qwen4-instances-dense-27b-35b-a3b).
+
 Unsloth's Dynamic v3.1 GGUFs (`unsloth/Qwen3.8-Flash-Next-GGUF`, for example `UD-IQ3_XXS/`) convert
 the same way. They store the dense projections, token embedding and output head as Q6_K or Q8_0
 (the engine reads both), and some tensors the model reads as BF16 in other types: the router, the

@@ -5,15 +5,19 @@
 // FP8; the routed experts' arithmetic is the record format of each layer's bank (no W4A4/W4A16
 // flag); no vision, MTP, proposal head or YaRN (later milestones); NInfer's namespace.
 //
-// Qwen4Exp (Qwen3.8-Flash-Next) instance configuration as recorded by the converter
-// (tools/convert/qwen4_exp.py, keys of Infernix's parse_config). The mathematics is fixed by this
-// implementation; the config supplies dimensions and the n-gram hash and table geometry.
+// Qwen4Exp instance configuration as recorded by the converter (tools/convert/qwen4_exp.py, keys
+// of Infernix's parse_config and transformers' Qwen4ExpConfig). The mathematics is fixed by this
+// implementation; the config supplies dimensions, the feed-forward kind (routed experts as in
+// Qwen3.8-Flash-Next, or one dense SwiGLU per block as in the dense Qwen4 instances), whether a PLE
+// injection exists, and the n-gram hash and table geometry when it does.
 
 #include "core/weight.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -61,6 +65,11 @@ struct MoeConfig {
     std::uint32_t shared_intermediate = 0;
 };
 
+// One dense SwiGLU per block: down(SiLU(gate x) * up x).
+struct DenseFfnConfig {
+    std::uint32_t intermediate = 0;
+};
+
 struct HyperConnectionConfig {
     std::uint32_t streams = 0; // hc_count
     std::uint32_t rank    = 0; // hc_lowrank
@@ -106,7 +115,7 @@ struct TextConfig {
     std::uint32_t num_hidden_layers       = 0;
     std::uint32_t max_position_embeddings = 0;
     float rms_norm_eps                    = 0;
-    std::int32_t eos_token_id             = 0; // the PLE n-gram EOS
+    std::int32_t eos_token_id             = -1; // the PLE n-gram EOS (-1 when the config has none)
     std::vector<MixerKind> layer_types;
     // Index of each layer among the layers of its kind.
     std::vector<std::uint32_t> compact_layer_indices;
@@ -115,17 +124,30 @@ struct TextConfig {
     AttentionConfig attention;
     RopeConfig rope;
     GdnConfig gdn;
-    MoeConfig moe;
+    // Exactly one of moe and dense is set: every block's feed-forward is of that kind.
+    std::optional<MoeConfig> moe;
+    std::optional<DenseFfnConfig> dense;
     HyperConnectionConfig hc;
     QsaConfig qsa;
-    PleConfig ple;
+    std::optional<PleConfig> ple; // zero or one PLE injection
 
     [[nodiscard]] std::uint32_t residual_width() const noexcept { return hc.streams * hidden_size; }
+    // The rows of a block's feed-forward input projections (the routed experts' or the dense FFN's).
+    [[nodiscard]] std::uint32_t ffn_intermediate() const noexcept {
+        return moe ? moe->intermediate : dense->intermediate;
+    }
 };
 
 // True when a text config names Qwen4Exp (architectures [Qwen4ExpForCausalLM], qwen4_exp_text).
 [[nodiscard]] bool is_qwen4_exp_config(const artifact::Directory& directory);
 
 [[nodiscard]] TextConfig parse_config(const artifact::Directory& directory);
+
+// The model's name in messages, and its served name when the artifact states none: Qwen3.8-Flash-Next
+// (hidden 2560, routed), otherwise the Qwen4 instance its geometry is (Qwen4-35B-A3B routed,
+// Qwen4-27B dense).
+[[nodiscard]] std::string model_label(const TextConfig& c);
+// The tag on the runtime's log lines: the label in lower case ("qwen3.8-flash-next" for Flash-Next).
+[[nodiscard]] std::string log_tag(const TextConfig& c);
 
 } // namespace ninfer::models::qwen4_exp

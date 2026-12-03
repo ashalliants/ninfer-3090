@@ -490,6 +490,9 @@ using FoldGeometry16x32 = FoldGeometry<16, 32, 8192>;
 // expanded by the caller to 48 key heads, one per value head, or read in place through the map.
 using FoldGeometry48x48      = FoldGeometry<48, 48, 10240>;
 using FoldGeometry16x48Tiled = FoldGeometry<16, 48, 10240, GdnHeadMap::Tiled>;
+// Qwen4 35B-A3B: 16 key heads tiled over 32 value heads, expanded or read in place.
+using FoldGeometry32x32      = FoldGeometry<32, 32, 8192>;
+using FoldGeometry16x32Tiled = FoldGeometry<16, 32, 8192, GdnHeadMap::Tiled>;
 
 template <class Geometry, class StateT = float>
 struct FoldAccess {

@@ -104,13 +104,14 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t value_heads = v.ne[1];
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
-    // Blocked: Qwen3.5's grouped heads and Flash-Next's tiled heads expanded to one per value
-    // head; Tiled: Flash-Next's 16 key heads read in place.
+    // Blocked: Qwen3.5's grouped heads and the qwen4exp models' tiled heads expanded to one per
+    // value head (48: Flash-Next and Qwen4 27B; 32: Qwen4 35B-A3B); Tiled: their 16 key heads read
+    // in place.
     const bool registered_heads =
         map == GdnHeadMap::Tiled
-            ? qk_heads == 16 && value_heads == 48
+            ? qk_heads == 16 && (value_heads == 48 || value_heads == 32)
             : (qk_heads == 16 && (value_heads == 48 || value_heads == 32)) ||
-                  (qk_heads == 48 && value_heads == 48);
+                  (qk_heads == 48 && value_heads == 48) || (qk_heads == 32 && value_heads == 32);
     if (!registered_heads || width < 2 || width > 16 || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
@@ -166,9 +167,10 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
 bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
     // Any number of layers: a pipeline stage folds only the layers it holds.
     if (spec.head_map == GdnHeadMap::Tiled) {
-        // Qwen3.8-Flash-Next's 16 key heads, value head h reading key head h % 16.
-        return spec.layers > 0 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-               spec.conv_channels == 10240;
+        // The qwen4exp models' 16 key heads, value head h reading key head h % 16.
+        return spec.layers > 0 && spec.qk_heads == 16 &&
+               ((spec.value_heads == 48 && spec.conv_channels == 10240) ||
+                (spec.value_heads == 32 && spec.conv_channels == 8192));
     }
     const bool geometry_48 =
         spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240;
@@ -177,7 +179,10 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
     // Qwen3.8-Flash-Next's tiled heads: q/k already expanded to one key head per value head.
     const bool geometry_tiled =
         spec.qk_heads == 48 && spec.value_heads == 48 && spec.conv_channels == 10240;
-    return spec.layers > 0 && (geometry_48 || geometry_32 || geometry_tiled);
+    // Qwen4 35B-A3B's tiled heads expanded the same way.
+    const bool geometry_tiled_32 =
+        spec.qk_heads == 32 && spec.value_heads == 32 && spec.conv_channels == 8192;
+    return spec.layers > 0 && (geometry_48 || geometry_32 || geometry_tiled || geometry_tiled_32);
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {

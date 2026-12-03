@@ -159,6 +159,45 @@ const Pack kV4Pack{"DeepSeek-V4.1-Flash IQ2_XXS",
                    {},
                    false};
 
+// The Qwen4 instances (qwen4exp): no published GGUF exists yet, so each family admits every format a
+// llama.cpp mix gives such a projection (IQ4_XS, IQ3_S, the K-quants and Q8_0; the shared-expert down
+// also the Flash-Next packs' IQ4_NL and Q2_0). Geometry: docs/maintainer/qwen4-exp-model.md.
+const std::vector<QType> kQwen4Formats = {IQ4XS, IQ3S, Q6K, Q5K, Q4K, Q80};
+// The dense 27B, hidden 5120.
+constexpr Family kQ27Qkv{"attn_qkv", 10240, 5120, false};
+constexpr Family kQ27Gate{"attn_gate", 6144, 5120, false};
+constexpr Family kQ27Q{"attn_q", 12288, 5120, false};
+constexpr Family kQ27KV{"attn_k / attn_v", 1024, 5120, false};
+constexpr Family kQ27Out{"attn_output / ssm_out", 5120, 6144, true};
+constexpr Family kQ27FfnGateUp{"ffn_gate / ffn_up", 14336, 5120, false};
+constexpr Family kQ27FfnDown{"ffn_down", 5120, 14336, true};
+const Pack kQwen4DensePack{"Qwen4-27B",
+                           {{&kQ27Qkv, kQwen4Formats},
+                            {&kQ27Gate, kQwen4Formats},
+                            {&kQ27Q, kQwen4Formats},
+                            {&kQ27KV, kQwen4Formats},
+                            {&kQ27Out, kQwen4Formats},
+                            {&kQ27FfnGateUp, kQwen4Formats},
+                            {&kQ27FfnDown, kQwen4Formats}},
+                           {},
+                           {},
+                           false};
+// The routed 35B-A3B, hidden 2048.
+constexpr Family kQ35QkvQ{"attn_qkv / attn_q", 8192, 2048, false};
+constexpr Family kQ35Gate{"attn_gate", 4096, 2048, false};
+constexpr Family kQ35Narrow{"attn_k / attn_v / ffn_gate_shexp / ffn_up_shexp", 512, 2048, false};
+constexpr Family kQ35Out{"attn_output / ssm_out", 2048, 4096, true};
+constexpr Family kQ35Down{"ffn_down_shexp", 2048, 512, true};
+const Pack kQwen4RoutedPack{"Qwen4-35B-A3B",
+                            {{&kQ35QkvQ, kQwen4Formats},
+                             {&kQ35Gate, kQwen4Formats},
+                             {&kQ35Narrow, kQwen4Formats},
+                             {&kQ35Out, kQwen4Formats},
+                             {&kQ35Down, {IQ4XS, IQ4NL, Q6K, Q5K, Q4K, Q80, Q20}}},
+                            {},
+                            {},
+                            false};
+
 // The two-projection families the forward runs through one linear_pair at decode width.
 constexpr std::pair<const Family*, const Family*> kPairs[] = {
     {&kGateShexp, &kUpShexp}, {&kAttnK, &kAttnV}, {&kAttnQkv, &kAttnGate}};
@@ -183,6 +222,8 @@ int run() {
     std::size_t linear = 0, pairs = 0;
     std::vector<Pack> packs = kPacks;
     packs.push_back(kV4Pack);
+    packs.push_back(kQwen4DensePack);
+    packs.push_back(kQwen4RoutedPack);
     for (const auto& pack : packs) {
         for (const auto& entry : pack.dense) {
             const Family& f = *entry.family;
@@ -240,6 +281,10 @@ int run() {
                  std::to_string(shape.linear_add) + " is no pack's tensor");
         }
     }
+    for (const std::int32_t k : {2048, 2560, 5120}) {
+        if (!d::ggml_head_k_registered(k)) { fail("head K " + std::to_string(k) + " is not registered"); }
+    }
+    if (d::ggml_head_k_registered(4096)) { fail("an unregistered head K is admitted"); }
     for (const QType format : d::kGgmlHeadFormats) {
         bool used = false;
         for (const auto& pack : kPacks) {

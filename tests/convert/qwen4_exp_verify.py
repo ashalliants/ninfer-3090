@@ -84,6 +84,8 @@ def _mtp_sources() -> dict[str, tuple[str, object]]:
     """Each MTP parameter's GGUF tensor and how it is stored (None: the tensor's bytes)."""
     out = {name: (gguf_name, rule) for gguf_name, (name, rule) in qwen4_exp._MTP_NORMS.items()}
     out.update({name: (gguf_name, None) for gguf_name, (name, _) in qwen4_exp._MTP_MATRICES.items()})
+    for matrices in qwen4_exp._MTP_FFN_MATRICES.values():
+        out.update({name: (gguf_name, None) for gguf_name, (name, _) in matrices.items()})
     out["mtp/layers/0/indexer/query"] = (qwen4_exp._MTP_INDEX, "query rows")
     out["mtp/layers/0/indexer/key"] = (qwen4_exp._MTP_INDEX, "key rows")
     out[qwen4_exp.MTP_EXPERTS] = (qwen4_exp._MTP_GATE_UP, "records")
@@ -214,7 +216,10 @@ def verify(path, gguf: GgufModel, subset: qwen4_exp.Subset | None = None, volume
     with Artifact(path) as artifact:
         directory = artifact.directory
         text = directory.components["text"]["config"]
-        assert text["ngram_table"]["volume_id"] is not None, "no n-gram volume is bound"
+        if qwen4_exp.has_ple(text):
+            assert text["ngram_table"]["volume_id"] is not None, "no n-gram volume is bound"
+        else:
+            assert "ngram_table" not in text and volume is None
         parts = defaultdict(list)
         for name, binding in directory.bindings.items():
             for object_id, begin, end in binding_parts(binding, artifact.by_id, name):
@@ -298,7 +303,9 @@ def verify(path, gguf: GgufModel, subset: qwen4_exp.Subset | None = None, volume
                 assert json.loads(artifact.read_object(component["resources"][role])) == expected, role
         else:
             assert "vision" not in directory.components, "a vision component needs the mmproj GGUF"
-    rows =gguf.tensor(qwen4_exp.PLE_TABLE).rows if subset is None else subset.ple_rows
+    if not qwen4_exp.has_ple(text):
+        return dict(summary)
+    rows = gguf.tensor(qwen4_exp.PLE_TABLE).rows if subset is None else subset.ple_rows
     assert text["ngram_table"]["rows"] == rows
     if volume is not None:
         summary["volume_rows"] = verify_volume(volume, gguf, text["ngram_table"])

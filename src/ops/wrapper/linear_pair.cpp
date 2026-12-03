@@ -159,6 +159,13 @@ std::size_t linear_pair_workspace_capacity_bytes(const Weight& first_weight,
     return 0;
 }
 
+bool linear_pair_ggml_supported(const Weight& first_weight, const Weight& second_weight) noexcept {
+    return first_weight.layout == QuantLayout::GgmlBlocks && second_weight.layout == QuantLayout::GgmlBlocks &&
+           first_weight.k == second_weight.k &&
+           detail::ggml_pair_registered(first_weight.qtype, second_weight.qtype, first_weight.n, second_weight.n,
+                                        first_weight.k);
+}
+
 void linear_pair(const Tensor& x, const Weight& first_weight, const Weight& second_weight,
                  Tensor& first_out, Tensor& second_out, cudaStream_t stream) {
     const std::int32_t cols = x.ne[1];

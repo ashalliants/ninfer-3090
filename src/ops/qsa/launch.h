@@ -20,9 +20,23 @@ inline constexpr std::int32_t kQsaBlockTokens   = 4;
 inline constexpr std::int32_t kQsaBudgetTokens  = 2048;
 inline constexpr std::int32_t kQsaTopBlocks     = kQsaBudgetTokens / kQsaBlockTokens;
 inline constexpr std::int32_t kQsaHeadDim       = 256;
-inline constexpr std::int32_t kQsaQueryHeads    = 24;
-inline constexpr std::int32_t kQsaKvHeads       = 2;
-inline constexpr std::int32_t kQsaGroup         = kQsaQueryHeads / kQsaKvHeads;
+
+// The (query heads, KV heads) pairs the attention kernels are instantiated for: Qwen3.8-Flash-Next
+// (24, 2), Qwen4-27B (24, 4) and Qwen4-35B-A3B (16, 2). A KV head's query heads (12, 6 or 8) are
+// padded to 16 MMA rows. The launches (attention_split.cu, attention_wide*.cu) dispatch on q's head
+// axis and the cache's KV heads; qsa.cpp admits only these.
+struct QsaHeadPair {
+    std::int32_t query_heads;
+    std::int32_t kv_heads;
+};
+inline constexpr QsaHeadPair kQsaHeadPairs[] = {{24, 2}, {24, 4}, {16, 2}};
+
+[[nodiscard]] constexpr bool qsa_heads_registered(std::int32_t query_heads, std::int32_t kv_heads) {
+    for (const QsaHeadPair& pair : kQsaHeadPairs) {
+        if (pair.query_heads == query_heads && pair.kv_heads == kv_heads) { return true; }
+    }
+    return false;
+}
 // The longest attended list: top blocks plus the open tail.
 inline constexpr std::int32_t kQsaMaxAttended   = kQsaBudgetTokens + kQsaBlockTokens - 1;
 
@@ -91,10 +105,12 @@ struct QsaAttentionPlan {
     std::int32_t tiles_per_split = 0; // 16-token tiles per split
 };
 
-[[nodiscard]] QsaAttentionPlan qsa_attention_plan(std::int32_t tokens,
+// The split plan of a call of `tokens` columns over `kv_heads` KV heads (one CTA per column, KV head
+// and split).
+[[nodiscard]] QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t kv_heads,
                                                   std::int32_t multiprocessor_count);
 
-[[nodiscard]] std::size_t qsa_attention_partial_bytes(std::int32_t tokens,
+[[nodiscard]] std::size_t qsa_attention_partial_bytes(std::int32_t tokens, std::int32_t query_heads,
                                                       const QsaAttentionPlan& plan);
 
 void qsa_attention_split_launch(const Tensor& q, const Tensor& positions, const Tensor& selected,

@@ -1,7 +1,7 @@
 #pragma once
 
 // ninfer::ops - the decay form of the GDN gates (gdn_gating_decay) as a job another kernel can run
-// beside its own work: element i = t * 48 + h reads a and b at t * ab_stride + h.
+// beside its own work: element i = t * heads + h reads a and b at t * ab_stride + h.
 
 #include <cuda_bf16.h>
 
@@ -18,6 +18,7 @@ struct GdnGateJob {
     float* beta            = nullptr;
     std::int64_t n         = 0; // 0: no job
     int ab_stride          = 48;
+    int heads              = 48; // value heads: 48 (Flash-Next, Qwen4 27B) or 32 (Qwen4 35B-A3B)
 };
 
 } // namespace ninfer::ops

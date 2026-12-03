@@ -12,8 +12,9 @@
 // copies (this repo's qsa_pool_keys always advances the tail it is given) and committed with
 // qsa_commit_tails.
 //
-// The Qwen4Exp forward pass: embedding, the PLE injection, 48 hyper-connection blocks of GDN or QSA
-// plus the offloaded MoE, the final mixer and the LM head.
+// The Qwen4Exp forward pass: embedding, the PLE injection (when the model has one), the
+// hyper-connection blocks of GDN or QSA plus the offloaded MoE or a dense SwiGLU, the final mixer
+// and the LM head.
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp::execution {
@@ -608,6 +610,14 @@ private:
     // the block's input as the fused read left it (x is read->x), whose routing it uses.
     // `inject`/`residual` (both or neither): also hyper_connection_inject(y, *inject, *residual), in
     // the combine's launch.
+    // A block's feed-forward after its mixer output y: the mixer's injection R += inject * y, the
+    // feed-forward's input mix, then the routed experts (with the fused read when it applies) or the
+    // dense SwiGLU, whose output is injected into `residual`. Returns the feed-forward's input and output.
+    std::pair<Tensor, Tensor> feed_forward(const BlockParameters& block, std::uint32_t layer, const Tensor& y,
+                                           Tensor& inject, Tensor& residual, Tensor* route_tap,
+                                           const std::vector<ops::MoeCpuChannel>* cpu);
+    // The dense SwiGLU of x, then R += inject * y.
+    Tensor dense_ffn(const DenseFfnParameters& p, const Tensor& x, const Tensor& inject, Tensor& residual);
     Tensor moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                const std::vector<ops::MoeCpuChannel>* cpu, const MoeRead* read = nullptr,
                const Tensor* inject = nullptr, Tensor* residual = nullptr);

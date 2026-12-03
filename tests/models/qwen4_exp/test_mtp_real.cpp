@@ -145,7 +145,7 @@ struct Harness {
         conv_bytes      = std::size_t(c.gdn.conv_channels()) * (c.gdn.conv_kernel - 1) * 2;
         recurrent_bytes = std::size_t(c.gdn.key_head_dim) * c.gdn.value_head_dim * c.gdn.value_heads * 4;
         layer_stride    = align256(conv_bytes) + align256(recurrent_bytes);
-        const std::size_t ple_bytes = std::size_t(c.residual_width()) * c.ple.conv_span() * 2;
+        const std::size_t ple_bytes = c.ple ? std::size_t(c.residual_width()) * c.ple->conv_span() * 2 : 0;
         di = dim(c.qsa.index_head_dim);
         r  = dim(c.qsa.compress_ratio);
         tail_bytes = std::size_t(di) * (r - 1) * 2;
@@ -164,16 +164,20 @@ struct Harness {
                                                                               dim(c.gdn.value_heads)});
             p += layer_stride;
         }
-        fs.ple_conv = Tensor(p, DType::BF16, {dim(c.residual_width()), dim(c.ple.conv_span()), 1});
-        ple_state   = fs.ple_conv;
+        if (c.ple) { // a model without a PLE layer keeps no PLE history
+            fs.ple_conv = Tensor(p, DType::BF16, {dim(c.residual_width()), dim(c.ple->conv_span()), 1});
+            ple_state   = fs.ple_conv;
+        }
         p += align256(ple_bytes);
         tails = p;
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
             fs.qsa_tails.emplace_back(p, DType::BF16, std::initializer_list<std::int32_t>{di, r - 1});
             p += align256(tail_bytes);
         }
-        fs.ple_slot = Tensor(p, DType::I32, {1});
-        ple_slot    = fs.ple_slot;
+        if (c.ple) {
+            fs.ple_slot = Tensor(p, DType::I32, {1});
+            ple_slot    = fs.ple_slot;
+        }
         p += 256;
         mtp_tail = Tensor(p, DType::BF16, {di, r - 1});
 
@@ -244,17 +248,19 @@ struct Harness {
         at += align256(ones.size() * 4);
         residuals = Tensor(s + at, DType::BF16, {dim(w), columns});
 
-        frames = DeviceBuffer(sizeof(std::int32_t) * c.moe.experts * c.num_hidden_layers);
-        frames.fill(0xFF); // every text expert from the pinned bank (placement does not change bits)
         ex::ForwardExperts experts;
-        for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
-            experts.frames.push_back(static_cast<const std::int32_t*>(frames.p) + l * c.moe.experts);
+        if (c.moe) { // a dense model has no routed experts: no frames, no staging
+            frames = DeviceBuffer(sizeof(std::int32_t) * c.moe->experts * c.num_hidden_layers);
+            frames.fill(0xFF); // every text expert from the pinned bank (placement does not change bits)
+            for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+                experts.frames.push_back(static_cast<const std::int32_t*>(frames.p) + l * c.moe->experts);
+            }
+            std::uint64_t stride = 0;
+            for (const auto& bank : parameters.model.expert_banks()) { stride = std::max(stride, bank.record_stride); }
+            staging               = DeviceBuffer(64 * stride);
+            experts.staging_base  = static_cast<std::uint8_t*>(staging.p);
+            experts.staging_slots = 64;
         }
-        std::uint64_t stride = 0;
-        for (const auto& bank : parameters.model.expert_banks()) { stride = std::max(stride, bank.record_stride); }
-        staging                = DeviceBuffer(64 * stride);
-        experts.staging_base   = static_cast<std::uint8_t*>(staging.p);
-        experts.staging_slots  = 64;
         const auto keys        = static_cast<std::uint32_t>(context);
         work = std::make_unique<WorkspaceArena>(
             std::max(ex::Forward::workspace_bytes(c, columns, keys, device.execution_view(), options.moe_precast_input),
@@ -285,7 +291,7 @@ struct Harness {
     ex::ForwardVerify verify_view(std::int32_t W) const {
         ex::ForwardVerify v;
         v.gdn        = records(W);
-        v.ple_inputs = Tensor(ple_inputs, DType::BF16, {dim(c.residual_width()), W});
+        if (c.ple) { v.ple_inputs = Tensor(ple_inputs, DType::BF16, {dim(c.residual_width()), W}); }
         v.qsa_keys   = Tensor(qsa_keys, DType::BF16, {di, W, dim(c.attention_layers)});
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
             v.qsa_tails.emplace_back(static_cast<std::byte*>(tail_copies) + align256(tail_bytes) * l, DType::BF16,
@@ -342,7 +348,7 @@ void describe_difference(const Harness& h, const std::vector<std::uint8_t>& a, c
     std::printf("  state differs: first byte %zu (GDN layer %zu), GDN conv %zu B, GDN recurrent %zu B, "
                 "PLE/tails %zu B (PLE ends at %zu)\n",
                 first, first / h.layer_stride, gdn_conv, gdn_recurrent, other,
-                gdn_end + align256(std::size_t(h.c.residual_width()) * h.c.ple.conv_span() * 2));
+                gdn_end + (h.c.ple ? align256(std::size_t(h.c.residual_width()) * h.c.ple->conv_span() * 2) : 0));
 }
 
 // Device inputs of one call over positions [first, first + width) of `tokens`, every column's
@@ -352,16 +358,22 @@ struct Call {
     ex::ForwardBatch batch;
 };
 
-Call make_call(const q4::TextConfig& c, const q4::NgramVolume& volume, const std::vector<std::int32_t>& tokens,
+// Without a PLE layer `volume` is null and the call reads no n-gram rows.
+Call make_call(const q4::TextConfig& c, const q4::NgramVolume* volume, const std::vector<std::int32_t>& tokens,
                std::int32_t first, std::int32_t width, bool every) {
-    const q4::NgramHash hash(c.ple.ngram, 0);
-    const std::size_t row_bytes = c.ple.table.row_bytes, heads = hash.heads();
-    std::vector<std::int32_t> padded(c.ple.ngram.ngram_size - 1, c.eos_token_id);
-    padded.insert(padded.end(), tokens.begin(), tokens.begin() + first + width);
-    std::vector<std::uint32_t> row_ids(static_cast<std::size_t>(width) * heads);
-    hash.row_ids(padded, static_cast<std::size_t>(width), row_ids.data());
-    std::vector<std::byte> ngram(row_ids.size() * row_bytes);
-    volume.read_rows(row_ids, ngram);
+    std::size_t row_bytes = 0, heads = 0;
+    std::vector<std::byte> ngram;
+    if (c.ple) {
+        const q4::NgramHash hash(c.ple->ngram, 0);
+        row_bytes = c.ple->table.row_bytes;
+        heads     = hash.heads();
+        std::vector<std::int32_t> padded(c.ple->ngram.ngram_size - 1, c.eos_token_id);
+        padded.insert(padded.end(), tokens.begin(), tokens.begin() + first + width);
+        std::vector<std::uint32_t> row_ids(static_cast<std::size_t>(width) * heads);
+        hash.row_ids(padded, static_cast<std::size_t>(width), row_ids.data());
+        ngram.resize(row_ids.size() * row_bytes);
+        volume->read_rows(row_ids, ngram);
+    }
     std::vector<std::int32_t> ids(tokens.begin() + first, tokens.begin() + first + width), positions(width);
     std::iota(positions.begin(), positions.end(), first);
     std::vector<std::int32_t> rope(3 * static_cast<std::size_t>(width));
@@ -394,8 +406,9 @@ Call make_call(const q4::TextConfig& c, const q4::NgramVolume& volume, const std
     call.batch.rope_positions   = Tensor(put(rope.data(), rope.size() * i32), DType::I32, {width, 3});
     call.batch.block_start_rope = Tensor(put(block_rope.data(), 3 * i32), DType::I32, {3});
     call.batch.logit_columns    = Tensor(put(columns.data(), columns.size() * i32), DType::I32, {dim(columns.size())});
-    call.batch.ngram_rows       = Tensor(put(ngram.data(), ngram.size()), DType::U8,
-                                         {dim(row_bytes), dim(heads), width});
+    if (c.ple) {
+        call.batch.ngram_rows = Tensor(put(ngram.data(), ngram.size()), DType::U8, {dim(row_bytes), dim(heads), width});
+    }
     return call;
 }
 
@@ -428,7 +441,7 @@ Cells make_cells(const q4::TextConfig& c, const std::vector<std::int32_t>& token
 
 // ------------------------------------------------------------------------------- 1. verification
 
-void test_verification(Harness& h, DeviceContext& device, const q4::NgramVolume& volume,
+void test_verification(Harness& h, DeviceContext& device, const q4::NgramVolume* volume,
                        const std::vector<std::int32_t>& tokens, std::int32_t prompt) {
     const auto& c        = h.c;
     const std::size_t V  = c.vocab_size, Wr = c.residual_width();
@@ -500,9 +513,11 @@ void test_verification(Harness& h, DeviceContext& device, const q4::NgramVolume&
             ops::qsa_commit_tails(Tensor(h.qsa_keys, DType::BF16, {h.di, W, dim(c.attention_layers)}), call.batch.positions,
                                   Tensor(commit.p, DType::I32, {1}), tail0,
                                   static_cast<std::int64_t>(align256(h.tail_bytes)), s);
-            Tensor ple_state = h.ple_state;
-            ops::ple_conv_commit(Tensor(h.ple_inputs, DType::BF16, {dim(Wr), W, 1}), Tensor(commit.p, DType::I32, {1}),
-                                 ple_state, h.ple_slot, s);
+            if (c.ple) { // no PLE layer: no PLE history to commit
+                Tensor ple_state = h.ple_state;
+                ops::ple_conv_commit(Tensor(h.ple_inputs, DType::BF16, {dim(Wr), W, 1}),
+                                     Tensor(commit.p, DType::I32, {1}), ple_state, h.ple_slot, s);
+            }
             device.synchronize();
             const auto got_state = download<std::uint8_t>(h.state.p, h.state_bytes);
             describe_difference(h, got_state, seq_state[static_cast<std::size_t>(k - 1)]);
@@ -550,7 +565,50 @@ std::vector<std::uint16_t> weight_words(const Weight& w) {
                                    static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.k));
 }
 
-void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& parameters, const q4::NgramVolume& volume,
+// One drafter expert on one BF16 column at the model's own [H, I] shape: test::moe::expert_oracle's
+// formula (A8-cast input, FP32 h, A8-cast h), which that fixture fixes at Flash-Next's [2560, 640].
+std::vector<double> expert_oracle_shaped(QType format, const std::uint8_t* record, const std::uint16_t* x,
+                                         std::size_t H, std::size_t I) {
+    const auto g       = ops::offloaded_moe::record_geometry(
+        format, ops::offloaded_moe::MoeShape{static_cast<std::int32_t>(H), static_cast<std::int32_t>(I)});
+    const auto span_of = [&](std::uint64_t offset, std::uint64_t bytes) {
+        return std::span<const std::byte>(reinterpret_cast<const std::byte*>(record) + offset, bytes);
+    };
+    const auto gate = test::ggml::decode_blocks(g.gate_up, span_of(0, g.gate_up_row_bytes * I));
+    const auto up   = test::ggml::decode_blocks(g.gate_up, span_of(g.up_offset, g.gate_up_row_bytes * I));
+    const auto down = test::ggml::decode_blocks(g.down, span_of(g.down_offset, g.down_row_bytes * H));
+    const auto a8   = [](const std::vector<float>& v) {
+        std::vector<double> out(v.size());
+        for (std::size_t b = 0; b < v.size() / 32; ++b) {
+            std::int8_t q[32];
+            const double d = test::moe::a8_cast(v.data() + 32 * b, 32, q);
+            for (int j = 0; j < 32; ++j) { out[32 * b + j] = d * q[j]; }
+        }
+        return out;
+    };
+    std::vector<float> xf(H);
+    for (std::size_t i = 0; i < H; ++i) { xf[i] = test::moe::bf16_value(x[i]); }
+    const auto xa = a8(xf);
+    std::vector<float> hidden(I);
+    for (std::size_t row = 0; row < I; ++row) {
+        double gs = 0.0, us = 0.0;
+        for (std::size_t k = 0; k < H; ++k) {
+            gs += static_cast<double>(gate[row * H + k]) * xa[k];
+            us += static_cast<double>(up[row * H + k]) * xa[k];
+        }
+        hidden[row] = static_cast<float>(test::moe::silu(gs) * us);
+    }
+    const auto ha = a8(hidden);
+    std::vector<double> y(H);
+    for (std::size_t row = 0; row < H; ++row) {
+        double sum = 0.0;
+        for (std::size_t k = 0; k < I; ++k) { sum += static_cast<double>(down[row * I + k]) * ha[k]; }
+        y[row] = sum;
+    }
+    return y;
+}
+
+void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& parameters, const q4::NgramVolume* volume,
                   const std::vector<std::int32_t>& tokens, std::int32_t prompt) {
     const auto& c        = h.c;
     const auto& p        = *parameters.mtp;
@@ -594,7 +652,7 @@ void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& param
     tap.mixer_in  = carve(DType::BF16, {dim(H), 1});
     tap.attention = carve(DType::BF16, {dim(H), 1});
     tap.moe_in    = carve(DType::BF16, {dim(H), 1});
-    tap.routes    = carve(DType::I32, {dim(c.moe.top_k), 1});
+    if (c.moe) { tap.routes = carve(DType::I32, {dim(c.moe->top_k), 1}); } // a dense drafter routes nothing
     tap.moe_out   = carve(DType::BF16, {dim(H), 1});
     tap.final_x   = carve(DType::BF16, {dim(H), 1});
     tap.logits    = carve(DType::FP32, {dim(V), 1});
@@ -620,10 +678,12 @@ void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& param
         const auto fused = to_double(tensor_words(tap.fused));
         const auto id    = tokens[static_cast<std::size_t>(cell + 1)];
         const Weight& emb = parameters.token_embedding;
-        const std::size_t row_bytes = static_cast<std::size_t>(emb.k) / 256 * 136;
+        // The embedding's own GGML format (IQ4_XS in Flash-Next and the synthetic checkpoints).
+        const GgmlBlock emb_block   = ggml_block(emb.qtype);
+        const std::size_t row_bytes = static_cast<std::size_t>(emb.k) / emb_block.values * emb_block.bytes;
         const auto row   = download<std::byte>(static_cast<const std::byte*>(emb.qdata) + row_bytes * id, row_bytes);
         std::vector<float> decoded(H);
-        test::ggml::decode_blocks(QType::GGML_IQ4_XS, row, decoded);
+        test::ggml::decode_blocks(emb.qtype, row, decoded);
         std::vector<double> x0(H);
         for (std::size_t i = 0; i < H; ++i) { x0[i] = round_bf16(decoded[i]); }
         const auto e  = rmsnorm_unit(x0, tensor_words(p.embedding_norm), eps);
@@ -641,11 +701,30 @@ void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& param
         std::printf("fusion against FP64: normwise %.3e, worst %.3e\n", err.normwise, err.worst);
         expect(err.normwise <= 0x1p-7 && err.worst <= 0x1p-4, "the drafter's input fusion is within BF16 rounding of FP64");
     }
+    // (b) The dense drafter's BF16 SwiGLU from its tapped input: down(SiLU(gate x) * up x), each
+    // projection FP32-accumulated and rounded to BF16, the product rounded (silu_mul's boundary).
+    if (p.dense) {
+        const auto xm       = to_double(tensor_words(tap.moe_in));
+        const std::size_t I = c.dense->intermediate;
+        const auto g        = rows_dot(weight_words(p.dense->gate.weight), I, xm);
+        const auto u        = rows_dot(weight_words(p.dense->up.weight), I, xm);
+        std::vector<double> product(I);
+        for (std::size_t j = 0; j < I; ++j) {
+            const double gj = round_bf16(g[j]), uj = round_bf16(u[j]);
+            product[j]      = round_bf16(gj / (1.0 + std::exp(-gj)) * uj);
+        }
+        auto want_y = rows_dot(weight_words(p.dense->down.weight), H, product);
+        for (auto& v : want_y) { v = round_bf16(v); }
+        const Error err = error_of(to_double(tensor_words(tap.moe_out)), want_y);
+        std::printf("dense FFN against FP64: normwise %.3e, worst %.3e\n", err.normwise, err.worst);
+        expect(err.normwise <= 0x1p-7 && err.worst <= 0x1p-4,
+               "the dense drafter's BF16 SwiGLU is within its BF16 boundaries of FP64");
+    }
     // (b) The MoE from its tapped input.
-    {
+    if (!p.dense) {
         const auto xm_words = tensor_words(tap.moe_in);
         const auto xm       = to_double(xm_words);
-        const std::size_t E = c.moe.experts, K = c.moe.top_k, I = c.moe.shared_intermediate;
+        const std::size_t E = c.moe->experts, K = c.moe->top_k, I = c.moe->shared_intermediate;
         auto logits         = rows_dot(tensor_words(p.router), E, xm);
         const double score  = rows_dot(tensor_words(p.shared_score), 1, xm)[0];
         std::vector<int> order(E);
@@ -658,7 +737,7 @@ void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& param
         std::sort(want_sorted.begin(), want_sorted.end());
         const double margin = logits[order[K - 1]] - logits[order[K]];
         std::printf("router: top-%zu margin %.3e\n", K, margin);
-        expect(got_sorted == want_sorted || margin < 1e-4, "the drafter's routed experts are the FP64 router's top 10");
+        expect(got_sorted == want_sorted || margin < 1e-4, "the drafter's routed experts are the FP64 router's top " + std::to_string(K));
         // Weights over the GPU's selection (so a near-tie swap does not fail the rest).
         double sum = 0;
         std::vector<double> w(K);
@@ -667,9 +746,8 @@ void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& param
         std::vector<double> want_y(H, 0.0);
         for (std::size_t i = 0; i < K; ++i) {
             const auto record = download<std::uint8_t>(bank.device_records + bank.record_stride * got[i],
-                                                       ops::offloaded_moe::record_geometry(bank.format).bytes);
-            const auto decoded = test::moe::decode_record(bank.format, record.data());
-            const auto y       = test::moe::expert_oracle(decoded, xm_words.data());
+                                                       bank.record_stride);
+            const auto y = expert_oracle_shaped(bank.format, record.data(), xm_words.data(), H, c.moe->intermediate);
             for (std::size_t d = 0; d < H; ++d) { want_y[d] += (w[i] / sum) * round_bf16(y[d]); }
         }
         auto g = rows_dot(tensor_words(p.shared_gate), I, xm);
@@ -698,13 +776,15 @@ void test_drafter(Harness& h, DeviceContext& device, const ex::Parameters& param
             const double d = test::moe::a8_cast(xf.data() + 32 * g, 32, q);
             for (int j = 0; j < 32; ++j) { xq[32 * g + j] = d * q[j]; }
         }
+        // The head's own GGML format (IQ4_XS in Flash-Next, Q6_K in the synthetic checkpoints).
         const Weight& head          = parameters.output_head;
-        const std::size_t row_bytes = H / 256 * 136;
+        const GgmlBlock head_block  = ggml_block(head.qtype);
+        const std::size_t row_bytes = H / head_block.values * head_block.bytes;
         const auto rows             = download<std::byte>(head.qdata, row_bytes * V);
         std::vector<double> want(V);
         std::vector<float> decoded(H);
         for (std::size_t v = 0; v < V; ++v) {
-            test::ggml::decode_blocks(QType::GGML_IQ4_XS, std::span<const std::byte>(rows.data() + row_bytes * v, row_bytes),
+            test::ggml::decode_blocks(head.qtype, std::span<const std::byte>(rows.data() + row_bytes * v, row_bytes),
                                 decoded);
             double sum = 0;
             for (std::size_t k = 0; k < H; ++k) { sum += decoded[k] * xq[k]; }
@@ -812,7 +892,7 @@ struct DrafterRun {
     std::int32_t draft = -1;
 };
 
-DrafterRun run_drafter(Harness& h, DeviceContext& device, const q4::NgramVolume& volume,
+DrafterRun run_drafter(Harness& h, DeviceContext& device, const q4::NgramVolume* volume,
                        const std::vector<std::int32_t>& tokens, std::int32_t prompt) {
     const auto& c       = h.c;
     const std::size_t V = c.vocab_size, H = c.hidden_size, Wr = c.residual_width();
@@ -880,7 +960,7 @@ bool bitwise_equal(const std::vector<T>& a, const std::vector<T>& b) {
 
 // ForwardOptions::shared_expert_stream runs the shared expert of the text model's MoE blocks and of
 // the drafter's on a side stream: every output equals the serial run's, bit for bit.
-void test_shared_expert_stream(const ex::Parameters& parameters, DeviceContext& device, const q4::NgramVolume& volume,
+void test_shared_expert_stream(const ex::Parameters& parameters, DeviceContext& device, const q4::NgramVolume* volume,
                                const std::vector<std::int32_t>& tokens, std::int32_t prompt, std::int32_t context) {
     DrafterRun serial, side;
     {
@@ -932,9 +1012,15 @@ int main(int argc, char** argv) {
         device.synchronize();
         const ex::Parameters parameters(*model);
         const auto& c = model->config();
-        const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
-        q4::NgramVolume volume(ngram_env != nullptr ? std::filesystem::path(ngram_env) : q4::default_ngram_volume(artifact_env),
-                               c.ple.table);
+        // The n-gram volume only for a model with a PLE layer.
+        std::unique_ptr<q4::NgramVolume> volume_owner;
+        if (c.ple) {
+            const char* ngram_env = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM");
+            volume_owner          = std::make_unique<q4::NgramVolume>(
+                ngram_env != nullptr ? std::filesystem::path(ngram_env) : q4::default_ngram_volume(artifact_env),
+                c.ple->table);
+        }
+        const q4::NgramVolume* volume = volume_owner.get();
         const std::int32_t context = (prompt + 64 + 63) / 64 * 64;
         {
             Harness h(parameters, device, context, prompt);
@@ -945,7 +1031,11 @@ int main(int argc, char** argv) {
             test_drafter(h, device, parameters, volume, tokens, prompt);
         }
         test_draft_head(parameters, device);
-        test_shared_expert_stream(parameters, device, volume, tokens, prompt, context);
+        if (c.moe) {
+            test_shared_expert_stream(parameters, device, volume, tokens, prompt, context);
+        } else {
+            std::printf("SKIP: shared expert stream needs routed experts (this model is dense)\n");
+        }
         std::printf(g_failures == 0 ? "qwen4_exp mtp checks passed\n" : "FAIL: %d qwen4_exp mtp check(s)\n", g_failures);
         return g_failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -4,7 +4,7 @@
 # projections and experts take the canonical A8 activation cast; the GGUF's layouts (stored norm
 # multipliers, BF16 gamma attention norms, tiled GDN value heads, the stored GDN decay, the [K, C]
 # GDN convolution) are read as stored.
-"""Independent FP64 reference forward of Qwen3.8-Flash-Next (Qwen4Exp) on a converted artifact.
+"""Independent FP64 reference forward of a qwen4exp model (Qwen3.8-Flash-Next, the Qwen4 instances) on a converted artifact.
 
     python -m tools.flash_next.reference --artifact OUT.ninfer --tokens 248045,9707,11 --out ref.npz
 
@@ -192,9 +192,12 @@ class Reference:
         rope_parameters = self.c["rope_parameters"]
         self.theta = float(rope_parameters["rope_theta"])
         self.rotary = int(self.c["head_dim"] * rope_parameters["partial_rotary_factor"])
-        self.layer_types = ["full" if kind == "full_attention" else "linear" for kind in self.c["layer_types"]]
-        self.eos = int(self.c["eos_token_id"])
-        self.ple_layers = list(self.c["ple_layer_ids"])
+        self.layer_types = ["linear" if kind == "linear_attention" else "full" for kind in self.c["layer_types"]]
+        # A model without PLE (the Qwen4 27B) has no PLE layer and may have no eos id.
+        self.ple_layers = list(self.c.get("ple_layer_ids", []))
+        self.eos = int(self.c["eos_token_id"]) if self.ple_layers else self.c.get("eos_token_id")
+        # Routed experts (Flash-Next, the 35B-A3B) or one dense SwiGLU per block (the 27B).
+        self.routed = int(self.c.get("num_experts", 0)) > 0
         self._cache: dict[str, torch.Tensor] = {}
 
     def p(self, name: str, shape: tuple[int, ...]) -> torch.Tensor:
@@ -357,6 +360,14 @@ class Reference:
         shared = shared * torch.sigmoid(x @ self.p(p + "shared_score", (1, H)).T)
         return self.round(routed + shared), idx
 
+    # -- dense SwiGLU (Qwen4 dense): GGML gate/up/down, the SiLU product rounded to BF16
+    def dense(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        p = f"layers/{layer}/ffn/"
+        H, I = self.H, self.c["intermediate_size"]
+        g = self.ggml_linear(x, p + "gate", (I, H))
+        u = self.ggml_linear(x, p + "up", (I, H))
+        return self.ggml_linear(self.round(silu(g) * u), p + "down", (H, I))
+
     # -- PLE
     def ple(self, layer: int, R: torch.Tensor, ids: list[int]):
         c = self.c
@@ -417,10 +428,13 @@ class Reference:
             y = self.gdn(layer, xa) if self.layer_types[layer] == "linear" else self.qsa(layer, xa, positions)
             R = self.inject(R, y, inj)
             xm, inj = self.hc_mix(f"layers/{layer}/mlp_hc/", R)
-            y, idx = self.moe(layer, xm)
+            if self.routed:
+                y, idx = self.moe(layer, xm)
+                record["routed"].append(idx.numpy())
+            else:
+                y = self.dense(layer, xm)
             R = self.inject(R, y, inj)
             record["layer_residual_rms"].append(float(R.pow(2).mean().sqrt()))
-            record["routed"].append(idx.numpy())
             record["layer_residuals"].append(R.to(F32).numpy())
             self.drop_cache()
             log(f"layer {layer:2d} {self.layer_types[layer]:6s} rms {record['layer_residual_rms'][-1]:.5f} "
@@ -463,7 +477,8 @@ def main() -> int:
         print("top-5 next tokens per position:", top.tolist())
     if record["ngram_rows"] is not None:
         arrays["ngram_rows"] = record["ngram_rows"]
-    arrays["routed"] = np.stack(record["routed"])
+    if record["routed"]:
+        arrays["routed"] = np.stack(record["routed"])
     arrays["layer_residuals"] = np.stack(record["layer_residuals"])
     np.savez(args.out, **arrays)
     Path(str(args.out) + ".json").write_text(json.dumps({"layer_residual_rms": record["layer_residual_rms"]}))

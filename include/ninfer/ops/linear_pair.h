@@ -13,6 +13,11 @@ namespace ninfer::ops {
                                                                std::int32_t min_tokens,
                                                                std::int32_t max_tokens);
 
+// Whether linear_pair serves this GGML weight pair (ggml_blocks_v1 weights of a registered pair
+// shape and formats), so a caller can fall back to two linear() calls, which give the same outputs.
+// False for any non-GGML weight.
+[[nodiscard]] bool linear_pair_ggml_supported(const Weight& first_weight, const Weight& second_weight) noexcept;
+
 /**
  * Computes two projections of one input:
  *

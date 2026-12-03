@@ -326,14 +326,16 @@ Segments bind_segments(const Tensor& x, std::span<const Tensor* const> weights, 
 
 } // namespace
 
-bool projection_bf16_split_supported(std::int32_t columns) noexcept { return columns >= 1 && columns <= kColumns; }
+bool projection_bf16_split_supported(std::int32_t columns, std::int32_t k) noexcept {
+    return columns >= 1 && columns <= kColumns && k > 0 && k <= kMaxK;
+}
 
 void projection_bf16_split(const Tensor& x, std::span<const Tensor* const> weights, Tensor& first, Tensor& second,
                            cudaStream_t stream) {
     int rows                = 0;
     const Segments segments = bind_segments(x, weights, rows, kMaxK);
     const int k = x.ne[0], columns = x.ne[1];
-    require(projection_bf16_split_supported(columns), "the BF16 split form serves 1 to 8 columns");
+    require(projection_bf16_split_supported(columns, x.ne[0]), "the BF16 split form serves 1 to 8 columns and K up to 3072");
     for (const Tensor* t : {&first, &second}) {
         require(t->data != nullptr && t->dtype == DType::BF16 && t->is_contiguous() && t->ne[1] == columns &&
                     t->ne[2] == 1 && t->ne[3] == 1,

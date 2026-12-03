@@ -130,7 +130,7 @@ GdnWeights bind_gdn(Bindings& b, const TextConfig& c, const std::string& prefix)
 
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix, bool drafter = false,
                     bool partial = false) {
-    const std::uint64_t h = c.hidden_size, e = c.moe.experts, s = c.moe.shared_intermediate;
+    const std::uint64_t h = c.hidden_size, e = c.moe->experts, s = c.moe->shared_intermediate;
     const std::string input = prefix + "ffn_input", p = prefix + "moe/";
     // The drafter's shared expert is BF16 (projected in FP32 rows); the text model's is GGML.
     const std::optional<QType> shared = drafter ? std::optional<QType>(QType::BF16) : std::nullopt;
@@ -142,9 +142,21 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
     out.shared_down  = b.parameter(p + "shared/down", {h, s}, p + "shared/product", shared);
     // Text banks stay in pinned host memory (the expert cache stages them), or with partial RAM
     // residency in the file (the Program reads them); the drafter's 512 experts are device-resident.
-    out.experts = b.parameter(p + "experts", {e, h, c.moe.intermediate}, input,
+    out.experts = b.parameter(p + "experts", {e, h, c.moe->intermediate}, input,
                               drafter ? std::optional<QType>(QType::GGML_REC_Q2_0_Q2_0) : std::nullopt,
                               drafter ? Residency::Device : partial ? Residency::File : Residency::Pinned);
+    return out;
+}
+
+// A block's dense SwiGLU: the text model's GGML projections (the GGUF's formats), the drafter's BF16.
+DenseFfnWeights bind_dense(Bindings& b, const TextConfig& c, const std::string& prefix, bool drafter = false) {
+    const std::uint64_t h = c.hidden_size, i = c.dense->intermediate;
+    const std::string input = prefix + "ffn_input", p = prefix + "ffn/";
+    const std::optional<QType> format = drafter ? std::optional<QType>(QType::BF16) : std::nullopt;
+    DenseFfnWeights out;
+    out.gate = b.parameter(p + "gate", {i, h}, input, format);
+    out.up   = b.parameter(p + "up", {i, h}, input, format);
+    out.down = b.parameter(p + "down", {h, i}, p + "product", format);
     return out;
 }
 
@@ -174,7 +186,11 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c) {
     a.index_key        = b.parameter(x + "key", {c.qsa.index_head_dim, h}, input, QType::BF16);
     a.index_query_norm = b.direct(x + "query_norm", {c.qsa.index_head_dim}, QType::BF16);
     a.index_key_norm   = b.direct(x + "key_norm", {c.qsa.index_head_dim}, QType::BF16);
-    out.moe            = bind_moe(b, c, prefix, true);
+    if (c.moe) {
+        out.moe = bind_moe(b, c, prefix, true);
+    } else {
+        out.dense = bind_dense(b, c, prefix, true);
+    }
     return out;
 }
 
@@ -306,7 +322,7 @@ qwen3_5::VisionOverlayLayout vision_layout(const VisionWeights& w, std::span<con
 }
 
 PleWeights bind_ple(Bindings& b, const TextConfig& c, const std::string& prefix) {
-    const std::uint64_t h = c.hidden_size, width = c.residual_width(), dim = c.ple.embed_dim;
+    const std::uint64_t h = c.hidden_size, width = c.residual_width(), dim = c.ple->embed_dim;
     const std::string p = prefix + "ple/", input = p + "ngram_embedding";
     PleWeights out;
     out.key_projection   = b.parameter(p + "key", {width, dim}, input, QType::BF16);
@@ -314,7 +330,7 @@ PleWeights bind_ple(Bindings& b, const TextConfig& c, const std::string& prefix)
     out.key_norm         = b.direct(p + "key_norm", {width}, QType::FP32);
     out.query_norm       = b.direct(p + "query_norm", {width}, QType::FP32);
     out.conv_norm        = b.direct(p + "conv_norm", {width}, QType::FP32);
-    out.convolution      = b.direct(p + "convolution", {width, c.ple.conv_kernel}, QType::FP32);
+    out.convolution      = b.direct(p + "convolution", {width, c.ple->conv_kernel}, QType::FP32);
     return out;
 }
 
@@ -330,7 +346,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& c, bool hot_embedding, bool
     for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
         const std::string prefix = "text/layers/" + std::to_string(i) + "/";
         BlockWeights block;
-        if (i == c.ple.layer) { block.ple = bind_ple(b, c, prefix); }
+        if (c.ple && i == c.ple->layer) { block.ple = bind_ple(b, c, prefix); }
         block.attn_hc = bind_hc(b, c, prefix + "attn_hc/", true);
         if (c.layer_types[i] == MixerKind::Attention) {
             block.mixer = bind_attention(b, c, prefix);
@@ -338,7 +354,11 @@ TextWeights bind_text(Bindings& b, const TextConfig& c, bool hot_embedding, bool
             block.mixer = bind_gdn(b, c, prefix);
         }
         block.mlp_hc = bind_hc(b, c, prefix + "mlp_hc/", true);
-        block.moe    = bind_moe(b, c, prefix, false, partial);
+        if (c.moe) {
+            block.moe = bind_moe(b, c, prefix, false, partial);
+        } else {
+            block.dense = bind_dense(b, c, prefix);
+        }
         out.layers.push_back(std::move(block));
     }
     return out;
@@ -369,8 +389,8 @@ void require_text_formats(const artifact::Reader& reader, const std::vector<Pend
 }
 
 void require_bank_geometry(const WeightGeometry& g, const TextConfig& c, const std::string& name) {
-    if (g.layout != QuantLayout::GgmlExpertRecord || g.shape.size() != 3 || g.shape[0] != c.moe.experts ||
-        g.shape[1] != c.hidden_size || g.shape[2] != c.moe.intermediate) {
+    if (g.layout != QuantLayout::GgmlExpertRecord || g.shape.size() != 3 || g.shape[0] != c.moe->experts ||
+        g.shape[1] != c.hidden_size || g.shape[2] != c.moe->intermediate) {
         throw ArtifactError(name + ": expert bank geometry differs from the text config");
     }
 }
@@ -385,7 +405,7 @@ ExpertBank file_bank(const artifact::Reader& reader, const PendingWeight& weight
     require_bank_geometry(g, c, weight.reference.name);
     ExpertBank bank;
     bank.format          = g.format;
-    bank.experts         = c.moe.experts;
+    bank.experts         = c.moe->experts;
     bank.record_stride   = g.record_stride;
     bank.artifact_offset = artifact::object_offset(reader.directory().object(parts.front().object));
     return bank;
@@ -401,7 +421,7 @@ ExpertBank expert_bank(const BoundWeight& weight, const TextConfig& c, bool on_d
     require_bank_geometry(g, c, weight.name);
     ExpertBank bank;
     bank.format        = g.format;
-    bank.experts       = c.moe.experts;
+    bank.experts       = c.moe->experts;
     bank.record_stride = g.record_stride;
     if (on_device) {
         // The drafter's bank: device memory, no host copy.
@@ -514,14 +534,20 @@ LoadPlan plan_load(const artifact::Reader& reader, bool mtp, bool vision, bool h
     require_text_formats(reader, out->pending, out->weights, hot_embedding);
     out->token_embedding = bound_format(reader, out->pending.at(out->weights.token_embedding.index));
     out->output_head     = bound_format(reader, out->pending.at(out->weights.output_head.index));
+    if (partial && !out->config.moe) {
+        throw ArtifactError("--partial-ram-residency places routed experts: this dense model has none");
+    }
     for (const auto& layer : out->weights.layers) {
-        const auto& parts = out->pending.at(layer.moe.experts.index).reference.binding.parts;
+        if (!layer.moe) { continue; }
+        const auto& parts = out->pending.at(layer.moe->experts.index).reference.binding.parts;
         if (parts.size() != 1) { throw ArtifactError("an expert bank must be one complete parent"); }
         out->strides.push_back(reader.geometry(parts.front().object).record_stride);
-        if (partial) { out->file_banks.push_back(file_bank(reader, out->pending.at(layer.moe.experts.index), out->config)); }
+        if (partial) { out->file_banks.push_back(file_bank(reader, out->pending.at(layer.moe->experts.index), out->config)); }
     }
     out->materialization = std::move(binder).finish();
-    out->info.name        = reader.directory().metadata.value("name", std::string("Qwen3.8-Flash-Next"));
+    // An artifact without a name keeps the one it always had: Qwen3.8-Flash-Next's (its served model
+    // id, which clients and router presets name); the Qwen4 instances get a name from their geometry.
+    out->info.name        = reader.directory().metadata.value("name", model_label(out->config));
     out->info.artifact_id = reader.artifact_id();
     return LoadPlan(std::move(out));
 }
@@ -540,11 +566,13 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     }
     std::vector<ExpertBank> banks = std::move(p.file_banks);
     if (banks.empty()) {
-        for (const auto& layer : p.weights.layers) { banks.push_back(expert_bank(bound.at(layer.moe.experts.index), p.config)); }
+        for (const auto& layer : p.weights.layers) {
+            if (layer.moe) { banks.push_back(expert_bank(bound.at(layer.moe->experts.index), p.config)); }
+        }
     }
     std::optional<ExpertBank> mtp_bank;
-    if (p.mtp) {
-        mtp_bank = expert_bank(bound.at(p.mtp->moe.experts.index), p.config, /*device=*/true);
+    if (p.mtp && p.mtp->moe) {
+        mtp_bank = expert_bank(bound.at(p.mtp->moe->experts.index), p.config, /*device=*/true);
         if (mtp_bank->format != QType::GGML_REC_Q2_0_Q2_0) {
             throw ArtifactError("mtp: the drafter's experts must be ggml_rec_q2_0_q2_0 records");
         }

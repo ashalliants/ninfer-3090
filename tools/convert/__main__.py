@@ -236,15 +236,20 @@ def main(argv=None):
                     mtp=mtp,
                     vision=mmproj,
                 )
-                # The volume id ties the separately placed n-gram volume to this artifact.
-                if args.ngram_reuse is not None:
+                # The volume id ties the separately placed n-gram volume to this artifact. A model
+                # without a PLE layer has no n-gram table and so no volume.
+                if not qwen4_exp.has_ple(model.config):
+                    if args.ngram_out or args.ngram_reuse:
+                        raise ValueError("this qwen4exp GGUF has no PLE layer: it takes no --ngram-*")
+                elif args.ngram_reuse is not None:
                     volume_id = qwen4_exp.read_ngram_volume_id(base, model, args.ngram_reuse)
                 else:
                     ngram_out = args.ngram_out or Path(str(args.out) + ".ngram")
                     if ngram_out.exists():
                         raise FileExistsError(f"n-gram volume already exists: {ngram_out}")
                     volume_id = os.urandom(16)
-                qwen4_exp.bind_ngram_volume(model, volume_id)
+                if qwen4_exp.has_ple(model.config):
+                    qwen4_exp.bind_ngram_volume(model, volume_id)
         else:
             base = stack.enter_context(SafetensorsSource(args.model))
             sources = SourceInputs(base, paths, stack)

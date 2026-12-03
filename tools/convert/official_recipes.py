@@ -7,6 +7,7 @@ from .inkling2_model import inkling2_gguf
 from .methods import cast_direct, fp8_row_maxabs, grouped_absmax, import_encoded
 from .qwen4_exp import (
     bound_volume_id,
+    has_ple,
     encoded_format,
     expert_record_source,
     import_expert_records,
@@ -313,18 +314,22 @@ def qwen3_8_27b_nvfp4_qad(model, recipe, sources):
 
 
 def qwen4_exp_gguf(model, recipe, sources):
-    """Qwen3.8-Flash-Next from its GGUF, with every tensor stored exactly as in the GGUF.
+    """Qwen4Exp (Qwen3.8-Flash-Next and the dense or routed Qwen4 instances) from its GGUF, with
+    every tensor stored exactly as in the GGUF. The quantization mix is the GGUF's own (llama.cpp's
+    per-tensor types; docs/weight-conversion.md lists the IQ2/IQ3 mixes for each instance).
 
     Block tensors keep their GGML blocks through ``import_encoded`` (no requantization), each
     layer's routed experts become one ``ggml_expert_record_v1`` bank of per-expert records, and
     direct tensors keep their words (F16 widens to FP32). The PLE table is not an artifact
-    object: it is the n-gram volume the model is bound to. GGML-format projections permit A8
+    object: it is the n-gram volume the model is bound to (a model without a PLE layer has none).
+    GGML-format projections permit A8
     activations (ggml's Q8_1 activation path).
     """
 
     if model.config.get("model_type") != "qwen4_exp_text":
         raise ValueError("this official recipe requires the qwen4exp GGUF model")
-    bound_volume_id(model)
+    if has_ple(model.config):
+        bound_volume_id(model)
     for name, parameter in model.parameters.items():
         bank = expert_record_source(parameter)
         if bank is not None:

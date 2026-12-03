@@ -45,7 +45,8 @@ struct LoraLayer {
     // linear_attn.out_proj on a GDN layer, self_attn.o_proj on an attention layer: A [rank, in]
     // (in the artifact's column order), B [hidden, rank] with the scale folded in.
     std::optional<qwen3_5::LoraPair> mixer_output;
-    std::optional<qwen3_5::LoraPair> shared_down;
+    // mlp.shared_expert.down_proj (routed models) or mlp.down_proj (dense models): A [rank, I].
+    std::optional<qwen3_5::LoraPair> ffn_down;
     std::optional<RoutedAblation> routed;
 };
 

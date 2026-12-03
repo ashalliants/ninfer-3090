@@ -75,8 +75,11 @@ constexpr std::uint64_t kNvmeFreeSpaceDivisor = 2;
 
 unsigned long long mib(std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20); }
 
+// The tag on report()'s lines: Flash-Next's until the artifact's config is read, then its model's.
+std::string report_tag = "qwen3.8-flash-next";
+
 void report(const std::string& text) {
-    std::fprintf(stderr, "[qwen3.8-flash-next] %s\n", text.c_str());
+    std::fprintf(stderr, "[%s] %s\n", report_tag.c_str(), text.c_str());
     std::fflush(stderr);
 }
 
@@ -134,8 +137,9 @@ PlannedNvmeTier plan_nvme_tier(const EngineOptions& options) {
 // context store can persist. Every option
 // a user can set otherwise is refused with what to change.
 void validate(const EngineOptions& options) {
-    const auto refuse = [](const std::string& why) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: " + why);
+    // Checked before the artifact is read, so the message names its file (Qwen3.8-Flash-Next or a Qwen4).
+    const auto refuse = [&options](const std::string& why) {
+        throw std::invalid_argument(std::filesystem::path(options.artifact_path).filename().string() + ": " + why);
     };
     validate_engine_options(options);
     if (options.progress_anchor_tokens != 0) {
@@ -396,6 +400,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     auto plan      = models::qwen4_exp::plan_load(reader, mtp, vision, next.hot_embedding_rows != 0, partial);
     binding.complete();
     const auto& config = plan.config();
+    report_tag         = models::qwen4_exp::log_tag(config);
     // The refusal-steering vectors (--graft): read and checked before anything is pinned or loaded.
     std::vector<std::shared_ptr<const models::qwen4_exp::SteeringVector>> steering;
     for (const GraftSource& source : options.grafts) {
@@ -491,10 +496,18 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.ggml_decode_mma       = next.ggml_decode_mma;
     program_options.partial_ram_residency = partial;
     program_options.artifact_path         = options.artifact_path;
-    program_options.ngram_volume    = next.ngram_volume_path.empty()
-                                          ? models::qwen4_exp::default_ngram_volume(options.artifact_path)
-                                          : next.ngram_volume_path;
-    {
+    // The PLE layer's n-gram volume; a model without a PLE layer reads none (and the Program refuses
+    // a --ngram-volume given for one).
+    program_options.ngram_volume    = !next.ngram_volume_path.empty() ? next.ngram_volume_path
+                                      : config.ple ? models::qwen4_exp::default_ngram_volume(options.artifact_path)
+                                                   : std::filesystem::path{};
+    if (!config.moe) {
+        // A dense model has no expert cache, so no expert state to restore or save.
+        if (!next.expert_state_path.empty() || !next.default_expert_state_path.empty()) {
+            throw std::invalid_argument("Qwen4Exp: --expert-state and --default-expert-state restore the expert "
+                                        "cache, which this dense model does not have: remove them");
+        }
+    } else {
         // The state belongs to the artifact: its experts and their records. --no-expert-state
         // leaves every path empty, the shipped default included.
         const auto files = models::qwen4_exp::expert_cache::resolve_expert_state_files(
@@ -541,13 +554,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         check                    = models::qwen4_exp::size_expert_frames(*before, check_demand);
         if (check.frame_bytes < 0) {
             throw std::runtime_error(
-                "Qwen3.8-Flash-Next does not fit in device memory: " + std::to_string(mib(before->device_free)) +
+                models::qwen4_exp::model_label(config) + " does not fit in device memory: " + std::to_string(mib(before->device_free)) +
                 " MiB free; dense weights " + std::to_string(mib(dense)) + " MiB, KV " + std::to_string(mib(device_plan.kv)) +
                 ", workspace " + std::to_string(mib(device_plan.workspace)) + ", expert staging " +
                 std::to_string(mib(device_plan.staging)) + " (" + check.describe() +
                 "). Lower --max-context or --prefill-chunk, or free VRAM");
         }
-        if (check.frames < kFewFrames) {
+        // A model with fewer routed experts than kFewFrames (Qwen4-35B-A3B's 10240 do not, a
+        // synthetic test model's do) is warned about only when VRAM, not its size, limits the cache.
+        const std::uint64_t routed = config.moe ? std::uint64_t{config.moe->experts} * config.num_hidden_layers : 0;
+        if (config.moe && check.frames < kFewFrames && check.frames < routed * 95 / 100) {
             report("decode will be slow: only " + std::to_string(check.frames) + " expert frames fit in VRAM (" +
                    std::to_string(kFewFrames) + " or more recommended); lower --max-context, or free VRAM");
         }
@@ -584,7 +600,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         flag.ngram_flag_wait = next.ngram_flag_wait;
         demand.later_pinned += models::qwen4_exp::plan_ngram_flag_wait(flag).pinned;
     }
-    demand.pageable     = models::qwen4_exp::NgramVolume::cache_bytes(config.ple.table) + cpu_misses_pageable;
+    demand.pageable     = (config.ple ? models::qwen4_exp::NgramVolume::cache_bytes(config.ple->table) : 0) +
+                      cpu_misses_pageable;
     // Decoded media: the frontend's cache up to its budget, and in flight at most one prompt's patches
     // (one prompt per lane; a prompt's vision tokens are bounded by the context).
     if (vision) {
@@ -641,9 +658,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // --partial-ram-residency: RAM holds the experts the frames do not, plus spares, the hottest
         // experts (the warm start's ranking) in VRAM. The state is read here once and handed to the
         // Program, which seeds its counts from it.
-        const std::uint32_t keys = config.num_hidden_layers * config.moe.experts;
+        const std::uint32_t keys = config.num_hidden_layers * config.moe->experts; // plan_load refused a dense model
         models::qwen4_exp::PartialRamDemand need;
-        need.experts     = config.moe.experts;
+        need.experts     = config.moe->experts;
         need.strides     = plan.expert_record_strides();
         need.frame_bytes = device_plan.expert_record_stride;
         need.frames      = check.frames;
@@ -705,10 +722,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // --ngram-ram-mib: the n-gram volume's RAM-held blocks take what is left after everything else
     // (the context cache included) and a margin, never more than the volume.
     if (next.ngram_ram_bytes != 0) {
-        const std::uint64_t volume = models::qwen4_exp::NgramVolume::ram_bytes(config.ple.table, ~std::uint64_t{0});
+        if (!config.ple) {
+            throw std::invalid_argument("Qwen4Exp: --ngram-ram-mib holds the PLE n-gram volume in RAM, and this model "
+                                        "has no PLE layer: remove it");
+        }
+        const std::uint64_t volume = models::qwen4_exp::NgramVolume::ram_bytes(config.ple->table, ~std::uint64_t{0});
         const std::uint64_t asked  = std::min(next.ngram_ram_bytes, volume);
         const std::uint64_t fitted = models::qwen4_exp::NgramVolume::ram_bytes(
-            config.ple.table, models::qwen4_exp::fit_ngram_ram(snapshot, demand, asked));
+            config.ple->table, models::qwen4_exp::fit_ngram_ram(snapshot, demand, asked));
         demand.pageable += fitted;
         program_options.ngram_ram_bytes = fitted;
         char line[320];
@@ -731,7 +752,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.context_nvme_path   = nvme_path;
     report(ledger.summary());
     report(ledger.describe());
-    if (!ledger.fits) { throw std::runtime_error("Qwen3.8-Flash-Next cannot start: " + ledger.summary()); }
+    if (!ledger.fits) { throw std::runtime_error(models::qwen4_exp::model_label(config) + " cannot start: " + ledger.summary()); }
 #ifdef _WIN32
     if (partial_need) {
         // Basalt reports WDDM capping page-lock registration near RAM/2 - 8 GiB; cudaHostAlloc may

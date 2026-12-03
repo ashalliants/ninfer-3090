@@ -40,7 +40,9 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
     for (const auto& entry : kShapes) {
         if (entry.n == n && entry.k == k) return entry.select(t);
     }
-    throw std::invalid_argument("bf16 linear: unsupported shape");
+    // No tuned table: the generic route, for any shape it can serve.
+    if (n > 0 && k > 0 && k % kBf16GenericK == 0) return select_bf16_generic(n, t);
+    throw std::invalid_argument("bf16 linear: unsupported shape (no tuned table, and K is not a multiple of 8)");
 }
 
 Bf16Launch select_bf16_columnwise(std::int32_t n, std::int32_t k) {

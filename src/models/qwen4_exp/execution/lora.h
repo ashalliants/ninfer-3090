@@ -7,7 +7,7 @@
 //
 // Per layer, two LoRA sites (ops::lora_apply through qwen3_5::execution::LoraSite, one output each):
 //   mixer output   x = the GDN's gated-norm output, or the attention's gated output   B: [hidden]
-//   shared down    x = the shared expert's SwiGLU activation                         B: [hidden]
+//   ffn down       x = the shared expert's (or the dense FFN's) SwiGLU activation    B: [hidden]
 // and the routed ablation: ops::direction_project on the routed experts' outputs [hidden, K * T]
 // before the combine, strength p = the layer's strength (0 for a slot without one, which leaves its
 // columns untouched).
@@ -30,7 +30,7 @@ inline constexpr std::size_t kMaxLoraAdapters = static_cast<std::size_t>(ops::kL
 
 struct LoraBlock {
     qwen3_5::execution::LoraSite mixer_output;
-    qwen3_5::execution::LoraSite shared_down;
+    qwen3_5::execution::LoraSite ffn_down;
 };
 
 struct LoraTable {

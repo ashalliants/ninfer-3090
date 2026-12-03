@@ -8,9 +8,15 @@
 #include "artifact/formats.h"
 #include "artifact/schema.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <iterator>
 #include <limits>
+#include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace ninfer::models::qwen4_exp {
 namespace {
@@ -44,13 +50,22 @@ float positive_float(const Json& config, const char* name) {
 }
 
 RopeConfig rope(const Json& value, std::uint32_t head_dim) {
-    require_members(value, {"rope_theta", "partial_rotary_factor", "mrope_section"}, {}, "text RoPE");
+    require_members(value, {"rope_theta", "partial_rotary_factor"}, {"mrope_section", "rope_type"}, "text RoPE");
     RopeConfig out;
     out.theta          = positive_float(value, "rope_theta");
     const float factor = positive_float(value, "partial_rotary_factor");
     out.rotary_dim     = static_cast<std::uint32_t>(double(head_dim) * factor);
     if (factor > 1 || !out.rotary_dim || out.rotary_dim % 2) {
         throw ArtifactError("rotary dimension must be positive, even and within the head");
+    }
+    if (value.contains("rope_type") && value.at("rope_type") != "default") {
+        throw ArtifactError("rope_type must be default (no RoPE scaling is implemented)");
+    }
+    if (!value.contains("mrope_section")) {
+        // A text-only config: plain RoPE, which is MRoPE with every pair on the text axis (a text
+        // prompt's three axes carry the same position).
+        out.mrope_section = {out.rotary_dim / 2, 0, 0};
+        return out;
     }
     const auto& sections = value.at("mrope_section");
     if (!sections.is_array() || sections.size() != 3) { throw ArtifactError("MRoPE requires three sections"); }
@@ -107,50 +122,110 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
     return out;
 }
 
+// Keys of the routed-expert feed-forward, the dense one and the PLE injection. A config holds the
+// keys of its own feed-forward kind and, with a PLE layer, the PLE keys.
+constexpr std::string_view kMoeKeys[] = {"num_experts", "num_experts_per_tok", "moe_intermediate_size",
+                                         "shared_expert_intermediate_size", "norm_topk_prob"};
+constexpr std::string_view kPleKeys[] = {"ple_embed_dim",        "ple_conv_kernel_size",
+                                         "ngram_size",           "heads_per_ngram",
+                                         "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by",
+                                         "seed",                 "split_ngram_parts",
+                                         "ngram_table"};
+
+void require_keys(const Json& value, std::span<const std::string_view> keys, bool present, std::string_view what) {
+    for (const auto key : keys) {
+        if (value.contains(key) != present) {
+            throw ArtifactError(std::string(what) + (present ? " requires " : " must not hold ") + std::string(key));
+        }
+    }
+}
+
+MixerKind mixer_kind(const Json& layer) {
+    // transformers names the QSA layer indexed_attention; the checkpoints' configs full_attention.
+    if (layer == "full_attention" || layer == "indexed_attention") { return MixerKind::Attention; }
+    if (layer == "linear_attention") { return MixerKind::Gdn; }
+    throw ArtifactError("unknown text layer_type");
+}
+
+std::optional<PleConfig> ple(const Json& value, const TextConfig& out) {
+    const auto& ids = value.at("ple_layer_ids");
+    if (!ids.is_array() || ids.size() > 1) { throw ArtifactError("Qwen4Exp implements at most one PLE layer"); }
+    if (ids.empty()) {
+        require_keys(value, kPleKeys, false, "a config without PLE layers");
+        return std::nullopt;
+    }
+    require_keys(value, kPleKeys, true, "a PLE layer");
+    // ple_layer_ids is one-based: id i injects before decoder layer i - 1.
+    const auto id = integer(ids[0], "PLE layer id");
+    if (id > out.num_hidden_layers || out.layer_types[id - 1] != MixerKind::Gdn) {
+        throw ArtifactError("the PLE layer must be a linear-attention layer");
+    }
+    if (out.eos_token_id < 0) { throw ArtifactError("a PLE layer requires eos_token_id (the n-gram EOS)"); }
+    PleConfig p;
+    p.layer       = id - 1;
+    p.embed_dim   = dimension(value, "ple_embed_dim");
+    p.conv_kernel = dimension(value, "ple_conv_kernel_size");
+    if (dimension(value, "split_ngram_parts") != 1) { throw ArtifactError("the n-gram table must be one part"); }
+    p.ngram = NgramConfig{.vocab_size                         = out.vocab_size,
+                          .eos_token_id                       = out.eos_token_id,
+                          .ngram_size                         = dimension(value, "ngram_size"),
+                          .heads_per_ngram                    = dimension(value, "heads_per_ngram"),
+                          .ngram_vocab_size_base              = wide(value, "ngram_vocab_size_base"),
+                          .make_ngram_vocab_size_divisible_by = wide(value, "make_ngram_vocab_size_divisible_by"),
+                          .seed                               = artifact::require_u64(value.at("seed"), "seed", false)};
+    p.conv_dilation = p.ngram.ngram_size;
+    if (p.ngram.ngram_size < 2 || p.embed_dim % p.heads()) { throw ArtifactError("invalid PLE n-gram geometry"); }
+    const NgramHash hash(p.ngram, 0);
+    p.table = ngram_table(value.at("ngram_table"), hash.table_rows(), p.head_width());
+    return p;
+}
+
 TextConfig text(const Json& value) {
-    require_members(
-        value,
-        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers", "max_position_embeddings",
-         "tie_word_embeddings", "rms_norm_eps", "layer_types", "num_attention_heads", "num_key_value_heads",
-         "head_dim", "rope_parameters", "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
-         "linear_value_head_dim", "linear_conv_kernel_dim", "output_gate_type", "num_experts",
-         "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size", "norm_topk_prob",
-         "hc_count", "hc_lowrank", "indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget",
-         "indexer_compress_ratio", "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size",
-         "heads_per_ngram", "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "seed",
-         "split_ngram_parts", "eos_token_id", "ngram_table"},
-        {}, "text config");
+    std::vector<std::string_view> optional{"eos_token_id", "intermediate_size"};
+    optional.insert(optional.end(), std::begin(kMoeKeys), std::end(kMoeKeys));
+    optional.insert(optional.end(), std::begin(kPleKeys), std::end(kPleKeys));
+    static constexpr std::string_view required[] = {
+        "architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers", "max_position_embeddings",
+        "tie_word_embeddings", "rms_norm_eps", "layer_types", "num_attention_heads", "num_key_value_heads",
+        "head_dim", "rope_parameters", "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
+        "linear_value_head_dim", "linear_conv_kernel_dim", "output_gate_type", "hc_count", "hc_lowrank",
+        "indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio",
+        "ple_layer_ids"};
+    if (!value.is_object()) { throw ArtifactError("text config must be an object"); }
+    for (const auto key : required) {
+        if (!value.contains(key)) { throw ArtifactError("text config: missing " + std::string(key)); }
+    }
+    for (const auto& [key, unused] : value.items()) {
+        if (std::find(std::begin(required), std::end(required), key) == std::end(required) &&
+            std::find(optional.begin(), optional.end(), key) == optional.end()) {
+            throw ArtifactError("text config: unknown member " + key);
+        }
+    }
     const auto& names = value.at("architectures");
     if (!names.is_array() || names.size() != 1 || names[0] != kArchitecture || value.at("model_type") != kModelType) {
         throw ArtifactError("text component is not Qwen4Exp");
     }
-    if (value.at("tie_word_embeddings") != false || value.at("norm_topk_prob") != true) {
-        throw ArtifactError("Qwen4Exp requires untied embeddings and normalized top-k weights");
-    }
+    if (value.at("tie_word_embeddings") != false) { throw ArtifactError("Qwen4Exp requires untied embeddings"); }
     TextConfig out;
     out.hidden_size             = dimension(value, "hidden_size");
     out.vocab_size              = dimension(value, "vocab_size");
     out.num_hidden_layers       = dimension(value, "num_hidden_layers");
     out.max_position_embeddings = dimension(value, "max_position_embeddings");
     out.rms_norm_eps            = positive_float(value, "rms_norm_eps");
-    out.eos_token_id            = static_cast<std::int32_t>(integer(value.at("eos_token_id"), "eos", false));
-    if (static_cast<std::uint32_t>(out.eos_token_id) >= out.vocab_size) {
-        throw ArtifactError("eos_token_id exceeds the vocabulary");
+    if (value.contains("eos_token_id")) {
+        out.eos_token_id = static_cast<std::int32_t>(integer(value.at("eos_token_id"), "eos", false));
+        if (static_cast<std::uint32_t>(out.eos_token_id) >= out.vocab_size) {
+            throw ArtifactError("eos_token_id exceeds the vocabulary");
+        }
     }
     const auto& layers = value.at("layer_types");
     if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
         throw ArtifactError("layer_types must cover every text block");
     }
     for (const auto& layer : layers) {
-        if (layer == "full_attention") {
-            out.layer_types.push_back(MixerKind::Attention);
-            out.compact_layer_indices.push_back(out.attention_layers++);
-        } else if (layer == "linear_attention") {
-            out.layer_types.push_back(MixerKind::Gdn);
-            out.compact_layer_indices.push_back(out.gdn_layers++);
-        } else {
-            throw ArtifactError("unknown text layer_type");
-        }
+        const MixerKind kind = mixer_kind(layer);
+        out.layer_types.push_back(kind);
+        out.compact_layer_indices.push_back(kind == MixerKind::Attention ? out.attention_layers++ : out.gdn_layers++);
     }
     out.attention = {dimension(value, "num_attention_heads"), dimension(value, "num_key_value_heads"),
                      dimension(value, "head_dim")};
@@ -170,9 +245,24 @@ TextConfig text(const Json& value) {
     } else {
         throw ArtifactError("output_gate_type must be sigmoid or silu");
     }
-    out.moe = {dimension(value, "num_experts"), dimension(value, "num_experts_per_tok"),
-               dimension(value, "moe_intermediate_size"), dimension(value, "shared_expert_intermediate_size")};
-    if (out.moe.top_k > out.moe.experts) { throw ArtifactError("selected experts exceed expert count"); }
+    // The feed-forward kind: routed experts when the config names experts, else one dense SwiGLU.
+    const bool routed = value.contains("num_experts") && artifact::require_u64(value.at("num_experts"), "num_experts", false) > 0;
+    if (routed) {
+        require_keys(value, kMoeKeys, true, "a routed-expert config");
+        if (value.at("norm_topk_prob") != true) { throw ArtifactError("Qwen4Exp requires normalized top-k weights"); }
+        out.moe = MoeConfig{dimension(value, "num_experts"), dimension(value, "num_experts_per_tok"),
+                            dimension(value, "moe_intermediate_size"),
+                            dimension(value, "shared_expert_intermediate_size")};
+        if (out.moe->top_k > out.moe->experts) { throw ArtifactError("selected experts exceed expert count"); }
+    } else {
+        for (const auto key : kMoeKeys) {
+            if (key != "num_experts" && value.contains(key)) {
+                throw ArtifactError("a dense config must not hold " + std::string(key));
+            }
+        }
+        if (!value.contains("intermediate_size")) { throw ArtifactError("a dense config requires intermediate_size"); }
+        out.dense = DenseFfnConfig{dimension(value, "intermediate_size")};
+    }
     out.hc = {dimension(value, "hc_count"), dimension(value, "hc_lowrank")};
     if (out.hc.streams < 2) { throw ArtifactError("hc_count must exceed one"); }
     out.qsa = {dimension(value, "indexer_n_heads"), dimension(value, "indexer_head_dim"),
@@ -181,29 +271,7 @@ TextConfig text(const Json& value) {
         out.rope.rotary_dim > out.qsa.index_head_dim) {
         throw ArtifactError("invalid QSA indexer geometry");
     }
-    const auto& ple = value.at("ple_layer_ids");
-    if (!ple.is_array() || ple.size() != 1) { throw ArtifactError("Qwen4Exp implements exactly one PLE layer"); }
-    const auto ple_layer = integer(ple[0], "PLE layer id");
-    if (ple_layer > out.num_hidden_layers || out.layer_types[ple_layer - 1] != MixerKind::Gdn) {
-        throw ArtifactError("the PLE layer must be a linear-attention layer");
-    }
-    out.ple.layer       = ple_layer - 1;
-    out.ple.embed_dim   = dimension(value, "ple_embed_dim");
-    out.ple.conv_kernel = dimension(value, "ple_conv_kernel_size");
-    if (dimension(value, "split_ngram_parts") != 1) { throw ArtifactError("the n-gram table must be one part"); }
-    out.ple.ngram = NgramConfig{.vocab_size                         = out.vocab_size,
-                                .eos_token_id                       = out.eos_token_id,
-                                .ngram_size                         = dimension(value, "ngram_size"),
-                                .heads_per_ngram                    = dimension(value, "heads_per_ngram"),
-                                .ngram_vocab_size_base              = wide(value, "ngram_vocab_size_base"),
-                                .make_ngram_vocab_size_divisible_by = wide(value, "make_ngram_vocab_size_divisible_by"),
-                                .seed = artifact::require_u64(value.at("seed"), "seed", false)};
-    out.ple.conv_dilation = out.ple.ngram.ngram_size;
-    if (out.ple.ngram.ngram_size < 2 || out.ple.embed_dim % out.ple.heads()) {
-        throw ArtifactError("invalid PLE n-gram geometry");
-    }
-    const NgramHash hash(out.ple.ngram, 0);
-    out.ple.table = ngram_table(value.at("ngram_table"), hash.table_rows(), out.ple.head_width());
+    out.ple = ple(value, out);
     return out;
 }
 
@@ -223,6 +291,17 @@ TextConfig parse_config(const artifact::Directory& directory) {
     } catch (const std::exception& error) {
         throw ArtifactError(std::string("Qwen4Exp config: ") + error.what());
     }
+}
+
+std::string model_label(const TextConfig& c) {
+    if (c.moe && c.hidden_size == 2560) { return "Qwen3.8-Flash-Next"; }
+    return c.moe ? "Qwen4-35B-A3B" : "Qwen4-27B";
+}
+
+std::string log_tag(const TextConfig& c) {
+    std::string tag = model_label(c);
+    for (char& ch : tag) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
+    return tag;
 }
 
 } // namespace ninfer::models::qwen4_exp

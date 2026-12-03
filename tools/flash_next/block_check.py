@@ -7,16 +7,17 @@
         --residuals residuals.bin [--layers 0,1,3]
 
 ``blocks.bin`` and ``residuals.bin`` are the ``--blocks`` and ``--residuals`` taps of
-ninfer_qwen4_exp_forward_real_test: BF16 ``[layers][mixer in, mixer out, MoE in, MoE out][T][H]``
+ninfer_qwen4_exp_forward_real_test: BF16 ``[layers][mixer in, mixer out, FFN in, FFN out][T][H]``
 and BF16 ``[layers][T][S*H]`` (the residual after each block). For every selected layer the
 reference recomputes, from the engine's own inputs:
 
-- ``attn_mix``: the PLE injection (its layer only) and the attention-side hyper-connection mixer,
-  from the residual entering the block;
+- ``attn_mix``: the PLE injection (its layer only, when the model has one) and the attention-side
+  hyper-connection mixer, from the residual entering the block;
 - ``mixer``: GDN or QSA from the engine's mixer input;
 - ``mlp_mix``: the injection of the engine's mixer output and the MLP-side mixer;
-- ``moe``: the MoE from the engine's MoE input;
-- ``residual``: the injection of the engine's MoE output,
+- ``moe`` (routed models) or ``ffn`` (dense models: the SwiGLU of ``Reference.dense``): the
+  feed-forward from the engine's FFN input;
+- ``residual``: the injection of the engine's FFN output,
 
 so each reported error belongs to that op chain alone rather than to accumulated drift. Each value
 is the relative L2 error per position; the line reports its maximum and median over positions.
@@ -58,6 +59,7 @@ def main() -> int:
         torch.set_num_threads(args.threads)
     text = Path(args.tokens[1:]).read_text() if args.tokens.startswith("@") else args.tokens
     ids = [int(v) for v in text.replace("\n", ",").split(",") if v.strip()]
+    # The reference reads the n-gram volume only for a model with a PLE layer.
     ref = Reference(args.artifact, volume=args.volume)
     layers_total, hidden, T = ref.c["num_hidden_layers"], ref.H, len(ids)
     taps = bf16_file(args.blocks, (layers_total, 4, T, hidden))
@@ -75,12 +77,13 @@ def main() -> int:
         mixer = ref.gdn(layer, x) if ref.layer_types[layer] == "linear" else ref.qsa(layer, x, positions)
         R = ref.inject(R, y, inject)
         xm_ref, inject = ref.hc_mix(f"layers/{layer}/mlp_hc/", R)
-        moe, _ = ref.moe(layer, xm)
+        ffn_kind = "moe" if ref.routed else "ffn"
+        ffn = ref.moe(layer, xm)[0] if ref.routed else ref.dense(layer, xm)
         R = ref.inject(R, ym, inject)
         ref.drop_cache()
         print(json.dumps({"layer": layer, "mixer": ref.layer_types[layer], "attn_mix": relative(x, x_ref),
                           "mixer_rel_error": relative(y, mixer), "mlp_mix": relative(xm, xm_ref),
-                          "moe_rel_error": relative(ym, moe), "residual": relative(residuals[layer], R)}),
+                          f"{ffn_kind}_rel_error": relative(ym, ffn), "residual": relative(residuals[layer], R)}),
               flush=True)
     return 0
 

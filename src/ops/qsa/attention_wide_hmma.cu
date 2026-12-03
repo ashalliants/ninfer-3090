@@ -3,7 +3,7 @@
 //
 // attention_wide.cu is written in Ampere m16n8k16 fragments, which sm_70 emulates with shuffles and
 // FMAs (ops/common/volta_compat.cuh); this kernel keeps its structure -- one CTA per (column, KV
-// head), the 12 query rows of the head's group padded to 16, four warps taking 16-key tiles in turn,
+// head), the query rows of the head's group (12, 6 or 8) padded to 16, four warps taking 16-key tiles in turn,
 // an online softmax per warp and a merge at the end -- and does the two products natively:
 //
 //   * m8n8k4 is four independent 8x8x4 products per warp instruction, one per quadpair (lanes
@@ -118,14 +118,15 @@ __device__ __forceinline__ void hmma(float (&d)[8], unsigned a0, unsigned a1, un
 #endif
 }
 
-template <int Stages>
+template <int Stages, int kHeads, int kKvHeads>
 __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
     wide_attention_hmma_kernel(const bf16* __restrict__ q, const std::int8_t* __restrict__ k_pages,
                                const std::int8_t* __restrict__ v_pages, const __half* __restrict__ k_scales,
                                const __half* __restrict__ v_scales, const std::int32_t* __restrict__ table,
                                const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
                                const std::int32_t* __restrict__ counts, float scale, bf16* __restrict__ out) {
-    constexpr int heads = kQsaQueryHeads, kv_heads = kQsaKvHeads, group = kQsaGroup;
+    constexpr int heads = kHeads, kv_heads = kKvHeads, group = kHeads / kKvHeads;
+    static_assert(group * kv_heads == heads && group <= kRows, "a KV head's query heads fill at most 16 rows");
     constexpr float Log2E       = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
     extern __shared__ __align__(16) unsigned char smem[];
@@ -406,18 +407,18 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
     }
 }
 
-template <int Stages>
+template <int Stages, int kHeads, int kKvHeads>
 void run(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts, float scale,
          const PagedKVLayerView& cache, Tensor& out, cudaStream_t stream) {
     constexpr int bytes = hmma_smem_bytes<Stages>();
     static_assert(bytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     const bool configured = cuda_device_value_once([&] {
-        return cudaFuncSetAttribute(wide_attention_hmma_kernel<Stages>,
+        return cudaFuncSetAttribute(wide_attention_hmma_kernel<Stages, kHeads, kKvHeads>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
     });
     if (!configured) { throw std::runtime_error("qsa wide attention (HMMA): cannot reserve shared memory"); }
-    const dim3 grid(static_cast<unsigned>(q.ne[2]), kQsaKvHeads);
-    wide_attention_hmma_kernel<Stages><<<grid, kThreads, bytes, stream>>>(
+    const dim3 grid(static_cast<unsigned>(q.ne[2]), kKvHeads);
+    wide_attention_hmma_kernel<Stages, kHeads, kKvHeads><<<grid, kThreads, bytes, stream>>>(
         static_cast<const bf16*>(q.data), static_cast<const std::int8_t*>(cache.k_pages.data),
         static_cast<const std::int8_t*>(cache.v_pages.data), static_cast<const __half*>(cache.k_scale_pages.data),
         static_cast<const __half*>(cache.v_scale_pages.data), static_cast<const std::int32_t*>(cache.block_table.data),
@@ -425,16 +426,31 @@ void run(const Tensor& q, const Tensor& positions, const Tensor& selected, const
         static_cast<const std::int32_t*>(counts.data), scale, static_cast<bf16*>(out.data));
 }
 
+template <int kHeads, int kKvHeads>
+void run_heads(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts, float scale,
+               const PagedKVLayerView& cache, Tensor& out, std::int32_t sms, cudaStream_t stream) {
+    constexpr bool two_ctas = 2 * (hmma_smem_bytes<1>() + 1024) <= kSharedBytesPerSm;
+    if (two_ctas && q.ne[2] * kKvHeads >= sms) {
+        run<1, kHeads, kKvHeads>(q, positions, selected, counts, scale, cache, out, stream);
+    } else {
+        run<2, kHeads, kKvHeads>(q, positions, selected, counts, scale, cache, out, stream);
+    }
+}
+
 } // namespace
 
 void qsa_attention_wide_hmma_launch(const Tensor& q, const Tensor& positions, const Tensor& selected,
                                     const Tensor& counts, float scale, const PagedKVLayerView& cache, Tensor& out,
                                     std::int32_t sms, cudaStream_t stream) {
-    constexpr bool two_ctas = 2 * (hmma_smem_bytes<1>() + 1024) <= kSharedBytesPerSm;
-    if (two_ctas && q.ne[2] * kQsaKvHeads >= sms) {
-        run<1>(q, positions, selected, counts, scale, cache, out, stream);
+    const int query_heads = q.ne[1], kv_heads = cache.num_kv_heads;
+    if (query_heads == 24 && kv_heads == 2) {
+        run_heads<24, 2>(q, positions, selected, counts, scale, cache, out, sms, stream);
+    } else if (query_heads == 24 && kv_heads == 4) {
+        run_heads<24, 4>(q, positions, selected, counts, scale, cache, out, sms, stream);
+    } else if (query_heads == 16 && kv_heads == 2) {
+        run_heads<16, 2>(q, positions, selected, counts, scale, cache, out, sms, stream);
     } else {
-        run<2>(q, positions, selected, counts, scale, cache, out, stream);
+        throw std::invalid_argument("qsa wide attention (HMMA): no instance for these head counts");
     }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {

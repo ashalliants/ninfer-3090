@@ -399,6 +399,41 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         }
     }
 
+    // MTP verification: on the decode route a T-column call's column c equals the one-column call on
+    // x[:, c], bit for bit (every format, not only the emulated affine ones).
+    {
+        const auto one_column = [&](std::int32_t first, std::int32_t t) {
+            const std::size_t capacity =
+                add ? ops::linear_add_workspace_capacity_bytes(format, n, k, LinearPolicy::AllowA8, t, t)
+                    : ops::linear_workspace_capacity_bytes(format, n, k, LinearPolicy::AllowA8, t, t);
+            DeviceArena workspace(std::max<std::size_t>(capacity, 256));
+            Tensor x(static_cast<std::uint16_t*>(d_x.p) + static_cast<std::size_t>(first) * k, DType::BF16, {k, t});
+            Tensor out(d_out.p, DType::BF16, {n, t});
+            if (add) {
+                d_out.copy_from_host(residual.data() + static_cast<std::size_t>(first) * n,
+                                     static_cast<std::size_t>(n) * t * 2);
+                ops::linear_add(x, weight, out, LinearPolicy::AllowA8, workspace, nullptr);
+            } else {
+                cuda_check(cudaMemset(d_out.p, 0xFF, static_cast<std::size_t>(n) * t * 2), "poison");
+                ops::linear(x, weight, out, LinearPolicy::AllowA8, workspace, nullptr);
+            }
+            cuda_check(cudaDeviceSynchronize(), "linear (column identity)");
+            return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
+        };
+        const std::int32_t columns = ops::detail::kGgmlDecodeMaxTokens;
+        std::vector<std::vector<std::uint16_t>> single;
+        for (std::int32_t c = 0; c < columns; ++c) single.push_back(one_column(c, 1));
+        for (std::int32_t t = 2; t <= columns; ++t) {
+            const auto wide = one_column(0, t);
+            for (std::int32_t c = 0; c < t; ++c) {
+                if (!std::equal(single[c].begin(), single[c].end(), wide.begin() + static_cast<std::size_t>(c) * n)) {
+                    std::cerr << label << " T=" << t << ": column " << c << " differs from the one-column call\n";
+                    ++failures;
+                }
+            }
+        }
+    }
+
     // The int8 tensor-core decode route: T = 1..8 against its emulation, T = 9 the AllowA8 wide route.
     const auto mma_emulated = emulate_mma(format, blocks, n, k, xq, add ? &residual : nullptr);
     const auto run          = [&](LinearPolicy policy, std::int32_t t) {

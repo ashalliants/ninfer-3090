@@ -22,9 +22,6 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr int kHeadK = detail::kGgmlHeadK;
-// DeepSeek-V4.1-Flash's Q5_K head [129280, 5120] (hidden size 5120); the 2560 form serves Qwen's heads.
-constexpr int kHeadKWide = 5120;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("projection_fp32: ") + message); }
@@ -36,7 +33,7 @@ std::uintptr_t head_alignment(QType format) {
     return format == QType::GGML_IQ4_XS ? 8 : format == QType::GGML_Q5_K ? 16 : 2;
 }
 
-template <QType F, int K = kHeadK>
+template <QType F, int K>
 void run(const std::uint8_t* codes, const __nv_bfloat16* x, float* logits, std::int32_t rows, std::int32_t columns,
          cudaStream_t stream) {
     static_assert(detail::ggml_k_registered(F, K), "the decode route compiles this head format at this K");
@@ -68,22 +65,30 @@ void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStr
             "the weight must be a ggml_blocks_v1 IQ4_XS (8-byte aligned), Q5_K (16-byte aligned) or Q6_K "
             "(2-byte aligned) matrix");
     const std::int32_t k = x.ne[0], columns = x.ne[1], rows = weight.n;
-    const bool wide = weight.k == kHeadKWide;
-    require((weight.k == kHeadK || (wide && weight.qtype == QType::GGML_Q5_K)) && k == weight.k && rows > 0 && columns > 0,
-            "the GGML head form serves K = 2560, and K = 5120 for Q5_K");
-    // The decode kernel gives a warp whole groups of rows.
-    constexpr int kRowsPerWarp = 32 / ggml::mmvq_lanes_per_row(kHeadK / ggml::kSubValues);
-    static_assert(kRowsPerWarp == 2);
-    require(wide || rows % kRowsPerWarp == 0, "the GGML head form needs an even N");
+    require(detail::ggml_head_k_registered(weight.k) && k == weight.k && rows > 0 && columns > 0,
+            "the GGML head form serves K = 2048, 2560 and 5120 (the models' hidden sizes)");
     require(out.ne[0] == rows && out.ne[1] == columns, "out must be FP32 [N, T]");
     const auto* codes = static_cast<const std::uint8_t*>(weight.qdata);
     const auto* xb    = static_cast<const __nv_bfloat16*>(x.data);
     auto* logits      = static_cast<float*>(out.data);
-    if (wide) { return run<QType::GGML_Q5_K, kHeadKWide>(codes, xb, logits, rows, columns, stream); }
+    const auto at_k = [&]<QType F>() {
+        // The decode kernel gives a warp whole groups of rows: every vocabulary is a whole number of them.
+        const auto launch = [&]<int K>() {
+            constexpr int kRowsPerWarp = 32 / ggml::mmvq_lanes_per_row(K / ggml::kSubValues);
+            require(rows % kRowsPerWarp == 0, "the GGML head form needs N a multiple of the rows per warp");
+            run<F, K>(codes, xb, logits, rows, columns, stream);
+        };
+        switch (weight.k) {
+        case 2048: return launch.template operator()<2048>();
+        case 2560: return launch.template operator()<2560>();
+        case 5120: return launch.template operator()<5120>();
+        default: require(false, "unregistered head K");
+        }
+    };
     switch (weight.qtype) {
-    case QType::GGML_IQ4_XS: return run<QType::GGML_IQ4_XS>(codes, xb, logits, rows, columns, stream);
-    case QType::GGML_Q6_K: return run<QType::GGML_Q6_K>(codes, xb, logits, rows, columns, stream);
-    case QType::GGML_Q5_K: return run<QType::GGML_Q5_K>(codes, xb, logits, rows, columns, stream);
+    case QType::GGML_IQ4_XS: return at_k.template operator()<QType::GGML_IQ4_XS>();
+    case QType::GGML_Q6_K: return at_k.template operator()<QType::GGML_Q6_K>();
+    case QType::GGML_Q5_K: return at_k.template operator()<QType::GGML_Q5_K>();
     default: break;
     }
     require(false, "unregistered head format");

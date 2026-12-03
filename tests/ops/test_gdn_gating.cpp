@@ -15,7 +15,8 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHeads = 48;
+// The value heads: 48 (Qwen3.8-Flash-Next, Qwen4 27B) or 32 (Qwen4 35B-A3B).
+std::int32_t heads_ = 48; // set per pass by main
 
 constexpr PointwiseCriterion kGdnGatingFp32{/*absolute=*/1.0e-7, /*relative=*/2.2e-7};
 
@@ -47,7 +48,7 @@ void gating_oracle(const std::vector<float>& a, const std::vector<float>& b,
     g.resize(a.size());
     beta.resize(b.size());
     for (std::size_t i = 0; i < a.size(); ++i) {
-        const std::size_t head = i % kHeads;
+        const std::size_t head = i % heads_;
         const double av        = static_cast<double>(a[i]);
         const double bv        = static_cast<double>(b[i]);
         const double bias      = static_cast<double>(dt_bias[head]);
@@ -59,8 +60,8 @@ void gating_oracle(const std::vector<float>& a, const std::vector<float>& b,
 
 int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendentals,
              bool decay = false) {
-    const std::size_t elements = static_cast<std::size_t>(kHeads) * tokens;
-    std::vector<float> a(elements), b(elements), a_log(kHeads), dt_bias(kHeads);
+    const std::size_t elements = static_cast<std::size_t>(heads_) * tokens;
+    std::vector<float> a(elements), b(elements), a_log(heads_), dt_bias(heads_);
     fill_uniform(a, seed, -8.0F, 8.0F);
     fill_uniform(b, seed + 1u, -8.0F, 8.0F);
     fill_uniform(a_log, seed + 2u, -2.0F, 1.0F);
@@ -93,12 +94,12 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     device_g.fill(0xff);
     device_beta.fill(0xff);
 
-    Tensor tensor_a(device_a.p, DType::BF16, {kHeads, tokens});
-    Tensor tensor_b(device_b.p, DType::BF16, {kHeads, tokens});
-    Tensor tensor_a_log(device_a_log.p, DType::FP32, {kHeads});
-    Tensor tensor_dt_bias(device_dt_bias.p, DType::FP32, {kHeads});
-    Tensor tensor_g(device_g.data(), DType::FP32, {kHeads, tokens});
-    Tensor tensor_beta(device_beta.data(), DType::FP32, {kHeads, tokens});
+    Tensor tensor_a(device_a.p, DType::BF16, {heads_, tokens});
+    Tensor tensor_b(device_b.p, DType::BF16, {heads_, tokens});
+    Tensor tensor_a_log(device_a_log.p, DType::FP32, {heads_});
+    Tensor tensor_dt_bias(device_dt_bias.p, DType::FP32, {heads_});
+    Tensor tensor_g(device_g.data(), DType::FP32, {heads_, tokens});
+    Tensor tensor_beta(device_beta.data(), DType::FP32, {heads_, tokens});
 
     if (decay) {
         ops::gdn_gating_decay(tensor_a, tensor_b, tensor_a_log, tensor_dt_bias, tensor_g,
@@ -109,7 +110,7 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     }
     cuda_synchronize();
 
-    const std::string label = std::string("gdn_gating T=") + std::to_string(tokens) +
+    const std::string label = std::string("gdn_gating H=") + std::to_string(heads_) + " T=" + std::to_string(tokens) +
                               (stress_transcendentals ? " transcendental-range" : "") +
                               (decay ? " decay" : "");
     int failures = 0;
@@ -128,13 +129,13 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     failures += verify_exact((label + " dt_bias immutable").c_str(),
                              from_device<float>(device_dt_bias, dt_bias.size()), dt_bias);
     if (decay) {
-        // gdn_gating_decay_packed: a and b as the halves of one [96,T] tensor, the same bits.
+        // gdn_gating_decay_packed: a and b as the halves of one [2H,T] tensor, the same bits.
         std::vector<std::uint16_t> ab_bits(2 * elements);
         for (std::int32_t t = 0; t < tokens; ++t) {
-            for (int h = 0; h < kHeads; ++h) {
-                ab_bits[static_cast<std::size_t>(t) * 2 * kHeads + h] = a_bits[static_cast<std::size_t>(t) * kHeads + h];
-                ab_bits[static_cast<std::size_t>(t) * 2 * kHeads + kHeads + h] =
-                    b_bits[static_cast<std::size_t>(t) * kHeads + h];
+            for (int h = 0; h < heads_; ++h) {
+                ab_bits[static_cast<std::size_t>(t) * 2 * heads_ + h] = a_bits[static_cast<std::size_t>(t) * heads_ + h];
+                ab_bits[static_cast<std::size_t>(t) * 2 * heads_ + heads_ + h] =
+                    b_bits[static_cast<std::size_t>(t) * heads_ + h];
             }
         }
         DeviceBuffer device_ab = to_device(ab_bits);
@@ -142,9 +143,9 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
         GuardedDeviceBuffer packed_beta(elements * sizeof(float));
         packed_g.fill(0xff);
         packed_beta.fill(0xff);
-        Tensor tensor_ab(device_ab.p, DType::BF16, {2 * kHeads, tokens});
-        Tensor tensor_pg(packed_g.data(), DType::FP32, {kHeads, tokens});
-        Tensor tensor_pbeta(packed_beta.data(), DType::FP32, {kHeads, tokens});
+        Tensor tensor_ab(device_ab.p, DType::BF16, {2 * heads_, tokens});
+        Tensor tensor_pg(packed_g.data(), DType::FP32, {heads_, tokens});
+        Tensor tensor_pbeta(packed_beta.data(), DType::FP32, {heads_, tokens});
         ops::gdn_gating_decay_packed(tensor_ab, tensor_a_log, tensor_dt_bias, tensor_pg, tensor_pbeta, nullptr);
         cuda_synchronize();
         failures += verify_exact((label + " packed g").c_str(), read_fp32(packed_g.data(), elements),
@@ -166,14 +167,17 @@ int main() {
     }
 
     int failures = 0;
-    failures += run_case(1, 0x101u, false);
-    failures += run_case(7, 0x202u, false);
-    failures += run_case(128, 0x303u, false);
-    failures += run_case(4096, 0x404u, false);
-    failures += run_case(17, 0x505u, true);
-    failures += run_case(1, 0x606u, false, true);
-    failures += run_case(256, 0x707u, false, true);
-    failures += run_case(17, 0x808u, true, true);
+    for (const std::int32_t heads : {48, 32}) {
+        heads_ = heads;
+        failures += run_case(1, 0x101u, false);
+        failures += run_case(7, 0x202u, false);
+        failures += run_case(128, 0x303u, false);
+        failures += run_case(4096, 0x404u, false);
+        failures += run_case(17, 0x505u, true);
+        failures += run_case(1, 0x606u, false, true);
+        failures += run_case(256, 0x707u, false, true);
+        failures += run_case(17, 0x808u, true, true);
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating correctness\n";
     return failures == 0 ? 0 : 1;

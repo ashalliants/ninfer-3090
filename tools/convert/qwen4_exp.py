@@ -247,17 +247,42 @@ def text_config(metadata: Mapping) -> dict:
     if heads % kv_heads:
         raise GgufError("attention heads must be divisible by KV heads")
     rotary = _int(m, _KEY + "rope.dimension_count")
-    sections = _ints(m, _KEY + "rope.dimension_sections", 4)
-    if sections[3] != 0 or sum(sections) * 2 != rotary or rotary > head_dim:
-        raise GgufError(f"rope sections {sections} disagree with rotary width {rotary}")
+    if rotary > head_dim:
+        raise GgufError(f"rotary width {rotary} exceeds the head")
+    rope = {
+        "rope_theta": _real(m, _KEY + "rope.freq_base"),
+        "partial_rotary_factor": rotary / head_dim,
+    }
+    if _KEY + "rope.dimension_sections" in m:
+        sections = _ints(m, _KEY + "rope.dimension_sections", 4)
+        if sections[3] != 0 or sum(sections) * 2 != rotary:
+            raise GgufError(f"rope sections {sections} disagree with rotary width {rotary}")
+        rope["mrope_section"] = sections[:3]
     value_heads = _int(m, _KEY + "ssm.time_step_rank")
     inner = _int(m, _KEY + "ssm.inner_size")
     key_heads = _int(m, _KEY + "ssm.group_count")
     if inner % value_heads or value_heads % key_heads:
         raise GgufError("GDN head counts do not divide the inner size")
-    experts, used = _int(m, _KEY + "expert_count"), _int(m, _KEY + "expert_used_count")
-    if used > experts:
-        raise GgufError("expert_used_count exceeds expert_count")
+    # The feed-forward kind: routed experts (expert_count) or one dense SwiGLU per block
+    # (feed_forward_length), never both.
+    if (_KEY + "expert_count" in m) == (_KEY + "feed_forward_length" in m):
+        raise GgufError("expected exactly one of expert_count (routed experts) and feed_forward_length (dense)")
+    if _KEY + "expert_count" in m:
+        experts, used = _int(m, _KEY + "expert_count"), _int(m, _KEY + "expert_used_count")
+        if used > experts:
+            raise GgufError("expert_used_count exceeds expert_count")
+        ffn = {
+            "num_experts": experts,
+            "num_experts_per_tok": used,
+            "moe_intermediate_size": _int(m, _KEY + "expert_feed_forward_length"),
+            "shared_expert_intermediate_size": _int(m, _KEY + "expert_shared_feed_forward_length"),
+            "norm_topk_prob": True,
+        }
+    else:
+        for key in ("expert_used_count", "expert_feed_forward_length", "expert_shared_feed_forward_length"):
+            if _KEY + key in m:
+                raise GgufError(f"a dense GGUF must not hold {_KEY + key}")
+        ffn = {"intermediate_size": _int(m, _KEY + "feed_forward_length")}
     hc_count = _int(m, _KEY + "hyper_connection.count")
     if hc_count < 2:
         raise GgufError("hyper_connection.count must exceed 1")
@@ -265,20 +290,7 @@ def text_config(metadata: Mapping) -> dict:
     index_dim = _int(m, _KEY + "attention.indexer.key_length")
     if budget % compress[0] or rotary > index_dim:
         raise GgufError("invalid QSA indexer geometry")
-    ple_layers = _ints(m, _KEY + "ple.layers")
-    if len(ple_layers) != 1:
-        raise GgufError(f"Qwen4Exp implements exactly one PLE layer, got {ple_layers}")
-    (ple_layer,) = ple_layers  # zero-based in the GGUF, one-based in the config
-    if not 0 <= ple_layer < layers or layer_types[ple_layer] != "linear_attention":
-        raise GgufError(f"PLE layer {ple_layer} is not a linear-attention layer of the model")
-    ngram = _int(m, _KEY + "ple.ngram_size")
-    heads_per_ngram = _int(m, _KEY + "ple.heads_per_ngram")
-    if ngram < 2:
-        raise GgufError(f"{_KEY}ple.ngram_size: expected at least 2, got {ngram}")
-    ple_heads = (ngram - 1) * heads_per_ngram
-    eos = _int(m, _KEY + "ple.eos_token_id")
-    if eos >= vocab_size:
-        raise GgufError("ple.eos_token_id exceeds the vocabulary")
+    ple = _ple_config(m, layers, layer_types, vocab_size)
     return {
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp_text",
@@ -292,22 +304,14 @@ def text_config(metadata: Mapping) -> dict:
         "num_attention_heads": heads,
         "num_key_value_heads": kv_heads,
         "head_dim": head_dim,
-        "rope_parameters": {
-            "rope_theta": _real(m, _KEY + "rope.freq_base"),
-            "partial_rotary_factor": rotary / head_dim,
-            "mrope_section": sections[:3],
-        },
+        "rope_parameters": rope,
         "linear_num_key_heads": key_heads,
         "linear_key_head_dim": _int(m, _KEY + "ssm.state_size"),
         "linear_num_value_heads": value_heads,
         "linear_value_head_dim": inner // value_heads,
         "linear_conv_kernel_dim": _int(m, _KEY + "ssm.conv_kernel"),
         "output_gate_type": "sigmoid",
-        "num_experts": experts,
-        "num_experts_per_tok": used,
-        "moe_intermediate_size": _int(m, _KEY + "expert_feed_forward_length"),
-        "shared_expert_intermediate_size": _int(m, _KEY + "expert_shared_feed_forward_length"),
-        "norm_topk_prob": True,
+        **ffn,
         "hc_count": hc_count,
         "hc_lowrank": _int(m, _KEY + "hyper_connection.low_rank"),
         "indexer_n_heads": _int(m, _KEY + "attention.indexer.head_count"),
@@ -315,6 +319,32 @@ def text_config(metadata: Mapping) -> dict:
         "indexer_head_dim": index_dim,
         "indexer_budget": budget,
         "indexer_compress_ratio": compress[0],
+        **ple,
+    }
+
+
+def _ple_config(m: Mapping, layers: int, layer_types: list[str], vocab_size: int) -> dict:
+    """The PLE keys of the config: none (``ple_layer_ids`` empty) or one injection layer."""
+    ple_layers = _ints(m, _KEY + "ple.layers") if _KEY + "ple.layers" in m else []
+    if len(ple_layers) > 1:
+        raise GgufError(f"Qwen4Exp implements at most one PLE layer, got {ple_layers}")
+    if not ple_layers:
+        present = sorted(key for key in m if key.startswith(_KEY + "ple.") and key != _KEY + "ple.layers")
+        if present or _KEY + "embedding_length_per_layer_input" in m:
+            raise GgufError(f"PLE metadata without a PLE layer: {present}")
+        return {"ple_layer_ids": []}
+    (ple_layer,) = ple_layers  # zero-based in the GGUF, one-based in the config
+    if not 0 <= ple_layer < layers or layer_types[ple_layer] != "linear_attention":
+        raise GgufError(f"PLE layer {ple_layer} is not a linear-attention layer of the model")
+    ngram = _int(m, _KEY + "ple.ngram_size")
+    heads_per_ngram = _int(m, _KEY + "ple.heads_per_ngram")
+    if ngram < 2:
+        raise GgufError(f"{_KEY}ple.ngram_size: expected at least 2, got {ngram}")
+    ple_heads = (ngram - 1) * heads_per_ngram
+    eos = _int(m, _KEY + "ple.eos_token_id")
+    if eos >= vocab_size:
+        raise GgufError("ple.eos_token_id exceeds the vocabulary")
+    return {
         "ple_layer_ids": [ple_layer + 1],
         "ple_embed_dim": _int(m, _KEY + "embedding_length_per_layer_input") * ple_heads,
         "ple_conv_kernel_size": _int(m, _KEY + "ple.conv_kernel"),
@@ -360,6 +390,9 @@ _LAYER_ROLES = {
     "ffn_gate_shexp.weight": ("moe/shared/gate", ("ffn_input",)),
     "ffn_up_shexp.weight": ("moe/shared/up", ("ffn_input",)),
     "ffn_down_shexp.weight": ("moe/shared/down", ("moe/shared/product",)),
+    "ffn_gate.weight": ("ffn/gate", ("ffn_input",)),
+    "ffn_up.weight": ("ffn/up", ("ffn_input",)),
+    "ffn_down.weight": ("ffn/down", ("ffn/product",)),
     "ple_key.weight": ("ple/key", ("ple/ngram_embedding",)),
     "ple_value.weight": ("ple/value", ("ple/ngram_embedding",)),
     "ple_norm_key.weight": ("ple/key_norm", ()),
@@ -372,7 +405,7 @@ _EXPERT_ROLES = {
     "ffn_up_exps.weight": "up",
     "ffn_down_exps.weight": "down",
 }
-_COMMON = ("hc_attn_", "hc_ffn_", "ffn_")
+_DENSE_SUFFIXES = {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}
 _MIXER_SUFFIXES = {
     "linear_attention": {
         "attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight",
@@ -385,7 +418,22 @@ _MIXER_SUFFIXES = {
     },
 }
 _PLE_SUFFIXES = {key for key in _LAYER_ROLES if key.startswith("ple_")}
-_LAYER_COMMON = {key for key in _LAYER_ROLES if key.startswith(_COMMON)} | set(_EXPERT_ROLES)
+_HC_SUFFIXES = {key for key in _LAYER_ROLES if key.startswith(("hc_attn_", "hc_ffn_"))}
+# A block's feed-forward tensors: the routed experts with the shared expert, or the dense SwiGLU.
+_FFN_SUFFIXES = {
+    "moe": {key for key in _LAYER_ROLES if key.startswith("ffn_") and key not in _DENSE_SUFFIXES}
+    | set(_EXPERT_ROLES),
+    "dense": _DENSE_SUFFIXES,
+}
+
+
+def ffn_kind(config: Mapping) -> str:
+    """``moe`` (routed experts) or ``dense`` (one SwiGLU per block)."""
+    return "moe" if config.get("num_experts", 0) else "dense"
+
+
+def has_ple(config: Mapping) -> bool:
+    return bool(config["ple_layer_ids"])
 _GLOBAL_ROLES = {
     "token_embd.weight": ("text/token_embedding", ()),
     "output.weight": ("text/output_head", ("text/final_hidden",)),
@@ -405,8 +453,10 @@ NARROWED = {
 }
 # Direct tensors whose logical shape is the GGUF matrix transposed (see the module docstring).
 TRANSPOSED = {"ssm_conv1d.weight"}
-# Tensors the model reads as BF16 (src/models/qwen4_exp/load.cpp). The GSQ-RCO GGUFs store them as
-# BF16, which is kept byte for byte. Unsloth's store some as F32 (narrowed only when every value is
+# Tensors the model reads as BF16 (src/models/qwen4_exp/load.cpp): the precision-critical controls
+# (hyper-connection mixers, GDN a/b, router and shared-expert score, PLE and QSA indexer
+# projections) stay high precision whatever the GGUF's quantization mix. The GSQ-RCO GGUFs store
+# them as BF16, which is kept byte for byte. Unsloth's store some as F32 (narrowed only when every value is
 # a BF16 word, else refused) and the hyper-connection mixers and the PLE projections as Q8_0
 # (decoded exactly to FP32, then rounded once to BF16: the only rounding this converter makes).
 BF16_PARAMETERS = frozenset(
@@ -417,6 +467,7 @@ BF16_PARAMETERS = frozenset(
         "ssm_alpha.weight", "ssm_beta.weight",
         "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight",
         "ple_key.weight", "ple_value.weight",
+        "indexer.q_proj.weight", "indexer.k_proj.weight",
     }
 )
 
@@ -557,7 +608,7 @@ def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
     expected: dict[int, set[str]] = {}
     ple_layers = {layer - 1 for layer in config["ple_layer_ids"]}
     for layer, kind in enumerate(config["layer_types"]):
-        expected[layer] = _LAYER_COMMON | _MIXER_SUFFIXES[kind]
+        expected[layer] = _HC_SUFFIXES | _FFN_SUFFIXES[ffn_kind(config)] | _MIXER_SUFFIXES[kind]
         if layer in ple_layers:
             expected[layer] |= _PLE_SUFFIXES
     found: dict[int, set[str]] = {layer: set() for layer in range(layers)}
@@ -565,7 +616,7 @@ def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
     for name, tensor in gguf.tensors.items():
         layer, suffix = _split_layer(name)
         if layer is None:
-            if name == PLE_TABLE:
+            if name == PLE_TABLE and has_ple(config):
                 result.append(TensorMapping(name, None, tensor.shape, ()))
                 continue
             if name not in _GLOBAL_ROLES:
@@ -594,7 +645,7 @@ def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
         result.append(
             TensorMapping(name, prefix + role, shape, tuple(prefix + i for i in inputs))
         )
-    for name in (*_GLOBAL_ROLES, PLE_TABLE):
+    for name in (*_GLOBAL_ROLES, *((PLE_TABLE,) if has_ple(config) else ())):
         if name not in gguf.tensors:
             raise GgufError(f"GGUF tensor {name!r} is missing")
     for layer in range(layers):
@@ -607,13 +658,10 @@ def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
 
 def _check_shapes(gguf: GgufModel, config: dict) -> None:
     h, vocab = config["hidden_size"], config["vocab_size"]
-    e, i = config["num_experts"], config["moe_intermediate_size"]
     qkv = 2 * config["linear_num_key_heads"] * config["linear_key_head_dim"]
     vg = config["linear_num_value_heads"] * config["linear_value_head_dim"]
-    ple_heads = (config["ngram_size"] - 1) * config["heads_per_ngram"]
     hc, low = config["hc_count"], config["hc_lowrank"]
     hc_width = hc * h
-    shared = config["shared_expert_intermediate_size"]
     value_heads = config["linear_num_value_heads"]
     checks = {
         "token_embd.weight": (vocab, h),
@@ -621,8 +669,10 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
         "output_hc_up.weight": (hc_width, low),
         "output_hc_norm.weight": (hc_width,),
         "output.weight": (vocab, h),
-        PLE_TABLE: (ngram_table_rows(config), config["ple_embed_dim"] // ple_heads),
     }
+    if has_ple(config):
+        ple_heads = (config["ngram_size"] - 1) * config["heads_per_ngram"]
+        checks[PLE_TABLE] = (ngram_table_rows(config), config["ple_embed_dim"] // ple_heads)
     for layer, kind in enumerate(config["layer_types"]):
         p = f"blk.{layer}."
         for part in ("attn", "ffn"):
@@ -630,14 +680,22 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
             checks[p + f"hc_{part}_up.weight"] = (hc_width, low)
             checks[p + f"hc_{part}_inject.weight"] = (hc, hc_width)
             checks[p + f"hc_{part}_norm.weight"] = (hc_width,)
-        checks[p + "ffn_gate_inp.weight"] = (e, h)
-        checks[p + "ffn_gate_inp_shexp.weight"] = (h,)
-        checks[p + "ffn_gate_shexp.weight"] = (shared, h)
-        checks[p + "ffn_up_shexp.weight"] = (shared, h)
-        checks[p + "ffn_down_shexp.weight"] = (h, shared)
-        checks[p + "ffn_gate_exps.weight"] = (e, i, h)
-        checks[p + "ffn_up_exps.weight"] = (e, i, h)
-        checks[p + "ffn_down_exps.weight"] = (e, h, i)
+        if ffn_kind(config) == "moe":
+            e, i = config["num_experts"], config["moe_intermediate_size"]
+            shared = config["shared_expert_intermediate_size"]
+            checks[p + "ffn_gate_inp.weight"] = (e, h)
+            checks[p + "ffn_gate_inp_shexp.weight"] = (h,)
+            checks[p + "ffn_gate_shexp.weight"] = (shared, h)
+            checks[p + "ffn_up_shexp.weight"] = (shared, h)
+            checks[p + "ffn_down_shexp.weight"] = (h, shared)
+            checks[p + "ffn_gate_exps.weight"] = (e, i, h)
+            checks[p + "ffn_up_exps.weight"] = (e, i, h)
+            checks[p + "ffn_down_exps.weight"] = (e, h, i)
+        else:
+            i = config["intermediate_size"]
+            checks[p + "ffn_gate.weight"] = (i, h)
+            checks[p + "ffn_up.weight"] = (i, h)
+            checks[p + "ffn_down.weight"] = (h, i)
         if kind == "linear_attention":
             checks[p + "attn_qkv.weight"] = (qkv + vg, h)
             checks[p + "attn_gate.weight"] = (vg, h)
@@ -673,8 +731,38 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
     for name, shape in checks.items():
         if gguf.tensor(name).shape != tuple(shape):
             raise GgufError(f"{name}: shape {gguf.tensor(name).shape}, expected {shape}")
-    for layer in range(config["num_hidden_layers"]):
-        _record_format(gguf, layer)
+    if ffn_kind(config) == "moe":
+        for layer in range(config["num_hidden_layers"]):
+            _record_format(gguf, layer)
+    _check_formats(gguf)
+
+
+# The GGML formats the engine has a route for, per tensor role (src/ops/linear/ggml/ggml_shapes.h: the
+# linear registry, the projection_fp32 head and the embedding tables). Checked here so that a GGUF
+# mix the engine cannot run fails at conversion, naming the tensor, rather than at load.
+_LINEAR_FORMATS = frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q4_k", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0"})
+_FORMATS_BY_ROLE = {
+    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q6_k"}),
+    "output.weight": frozenset({"ggml_iq4_xs", "ggml_q6_k", "ggml_q5_k"}),
+    "ffn_down_shexp.weight": _LINEAR_FORMATS | {"ggml_iq4_nl", "ggml_q2_0"},
+    **{suffix: _LINEAR_FORMATS for suffix in (
+        "attn_qkv.weight", "attn_gate.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+        "attn_output.weight", "ssm_out.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        "ffn_gate_shexp.weight", "ffn_up_shexp.weight")},
+}
+
+
+def _check_formats(gguf: GgufModel) -> None:
+    for name, tensor in gguf.tensors.items():
+        _, suffix = _split_layer(name)
+        allowed = _FORMATS_BY_ROLE.get(suffix if suffix is not None else name)
+        if allowed is None or tensor.type.format in allowed:
+            continue
+        raise GgufError(
+            f"{name}: {tensor.type.name} has no engine route for this tensor (it takes "
+            f"{', '.join(sorted(f.removeprefix('ggml_').upper() for f in allowed))}); IQ2 and IQ3_XXS "
+            "types serve routed experts only"
+        )
 
 
 def _record_format(gguf: GgufModel, layer: int) -> str:
@@ -798,10 +886,12 @@ def tokenizer_resources(metadata: Mapping, config: dict) -> dict[str, bytes]:
         "tokenizer_class": "Qwen2Tokenizer",
         "unk_token": None,
     }
-    token(_KEY + "ple.eos_token_id", config["eos_token_id"])
+    eos = [metadata["tokenizer.ggml.eos_token_id"]]
+    if "eos_token_id" in config:  # the PLE n-gram EOS, also a stop token
+        token(_KEY + "ple.eos_token_id", config["eos_token_id"])
+        eos.append(config["eos_token_id"])
     if metadata.get("tokenizer.ggml.bos_token_id") is not None:
         token("tokenizer.ggml.bos_token_id")
-    eos = [metadata["tokenizer.ggml.eos_token_id"], config["eos_token_id"]]
     generation = {
         "bos_token_id": metadata.get("tokenizer.ggml.bos_token_id"),
         "do_sample": True,
@@ -909,8 +999,9 @@ def build_model(
         config["vocab_size"],
     )
     # The volume id is unknown until the volume is written or reused (bind_ngram_volume).
-    table = ngram_geometry(gguf, subset)
-    config["ngram_table"] = {**table.config(bytes(ngram_volume.VOLUME_ID_BYTES)), "volume_id": None}
+    if has_ple(config):
+        table = ngram_geometry(gguf, subset)
+        config["ngram_table"] = {**table.config(bytes(ngram_volume.VOLUME_ID_BYTES)), "volume_id": None}
     references = {role: f"resource/text/{role}" for role in resources}
     model = Model(
         {"text": {"config": config, "resources": references}},
@@ -970,6 +1061,8 @@ def build_model(
             group = tuple(f"text/layers/{layer}/{name}" for name in packed)
             if all(name in model.parameters for name in group):
                 model.packing_groups.append(group)
+        # The dense SwiGLU's gate and up rows read one input; they stay separate parameters (each
+        # its own GGML format, as the GGUF stores them).
     for name, parts in banks.items():
         gate, up, down = parts["gate"], parts["up"], parts["down"]
         experts, intermediate, hidden = gate.shape
@@ -1056,19 +1149,30 @@ _MTP_MATRICES = {
     "mtp.layers.0.self_attn.o_proj.weight": (
         "mtp/layers/0/attention/output", ("mtp/layers/0/attention/gated_output",)
     ),
-    "mtp.layers.0.mlp.gate.weight": ("mtp/layers/0/moe/router", ("mtp/layers/0/ffn_input",)),
-    "mtp.layers.0.mlp.shared_expert_gate.weight": (
-        "mtp/layers/0/moe/shared_score", ("mtp/layers/0/ffn_input",)
-    ),
-    "mtp.layers.0.mlp.shared_expert.gate_proj.weight": (
-        "mtp/layers/0/moe/shared/gate", ("mtp/layers/0/ffn_input",)
-    ),
-    "mtp.layers.0.mlp.shared_expert.up_proj.weight": (
-        "mtp/layers/0/moe/shared/up", ("mtp/layers/0/ffn_input",)
-    ),
-    "mtp.layers.0.mlp.shared_expert.down_proj.weight": (
-        "mtp/layers/0/moe/shared/down", ("mtp/layers/0/moe/shared/product",)
-    ),
+}
+# The drafter's feed-forward, of the text model's kind: routed experts with a shared expert (the
+# experts are added separately, as one record bank), or a dense SwiGLU.
+_MTP_FFN_MATRICES = {
+    "moe": {
+        "mtp.layers.0.mlp.gate.weight": ("mtp/layers/0/moe/router", ("mtp/layers/0/ffn_input",)),
+        "mtp.layers.0.mlp.shared_expert_gate.weight": (
+            "mtp/layers/0/moe/shared_score", ("mtp/layers/0/ffn_input",)
+        ),
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight": (
+            "mtp/layers/0/moe/shared/gate", ("mtp/layers/0/ffn_input",)
+        ),
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight": (
+            "mtp/layers/0/moe/shared/up", ("mtp/layers/0/ffn_input",)
+        ),
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight": (
+            "mtp/layers/0/moe/shared/down", ("mtp/layers/0/moe/shared/product",)
+        ),
+    },
+    "dense": {
+        "mtp.layers.0.mlp.gate_proj.weight": ("mtp/layers/0/ffn/gate", ("mtp/layers/0/ffn_input",)),
+        "mtp.layers.0.mlp.up_proj.weight": ("mtp/layers/0/ffn/up", ("mtp/layers/0/ffn_input",)),
+        "mtp.layers.0.mlp.down_proj.weight": ("mtp/layers/0/ffn/down", ("mtp/layers/0/ffn/product",)),
+    },
 }
 # The indexer's query rows then its key row block share one GGUF matrix.
 _MTP_INDEX = "mtp.layers.0.self_attn.indexer.index_qk_proj.weight"
@@ -1091,11 +1195,10 @@ def unit_offset_exactly(name: str, values: torch.Tensor) -> torch.Tensor:
 
 def _mtp_shapes(config: dict) -> dict[str, tuple[int, ...]]:
     """GGUF shapes (rows first) the drafter's tensors must have for this text config."""
-    h, e, i = config["hidden_size"], config["num_experts"], config["moe_intermediate_size"]
+    h = config["hidden_size"]
     w, rank = config["hc_count"] * h, config["hc_lowrank"]
     heads, kv, d = config["num_attention_heads"], config["num_key_value_heads"], config["head_dim"]
     index = (config["indexer_n_heads"] + config["indexer_kv_heads"]) * config["indexer_head_dim"]
-    shared = config["shared_expert_intermediate_size"]
     shapes = {
         "mtp.fc_embedding.weight": (h, h),
         "mtp.fc_hidden.weight": (h, h),
@@ -1113,14 +1216,26 @@ def _mtp_shapes(config: dict) -> dict[str, tuple[int, ...]]:
         _MTP_INDEX: (index, h),
         "mtp.layers.0.self_attn.indexer.q_layernorm.weight": (config["indexer_head_dim"],),
         "mtp.layers.0.self_attn.indexer.k_layernorm.weight": (config["indexer_head_dim"],),
-        "mtp.layers.0.mlp.gate.weight": (e, h),
-        "mtp.layers.0.mlp.shared_expert_gate.weight": (1, h),
-        "mtp.layers.0.mlp.shared_expert.gate_proj.weight": (shared, h),
-        "mtp.layers.0.mlp.shared_expert.up_proj.weight": (shared, h),
-        "mtp.layers.0.mlp.shared_expert.down_proj.weight": (h, shared),
-        _MTP_GATE_UP: (e, 2 * i, h),
-        _MTP_DOWN: (e, h, i),
     }
+    if ffn_kind(config) == "moe":
+        e, i = config["num_experts"], config["moe_intermediate_size"]
+        shared = config["shared_expert_intermediate_size"]
+        shapes |= {
+            "mtp.layers.0.mlp.gate.weight": (e, h),
+            "mtp.layers.0.mlp.shared_expert_gate.weight": (1, h),
+            "mtp.layers.0.mlp.shared_expert.gate_proj.weight": (shared, h),
+            "mtp.layers.0.mlp.shared_expert.up_proj.weight": (shared, h),
+            "mtp.layers.0.mlp.shared_expert.down_proj.weight": (h, shared),
+            _MTP_GATE_UP: (e, 2 * i, h),
+            _MTP_DOWN: (e, h, i),
+        }
+    else:
+        i = config["intermediate_size"]
+        shapes |= {
+            "mtp.layers.0.mlp.gate_proj.weight": (i, h),
+            "mtp.layers.0.mlp.up_proj.weight": (i, h),
+            "mtp.layers.0.mlp.down_proj.weight": (h, i),
+        }
     for mixer in ("attn_hyper_connection", "mlp_hyper_connection"):
         p = f"mtp.layers.0.{mixer}."
         shapes[p + "hc_norm.weight"] = (w,)
@@ -1133,8 +1248,9 @@ def _mtp_shapes(config: dict) -> dict[str, tuple[int, ...]]:
 def add_mtp(model: Model, mtp: GgufModel) -> None:
     """Adds the MTP drafter (component ``mtp``) from its GGUF, every value kept exactly.
 
-    The drafter is one QSA block plus a routed MoE of Q2_0 experts over the text model's token
-    embedding and LM head (it has no embedding or head of its own). BF16 matrices keep their
+    The drafter is one QSA block plus a feed-forward of the text model's kind (a routed MoE of Q2_0
+    experts, or a BF16 dense SwiGLU) over the text model's token embedding and LM head (it has no
+    embedding or head of its own). BF16 matrices keep their
     words, the experts keep their Q2_0 blocks as ``ggml_rec_q2_0_q2_0`` records (the fused
     ``gate_up_proj`` holds each expert's gate rows, then its up rows), the indexer's fused query/key
     matrix splits into its row blocks, and norms follow ``_MTP_NORMS``.
@@ -1152,7 +1268,8 @@ def add_mtp(model: Model, mtp: GgufModel) -> None:
     for name, shape in expected.items():
         if mtp.tensor(name).shape != shape:
             raise GgufError(f"{name}: shape {mtp.tensor(name).shape}, expected {shape}")
-    for name in (_MTP_GATE_UP, _MTP_DOWN):
+    routed = ffn_kind(config) == "moe"
+    for name in (_MTP_GATE_UP, _MTP_DOWN) if routed else ():
         if mtp.tensor(name).type.format != "ggml_q2_0":
             raise GgufError(f"{name}: experts must be ggml_q2_0, got {mtp.tensor(name).type.format}")
     model.components["mtp"] = json.loads(json.dumps(MTP_COMPONENT))
@@ -1179,7 +1296,7 @@ def add_mtp(model: Model, mtp: GgufModel) -> None:
         else:
             add(name, tensor.shape, array_source(unit_offset_exactly(gguf_name, values), gguf_name), (),
                 "fp32")
-    for gguf_name, (name, inputs) in _MTP_MATRICES.items():
+    for gguf_name, (name, inputs) in (_MTP_MATRICES | _MTP_FFN_MATRICES[ffn_kind(config)]).items():
         tensor = mtp.tensor(gguf_name)
         if tensor.type.format != "bf16":
             raise GgufError(f"{gguf_name}: expected BF16, got {tensor.type.format}")
@@ -1191,6 +1308,8 @@ def add_mtp(model: Model, mtp: GgufModel) -> None:
             tensor_source(mtp, _MTP_INDEX, rows=rows), ("mtp/layers/0/mixer_input",))
     for group in MTP_PACKED:
         model.packing_groups.append(group)
+    if not routed:
+        return
     gate_up, down = mtp.tensor(_MTP_GATE_UP), mtp.tensor(_MTP_DOWN)
     experts, _, hidden = gate_up.shape
     source = ExpertRecordSource(

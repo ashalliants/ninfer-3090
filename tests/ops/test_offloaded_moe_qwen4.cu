@@ -1,0 +1,431 @@
+// The routed experts at Qwen4-35B-A3B's expert shape [E, 2048, 512] (offloaded_moe::kQwen4A3bShape), top-8 of 256:
+// moe_experts hands a call whose x is 2048 wide to the narrow route of that shape (moe_experts_narrow). Every Qwen
+// record format (the Flash-Next packs' pairs and the MTP drafter's Q2_0 + Q2_0) against an FP64 oracle over
+// independently decoded records, and bit for bit between placements (resident, zero-copy, staged, mixed with the
+// precast input) and between the two entries; widths 1, 3, 8, then 9 and 64 (jobs of more than 8 columns, several
+// passes over the staged slice: no wide route is built at this shape). Routing and the combine at E = 256, k = 8.
+// Plus the refusals: the CPU channel, the register gate/up variant, a caller's A8 input, K-quant downs.
+//
+// --small: three formats and widths 1 and 9 (seconds).
+
+#include "core/arena.h"
+#include "core/device.h"
+#include "core/tensor.h"
+#include "core/weight.h"
+#include "ninfer/ops/offloaded_sparse_moe.h"
+#include "offloaded_moe_fixtures.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::test::moe;
+namespace ops = ninfer::ops;
+
+constexpr om::MoeShape kShape = om::kQwen4A3bShape;
+constexpr int kH = kShape.hidden, kI = kShape.intermediate;
+constexpr int kExperts = 256, kTopK = 8;
+
+bool g_small = false;
+
+void cuda_ok(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "CUDA %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+struct Pinned {
+    std::uint8_t* host   = nullptr;
+    std::uint8_t* device = nullptr;
+    explicit Pinned(std::size_t bytes) {
+        cuda_ok(cudaHostAlloc(reinterpret_cast<void**>(&host), bytes, cudaHostAllocMapped | cudaHostAllocPortable),
+                "cudaHostAlloc");
+        cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&device), host, 0), "cudaHostGetDevicePointer");
+    }
+    ~Pinned() { cudaFreeHost(host); }
+    Pinned(const Pinned&)            = delete;
+    Pinned& operator=(const Pinned&) = delete;
+};
+
+template <class T>
+std::vector<T> download(const void* device, std::size_t count) {
+    std::vector<T> out(count);
+    cuda_ok(cudaMemcpy(out.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost), "download");
+    return out;
+}
+
+// Every Qwen record format, the MTP drafter's Q2_0 + Q2_0 last.
+const std::vector<QType> kFormats = [] {
+    std::vector<QType> out(std::begin(kRecordFormats), std::end(kRecordFormats));
+    out.push_back(QType::GGML_REC_Q2_0_Q2_0);
+    return out;
+}();
+
+std::vector<std::uint8_t> random_shape_record(QType format, std::mt19937& rng) {
+    const auto g = om::record_geometry(format, kShape);
+    std::vector<std::uint8_t> r(g.bytes, 0);
+    const auto gu = ggml_block(g.gate_up), dn = ggml_block(g.down);
+    const std::size_t gu_blocks = static_cast<std::size_t>(kI) * kH / gu.values;
+    const std::size_t dn_blocks = static_cast<std::size_t>(kH) * kI / dn.values;
+    fill_blocks(g.gate_up, r.data(), gu_blocks, block_scale(g.gate_up), rng);
+    fill_blocks(g.gate_up, r.data() + g.up_offset, gu_blocks, block_scale(g.gate_up), rng);
+    fill_blocks(g.down, r.data() + g.down_offset, dn_blocks, block_scale(g.down), rng);
+    return r;
+}
+
+std::vector<std::uint16_t> random_shape_x(int columns, std::mt19937& rng) {
+    std::normal_distribution<float> n(0.0F, 1.0F);
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(columns) * kH);
+    for (auto& v : x) { v = bf16_bits(n(rng)); }
+    std::uniform_int_distribution<int> at(0, kH - 1);
+    for (int c = 0; c < columns; ++c) {
+        for (int i = 0; i < 4; ++i) { x[static_cast<std::size_t>(c) * kH + at(rng)] = bf16_bits(12.0F * n(rng)); }
+    }
+    return x;
+}
+
+// FP64 oracle of one expert on one BF16 column at [2048, 512]: offloaded_sparse_moe.h's formula (A8 cast of x, the
+// gate/up rowdots, the plain SwiGLU rounded to binary32, A8 cast of h, the down rowdot).
+std::vector<double> oracle(QType format, const std::uint8_t* record, const std::uint16_t* x) {
+    const auto g       = om::record_geometry(format, kShape);
+    const auto span_of = [&](std::uint64_t offset, std::uint64_t bytes) {
+        return std::span<const std::byte>(reinterpret_cast<const std::byte*>(record) + offset, bytes);
+    };
+    const auto gate = ninfer::test::ggml::decode_blocks(g.gate_up, span_of(0, g.gate_up_row_bytes * kI));
+    const auto up   = ninfer::test::ggml::decode_blocks(g.gate_up, span_of(g.up_offset, g.gate_up_row_bytes * kI));
+    const auto down = ninfer::test::ggml::decode_blocks(g.down, span_of(g.down_offset, g.down_row_bytes * kH));
+    std::vector<float> xf(kH);
+    for (int i = 0; i < kH; ++i) { xf[i] = bf16_value(x[i]); }
+    std::vector<double> xa(kH);
+    for (int s = 0; s < kH / 32; ++s) {
+        std::int8_t q[32];
+        const double d = a8_cast(xf.data() + 32 * s, 32, q);
+        for (int j = 0; j < 32; ++j) { xa[32 * s + j] = d * q[j]; }
+    }
+    std::vector<float> h(kI);
+    for (int r = 0; r < kI; ++r) {
+        double gv = 0.0, uv = 0.0;
+        for (int k = 0; k < kH; ++k) {
+            gv += static_cast<double>(gate[static_cast<std::size_t>(r) * kH + k]) * xa[k];
+            uv += static_cast<double>(up[static_cast<std::size_t>(r) * kH + k]) * xa[k];
+        }
+        h[r] = static_cast<float>(silu(gv) * uv);
+    }
+    std::vector<double> ha(kI);
+    for (int s = 0; s < kI / 32; ++s) {
+        std::int8_t q[32];
+        const double d = a8_cast(h.data() + 32 * s, 32, q);
+        for (int j = 0; j < 32; ++j) { ha[32 * s + j] = d * q[j]; }
+    }
+    std::vector<double> y(kH);
+    for (int r = 0; r < kH; ++r) {
+        double sum = 0.0;
+        for (int k = 0; k < kI; ++k) { sum += static_cast<double>(down[static_cast<std::size_t>(r) * kI + k]) * ha[k]; }
+        y[r] = sum;
+    }
+    return y;
+}
+
+struct Routed {
+    DeviceBuffer logits, ids, weights, shared_gate, dispatch;
+    ops::MoeRouting routing;
+    ops::MoeDispatch view;
+    std::vector<float> host_logits;      // [E + 1][T]
+    std::vector<std::int32_t> host_ids;  // [k * T]
+    std::vector<float> host_weights;     // [k * T]
+
+    Routed(int t, std::mt19937& rng)
+        : logits(static_cast<std::size_t>(kExperts + 1) * t * 4), ids(static_cast<std::size_t>(kTopK) * t * 4),
+          weights(static_cast<std::size_t>(kTopK) * t * 4), shared_gate(static_cast<std::size_t>(t) * 4),
+          dispatch(ops::moe_dispatch_bytes(kExperts, kTopK * t)) {
+        routing.ids         = Tensor(ids.p, DType::I32, {kTopK, t});
+        routing.weights     = Tensor(weights.p, DType::FP32, {kTopK, t});
+        routing.shared_gate = Tensor(shared_gate.p, DType::FP32, {t});
+        view                = ops::carve_moe_dispatch(dispatch.p, kExperts, kTopK * t);
+        std::normal_distribution<float> n(0.0F, 2.0F);
+        host_logits.resize(static_cast<std::size_t>(kExperts + 1) * t);
+        for (auto& v : host_logits) { v = n(rng); }
+        logits.copy_from_host(host_logits.data(), host_logits.size() * 4);
+        const Tensor lt(logits.p, DType::FP32, {kExperts + 1, t});
+        ops::moe_route_dispatch(lt, kTopK, routing, view, nullptr, nullptr);
+        cuda_ok(cudaDeviceSynchronize(), "route/dispatch");
+        host_ids     = download<std::int32_t>(ids.p, static_cast<std::size_t>(kTopK) * t);
+        host_weights = download<float>(weights.p, static_cast<std::size_t>(kTopK) * t);
+    }
+};
+
+// The route at E = 256, k = 8: each column's ids are its 8 largest logits (ties to the lower id), in descending
+// order, and the weights their softmax renormalized over the 8 (checked to FP32 accuracy).
+void check_routing(const Routed& r, int columns) {
+    for (int t = 0; t < columns; ++t) {
+        std::vector<int> order(kExperts);
+        for (int e = 0; e < kExperts; ++e) { order[e] = e; }
+        const auto logit = [&](int e) { return r.host_logits[static_cast<std::size_t>(t) * (kExperts + 1) + e]; };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return logit(a) > logit(b); });
+        double total = 0.0;
+        for (int s = 0; s < kTopK; ++s) { total += std::exp(static_cast<double>(logit(order[s]) - logit(order[0]))); }
+        for (int s = 0; s < kTopK; ++s) {
+            const std::size_t at = static_cast<std::size_t>(t) * kTopK + s;
+            check(r.host_ids[at] == order[s], "route: column " + std::to_string(t) + " slot " + std::to_string(s) +
+                                                  " is not the expected top-8 expert");
+            const double want = std::exp(static_cast<double>(logit(order[s]) - logit(order[0]))) / total;
+            check(std::fabs(r.host_weights[at] - want) <= 1e-5 * std::max(1.0, want),
+                  "route: column " + std::to_string(t) + " slot " + std::to_string(s) + " weight differs");
+        }
+    }
+}
+
+struct Placement {
+    const char* name;
+    int resident_every; // 0: none resident, 1: all, n: every n-th
+    int staging_slots;
+    int zero_copy_misses;
+    bool precast;
+};
+
+constexpr Placement kPlacements[] = {
+    {"device", 1, 0, 0, false},
+    {"zero-copy", 0, 0, 0, false},
+    {"staged-4", 0, 4, 0, false},
+    {"staged-8-zero-copy-2", 0, 8, 2, false},
+    {"mixed-staged-3-precast", 3, 3, 0, true},
+};
+
+struct Bank {
+    QType format;
+    std::uint64_t stride;
+    std::vector<std::vector<std::uint8_t>> records;
+    std::unique_ptr<Pinned> pinned;
+    std::unique_ptr<DeviceBuffer> frames;
+};
+
+Bank make_bank(QType format, std::mt19937& rng) {
+    Bank b{format, 0, {}, nullptr, nullptr};
+    for (int e = 0; e < kExperts; ++e) { b.records.push_back(random_shape_record(format, rng)); }
+    b.stride = (om::record_geometry(format, kShape).bytes + 255) / 256 * 256;
+    std::vector<std::uint8_t> flat(static_cast<std::size_t>(kExperts) * b.stride, 0);
+    for (int e = 0; e < kExperts; ++e) {
+        std::memcpy(flat.data() + static_cast<std::size_t>(e) * b.stride, b.records[e].data(), b.records[e].size());
+    }
+    b.pinned = std::make_unique<Pinned>(flat.size());
+    std::memcpy(b.pinned->host, flat.data(), flat.size());
+    b.frames = std::make_unique<DeviceBuffer>(flat.size());
+    b.frames->copy_from_host(flat.data(), flat.size());
+    return b;
+}
+
+// One call in a placement, through moe_experts (`narrow` false: the model's entry, with its workspace size) or
+// moe_experts_narrow: BF16 outputs [k * T][H].
+std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Routed& r, const DeviceBuffer& x_dev,
+                               int columns, bool narrow) {
+    const int max_jobs = std::min(kExperts, kTopK * columns);
+    std::vector<std::int32_t> frames(kExperts, -1);
+    for (int e = 0; e < kExperts; ++e) {
+        if (p.resident_every > 0 && e % p.resident_every == 0) { frames[e] = e; }
+    }
+    DeviceBuffer d_frames(frames.size() * 4);
+    d_frames.copy_from_host(frames.data(), frames.size() * 4);
+    std::unique_ptr<DeviceBuffer> staging;
+    if (p.staging_slots > 0) { staging = std::make_unique<DeviceBuffer>(bank.stride * p.staging_slots); }
+    const std::size_t bytes =
+        narrow ? ops::moe_experts_narrow_workspace_bytes(kShape, max_jobs, kTopK * columns, columns, p.precast)
+               : ops::moe_experts_workspace_bytes(max_jobs, kTopK * columns, columns, p.precast);
+    DeviceBuffer workspace(bytes);
+    cuda_ok(cudaMemset(workspace.p, 0xA5, workspace.bytes), "poison the workspace");
+    DeviceBuffer outputs(static_cast<std::size_t>(kTopK) * columns * kH * 2);
+    cuda_ok(cudaMemset(outputs.p, 0xFF, outputs.bytes), "poison the outputs");
+    ops::MoeExpertSource source;
+    source.format           = bank.format;
+    source.frame_base       = static_cast<const std::uint8_t*>(bank.frames->p);
+    source.frames           = static_cast<const std::int32_t*>(d_frames.p);
+    source.host_records     = bank.pinned->device;
+    source.record_stride    = bank.stride;
+    source.staging_base     = staging ? static_cast<std::uint8_t*>(staging->p) : nullptr;
+    source.staging_slots    = p.staging_slots;
+    source.zero_copy_misses = p.zero_copy_misses;
+    source.precast_input    = p.precast;
+    const Tensor x(x_dev.p, DType::BF16, {kH, columns});
+    Tensor out(outputs.p, DType::BF16, {kH, kTopK * columns});
+    if (narrow) {
+        ops::moe_experts_narrow(kShape, x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr);
+    } else {
+        ops::moe_experts(x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr);
+    }
+    cuda_ok(cudaDeviceSynchronize(), p.name);
+    return download<std::uint16_t>(outputs.p, static_cast<std::size_t>(kTopK) * columns * kH);
+}
+
+// The combine at k = 8 over these outputs: y = sum of weight * output (FP32) + shared_gate * shared, against FP64.
+void check_combine(const Routed& r, const std::vector<std::uint16_t>& outputs, int columns, std::mt19937& rng) {
+    std::vector<std::uint16_t> shared(static_cast<std::size_t>(kH) * columns);
+    std::normal_distribution<float> n(0.0F, 0.1F);
+    for (auto& v : shared) { v = bf16_bits(n(rng)); }
+    std::vector<float> gates(static_cast<std::size_t>(columns));
+    for (auto& v : gates) { v = std::fabs(n(rng)); }
+    DeviceBuffer d_out(outputs.size() * 2), d_shared(shared.size() * 2), d_y(shared.size() * 2);
+    d_out.copy_from_host(outputs.data(), outputs.size() * 2);
+    d_shared.copy_from_host(shared.data(), shared.size() * 2);
+    cuda_ok(cudaMemcpy(r.shared_gate.p, gates.data(), gates.size() * 4, cudaMemcpyHostToDevice), "gates");
+    const Tensor o(d_out.p, DType::BF16, {kH, kTopK * columns});
+    const Tensor sh(d_shared.p, DType::BF16, {kH, columns});
+    Tensor y(d_y.p, DType::BF16, {kH, columns});
+    ops::moe_combine(o, r.routing, sh, y, nullptr);
+    cuda_ok(cudaDeviceSynchronize(), "combine");
+    const auto got = download<std::uint16_t>(d_y.p, shared.size());
+    for (int t = 0; t < columns; ++t) {
+        std::vector<double> want(kH);
+        for (int i = 0; i < kH; ++i) {
+            double v = static_cast<double>(gates[t]) * bf16_value(shared[static_cast<std::size_t>(t) * kH + i]);
+            for (int s = 0; s < kTopK; ++s) {
+                v += static_cast<double>(r.host_weights[static_cast<std::size_t>(t) * kTopK + s]) *
+                     bf16_value(outputs[(static_cast<std::size_t>(t) * kTopK + s) * kH + i]);
+            }
+            want[i] = v;
+        }
+        const auto c = measure(std::span<const std::uint16_t>(got).subspan(static_cast<std::size_t>(t) * kH, kH), want);
+        check(accept(c), "combine at k = 8: column " + std::to_string(t) + " differs from FP64");
+    }
+}
+
+void test_format(QType format, std::mt19937& rng) {
+    const Bank bank = make_bank(format, rng);
+    const std::vector<int> widths = g_small ? std::vector<int>{1, 9} : std::vector<int>{1, 3, 8, 9, 64};
+    for (const int columns : widths) {
+        const Routed r(columns, rng);
+        check_routing(r, columns);
+        const auto x = random_shape_x(columns, rng);
+        DeviceBuffer x_dev(x.size() * 2);
+        x_dev.copy_from_host(x.data(), x.size() * 2);
+        std::vector<std::vector<std::uint16_t>> results;
+        for (const Placement& p : kPlacements) { results.push_back(run(bank, p, r, x_dev, columns, false)); }
+        results.push_back(run(bank, kPlacements[2], r, x_dev, columns, true));
+        for (std::size_t i = 1; i < results.size(); ++i) {
+            const std::string name = i < std::size(kPlacements) ? kPlacements[i].name : "moe_experts_narrow staged-4";
+            check(results[i] == results[0], std::string(format_name(format)) + ": " + name + " differs from " +
+                                                kPlacements[0].name + " at T=" + std::to_string(columns));
+        }
+        // FP64 on the first column's slots and the last column's first.
+        std::map<int, int> sample;
+        for (int slot = 0; slot < kTopK; ++slot) { sample[slot] = 1; }
+        sample[(columns - 1) * kTopK] = 1;
+        double worst_norm = 0.0, worst_elem = 0.0;
+        for (const auto& [entry, unused] : sample) {
+            (void)unused;
+            const int expert = r.host_ids[entry], column = entry / kTopK;
+            const auto want  = oracle(format, bank.records[expert].data(), x.data() + static_cast<std::size_t>(column) * kH);
+            const auto got   = std::span<const std::uint16_t>(results[0]).subspan(static_cast<std::size_t>(entry) * kH, kH);
+            const auto c     = measure(got, want);
+            check(accept(c), std::string(format_name(format)) + ": entry " + std::to_string(entry) + " T=" +
+                                 std::to_string(columns) + " is outside the A8 criterion against FP64 (normwise " +
+                                 std::to_string(c.normwise) + ", worst " + std::to_string(c.worst) + ")");
+            worst_norm = std::max(worst_norm, c.normwise);
+            worst_elem = std::max(worst_elem, c.worst);
+        }
+        check_combine(r, results[0], columns, rng);
+        std::printf("%-16s T=%-2d %zu runs bit-identical; %zu entries vs FP64: normwise %.2e, worst %.2e; combine ok\n",
+                    format_name(format), columns, results.size(), sample.size(), worst_norm, worst_elem);
+    }
+}
+
+template <class F>
+bool refuses(F&& f) {
+    try {
+        f();
+    } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+void test_refusals(std::mt19937& rng) {
+    const Bank bank = make_bank(QType::GGML_REC_IQ2_XXS_Q2_0, rng);
+    const Routed r(1, rng);
+    const auto x = random_shape_x(1, rng);
+    DeviceBuffer x_dev(x.size() * 2);
+    x_dev.copy_from_host(x.data(), x.size() * 2);
+    std::vector<std::int32_t> frames(kExperts);
+    for (int e = 0; e < kExperts; ++e) { frames[e] = e; }
+    DeviceBuffer d_frames(frames.size() * 4);
+    d_frames.copy_from_host(frames.data(), frames.size() * 4);
+    DeviceBuffer workspace(ops::moe_experts_workspace_bytes(kTopK, kTopK, 1, true));
+    DeviceBuffer outputs(static_cast<std::size_t>(kTopK) * kH * 2);
+    ops::MoeExpertSource source;
+    source.format        = bank.format;
+    source.frame_base    = static_cast<const std::uint8_t*>(bank.frames->p);
+    source.frames        = static_cast<const std::int32_t*>(d_frames.p);
+    source.host_records  = bank.pinned->device;
+    source.record_stride = bank.stride;
+    const Tensor xt(x_dev.p, DType::BF16, {kH, 1});
+    Tensor out(outputs.p, DType::BF16, {kH, kTopK});
+    const auto call = [&](const ops::MoeExpertSource& s, ops::MoeA8Input input = {}) {
+        ops::moe_experts(xt, r.view, s, kTopK, kTopK, workspace.p, out, nullptr, true, input);
+    };
+    call(source); // the baseline call works
+    cuda_ok(cudaDeviceSynchronize(), "baseline");
+    cuda_ok(cudaMemset(workspace.p, 0xA5, workspace.bytes), "poison the workspace");
+    cuda_ok(cudaMemset(outputs.p, 0xA5, outputs.bytes), "poison the outputs");
+    cuda_ok(cudaDeviceSynchronize(), "poison");
+
+    ops::MoeExpertSource registers = source;
+    registers.gate_up_variant      = ops::GateUpVariant::Registers;
+    registers.precast_input        = true;
+    check(refuses([&] { call(registers); }), "the register gate/up variant is refused at [2048, 512]");
+    ops::MoeExpertSource cpu = source;
+    om::MissRequest request{};
+    std::uint16_t cpu_x[8]{};
+    cpu.cpu.request  = &request;
+    cpu.cpu.x        = cpu_x;
+    cpu.cpu.max_jobs = 1;
+    check(refuses([&] { call(cpu); }), "a CPU channel is refused at [2048, 512]");
+    DeviceBuffer planes(static_cast<std::size_t>(kH) + 4 * (kH / 32) + 256);
+    ops::MoeA8Input input;
+    input.codes  = static_cast<const std::int8_t*>(planes.p);
+    input.scales = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(planes.p) + ((kH + 255) / 256 * 256));
+    check(refuses([&] { call(source, input); }), "a caller's A8 input is refused at [2048, 512]");
+    ops::MoeExpertSource k_quant = source;
+    k_quant.format               = QType::GGML_REC_IQ2_XXS_IQ2_XXS;
+    check(refuses([&] { call(k_quant); }), "a K-quant down is refused at [2048, 512]");
+    cuda_ok(cudaDeviceSynchronize(), "after the refusals");
+    for (const auto word : download<std::uint8_t>(workspace.p, workspace.bytes)) { check(word == 0xA5, "a refused call wrote the workspace"); }
+    for (const auto word : download<std::uint8_t>(outputs.p, outputs.bytes)) { check(word == 0xA5, "a refused call wrote the outputs"); }
+    // Other hidden sizes are still refused by moe_experts.
+    const Tensor odd_x(x_dev.p, DType::BF16, {1024, 1});
+    Tensor odd_out(outputs.p, DType::BF16, {1024, kTopK});
+    check(refuses([&] { ops::moe_experts(odd_x, r.view, source, kTopK, kTopK, workspace.p, odd_out, nullptr); }),
+          "an x of an unbuilt hidden size is refused");
+    std::printf("refusals: ok\n");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--small") { g_small = true; }
+    }
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        std::printf("SKIP: no usable CUDA device\n");
+        return 77;
+    }
+    std::mt19937 rng(2048);
+    test_refusals(rng);
+    const std::vector<QType> formats =
+        g_small ? std::vector<QType>{QType::GGML_REC_IQ2_S_Q2_0, QType::GGML_REC_IQ3_S_IQ4_NL, QType::GGML_REC_Q2_0_Q2_0}
+                : kFormats;
+    for (const QType format : formats) { test_format(format, rng); }
+    std::printf("offloaded_moe at [256, 2048, 512] top-8: ok\n");
+    return 0;
+}
