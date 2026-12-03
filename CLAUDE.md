@@ -235,6 +235,23 @@ Get-Process ninfer*, nsys* -ErrorAction SilentlyContinue | Select-Object Id, Pro
 - **Stuck:** a held lock with an idle GPU and no `ninfer*` process means something is wrong. Find it
   by command line (`Get-CimInstance Win32_Process`).
 
+### VRAM spill
+
+The Windows driver lets CUDA allocations that do not fit the 24 GB card fall back to system RAM
+("CUDA - Sysmem Fallback Policy"). Nothing fails: the process keeps running, several times slower,
+and every timing it produces is wrong. On 2026-12-03 a KLD probe ran five model programs side by
+side, spilled 1.5 GB, and crawled at 176 W instead of 315 W until someone noticed in Task Manager.
+
+- Every lock hold is watched (`tools/gpu-spill-watch.ps1`, started by `tools/gpu-lock.ps1`): a
+  `GPU SPILL:` warning on stderr when a process starts spilling, repeated when the lock is
+  released. Treat it as a failed run. Discard its timings, and run fewer programs at once or a
+  smaller context or batch.
+- `pwsh tools/gpu-spill-watch.ps1 -Once` checks on demand.
+- Plan the memory before a run that holds several programs or engines in one process (KLD harnesses,
+  A/B pairs): the 27B or Inkling-2 weights leave only a few GB for everything else.
+- Spill is the card being full *and* a process holding shared GPU memory. Shared memory on a card
+  with room is pinned host memory (ninfer-serve's host KV tier, for one), not spill.
+
 ### The user's own processes
 
 The user's own `ninfer-serve`, games and desktop apps do **not** take the lock. If the GPU is busy
