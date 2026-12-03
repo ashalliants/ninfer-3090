@@ -103,7 +103,7 @@ while (Get-Process -Id $Watch -ErrorAction SilentlyContinue) {
     $line = "[{0:HH:mm:ss}] {1}" -f (Get-Date), (Format-Spill $s)
     # The flag first: the lock replays it at release, and a watch stopped between the two writes must not
     # have shown a warning it then fails to replay.
-    if ($Flag) { Add-Content -Path $Flag -Value $line }
+    if ($Flag) { Add-Content -LiteralPath $Flag -Value $line }
     [Console]::Error.WriteLine($line)
   }
   Start-Sleep -Seconds $IntervalSeconds

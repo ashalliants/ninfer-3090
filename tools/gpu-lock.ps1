@@ -58,7 +58,7 @@ function Exit-GpuLock {
 # The spill watch of one hold: a separate pwsh that polls until this process exits or the hold ends.
 function Start-GpuSpillWatch($Lock) {
   if ($env:NINFER_GPU_SPILL_WATCH -eq '0') { return }
-  if (-not (Test-Path $script:GpuSpillWatcher)) { return }
+  if (-not (Test-Path -LiteralPath $script:GpuSpillWatcher)) { return }
   $flag = Join-Path $script:GpuTemp ("ninfer-gpu-spill-{0}-{1}.log" -f $PID, [guid]::NewGuid().ToString('N').Substring(0, 8))
   # One command line, the paths quoted: Start-Process joins an argument array with spaces, so a path with a
   # space in it (a user profile's temp folder) would split.
@@ -77,10 +77,10 @@ function Stop-GpuSpillWatch($Lock) {
     $watch.Process.Kill()
     $null = $watch.Process.WaitForExit(10000)
   }
-  if (Test-Path $watch.Flag) {
-    foreach ($line in Get-Content $watch.Flag) { Write-Warning $line }
+  if (Test-Path -LiteralPath $watch.Flag) {
+    foreach ($line in Get-Content -LiteralPath $watch.Flag) { Write-Warning $line }
     Write-Warning 'GPU work in this lock hold spilled out of VRAM: its timings are not valid.'
-    Remove-Item $watch.Flag
+    Remove-Item -LiteralPath $watch.Flag
   }
 }
 

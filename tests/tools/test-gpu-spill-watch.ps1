@@ -6,8 +6,8 @@
 # Exits non-zero on the first failed assertion.
 $ErrorActionPreference = 'Stop'
 
-# Temp paths with a space, as under a user profile: the watcher's arguments must survive them.
-$root = Join-Path ([System.IO.Path]::GetTempPath()) ("ninfer spill test " + [guid]::NewGuid())
+# Temp paths with a space and wildcard brackets, as a user profile can have: the watcher must survive them.
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ("ninfer spill [test] " + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $root | Out-Null
 $savedTemp = $env:TEMP
 $env:TEMP = $root
