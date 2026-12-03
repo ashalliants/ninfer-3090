@@ -2040,6 +2040,63 @@ void test_a_shared_prefix_the_store_holds_is_not_written_again() {
 // A shared prefix the cache released is forgotten: here a worker failure clears the cache. The
 // same prompt captured again afterwards is a new checkpoint, and as the store holds its key's
 // image it is not written a second time.
+// The endpoint's room (Engine::make_endpoint_room): a Program whose finish() copies the endpoint
+// into a full Host tier reports what it needs, and the Engine evicts for it before finish(). The
+// tier here holds one cold captured prefix (request 1's system prompt); request 2, another
+// dialogue, finishes with an endpoint that needs most of the tier.
+constexpr std::uint64_t kOtherGroup = 8;
+
+fake::PreparedPrompt other_dialogue_request(std::uint64_t id) {
+    fake::PreparedPrompt prompt{2048, id};
+    prompt.shared_group   = kOtherGroup;
+    prompt.shared_tokens  = kSystemTokens;
+    prompt.capture_shared = true; // publishes a continuation, so the request has an owner
+    return prompt;
+}
+
+void fill_host_with_a_cold_prefix(Rig& rig, std::size_t prefix_bytes, std::size_t capacity) {
+    rig.program().set_host_capacity(capacity);
+    rig.program().set_capture_host_bytes(prefix_bytes);
+    capture_system_prompt(rig, 1, 1);
+    rig.program().set_capture_host_bytes(0);
+    require(rig.program().host_occupied() == prefix_bytes, "fixture: the prefix did not take its Host");
+}
+
+void test_endpoint_room_evicts_a_cold_checkpoint_before_finish() {
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    fill_host_with_a_cold_prefix(rig, 64, 64);
+    rig.program().set_endpoint_host_bytes(48);
+    auto result = rig.run_prompt(other_dialogue_request(2), 4);
+    require(finished(result), "the endpoint request did not finish\n" + rig.dump());
+    require(rig.program().host_free_at_finish() >= 48 && rig.program().host_occupied() == 0,
+            "finish() ran without the endpoint's room: " +
+                std::to_string(rig.program().host_free_at_finish()) + " bytes free\n" + rig.dump());
+}
+
+void test_endpoint_room_refused_keeps_the_cache() {
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    fill_host_with_a_cold_prefix(rig, 64, 64);
+    // More than the whole tier: evicting cached history can never make this room.
+    rig.program().set_endpoint_host_bytes(128);
+    auto result = rig.run_prompt(other_dialogue_request(2), 4);
+    require(finished(result), "a refused endpoint failed its request\n" + rig.dump());
+    require(rig.program().host_occupied() == 64,
+            "an endpoint that can never fit evicted cached history\n" + rig.dump());
+}
+
+void test_endpoint_room_frees_redundant_mirrors_first() {
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    fill_host_with_a_cold_prefix(rig, 32, 64);
+    rig.program().set_redundant_host_bytes(32); // pages only a mirror still holds
+    rig.program().set_endpoint_host_bytes(32);
+    auto result = rig.run_prompt(other_dialogue_request(2), 4);
+    require(finished(result), "the endpoint request did not finish\n" + rig.dump());
+    require(rig.program().redundant_releases() >= 1 && rig.program().redundant_protected_lane() == 0,
+            "the endpoint's room did not release redundant mirrors with its own lane protected");
+    require(rig.program().host_free_at_finish() >= 32 && rig.program().host_occupied() == 32,
+            "the endpoint evicted a checkpoint when redundant mirror pages made its room\n" + rig.dump());
+}
+
 void test_a_released_shared_prefix_is_forgotten() {
     StoreDirectory directory;
     ContextStore store(shared_store_options(directory.path()));
@@ -3101,6 +3158,10 @@ int main() {
     run("a shared prefix the store holds is not written again",
         test_a_shared_prefix_the_store_holds_is_not_written_again);
     run("a released shared prefix is forgotten", test_a_released_shared_prefix_is_forgotten);
+    run("endpoint room evicts a cold checkpoint before finish",
+        test_endpoint_room_evicts_a_cold_checkpoint_before_finish);
+    run("endpoint room refused keeps the cache", test_endpoint_room_refused_keeps_the_cache);
+    run("endpoint room frees redundant mirrors first", test_endpoint_room_frees_redundant_mirrors_first);
     run("a refused shared write backs off", test_a_refused_shared_write_backs_off);
     run("a failed shared export backs off", test_a_failed_shared_export_backs_off);
     run("LossyTriggersOnlyWhenCold", test_lossy_triggers_only_when_cold);

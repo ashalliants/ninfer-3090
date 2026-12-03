@@ -2694,6 +2694,9 @@ public:
                 return cache_->references(slab) <= mirrored[slab];
             });
             if (first == mirror.end()) { continue; }
+            // Each dropped reference leaves the count, so a later lane sharing a page a checkpoint
+            // still holds sees that holder (references then still exceed the mirrors listing it).
+            for (auto it = first; it != mirror.end(); ++it) { --mirrored[*it]; }
             cache_->release(std::span<const std::uint32_t>(&*first, static_cast<std::size_t>(mirror.end() - first)));
             mirror.erase(first, mirror.end());
         }

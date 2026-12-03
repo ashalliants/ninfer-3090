@@ -735,8 +735,12 @@ public:
     [[nodiscard]] bool revoke_snapshot(ResumeState&) noexcept { return false; }
     [[nodiscard]] std::size_t pause_state_image_unplaced(SequenceHandle) const { return 0; }
     [[nodiscard]] ContextResourceUsage snapshot_resources(const ResumeState&) const { return {}; }
-    [[nodiscard]] std::size_t host_bytes_released(std::span<const CheckpointHandle>) const {
-        return 0;
+    [[nodiscard]] std::size_t host_bytes_released(std::span<const CheckpointHandle> handles) const {
+        std::size_t bytes = 0;
+        for (const auto handle : handles) {
+            if (const auto* shared = shared_prefix(handle)) { bytes += shared->host_bytes; }
+        }
+        return bytes;
     }
     [[nodiscard]] std::optional<std::size_t> pause_host_bytes(SequenceHandle) const {
         return std::size_t{1} << 20;
@@ -748,8 +752,41 @@ public:
     }
     void set_snapshot_fits(bool fits) noexcept { snapshot_fits_.store(fits, std::memory_order_release); }
     [[nodiscard]] std::size_t release_redundant_host(std::span<const CheckpointHandle>,
-                                                     std::optional<SequenceHandle> = std::nullopt) {
-        return 0;
+                                                     std::optional<SequenceHandle> pending_backup = std::nullopt) {
+        redundant_releases_.fetch_add(1, std::memory_order_acq_rel);
+        if (pending_backup) { redundant_protected_lane_.store(pending_backup->lane, std::memory_order_release); }
+        return redundant_host_bytes_.exchange(0, std::memory_order_acq_rel);
+    }
+
+    // ---- the Host tier, for a test of the endpoint's room (default: unlimited, nothing held) ----
+    // Host bytes each later captured shared prefix holds; the tier's capacity; bytes held by
+    // lane mirrors no checkpoint holds (release_redundant_host frees them); and the Host bytes
+    // endpoint_need reports for a finishable lane (0: no endpoint, as a Program without one).
+    void set_capture_host_bytes(std::size_t bytes) noexcept { capture_host_bytes_.store(bytes, std::memory_order_release); }
+    void set_host_capacity(std::size_t bytes) noexcept { host_capacity_.store(bytes, std::memory_order_release); }
+    void set_redundant_host_bytes(std::size_t bytes) noexcept { redundant_host_bytes_.store(bytes, std::memory_order_release); }
+    void set_endpoint_host_bytes(std::size_t bytes) noexcept { endpoint_host_bytes_.store(bytes, std::memory_order_release); }
+    // Free Host bytes when finish() ran, of the last finish (the room the endpoint had).
+    [[nodiscard]] std::size_t host_free_at_finish() const noexcept { return host_free_at_finish_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint32_t redundant_releases() const noexcept { return redundant_releases_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint32_t redundant_protected_lane() const noexcept { return redundant_protected_lane_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::size_t host_occupied() const noexcept {
+        std::size_t bytes = redundant_host_bytes_.load(std::memory_order_acquire);
+        for (const auto& shared : shared_) {
+            if (!shared.released) { bytes += shared.host_bytes; }
+        }
+        return bytes;
+    }
+    struct EndpointNeed {
+        std::uint32_t frontier = 0;
+        std::size_t host_bytes = 0;
+    };
+    // The real Program's contract: a finishable lane's endpoint and the Host bytes it still needs.
+    [[nodiscard]] std::optional<EndpointNeed> endpoint_need(SequenceHandle sequence) const {
+        const auto bytes = endpoint_host_bytes_.load(std::memory_order_acquire);
+        if (bytes == 0 || !valid(sequence)) { return std::nullopt; }
+        const Lane& lane = lanes_[sequence.lane];
+        return EndpointNeed{.frontier = lane.cursor, .host_bytes = bytes};
     }
 
     struct Demotion {
@@ -785,10 +822,20 @@ public:
         }
         return {.demotions = {Demotion{.released = {.main_kv_pages = 1}}}};
     }
-    [[nodiscard]] std::vector<Release> plan_releases(std::span<const CheckpointHandle>,
-                                                     std::span<const CheckpointHandle>,
-                                                     ContextResourceUsage) const {
-        return {};
+    // As Flash-Next's: one release per allowed checkpoint that holds Host bytes (only captured
+    // shared prefixes do, after set_capture_host_bytes), under a Host shortage.
+    [[nodiscard]] std::vector<Release> plan_releases(std::span<const CheckpointHandle> allowed,
+                                                     std::span<const CheckpointHandle> excluded,
+                                                     ContextResourceUsage shortage) const {
+        std::vector<Release> out;
+        if (!shortage.host_bytes) { return out; }
+        for (const auto handle : allowed) {
+            if (std::find(excluded.begin(), excluded.end(), handle) != excluded.end()) { continue; }
+            const auto* shared = shared_prefix(handle);
+            if (shared == nullptr || !shared->captured || shared->host_bytes == 0) { continue; }
+            out.push_back({.sources = {handle}, .released = {.host_bytes = shared->host_bytes}});
+        }
+        return out;
     }
     [[nodiscard]] bool start_demote(const Demotion&) {
         auto steps = reclaim_steps_.load(std::memory_order_acquire);
@@ -835,7 +882,8 @@ public:
         usage.capacity = {.state_slots      = 64,
                           .main_kv_pages    = 1U << 20,
                           .backend_kv_pages = 0,
-                          .host_bytes       = std::size_t{1} << 40};
+                          .host_bytes       = host_capacity_.load(std::memory_order_acquire)};
+        usage.occupied.host_bytes = host_occupied();
         for (const auto& lane : lanes_) {
             if (lane.bound) { ++usage.occupied.state_slots; }
             // A scout's KV pages are the lane's own until the scout ends (one per token here).
@@ -1001,9 +1049,10 @@ public:
             Lane& lane           = lanes_[tx.lane];
             lane.capture_pending = false;
             const CheckpointHandle handle{kSharedBase + static_cast<std::uint32_t>(shared_.size()), 1};
-            shared_.push_back({.group    = lane.base_plan.shared_group(),
-                               .frontier = lane.cursor,
-                               .captured = true});
+            shared_.push_back({.group      = lane.base_plan.shared_group(),
+                               .frontier   = lane.cursor,
+                               .captured   = true,
+                               .host_bytes = capture_host_bytes_.load(std::memory_order_acquire)});
             progress.captured_checkpoints.push_back(handle);
             record({Event::Kind::Capture, tx.lane, lane.plan, 0, 0, lane.cursor, false});
         }
@@ -1229,6 +1278,11 @@ public:
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept {
         if (!valid(sequence)) { return {}; }
         record({Event::Kind::Finish, sequence.lane, lanes_[sequence.lane].plan, 0, 0, 0, false});
+        {
+            const auto usage = physical_usage();
+            host_free_at_finish_.store(usage.capacity.host_bytes - usage.occupied.host_bytes,
+                                       std::memory_order_release);
+        }
         lanes_[sequence.lane] = Lane{};
         FinishResult result;
         result.status = ConsumeStatus::Consumed;
@@ -1382,6 +1436,7 @@ private:
         std::uint32_t frontier = 0;
         bool captured          = false; // by a request (or imported), not installed
         bool released          = false; // release_checkpoint: the handle is no longer valid
+        std::size_t host_bytes = 0;     // what it holds of the Host tier (set_capture_host_bytes)
     };
     static constexpr std::uint32_t kRestoredBase = 2'000'000;
     struct RestoredPoint {
@@ -1541,6 +1596,13 @@ private:
     std::set<std::uint32_t> snapshots_;
     // A deque, like restored_: a capture or an import adds a point while others are being read.
     std::deque<SharedPrefix> shared_;
+    std::atomic<std::size_t> capture_host_bytes_{0};
+    std::atomic<std::size_t> host_capacity_{std::size_t{1} << 40};
+    std::atomic<std::size_t> redundant_host_bytes_{0};
+    std::atomic<std::size_t> endpoint_host_bytes_{0};
+    std::atomic<std::size_t> host_free_at_finish_{0};
+    std::atomic<std::uint32_t> redundant_releases_{0};
+    std::atomic<std::uint32_t> redundant_protected_lane_{UINT32_MAX};
     // A deque: a restore adds a point while the worker may be reading the others.
     std::deque<RestoredPoint> restored_;
     mutable std::atomic<std::size_t> exports_{0};

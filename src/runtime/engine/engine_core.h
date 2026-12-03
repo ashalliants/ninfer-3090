@@ -1881,8 +1881,15 @@ private:
             if (!request->continuation_owner || !request->base_plan) { return; }
             const auto need = program.endpoint_need(*request->sequence);
             if (!need || need->host_bytes == 0) { return; }
-            const auto usage = program.physical_usage();
-            if (need->host_bytes <= usage.capacity.host_bytes - usage.occupied.host_bytes) { return; }
+            const auto free = [&] {
+                const auto usage = program.physical_usage();
+                return usage.capacity.host_bytes - usage.occupied.host_bytes;
+            };
+            if (need->host_bytes <= free()) { return; }
+            // Pages only other lanes' mirrors still hold go before any checkpoint, as for a prompt
+            // capture; this lane's mirror is what keeps its endpoint small, so it stays.
+            (void)program.release_redundant_host({}, request->sequence);
+            if (need->host_bytes <= free()) { return; }
             const auto admission = resources_.capture_admission(program, request->continuation_owner,
                                                                 *request->base_plan, need->frontier);
             auto decision = resources_.begin_reclaim(program, admission);
