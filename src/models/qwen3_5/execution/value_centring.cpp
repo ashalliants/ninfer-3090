@@ -151,6 +151,9 @@ void write_value_means(const std::filesystem::path& path, const ValueMeans& mean
             throw std::runtime_error("cannot write KV value means to " + temporary.string());
         }
     }
+    // std::filesystem::rename replaces an existing file (POSIX rename; MoveFileExW with
+    // MOVEFILE_REPLACE_EXISTING in MSVC's library), so the capture's rewrite after every window replaces the
+    // last one whole. test_value_centring writes over an existing file to keep that true.
     std::error_code error;
     std::filesystem::rename(temporary, path, error);
     if (error) {

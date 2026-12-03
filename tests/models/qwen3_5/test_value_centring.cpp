@@ -85,6 +85,16 @@ int file_round_trip(const TempDir& dir) {
                       "the means file did not round-trip");
     failures += check(read.source == path.string(), "the means source is not the path");
     failures += check(read.digest() == written.digest(), "equal means gave different digests");
+    // The capture rewrites its file after every window: a write over an existing file replaces it whole.
+    auto second      = written;
+    second.tokens    = 99;
+    second.values[0] = 42.0F;
+    execution::write_value_means(path, second);
+    const auto replaced = execution::read_value_means(path);
+    failures += check(replaced.tokens == 99 && replaced.values == second.values,
+                      "a second write did not replace the existing means file");
+    failures += check(!fs::exists(dir.path / "sample.kvmeans.tmp"),
+                      "a temporary file remained after a replace");
     auto moved = written;
     moved.values[3] += 1.0F;
     failures += check(moved.digest() != written.digest(), "different means shared a digest");

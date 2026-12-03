@@ -243,6 +243,12 @@ Options parse_options(int argc, char** argv) {
                                             .chunks        = out.chunks.has_value(),
                                             .decode_window = out.decode_window.has_value(),
                                             .kld_write     = out.kld_write.has_value()});
+    // The capture is written by the prefill scoring pass; the KLD modes score in the decode phase and a decode
+    // window replays columns, so neither would ever write it.
+    if (out.write_kv_value_means && (out.kld_base || out.kld_write || out.decode_window)) {
+        usage_error("--write-kv-value-means runs a plain corpus or text pass: drop --kld-base, --kld-write and "
+                    "--decode-window");
+    }
     if (!out.kld_base && !out.kld_write &&
         (out.context < 2 || out.stride == 0 || out.stride >= out.context)) {
         usage_error("context/stride must satisfy context>=2 and 1<=stride<context");
