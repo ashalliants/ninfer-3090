@@ -428,6 +428,19 @@ public:
                                               tensor(w.selector->predecessor_codebook),
                                               tensor(w.selector->successor_codebook)};
         }
+        if (w.dspine) {
+            DSpineParameters bridge;
+            for (const auto& id : w.dspine->read) { bridge.read.push_back(tensor(id)); }
+            for (const auto& id : w.dspine->write) { bridge.write.push_back(tensor(id)); }
+            bridge.gate             = tensor(w.dspine->gate);
+            bridge.predecessor_gate = tensor(w.dspine->predecessor_gate);
+            bridge.prev             = tensor(w.dspine->prev);
+            bridge.gate_bias        = tensor(w.dspine->gate_bias);
+            bridge.codebook         = tensor(w.dspine->codebook);
+            bridge.tg               = tensor(w.dspine->tg);
+            bridge.tsv              = tensor(w.dspine->tsv);
+            out.dspine              = std::move(bridge);
+        }
         return out;
     }
 

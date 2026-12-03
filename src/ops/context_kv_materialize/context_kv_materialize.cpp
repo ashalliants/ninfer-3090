@@ -19,8 +19,13 @@ constexpr std::int32_t kHidden     = 5120;
 constexpr std::int32_t kKVSize     = 1024;
 constexpr std::int32_t kHeadDim    = 128;
 constexpr std::int32_t kKVHeads    = 8;
+// The widest single-request prefill call. The cyclic cache may be larger (DSpine's is 8192): a
+// longer prompt is materialised in calls of at most this many columns.
 constexpr std::int32_t kCapacity   = 2048;
 constexpr std::int32_t kBlockWidth = 16;
+
+// Ring capacities the kernels address with `position & (capacity - 1)`.
+bool registered_ring_capacity(std::uint32_t capacity) { return capacity == 2048 || capacity == 8192; }
 constexpr const char* kOp          = "context_kv_materialize";
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
@@ -90,10 +95,11 @@ std::size_t key_scratch_capacity(std::int32_t columns) {
 
 void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded,
                     std::int32_t lane_capacity) {
-    if (cache.capacity != kCapacity ||
+    if (!registered_ring_capacity(cache.capacity) ||
         cache.padded_capacity != static_cast<std::uint32_t>(padded) ||
         cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim ||
-        cache.lane_capacity != lane_capacity || padded < kCapacity || lane_capacity <= 0) {
+        cache.lane_capacity != lane_capacity || padded < static_cast<std::int32_t>(cache.capacity) ||
+        lane_capacity <= 0) {
         throw std::invalid_argument("context_kv_materialize: invalid cyclic cache geometry");
     }
     // Both plane dtypes come from d256_kv_cache_profile rather than being named here. This Op

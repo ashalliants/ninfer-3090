@@ -213,6 +213,16 @@ ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
   LIBRARIES ninfer_ops)
 
+# Tencent DSpine code bridge: skinny GEMM, row kernels and the serial proposal walk (CPU oracle).
+ninfer_add_op_test(ninfer_dspine_bridge_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine_bridge.cpp"
+  LIBRARIES ninfer_ops)
+
+# Causal query block and the 8192 window of the sliding-window attention (DSpine's block).
+ninfer_add_op_test(ninfer_sliding_window_causal_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_causal.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_softmax_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
