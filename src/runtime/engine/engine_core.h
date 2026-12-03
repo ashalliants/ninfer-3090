@@ -1879,7 +1879,7 @@ private:
         auto& program = *instance_.program;
         if constexpr (requires { program.endpoint_need(*request->sequence); }) {
             if (!request->continuation_owner || !request->base_plan) { return; }
-            const auto need = program.endpoint_need(*request->sequence);
+            auto need = program.endpoint_need(*request->sequence);
             if (!need || need->host_bytes == 0) { return; }
             const auto free = [&] {
                 const auto usage = program.physical_usage();
@@ -1890,6 +1890,12 @@ private:
             // capture; this lane's mirror is what keeps its endpoint small, so it stays.
             (void)program.release_redundant_host({}, request->sequence);
             if (need->host_bytes <= free()) { return; }
+            // Then capture reservations, written nowhere yet, as the Engine's reclaim gives them up
+            // first. That releases this lane's endpoint reservation too, so the need is asked again.
+            if (program.reclaim_capture_reservation({.host_bytes = need->host_bytes - free()})) {
+                need = program.endpoint_need(*request->sequence);
+                if (!need || need->host_bytes == 0 || need->host_bytes <= free()) { return; }
+            }
             const auto admission = resources_.capture_admission(program, request->continuation_owner,
                                                                 *request->base_plan, need->frontier);
             auto decision = resources_.begin_reclaim(program, admission);

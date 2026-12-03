@@ -2037,9 +2037,6 @@ void test_a_shared_prefix_the_store_holds_is_not_written_again() {
                 " offered, " + std::to_string(rig.program().exports()) + " exports");
 }
 
-// A shared prefix the cache released is forgotten: here a worker failure clears the cache. The
-// same prompt captured again afterwards is a new checkpoint, and as the store holds its key's
-// image it is not written a second time.
 // The endpoint's room (Engine::make_endpoint_room): a Program whose finish() copies the endpoint
 // into a full Host tier reports what it needs, and the Engine evicts for it before finish(). The
 // tier here holds one cold captured prefix (request 1's system prompt); request 2, another
@@ -2097,6 +2094,28 @@ void test_endpoint_room_frees_redundant_mirrors_first() {
             "the endpoint evicted a checkpoint when redundant mirror pages made its room\n" + rig.dump());
 }
 
+// Capture reservations go before any checkpoint, and as giving them up also gives up the part of
+// the endpoint already reserved, the endpoint's need is asked again. Here the tier (48) holds a
+// cold prefix (16), another lane's capture reservation (16) and 16 reserved for this endpoint,
+// which needs 24 more. Freeing the reservations leaves 32 free, enough for the stale 24 but not
+// for the 40 the endpoint now needs, so the prefix must go too.
+void test_endpoint_room_reclaims_capture_reservations_and_asks_again() {
+    Rig rig({.chunk = kSystemChunk, .lanes = 1, .context_cache = true});
+    fill_host_with_a_cold_prefix(rig, 16, 48);
+    rig.program().set_host_reservations(16, 16);
+    rig.program().set_endpoint_host_bytes(24);
+    auto result = rig.run_prompt(other_dialogue_request(2), 4);
+    require(finished(result), "the endpoint request did not finish\n" + rig.dump());
+    require(rig.program().host_reservations_reclaimed() == 1,
+            "the endpoint's room did not give up the capture reservations\n" + rig.dump());
+    require(rig.program().host_free_at_finish() >= 40 && rig.program().host_occupied() == 0,
+            "finish() ran without the endpoint's whole room: " +
+                std::to_string(rig.program().host_free_at_finish()) + " bytes free\n" + rig.dump());
+}
+
+// A shared prefix the cache released is forgotten: here a worker failure clears the cache. The
+// same prompt captured again afterwards is a new checkpoint, and as the store holds its key's
+// image it is not written a second time.
 void test_a_released_shared_prefix_is_forgotten() {
     StoreDirectory directory;
     ContextStore store(shared_store_options(directory.path()));
@@ -3162,6 +3181,8 @@ int main() {
         test_endpoint_room_evicts_a_cold_checkpoint_before_finish);
     run("endpoint room refused keeps the cache", test_endpoint_room_refused_keeps_the_cache);
     run("endpoint room frees redundant mirrors first", test_endpoint_room_frees_redundant_mirrors_first);
+    run("endpoint room reclaims capture reservations and asks again",
+        test_endpoint_room_reclaims_capture_reservations_and_asks_again);
     run("a refused shared write backs off", test_a_refused_shared_write_backs_off);
     run("a failed shared export backs off", test_a_failed_shared_export_backs_off);
     run("LossyTriggersOnlyWhenCold", test_lossy_triggers_only_when_cold);

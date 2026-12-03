@@ -766,12 +766,25 @@ public:
     void set_host_capacity(std::size_t bytes) noexcept { host_capacity_.store(bytes, std::memory_order_release); }
     void set_redundant_host_bytes(std::size_t bytes) noexcept { redundant_host_bytes_.store(bytes, std::memory_order_release); }
     void set_endpoint_host_bytes(std::size_t bytes) noexcept { endpoint_host_bytes_.store(bytes, std::memory_order_release); }
+    // Capture reservations on the Host, as Flash-Next's: `others` held by other lanes' capture
+    // reservations, and `endpoint` already reserved for the finishing lane's endpoint (endpoint_need
+    // does not count it). reclaim_capture_reservation gives up both, so the endpoint then needs
+    // its reserved part again.
+    void set_host_reservations(std::size_t others, std::size_t endpoint) noexcept {
+        reserved_host_bytes_.store(others, std::memory_order_release);
+        endpoint_reserved_bytes_.store(endpoint, std::memory_order_release);
+    }
+    [[nodiscard]] std::uint32_t host_reservations_reclaimed() const noexcept {
+        return host_reservations_reclaimed_.load(std::memory_order_acquire);
+    }
     // Free Host bytes when finish() ran, of the last finish (the room the endpoint had).
     [[nodiscard]] std::size_t host_free_at_finish() const noexcept { return host_free_at_finish_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint32_t redundant_releases() const noexcept { return redundant_releases_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint32_t redundant_protected_lane() const noexcept { return redundant_protected_lane_.load(std::memory_order_acquire); }
     [[nodiscard]] std::size_t host_occupied() const noexcept {
-        std::size_t bytes = redundant_host_bytes_.load(std::memory_order_acquire);
+        std::size_t bytes = redundant_host_bytes_.load(std::memory_order_acquire) +
+                            reserved_host_bytes_.load(std::memory_order_acquire) +
+                            endpoint_reserved_bytes_.load(std::memory_order_acquire);
         for (const auto& shared : shared_) {
             if (!shared.released) { bytes += shared.host_bytes; }
         }
@@ -786,7 +799,7 @@ public:
         const auto bytes = endpoint_host_bytes_.load(std::memory_order_acquire);
         if (bytes == 0 || !valid(sequence)) { return std::nullopt; }
         const Lane& lane = lanes_[sequence.lane];
-        return EndpointNeed{.frontier = lane.cursor, .host_bytes = bytes};
+        return EndpointNeed{.frontier = lane.cursor, .host_bytes = bytes + endpoint_released_bytes_};
     }
 
     struct Demotion {
@@ -858,6 +871,15 @@ public:
     }
     void release_units(std::span<const SequenceHandle>) noexcept {}
     [[nodiscard]] bool reclaim_capture_reservation(ContextResourceUsage shortage) {
+        if (shortage.host_bytes) {
+            const auto others   = reserved_host_bytes_.exchange(0, std::memory_order_acq_rel);
+            const auto endpoint = endpoint_reserved_bytes_.exchange(0, std::memory_order_acq_rel);
+            if (others != 0 || endpoint != 0) {
+                endpoint_released_bytes_ += endpoint;
+                host_reservations_reclaimed_.fetch_add(1, std::memory_order_acq_rel);
+                return true;
+            }
+        }
         if (!shortage.state_slots) { return false; }
         for (Lane& lane : lanes_) {
             if (lane.capture_reserved) {
@@ -1600,6 +1622,10 @@ private:
     std::atomic<std::size_t> host_capacity_{std::size_t{1} << 40};
     std::atomic<std::size_t> redundant_host_bytes_{0};
     std::atomic<std::size_t> endpoint_host_bytes_{0};
+    std::atomic<std::size_t> reserved_host_bytes_{0};
+    std::atomic<std::size_t> endpoint_reserved_bytes_{0};
+    std::size_t endpoint_released_bytes_ = 0; // the worker's: reclaim and endpoint_need run there
+    std::atomic<std::uint32_t> host_reservations_reclaimed_{0};
     std::atomic<std::size_t> host_free_at_finish_{0};
     std::atomic<std::uint32_t> redundant_releases_{0};
     std::atomic<std::uint32_t> redundant_protected_lane_{UINT32_MAX};
