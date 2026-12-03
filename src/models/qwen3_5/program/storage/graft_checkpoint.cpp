@@ -19,6 +19,7 @@
 
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/steering.h"
+#include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "ninfer/ops/kv_cache_append.h"
@@ -354,6 +355,11 @@ CheckpointHandle ProgramImpl::install_external_checkpoint(const PromptGraft& gra
                                                cudaMemcpyHostToDevice, device.stream));
                     CUDA_CHECK(cudaMemcpyAsync(v.data, tensors.v_data() + offset, count * row,
                                                cudaMemcpyHostToDevice, device.stream));
+                    // The graft's values are raw: a centred layer stores them as attention would.
+                    const execution::ValueCentring* centring = parameters.value_centring.get();
+                    if (centring != nullptr && centring->centres(layer)) {
+                        execution::centre_values(*centring, layer, v, device.stream);
+                    }
                     ops::kv_cache_append(k, v, position, view.layer_view(layer), device.stream);
                 }
                 // The staging rows and positions are reused by the next chunk.

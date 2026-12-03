@@ -20,6 +20,9 @@ namespace ninfer::models::qwen3_5::execution {
 
 struct LoraParameters; // execution/lora.h
 struct SteeringParameters; // execution/steering.h
+struct ValueCentring;      // execution/value_centring.h
+class ValueMeanCapture;    // execution/value_centring.h
+struct ValueCentringRequest; // execution/value_centring.h
 
 using LinearParameters = ops::SingleProjectionWeight;
 
@@ -177,8 +180,10 @@ public:
     // With the LoRA adapters `loras` loaded (load_lora_parameters) and the control vectors
     // `control_vectors` (--graft NAME=PATH whose file is GGUF) read, checked against the model
     // and uploaded; either may be empty.
+    // `value_centring` resolves KV value centring (setup_value_centring).
     Parameters(const Model& source, const std::vector<LoraSource>& loras,
-               const std::vector<GraftSource>& control_vectors);
+               const std::vector<GraftSource>& control_vectors,
+               const ValueCentringRequest& value_centring);
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
     Parameters(Parameters&&)                 = delete;
@@ -194,6 +199,11 @@ public:
     std::shared_ptr<const LoraParameters> lora;
     // The loaded control vectors, or null: a pass then launches no steering at all.
     std::shared_ptr<const SteeringParameters> steering;
+    // KV value centring (EngineOptions::kv_value_means), or null: attention then stores the values
+    // as they are. Set by the model instance before the Program exists.
+    std::shared_ptr<const ValueCentring> value_centring;
+    // EngineOptions::kv_value_means_capture, or null.
+    std::shared_ptr<ValueMeanCapture> value_mean_capture;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

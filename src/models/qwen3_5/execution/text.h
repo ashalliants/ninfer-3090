@@ -326,6 +326,8 @@ private:
     // columns (this card's bindings) to its own cache. `a` is the core's output [head_dim,
     // q_heads, T], which attention_output gates, projects and adds to the residual `x`.
     void attention_core(int index, Tensor query, Tensor key, Tensor value, Tensor a);
+    // attention_core's causal attention over the cache, without value centring.
+    void attention_core_cached(int index, Tensor query, Tensor key, Tensor value, Tensor a, int T);
     void attention_output(const BlockParameters& weights, Tensor gate, Tensor a, Tensor& x,
                           Phase phase);
     // A prefill or decode gdn_mix in the same three stages: gdn_columns runs the input norm, the

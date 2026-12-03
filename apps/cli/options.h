@@ -38,6 +38,7 @@ struct Options {
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     std::vector<KvCacheStorage> kv_layers; // a per-layer mix (--kv-dtype rk4v4x8,int8x8)
+    std::string kv_value_means = "auto";   // --kv-value-means auto|off|FILE
     DenseQ8 dense_q8        = DenseQ8::Off; // --dense-q8 head|all (Inkling-2)
     ExpertsMxfp8 experts_mxfp8 = ExpertsMxfp8::Auto; // --mxfp8-experts auto|on|off (Inkling-2)
     bool split_attention    = true;         // --no-split-attention: false (Inkling-2)

@@ -343,6 +343,7 @@ int ninfer_cli_main(int argc, char** argv) {
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_layers                = cli.kv_layers;
+        engine_options.kv_value_means           = cli.kv_value_means;
         engine_options.dense_q8                 = cli.dense_q8;
         engine_options.experts_mxfp8            = cli.experts_mxfp8;
         engine_options.split_attention          = cli.split_attention;

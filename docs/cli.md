@@ -451,15 +451,24 @@ storage.
 - `bf16` is the executable default.
 - `int8` is the quality reference: use it when quality matters more than context.
 - `rk8v4` is the best all-round choice: rotated INT8 keys with a packed signed int4 value plane,
-  about 23% smaller than INT8 for about 0.082% perplexity, and the flattest decode curve of any
+  about 23% smaller than INT8 for about 0.08% perplexity (with value centring), and the flattest decode curve of any
   format measured.
 - `rk4v4` keeps `rk8v4`'s values and stores keys as 4-bit Lloyd-Max indices: 31% smaller than
-  `rk8v4`, within 3% of `nvfp4`'s size, better perplexity than `nvfp4` (+0.21% against INT8) and
+  `rk8v4`, within 3% of `nvfp4`'s size, better perplexity than `nvfp4` (+0.13% against INT8 with value centring, +0.21% without) and
   `rk8v4`'s decode speed, so it is the choice when context is the limit. The launchers use it.
 - `nvfp4` buys the most context, 45% smaller than INT8, at about 13% of decode speed at a 32K
   cache depth.
 - `fp8` and `k8v4` are each beaten by `rk8v4` on size, speed and quality together, so neither has a
   niche.
+
+`--kv-value-means auto|off|FILE` (default `auto`) centres the values of an `rk8v4` or `rk4v4` cache:
+it stores each value minus a mean calibrated for the model and adds the mean back to the attention
+output. The result is exact apart from rounding, and the 4-bit value plane rounds less. On
+Qwen3.8-27B it takes `rk4v4` from +0.207% to +0.134% perplexity against INT8, and `rk8v4` from
++0.148% to +0.076%, at the same size. `auto` uses the means shipped for Qwen3.8-27B and
+Qwen3.6-35B-A3B and does nothing for other models, other formats or several GPUs. `off` stores
+values as they are; a path loads a means file written by `ninfer-perplexity --write-kv-value-means`.
+See [KV value centring](maintainer/kv-value-centring.md).
 
 ### Capacity
 

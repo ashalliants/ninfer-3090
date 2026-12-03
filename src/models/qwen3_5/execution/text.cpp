@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/steering.h"
+#include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/numeric_tripwire.h"
 #include "models/qwen3_5/execution/numeric_tripwire_report.h"
@@ -947,6 +948,22 @@ void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
     }
+    const auto layer = static_cast<std::uint32_t>(fidx);
+    if (parameters_.value_mean_capture != nullptr) {
+        parameters_.value_mean_capture->add(layer, v, ctx_.stream);
+    }
+    // KV value centring (execution/value_centring.h): the cache stores v - mu, and the output gets
+    // mu back. Every attention route reads the new tokens' values from what it stored, so the
+    // output is the attention of the stored values, plus mu.
+    const ValueCentring* centring = parameters_.value_centring.get();
+    const bool centred            = centring != nullptr && centring->centres(layer);
+    if (centred) { centre_values(*centring, layer, v, ctx_.stream); }
+    attention_core_cached(fidx, qn, kn, v, a, T);
+    if (centred) { restore_output(*centring, layer, a, ctx_.stream); }
+}
+
+void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                        int T) {
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
     const Tensor& kv_table_rows =

@@ -62,6 +62,9 @@ struct Options {
 #endif
     // A per-layer INT8-family mix (--kv-dtype rk4v4x8,int8x8); empty: every layer stores kv.
     std::vector<ninfer::KvCacheStorage> kv_layers;
+    // --kv-value-means auto|off|FILE and --write-kv-value-means FILE (EngineOptions).
+    std::string kv_value_means = "auto";
+    std::optional<std::filesystem::path> write_kv_value_means;
     bool quick                          = false;
     bool lm_head_q4                     = false;
     bool lm_head_q6                     = false;
@@ -84,6 +87,11 @@ std::string usage_text() {
            "       [--kld-write <out.kld>]\n"
            "       [--context N] [--stride N] [--device N]\n"
            "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer runs, e.g. rk4v4x8,int8x8>]\n"
+           "       [--kv-value-means auto|off|FILE] [--write-kv-value-means FILE]\n"
+           "       (--kv-value-means centres rk8v4/rk4v4 values with the model's bundled means\n"
+           "        (auto, the default), none (off) or a means file; --write-kv-value-means\n"
+           "        averages every attention layer's values over the scored windows, uncentred,\n"
+           "        and writes that means file: the calibration step)\n"
            "       [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] [--gdn-state-fp16]\n"
            "       [--mlp-a8-decode] [--verify-a8 | --no-verify-a8] [--no-prefill-a8]\n"
@@ -185,6 +193,13 @@ Options parse_options(int argc, char** argv) {
             } else {
                 usage_error("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, nvfp4, or k8v4");
             }
+        } else if (option == "--kv-value-means") {
+            out.kv_value_means = std::string(value("--kv-value-means"));
+            if (out.kv_value_means.empty()) {
+                usage_error("--kv-value-means needs auto, off or a means file");
+            }
+        } else if (option == "--write-kv-value-means") {
+            out.write_kv_value_means = std::filesystem::path(value("--write-kv-value-means"));
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (option == "--lm-head-q4") {
@@ -228,6 +243,12 @@ Options parse_options(int argc, char** argv) {
                                             .chunks        = out.chunks.has_value(),
                                             .decode_window = out.decode_window.has_value(),
                                             .kld_write     = out.kld_write.has_value()});
+    // The capture is written by the prefill scoring pass; the KLD modes score in the decode phase and a decode
+    // window replays columns, so neither would ever write it.
+    if (out.write_kv_value_means && (out.kld_base || out.kld_write || out.decode_window)) {
+        usage_error("--write-kv-value-means runs a plain corpus or text pass: drop --kld-base, --kld-write and "
+                    "--decode-window");
+    }
     if (!out.kld_base && !out.kld_write &&
         (out.context < 2 || out.stride == 0 || out.stride >= out.context)) {
         usage_error("context/stride must satisfy context>=2 and 1<=stride<context");
@@ -334,6 +355,10 @@ ninfer::EngineOptions scoring_engine_options(const Options& options,
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_layers        = options.kv_layers;
+    engine_options.kv_value_means   = options.kv_value_means;
+    if (options.write_kv_value_means) {
+        engine_options.kv_value_means_capture = options.write_kv_value_means->string();
+    }
     engine_options.lm_head_q4       = options.lm_head_q4;
     engine_options.lm_head_q6       = options.lm_head_q6;
     engine_options.embedding_q4     = options.embedding_q4;
@@ -545,7 +570,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"stride_tokens", options.stride},
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
-          {"kv_dtype", kv_label(options)}}},
+          {"kv_dtype", kv_label(options)},
+          {"kv_value_means",
+           load.kv_value_means_digest.empty() ? std::string("off") : load.kv_value_means_digest}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},
@@ -769,7 +796,9 @@ int run_kld(const Options& options, const std::shared_ptr<spdlog::logger>& logge
           {"decode_window", window},
           {"prompt_tokens", first_target},
           {"device", options.device},
-          {"kv_dtype", kv_label(options)}}},
+          {"kv_dtype", kv_label(options)},
+          {"kv_value_means",
+           load.kv_value_means_digest.empty() ? std::string("off") : load.kv_value_means_digest}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"score_seconds", scoring_seconds},

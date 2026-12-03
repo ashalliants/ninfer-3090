@@ -2,6 +2,7 @@
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/steering.h"
+#include "models/qwen3_5/execution/value_centring.h"
 
 #include "core/weight_view.h"
 
@@ -497,9 +498,14 @@ Parameters::Parameters(const Model& source) : model(source) {
 }
 
 Parameters::Parameters(const Model& source, const std::vector<LoraSource>& loras,
-                       const std::vector<GraftSource>& control_vectors)
+                       const std::vector<GraftSource>& control_vectors,
+                       const ValueCentringRequest& value_centring_request)
     : Parameters(source) {
     lora = load_lora_parameters(loras, *this);
+    ValueCentringSetup centring = setup_value_centring(
+        value_centring_request, source.info().name, source.config().text);
+    value_centring     = std::move(centring.centring);
+    value_mean_capture = std::move(centring.capture);
     if (control_vectors.empty()) { return; }
     const TextConfig& config = source.config().text;
     const ControlVectorTarget target{.architecture = config.architecture,

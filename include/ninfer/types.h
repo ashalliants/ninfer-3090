@@ -1014,6 +1014,16 @@ struct EngineOptions {
     // Empty: every layer stores kv_cache. Qwen3.5-family models only; it must name every
     // full-attention layer and mix at least two formats.
     std::vector<KvCacheStorage> kv_layers;
+    // Value centring of the 4-bit KV value planes (rk8v4, rk4v4 layers; Qwen3.5-family models):
+    // each attention layer's calibrated value mean is subtracted before the values are stored and
+    // added back to the attention output. Exact in real arithmetic; it shrinks the int4 rounding
+    // (docs/maintainer/kv-value-centring.md). "auto" uses the means shipped for the artifact's
+    // model and does nothing for a model without them; "off" disables it; anything else is the
+    // path of a means file (ninfer-perplexity --write-kv-value-means), which must match the model.
+    std::string kv_value_means = "auto";
+    // CausalScoring only: averages every full-attention layer's values over all scored tokens and
+    // writes the means file here after each scored window. Centring is off while capturing.
+    std::string kv_value_means_capture;
     SpeculativeOptions speculative;
     // Relaxed drafting (opt-in; CHANGES THE OUTPUT DISTRIBUTION). Under sampling, a draft whose
     // final target probability (after penalties, mask, top-k, min-p, top-p and temperature) is at
@@ -2131,6 +2141,10 @@ struct MemorySummary {
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
     // EngineOptions::kv_layers: empty unless the cache stores a per-layer mix.
     std::vector<KvCacheStorage> kv_layers;
+    // KV value centring in effect: where the means came from ("bundled qwen3.8-27b" or a path) and
+    // how many attention layers it centres. Empty and 0 when off.
+    std::string kv_value_means;
+    std::uint32_t kv_value_centred_layers = 0;
     ArenaMemorySummary weights;
     ArenaMemorySummary sequence;
     ArenaMemorySummary workspace;
@@ -2517,6 +2531,9 @@ struct LoadSummary {
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
+    // KV value centring in effect (EngineOptions::kv_value_means): the means' digest as 16 hex
+    // digits, empty when off. Part of the context-store binding.
+    std::string kv_value_means_digest;
     // Conditions of this load the operator should know about (a model running with reduced quality,
     // say). The application's startup renderer logs each one as a warning once the engine is ready.
     std::vector<std::string> warnings;

@@ -69,5 +69,15 @@ int main() {
     failures += check(context_store_binding(options, other) != written,
                       "an empty artifact id shared the binding of a filled one");
 
+    // KV value centring changes what the cache stores: centred images never match uncentred ones
+    // or ones centred with other means.
+    other                       = load;
+    other.kv_value_means_digest = "0123456789abcdef";
+    const std::string centred   = context_store_binding(options, other);
+    failures += check(centred != written, "a centred cache shared the uncentred binding");
+    other.kv_value_means_digest = "fedcba9876543210";
+    failures += check(context_store_binding(options, other) != centred,
+                      "caches centred with different means shared a binding");
+
     return failures;
 }

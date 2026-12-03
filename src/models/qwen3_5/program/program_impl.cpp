@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "core/startup.h"
 #include "core/device.h"
@@ -804,6 +805,8 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
         if (output.size() != token_count_size - first_target) {
             throw std::logic_error("causal score produced the wrong number of logprobs");
         }
+        // --write-kv-value-means: the file always holds the means over every window so far.
+        if (parameters.value_mean_capture != nullptr) { parameters.value_mean_capture->write(); }
         cleanup();
         return output;
     } catch (...) {
@@ -855,6 +858,10 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_capacity     = kv_capacity;
     out.kv_cache        = kv_storage;
     out.kv_layers       = kv_layers;
+    if (parameters.value_centring != nullptr) {
+        out.kv_value_means          = parameters.value_centring->source;
+        out.kv_value_centred_layers = parameters.value_centring->centred_layers;
+    }
     const auto& weights = parameters.model.storage_stats();
     out.weights = ArenaMemorySummary{weights.device_capacity_bytes, weights.device_capacity_bytes,
                                      weights.device_capacity_bytes};
