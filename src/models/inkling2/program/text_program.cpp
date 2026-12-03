@@ -1025,6 +1025,13 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
 
         // 3f: clips, value norm, log scaling of the global layers' q and r.
         const ops::PositionLogScale tau{start, c.log_scaling_n_floor, c.log_scaling_alpha, start_offset_};
+        // KV value centring (ProgramLimits::kv_value_means): this visit's means, on a global visit whose values are
+        // coded (a low-bit ring, or a simulated coding); null otherwise.
+        const bool coded_values = st.v_cache.dtype == DType::U8 || (!limits_.kv_quant_v.empty() && limits_.kv_quant_v[v] != 0);
+        const float* v_mean = limits_.kv_value_means != nullptr && !local && coded_values
+                                  ? limits_.kv_value_means + static_cast<std::size_t>(v) * c.kv_heads * d
+                                  : nullptr;
+        const float* attention_mean = st.v_cache.dtype == DType::U8 ? v_mean : nullptr; // simulated: restored on append
         const Tensor q_clip = model_.tensor(w.q_clip, {d, heads}), rel_clip = model_.tensor(w.rel_clip, {i32(c.d_rel), heads});
         // A local visit's prefill chunk wider than kLocalAttentionSlice + kTensorCoreMinColumns - 1 appends its keys and
         // attends in pieces of kLocalAttentionSlice columns (the last one longer, at least kTensorCoreMinColumns), so its
@@ -1061,6 +1068,8 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
                 v_append.quant = limits_.kv_lowbit_v[v] == 4 ? ops::kLowbitValues4 : ops::kLowbitValues8;
                 jobs[0].rotate = true; // the queries meet the keys in the rotated basis
             }
+            // KV value centring: a coded global visit stores v - mean (the attention below adds it back).
+            v_append.value_mean = v_mean;
             jobs[2].x = &kconv, jobs[2].head_dim = d, jobs[2].threshold = c.qk_clip, jobs[2].append = &k_append;
             jobs[3].x = &vconv, jobs[3].head_dim = d, jobs[3].unit_rms = true, jobs[3].eps = eps, jobs[3].append = &v_append;
             ops::head_norms_fp32(std::span<const ops::HeadNormJob>(jobs, pieces.size() == 1 ? 4 : 2), stream_, columns_);
@@ -1087,12 +1096,14 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
                 Tensor og = gated.slice(1, g0, n);
                 ops::relative_bias_sink_attention(shape, qg, rg, sg, nullptr, nullptr, rel_bias, st.k_cache, st.v_cache, start, start_offset_, &gg, og,
                                                   stream_, split_bytes > 0 ? &split : nullptr,
-                                                  split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, false, &sub, kv_pages);
+                                                  split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, false, &sub, kv_pages,
+                                                  attention_mean);
             }
         } else if (pieces.size() == 1) {
             ops::relative_bias_sink_attention(shape, q_t, r_t, sink, nullptr, nullptr, rel_bias, st.k_cache, st.v_cache, start, start_offset_, &gate,
                                               gated, stream_, split_bytes > 0 ? &split : nullptr,
-                                              split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, tiled, columns_, kv_pages);
+                                              split_bytes > 0 ? static_cast<std::int32_t*>(split_counters_.p) : nullptr, tiled, columns_, kv_pages,
+                                              attention_mean);
         } else {
             for (const auto& piece : pieces) {
                 Tensor kp = piece_of(kconv, piece), vp = piece_of(vconv, piece);

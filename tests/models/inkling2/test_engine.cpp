@@ -11,6 +11,7 @@
 
 #include "ninfer/engine.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +213,37 @@ int main() {
                 ninfer::Engine refused(speculative);
                 check(false, "a speculative option is refused");
             } catch (const std::invalid_argument&) {}
+        }
+        {
+            // KV value centring: a means file needs the int4 values of rk8v4 or rk4v4, and the capture (a
+            // Qwen3.5-family scoring pass) is refused; both before the load.
+            ninfer::EngineOptions file_fp16 = options, file_int8 = options, capture = options;
+            file_fp16.kv_value_means = file_int8.kv_value_means = "never-read.kvmeans";
+            file_int8.kv_cache = ninfer::KvCacheStorage::Int8Group64;
+            capture.kv_value_means_capture = "never-written.kvmeans";
+            for (const auto* o : {&file_fp16, &file_int8, &capture}) {
+                try {
+                    ninfer::Engine refused(*o);
+                    check(false, "a KV value means file without rk8v4 or rk4v4, or a capture, is refused");
+                } catch (const std::invalid_argument&) {}
+            }
+            // rk4v4 centres its values with the bundled means by default (--kv-value-means auto), says so, and binds
+            // them by digest; the answer is still coherent.
+            ninfer::EngineOptions centred = options;
+            centred.kv_cache                = ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value;
+            centred.enable_vision           = false;
+            ninfer::Engine engine(centred);
+            bool noted = false;
+            for (const std::string& note : engine.load_summary().notes) { noted = noted || note.rfind("KV value centring: 8 global visits", 0) == 0; }
+            check(noted && engine.load_summary().kv_value_means_digest.size() == 16,
+                  "rk4v4 centres its values with the bundled means (note and digest)");
+            Collect sink;
+            auto handle = engine.submit(engine.prepare(user_turn({text("Name three primary colours.")})), greedy(64),
+                                        ninfer::OutputConsumerMode::Streaming, {});
+            (void)handle.wait(&sink);
+            std::string said = sink.reasoning + sink.content;
+            for (char& ch : said) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
+            check(said.find("blue") != std::string::npos, "a centred rk4v4 answer names blue: " + said);
         }
         {
             // Prefix reuse off: no snapshot, so no extra device state is reported. With FP32 rings and --prefill-math

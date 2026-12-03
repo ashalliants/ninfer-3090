@@ -19,6 +19,8 @@ extern const unsigned char qwen3_8_27b_kv_value_means[];
 extern const std::size_t qwen3_8_27b_kv_value_means_size;
 extern const unsigned char qwen3_6_35b_a3b_kv_value_means[];
 extern const std::size_t qwen3_6_35b_a3b_kv_value_means_size;
+extern const unsigned char inkling2_mini_kv_value_means[];
+extern const std::size_t inkling2_mini_kv_value_means_size;
 } // namespace ninfer::embedded
 
 namespace ninfer::models::qwen3_5::execution {
@@ -167,11 +169,14 @@ std::optional<ValueMeans> bundled_value_means(std::string_view model_name) {
         const unsigned char* data;
         std::size_t size;
     };
-    const std::array<Entry, 2> entries{{
+    const std::array<Entry, 3> entries{{
         {"qwen3.8-27b", embedded::qwen3_8_27b_kv_value_means,
          embedded::qwen3_8_27b_kv_value_means_size},
         {"qwen3.6-35b-a3b", embedded::qwen3_6_35b_a3b_kv_value_means,
          embedded::qwen3_6_35b_a3b_kv_value_means_size},
+        // Not a Qwen3.5 name: Inkling-2 asks for it by this key (its low-bit global visits).
+        {"inkling2-mini", embedded::inkling2_mini_kv_value_means,
+         embedded::inkling2_mini_kv_value_means_size},
     }};
     for (const Entry& entry : entries) {
         if (entry.name == model_name) {

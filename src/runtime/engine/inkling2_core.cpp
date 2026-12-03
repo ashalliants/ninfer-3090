@@ -18,9 +18,11 @@
 #include "ninfer/ops/sampling.h"
 #include "models/inkling2/program/text_program.h"
 #include "models/inkling2/frontend/reasoning_loop.h"
+#include "models/qwen3_5/execution/value_centring.h"
 #include "models/inkling2/program/vision_program.h"
 #include "text/grammar.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
 
@@ -30,6 +32,7 @@
 #include <future>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <type_traits>
@@ -283,6 +286,29 @@ void restrict_to_constraint(ink::ConstrainedOutput* constraint, std::vector<floa
     if (constraint != nullptr && !constraint->restrict(logits)) {
         throw RequestError(RequestErrorKind::ConstraintDeadEnd, "grammar has no valid next token");
     }
+}
+
+// The bundle key of Inkling-2-Mini's KV value means (src/models/qwen3_5/data/kv_value_means/).
+constexpr const char* kInklingValueMeansName = "inkling2-mini";
+
+// KV value centring of the low-bit rings (docs/maintainer/kv-value-centring.md): the means of --kv-value-means
+// (auto: the bundled ones; off: none; else a file), a means file's [global visits][kv_heads][128] in visit order.
+// nullopt: no centring. Throws std::invalid_argument for a file of another geometry.
+std::optional<models::qwen3_5::execution::ValueMeans> lowbit_value_means(const std::string& setting, const ink::TextConfig& c) {
+    namespace vc = models::qwen3_5::execution;
+    if (setting == "off") { return std::nullopt; }
+    std::optional<vc::ValueMeans> means = setting == "auto" ? vc::bundled_value_means(kInklingValueMeansName)
+                                                            : std::optional<vc::ValueMeans>(vc::read_value_means(setting));
+    if (!means) { return std::nullopt; }
+    std::uint32_t globals = 0;
+    for (std::uint32_t v = 0; v < c.num_layer_visits; ++v) { globals += c.local[c.physical(v)] ? 0 : 1; }
+    if (means->layers != globals || means->kv_heads != c.kv_heads || means->head_dim != c.head_dim) {
+        throw std::invalid_argument("KV value means '" + means->source + "' are for " + std::to_string(means->layers) + " layers x " +
+                                    std::to_string(means->kv_heads) + " KV heads x " + std::to_string(means->head_dim) +
+                                    "; Inkling-2 has " + std::to_string(globals) + " global visits x " + std::to_string(c.kv_heads) + " x " +
+                                    std::to_string(c.head_dim));
+    }
+    return means;
 }
 
 } // namespace
@@ -632,6 +658,25 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                     if (!tc.local[tc.physical(v)]) { limits.kv_lowbit_k[v] = static_cast<std::uint8_t>(kb), limits.kv_lowbit_v[v] = static_cast<std::uint8_t>(vb); }
                 }
             }
+            // KV value centring of the int4 value planes (rk8v4, rk4v4), as the Qwen3.5 family does.
+            if (kb != 0 && vb == 4) {
+                if (const auto means = lowbit_value_means(options_.kv_value_means, model_->config())) {
+                    const ink::TextConfig& tc = model_->config();
+                    const std::size_t row = static_cast<std::size_t>(tc.kv_heads) * tc.head_dim;
+                    std::vector<float> rows(row * tc.num_layer_visits, 0.0F);
+                    for (std::uint32_t v = 0, global = 0; v < tc.num_layer_visits; ++v) {
+                        if (tc.local[tc.physical(v)]) { continue; }
+                        std::copy_n(means->values.begin() + static_cast<std::ptrdiff_t>(global++ * row), row, rows.begin() + static_cast<std::ptrdiff_t>(v * row));
+                    }
+                    kv_value_means_ = DeviceBuffer(rows.size() * sizeof(float));
+                    kv_value_means_.copy_from_host(rows.data(), rows.size() * sizeof(float));
+                    limits.kv_value_means = static_cast<const float*>(kv_value_means_.p);
+                    char digest[17];
+                    std::snprintf(digest, sizeof(digest), "%016llx", static_cast<unsigned long long>(means->digest()));
+                    load_.kv_value_means_digest = digest;
+                    load_.notes.push_back("KV value centring: " + std::to_string(means->layers) + " global visits, means " + means->source);
+                }
+            } // (a means file with any other --kv-dtype is refused before the load, in the Engine)
         }
         // Measuring knob (the low-bit KV trial, docs/maintainer/inkling2-model.md): a parse_kv_quant spec, simulated or real.
         if (const char* kvq = std::getenv("NINFER_INKLING2_KVQ"); kvq != nullptr && *kvq != '\0') {

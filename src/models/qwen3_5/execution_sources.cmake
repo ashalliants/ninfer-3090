@@ -23,3 +23,7 @@ ninfer_embed_file(ninfer_model_runtime
 ninfer_embed_file(ninfer_model_runtime
                   ${CMAKE_CURRENT_LIST_DIR}/data/kv_value_means/qwen3.6-35b-a3b.kvmeans
                   qwen3_6_35b_a3b_kv_value_means)
+# Inkling-2-Mini's global visits (read by runtime/engine/inkling2_core.cpp, which centres its low-bit rings).
+ninfer_embed_file(ninfer_model_runtime
+                  ${CMAKE_CURRENT_LIST_DIR}/data/kv_value_means/inkling2-mini.kvmeans
+                  inkling2_mini_kv_value_means)

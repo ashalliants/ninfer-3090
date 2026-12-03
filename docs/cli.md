@@ -465,8 +465,9 @@ storage.
 it stores each value minus a mean calibrated for the model and adds the mean back to the attention
 output. The result is exact apart from rounding, and the 4-bit value plane rounds less. On
 Qwen3.8-27B it takes `rk4v4` from +0.207% to +0.134% perplexity against INT8, and `rk8v4` from
-+0.148% to +0.076%, at the same size. `auto` uses the means shipped for Qwen3.8-27B and
-Qwen3.6-35B-A3B and does nothing for other models, other formats or several GPUs. `off` stores
++0.148% to +0.076%, at the same size. `auto` uses the means shipped for Qwen3.8-27B,
+Qwen3.6-35B-A3B and Inkling-2-Mini (whose `rk8v4` and `rk4v4` global rings lose 14% and about 2% of
+their KLD against FP16 rings) and does nothing for other models, other formats or several GPUs. `off` stores
 values as they are; a path loads a means file written by `ninfer-perplexity --write-kv-value-means`.
 See [KV value centring](maintainer/kv-value-centring.md).
 

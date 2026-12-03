@@ -1246,6 +1246,14 @@ drafter's **Q8 head copy and its whole-context window** (FP16 there falls back t
 `int8` sits at the noise floor of an FP32 reordering (the same KLD as FP16 against FP32); `rk4v4` frees the most and
 decodes fastest at about 3x the floor. Only one sequence at a time: `--max-concurrency` above 1 is refused with them.
 
+**KV value centring (on by default with `rk8v4` and `rk4v4` since 2026-12).** The int4 value planes store each
+value less a calibrated per-channel mean, and the attention adds the mean back weighted by the keys' share of the
+softmax (the sink takes the rest), which is exact apart from rounding. On two held-out texts (47,879 tokens, real
+rings) it cuts `rk8v4`'s KLD against FP16 rings by 14% (4.67e-3 to 4.02e-3) and `rk4v4`'s by about 2% (6.18e-3 to
+6.05e-3, within this sample's noise; median, p99 and top-1 all improve). The table above predates it, on another
+text. `--kv-value-means off` turns it off. Design, measurements and calibration:
+[KV value centring](kv-value-centring.md#inkling-2).
+
 **Layout.** A global ring is a U8 tensor `[kv_heads * row_bytes, capacity]`; a position's row holds every head's codes,
 then every head's FP16 scales. K (L2-clipped per head, no RoPE) is rotated by a normalized 128-point Hadamard and coded
 per 64 dimensions: Lloyd-Max 4-bit with a least-squares scale (68 bytes a head) or INT8 absmax/127 (132 bytes). V

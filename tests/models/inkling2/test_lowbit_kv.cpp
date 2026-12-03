@@ -4,6 +4,9 @@
 #include "artifact/reader.h"
 #include "models/inkling2/config.h"
 #include "models/inkling2/program/text_program.h"
+#include "models/qwen3_5/execution/value_centring.h"
+
+#include <cmath>
 
 #include <cstdio>
 #include <cstdlib>
@@ -103,6 +106,19 @@ int main() {
             ink::parse_kv_quant(c, "k4v4+k8v8:g=0:real", bad);
         } catch (const std::invalid_argument&) { mixed_refused = true; }
         check(mixed_refused, "simulated and real forms on different visits are refused");
+
+        // KV value centring (--kv-value-means auto with rk8v4 or rk4v4): the bundled means are one row per global
+        // visit, kv_heads x head_dim each, finite, and not all zero.
+        const auto means = ninfer::models::qwen3_5::execution::bundled_value_means("inkling2-mini");
+        check(means.has_value(), "Inkling-2-Mini's KV value means are bundled");
+        if (means) {
+            check(means->layers == globals && means->kv_heads == c.kv_heads && means->head_dim == c.head_dim &&
+                      means->values.size() == std::size_t{globals} * c.kv_heads * c.head_dim,
+                  "the bundled means are [global visits, kv_heads, head_dim]");
+            bool finite = true, nonzero = false;
+            for (const float m : means->values) { finite = finite && std::isfinite(m), nonzero = nonzero || m != 0.0F; }
+            check(finite && nonzero, "the bundled means are finite and not all zero");
+        }
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;
