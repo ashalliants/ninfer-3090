@@ -23,11 +23,13 @@ constexpr std::uint32_t kContext = 45056;
 constexpr std::uint32_t kOutputs = 128;
 #if defined(NINFER_SM70)
 constexpr bool kForcedWindow = false;
-// The fixture's answer runs about 60 tokens; fewer would make the comparison close to vacuous.
-constexpr std::size_t kMinAnswerTokens = 32;
 #else
 constexpr bool kForcedWindow = true;
 #endif
+// sm_70 only. The fixture's answer runs about 60 tokens; fewer would make the comparison close to
+// vacuous. Declared on every target: the discarded `if constexpr` branch outside a template is
+// still compiled.
+constexpr std::size_t kMinAnswerTokens = 32;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
