@@ -66,6 +66,10 @@ rem inherits the caller's environment.
 set "PART_COUNT=0"
 set "NGRAM_NAME="
 set "NGRAM_REPO="
+rem What the n-gram volume prompt says: the model's name and the volume's size (Flash-Next's own by default).
+set "MODEL_TITLE=Qwen3.8-Flash-Next"
+set "NGRAM_GIB=27.1"
+set "NGRAM_FREE_GIB=28"
 
 if "%~1"=="" goto :menu
 if /i "%~1"=="qwen38-27b" goto :model_qwen38_27b
@@ -75,6 +79,7 @@ if /i "%~1"=="qwen36-27b" goto :model_qwen36_27b
 if /i "%~1"=="qwen36-35b-a3b" goto :model_qwen36_35b_a3b
 if /i "%~1"=="qwen38-flash-next" goto :model_qwen38_flash_next
 if /i "%~1"=="qwen38-flash-next-iq3" goto :model_qwen38_flash_next_iq3
+if /i "%~1"=="qwen4-35b-a3b-q4-k-xl" goto :model_qwen4_35b_a3b_q4_k_xl
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
@@ -91,11 +96,13 @@ echo   5 = Ternary Bonsai 2.5 27B          bonsai2-27b
 echo   6 = Qwen3.8-Flash-Next UD-IQ3_XXS    qwen38-flash-next-iq3   (preview, needs 64 GB of RAM)
 echo   7 = Inkling-2-Mini                  inkling2-mini
 echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, slower; preview)
+echo   9 = Qwen4-35B-A3B UD-Q4_K_XL      qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo.
-choice /c 12345678 /n /m "Choose 1-8: "
+choice /c 123456789 /n /m "Choose 1-9: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 9 goto :model_qwen4_35b_a3b_q4_k_xl
 if errorlevel 8 goto :model_qwen38_27b_qad
 if errorlevel 7 goto :model_inkling2_mini
 if errorlevel 6 goto :model_qwen38_flash_next_iq3
@@ -124,6 +131,7 @@ echo   qwen36-27b
 echo   qwen36-35b-a3b
 echo   qwen38-flash-next (preview)
 echo   qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)
+echo   qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)
 echo   inkling2-mini
 exit /b 0
 
@@ -223,6 +231,27 @@ set "LABEL=the Qwen3.8-Flash-Next UD-IQ3_XXS model (53.17 GiB in two files)"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
+:model_qwen4_35b_a3b_q4_k_xl
+rem Unsloth's UD-Q4_K_XL build of Qwen4-35B-A3B (Apache-2.0), with the model's own MTP drafter and no vision
+rem tower. Its n-gram volume (the model is bound to it) is in the same repository; both files are pinned to
+rem the revision that holds them.
+set "ARTIFACT=qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090"
+set "REVISION=0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b"
+set "EXPECTED_SIZE=25322546944"
+set "EXPECTED_SHA256=59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9"
+set "NGRAM_NAME=qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram"
+set "NGRAM_REVISION=0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b"
+set "NGRAM_SIZE=11703123968"
+set "NGRAM_SHA256=6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102"
+set "MODEL_TITLE=Qwen4-35B-A3B"
+set "NGRAM_GIB=10.9"
+set "NGRAM_FREE_GIB=11"
+set "LABEL=the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)"
+set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
+goto :model_selected
+
 :model_inkling2_mini
 set "ARTIFACT=inkling2-mini-q8.ninfer"
 set "OWNER=WarlaxZ"
@@ -270,7 +299,7 @@ if not "!FETCH_OK!"=="1" exit /b 1
 set /a PART_N+=1
 goto :fetch_parts
 :parts_done
-if defined NGRAM_NAME call :fetch_file "%NGRAM_DIR%" "%NGRAM_NAME%" %NGRAM_SIZE% %NGRAM_SHA256% %NGRAM_REVISION% "the n-gram volume (27.1 GiB)" volume
+if defined NGRAM_NAME call :fetch_file "%NGRAM_DIR%" "%NGRAM_NAME%" %NGRAM_SIZE% %NGRAM_SHA256% %NGRAM_REVISION% "the n-gram volume (%NGRAM_GIB% GiB)" volume
 if defined NGRAM_NAME if not "!FETCH_OK!"=="1" exit /b 1
 
 echo Model ready: !MODEL!
@@ -390,9 +419,9 @@ if defined NINFER_NGRAM_DIR set "NGRAM_DIR=!NINFER_NGRAM_DIR!"
 if defined NINFER_NGRAM_DIR set "NGRAM_DIR=!NGRAM_DIR:"=!"
 if defined NINFER_NGRAM_DIR goto :ngram_dir_chosen
 echo.
-echo Qwen3.8-Flash-Next reads its 27.1 GiB n-gram volume on every prompt, and the model only once,
+echo !MODEL_TITLE! reads its !NGRAM_GIB! GiB n-gram volume on every prompt, and the model only once,
 echo at load. Prompts were processed 1.1-1.4x faster with the volume on an NVMe drive than on a
-echo SATA SSD, so put it on your fastest drive (28 GiB free). The model can stay where it is.
+echo SATA SSD, so put it on your fastest drive ^(!NGRAM_FREE_GIB! GiB free^). The model can stay where it is.
 echo.
 echo   Model folder: !MODEL_DIR_FULL!
 echo.

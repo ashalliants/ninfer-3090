@@ -98,6 +98,38 @@ published Q8_0 GGUF (below) needs no requantization.
 The converter refuses a dense projection, head or embedding in a format with no engine route, naming
 the tensor, so a wrong mix fails at conversion, not at load.
 
+### Qwen4-35B-A3B from Unsloth's UD-Q4_K_XL GGUF (RTX 3090)
+
+The same recipe converts Unsloth's `UD-Q4_K_XL` (36 GB in two files). Its routed experts are Q4_K, Q5_K and
+Q6_K, which the Q8_0 build did not need, so this build added the K-quant expert records and the one-off
+embedding rewrite below. The published artifact is
+[WarlaxZ/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090)
+(`scripts/download-model.sh qwen4-35b-a3b-q4-k-xl`); the [model card](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md)
+has the files, hashes and measurements.
+
+- **Expert records.** Per layer, gate/up and down are one of Q4_K+Q5_K, Q5_K+Q6_K or Q4_K+Q6_K, and the drafter's bank
+  is Q5_K+Q5_K (`ggml_rec_q4_k_q5_k`, `ggml_rec_q5_k_q6_k`, `ggml_rec_q4_k_q6_k`, `ggml_rec_q5_k_q5_k`). They are
+  built for the [E, 2048, 512] narrow route only; the wide route does not take them.
+- **Exact arithmetic.** A Q4_K or Q5_K value is `c*m*w - o` (scale, 6-bit sub-block multiplier, code, and the
+  sub-block's minimum), which `src/ops/common/canonical_ggml.h` adds as step 4b: after the integer dot product,
+  `partial = fma(-(o*d_s), float(S_s), partial)` with `S_s` the exact sum of the 32 activation codes. Q6_K needs no
+  offset. The GPU kernels (`expert_decode.cuh`, `moe_layer.cu`), the scalar CPU decoder and the AVX2 one run
+  this identically, so a CPU-served miss equals a GPU-served one bit for bit
+  (`ninfer_offloaded_moe_qwen4_test`, `ninfer_offloaded_moe_cpu_test`).
+- **Token embedding.** Unsloth stores it as IQ4_NL, which the embedding gather does not take. The converter
+  stores it as Q8_0 with the same values (`iq4_nl_as_q8_0`: the block scale stays and the codebook entries become
+  the int8 values), 0.25 GB larger. The loader also takes a Q5_K embedding and a Q5_K drafter bank.
+- **Converting.** Read from disk, not over HTTP: a single stream from WSL measured 0.3 MB/s on 2026-12-04, where
+  Windows `curl.exe` with 24 parallel range requests reached 6-16 MB/s. The conversion took 55-84 s from
+  local files and wrote a 25.3 GB artifact and an 11.7 GB n-gram volume (the model is bound to its own volume).
+- **Serving on WSL.** `RLIMIT_MEMLOCK` is 64 MB there and the server refuses to start; raise it for the server's
+  process only (`sudo prlimit --memlock=unlimited:unlimited --pid <shell>`). `--moe-gate-up-registers` is
+  refused by this model, so leave it out of the tuned profile.
+- **Measured on the RTX 3090** (315 W, 32,768 context, 600 greedy tokens, median of three): MTP with 2 drafts
+  190.4 tok/s over code, story, thinking, Chinese and French, against 177.6 for 3, 166.2 for 4, 155.8 for 5 and 138.1 for 7.
+  Two drafts won on every prompt. Prefill, long contexts, two lanes and quality (perplexity, benchmarks) were not
+  measured, and `tests/convert/qwen4_exp_verify.py` was not run on this file.
+
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
 The converter reads the GGUF straight from Hugging Face with HTTP range requests

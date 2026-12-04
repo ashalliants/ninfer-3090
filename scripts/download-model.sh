@@ -66,12 +66,14 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  inkling2-mini (Tesla V100 or RTX 3090)\n' \
     "${0##*/}" >&2
 }
 
 # Only the qwen38-flash-next models have continuation parts and an n-gram volume.
 part_sizes=() part_sha256s=() ngram_name='' ngram_repo='' draft_vocab='' dflash2=''
+# What the n-gram volume prompt says: the model's name and the volume's size (Flash-Next's own by default).
+model_title='Qwen3.8-Flash-Next' ngram_gib='27.1' ngram_free_gib='28'
 case "${1:-}" in
   qwen38-27b)
     artifact='qwen3_8_27b.ninfer'
@@ -171,6 +173,26 @@ case "${1:-}" in
     ngram_sha256='7623459b2385eef4505891c2ff133b3dd8ad4ecd0ad334c901878f3fa1d1b051'
     draft_vocab=1
     label='the Qwen3.8-Flash-Next UD-IQ3_XXS model (53.17 GiB in two files)'
+    tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
+    ;;
+  # Unsloth's UD-Q4_K_XL build of Qwen4-35B-A3B (Apache-2.0), with the model's own MTP drafter and no vision
+  # tower. It has its own n-gram volume (the model is bound to it), in the same repository; both files are
+  # pinned to the revision that holds them.
+  qwen4-35b-a3b-q4-k-xl)
+    artifact='qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer'
+    owner='WarlaxZ'
+    repo='Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090'
+    revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
+    expected_size=25322546944
+    expected_sha256='59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9'
+    ngram_name='qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram'
+    ngram_revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
+    ngram_size=11703123968
+    ngram_sha256='6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102'
+    model_title='Qwen4-35B-A3B'
+    ngram_gib='10.9'
+    ngram_free_gib='11'
+    label='the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
     ;;
   -h|--help) usage; exit 0 ;;
@@ -407,9 +429,9 @@ choose_ngram_dir() {
   ngram_dir="${NINFER_NGRAM_DIR:-$model_dir}"
   if [ -z "${NINFER_NGRAM_DIR:-}" ] && [ -t 0 ]; then
     printf '\n%s\n%s\n%s\n\n  Model folder: %s\n\n' \
-      'Qwen3.8-Flash-Next reads its 27.1 GiB n-gram volume on every prompt, and the model only once,' \
+      "$model_title reads its $ngram_gib GiB n-gram volume on every prompt, and the model only once," \
       'at load. Prompts were processed 1.1-1.4x faster with the volume on an NVMe drive than on a' \
-      'SATA SSD, so put it on your fastest drive (28 GiB free). The model can stay where it is.' \
+      "SATA SSD, so put it on your fastest drive ($ngram_free_gib GiB free). The model can stay where it is." \
       "$model_dir"
     read -r -p 'Folder for the n-gram volume (Enter = the model folder): ' answer || answer=''
     [ -n "$answer" ] && ngram_dir="$answer"
@@ -433,7 +455,7 @@ for i in "${!part_sizes[@]}"; do
 done
 if [ -n "$ngram_name" ]; then
   fetch_file "$ngram_dir" "$ngram_name" "$ngram_size" "$ngram_sha256" "$ngram_revision" \
-    'the n-gram volume (27.1 GiB)' volume || exit 1
+    "the n-gram volume ($ngram_gib GiB)" volume || exit 1
 fi
 
 printf 'Model ready: %s\n' "$model"
