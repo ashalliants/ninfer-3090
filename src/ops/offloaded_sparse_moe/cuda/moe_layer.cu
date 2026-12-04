@@ -1361,8 +1361,15 @@ __global__ void __launch_bounds__(kThreads)
     __shared__ short compact[moe::kMaxCpuCallColumns];
     __shared__ short published[moe::kMaxCpuCallColumns];
     __shared__ int slot_first[moe::kMaxCpuJobs];
+    __shared__ int slot_ncols[moe::kMaxCpuJobs];
     __shared__ int misses, chosen, publish_count;
     const auto& channel = source.cpu;
+    // The error word is mapped host memory: a PCIe round trip, so it is read here, at entry, where it
+    // overlaps the dispatch reads below instead of following them.
+    std::uint32_t error_word = 0;
+    if (threadIdx.x == 0 && source.error != nullptr) {
+        error_word = *reinterpret_cast<const volatile std::uint32_t*>(source.error);
+    }
     const int jobs      = min(*dispatch.job_count, max_jobs);
     const int max_width = channel.max_job_columns;
     const int cap       = channel.max_jobs;
@@ -1389,8 +1396,7 @@ __global__ void __launch_bounds__(kThreads)
     if (threadIdx.x == 0) {
         // A set error word means an earlier call's host stopped answering: publish nothing, so this
         // call's misses stay on the GPU and it does not wait out another heartbeat timeout.
-        const bool failed =
-            source.error != nullptr && *reinterpret_cast<const volatile std::uint32_t*>(source.error) != 0;
+        const bool failed = error_word != 0;
         int want = 0;
         if (!failed && channel.share_den > 0) {
             // cpu_share_take's rounding (cpu_share.h), before the width bound applied below.
@@ -1447,7 +1453,8 @@ __global__ void __launch_bounds__(kThreads)
                     call->job[slot]               = j;
                     call->column[slot]            = part * moe::kMaxColumns;
                     channel.request->expert[slot] = expert;
-                    channel.request->ncols[slot]  = min(moe::kMaxColumns, width - part * moe::kMaxColumns);
+                    slot_ncols[slot]              = min(moe::kMaxColumns, width - part * moe::kMaxColumns);
+                    channel.request->ncols[slot]  = slot_ncols[slot];
                     slot_first[slot]              = first + part * moe::kMaxColumns;
                 }
                 for (int c = 0; c < width; ++c) {
@@ -1477,7 +1484,7 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     for (int i = threadIdx.x; i < chosen * moe::kMaxColumns; i += blockDim.x) {
         const int slot = i / moe::kMaxColumns, c = i % moe::kMaxColumns;
-        if (c < channel.request->ncols[slot]) {
+        if (c < slot_ncols[slot]) { // the shared copy: request is mapped host memory
             channel.request->column[slot][c] = compact[dispatch.entries[slot_first[slot] + c] / top_k];
         }
     }

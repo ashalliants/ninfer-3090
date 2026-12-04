@@ -49,7 +49,8 @@ void ggml_mmvq_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat
 }
 
 // The staged route compiles in sm_70 builds only, for the K of the Flash-Next output (6144) and
-// input (2560) projections, every format but the affine K-quants. K = 640 (the shared expert's down
+// input (2560) projections and Qwen4-35B-A3B's output projections (4096; its K = 2048 inputs measured no
+// faster staged), every format but the affine K-quants. K = 640 (the shared expert's down
 // projection) measured slower staged, so it keeps the plain route.
 template <QType F>
 bool ggml_mmvq_staged_launch(const std::uint8_t* w, const __nv_bfloat16* x, unsigned char* staged,
@@ -71,6 +72,9 @@ bool ggml_mmvq_staged_launch(const std::uint8_t* w, const __nv_bfloat16* x, unsi
         }
         if constexpr (ggml_k_registered(F, 2560)) {
             if (k == 2560) { return run.template operator()<2560>(); }
+        }
+        if constexpr (ggml_k_registered(F, 4096)) {
+            if (k == 4096) { return run.template operator()<4096>(); }
         }
     }
 #else

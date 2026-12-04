@@ -133,7 +133,7 @@ void ggml_require_registered(QType format, std::int32_t n, std::int32_t k, bool 
 std::size_t ggml_decode_staging_bytes(QType format, std::int32_t k, std::int32_t max_tokens) {
     const bool affine = format == QType::GGML_Q4_K || format == QType::GGML_Q5_K;
     if (!staged_route_enabled() || affine || max_tokens < 2 || max_tokens > kGgmlDecodeMaxTokens ||
-        (k != 6144 && k != 2560)) {
+        (k != 6144 && k != 2560 && k != 4096)) {
         return 0;
     }
     // The call's allocation and the alignment slack of the arena it comes from.
