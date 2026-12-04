@@ -108,6 +108,8 @@ def test_split_urls_expands_shards_and_keeps_query():
         ("https://evil.example/huggingface.co/f.gguf", False),
         ("https://huggingface.co.evil.example/f.gguf", False),
         ("https://user@evil.example/huggingface.co/", False),
+        ("https://huggingface.co:8443/o/r/resolve/main/f.gguf", False),
+        ("https://huggingface.co:443/o/r/resolve/main/f.gguf", True),
     ],
 )
 def test_token_only_for_https_huggingface(url, expected):

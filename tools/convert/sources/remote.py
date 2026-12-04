@@ -37,8 +37,7 @@ class RemoteError(OSError):
 
 def _hf_origin(url: str) -> bool:
     """True for an https URL on huggingface.co itself (the only place ``HF_TOKEN`` may be sent)."""
-    parts = urllib.parse.urlsplit(url)
-    return parts.scheme == "https" and parts.hostname == "huggingface.co"
+    return _origin(url) == ("https", "huggingface.co", 443)
 
 
 def _origin(url: str) -> tuple[str, str | None, int | None]:
