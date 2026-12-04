@@ -1,5 +1,6 @@
 // ninfer::ops - hadamard_transform launcher: one warp per (column, 1024-block), four warps per CTA.
 #include "ops/launcher/hadamard_transform.h"
+#include "ops/linear/t2/t2_a8.h"
 
 #include "core/device.h"
 #include "ops/kernel/hadamard_producers.cuh"
@@ -41,11 +42,12 @@ void silu_mul_hadamard_launch(const Tensor& plane, const Tensor& signs, Tensor& 
     if (items > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("silu_mul_hadamard: grid exceeds the CUDA launch limit");
     }
+    const T2A8PrequantSink q = t2_a8_prequant_claim(out, width);
     silu_mul_hadamard_quarter_kernel<<<static_cast<unsigned>(items),
                                        kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(plane.data),
         static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data), items,
-        blocks_per_column);
+        blocks_per_column, q.codes, q.scales);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -60,14 +62,15 @@ void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float e
     const auto* w2 = static_cast<const __nv_bfloat162*>(weight.data);
     const auto* s  = static_cast<const __nv_bfloat16*>(signs.data);
     auto* o        = static_cast<__nv_bfloat16*>(out.data);
+    const T2A8PrequantSink q = t2_a8_prequant_claim(out, kRmsnormHadamardWidth);
     if (unit_offset) {
         rmsnorm_hadamard_5120_kernel<RmsEpilogue::Offset>
-            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
-                                                                                  rows, eps);
+            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(
+                x2, w2, s, o, rows, eps, q.codes, q.scales);
     } else {
         rmsnorm_hadamard_5120_kernel<RmsEpilogue::Plain>
-            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
-                                                                                  rows, eps);
+            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(
+                x2, w2, s, o, rows, eps, q.codes, q.scales);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -81,11 +84,13 @@ void gated_rmsnorm_hadamard_d128_launch(const Tensor& x, const Tensor& weight, c
     if (ctas > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("gated_rmsnorm_hadamard: grid exceeds the CUDA launch limit");
     }
+    const T2A8PrequantSink q =
+        t2_a8_prequant_claim(out, heads_per_column * kGatedRmsnormHadamardHeadDim);
     gated_rmsnorm_hadamard_d128_kernel<<<static_cast<unsigned>(ctas),
                                          kGatedRmsnormHadamardRowsPerCta * kWarpSize, 0, stream>>>(
         static_cast<const __nv_bfloat162*>(x.data), static_cast<const __nv_bfloat162*>(weight.data),
         static_cast<const __nv_bfloat162*>(z.data), static_cast<const __nv_bfloat16*>(signs.data),
-        static_cast<__nv_bfloat16*>(out.data), heads_per_column, rows, eps);
+        static_cast<__nv_bfloat16*>(out.data), heads_per_column, rows, eps, q.codes, q.scales);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -97,11 +102,12 @@ void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const Tens
     if (items > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("sigmoid_mul_hadamard: grid exceeds the CUDA launch limit");
     }
+    const T2A8PrequantSink q = t2_a8_prequant_claim(out, width);
     sigmoid_mul_hadamard_quarter_kernel<<<static_cast<unsigned>(items),
                                           kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(gate.data), static_cast<const __nv_bfloat16*>(x.data),
         static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data), items,
-        blocks_per_column);
+        blocks_per_column, q.codes, q.scales);
     CUDA_CHECK(cudaGetLastError());
 }
 

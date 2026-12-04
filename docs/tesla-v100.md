@@ -164,6 +164,8 @@ These are the model defaults it sets:
 | `NINFER_SM70_T2_PREFILL_CUBLAS=0` | Ternary Bonsai | Prefills the ternary projections on the emulated int8 `mma` kernels instead of the default FP16 cuBLAS route: 325 instead of 1,095 tok/s at 1,024 tokens |
 | `NINFER_SM70_T2_DP4A=0` | Ternary Bonsai | Runs ternary decode, verify and draft widths on the emulated int8 `mma` kernel instead of native `dp4a`: about 34 instead of 68 tok/s plain decode |
 | `NINFER_SM70_T2_DP4A_ROWS=1\|2\|4\|8` | Ternary Bonsai | Rows per warp of the `dp4a` kernel (default 4); any other value is an error |
+| `NINFER_SM70_T2_PREQUANT=0` | Ternary Bonsai | Quantises each ternary activation in its own launch instead of letting the Hadamard-rotating producer kernel write the s8 codes and group scales it already holds (the same bits; about 256 fewer launches per decoded token) |
+| `NINFER_QK_NORM_ROPE_FUSED=0` | 27B | Runs the attention q and k head norms and the rotary embedding as separate launches instead of one `rmsnorm_pair_rope` (the same bits) |
 | `NINFER_SM70_FLASH_PACKED_KV=0` | 27B, 35B-A3B | Runs prompt attention (17 or more columns, one sequence) over an `rk8v4` or `rk4v4` cache on the emulated FA2 prompt kernel instead of the default FP16 flash route that `int8` KV takes: 35B-A3B 1,098 instead of 3,117 tok/s at 40.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0` | 35B-A3B | Prefills the shared expert (Q8 gate/up and down) on its emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 2,402 instead of 2,836 tok/s at 4.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_HMMA=0` | 35B-A3B | Prefills the routed experts (Q4 gate/up, Q5/Q6 down) on the emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 765 instead of 1,160 tok/s at 4.2K tokens |

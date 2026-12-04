@@ -57,6 +57,23 @@ struct T2A8Activations {
 
 [[nodiscard]] T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace,
                                              cudaStream_t stream);
+
+// sm_70 decode: the producer of a T2 small-T activation (the Hadamard-rotating norm / SwiGLU /
+// gate kernels) can write the s8 codes and group-64 scales t2_a8_quantize would compute from its
+// BF16 output, in the same pass, so the next t2_a8_quantize of exactly that tensor launches
+// nothing. t2_a8_prequant_claim(out) is called by such a producer's launcher right before its
+// launch: it returns the planes to write (null when the fusion does not apply: not sm_70 / dp4a,
+// NINFER_SM70_T2_PREQUANT=0, T > kT2PrequantMaxTokens, an unregistered K) and records `out` as
+// pending. The record is consumed by the next t2_a8_quantize call if its x is `out` with the same
+// shape, and dropped by any other call. The planes are two device-resident slots allocated when
+// the T2 workspace is planned (before any graph capture), so they are not workspace-scoped.
+inline constexpr std::int32_t kT2PrequantMaxTokens = 8;
+struct T2A8PrequantSink {
+    std::int8_t* codes = nullptr; // [T, K] token-major
+    __half* scales     = nullptr; // [K / 64, kT2I8MaxColumns]
+};
+// k: the activation width the consumer will see (out viewed as [k, T]).
+[[nodiscard]] T2A8PrequantSink t2_a8_prequant_claim(const Tensor& out, std::int32_t k);
 // One pass over a parent weight: rows [0, split) go to first[first_offset + row, t], the rest to
 // second[second_offset + row - split, t].
 void t2_a8_project_split(const T2A8Activations& x, const Weight& w, Tensor& first,

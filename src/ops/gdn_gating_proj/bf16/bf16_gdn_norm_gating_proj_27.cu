@@ -5,8 +5,12 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/hadamard_transform.cuh"
+#include "ops/linear/t2/t2_a8.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <cstdint>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -19,7 +23,8 @@ template <int Tile, int Threads, bool Rotate>
 __global__ __launch_bounds__(Threads) void gdn_norm_gating_27_simt(
     const __nv_bfloat16* x, const __nv_bfloat16* nw, const __nv_bfloat16* aw,
     const __nv_bfloat16* bw, const float* alog, const float* bias, const __nv_bfloat16* signs,
-    __nv_bfloat16* h, float* g, float* beta, int tokens, float eps) {
+    __nv_bfloat16* h, float* g, float* beta, int tokens, float eps, std::int8_t* q_codes,
+    __half* q_scales) {
     constexpr int D = 5120, H = 48, Warps = Threads / 32;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, head = blockIdx.x,
               first = blockIdx.y * Tile;
@@ -103,9 +108,11 @@ __global__ __launch_bounds__(Threads) void gdn_norm_gating_27_simt(
                 for (int j = 0; j < 8; ++j) {
                     v[j] = __bfloat162float(__float2bfloat16_rn(xv[j] * inverse[t] * (1 + nv[j])));
                 }
-                hadamard_quarter_forward_store(v, signs + block_base, h + row + block_base,
-                                               transform[group], quarter, lane,
-                                               [] { __syncthreads(); });
+                hadamard_quarter_forward_store_q8(
+                    v, signs + block_base, h + row + block_base, transform[group], quarter, lane,
+                    [] { __syncthreads(); },
+                    q_codes != nullptr ? q_codes + row + block_base : nullptr,
+                    q_scales + (first + t), block_base / 64);
             } else {
                 __syncthreads();
                 __syncthreads();
@@ -134,6 +141,9 @@ void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_wei
                                          Tensor& h, const Weight& a_weight, const Weight& b_weight,
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
                                          Tensor& beta, const Tensor* signs, cudaStream_t stream) {
+    // Rotated h feeds the T2 GDN input projection: its s8 planes come out of the same pass.
+    const T2A8PrequantSink q =
+        signs != nullptr ? t2_a8_prequant_claim(h, h.ne[0]) : T2A8PrequantSink{};
     const auto launch = [&]<int T, int Threads>() {
         const auto run = [&]<bool Rotate>() {
             gdn_norm_gating_27_simt<T, Threads, Rotate>
@@ -145,7 +155,7 @@ void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_wei
                     static_cast<const float*>(alog.data), static_cast<const float*>(bias.data),
                     Rotate ? static_cast<const __nv_bfloat16*>(signs->data) : nullptr,
                     static_cast<__nv_bfloat16*>(h.data), static_cast<float*>(g.data),
-                    static_cast<float*>(beta.data), x.ne[1], eps);
+                    static_cast<float*>(beta.data), x.ne[1], eps, q.codes, q.scales);
         };
         if (signs != nullptr) {
             run.template operator()<true>();
