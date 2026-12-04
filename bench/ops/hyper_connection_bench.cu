@@ -1,5 +1,5 @@
 // hyper_connection_mix at Qwen3.8-Flash-Next's geometry (S = 4 streams of H = 2560, rank 320,
-// BF16 weights): a block mixer with its 4 injection rows and the final mixer without.
+// BF16 weights), or with --shape qwen4 Qwen4-35B-A3B's (H = 2048, rank 256): a block mixer with its 4 injection rows and the final mixer without.
 //
 // Two timings per point, both from graph replays after an L2 flush:
 //   single  one call per graph, so the time includes the graph's launch latency;
@@ -8,7 +8,7 @@
 //           which is how the model issues the mixers (residual, norm and x stay L2-resident, as
 //           they do there).
 // GB/s counts the unique bytes of one call: both weights, the residual and x.
-//   ninfer_benches ninfer_hyper_connection_bench [--tokens T[,T...]] [--chain N]
+//   ninfer_benches ninfer_hyper_connection_bench [--tokens T[,T...]] [--chain N] [--shape qwen4]
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer_bench_common.h"
 
@@ -24,7 +24,8 @@ using namespace ninfer::bench;
 
 namespace {
 
-constexpr int kS = 4, kH = 2560, kRank = 320, kW = kS * kH;
+constexpr int kS = 4;
+int kH = 2560, kRank = 320, kW = kS * kH; // --shape qwen4: H = 2048, rank 256
 constexpr std::size_t kFlushBytes = 64ULL << 20;
 
 Weight bf16_weight(const DeviceBuffer& data, int n, int k) {
@@ -117,8 +118,11 @@ int main(int argc, char** argv) {
             tokens = parse_tokens(argv[++i]);
         } else if (!std::strcmp(argv[i], "--chain") && i + 1 < argc) {
             chain = std::atoi(argv[++i]);
+        } else if (!std::strcmp(argv[i], "--shape") && i + 1 < argc && !std::strcmp(argv[i + 1], "qwen4")) {
+            ++i;
+            kH = 2048, kRank = 256, kW = kS * kH;
         } else {
-            std::fprintf(stderr, "usage: %s [--tokens T[,T...]] [--chain N]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--tokens T[,T...]] [--chain N] [--shape qwen4]\n", argv[0]);
             return 2;
         }
     }

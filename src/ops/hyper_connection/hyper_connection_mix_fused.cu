@@ -75,7 +75,6 @@ constexpr int kSumThreads = 8 * 32;
 constexpr int kDownThreads = kDownRows * 32;
 constexpr int kPassColumns = 4; // 40 KiB of Rn: two CTAs per SM
 constexpr int kUpFeatures  = 16; // features d per CTA (a d per warp)
-constexpr int kUpThreads   = kUpFeatures * 32;
 constexpr int kUpMinBlocks = 2; // 160 CTAs in one wave on 82 SMs
 // K1b's Volta form (hc_up_collapse_kernel, Scatter). There the column loop is bound by instruction
 // issue and shared-memory reads: per column, the four butterflies, lane 0's four sigmoids (an
@@ -87,6 +86,23 @@ constexpr bool kUpScatter = true;
 #else
 constexpr bool kUpScatter = false;
 #endif
+// Qwen4's mixers (H = 2048, rank 256 + 4 inject rows) as one balanced wave on the V100's 80 SMs:
+// K1a takes 13 rows a CTA (260 rows x 4 streams = 1040 warp rows = 80 CTAs, one per SM) and K1b 26
+// features a CTA (79 CTAs, one per SM, a feature per warp). A warp's arithmetic does not depend on
+// its CTA's size, so the bits are the same as at any other split. Flash-Next's H keeps the
+// constants above.
+template <int H>
+constexpr int kDownRowsOf = H == kHiddenQwen4 ? 13 : kDownRows;
+template <int H>
+constexpr int kDownThreadsOf = kDownRowsOf<H> * 32;
+template <int H>
+constexpr int kDownMinBlocksOf = H == kHiddenQwen4 ? 1 : 2;
+template <int H>
+constexpr int kUpFeaturesOf = H == kHiddenQwen4 ? 26 : kUpFeatures;
+template <int H>
+constexpr int kUpThreadsOf = kUpFeaturesOf<H> * 32;
+template <int H>
+constexpr int kUpMinBlocksOf = H == kHiddenQwen4 ? 1 : kUpMinBlocks;
 template <int H = kHidden>
 constexpr std::size_t kDownSharedBytes = static_cast<std::size_t>(kPassColumns) * H * sizeof(float);
 
@@ -209,7 +225,7 @@ struct Int8Codec {
 // BF16), and the rest runs on R' unchanged; R is not written here. Without Fold the fold
 // arguments are unused.
 template <class Codec, bool Fold, int H = kHidden>
-__global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
+__global__ __launch_bounds__(kDownThreadsOf<H>, kDownMinBlocksOf<H>) void hc_down_partials_kernel(
     const bf16* __restrict__ residual, const float* __restrict__ norm_weight,
     typename Codec::Params down, int rows, int columns, float eps, float* __restrict__ partial,
     float* __restrict__ inv_out, const bf16* __restrict__ fold_y,
@@ -219,7 +235,7 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
     __shared__ float inv[kPassColumns];
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int s    = static_cast<int>(blockIdx.y);
-    const int row  = static_cast<int>(blockIdx.x) * kDownRows + warp;
+    const int row  = static_cast<int>(blockIdx.x) * kDownRowsOf<H> + warp;
     const bool live     = row < rows;
     constexpr int width = kStreams * H;
 
@@ -241,6 +257,60 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
         float sum[kPassColumns];
 #pragma unroll
         for (int c = 0; c < kPassColumns; ++c) { sum[c] = 0.0F; }
+        if constexpr (H == kHiddenQwen4 && !Fold) {
+            // H = 2048: one 8-value chunk of each column per summing thread, kept in registers with
+            // its norm weights, so Rn is formed (the same R * inv * w) and stored once, after the
+            // sums, with every thread taking inv from the block sums itself: two barriers and a
+            // read-back of the staged slice fewer than the form below. Same bits.
+            static_assert(H == 8 * kSumThreads);
+            const int i     = static_cast<int>(threadIdx.x) * 8;
+            const bool sums = static_cast<int>(threadIdx.x) < kSumThreads;
+            float v[kPassColumns][8];
+            float4 w0 = make_float4(0.0F, 0.0F, 0.0F, 0.0F), w1 = w0;
+            if (sums) {
+                w0 = __ldg(reinterpret_cast<const float4*>(w + i));
+                w1 = __ldg(reinterpret_cast<const float4*>(w + i + 4));
+            }
+#pragma unroll
+            for (int c = 0; c < kPassColumns; ++c) {
+                uint4 values = make_uint4(0U, 0U, 0U, 0U);
+                if (sums && c < pass) {
+                    values = load_ldg<uint4>(residual + static_cast<std::int64_t>(c0 + c) * width +
+                                             static_cast<std::int64_t>(s) * H + i);
+                }
+                const float2 v0 = bf16x2_bits_to_float2(values.x), v1 = bf16x2_bits_to_float2(values.y);
+                const float2 v2 = bf16x2_bits_to_float2(values.z), v3 = bf16x2_bits_to_float2(values.w);
+                v[c][0] = v0.x, v[c][1] = v0.y, v[c][2] = v1.x, v[c][3] = v1.y;
+                v[c][4] = v2.x, v[c][5] = v2.y, v[c][6] = v3.x, v[c][7] = v3.y;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { sum[c] += v[c][j] * v[c][j]; }
+            }
+            block_sums<kSumThreads>(sum, scratch);
+            float inv_c[kPassColumns];
+#pragma unroll
+            for (int c = 0; c < kPassColumns; ++c) {
+                inv_c[c] = c < pass ? rsqrtf(sum[c] / static_cast<float>(H) + eps) : 0.0F;
+            }
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+#pragma unroll
+                for (int c = 0; c < kPassColumns; ++c) {
+                    if (c < pass) { inv_out[static_cast<std::int64_t>(s) * columns + c0 + c] = inv_c[c]; }
+                }
+            }
+            if (sums) {
+#pragma unroll
+                for (int c = 0; c < kPassColumns; ++c) {
+                    if (c < pass) {
+                        const float q = inv_c[c];
+                        *reinterpret_cast<float4*>(rn + c * H + rn_slot<H>(i)) =
+                            make_float4(v[c][0] * q * w0.x, v[c][1] * q * w0.y, v[c][2] * q * w0.z, v[c][3] * q * w0.w);
+                        *reinterpret_cast<float4*>(rn + c * H + rn_slot<H>(i + 4)) =
+                            make_float4(v[c][4] * q * w1.x, v[c][5] * q * w1.y, v[c][6] * q * w1.z, v[c][7] * q * w1.w);
+                    }
+                }
+            }
+            __syncthreads();
+        } else {
         for (int i = static_cast<int>(threadIdx.x) * 8; i < H && static_cast<int>(threadIdx.x) < kSumThreads;
              i += kSumThreads * 8) {
 #pragma unroll
@@ -280,7 +350,7 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
         }
         __syncthreads();
         // Rn = R * inv * w, FP32: four features a step, w read once for every column.
-        for (int i = static_cast<int>(threadIdx.x) * 4; i < H; i += kDownThreads * 4) {
+        for (int i = static_cast<int>(threadIdx.x) * 4; i < H; i += kDownThreadsOf<H> * 4) {
             const float4 wi = make_float4(__ldg(w + i), __ldg(w + i + 1), __ldg(w + i + 2), __ldg(w + i + 3));
 #pragma unroll
             for (int c = 0; c < kPassColumns; ++c) {
@@ -298,6 +368,7 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
                 inv[threadIdx.x];
         }
         __syncthreads();
+        }
         // 3. The row's dot products: the lane-chunk order, then a warp butterfly. The chunks are
         //    pinned here: their decode is the same every pass, and hoisted above the pass loop it held
         //    80 unpacked weights live through the staging (spilled under the 96-register bound).
@@ -356,8 +427,13 @@ __device__ __forceinline__ int m_slot(int k, int rank) {
 // A warp's S rows (s*H + d) of W_up hold S * rank / 8 chunks of 8 weights; lane l owns chunks
 // l, l + 32, ... of that list (chunk j is stream j / (rank / 8), weights 8 (j % (rank / 8)) on), so
 // a lane carries at most PerLane of them and, for rank 320, no lane idles.
-template <class Codec, int PerLane, bool Scatter, int H = kHidden>
-__global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kernel(
+//
+// Aligned (rank 256, Qwen4's): S * rank / 8 = 128 chunks, so lane l's chunk i is stream i, weights
+// 8 l on. The column loop then needs no chunk-to-stream division or per-chunk stream select: each
+// stream's sum starts at its one product, which is what adding it to 0 gave (but for the sign of an
+// exact zero, which no later step can tell apart).
+template <class Codec, int PerLane, bool Scatter, int H = kHidden, bool Aligned = false>
+__global__ __launch_bounds__(kUpThreadsOf<H>, kUpMinBlocksOf<H>) void hc_up_collapse_kernel(
     const float* __restrict__ partial, const float* __restrict__ inv_in,
     const bf16* __restrict__ residual, const float* __restrict__ norm_weight,
     typename Codec::Params up, int rank, int down_rows, int columns, float* __restrict__ inject,
@@ -365,7 +441,8 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
     __shared__ __align__(16) float m[kHcMixFusedMaxColumns * kMaxRank]; // [T][rank]
     __shared__ float inv[kStreams * kHcMixFusedMaxColumns];             // [S][T]
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
-    const int d    = static_cast<int>(blockIdx.x) * kUpFeatures + warp;
+    const int d    = static_cast<int>(blockIdx.x) * kUpFeaturesOf<H> + warp;
+    static_assert(!Aligned || PerLane == kStreams, "Aligned: one chunk per stream per lane");
     const bool live     = d < H;
     constexpr int width = kStreams * H;
     const int chunks    = rank / 8;
@@ -398,7 +475,7 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
 
     // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S); CTA 0 writes the injects.
     const float inv_streams = 1.0F / static_cast<float>(kStreams);
-    for (int i = static_cast<int>(threadIdx.x); i < down_rows * columns; i += kUpThreads) {
+    for (int i = static_cast<int>(threadIdx.x); i < down_rows * columns; i += kUpThreadsOf<H>) {
         const int k = i / columns, t = i - k * columns;
         float z     = 0.0F;
 #pragma unroll
@@ -412,7 +489,7 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
             inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
         }
     }
-    for (int i = static_cast<int>(threadIdx.x); i < kStreams * columns; i += kUpThreads) {
+    for (int i = static_cast<int>(threadIdx.x); i < kStreams * columns; i += kUpThreadsOf<H>) {
         inv[i] = inv_in[i];
     }
     __syncthreads();
@@ -436,10 +513,29 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
         float acc[kStreams];
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) { acc[s] = 0.0F; }
+        if constexpr (Aligned) {
+            const int k    = lane * 8;
+            const float4 a = *reinterpret_cast<const float4*>(mt + m_slot<Scatter>(k, rank));
+            const float4 b = *reinterpret_cast<const float4*>(mt + m_slot<Scatter>(k + 4, rank));
+#pragma unroll
+            for (int i = 0; i < kStreams; ++i) {
+                float wv[8];
+                Codec::decode(chunk[i], wv);
+                float p = wv[0] * a.x;
+                p       = fmaf(wv[1], a.y, p);
+                p       = fmaf(wv[2], a.z, p);
+                p       = fmaf(wv[3], a.w, p);
+                p       = fmaf(wv[4], b.x, p);
+                p       = fmaf(wv[5], b.y, p);
+                p       = fmaf(wv[6], b.z, p);
+                p       = fmaf(wv[7], b.w, p);
+                acc[i]  = p;
+            }
+        }
 #pragma unroll
         for (int i = 0; i < PerLane; ++i) {
             const int j = lane + 32 * i;
-            if (j < total) {
+            if (!Aligned && j < total) {
                 const int s    = static_cast<int>(__umulhi(static_cast<unsigned>(j), magic));
                 const int k    = (j - s * chunks) * 8;
                 const float4 a = *reinterpret_cast<const float4*>(mt + m_slot<Scatter>(k, rank));
@@ -504,12 +600,12 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
     }
 }
 
-template <class Codec, int PerLane, int H = kHidden>
+template <class Codec, int PerLane, int H = kHidden, bool Aligned = false>
 void launch_up(const float* partial, const float* inv, const bf16* residual,
                const float* norm_weight, typename Codec::Params up, int rank, int down_rows,
                int columns, float* inject, bf16* x, cudaStream_t stream) {
-    hc_up_collapse_kernel<Codec, PerLane, kUpScatter, H>
-        <<<(H + kUpFeatures - 1) / kUpFeatures, kUpThreads, 0, stream>>>(
+    hc_up_collapse_kernel<Codec, PerLane, kUpScatter, H, Aligned>
+        <<<(H + kUpFeaturesOf<H> - 1) / kUpFeaturesOf<H>, kUpThreadsOf<H>, 0, stream>>>(
             partial, inv, residual, norm_weight, up, rank, down_rows, columns, inject, x);
 }
 
@@ -546,7 +642,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     const std::size_t at = hc_mix_fused_inv_offset(down_rows, streams, columns);
     auto* inv            = reinterpret_cast<float*>(static_cast<std::byte*>(partials) + at);
     hc_down_partials_kernel<Codec, false, H>
-        <<<dim3((down_rows + kDownRows - 1) / kDownRows, streams), kDownThreads, kDownSharedBytes<H>,
+        <<<dim3((down_rows + kDownRowsOf<H> - 1) / kDownRowsOf<H>, streams), kDownThreadsOf<H>, kDownSharedBytes<H>,
            stream>>>(static_cast<const bf16*>(residual.data),
                      static_cast<const float*>(norm_weight.data), down, down_rows, columns, eps,
                      partial, inv, nullptr, nullptr);
@@ -558,7 +654,8 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
                                 launch_up<Codec, 4, H>, launch_up<Codec, 5, H>, launch_up<Codec, 6, H>,
                                 launch_up<Codec, 7, H>, launch_up<Codec, 8, H>};
     const int per_lane = (kStreams * (rank / 8) + 31) / 32;
-    kUp[per_lane - 1](partial, inv, static_cast<const bf16*>(residual.data),
+    const UpLaunch up_launch = H == kHiddenQwen4 && rank == 256 ? launch_up<Codec, kStreams, H, true> : kUp[per_lane - 1];
+    up_launch(partial, inv, static_cast<const bf16*>(residual.data),
                       static_cast<const float*>(norm_weight.data), up, rank, down_rows, columns,
                       inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
                       static_cast<bf16*>(x.data), stream);
