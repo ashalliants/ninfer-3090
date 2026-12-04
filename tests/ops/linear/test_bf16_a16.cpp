@@ -264,13 +264,15 @@ int run_selector_linear() {
     return failures;
 }
 
-// linear_columnwise on the GDN control shape [96, 2560], T = 1..8: every column equals a one-column
-// linear() of it bit for bit.
-int run_columnwise() {
-    constexpr int n = 96, k = 2560, max_t = 8;
+// linear_columnwise on a GDN control shape, T = 1..8: every column equals a one-column linear() of
+// it bit for bit. [96, 2560] is Flash-Next's (a tuned table), [64, 2048] Qwen4-35B-A3B's (the
+// generic route).
+int run_columnwise(int n, int k) {
+    constexpr int max_t = 8;
     DeviceWeight weight(make_patterned(n, k, 431U));
+    const std::string shape = "[" + std::to_string(n) + "," + std::to_string(k) + "]";
     if (!ops::linear_columnwise_supported(weight.view())) {
-        std::cerr << "linear_columnwise: [96, 2560] not supported\n";
+        std::cerr << "linear_columnwise: " << shape << " not supported\n";
         return 1;
     }
     const auto bits     = make_activation_bits(k, max_t);
@@ -291,7 +293,7 @@ int run_columnwise() {
             ops::linear(column, weight.view(), one, ops::LinearPolicy::A16Only, scratch, context.stream);
         }
         cuda_synchronize(context.stream);
-        const std::string label = "linear_columnwise [96,2560] T=" + std::to_string(tokens);
+        const std::string label = "linear_columnwise " + shape + " T=" + std::to_string(tokens);
         failures += got.verify_guards(label);
         if (from_device<std::uint16_t>(got.data(), n * tokens) != from_device<std::uint16_t>(want.data(), n * tokens)) {
             std::cerr << label << ": differs from one-column linear() bit for bit\n";
@@ -302,7 +304,7 @@ int run_columnwise() {
 }
 
 int run_bf16_linear() {
-    int failures = run_columnwise();
+    int failures = run_columnwise(96, 2560) + run_columnwise(64, 2048);
     DeviceWeight attention_weight(make_patterned(14336, 5120, 401U));
     DeviceWeight output_weight(make_patterned(5120, 6144, 409U));
     for (DeviceWeight* weight : {&attention_weight, &output_weight}) {

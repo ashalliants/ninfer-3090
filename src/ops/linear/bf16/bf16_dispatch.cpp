@@ -47,6 +47,11 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
 
 Bf16Launch select_bf16_columnwise(std::int32_t n, std::int32_t k) {
     if (n == 96 && k == 2560) return select_bf16_n96_k2560_columns();
+    for (const auto& entry : kShapes) {
+        if (entry.n == n && entry.k == k) return nullptr; // a tuned table without a columns form
+    }
+    // An untuned shape: the generic route's one-column GEMV, every column in one launch.
+    if (n > 0 && k > 0 && k % kBf16GenericK == 0) return select_bf16_generic_columns(n);
     return nullptr;
 }
 

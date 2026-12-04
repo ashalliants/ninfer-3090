@@ -1013,7 +1013,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     Tensor beta = work_->alloc(DType::FP32, {NV, T});
     // a and b straight from the control projection's halves (no split); the gates are computed in
     // the convolution's launch below.
-    const bool packed_gates = NV == 48;
+    const bool packed_gates = NV == 48 || NV == 32; // the gate job's head counts (gdn_gate_job.h)
     if (!packed_gates) {
         Tensor a = work_->alloc(DType::BF16, {NV, T});
         Tensor b = work_->alloc(DType::BF16, {NV, T});
@@ -1416,8 +1416,8 @@ Tensor Forward::gdn_rows(const GdnParameters& p, const Tensor& x, std::uint32_t 
     project_verify(x, p.control, ab, /*columnwise=*/true);
     Tensor gate = work_->alloc(DType::FP32, {NV, B});
     Tensor beta = work_->alloc(DType::FP32, {NV, B});
-    // a and b straight from the control projection's halves (no split).
-    if (NV == 48) {
+    // a and b straight from the control projection's halves (no split), at the gate job's head counts.
+    if (NV == 48 || NV == 32) {
         ops::gdn_gating_decay_packed(ab, p.decay, p.dt_bias, gate, beta, s);
     } else {
         Tensor a = work_->alloc(DType::BF16, {NV, B});
@@ -1666,8 +1666,8 @@ Tensor Forward::gdn_rows_verify(const GdnParameters& p, const Tensor& x, std::ui
     project_verify(x, p.control, ab, /*columnwise=*/true);
     Tensor gate = work_->alloc(DType::FP32, {NV, T});
     Tensor beta = work_->alloc(DType::FP32, {NV, T});
-    // a and b straight from the control projection's halves (no split).
-    if (NV == 48) {
+    // a and b straight from the control projection's halves (no split), at the gate job's head counts.
+    if (NV == 48 || NV == 32) {
         ops::gdn_gating_decay_packed(ab, p.decay, p.dt_bias, gate, beta, s);
     } else {
         Tensor a = work_->alloc(DType::BF16, {NV, T});

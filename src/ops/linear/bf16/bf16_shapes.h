@@ -8,6 +8,7 @@ namespace ninfer::ops::detail {
 // The untuned route for a shape with no table (shapes/generic.cu): K a multiple of kBf16GenericK.
 inline constexpr std::int32_t kBf16GenericK = 8;
 [[nodiscard]] Bf16Launch select_bf16_generic(std::int32_t rows, std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_generic_columns(std::int32_t rows);
 [[nodiscard]] Bf16Launch select_bf16_n5120_k6144(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n48_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n96_k2560(std::int32_t tokens);
