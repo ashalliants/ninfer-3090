@@ -222,7 +222,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--draft-model DIR` | Inkling-2 `--spec dflash2` only (refused otherwise): drafts with Inco's DFlash2 drafter read from its Hugging Face release directory (`config.json` and `model.safetensors` of `incoai/Inkling-2-Mini-DFlash2`) in DSpark's place. It takes DSpark's round options and defaults, `--draft-tokens` 1 to 7; only the speed changes, never the output. See [Speculative decoding](#speculative-decoding) | unset |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`) | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
-| `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2`: when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run at one or two lanes in a round; see [Speculative decoding](#n-gram-copy-drafting) | `0` (off) |
+| `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2` or `--spec mtp`: when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run at one or two lanes in a round (one lane with `--spec mtp`); see [Speculative decoding](#n-gram-copy-drafting) | `0` (off) |
 | `--adaptive-draft-tokens 0\|3` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above 3: a second, narrower neural round (3 drafts) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [Adaptive draft window](#adaptive-draft-window) | `0` (off) |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |
 | `--ngram-min-match N` | tokens the end of the text must match before a copy is proposed, `4..64` | `12` |
@@ -388,6 +388,29 @@ decoded 42% faster overall and up to 76% faster on turns that return a file, at 
 output that never copies. At two lanes the replay's batch throughput rose 15%, and turns that copy
 little stayed within 1% of their speed without copies; see
 [performance](performance.md#n-gram-copy-drafting-rtx-3090-qwen38-27b).
+
+With `--spec mtp` the same flag adds copy rounds at one lane (mixed speculation). The MTP draft
+heads and the copy rounds share the verify path: a copy round verifies the 15 copied tokens in one
+16-column pass, any other round is the ordinary MTP round of the batch's draft window, and the MTP
+heads still propose the next round's drafts at the end of a copy round, so an ordinary round can follow it. A copy is
+taken only when at least 4 tokens were proposed (`NINFER_MTP_COPY_MIN=n` changes that; a request
+whose copies keep missing asks for a longer match, as above). With two or more lanes in a round
+nothing is copied. `NINFER_MTP_COPY_OFF=1` keeps the flag accepted but never copies (same-binary
+A/B). The flag is off by default; without it nothing changes. It costs about 0.13 GiB of device
+memory for the wider verify graph (measured on an earlier build of this change).
+
+Measured on an NVIDIA CMP 100-210 (V100 silicon, 68 SMs, 120 W cap, power-bound, so read the
+ratios), Ternary Bonsai 2.5 27B with MTP, `--draft-tokens 3 --kv-dtype int8`, greedy, one request,
+the same binary with and without the flag, ABBA, decode tok/s with the flag off -> on: returning a
+5.5K-token header with one identifier renamed (3,000 tokens) 96.9 -> 120.9 (x1.25, four runs
+each); a 2,500-token edit of the same file 96.1 -> 122.2; a 584-token edit 94.4 -> 107.6; a
+900-token sampled rerun (temperature 0.7) 96.3 -> 121.5; a 700-token chat answer 75.8 -> 73.6
+(-3%); a 600-token thinking answer 64.6 -> 64.0; an 85K-token prompt with a 34-token answer 45.4
+-> 45.4. Every output was identical with and without the flag (same text, same hash).
+`NINFER_MTP_COPY_OFF=1` with the flag matched the flag-off speed (95.9 and 75.1). Not tested:
+grammar-constrained requests, LoRA, logprobs, or more than one request in a round (copies are not
+taken there). A real workload sits between the answers that copy nothing (about -3% here) and
+the ones that return their input.
 
 ### Adaptive draft window
 

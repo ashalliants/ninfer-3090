@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -590,6 +591,27 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_plain_batch(
     return decode_ordinary_batch(lanes, budgets, failed_timing, masks, true);
 }
 
+// Mixed speculation (an n-gram copy beside --spec mtp), runtime knobs. NINFER_MTP_COPY_OFF=1 stops
+// the copy proposals (the round is then the neural family's, as without --ngram-draft-tokens);
+// NINFER_MTP_COPY_MIN=N sets the fewest copied drafts that turn a round into a copy round (a
+// copy round verifies the copy window's columns, so a short copy costs more than it saves).
+static bool mixed_speculation_disabled() {
+    static const bool off = [] {
+        const char* value = std::getenv("NINFER_MTP_COPY_OFF");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return off;
+}
+
+static std::size_t mixed_speculation_minimum_copy() {
+    static const std::size_t minimum = [] {
+        const char* value = std::getenv("NINFER_MTP_COPY_MIN");
+        const long parsed = value != nullptr ? std::strtol(value, nullptr, 10) : 0;
+        return static_cast<std::size_t>(parsed > 0 ? parsed : 4);
+    }();
+    return minimum;
+}
+
 runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
@@ -612,7 +634,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         throw std::invalid_argument("MTP batch membership is invalid");
     }
 
-    const std::uint32_t width      = window + 1;
     std::uint32_t maximum_frontier = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
@@ -644,24 +665,54 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         std::optional<nvtx::ScopedRange> submit_range;
         submit_range.emplace(nvtx::Name::DecodeMtpSubmit, nvtx::Category::Mtp,
                              static_cast<std::uint64_t>(lanes.size()));
+        // Mixed speculation (--ngram-draft-tokens beside --spec mtp): a lone row whose committed
+        // tail already occurred in its request proposes the copy that followed it there; a round
+        // with a long enough copy verifies it at the copy family's width (the copy replaces the
+        // MTP proposal for that round; the MTP head still proposes the next round's drafts from
+        // the verified state). Otherwise the round is the neural family's, unchanged.
+        std::array<NgramMatch, kMaximumConcurrency> copies{};
+        bool copy_round = false;
+        if (ngram_draft_tokens != 0 && lanes.size() == 1 && !mixed_speculation_disabled()) {
+            const TokenId domain = dimension(parameters.model.resources().public_token_count);
+            RequestControl& request = requests[lanes[0]];
+            if (request.ngram) {
+                copies[0] = request.ngram->propose_for_round(
+                    active_sequence(lanes[0]).ledger, ngram_draft_tokens, window,
+                    request.ngram_backoff.required_match(ngram_min_match));
+                std::vector<TokenId>& tokens = copies[0].tokens;
+                tokens.erase(std::find_if(tokens.begin(), tokens.end(),
+                                          [domain](TokenId token) {
+                                              return token < 0 || token >= domain;
+                                          }),
+                             tokens.end());
+                copy_round = tokens.size() >= mixed_speculation_minimum_copy();
+            }
+        }
+        const auto copies_row = [&](std::size_t row) {
+            return copy_round && !copies[row].tokens.empty();
+        };
+        SpeculativeRoundFamily& family =
+            copy_round ? round_family(SpeculativeRoundKind::Copy, ngram_draft_tokens)
+                       : round_family(SpeculativeRoundKind::Neural, window);
+        const std::uint32_t verify_drafts = family.shape.verify_drafts;
+        const std::uint32_t width         = verify_drafts + 1U;
+
         DecodeGraphExecutable* forward = nullptr;
         DecodeGraphExecutable* finish  = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
-            mtp_causal_attention_envelopes(maximum_frontier, window, capacity);
+            mtp_causal_attention_envelopes(maximum_frontier, verify_drafts, window, capacity);
         // A round with an adapted row runs the adapted Forward graphs (the target verification
         // reads each row's slot from the ingress); Finish runs no target layer and is shared.
         const bool adapted = adapted_round(lanes);
         if (use_cuda_graph) {
-            // An MTP round verifies its own proposal: the neural family at the round's window.
-            SpeculativeRoundFamily& family = round_family(SpeculativeRoundKind::Neural, window);
             DecodeGraphFamily& forwards = adapted ? family.lora_forward : family.forward;
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             auto& profile    = forwards.select(batch, maximum_frontier);
             auto& completion = family.finish.select(batch, maximum_frontier);
             forward          = &forwards.install(profile);
             finish           = &family.finish.install(completion);
-            envelopes =
-                mtp_causal_attention_envelopes(profile.max_execution_frontier, window, capacity);
+            envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
+                                                       verify_drafts, window, capacity);
         }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -671,18 +722,20 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
                                                     ? budgets[row].generated_tokens_remaining - 1
                                                     : 0;
-            const std::uint32_t extent =
-                std::min({sequence.mtp_draft_count, window, max_by_budget,
-                          capacity - sequence.execution_frontier - 1});
+            const std::uint32_t extent = std::min(
+                {copies_row(row) ? static_cast<std::uint32_t>(copies[row].tokens.size())
+                                 : std::min(sequence.mtp_draft_count, window),
+                 verify_drafts, max_by_budget, capacity - sequence.execution_frontier - 1});
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
             mtp_host_ingress->base_frontiers[row] = checked_i32(frontier, "MTP batch frontier");
             mtp_host_ingress->remaining_budgets[row] =
                 checked_i32(budgets[row].generated_tokens_remaining, "MTP batch remaining budget");
             mtp_host_ingress->current_extents[row]      = static_cast<std::int32_t>(extent);
             mtp_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1);
-            for (std::uint32_t j = 0; j < window; ++j) {
-                mtp_host_ingress->current_drafts[row * window + j] =
-                    j < extent ? sequence.mtp_drafts[j] : sequence.ledger.back();
+            for (std::uint32_t j = 0; j < verify_drafts; ++j) {
+                mtp_host_ingress->current_drafts[row * verify_drafts + j] =
+                    j < extent ? (copies_row(row) ? copies[row].tokens[j] : sequence.mtp_drafts[j])
+                               : sequence.ledger.back();
             }
             for (std::uint32_t j = 0; j < width; ++j) {
                 const std::uint32_t position = frontier + std::min(j, extent);
@@ -708,9 +761,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         }
         refresh_draft_context_rows(lanes);
 
-        qwen3_5::MtpDecodeState frame = io.mtp_decode->narrowed(window);
+        qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_drafts, window);
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(0),
-                                                   round_replay_records(window), io,
+                                                   round_replay_records(verify_drafts), io,
                                                    prefill_hidden, prefill_chunk, proposal_head, stage_runtime.get(),
                                                    tripwire.get(), {}, adapted},
                                                   decoder->text_kv,
@@ -722,15 +775,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
 
         mark_workspace_usage(workspace_plan.mtp_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());
-        execution::mtp_decode_batch(schedule_state, batch, window, envelopes, forward,
-                                    execution::SpeculativePhase::Forward);
+        execution::mtp_decode_batch(schedule_state, batch, verify_drafts, window, envelopes,
+                                    forward, execution::SpeculativePhase::Forward);
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const auto extent = static_cast<std::size_t>(mtp_host_ingress->current_extents[row]);
             (void)fill_grammar_mask(masks, row,
-                                    {active_sequence(lanes[row]).mtp_drafts.data(), extent});
+                                    {copies_row(row) ? copies[row].tokens.data()
+                                                     : active_sequence(lanes[row]).mtp_drafts.data(),
+                                     extent});
         }
-        execution::mtp_decode_batch(schedule_state, batch, window, envelopes, finish,
-                                    execution::SpeculativePhase::Finish);
+        execution::mtp_decode_batch(schedule_state, batch, verify_drafts, window, envelopes,
+                                    finish, execution::SpeculativePhase::Finish);
         // Token log-probabilities for the rows that asked: the target's verify logits, one column
         // per licensed position (row-major, `width` columns a row).
         std::optional<qwen3_5::LogprobsOutput> logprobs;
@@ -788,9 +843,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 request.speculative_stats.rounds += 1;
                 request.speculative_stats.drafted_tokens += pcur;
                 request.speculative_stats.accepted_tokens += static_cast<std::uint32_t>(accepted_i);
-                for (std::int32_t i = 0; i < accepted_i; ++i) {
-                    request.speculative_stats.accepted_per_position[static_cast<std::size_t>(i)] +=
-                        1;
+                if (copies_row(row)) {
+                    request.speculative_stats.ngram_rounds += 1;
+                    request.speculative_stats.ngram_drafted_tokens += pcur;
+                    request.speculative_stats.ngram_accepted_tokens +=
+                        static_cast<std::uint32_t>(accepted_i);
+                    request.ngram_backoff.record(pcur, static_cast<std::uint32_t>(accepted_i));
+                } else {
+                    for (std::int32_t i = 0; i < accepted_i; ++i) {
+                        request.speculative_stats
+                            .accepted_per_position[static_cast<std::size_t>(i)] += 1;
+                    }
                 }
                 if (relaxed_drafting) {
                     request.speculative_stats.relaxed_kept +=
@@ -803,7 +866,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 .base_S        = base_S,
                 .prompt_tokens = 0,
                 .produced      = static_cast<std::uint32_t>(count_i),
-                .verify_drafts = window,
+                .verify_drafts = verify_drafts,
             };
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
