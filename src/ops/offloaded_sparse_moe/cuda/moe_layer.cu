@@ -1393,6 +1393,15 @@ __global__ void __launch_bounds__(kThreads)
     own = masked_reduce_add(0xFFFFFFFFU, own);
     if (lane == 0) { atomicAdd(&misses, own); }
     __syncthreads();
+    // No misses (most decode calls once the cache is warm): nothing to choose. The same state the
+    // selection below leaves for zero chosen jobs, without thread 0's walk over the widths.
+    if (misses == 0) {
+        if (threadIdx.x == 0) {
+            call->jobs    = 0;
+            call->pending = 0;
+        }
+        return;
+    }
     if (threadIdx.x == 0) {
         // A set error word means an earlier call's host stopped answering: publish nothing, so this
         // call's misses stay on the GPU and it does not wait out another heartbeat timeout.
@@ -1407,11 +1416,12 @@ __global__ void __launch_bounds__(kThreads)
         }
         // Widths ascend, so a width whose next job's slots do not fit leaves no room for a wider one:
         // the host's take_cpu_slots (cpu_selection.h).
+        // Widths past max_width take nothing (and nothing reads their entries), so the walk stops there.
         int m = 0, slots = 0;
-        for (int w = 1; w <= kWidths; ++w) {
+        for (int w = 1; w <= min(kWidths, max_width); ++w) {
             const int per = (w + moe::kMaxColumns - 1) / moe::kMaxColumns;
             first_slot[w] = slots;
-            take[w]       = w <= max_width ? min(width_misses[w], min(want - m, (cap - slots) / per)) : 0;
+            take[w]       = min(width_misses[w], min(want - m, (cap - slots) / per));
             m += take[w];
             slots += take[w] * per;
         }
