@@ -140,3 +140,19 @@ def test_redirect_on_same_host_keeps_credentials(server):
     remote.url = f"{server}/start"
     assert remote.read(0, 4) == DATA[:4]
     assert _Handler.seen_auth == ["Bearer secret", "Bearer secret"]
+
+
+def test_redirect_to_other_port_drops_credentials(server):
+    remote = RemoteFile(f"{server}/f", parallel=1)
+    remote._headers["Authorization"] = "Bearer secret"
+    other = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        _Handler.seen_auth.clear()
+        _Handler.redirect_to = f"http://127.0.0.1:{other.server_port}/f"
+        remote.url = f"{server}/start"
+        assert remote.read(0, 4) == DATA[:4]
+        assert _Handler.seen_auth == ["Bearer secret", None]
+    finally:
+        other.shutdown()
+        other.server_close()

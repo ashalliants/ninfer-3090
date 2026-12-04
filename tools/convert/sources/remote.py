@@ -41,12 +41,18 @@ def _hf_origin(url: str) -> bool:
     return parts.scheme == "https" and parts.hostname == "huggingface.co"
 
 
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, parts.port or default
+
+
 class _DropCredentialsOffOrigin(urllib.request.HTTPRedirectHandler):
-    """Follow redirects, but never carry the bearer token to a different host (Hugging Face's CDN needs none)."""
+    """Follow redirects, but never carry the bearer token to a different origin (Hugging Face's CDN needs none)."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and urllib.parse.urlsplit(newurl).hostname != urllib.parse.urlsplit(req.full_url).hostname:
+        if new is not None and _origin(newurl) != _origin(req.full_url):
             new.headers.pop("Authorization", None)
             new.unredirected_hdrs.pop("Authorization", None)
         return new
