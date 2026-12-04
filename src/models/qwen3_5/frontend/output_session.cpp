@@ -125,8 +125,16 @@ struct ReasoningCloseScan {
 // its following byte arrives, which keeps a quoted marker from closing the channel across a token
 // round. A constrained output's grammar admits only the exact canonical close framing, which then
 // closes wherever it appears, never implicitly at the end of the turn.
+//
+// Qwen4 serializes the close with no line break ("<think>reasoning</think>answer"), so under its tokenizer
+// (`bare`) the first marker closes wherever it appears.
 ReasoningCloseScan scan_reasoning_close(std::string_view text, bool exact_framing,
-                                        bool implicit_end) {
+                                        bool implicit_end, bool bare = false) {
+    if (bare) {
+        const std::size_t marker = text.find(kThinkClose);
+        if (marker != std::string_view::npos) { return ReasoningCloseScan{.close = marker}; }
+        return ReasoningCloseScan{.hold = longest_suffix_prefix(text, kThinkClose, true)};
+    }
     if (exact_framing) {
         constexpr std::string_view framing = fi::kCanonicalReasoningCloseSerialization;
         const std::size_t marker            = text.find(framing);
@@ -195,6 +203,7 @@ struct DecoderState {
     bool in_reasoning              = false;
     bool strip_content_leading     = false;
     bool exact_reasoning_framing   = false;
+    bool bare_reasoning_close      = false;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
@@ -210,6 +219,7 @@ struct SemanticThinkingState {
     bool control_pending                = false;
     bool applied                        = false;
     bool exact_reasoning_framing        = false;
+    bool bare_reasoning_close           = false;
     // Reasoning-loop guard: the words of the round being previewed (the committed history lives in
     // OutputSession::Impl, outside the per-round copy), a word cut by the last token, the next
     // check and what fired.
@@ -226,7 +236,8 @@ void feed_semantic_thinking(SemanticThinkingState& state, std::string_view bytes
     if (!state.in_reasoning || bytes.empty()) { return; }
     state.close_pending.append(bytes);
     const ReasoningCloseScan scan =
-        scan_reasoning_close(state.close_pending, state.exact_reasoning_framing, false);
+        scan_reasoning_close(state.close_pending, state.exact_reasoning_framing, false,
+                             state.bare_reasoning_close);
     if (scan.close != std::string::npos) {
         state.close_pending.clear();
         state.in_reasoning    = false;
@@ -336,7 +347,8 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
 
     state.think_marker_pending.append(text);
     const ReasoningCloseScan scan =
-        scan_reasoning_close(state.think_marker_pending, state.exact_reasoning_framing, false);
+        scan_reasoning_close(state.think_marker_pending, state.exact_reasoning_framing, false,
+                             state.bare_reasoning_close);
     if (scan.close != std::string::npos) {
         feed_channel(state, OutputChannel::Reasoning,
                      std::string_view(state.think_marker_pending).substr(0, scan.close), policy,
@@ -403,7 +415,8 @@ void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput&
     if (state.in_reasoning) {
         // A close marker still pending at the end of the turn is the model's implicit close.
         const ReasoningCloseScan scan =
-            scan_reasoning_close(state.think_marker_pending, state.exact_reasoning_framing, true);
+            scan_reasoning_close(state.think_marker_pending, state.exact_reasoning_framing, true,
+                                 state.bare_reasoning_close);
         const std::size_t split =
             scan.close != std::string::npos ? scan.close : state.think_marker_pending.size();
         feed_channel(state, OutputChannel::Reasoning,
@@ -464,6 +477,8 @@ public:
                                                ? thinking.effective_budget
                                                : thinking.budget;
         semantic.exact_reasoning_framing = grammar != nullptr;
+        state.bare_reasoning_close       = tokenizer->pipeline() == fi::Pipeline::Qwen4;
+        semantic.bare_reasoning_close    = state.bare_reasoning_close;
         semantic.loop                    = thinking.loop;
         // The semantic tracker counts the model's own thinking tokens for every response that
         // starts in thinking: the request log reports that count (model_thinking_tokens), so it

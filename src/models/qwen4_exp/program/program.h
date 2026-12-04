@@ -458,6 +458,10 @@ struct ProgramOptions {
     // argmax back to the token id. Empty: the full head.
     std::shared_ptr<const std::vector<std::int32_t>> mtp_draft_vocab;
     std::uint64_t mtp_draft_head_row_bytes = 0;
+    // The gathered rows requantized to IQ4_XS (a Q8_0 head, K a multiple of 256): half the bytes a
+    // draft step reads. Only the drafts change, never the output (verification decides it); V100,
+    // Qwen4-35B-A3B MTP3: +1.2% decode. mtp_draft_head_row_bytes stays the output head's row size.
+    bool mtp_draft_head_iq4 = false;
     // FlashNextOptions::mtp_rows_verify: a round with more than one eligible row speculates
     // genuinely in a single batched draft-and-verify (docs/maintainer/mtp-multi-row-lanes-design.md)
     // instead of always falling back to a plain round. Requires mtp_joint_acceptance. Off by
@@ -618,6 +622,8 @@ struct NgramFlagPlan {
 // ProgramDevicePlan::mtp_draft_head of these options: the gathered rows (rounded up to 256 bytes)
 // and an I32 id per row; 0 without a draft vocabulary or a drafter.
 [[nodiscard]] std::uint64_t plan_mtp_draft_head(const ProgramOptions& options);
+// Bytes of one stored draft-head row: the output head's, or its IQ4_XS size (mtp_draft_head_iq4).
+[[nodiscard]] std::uint64_t mtp_draft_head_stored_row_bytes(const ProgramOptions& options);
 // The head row offset of the ids in that block (the rows' bytes rounded up to 256).
 [[nodiscard]] std::uint64_t mtp_draft_head_ids_offset(const ProgramOptions& options);
 

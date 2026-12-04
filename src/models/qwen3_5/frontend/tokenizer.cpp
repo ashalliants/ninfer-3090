@@ -98,7 +98,13 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         require(no_normalizer, "normalizer");
         pipeline = Pipeline::Dsv4;
     } else {
-        if (root.contains("normalizer")) { require(type(root["normalizer"], "NFC"), "normalizer"); }
+        // Qwen4 has no normalizer and looks whole words up before merging (ignore_merges); Qwen3.5 applies NFC
+        // and always merges. The split regex and byte level are the same.
+        if (no_normalizer && model.value("ignore_merges", Json(false)) == true) {
+            pipeline = Pipeline::Qwen4;
+        } else if (root.contains("normalizer")) {
+            require(type(root["normalizer"], "NFC"), "normalizer");
+        }
         if (root.contains("pre_tokenizer")) {
             const auto& pre = root["pre_tokenizer"];
             require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
@@ -118,9 +124,10 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    // Inkling-2's BPE looks a whole word up in the vocabulary before merging; the others always merge.
-    require(model.value("ignore_merges", Json(false)) == (pipeline == Pipeline::Inkling2), "model.ignore_merges");
-    require(pipeline != Pipeline::Inkling2 || model.value("byte_fallback", Json(false)) == false,
+    // Inkling-2's and Qwen4's BPE look a whole word up in the vocabulary before merging; the others always merge.
+    const bool whole_words = pipeline == Pipeline::Inkling2 || pipeline == Pipeline::Qwen4;
+    require(model.value("ignore_merges", Json(false)) == whole_words, "model.ignore_merges");
+    require(!whole_words || model.value("byte_fallback", Json(false)) == false,
             "model.byte_fallback");
     return pipeline;
 }
@@ -272,6 +279,17 @@ AddedToken parse_added_token_decoder_entry(int id, const Json& item, std::string
     return token;
 }
 
+// Qwen4's tokenizer marks the reasoning and tool-call markers special; Qwen3.5's does not. The serving
+// frontend finds reasoning and tool calls in the presented text, as for Qwen3.5, so under the Qwen4 pipeline
+// these markers are presented (not skipped). Ids, encoding and the chat template are unchanged.
+void present_qwen4_markup(AddedToken& token, Pipeline pipeline) {
+    if (pipeline != Pipeline::Qwen4) { return; }
+    for (const std::string_view marker :
+         {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}) {
+        if (token.content == marker) { token.special = false; }
+    }
+}
+
 // `normalized` asks for the normalizer to run over the token before matching; a pipeline without one (Dsv4,
 // Inkling2) makes it irrelevant, so it is accepted there.
 void validate_supported_added_token(const AddedToken& token, std::string_view label, Pipeline pipeline) {
@@ -316,6 +334,7 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
     for (const Json& item : added) {
         AddedToken token = parse_added_token(item, label);
         validate_supported_added_token(token, label, pipeline);
+        present_qwen4_markup(token, pipeline);
         const auto index = static_cast<std::size_t>(token.id);
         // DeepSeek-V4's tokenizer.json lists its first control tokens (BOS, EOS, pad) in the vocabulary too,
         // with the same id and content: that is the same token twice, not a clash.
@@ -366,6 +385,7 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
         }
         AddedToken token = parse_added_token_decoder_entry(id, item.value(), label);
         validate_supported_added_token(token, label, pipeline);
+        present_qwen4_markup(token, pipeline);
 
         const auto existing_id = token_by_id.find(id);
         if (existing_id != token_by_id.end()) {
@@ -858,6 +878,7 @@ public:
         case Pipeline::Inkling2:
             return inkling2_word_end(text_, begin);
         case Pipeline::Qwen:
+        case Pipeline::Qwen4:
             break;
         }
         return qwen_word_end(text_, begin);
@@ -1248,7 +1269,9 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  bpe_merge_rules_, byte_token_ids_, options.max_tokens, scratch,
-                                 pipeline_ == Pipeline::Inkling2 ? &vocab_token_to_id_ : nullptr);
+                                 pipeline_ == Pipeline::Inkling2 || pipeline_ == Pipeline::Qwen4
+                                     ? &vocab_token_to_id_
+                                     : nullptr);
         boundary_cursor = request_end;
         return complete;
     };

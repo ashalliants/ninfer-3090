@@ -30,7 +30,7 @@ import json
 from pathlib import Path
 from typing import Mapping
 
-from tools.artifact.formats import ggml_record_format
+from tools.artifact.formats import GGML_REC_NVFP4_NVFP4, ggml_record_format
 
 from . import inkling2, inkling2_dspark, inkling2_tokenizer, inkling2_vision
 from .inkling2 import Inkling2Error
@@ -42,6 +42,8 @@ from .resources import token_domain
 from .sources.gguf import GgufModel, tensor_source
 
 MODEL_TYPE = "inkling2_text"
+# The one expert record format the Inkling-2 engine runs.
+INKLING2_EXPERT_RECORD = GGML_REC_NVFP4_NVFP4
 RESOURCE_ROLES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
 
 # The mathematical input of each projection, by role (a label for the recipe's activation policy; the model's
@@ -167,6 +169,12 @@ def build_model(gguf: GgufModel, *, resource_overrides: Mapping[str, str | Path]
             record = ggml_record_format(f"ggml_{gate_up_type.lower()}", f"ggml_{down_type.lower()}")
         except ValueError as error:
             raise Inkling2Error(f"layer {layer}: {error}") from None
+        if record != INKLING2_EXPERT_RECORD:
+            # The engine runs only NVFP4 records (src/models/inkling2/load.cpp): refuse here, not at load.
+            raise Inkling2Error(
+                f"layer {layer}: no expert record format the Inkling-2 engine runs holds "
+                f"{gate_up_type} gate/up with {down_type} down"
+            )
         experts, hidden, intermediate = down.shape
         source = ExpertRecordSource(
             (experts, hidden, intermediate),

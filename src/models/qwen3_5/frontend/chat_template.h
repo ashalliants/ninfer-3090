@@ -140,11 +140,13 @@ public:
                                       const PreparationControl& control = {}) const;
 
 private:
-    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens, bool four_efforts)
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), four_efforts_(four_efforts) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
+    // Qwen4's template takes only xhigh, high, low and off: the protocol's efforts are mapped onto those.
+    bool four_efforts_ = false;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

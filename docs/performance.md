@@ -17,6 +17,31 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (2026-12-04)
+
+The model's first figures, served through `ninfer-serve` at 200 W, 2026-12-04, with no thermal
+throttling. Each figure is the mean of warm runs of 512 tokens at temperature 0.6, with MTP2 or MTP3 and
+`--cpu-verify-misses`. MTP2 and MTP3 come from an A B B A run: MTP2 is the better default by 0.25%
+on the geometric mean.
+
+| | story | code | Chinese | French | thinking |
+|---|---:|---:|---:|---:|---:|
+| Decode, MTP3, tok/s | 108.9 | 138.5 | 102.2 | 110.6 | **135.6** |
+| Decode, MTP2, tok/s | **109.8** | **139.4** | **103.7** | **111.8** | 133.5 |
+
+These come from 84 / 98 / 79 / 86 / 103 on the first serving build. In between, a series of
+kernel changes kept 12 greedy answers identical. The largest were:
+- the CPU miss-service plan returning early when every expert is cached (+2.3%);
+- the fused hyper-connection mixer fitted to H = 2048;
+- one launch per Q8_0 projection pair;
+- an IQ4_XS draft head.
+
+Context reaches 1,048,576 tokens. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K.
+Conditions, flags and what was tried without gain are in
+[docs/tesla-v100.md](tesla-v100.md#qwen4-35b-a3b) and
+[the maintainer doc](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf).
+RTX 3090: NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B batched prefill of a burst (2026-12-01, opt-in)
 
 `--prefill-batch-tokens N` prefills several waiting prompts as one step: each layer's projections and

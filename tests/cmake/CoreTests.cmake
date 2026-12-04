@@ -100,6 +100,9 @@ endif()
 ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_pinned_upload_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_pinned_upload.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core)
 

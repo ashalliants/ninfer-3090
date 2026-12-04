@@ -148,6 +148,10 @@ struct RecordGeometry {
     std::uint64_t bytes             = 0; // record bytes (the minimum record_stride)
     std::uint64_t gate_up_row_bytes = 0;
     std::uint64_t down_row_bytes    = 0;
+    // The bank's expert shape (record_geometry(format, shape)): gate/up rows have `hidden` values, down rows
+    // `intermediate`. record_geometry(format) gives [2560, 640].
+    std::int32_t hidden       = kHidden;
+    std::int32_t intermediate = kIntermediate;
 };
 
 // Throws std::invalid_argument for a format this Op does not support.
@@ -182,10 +186,14 @@ enum class CpuIsa : std::uint8_t { kScalar, kAvx2 };
 // Bit-identical to every GPU placement and to CpuExpertTeam.
 void expert_forward_cpu(CpuIsa isa, QType format, const std::uint8_t* record, int ncols,
                         const std::uint16_t* const* x, std::uint16_t* const* y);
+// The same for an expert of `shape` (hidden and intermediate multiples of 64; Qwen4-35B-A3B's kQwen4A3bShape).
+void expert_forward_cpu(CpuIsa isa, QType format, MoeShape shape, const std::uint8_t* record, int ncols,
+                        const std::uint16_t* const* x, std::uint16_t* const* y);
 
 struct CpuExpertJob {
     const std::uint8_t* record = nullptr;
     QType format               = QType::BF16;
+    MoeShape shape{};          // the expert's shape, at most the team's (Options::shape)
     int ncols                  = 0; // 1..kMaxColumns
     const std::uint16_t* x[kMaxColumns]{};
     std::uint16_t* y[kMaxColumns]{};
@@ -202,6 +210,8 @@ public:
         CpuIsa isa          = best_cpu_isa();
         int max_jobs        = 16; // per round
         int spin_iterations = 1 << 16;
+        // The largest expert shape a job may have (sizes the team's buffers).
+        MoeShape shape{};
         // Optional liveness word: every worker atomically increments it as it takes each work item,
         // so it keeps changing for as long as a round makes progress (CpuMissService's heartbeat).
         std::uint32_t* progress = nullptr;
@@ -423,9 +433,12 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 [[nodiscard]] std::size_t moe_experts_narrow_workspace_bytes(offloaded_moe::MoeShape shape, std::int32_t max_jobs,
                                                              std::int32_t entries, std::int32_t columns,
                                                              bool precast_input = false);
+//
+// Qwen4-35B-A3B's kQwen4A3bShape also takes CPU-served misses (MoeExpertSource::cpu, a CpuMissService of that shape),
+// as moe_experts does at [2560, 640]: with wait_for_cpu == false the caller places them with moe_experts_cpu_wait.
 void moe_experts_narrow(offloaded_moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch,
                         const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                        Tensor& outputs, cudaStream_t stream);
+                        Tensor& outputs, cudaStream_t stream, bool wait_for_cpu = true);
 
 /// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
 /// its outputs; a no-op when that call published no request.
@@ -472,6 +485,8 @@ public:
         int pcie_divisor    = 3;  // misses / pcie_divisor stay on the GPU (0: none)
         int max_job_columns = kMaxColumns;
         CpuIsa isa          = best_cpu_isa();
+        // Every layer's expert shape ([2560, 640]; Qwen4-35B-A3B: kQwen4A3bShape).
+        MoeShape shape{};
     };
 
     CpuMissService(std::vector<Layer> layers, Options options);

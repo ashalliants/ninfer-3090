@@ -9,7 +9,8 @@
 //   Rn = R * (mean R^2 + eps)^-1/2 * w per stream; z = W_down Rn; m = SiLU(z[:rank] / S);
 //   inject = 2 sigmoid(z[rank:] / S); u = W_up m; x = (1/S) sum_s sigmoid(u[sH + d]) Rn[sH + d].
 //
-// Cases: Flash-Next's geometry (S = 4, H = 2560, rank 320; the block mixers carry 4 injection
+// Cases (the BF16 ones also at Qwen4-35B-A3B's H = 2048, rank 256, whose fused route is the H = 2048 instance):
+// Flash-Next's geometry (S = 4, H = 2560, rank 320; the block mixers carry 4 injection
 // rows, the final mixer none) at T = 1, 4, 5, 8, 9, 16 (the fused route) and 17, 64, 513 (the
 // composed route, across Linear's BF16 tiers); column invariance of the fused route (each column
 // of a 16-column call bit-identical to that column alone, and a 5-column call equal to the
@@ -63,6 +64,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -73,7 +75,15 @@ namespace t = ninfer::test;
 using ninfer::DType;
 using ninfer::Tensor;
 
-constexpr int kS = 4, kH = 2560, kRank = 320, kW = kS * kH;
+// The geometry under test: Flash-Next's (H = 2560, rank 320) for every case, and the BF16 mix cases again at
+// Qwen4-35B-A3B's (H = 2048, rank 256), set by set_geometry.
+constexpr int kS = 4;
+int kH = 2560, kRank = 320, kW = kS * kH;
+void set_geometry(int hidden, int rank) {
+    kH    = hidden;
+    kRank = rank;
+    kW    = kS * kH;
+}
 constexpr float kEps = 1e-6F;
 
 int failures = 0;
@@ -878,12 +888,14 @@ int main() {
         }
         cudaStream_t stream = nullptr;
         t::cuda_check(cudaStreamCreate(&stream), "stream");
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}}) {
+        set_geometry(hidden, rank);
         for (const bool inject : {true, false}) {
             Problem p = make_problem(inject);
             const std::size_t capacity = ninfer::ops::hyper_connection_mix_workspace_capacity_bytes(
                 p.down_w, p.up_w, ninfer::ops::LinearPolicy::A16Only, kS, kRank, 513);
             ninfer::WorkspaceArena ws(capacity);
-            const std::string tag = inject ? "inject" : "no inject";
+            const std::string tag = std::string(inject ? "inject" : "no inject") + " H=" + std::to_string(kH);
             for (const int T : {1, 4, 5, 8, 9, 16, 17, 64, 513}) {
                 if (T == 513 && !inject) { continue; } // one composed case past Linear's 512 tier
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
@@ -921,6 +933,8 @@ int main() {
             check(captured17.x == eager17.x && captured17.inject == eager17.inject,
                   tag + ": a graph-captured composed call equals the eager call");
         }
+        }
+        set_geometry(2560, 320); // the int8 and fused-read cases below are Flash-Next's
         // Shapes that disagree are refused.
         {
             Problem p = make_problem(true);

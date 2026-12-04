@@ -57,6 +57,7 @@
 #include "models/qwen4_exp/program/context_cache.h"
 #include "models/qwen4_exp/program/constrained_window.h"
 #include "models/qwen4_exp/program/cpu_error_word.h"
+#include "ninfer/ops/requantize.h"
 #include "models/qwen4_exp/program/draft_policy.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 #include "models/qwen4_exp/program/expert_residency.h"
@@ -461,6 +462,35 @@ struct IoLayout {
         out.bytes = align(out.ngram + row_bytes * columns);
         return out;
     }
+
+    // The ranges of the block before the n-gram rows that a call of `columns` columns (and up to
+    // `columns` drafter cells, draft steps or lanes) can write: each region's first `cap` bytes, cap
+    // 16 bytes a column (no region holds more than 12 a column, nor more than columns + 1 entries).
+    // Empty when they would not be much smaller than the whole prefix (then upload that).
+    std::vector<UploadRange> prefix_ranges(std::size_t columns) const {
+        std::size_t starts[] = {ids, positions, rope, block_rope, logit_columns, rows_slots, rows_rope,
+                                rows_block, steer, lora, vision_columns, mtp_vision_columns, mtp_ids, mtp_cells,
+                                mtp_rope, mtp_block_rope, draft_cells, draft_rope, draft_block_rope, draft_anchor};
+        std::sort(std::begin(starts), std::end(starts));
+        const std::size_t cap = 16 * (columns + 2);
+        std::vector<UploadRange> out;
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < std::size(starts); ++i) {
+            if (i > 0 && starts[i] == starts[i - 1]) { continue; } // regions a model lacks share a start
+            std::size_t next = ngram;
+            for (std::size_t j = i + 1; j < std::size(starts); ++j) {
+                if (starts[j] > starts[i]) {
+                    next = starts[j];
+                    break;
+                }
+            }
+            const std::size_t bytes = std::min(next - starts[i], cap);
+            if (bytes > 0) { out.push_back({starts[i], bytes}); }
+            total += bytes;
+        }
+        if (out.size() > static_cast<std::size_t>(kMaxUploadRanges) || 4 * total > ngram) { return {}; }
+        return out;
+    }
 };
 
 // MTP speculation's device memory (one allocation): the verification records (GDN replay
@@ -647,16 +677,17 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
                    "remove --vision");
         }
     }
-    // The CPU expert path (miss service, worker team), the register gate/up variant and the int8 and
-    // fused-read mixer routes are built for Qwen3.8-Flash-Next's geometry only: experts [E, 2560, 640]
-    // and hidden 2560. The routed Qwen4-35B-A3B ([256, 2048, 512]) runs its experts on the GPU's narrow
-    // route alone (ops::offloaded_moe::kQwen4A3bShape).
+    // The CPU expert path (miss service, worker team) serves Qwen3.8-Flash-Next's experts [E, 2560, 640] and the
+    // routed Qwen4-35B-A3B's [256, 2048, 512] (ops::offloaded_moe::kQwen4A3bShape, the narrow route); the register
+    // gate/up variant and the int8 and fused-read mixer routes are built for Flash-Next's geometry only.
     if (c.moe && (c.hidden_size != 2560 || c.moe->intermediate != 640)) {
         const std::string shape = " is built for Qwen3.8-Flash-Next's [E, 2560, 640] experts only, not this model's [" +
                                   std::to_string(c.moe->experts) + ", " + std::to_string(c.hidden_size) + ", " +
                                   std::to_string(c.moe->intermediate) + "]: remove it";
-        if (o.cpu_verify_misses) { refuse("--cpu-verify-misses" + shape); }
-        if (o.prefill_cpu_share_num != 0) { refuse("--prefill-cpu-share" + shape); }
+        const bool qwen4_a3b = c.hidden_size == ops::offloaded_moe::kQwen4A3bShape.hidden &&
+                               c.moe->intermediate == ops::offloaded_moe::kQwen4A3bShape.intermediate;
+        if (o.cpu_verify_misses && !qwen4_a3b) { refuse("--cpu-verify-misses" + shape); }
+        if (o.prefill_cpu_share_num != 0 && !qwen4_a3b) { refuse("--prefill-cpu-share" + shape); }
         if (o.moe_gate_up_registers) { refuse("--moe-gate-up-registers" + shape); }
     }
     if (c.hidden_size != 2560) {
@@ -1428,7 +1459,34 @@ public:
         auto* base  = static_cast<std::byte*>(draft_head_.p);
         auto* map   = reinterpret_cast<std::int32_t*>(base + mtp_draft_head_ids_offset(options_));
         CUDA_CHECK(cudaMemcpy(map, ids.data(), 4ULL * ids.size(), cudaMemcpyHostToDevice));
-        draft_head_weight_ = execution::gather_head_rows(head, map, rows, base, device_.stream);
+        if (!options_.mtp_draft_head_iq4) {
+            draft_head_weight_ = execution::gather_head_rows(head, map, rows, base, device_.stream);
+        } else {
+            // The rows gathered a chunk at a time into a scratch block and requantized from there
+            // to IQ4_XS, each chunk's rows at their place in the head.
+            if (head.qtype != QType::GGML_Q8_0 || head.k % 256 != 0) {
+                throw std::logic_error("Qwen4: the IQ4_XS draft head needs a Q8_0 output head of K a multiple of 256");
+            }
+            constexpr std::int32_t kChunk = 8192;
+            const std::uint64_t stored    = mtp_draft_head_stored_row_bytes(options_);
+            DeviceBuffer scratch(static_cast<std::uint64_t>(std::min(kChunk, rows)) * row_bytes);
+            for (std::int32_t first = 0; first < rows; first += kChunk) {
+                const std::int32_t n = std::min(kChunk, rows - first);
+                (void)execution::gather_head_rows(head, map + first, n, scratch.p, device_.stream);
+                ops::requantize_q8_0_to_iq4_xs(scratch.p, base + static_cast<std::uint64_t>(first) * stored, n, head.k,
+                                               device_.stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            draft_head_weight_                 = head;
+            draft_head_weight_.qtype           = QType::GGML_IQ4_XS;
+            draft_head_weight_.group           = 256;
+            draft_head_weight_.payload         = base;
+            draft_head_weight_.qdata           = base;
+            draft_head_weight_.payload_bytes   = static_cast<std::uint64_t>(rows) * stored;
+            draft_head_weight_.shape[0]        = rows;
+            draft_head_weight_.padded_shape[0] = rows;
+            draft_head_weight_.n               = rows;
+        }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         draft_head_ids_ = map;
     }
@@ -1578,6 +1636,7 @@ public:
         o.workers     = p.workers;
         o.max_jobs    = p.max_jobs;
         o.max_columns = p.max_columns;
+        o.shape       = {static_cast<std::int32_t>(c_.hidden_size), static_cast<std::int32_t>(c_.moe->intermediate)};
         cpu_error_.emplace(64);
         std::memset(cpu_error_->data(), 0, 64);
         void* mapped = nullptr;
@@ -3665,13 +3724,28 @@ private:
         write_inputs(begin, width);
         write_mtp_chunk(begin, width);
         call_vision_ = stage_vision(begin, width);
-        upload_pinned(io_device_.p, io_host_.data(), plan_.io.ngram, device_.stream);
+        upload_input_words(width);
     }
 
     // The same in two uploads, so the forward's front can start before the rows are read.
     void upload_inputs(std::int32_t begin, std::int32_t width) {
         write_inputs(begin, width);
-        upload_pinned(io_device_.p, io_host_.data(), plan_.io.ngram, device_.stream);
+        upload_input_words(width);
+    }
+
+    // The input words of a call of `width` columns: for a narrow call (decode, drafting,
+    // verification) only the start of each region, not the whole prefix sized for the widest
+    // prefill chunk (~360 KiB at 8192 columns: ~120 us of zero-copy reads a round on a V100's x4
+    // link).
+    void upload_input_words(std::int32_t width) {
+        const auto columns = static_cast<std::size_t>(std::max({width, plan_.max_width, plan_.drafts + 1}));
+        const std::vector<UploadRange> ranges = plan_.io.prefix_ranges(columns);
+        if (ranges.empty()) {
+            upload_pinned(io_device_.p, io_host_.data(), plan_.io.ngram, device_.stream);
+        } else {
+            upload_pinned_ranges(io_device_.p, io_host_.data(), ranges.data(), static_cast<int>(ranges.size()),
+                                 device_.stream);
+        }
     }
     void upload_rows(std::int32_t begin, std::int32_t width) {
         const std::size_t rows = read_rows(begin, width);
@@ -5145,7 +5219,7 @@ private:
         write_inputs(S, W);
         auto* columns = reinterpret_cast<std::int32_t*>(static_cast<std::byte*>(io_host_.data()) + plan_.io.logit_columns);
         for (std::int32_t j = 0; j < W; ++j) { columns[j] = j; }
-        upload_pinned(io_device_.p, io_host_.data(), plan_.io.ngram, s);
+        upload_input_words(W); // on device_.stream, which is s
         // Acceptance's inputs: the drafts, their count, the length (sampling positions) and anchor.
         auto* words = spec_words_host();
         for (std::int32_t j = 0; j < K; ++j) { words[sp.w_drafts + j] = drafts[static_cast<std::size_t>(j)]; }
@@ -6853,10 +6927,16 @@ std::uint64_t plan_steering(const ProgramOptions& options, const TextConfig& con
            sizeof(float);
 }
 
+std::uint64_t mtp_draft_head_stored_row_bytes(const ProgramOptions& options) {
+    if (!options.mtp_draft_head_iq4) { return options.mtp_draft_head_row_bytes; }
+    // A Q8_0 row of K values is K / 32 * 34 bytes; its IQ4_XS copy K / 256 * 136.
+    return options.mtp_draft_head_row_bytes / 34 * 32 / 256 * 136;
+}
+
 std::uint64_t mtp_draft_head_ids_offset(const ProgramOptions& options) {
     if (!options.mtp_draft_vocab || options.mtp_draft_tokens == 0) { return 0; }
     const std::uint64_t rows = options.mtp_draft_vocab->size();
-    return (rows * options.mtp_draft_head_row_bytes + 255) / 256 * 256;
+    return (rows * mtp_draft_head_stored_row_bytes(options) + 255) / 256 * 256;
 }
 
 std::uint64_t plan_mtp_draft_head(const ProgramOptions& options) {

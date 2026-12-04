@@ -116,8 +116,24 @@ struct Format<QType::GGML_Q8_0> {
     __device__ static void decode(const std::uint8_t* row, int s, const Tables&, SubBlock& out) {
         const std::uint8_t* b = row + s * kBlockBytes;
         out.scale[0] = out.scale[1] = load_half(b);
+#if defined(NINFER_SM70)
+        // Volta: the 32 values in eight aligned 4-byte loads (and a ninth when they sit at 2 mod 4, as in every
+        // other 34-byte block) and a funnel shift, instead of sixteen 2-byte loads: the same bytes, so the same
+        // values. The ninth word ends 2 bytes past the values, inside the next block's scale, or for a row's last
+        // block inside the 4-byte word that holds its final bytes.
+        const auto qs        = reinterpret_cast<std::uintptr_t>(b + 2);
+        const auto* w        = reinterpret_cast<const std::uint32_t*>(qs & ~std::uintptr_t{3});
+        const unsigned shift = static_cast<unsigned>(qs & 2U) * 8U;
+        std::uint32_t words[9];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) words[i] = w[i];
+        words[8] = shift != 0U ? w[8] : 0U;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out.v[i] = static_cast<int>(__funnelshift_r(words[i], words[i + 1], shift));
+#else
 #pragma unroll
         for (int w = 0; w < 8; ++w) out.v[w] = load_i32_b2(b + 2 + 4 * w);
+#endif
     }
 };
 

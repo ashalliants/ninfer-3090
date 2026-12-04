@@ -25,6 +25,12 @@ using S2 = Bf16RowTailSchedule<Bf16KTailSchedule<Bf16A16SlicedKMmaSchedule<16, 1
 using S3 = Bf16RowTailSchedule<Bf16KTailSchedule<Bf16A16TmaMmaSchedule<32, 64, 64, 16, 8, 4, 1>>>;
 } // namespace
 
+// linear_columnwise on an untuned shape: the columns form of the one-column GEMV above (whole row
+// tiles only).
+Bf16Launch select_bf16_generic_columns(std::int32_t rows) {
+    return rows % S0::kBlockRows == 0 ? launch_bf16_gemv_columns<S0> : nullptr;
+}
+
 Bf16Launch select_bf16_generic(std::int32_t rows, std::int32_t tokens) {
     const bool whole_rows = rows % S0::kBlockRows == 0;
     if (whole_rows && tokens <= 1) return launch_bf16_gemv<S0>;

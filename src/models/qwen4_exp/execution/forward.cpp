@@ -70,7 +70,7 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceA
 
 // Two projections of one input: one linear_pair launch for decode-width calls over GGML weights
 // (the same outputs as two linears, bit for bit) when the pair's shape and formats are registered
-// (Qwen3.8-Flash-Next's; the Qwen4 shapes take two linears) and both policies admit A8 (the only GGML profile;
+// (Qwen3.8-Flash-Next's, and Qwen4-35B-A3B's Q8_0 pairs) and both policies admit A8 (the only GGML profile;
 // linear() rejects A16Only for them, so the pair must not bypass that), else two linears. Under
 // ForwardOptions::ggml_decode_mma always two linears: linear_pair is the dp4a route's.
 void project_pair(const Tensor& x, const LinearParameters& a, const LinearParameters& b, Tensor& out_a, Tensor& out_b,
@@ -1013,7 +1013,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     Tensor beta = work_->alloc(DType::FP32, {NV, T});
     // a and b straight from the control projection's halves (no split); the gates are computed in
     // the convolution's launch below.
-    const bool packed_gates = NV == 48;
+    const bool packed_gates = NV == 48 || NV == 32; // the gate job's head counts (gdn_gate_job.h)
     if (!packed_gates) {
         Tensor a = work_->alloc(DType::BF16, {NV, T});
         Tensor b = work_->alloc(DType::BF16, {NV, T});
@@ -1416,8 +1416,8 @@ Tensor Forward::gdn_rows(const GdnParameters& p, const Tensor& x, std::uint32_t 
     project_verify(x, p.control, ab, /*columnwise=*/true);
     Tensor gate = work_->alloc(DType::FP32, {NV, B});
     Tensor beta = work_->alloc(DType::FP32, {NV, B});
-    // a and b straight from the control projection's halves (no split).
-    if (NV == 48) {
+    // a and b straight from the control projection's halves (no split), at the gate job's head counts.
+    if (NV == 48 || NV == 32) {
         ops::gdn_gating_decay_packed(ab, p.decay, p.dt_bias, gate, beta, s);
     } else {
         Tensor a = work_->alloc(DType::BF16, {NV, B});
@@ -1666,8 +1666,8 @@ Tensor Forward::gdn_rows_verify(const GdnParameters& p, const Tensor& x, std::ui
     project_verify(x, p.control, ab, /*columnwise=*/true);
     Tensor gate = work_->alloc(DType::FP32, {NV, T});
     Tensor beta = work_->alloc(DType::FP32, {NV, T});
-    // a and b straight from the control projection's halves (no split).
-    if (NV == 48) {
+    // a and b straight from the control projection's halves (no split), at the gate job's head counts.
+    if (NV == 48 || NV == 32) {
         ops::gdn_gating_decay_packed(ab, p.decay, p.dt_bias, gate, beta, s);
     } else {
         Tensor a = work_->alloc(DType::BF16, {NV, T});

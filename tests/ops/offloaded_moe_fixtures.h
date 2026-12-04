@@ -57,6 +57,7 @@ inline const char* format_name(QType format) {
     case QType::GGML_REC_IQ3_S_Q2_0: return "iq3_s+q2_0";
     case QType::GGML_REC_IQ3_S_IQ4_NL: return "iq3_s+iq4_nl";
     case QType::GGML_REC_IQ4_XS_IQ4_NL: return "iq4_xs+iq4_nl";
+    case QType::GGML_REC_Q8_0_Q8_0: return "q8_0+q8_0";
     default: return "?";
     }
 }
@@ -109,7 +110,7 @@ inline void fill_blocks(QType format, std::uint8_t* out, std::size_t blocks, flo
 //   - IQ2_XXS, IQ2_XS, IQ2_S: grid values up to 43 times (2 ls + 1) / 8 <= 3.9;
 //   - IQ1_M: up to 9/8 * 15;
 //   - IQ3_XXS: grid values up to 62 times (2 ls + 1) / 4 <= 7.75; IQ3_S: up to 15 times 31;
-//   - IQ4_XS: codebook values up to 127 times |ls - 32| <= 32; IQ4_NL: up to 127;
+//   - IQ4_XS: codebook values up to 127 times |ls - 32| <= 32; IQ4_NL and Q8_0: up to 127 (128);
 //   - Q2_0 (down): codes in [-1, 2].
 inline float block_scale(QType format) {
     switch (format) {
@@ -117,7 +118,8 @@ inline float block_scale(QType format) {
     case QType::GGML_IQ3_XXS:
     case QType::GGML_IQ3_S:
     case QType::GGML_IQ4_XS:
-    case QType::GGML_IQ4_NL: return 1.25e-4F;
+    case QType::GGML_IQ4_NL:
+    case QType::GGML_Q8_0: return 1.25e-4F;
     case QType::GGML_Q2_0: return 4.0e-3F;
     default: return 3.0e-4F;
     }

@@ -611,6 +611,67 @@ __device__ __forceinline__ void row_dots(const std::uint8_t* rows, std::uint32_t
     }
 }
 
+// Volta, Q8_0 records: gate_up_kernel decodes its rows where the record is instead of staging the
+// slice in shared memory first (down_kernel's kDownInPlace, for the same reason: the staging copy is
+// synchronous there, and a staged Q8_0 slice of 70 KB leaves one CTA per SM, so loads and compute never
+// overlap). The rows' bytes, and so the bits, are the same.
+template <QType F>
+constexpr bool kGateUpInPlace =
+#if defined(NINFER_SM70)
+    F == QType::GGML_Q8_0;
+#else
+    false;
+#endif
+
+// row_dots for rows of 16 sub-blocks (Qwen4-35B-A3B's down rows, 512 values), two rows at once: half-warp h
+// takes rows h R .. h R + R - 1 of `rows`, lane l of it sub-block l of each. Canonically lanes 16-31 hold no
+// sub-block of a 16-sub-block row (their partials stay 0.0), so the butterfly's first step adds 0.0 to lanes 0-15
+// and its later steps stay within them: here each half applies __fadd_rn(v, 0.0F) and then steps 8, 4, 2, 1, the
+// same operations on the same operands. Every lane returns its half's row r, column c in v[r][c].
+template <QType F, int NC, int R>
+__device__ __forceinline__ void row_dots_half16(const std::uint8_t* rows, std::uint32_t row_bytes, const std::int8_t* q,
+                                                const float* d, int groups, int n, float (&v)[R][NC],
+                                                const typename moe::device::ExpertFormat<F>::Table& grid) {
+    const int lane = threadIdx.x % 32, s = lane & 15;
+    rows += static_cast<std::size_t>(lane >> 4) * R * row_bytes;
+    moe::device::Sub w[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        w[r] = moe::device::ExpertFormat<F>::decode(rows + static_cast<std::size_t>(r) * row_bytes, s, grid);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) { v[r][c] = 0.0F; }
+        if (c < n) {
+            const int4* a  = reinterpret_cast<const int4*>(q + (c * groups + s) * canon::kA8Values);
+            const int4 a0  = a[0], a1 = a[1];
+            const float da = d[c * groups + s];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int lo = __dp4a(w[r].v[0], a0.x, 0);
+                lo     = __dp4a(w[r].v[1], a0.y, lo);
+                lo     = __dp4a(w[r].v[2], a0.z, lo);
+                lo     = __dp4a(w[r].v[3], a0.w, lo);
+                int hi = __dp4a(w[r].v[4], a1.x, 0);
+                hi     = __dp4a(w[r].v[5], a1.y, hi);
+                hi     = __dp4a(w[r].v[6], a1.z, hi);
+                hi     = __dp4a(w[r].v[7], a1.w, hi);
+                v[r][c] = canon::accumulate(v[r][c], w[r].c, da, w[r].m0 * lo + w[r].m1 * hi);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            v[r][c] = __fadd_rn(v[r][c], 0.0F); // the butterfly's step 16: the other half's partial is 0.0
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) { v[r][c] = __fadd_rn(v[r][c], __shfl_xor_sync(0xFFFFFFFFU, v[r][c], o)); }
+        }
+    }
+}
+
 template <class Dm, int NC>
 struct GateUpShared {
     alignas(16) std::int8_t xq[NC * Dm::kHidden];
@@ -645,8 +706,9 @@ __global__ void __launch_bounds__(kThreads)
     constexpr int U       = kUnitRows;
     constexpr int RG      = kGateUpRowsPerWarp;
     const int slice_bytes = U * static_cast<int>(g.gate_up_row_bytes);
-    std::uint8_t* stage   = smem_raw;
-    auto& sm              = *reinterpret_cast<GateUpShared<Dm, NC>*>(smem_raw + 2 * slice_bytes);
+    constexpr bool kInPlace = kGateUpInPlace<F>;
+    std::uint8_t* stage     = smem_raw;
+    auto& sm = *reinterpret_cast<GateUpShared<Dm, NC>*>(smem_raw + (kInPlace ? 0 : 2 * slice_bytes));
     const int job         = job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
     const int expert           = dispatch.jobs[job];
@@ -654,8 +716,18 @@ __global__ void __launch_bounds__(kThreads)
     const std::uint8_t* record = job_record(source, job_records, expert, job);
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
     const std::size_t slice = static_cast<std::size_t>(u) * slice_bytes;
-    stage_async(record + slice, stage, slice_bytes);
-    stage_async(record + g.up_offset + slice, stage + slice_bytes, slice_bytes);
+    if constexpr (!kInPlace) {
+        stage_async(record + slice, stage, slice_bytes);
+        stage_async(record + g.up_offset + slice, stage + slice_bytes, slice_bytes);
+    }
+    // Row r (r < U: gate row U u + r, else up row U u + r - U): staged, or in the record.
+    const auto row_at = [&](int r) -> const std::uint8_t* {
+        if constexpr (kInPlace) {
+            return record + (r < U ? slice : g.up_offset + slice) + static_cast<std::size_t>(r % U) * g.gate_up_row_bytes;
+        } else {
+            return stage + static_cast<std::size_t>(r) * g.gate_up_row_bytes;
+        }
+    };
     const auto grid = moe::device::ExpertFormat<F>::table();
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     constexpr int kSubs = Dm::kHidden / canon::kA8Values;
@@ -672,16 +744,17 @@ __global__ void __launch_bounds__(kThreads)
         }
         // Gate rows once the gate half has landed, then up rows (later passes find both staged).
         for (int half = 0; half < 2; ++half) {
-            if (half == 0) {
-                stage_wait_but_one();
-            } else {
-                stage_wait();
+            if constexpr (!kInPlace) {
+                if (half == 0) {
+                    stage_wait_but_one();
+                } else {
+                    stage_wait();
+                }
             }
-            __syncthreads();
+            if (!kInPlace || half == 0) { __syncthreads(); } // the cast columns, and the staged half
             for (int row0 = half * U + RG * warp; row0 < (half + 1) * U; row0 += RG * kWarps) {
                 float v[RG][NC];
-                row_dots<F, NC, RG>(stage + static_cast<std::size_t>(row0) * g.gate_up_row_bytes, g.gate_up_row_bytes,
-                                    kSubs, sm.xq, sm.xd, Dm::kXGroups, n, v, grid);
+                row_dots<F, NC, RG>(row_at(row0), g.gate_up_row_bytes, kSubs, sm.xq, sm.xd, Dm::kXGroups, n, v, grid);
                 if (lane == 0) {
 #pragma unroll
                     for (int r = 0; r < RG; ++r) {
@@ -950,12 +1023,43 @@ __global__ void __launch_bounds__(kThreads)
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     constexpr int kSubs = Dm::kIntermediate / canon::kA8Values;
     const auto table    = moe::device::ExpertFormat<D>::table();
+    // Rows of 16 sub-blocks, decoded in place: each half-warp takes RD of the warp's 2 RD rows (row_dots_half16).
+    constexpr bool kHalfRows = kDownInPlace && kSubs == 16 && kDownRows == 2 * RD * kWarps;
     for (int pass = 0; pass < count; pass += NC) {
         const int n = min(NC, count - pass);
         __syncthreads();
         quantize_columns_f32(
             [&](int c) { return h_rows + static_cast<std::size_t>(first + pass + c) * Dm::kIntermediate; }, n, Dm::kHGroups,
             sm.hq, sm.hd);
+        if constexpr (kHalfRows) {
+            __syncthreads(); // the cast columns
+            const int row0 = 2 * RD * warp, c0 = lane & 15, mine = row0 + (lane >> 4) * RD;
+            float v[RD][NC];
+            if (kSingleColumnJobPath && NC > 1 && n == 1) {
+                float v1[RD][1];
+                row_dots_half16<D, 1, RD>(stage + static_cast<std::size_t>(row0) * g.down_row_bytes, g.down_row_bytes,
+                                          sm.hq, sm.hd, Dm::kHGroups, 1, v1, table);
+#pragma unroll
+                for (int r = 0; r < RD; ++r) { v[r][0] = v1[r][0]; }
+            } else {
+                row_dots_half16<D, NC, RD>(stage + static_cast<std::size_t>(row0) * g.down_row_bytes, g.down_row_bytes,
+                                           sm.hq, sm.hd, Dm::kHGroups, n, v, table);
+            }
+            if (c0 < n) {
+                const int column = dispatch.entries[first + pass + c0];
+#pragma unroll
+                for (int r = 0; r < RD; ++r) {
+                    float value = v[r][0];
+#pragma unroll
+                    for (int c = 1; c < NC; ++c) {
+                        if (c == c0) { value = v[r][c]; }
+                    }
+                    reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(column) * Dm::kHidden +
+                                                              kDownRows * tile + mine + r] = canon::f32_to_bf16_rn(value);
+                }
+            }
+            continue;
+        }
         for (int half = 0; half < 2; ++half) {
             if constexpr (!kDownInPlace) {
                 if (half == 0) {
@@ -1050,6 +1154,13 @@ void launch_down_format(QType down, const MoeDispatch& dispatch, const MoeExpert
         switch (down) {
         case QType::GGML_Q2_0: run(std::integral_constant<QType, QType::GGML_Q2_0>{}); return;
         case QType::GGML_IQ4_NL: run(std::integral_constant<QType, QType::GGML_IQ4_NL>{}); return;
+        case QType::GGML_Q8_0:
+            // Q8_0 records (Unsloth's Qwen4-35B-A3B Q8_0): built for that shape only, not Flash-Next's.
+            if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
+                run(std::integral_constant<QType, QType::GGML_Q8_0>{});
+                return;
+            }
+            break;
         default: break;
         }
     } else {
@@ -1070,7 +1181,8 @@ void launch_pass_nc(QType down, const bf16* x, const MoeDispatch& dispatch, cons
                     const Geometry& g, int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags,
                     int base, int jobs, float* h_rows, bf16* outputs, const PrecastInput& precast, bool registers,
                     cudaStream_t stream) {
-    const int gate_up_smem = 2 * kUnitRows * static_cast<int>(g.gate_up_row_bytes) + static_cast<int>(sizeof(GateUpShared<Dm, NC>));
+    const int gate_up_smem = (kGateUpInPlace<F> ? 0 : 2 * kUnitRows * static_cast<int>(g.gate_up_row_bytes)) +
+                             static_cast<int>(sizeof(GateUpShared<Dm, NC>));
     configure_cuda_device_once([] {
         // Shared memory is the occupancy limit of the kernel: ask for the whole carveout.
         const void* kernel = reinterpret_cast<const void*>(gate_up_kernel<Dm, F, NC, P>);
@@ -1191,6 +1303,14 @@ void launch_pass(QType gate_up, QType down, int columns, const bf16* x, const Mo
         launch_pass_format<Dm, QType::GGML_IQ4_XS>(columns, down, x, dispatch, source, g, top_k, job_records, flags, base,
                                                jobs, h_rows, outputs, precast, stream);
         return;
+    case QType::GGML_Q8_0:
+        if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
+            launch_pass_format<Dm, QType::GGML_Q8_0>(columns, down, x, dispatch, source, g, top_k, job_records, flags,
+                                                     base, jobs, h_rows, outputs, precast, stream);
+            return;
+        }
+        require(false, "Q8_0 expert records are built for the [E, 2048, 512] shape only");
+        return;
     default: require(false, "unsupported gate/up format");
     }
 }
@@ -1231,7 +1351,7 @@ static_assert(sizeof(MoeCpuChannel) == 6 * sizeof(void*) + 6 * sizeof(std::int32
 // already set it chooses no job (the GPU computes them all).
 __global__ void __launch_bounds__(kThreads)
     cpu_plan_kernel(MoeDispatch dispatch, MoeExpertSource source, const bf16* __restrict__ x, int columns, int top_k,
-                    int max_jobs, std::int32_t* __restrict__ cpu_flags, CpuCall* __restrict__ call) {
+                    int max_jobs, std::int32_t* __restrict__ cpu_flags, CpuCall* __restrict__ call, int hidden) {
     constexpr int kWidths    = moe::kMaxCpuSplitColumns;
     constexpr int kMaskWords = moe::kMaxCpuCallColumns / 32;
     __shared__ int width_misses[kWidths + 1];
@@ -1241,8 +1361,15 @@ __global__ void __launch_bounds__(kThreads)
     __shared__ short compact[moe::kMaxCpuCallColumns];
     __shared__ short published[moe::kMaxCpuCallColumns];
     __shared__ int slot_first[moe::kMaxCpuJobs];
+    __shared__ int slot_ncols[moe::kMaxCpuJobs];
     __shared__ int misses, chosen, publish_count;
     const auto& channel = source.cpu;
+    // The error word is mapped host memory: a PCIe round trip, so it is read here, at entry, where it
+    // overlaps the dispatch reads below instead of following them.
+    std::uint32_t error_word = 0;
+    if (threadIdx.x == 0 && source.error != nullptr) {
+        error_word = *reinterpret_cast<const volatile std::uint32_t*>(source.error);
+    }
     const int jobs      = min(*dispatch.job_count, max_jobs);
     const int max_width = channel.max_job_columns;
     const int cap       = channel.max_jobs;
@@ -1266,11 +1393,19 @@ __global__ void __launch_bounds__(kThreads)
     own = masked_reduce_add(0xFFFFFFFFU, own);
     if (lane == 0) { atomicAdd(&misses, own); }
     __syncthreads();
+    // No misses (most decode calls once the cache is warm): nothing to choose. The same state the
+    // selection below leaves for zero chosen jobs, without thread 0's walk over the widths.
+    if (misses == 0) {
+        if (threadIdx.x == 0) {
+            call->jobs    = 0;
+            call->pending = 0;
+        }
+        return;
+    }
     if (threadIdx.x == 0) {
         // A set error word means an earlier call's host stopped answering: publish nothing, so this
         // call's misses stay on the GPU and it does not wait out another heartbeat timeout.
-        const bool failed =
-            source.error != nullptr && *reinterpret_cast<const volatile std::uint32_t*>(source.error) != 0;
+        const bool failed = error_word != 0;
         int want = 0;
         if (!failed && channel.share_den > 0) {
             // cpu_share_take's rounding (cpu_share.h), before the width bound applied below.
@@ -1281,11 +1416,12 @@ __global__ void __launch_bounds__(kThreads)
         }
         // Widths ascend, so a width whose next job's slots do not fit leaves no room for a wider one:
         // the host's take_cpu_slots (cpu_selection.h).
+        // Widths past max_width take nothing (and nothing reads their entries), so the walk stops there.
         int m = 0, slots = 0;
-        for (int w = 1; w <= kWidths; ++w) {
+        for (int w = 1; w <= min(kWidths, max_width); ++w) {
             const int per = (w + moe::kMaxColumns - 1) / moe::kMaxColumns;
             first_slot[w] = slots;
-            take[w]       = w <= max_width ? min(width_misses[w], min(want - m, (cap - slots) / per)) : 0;
+            take[w]       = min(width_misses[w], min(want - m, (cap - slots) / per));
             m += take[w];
             slots += take[w] * per;
         }
@@ -1327,7 +1463,8 @@ __global__ void __launch_bounds__(kThreads)
                     call->job[slot]               = j;
                     call->column[slot]            = part * moe::kMaxColumns;
                     channel.request->expert[slot] = expert;
-                    channel.request->ncols[slot]  = min(moe::kMaxColumns, width - part * moe::kMaxColumns);
+                    slot_ncols[slot]              = min(moe::kMaxColumns, width - part * moe::kMaxColumns);
+                    channel.request->ncols[slot]  = slot_ncols[slot];
                     slot_first[slot]              = first + part * moe::kMaxColumns;
                 }
                 for (int c = 0; c < width; ++c) {
@@ -1357,11 +1494,11 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     for (int i = threadIdx.x; i < chosen * moe::kMaxColumns; i += blockDim.x) {
         const int slot = i / moe::kMaxColumns, c = i % moe::kMaxColumns;
-        if (c < channel.request->ncols[slot]) {
+        if (c < slot_ncols[slot]) { // the shared copy: request is mapped host memory
             channel.request->column[slot][c] = compact[dispatch.entries[slot_first[slot] + c] / top_k];
         }
     }
-    constexpr int kVectors = moe::kHidden * 2 / 16;
+    const int kVectors = hidden * 2 / 16; // 16-byte vectors of one BF16 column
     const auto* src        = reinterpret_cast<const int4*>(x);
     auto* dst              = reinterpret_cast<int4*>(channel.x);
     for (int i = threadIdx.x; i < publish_count * kVectors; i += blockDim.x) {
@@ -1386,7 +1523,7 @@ constexpr int kWaitCtas = 8;
 // places the outputs of jobs blockIdx.x, blockIdx.x + kWaitCtas, ...
 __global__ void __launch_bounds__(kThreads)
     cpu_wait_kernel(MoeDispatch dispatch, MoeExpertSource source, const CpuCall* __restrict__ call,
-                    bf16* __restrict__ outputs) {
+                    bf16* __restrict__ outputs, int hidden) {
     constexpr int kJobsPerCta = (moe::kMaxCpuJobs + kWaitCtas - 1) / kWaitCtas;
     constexpr int kSlots      = kJobsPerCta * moe::kMaxColumns;
     __shared__ int entries[kSlots];
@@ -1435,7 +1572,7 @@ __global__ void __launch_bounds__(kThreads)
     // Loads from mapped memory in batches before storing them: one PCIe round trip per batch. .cv
     // loads: y is rewritten by every layer's request.
     constexpr int kBatch = 8;
-    const int vectors    = moe::kHidden * 2 / 16;
+    const int vectors    = hidden * 2 / 16;
     const int items      = mine * moe::kMaxColumns * vectors;
     const auto* y        = reinterpret_cast<const int4*>(source.cpu.y);
     auto* out            = reinterpret_cast<int4*>(outputs);
@@ -1548,6 +1685,17 @@ bool cpu_served(const Tensor& x, const MoeExpertSource& source) {
     return source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
 }
 
+void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
+    require(source.cpu.request != nullptr && source.cpu.x != nullptr && source.cpu.y != nullptr &&
+                source.cpu.done != nullptr && source.cpu.sequence != nullptr &&
+                source.cpu.max_jobs <= moe::kMaxCpuJobs && source.cpu.max_columns <= moe::kMaxCpuCallColumns &&
+                source.cpu.max_job_columns >= 1 && source.cpu.max_job_columns <= moe::kMaxCpuSplitColumns &&
+                source.cpu.pcie_divisor >= 0 && source.cpu.share_den >= 0 && source.cpu.share_num >= 0 &&
+                source.cpu.share_num <= source.cpu.share_den && reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0 &&
+                reinterpret_cast<std::uintptr_t>(source.cpu.x) % 16 == 0,
+            "CPU channel is incomplete");
+}
+
 // moe_route's checks.
 void require_route(const Tensor& logits, std::int32_t top_k, const MoeRouting& routing) {
     require(contiguous(logits, DType::FP32) && contiguous(routing.ids, DType::I32) &&
@@ -1646,7 +1794,8 @@ void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const Mo
                           std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream) {
     if (!cpu_served(x, source)) { return; }
     const auto layout = carve_workspace(workspace, max_jobs, outputs.ne[1]);
-    cpu_wait_kernel<<<kWaitCtas, kThreads, 0, stream>>>(dispatch, source, layout.cpu_call, static_cast<bf16*>(outputs.data));
+    cpu_wait_kernel<<<kWaitCtas, kThreads, 0, stream>>>(dispatch, source, layout.cpu_call, static_cast<bf16*>(outputs.data),
+                                                        static_cast<int>(x.ne[0]));
     check_launch("cpu wait");
 }
 
@@ -1659,7 +1808,8 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         // than 8 columns takes several passes); no wide route, CPU channel or caller's cast is built for it.
         require(input.codes == nullptr && input.scales == nullptr,
                 "the [E, 2048, 512] experts take no caller's A8 input (it is built for [E, 2560, 640] only)");
-        moe_experts_narrow(moe::kQwen4A3bShape, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream);
+        moe_experts_narrow(moe::kQwen4A3bShape, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
+                           wait_for_cpu);
         return;
     }
     require(x.ne[0] == moe::kHidden && outputs.ne[0] == moe::kHidden && outputs.ne[1] == x.ne[1] * top_k &&
@@ -1689,16 +1839,9 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         carve_workspace(workspace, max_jobs, outputs.ne[1], source.precast_input && !cast_given ? x.ne[1] : 0);
     const bool cpu    = cpu_served(x, source);
     if (cpu) {
-        require(source.cpu.request != nullptr && source.cpu.x != nullptr && source.cpu.y != nullptr &&
-                    source.cpu.done != nullptr && source.cpu.sequence != nullptr &&
-                    source.cpu.max_jobs <= moe::kMaxCpuJobs && source.cpu.max_columns <= moe::kMaxCpuCallColumns &&
-                    source.cpu.max_job_columns >= 1 && source.cpu.max_job_columns <= moe::kMaxCpuSplitColumns &&
-                    source.cpu.pcie_divisor >= 0 && source.cpu.share_den >= 0 && source.cpu.share_num >= 0 &&
-                    source.cpu.share_num <= source.cpu.share_den && reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0 &&
-                    reinterpret_cast<std::uintptr_t>(source.cpu.x) % 16 == 0,
-                "CPU channel is incomplete");
+        require_cpu_channel(x, source);
         cpu_plan_kernel<<<1, kThreads, 0, stream>>>(dispatch, source, static_cast<const bf16*>(x.data), x.ne[1], top_k,
-                                                    max_jobs, layout.cpu_flags, layout.cpu_call);
+                                                    max_jobs, layout.cpu_flags, layout.cpu_call, moe::kHidden);
         check_launch("cpu plan");
     }
     const std::int32_t* flags = cpu ? layout.cpu_flags : nullptr;
@@ -1808,14 +1951,28 @@ bool qwen_gate_up_part(QType f) noexcept {
     }
 }
 
+// Q8_0 records (gate/up and down both Q8_0) run at the Qwen4 [E, 2048, 512] shape only.
+bool qwen4_q8_record(QType gate_up, QType down) noexcept {
+    return gate_up == QType::GGML_Q8_0 && down == QType::GGML_Q8_0;
+}
+
 // The validated call of moe_experts_narrow for one instantiation, from its first launch on.
 template <class Dm>
 void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
                          const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                         Tensor& outputs, cudaStream_t stream) {
+                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu) {
     const Geometry g  = device_geometry(geometry);
     const auto layout = carve_workspace(workspace, max_jobs, outputs.ne[1], source.precast_input ? x.ne[1] : 0,
                                         Dm::kHidden, Dm::kIntermediate);
+    // CPU-served misses (moe_experts' plan, at this shape's width): the chosen jobs are flagged, so the stage and
+    // the expert kernels skip them, and the wait places the host's outputs.
+    const bool cpu = cpu_served(x, source);
+    if (cpu) {
+        cpu_plan_kernel<<<1, kThreads, 0, stream>>>(dispatch, source, static_cast<const bf16*>(x.data), x.ne[1], top_k,
+                                                    max_jobs, layout.cpu_flags, layout.cpu_call, Dm::kHidden);
+        check_launch("cpu plan");
+    }
+    const std::int32_t* flags = cpu ? layout.cpu_flags : nullptr;
     const int pass_jobs = source.staging_slots > 0 ? std::min(source.staging_slots, kMaxPassJobs) : max_jobs;
     MoeExpertSource stage_source = source;
     if (x.ne[1] != 1) { stage_source.zero_copy_misses = 0; } // the zero-copy rule was measured on decode only
@@ -1842,7 +1999,7 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
         const std::uint8_t* const* records = nullptr;
         if (source.staging_slots > 0) {
             stage_kernel<<<kStageCtas + precast_job_ctas, kThreads, 0, stream>>>(
-                dispatch, stage_source, static_cast<std::uint32_t>(geometry.bytes), base, jobs, nullptr,
+                dispatch, stage_source, static_cast<std::uint32_t>(geometry.bytes), base, jobs, flags,
                 layout.job_records, precast_job);
             check_launch("stage");
             precast_job      = PrecastJob{};
@@ -1850,8 +2007,13 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
             records          = layout.job_records;
         }
         launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, g,
-                        top_k, records, nullptr, base, jobs, layout.h_rows, static_cast<bf16*>(outputs.data), precast,
+                        top_k, records, flags, base, jobs, layout.h_rows, static_cast<bf16*>(outputs.data), precast,
                         stream);
+    }
+    if (cpu && wait_for_cpu) {
+        cpu_wait_kernel<<<kWaitCtas, kThreads, 0, stream>>>(dispatch, source, layout.cpu_call,
+                                                            static_cast<bf16*>(outputs.data), Dm::kHidden);
+        check_launch("cpu wait");
     }
 }
 
@@ -1873,7 +2035,8 @@ std::size_t moe_experts_narrow_workspace_bytes(moe::MoeShape shape, std::int32_t
 }
 
 void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
-                        std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream) {
+                        std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream,
+                        bool wait_for_cpu) {
     require(known_shape(shape), "no narrow route is built for this expert shape");
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     require(x.ne[0] == shape.hidden && outputs.ne[0] == shape.hidden && outputs.ne[1] == x.ne[1] * top_k && top_k > 0,
@@ -1888,8 +2051,11 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
                 source.staging_slots >= 0 && (source.staging_slots == 0 || source.staging_base != nullptr) &&
                 (!source.host_slots || source.staging_slots > 0) && workspace != nullptr,
             "experts source is incomplete");
-    require(source.cpu.max_jobs == 0,
-            "the narrow route of this expert shape has no CPU-served misses (they are built for [E, 2560, 640] only)");
+    // CPU-served misses: [E, 2560, 640] (moe_experts) and Qwen4-35B-A3B's [E, 2048, 512] here.
+    require(source.cpu.max_jobs == 0 || is_shape<Qwen4A3bDims>(shape),
+            "the narrow route of this expert shape has no CPU-served misses (built for [E, 2560, 640] and "
+            "[E, 2048, 512] only)");
+    if (cpu_served(x, source)) { require_cpu_channel(x, source); }
     require(source.gate_up_variant == GateUpVariant::Staged,
             "the narrow route of this expert shape has the staged gate/up kernel only (GateUpVariant::Registers is "
             "built for [E, 2560, 640] only)");
@@ -1900,10 +2066,11 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
         require(k_quant_part(geometry.gate_up) && k_quant_part(geometry.down),
                 "this narrow route serves record parts of IQ1_M, IQ2_XXS and IQ2_XS blocks only");
     } else {
-        require(qwen_gate_up_part(geometry.gate_up) &&
-                    (geometry.down == QType::GGML_Q2_0 || geometry.down == QType::GGML_IQ4_NL),
+        require((qwen_gate_up_part(geometry.gate_up) &&
+                 (geometry.down == QType::GGML_Q2_0 || geometry.down == QType::GGML_IQ4_NL)) ||
+                    qwen4_q8_record(geometry.gate_up, geometry.down),
                 "the [E, 2048, 512] narrow route serves IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and IQ4_XS "
-                "gate/up parts with Q2_0 or IQ4_NL downs");
+                "gate/up parts with Q2_0 or IQ4_NL downs, and Q8_0 records");
     }
     const Geometry g = device_geometry(geometry);
     require(dsv4 ? narrow_slices_fit<Dsv4Dims>(g) : narrow_slices_fit<Qwen4A3bDims>(g),
@@ -1915,9 +2082,10 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
                 "precast input exceeds INT_MAX groups");
     }
     if (dsv4) {
-        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream);
+        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true);
     } else {
-        narrow_shape_passes<Qwen4A3bDims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream);
+        narrow_shape_passes<Qwen4A3bDims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
+                                          wait_for_cpu);
     }
 }
 

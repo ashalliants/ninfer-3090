@@ -57,6 +57,8 @@ RecordGeometry record_geometry(QType format, MoeShape shape) {
     out.bytes             = g.record_bytes;
     out.gate_up_row_bytes = ggml_record_part(g, 0, ExpertPart::Gate).row_bytes;
     out.down_row_bytes    = ggml_record_part(g, 0, ExpertPart::Down).row_bytes;
+    out.hidden            = shape.hidden;
+    out.intermediate      = shape.intermediate;
     return out;
 }
 
@@ -234,6 +236,15 @@ ExpertSub iq4_nl(const std::uint8_t* b) {
     return out;
 }
 
+// Q8_0, 34 bytes per 32 values: fp16 d, int8 qs[32]; value = d qs.
+ExpertSub q8_0(const std::uint8_t* b) {
+    ExpertSub out{};
+    for (int j = 0; j < 32; ++j) { out.w[j] = static_cast<std::int8_t>(b[2 + j]); }
+    out.m[0] = out.m[1] = 1;
+    out.c               = fp16_to_f32(load_u16(b));
+    return out;
+}
+
 } // namespace
 
 ExpertSub decode_sub(QType format, const std::uint8_t* row, int s) {
@@ -247,6 +258,7 @@ ExpertSub decode_sub(QType format, const std::uint8_t* row, int s) {
     case QType::GGML_IQ3_S: return iq3_s(row + static_cast<std::size_t>(s / 8) * 110, s % 8);
     case QType::GGML_IQ4_XS: return iq4_xs(row + static_cast<std::size_t>(s / 8) * 136, s % 8);
     case QType::GGML_IQ4_NL: return iq4_nl(row + static_cast<std::size_t>(s) * 18);
+    case QType::GGML_Q8_0: return q8_0(row + static_cast<std::size_t>(s) * 34);
     default: throw std::invalid_argument("offloaded_sparse_moe: not an expert block format");
     }
 }
@@ -304,9 +316,9 @@ void gate_up_unit(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t
     float gate[kUnitRows * kMaxColumns];
     float up[kUnitRows * kMaxColumns];
     const int r0 = kUnitRows * u, r1 = r0 + kUnitRows;
-    row_values(isa, geometry.gate_up, record, geometry.gate_up_row_bytes, kHidden, r0, r1, x, ncols, gate);
-    row_values(isa, geometry.gate_up, record + geometry.up_offset, geometry.gate_up_row_bytes, kHidden, r0, r1,
-               x, ncols, up);
+    row_values(isa, geometry.gate_up, record, geometry.gate_up_row_bytes, geometry.hidden, r0, r1, x, ncols, gate);
+    row_values(isa, geometry.gate_up, record + geometry.up_offset, geometry.gate_up_row_bytes, geometry.hidden, r0,
+               r1, x, ncols, up);
     for (int c = 0; c < ncols; ++c) {
         float h[kUnitRows];
         for (int i = 0; i < kUnitRows; ++i) {
@@ -322,8 +334,8 @@ void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* r
     float values[kChunk * kMaxColumns];
     for (int r = r0; r < r1; r += kChunk) {
         const int e = r + kChunk < r1 ? r + kChunk : r1;
-        row_values(isa, geometry.down, record + geometry.down_offset, geometry.down_row_bytes, kIntermediate, r,
-                   e, h, ncols, values);
+        row_values(isa, geometry.down, record + geometry.down_offset, geometry.down_row_bytes, geometry.intermediate,
+                   r, e, h, ncols, values);
         for (int i = r; i < e; ++i) {
             for (int c = 0; c < ncols; ++c) {
                 y[c][i] = canon::f32_to_bf16_rn(values[static_cast<std::size_t>(i - r) * ncols + c]);
@@ -405,27 +417,37 @@ CpuIsa best_cpu_isa() { return cpu_isa_supported(CpuIsa::kAvx2) ? CpuIsa::kAvx2 
 
 void expert_forward_cpu(CpuIsa isa, QType format, const std::uint8_t* record, int ncols,
                         const std::uint16_t* const* x, std::uint16_t* const* y) {
+    expert_forward_cpu(isa, format, MoeShape{}, record, ncols, x, y);
+}
+
+void expert_forward_cpu(CpuIsa isa, QType format, MoeShape shape, const std::uint8_t* record, int ncols,
+                        const std::uint16_t* const* x, std::uint16_t* const* y) {
     detail::require_expert_job("offloaded_sparse_moe", record, ncols, x, y);
     if (!cpu_isa_supported(isa)) { throw std::invalid_argument("offloaded_sparse_moe: unsupported CPU ISA"); }
-    const RecordGeometry geometry = record_geometry(format);
-    std::vector<std::int8_t> xq(static_cast<std::size_t>(ncols) * kHidden);
-    std::vector<float> xd(static_cast<std::size_t>(ncols) * detail::kGateUpGroups);
-    std::vector<std::int8_t> hq(static_cast<std::size_t>(ncols) * kIntermediate);
-    std::vector<float> hd(static_cast<std::size_t>(ncols) * detail::kHGroups);
+    const RecordGeometry geometry = record_geometry(format, shape);
+    detail::require_cpu_shape(geometry);
+    const int hidden = geometry.hidden, intermediate = geometry.intermediate;
+    const int x_groups = hidden / canon::kA8Values, h_groups = intermediate / canon::kA8Values;
+    std::vector<std::int8_t> xq(static_cast<std::size_t>(ncols) * hidden);
+    std::vector<float> xd(static_cast<std::size_t>(ncols) * x_groups);
+    std::vector<std::int8_t> hq(static_cast<std::size_t>(ncols) * intermediate);
+    std::vector<float> hd(static_cast<std::size_t>(ncols) * h_groups);
     detail::A8Act xa[kMaxColumns], ha[kMaxColumns];
     std::int8_t* hq_ptr[kMaxColumns];
     float* hd_ptr[kMaxColumns];
     for (int c = 0; c < ncols; ++c) {
-        std::int8_t* q = xq.data() + static_cast<std::size_t>(c) * kHidden;
-        float* d       = xd.data() + static_cast<std::size_t>(c) * detail::kGateUpGroups;
-        detail::quantize_bf16(x[c], kHidden, q, d);
+        std::int8_t* q = xq.data() + static_cast<std::size_t>(c) * hidden;
+        float* d       = xd.data() + static_cast<std::size_t>(c) * x_groups;
+        detail::quantize_bf16(x[c], hidden, q, d);
         xa[c]     = {q, d};
-        hq_ptr[c] = hq.data() + static_cast<std::size_t>(c) * kIntermediate;
-        hd_ptr[c] = hd.data() + static_cast<std::size_t>(c) * detail::kHGroups;
+        hq_ptr[c] = hq.data() + static_cast<std::size_t>(c) * intermediate;
+        hd_ptr[c] = hd.data() + static_cast<std::size_t>(c) * h_groups;
         ha[c]     = {hq_ptr[c], hd_ptr[c]};
     }
-    for (int u = 0; u < detail::kUnits; ++u) { detail::gate_up_unit(isa, geometry, record, xa, ncols, u, hq_ptr, hd_ptr); }
-    detail::down_rows(isa, geometry, record, ha, ncols, 0, kHidden, y);
+    for (int u = 0; u < intermediate / detail::kUnitRows; ++u) {
+        detail::gate_up_unit(isa, geometry, record, xa, ncols, u, hq_ptr, hd_ptr);
+    }
+    detail::down_rows(isa, geometry, record, ha, ncols, 0, hidden, y);
 }
 
 } // namespace ninfer::ops::offloaded_moe

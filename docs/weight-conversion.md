@@ -426,7 +426,19 @@ python -m tools.convert \
   --recipe qwen4_exp_gguf --device cpu --out out/qwen4exp.ninfer
 ```
 
-The same recipe takes the expected Qwen4 models of this architecture: a dense one (the 27B, whose GGUF
+`--model` also takes an `https://` URL, such as a Hugging Face `resolve` link to the first shard. The
+converter then reads each tensor with HTTP range requests and never writes the GGUF to disk. It
+retries transient failures and stops rather than write a damaged artifact. Qwen4-35B-A3B converts
+this way from Unsloth's Q8_0 GGUF, in 26 minutes at about 60 MB/s, to a 38.6 GB artifact and a
+21.8 GB n-gram volume:
+
+```bash
+python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu \
+  --model https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --out out/qwen4_35b_a3b_q8_0.ninfer --ngram-out out/qwen4_35b_a3b_q8_0.ngram
+```
+
+The same recipe takes the other Qwen4 models of this architecture: a dense one (the 27B, whose GGUF
 has `feed_forward_length` and `ffn_{gate,up,down}` tensors instead of experts) and models with no PLE
 layer (no `ple.*` metadata; the converter then writes no n-gram volume and refuses `--ngram-*`).
 Their dense projections must be in a format the engine has a linear route for (IQ4_XS, IQ3_S,

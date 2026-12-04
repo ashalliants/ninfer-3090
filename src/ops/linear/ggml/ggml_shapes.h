@@ -226,6 +226,10 @@ static_assert(kGgmlPairShapes[0].k == kGgmlPairK && kGgmlPairShapes[1].k == kGgm
               "the pair instances are compiled for K = 2560");
 inline constexpr QType kGgmlPairFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K,
                                              QType::GGML_Q5_K, QType::GGML_Q4_K, QType::GGML_Q8_0};
+// Qwen4-35B-A3B's pairs (K = 2048, both weights Q8_0): the GDN qkv/z, the shared-expert gate/up and the
+// attention key/value. One instance set (ggml_pair_q8_0.cu), not every format pair.
+inline constexpr std::int32_t kGgmlPairQ8K = 2048;
+inline constexpr GgmlPairShape kGgmlPairShapesQ8[] = {{8192, 4096, 2048}, {512, 512, 2048}};
 
 [[nodiscard]] constexpr bool ggml_pair_registered(QType first, QType second, std::int32_t n1, std::int32_t n2,
                                                   std::int32_t k) {
@@ -237,6 +241,13 @@ inline constexpr QType kGgmlPairFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3
     };
     if (!format_ok(first) || !format_ok(second) || !ggml_linear_registered(first, n1, k, false) ||
         !ggml_linear_registered(second, n2, k, false)) {
+        return false;
+    }
+    if (k == kGgmlPairQ8K) {
+        if (first != QType::GGML_Q8_0 || second != QType::GGML_Q8_0) { return false; }
+        for (const auto& shape : kGgmlPairShapesQ8) {
+            if (shape.n1 == n1 && shape.n2 == n2 && shape.k == k) { return true; }
+        }
         return false;
     }
     for (const auto& shape : kGgmlPairShapes) {
@@ -254,7 +265,7 @@ inline constexpr QType kGgmlPairFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3
 // formats of the packs, each through the decode route's instances at the models' hidden sizes
 // (Qwen3.8-Flash-Next 2560, Qwen4-35B-A3B 2048, Qwen4-27B 5120).
 inline constexpr std::int32_t kGgmlHeadKs[] = {2048, 2560, 5120};
-inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K};
+inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K, QType::GGML_Q8_0};
 
 [[nodiscard]] constexpr bool ggml_head_registered(QType format) {
     for (const QType f : kGgmlHeadFormats) {
@@ -272,7 +283,8 @@ inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_
 
 // ops::embedding's GGML table formats (src/ops/wrapper/embedding.cpp, its GGML cases): the packs'
 // token embeddings.
-inline constexpr QType kGgmlEmbeddingFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K};
+inline constexpr QType kGgmlEmbeddingFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K,
+                                                   QType::GGML_Q8_0};
 
 [[nodiscard]] constexpr bool ggml_embedding_registered(QType format) {
     for (const QType f : kGgmlEmbeddingFormats) {

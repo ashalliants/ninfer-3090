@@ -465,10 +465,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             const GgmlBlock block = ggml_block(plan.output_head_format());
             program_options.mtp_draft_head_row_bytes =
                 static_cast<std::uint64_t>(config.hidden_size) / block.values * block.bytes;
+            program_options.mtp_draft_head_iq4 =
+                plan.output_head_format() == QType::GGML_Q8_0 && config.hidden_size % 256 == 0;
+            const std::uint64_t stored = program_options.mtp_draft_head_iq4
+                                             ? static_cast<std::uint64_t>(config.hidden_size) / 256 * 136
+                                             : program_options.mtp_draft_head_row_bytes;
             report("MTP draft vocabulary: " + std::to_string(program_options.mtp_draft_vocab->size()) + " of " +
                    std::to_string(public_tokens) + " tokens from " + source + " (" +
-                   std::to_string(mib(program_options.mtp_draft_vocab->size() * program_options.mtp_draft_head_row_bytes)) +
-                   " MiB of head rows in VRAM)");
+                   std::to_string(mib(program_options.mtp_draft_vocab->size() * stored)) + " MiB of head rows in VRAM" +
+                   (program_options.mtp_draft_head_iq4 ? ", requantized to IQ4_XS)" : ")"));
         }
     }
     program_options.relaxed_drafting     = options.relaxed_drafting.has_value();

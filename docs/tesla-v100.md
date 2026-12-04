@@ -49,6 +49,15 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | **`--speed fast`** (opt-in, lossy) | **163.5 tok/s** on structured output (133.1 exact), **109.3-110.3** over 12 chats (101.1-101.3 exact); 2026-11-27, 200 W. With the 2026-11-28 drafter changes at 8,192 context: **117.4** over 12 chats (exact DSpark 109.6), maths 39/40, JSON 10/10 ([spec](maintainer/inkling2-model.md#speed-fast)) |
 | **Load** | 9.2-14.2 s |
 
+**Qwen4-35B-A3B**, from Unsloth's Q8_0 GGUF, on the same card (2026-12-04, 200 W, through
+`ninfer-serve`; conditions under [Performance](#qwen4-35b-a3b)):
+
+| | Qwen4-35B-A3B (Q8_0) |
+|---|---:|
+| **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
+| **Decode**, one stream, MTP | **139.4 tok/s** on code, 109.8 story, 103.7 Chinese, 111.8 French (MTP2); 135.6 thinking (MTP3); `--cpu-verify-misses`, warm cache |
+| **Prefill**, long prompts | 1,140 tok/s at 251K tokens, 842 tok/s at 840K |
+
 ## Comparison charts
 
 How NInfer (ashalliants/ninfer-3090) compares with the other engines that run these models on one
@@ -745,6 +754,25 @@ not bit for bit (see [serving.md](serving.md#execution-behavior)). RTX 3090 NOT 
 
 ### Qwen3.8-Flash-Next
 
+**2026-12-04: about 2% faster from the Qwen4-35B-A3B work**, with the same output. These shared
+paths changed:
+- the CPU miss-service plan returns at once when every expert of a call is cached;
+- narrow calls upload only the start of each input region they use.
+
+The measurement ran in A B B A order through `ninfer-serve`, with the router's speed flags (7 drafts,
+joint acceptance, staged drafts, `--cpu-verify-misses` with 10 workers, `--moe-gate-up-registers`,
+262,144 context). It ran without the graft, the LoRAs or vision, at 200 W with no thermal throttling.
+Each figure is the mean of warm runs of 512 tokens at temperature 0.6. 12 greedy answers were
+identical between master and the branch.
+
+| Build | story | code | Chinese | French | thinking |
+|---|---:|---:|---:|---:|---:|
+| master `53ab11ce4` | 79.7-79.8 | 110.4-110.5 | 72.5 | 78.5 | 101.2-101.5 |
+| **this change** | **81.8-82.0** | **111.3-111.6** | **74.5-74.6** | **80.3-80.4** | **103.1-103.2** |
+
+These prompts are not the ones behind the 129.6 tok/s headline (300 tokens, greedy, with the
+graft), which was not re-measured. RTX 3090 NOT RUN.
+
 **2026-11-27: requests that offer tools, or ask for JSON, now use MTP** (#501). Such a request's whole
 output follows a grammar (the tool-call grammar when tools are offered), and Flash-Next decoded every
 constrained request without MTP unless `--mtp-constrained` was set. Constrained requests now speculate
@@ -977,6 +1005,41 @@ What follows was written before the build ran here and still holds for the parts
 - **To check it on a V100:** `scripts/v100_validate.sh --tests` runs the new op tests with the rest, then
   `MODEL_FLASH=/path/qwen4exp-ud-iq3xxs-mtp-vision.ninfer scripts/v100_validate.sh --models` generates
   text from it, and `scripts/run-v100.sh qwen38-flash-next-iq3` serves it.
+
+### Qwen4-35B-A3B
+
+Converted from Unsloth's Q8_0 GGUF, streamed from Hugging Face. See
+[weight conversion](weight-conversion.md) and the
+[maintainer doc](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf).
+
+The experts take 31.9 GiB of pinned RAM, and about 80% of them are cached in VRAM. The rest are
+computed on the CPU during verification (`--cpu-verify-misses`), not copied over the x4 link.
+
+Decode, one stream, 2026-12-04, 200 W, with no thermal throttling. Each figure is the mean of warm
+runs of 512 tokens at temperature 0.6 through `ninfer-serve`, with `--spec mtp --draft-tokens 3
+--mtp-joint-acceptance --mtp-staged-drafts --gdn-async-commit --shared-expert-stream --gdn-head-map
+--moe-precast-input --cpu-verify-misses --kv-dtype int8`:
+
+| Build | story | code | Chinese | French | thinking |
+|---|---:|---:|---:|---:|---:|
+| First serving build, without `--cpu-verify-misses` | 72-75 | 62-63 | 65 | 63 | 56-57 |
+| First serving build | 84 | 98 | 79 | 86 | 103 |
+| Current, MTP3 | 108.9 | 138.5 | 102.2 | 110.6 | **135.6** |
+| **Current, MTP2** (`--draft-tokens 2`) | **109.8** | **139.4** | **103.7** | **111.8** | 133.5 |
+
+The kernel changes between the last two rows are listed in the maintainer doc. Each kept 12 greedy
+answers identical. In this session the geometric mean of the five varied between 118.3 and 118.7
+tok/s on the current build with MTP3.
+
+MTP2 against MTP3 was measured in A B B A order (3 runs a leg). MTP2 is 0.5-1.5% faster on story,
+code, Chinese and French and 2% slower on thinking: geometric mean 118.7-118.8 against 118.4-118.6.
+The router serves MTP2.
+
+The figures above use a 262,144-token envelope. A 1,048,576-token envelope measured the same with
+`--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
+prompt takes about 16 minutes.
+
+RTX 3090: NOT RUN.
 
 ### What limits Flash-Next here
 

@@ -13,10 +13,9 @@
 
 namespace ninfer::ops::detail {
 
-template <QType F1, QType F2>
+template <QType F1, QType F2, int K = kGgmlPairK>
 void ggml_pair_launch_t(const std::uint8_t* w1, const std::uint8_t* w2, const __nv_bfloat16* x, __nv_bfloat16* out1,
                         __nv_bfloat16* out2, std::int32_t n1, std::int32_t n2, std::int32_t t, cudaStream_t stream) {
-    constexpr int K = kGgmlPairK;
     switch (t) {
     case 1: return ggml::launch_mmvq_pair_instance<F1, F2, K, 1>(w1, w2, x, out1, out2, n1, n2, stream);
     case 2: return ggml::launch_mmvq_pair_instance<F1, F2, K, 2>(w1, w2, x, out1, out2, n1, n2, stream);

@@ -883,6 +883,10 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // Qwen4-35B-A3B's Q8_0 pairs at K = 2048.
+            for (const auto& shape : ops::detail::kGgmlPairShapesQ8) {
+                failures += run_pair(QType::GGML_Q8_0, QType::GGML_Q8_0, shape.n1, shape.n2, shape.k);
+            }
             for (const std::int32_t kk : {640, 1280, 2304, 2560, 4096, 5120, 6144, 8192}) failures += cast_exact(kk, 300);
             failures += cast_probe();
         }

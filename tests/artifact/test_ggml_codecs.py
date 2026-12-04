@@ -299,8 +299,9 @@ def test_v41_flash_expert_records_at_the_real_shapes():
         ("iq2_xxs", "iq2_xs"), ("iq1_m", "iq2_xxs"), ("iq2_xs", "iq2_xxs"), ("iq2_xs", "iq2_xs"),
     ]
     assert {f"ggml_rec_{a}_{b}" for a, b in pairs} <= set(GGML_RECORD_FORMATS)
-    # The earlier thirteen are tested above, and Inkling-2's NVFP4 record below.
-    assert len(GGML_RECORD_FORMATS) == 13 + len(pairs) + 1
+    # The earlier thirteen are tested above, Inkling-2's NVFP4 record below, and Qwen4-35B-A3B's Q8_0 record in
+    # test_q8_0_expert_record_at_the_qwen4_shape.
+    assert len(GGML_RECORD_FORMATS) == 13 + len(pairs) + 2
     for gate_up, down in pairs:
         name = f"ggml_rec_{gate_up}_{down}"
         g = ggml_expert_record_geometry(name, shape)
@@ -323,3 +324,16 @@ def test_inkling2_nvfp4_expert_records_at_the_real_shapes():
     assert (g.down_row_bytes, g.up_offset) == (18 * 36, 1_492_992)
     assert g.record_bytes == g.record_stride == 4_478_976  # already a multiple of 256
     assert encoded_size("ggml_expert_record_v1", "ggml_rec_nvfp4_nvfp4", shape) == 128 * 4_478_976
+
+
+def test_q8_0_expert_record_at_the_qwen4_shape():
+    # Qwen4-35B-A3B's Q8_0 GGUF: [256 experts, hidden 2048, intermediate 512], gate/up rows of 2048 values
+    # (64 blocks of 34 bytes) and down rows of 512 (16 blocks). Every part and the record are 1,114,112 bytes.
+    from tools.artifact.formats import GGML_REC_Q8_0_Q8_0, ggml_record_format
+    from tools.artifact.layouts import ggml_expert_record_geometry
+
+    assert ggml_record_format("ggml_q8_0", "ggml_q8_0") is GGML_REC_Q8_0_Q8_0
+    g = ggml_expert_record_geometry(GGML_REC_Q8_0_Q8_0.name, (256, 2048, 512))
+    parts = list(g.parts())
+    assert [p[3] for p in parts] == [2176, 2176, 544]
+    assert g.record_stride == 3 * 1_114_112
