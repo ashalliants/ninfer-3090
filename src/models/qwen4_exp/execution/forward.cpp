@@ -766,6 +766,10 @@ void Forward::embed(const Tensor& ids, Tensor& x0, cudaStream_t s) const {
     }
 }
 
+void Forward::head_logits(const Tensor& x, Tensor& logits) const {
+    ops::projection_fp32(x, parameters_.output_head, logits, device_.stream);
+}
+
 std::uint32_t Forward::rows_layer() const noexcept {
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
         if (parameters_.layers[l].ple) { return l; }
@@ -836,6 +840,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     if (block.ple) { ple(*block.ple, residual, batch); }
     Tensor inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), T});
     Tensor xa     = mix(block.attn_hc, residual, &inject);
+    drafter_tap(layer, xa);
     const std::uint32_t compact = config_.compact_layer_indices[layer];
     Tensor y = config_.layer_types[layer] == MixerKind::Gdn
                    ? gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch)
@@ -869,6 +874,17 @@ void Forward::adapt_mixer_output(const Tensor& x, Tensor& y) {
     if (lora_block_ == nullptr || !lora_call_.any()) { return; }
     auto scope = lora_work_->scope();
     apply_lora(lora_block_->mixer_output, x, y, lora_call_, *lora_work_, device_.stream);
+}
+
+void Forward::drafter_tap(std::uint32_t layer, const Tensor& xa) {
+    if (drafter_taps_ == nullptr) { return; }
+    const auto& layers = drafter_taps_->layers;
+    const auto it      = std::find(layers.begin(), layers.end(), layer);
+    if (it == layers.end()) { return; }
+    const Tensor& out   = drafter_taps_->out[static_cast<std::size_t>(it - layers.begin())];
+    const std::int32_t T = xa.ne[1], k = std::min<std::int32_t>(T, out.ne[1]);
+    Tensor to            = out.slice(1, 0, k);
+    ops::cast_bf16_to_fp32(xa.slice(1, T - k, k), to, device_.stream);
 }
 
 void Forward::steer(std::uint32_t layer, Tensor& residual, const Tensor& select) {
@@ -1394,6 +1410,7 @@ void Forward::layer_rows(std::uint32_t layer, const ForwardRowsBatch& batch) {
     }
     Tensor inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), B});
     Tensor xa     = mix(block.attn_hc, residual_, &inject);
+    drafter_tap(layer, xa);
     const std::uint32_t compact = config_.compact_layer_indices[layer];
     Tensor y = config_.layer_types[layer] == MixerKind::Gdn
                    ? gdn_rows(std::get<GdnParameters>(block.mixer), xa, compact, batch)
@@ -1635,6 +1652,7 @@ void Forward::layer_rows_verify(std::uint32_t layer, const ForwardRowsVerifyBatc
     }
     Tensor inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), T});
     Tensor xa     = mix(block.attn_hc, residual_, &inject);
+    drafter_tap(layer, xa);
     const std::uint32_t compact = config_.compact_layer_indices[layer];
     Tensor y = config_.layer_types[layer] == MixerKind::Gdn
                    ? gdn_rows_verify(std::get<GdnParameters>(block.mixer), xa, compact, batch)

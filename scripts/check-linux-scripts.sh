@@ -596,6 +596,14 @@ expect_options 'Qwen4-35B-A3B default' "$recorded" --host 127.0.0.1 --port 8080 
 for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --vision-residency --fit-context --min-p; do
   refuse_flag 'Qwen4-35B-A3B default' "$recorded" "$flag"
 done
+# With RadixArk's DFlash2 drafter downloaded (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR),
+# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher stays on MTP2.
+mkdir -p -- "$tmp/q4-df2" && touch "$tmp/q4-df2/model.safetensors"
+recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)"
+expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
+  "--spec dflash2 --draft-model $tmp/q4-df2 --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses"
+expect_flags 'Qwen4-35B-A3B NINFER_SPEC=mtp beside the drafter' \
+  "$(record q4_mtp_over NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" '--spec mtp --draft-tokens 2'
 expect_flags 'Qwen4-35B-A3B NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on' \
   "$(record q4_unlocked NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on -- qwen4-35b-a3b)" '--allow-unlocked-host-memory'
 recorded="$(record q4_none NINFER_SPEC=none NINFER_MTP_STAGED_DRAFTS=on -- qwen4-35b-a3b)"
@@ -639,7 +647,7 @@ expect_exit 2 'NINFER_NGRAM_VOLUME on the 35B' clear_env "${serve_env[@]}" NINFE
   "$root/run.sh" qwen36-35b-a3b
 refuse_flag '27B default' "$(record no_volume -- qwen38-27b)" '--ngram-volume'
 expect_exit 2 'Qwen4-35B-A3B two lanes' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" qwen4-35b-a3b
-expect_exit 2 'Qwen4-35B-A3B NINFER_SPEC=dflash2' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
+expect_exit 2 'Qwen4-35B-A3B NINFER_SPEC=dflash2 without the drafter' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_VISION=typo' clear_env "${serve_env[@]}" NINFER_VISION=typo "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME missing' clear_env "${serve_env[@]}" \
   NINFER_NGRAM_VOLUME="$tmp/no-such.ngram" "$root/run.sh" qwen4-35b-a3b
@@ -1174,14 +1182,18 @@ if [[ -z "$q4_size" || -z "$q4_part_size" || -z "$q4_ngram_size" ]] ||
    ! grep -q "^ *artifact='$q4_artifact'\$" <<<"$q4_block" || ! grep -q "^ *ngram_name='$q4_ngram'\$" <<<"$q4_block"; then
   q4_fail 'its block no longer pins the model, one part and the volume this check expects'
 fi
-grep -q 'draft_vocab=\|dflash2=' <<<"$q4_block" && q4_fail 'fetches a draft vocabulary or a DFlash2 drafter it does not have'
-q4_sizes="$q4_artifact=$q4_size $q4_part=$q4_part_size $q4_ngram=$q4_ngram_size"
+grep -q 'draft_vocab=' <<<"$q4_block" && q4_fail 'fetches a draft vocabulary it does not have'
+grep -q '^ *dflash2=qwen4$' <<<"$q4_block" || q4_fail "no longer fetches RadixArk's DFlash2 drafter"
+q4_sizes="$q4_artifact=$q4_size $q4_part=$q4_part_size $q4_ngram=$q4_ngram_size config.json=2072 model.safetensors=790326352"
 q4_output="$(PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$tmp/q4-models" NINFER_NGRAM_DIR="$tmp/q4-volumes" \
   NINFER_SKIP_SHA256=1 NINFER_TEST_FAKE_SIZES="$q4_sizes" "$downloader" qwen4-35b-a3b 2>&1 </dev/null)" ||
   q4_fail "a fresh fetch failed: $q4_output"
 fn_size_ok "$tmp/q4-models/$q4_artifact" "$q4_size" || q4_fail 'did not promote the model at its pinned size'
 fn_size_ok "$tmp/q4-models/$q4_part" "$q4_part_size" || q4_fail 'did not promote the part at its pinned size'
 fn_size_ok "$tmp/q4-volumes/$q4_ngram" "$q4_ngram_size" || q4_fail 'did not promote the volume into NINFER_NGRAM_DIR'
+fn_size_ok "$tmp/q4-models/qwen4-35b-a3b-dflash2/model.safetensors" 790326352 &&
+  fn_size_ok "$tmp/q4-models/qwen4-35b-a3b-dflash2/config.json" 2072 ||
+  q4_fail 'did not put the DFlash2 drafter in qwen4-35b-a3b-dflash2/ beside the model'
 [[ "$q4_output" == *'run-v100.sh qwen4-35b-a3b'* &&
    "$q4_output" == *"NINFER_NGRAM_VOLUME=\"$tmp/q4-volumes/$q4_ngram\""* &&
    "$q4_output" == *'n-gram volume (20.3 GiB)'* && "$q4_output" != *'run.bat'* ]] ||

@@ -2,7 +2,6 @@
 # Program that runs one sequence through the 48 layer visits (docs/maintainer/inkling2-model.md).
 target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/dflash2.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load.cpp"
 )
 target_sources(ninfer_model_runtime PRIVATE

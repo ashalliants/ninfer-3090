@@ -162,6 +162,9 @@ different from the Qwen3.5 models:
 - **DFlash2 drafter** (Inkling-2, `--spec dflash2 --draft-model DIR`): Inco's DFlash2 drafter, read from its
   Hugging Face release directory (`incoai/Inkling-2-Mini-DFlash2`), drafts in DSpark's place with the same options
   and defaults; output unchanged token for token. See [cli.md](cli.md#speculative-decoding).
+- **DFlash2 drafter** (Qwen4-35B-A3B, `--spec dflash2 --draft-model DIR --draft-tokens 7`): RadixArk's DFlash2
+  drafter drafts beside MTP, one request at a time, with every MTP option; output unchanged token for token
+  (the same as MTP's). See [cli.md](cli.md#speculative-decoding).
 - **Speed fast** (Inkling-2, `--speed fast`; **lossy**, opt-in, one request at a time): sets `--spec dspark`,
   `--draft-tokens 7` and `--dense-q8 head` unless given, keeps a greedy round's draft the target gives at least a
   tenth of its top token's probability, and extends a round with text copied from earlier in the request (copied

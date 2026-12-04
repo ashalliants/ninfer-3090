@@ -23,6 +23,7 @@
 // The passive data types of the Engine's execution contract (checkpoint handles, source
 // candidates, images) are declared with the Qwen3.5 Program; this Program uses them unchanged.
 #include "models/qwen3_5/frontend/graft.h"
+#include "models/dflash2/release.h"
 #include "models/qwen3_5/program/program.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/memory_plan.h"
@@ -375,6 +376,9 @@ struct ProgramDevicePlan {
     // The reduced draft head (ProgramOptions::mtp_draft_vocab; plan_mtp_draft_head; 0 when off): the
     // gathered head rows, then the I32 token id of each row.
     std::uint64_t mtp_draft_head = 0;
+    // --spec dflash2 --draft-model: the DFlash2 drafter's weights, state, workspace and taps
+    // (DFlash2Drafter::device_bytes; 0 without it).
+    std::uint64_t dflash2 = 0;
     std::uint64_t expert_record_stride = 0; // one expert frame
     std::uint32_t max_frames           = 0; // the most frames the expert cache uses
     std::uint32_t graph_bound          = 0; // CUDA graph executables the Program may instantiate (counts both halves of the split decode)
@@ -382,7 +386,7 @@ struct ProgramDevicePlan {
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + staging + state + io + residency + speculation + shared_expert_workspace +
                mtp_constrained_masks + mtp_draft_probs + hot_embedding + cpu_misses + hc_int8_bytes +
-               steering + lora + ngram_flag_wait + mtp_draft_head;
+               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2;
     }
 };
 
@@ -476,6 +480,14 @@ struct ProgramOptions {
     // runs the relaxed acceptance instance (relaxed drafting; changes the output distribution).
     // Off: every verification runs the exact instance, as before.
     bool relaxed_drafting = false;
+    // --spec dflash2 --draft-model DIR (program/dflash2_drafter.h): the DFlash2 release, read at startup. A round
+    // drafts with it when it holds the lane's history, keeping its drafts while their joint probability (the
+    // selector's, multiplied along the block) is at least dflash2_min_p (--draft-min-p); otherwise (no draft kept, a
+    // restored history it never saw, a constrained row) the round drafts with MTP, at most 2 drafts, as before; after
+    // a round that kept none DFlash2 rests 1, 2, 4 .. 8 rounds. Requires MTP (mtp_draft_tokens, the verify width's
+    // bound: 7 to verify DFlash2's whole block) and one lane.
+    std::shared_ptr<const dflash2::Release> dflash2;
+    float dflash2_min_p = 0.5F;
     // FlashNextOptions::ngram_prefetch: each MTP round reads the anchor column's n-gram rows into
     // the volume's host cache while the draft graph runs, so verification finds them cached. Only
     // the host work moves; the rows, the drafts and the output are unchanged.

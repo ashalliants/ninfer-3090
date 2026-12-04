@@ -482,7 +482,7 @@ It is read from the release directory itself (`config.json`, `model.safetensors`
 `--lora` reads a PEFT directory: an artifact must hold a text component (`schema.cpp`), and a merged artifact would
 be a second copy of the whole target.
 
-Architecture (the release's `DFlash2DraftModel`; `src/models/inkling2/program/dflash2_program.cpp`):
+Architecture (the release's `DFlash2DraftModel`; the shared `src/models/dflash2/program.cpp`, wrapped by `src/models/inkling2/program/dflash2_program.cpp`; the release reader is `src/models/dflash2/release.cpp`):
 
 - **Taps:** `target_layer_ids = [5, 23, 41, 48]`, Hugging Face `hidden_states` indices, which are DSpark's
   `target_visits` (k < 48: the input of visit k; 48: the final normed state).

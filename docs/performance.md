@@ -36,6 +36,17 @@ kernel changes kept 12 greedy answers identical. The largest were:
 - one launch per Q8_0 projection pair;
 - an IQ4_XS draft head.
 
+**DFlash2 beside MTP** (`--spec dflash2 --draft-model DIR --draft-tokens 7`, RadixArk's drafter; the
+launcher's default when it is downloaded), A B B A against MTP2, the same conditions:
+
+| | story | code | Chinese | French | thinking |
+|---|---:|---:|---:|---:|---:|
+| Decode, DFlash2, tok/s | 105.1 | **169.9** | 97.3 | 109.4 | **163.5** |
+| Decode, MTP2 (same session), tok/s | **109.9** | 139.9 | **104.0** | **111.8** | 133.8 |
+
+Geometric mean 125.5 against 119.0 (+5.5%). Greedy maths: 260.5 against 155.8 tok/s, with byte-identical
+answers.
+
 Context reaches 1,048,576 tokens. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K.
 Conditions, flags and what was tried without gain are in
 [docs/tesla-v100.md](tesla-v100.md#qwen4-35b-a3b) and

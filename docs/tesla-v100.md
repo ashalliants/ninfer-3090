@@ -55,7 +55,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | | Qwen4-35B-A3B (Q8_0) |
 |---|---:|
 | **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
-| **Decode**, one stream, MTP | **139.4 tok/s** on code, 109.8 story, 103.7 Chinese, 111.8 French (MTP2); 135.6 thinking (MTP3); `--cpu-verify-misses`, warm cache |
+| **Decode**, one stream | **169.9 tok/s** on code, **163.5** thinking, 105.1 story, 97.3 Chinese, 109.4 French (DFlash2 + MTP, temperature 0.6); **260.5** greedy maths; MTP2 alone: 139.4 code, 133.5 thinking, 109.9 story, 103.8 Chinese, 111.8 French; `--cpu-verify-misses`, warm cache |
 | **Prefill**, long prompts | 1,140 tok/s at 251K tokens, 842 tok/s at 840K |
 
 ## Comparison charts
@@ -1051,6 +1051,21 @@ with the image.
 The figures above use a 262,144-token envelope. A 1,048,576-token envelope measured the same with
 `--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
 prompt takes about 16 minutes.
+
+**DFlash2** (`--spec dflash2 --draft-model DIR --draft-tokens 7`, RadixArk's drafter, which
+`download-model.sh qwen4-35b-a3b` fetches; the launcher's default when it is there). It drafts beside MTP, so
+every flag above stays. A B B A against MTP2, 2026-12-04, 200 W, no thermal throttling, same conditions:
+
+| tok/s | story | code | Chinese | French | thinking | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP2, temperature 0.6 | **109.9** | 139.4-139.9 | **103.8-104.0** | **111.8** | 133.5-133.8 | 118.9-119.1 |
+| **DFlash2**, temperature 0.6 | 105.1 | **169.4-169.9** | 97.3-97.5 | 109.4-109.7 | **163.1-163.5** | **125.5** |
+
+Greedy (byte-identical answers): code 189.5 against 149.4, maths 260.5 against 155.8, chat 146.7 against 137.3,
+story 111.5 against 119.3. The drafter costs 239 expert-cache frames (77.5% of the experts cached instead of
+79.8%). One request at a time: two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
+against 120.3 queued (a second lane gives up MTP). Details in the
+[maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
 
 RTX 3090: NOT RUN.
 

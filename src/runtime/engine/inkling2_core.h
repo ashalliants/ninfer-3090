@@ -9,7 +9,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "models/inkling2/frontend/constraint.h"
-#include "models/inkling2/dflash2.h"
+#include "models/inkling2/program/dflash2_program.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/model.h"
 #include "ninfer/types.h"
