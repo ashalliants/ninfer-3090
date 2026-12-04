@@ -126,7 +126,8 @@ has the files, hashes and measurements.
   process only (`sudo prlimit --memlock=unlimited:unlimited --pid <shell>`). `--moe-gate-up-registers` is
   refused by this model, so leave it out of the tuned profile.
 - **Measured on the RTX 3090** (315 W, 32,768 context, 600 greedy tokens, median of three): MTP with 2 drafts
-  190.4 tok/s over code, story, thinking, Chinese and French, against 177.6 for 3, 166.2 for 4, 155.8 for 5 and 138.1 for 7.
+  200.3 tok/s over code, story, thinking, Chinese and French, against 187.7 for 3, 174.3 for 4, 162.6 for 5 and 143.8 for 7.
+  (Before the in-place K-quant expert decode, which skips the shared-memory staging of the expert rows: 190.4, and 177.6, 166.2, 155.8, 138.1.)
   Two drafts won on every prompt. Prefill, long contexts, two lanes and quality (perplexity, benchmarks) were not
   measured, and `tests/convert/qwen4_exp_verify.py` was not run on this file.
 

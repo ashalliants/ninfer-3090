@@ -94,14 +94,14 @@ GPU's throttle reasons, sampled at the end of a run, showed only the software po
 
 | Prompt | no MTP* | MTP, 2 drafts | MTP, 3 drafts | MTP, 4 drafts | MTP, 5 drafts | MTP, 7 drafts |
 |---|---:|---:|---:|---:|---:|---:|
-| code | | 197.0 | 180.5 | 171.4 | 161.0 | 142.5 |
-| story | | 177.9 | 165.2 | 153.3 | 143.4 | 127.0 |
-| thinking (a word problem) | | 210.9 | 202.2 | 189.9 | 178.3 | 158.3 |
-| Chinese | | 181.8 | 168.4 | 157.6 | 147.4 | 130.9 |
-| French | | 184.7 | 171.7 | 158.9 | 148.8 | 131.9 |
-| **mean of the five** | | **190.4** | 177.6 | 166.2 | 155.8 | 138.1 |
+| code | | 207.5 | 193.2 | 179.8 | 167.5 | 148.4 |
+| story | | 186.8 | 173.6 | 160.4 | 149.6 | 131.9 |
+| thinking (a word problem) | | 222.1 | 213.8 | 199.7 | 186.9 | 165.4 |
+| Chinese | | 191.4 | 177.7 | 165.3 | 154.1 | 136.4 |
+| French | | 193.5 | 180.0 | 166.6 | 154.7 | 136.8 |
+| **mean of the five** | | **200.3** | 187.7 | 174.3 | 162.6 | 143.8 |
 
-\* Without MTP the model was run once, for a 300-token story: **129 tok/s**, not a median and not the same
+\* Without MTP the model was run once, for a 300-token story: **129 tok/s** (measured before the in-place expert decode), not a median and not the same
 prompts, so it is not in the table. Two drafts is the best of the counts tried here, on every prompt; one draft
 was not tried.
 
