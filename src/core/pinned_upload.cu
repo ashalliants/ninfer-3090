@@ -25,7 +25,36 @@ __global__ void upload_pinned_kernel(void* __restrict__ dst, const void* __restr
     }
 }
 
+struct Ranges {
+    UploadRange range[kMaxUploadRanges];
+};
+
+// CTA r copies range r.
+__global__ void upload_ranges_kernel(unsigned char* __restrict__ dst, const unsigned char* __restrict__ src, Ranges ranges) {
+    const UploadRange r = ranges.range[blockIdx.x];
+    const bool vectors  = ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src) | r.offset) % 16) == 0;
+    const std::size_t head = vectors ? r.bytes / 16 : 0;
+    for (std::size_t i = threadIdx.x; i < head; i += blockDim.x) {
+        reinterpret_cast<uint4*>(dst + r.offset)[i] = reinterpret_cast<const uint4*>(src + r.offset)[i];
+    }
+    for (std::size_t i = head * 16 + threadIdx.x; i < r.bytes; i += blockDim.x) { dst[r.offset + i] = src[r.offset + i]; }
+}
+
 } // namespace
+
+void upload_pinned_ranges(void* device_base, const void* pinned_base, const UploadRange* ranges, int count,
+                          cudaStream_t stream) {
+    if (count < 0 || count > kMaxUploadRanges) { throw std::invalid_argument("upload_pinned_ranges: 0 to 32 ranges"); }
+    Ranges packed{};
+    int n = 0;
+    for (int i = 0; i < count; ++i) {
+        if (ranges[i].bytes > 0) { packed.range[n++] = ranges[i]; }
+    }
+    if (n == 0) { return; }
+    upload_ranges_kernel<<<static_cast<unsigned int>(n), 256, 0, stream>>>(
+        static_cast<unsigned char*>(device_base), static_cast<const unsigned char*>(pinned_base), packed);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void upload_pinned(void* device_dst, const void* pinned_src, std::size_t bytes, cudaStream_t stream) {
     if (bytes == 0) { return; }
