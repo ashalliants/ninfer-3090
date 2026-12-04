@@ -57,6 +57,7 @@
 #include "models/qwen4_exp/program/context_cache.h"
 #include "models/qwen4_exp/program/constrained_window.h"
 #include "models/qwen4_exp/program/cpu_error_word.h"
+#include "ninfer/ops/requantize.h"
 #include "models/qwen4_exp/program/draft_policy.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 #include "models/qwen4_exp/program/expert_residency.h"
@@ -1429,7 +1430,34 @@ public:
         auto* base  = static_cast<std::byte*>(draft_head_.p);
         auto* map   = reinterpret_cast<std::int32_t*>(base + mtp_draft_head_ids_offset(options_));
         CUDA_CHECK(cudaMemcpy(map, ids.data(), 4ULL * ids.size(), cudaMemcpyHostToDevice));
-        draft_head_weight_ = execution::gather_head_rows(head, map, rows, base, device_.stream);
+        if (!options_.mtp_draft_head_iq4) {
+            draft_head_weight_ = execution::gather_head_rows(head, map, rows, base, device_.stream);
+        } else {
+            // The rows gathered a chunk at a time into a scratch block and requantized from there
+            // to IQ4_XS, each chunk's rows at their place in the head.
+            if (head.qtype != QType::GGML_Q8_0 || head.k % 256 != 0) {
+                throw std::logic_error("Qwen4: the IQ4_XS draft head needs a Q8_0 output head of K a multiple of 256");
+            }
+            constexpr std::int32_t kChunk = 8192;
+            const std::uint64_t stored    = mtp_draft_head_stored_row_bytes(options_);
+            DeviceBuffer scratch(static_cast<std::uint64_t>(std::min(kChunk, rows)) * row_bytes);
+            for (std::int32_t first = 0; first < rows; first += kChunk) {
+                const std::int32_t n = std::min(kChunk, rows - first);
+                (void)execution::gather_head_rows(head, map + first, n, scratch.p, device_.stream);
+                ops::requantize_q8_0_to_iq4_xs(scratch.p, base + static_cast<std::uint64_t>(first) * stored, n, head.k,
+                                               device_.stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            draft_head_weight_                 = head;
+            draft_head_weight_.qtype           = QType::GGML_IQ4_XS;
+            draft_head_weight_.group           = 256;
+            draft_head_weight_.payload         = base;
+            draft_head_weight_.qdata           = base;
+            draft_head_weight_.payload_bytes   = static_cast<std::uint64_t>(rows) * stored;
+            draft_head_weight_.shape[0]        = rows;
+            draft_head_weight_.padded_shape[0] = rows;
+            draft_head_weight_.n               = rows;
+        }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         draft_head_ids_ = map;
     }
@@ -6855,10 +6883,16 @@ std::uint64_t plan_steering(const ProgramOptions& options, const TextConfig& con
            sizeof(float);
 }
 
+std::uint64_t mtp_draft_head_stored_row_bytes(const ProgramOptions& options) {
+    if (!options.mtp_draft_head_iq4) { return options.mtp_draft_head_row_bytes; }
+    // A Q8_0 row of K values is K / 32 * 34 bytes; its IQ4_XS copy K / 256 * 136.
+    return options.mtp_draft_head_row_bytes / 34 * 32 / 256 * 136;
+}
+
 std::uint64_t mtp_draft_head_ids_offset(const ProgramOptions& options) {
     if (!options.mtp_draft_vocab || options.mtp_draft_tokens == 0) { return 0; }
     const std::uint64_t rows = options.mtp_draft_vocab->size();
-    return (rows * options.mtp_draft_head_row_bytes + 255) / 256 * 256;
+    return (rows * mtp_draft_head_stored_row_bytes(options) + 255) / 256 * 256;
 }
 
 std::uint64_t plan_mtp_draft_head(const ProgramOptions& options) {
