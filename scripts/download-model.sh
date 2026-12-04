@@ -51,6 +51,12 @@ set -euo pipefail
 #                    Also fetches Inco's DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2, Apache-2.0, 944 MiB)
 #                    into inkling2-dflash2/ beside it, for --spec dflash2 --draft-model <that folder>, the
 #                    fastest drafter. NINFER_DFLASH2=off skips it.
+#   qwen4-35b-a3b    Qwen4-35B-A3B (Tesla V100 32 GB, Linux; not run on the RTX 3090), this fork's exact
+#                    conversion of Unsloth's Q8_0 GGUF (Apache-2.0) with the MTP drafter and the vision
+#                    tower (WarlaxZ/Qwen4-35B-A3B-NInfer-V100). Three files: the model, its .part-0001
+#                    continuation (36.8 GiB together, read once, at load) and the 20.3 GiB n-gram volume,
+#                    read on every prompt, so keep it on NVMe (NINFER_NGRAM_DIR, as for Flash-Next).
+#                    Serve it with scripts/run-v100.sh qwen4-35b-a3b.
 #
 # To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
 # the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
@@ -66,12 +72,14 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n' \
     "${0##*/}" >&2
 }
 
-# Only the qwen38-flash-next models have continuation parts and an n-gram volume.
+# Only the qwen38-flash-next models and qwen4-35b-a3b have continuation parts and an n-gram volume.
+# ngram_gib and ngram_title describe the volume in the messages below (Flash-Next's unless a block sets them).
 part_sizes=() part_sha256s=() ngram_name='' ngram_repo='' draft_vocab='' dflash2=''
+ngram_gib='27.1' ngram_title='Qwen3.8-Flash-Next' serve_hint=''
 case "${1:-}" in
   qwen38-27b)
     artifact='qwen3_8_27b.ninfer'
@@ -172,6 +180,29 @@ case "${1:-}" in
     draft_vocab=1
     label='the Qwen3.8-Flash-Next UD-IQ3_XXS model (53.17 GiB in two files)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
+    ;;
+  # Qwen4-35B-A3B (qwen4exp, the Flash-Next engine path) from Unsloth's Q8_0 GGUF, with the MTP drafter
+  # and the vision tower. Its volume is not named <model>.ngram, so the launchers pass --ngram-volume.
+  # Measured on a Tesla V100 32 GB under Linux only. The MTP draft vocabulary is derived from the
+  # tokenizer at load, so there is no draft-vocab file, and there is no DFlash2 drafter.
+  qwen4-35b-a3b)
+    artifact='qwen4_35b_a3b_q8_0_vision.ninfer'
+    owner='WarlaxZ'
+    repo='Qwen4-35B-A3B-NInfer-V100'
+    revision='f741ec51ec0d7c872243e5daee677dedbb08ab59'
+    expected_size=32000000000
+    expected_sha256='dbbadbb297eaca01ef66692ce2518e6fed0fa9e3ad4176a6fc1cf8d46e328df9'
+    part_sizes=(7476022016)
+    part_sha256s=('770e38072f505452c8a4f5f66933ef9060e5be3bbf85be0c31edc9bce8b0ba86')
+    ngram_name='qwen4_35b_a3b_q8_0.ngram'
+    ngram_revision="$revision"
+    ngram_size=21845827584
+    ngram_sha256='5909bab3535d295ae392c6122a0e225afe3dce608db67c3725df9c8a7cdfb6b3'
+    ngram_gib='20.3'
+    ngram_title='Qwen4-35B-A3B'
+    serve_hint='scripts/run-v100.sh qwen4-35b-a3b on a Tesla V100 (it passes --ngram-volume)'
+    label='the Qwen4-35B-A3B model for the Tesla V100 (36.8 GiB in two files)'
+    tests_variable=''  # the qwen4_exp real-model tests are written against Flash-Next's artifact
     ;;
   -h|--help) usage; exit 0 ;;
   *) usage; exit 2 ;;
@@ -407,9 +438,9 @@ choose_ngram_dir() {
   ngram_dir="${NINFER_NGRAM_DIR:-$model_dir}"
   if [ -z "${NINFER_NGRAM_DIR:-}" ] && [ -t 0 ]; then
     printf '\n%s\n%s\n%s\n\n  Model folder: %s\n\n' \
-      'Qwen3.8-Flash-Next reads its 27.1 GiB n-gram volume on every prompt, and the model only once,' \
+      "$ngram_title reads its $ngram_gib GiB n-gram volume on every prompt, and the model only once," \
       'at load. Prompts were processed 1.1-1.4x faster with the volume on an NVMe drive than on a' \
-      'SATA SSD, so put it on your fastest drive (28 GiB free). The model can stay where it is.' \
+      "SATA SSD, so put it on your fastest drive ($(( ${ngram_gib%.*} + 1 )) GiB free). The model can stay where it is." \
       "$model_dir"
     read -r -p 'Folder for the n-gram volume (Enter = the model folder): ' answer || answer=''
     [ -n "$answer" ] && ngram_dir="$answer"
@@ -433,15 +464,21 @@ for i in "${!part_sizes[@]}"; do
 done
 if [ -n "$ngram_name" ]; then
   fetch_file "$ngram_dir" "$ngram_name" "$ngram_size" "$ngram_sha256" "$ngram_revision" \
-    'the n-gram volume (27.1 GiB)' volume || exit 1
+    "the n-gram volume ($ngram_gib GiB)" volume || exit 1
 fi
 
 printf 'Model ready: %s\n' "$model"
 if [ -n "$ngram_name" ]; then
   printf 'N-gram volume ready: %s\n' "$ngram_dir/$ngram_name"
   # The server reads <model>.ngram beside the model unless --ngram-volume (in run.bat,
-  # NINFER_NGRAM_VOLUME) names another file. Flash-Next is served on Windows only.
-  if [ "$ngram_dir" != "$model_dir" ]; then
+  # NINFER_NGRAM_VOLUME) names another file. Flash-Next is served on Windows only. Qwen4-35B-A3B's
+  # volume has its own name: its launchers pass it from beside the model, or from NINFER_NGRAM_VOLUME.
+  if [ -n "$serve_hint" ]; then
+    printf 'Serve with:  %s\n' "$serve_hint"
+    if [ "$ngram_dir" != "$model_dir" ]; then
+      printf 'The volume is not beside the model, so set NINFER_NGRAM_VOLUME="%s"\n' "$ngram_dir/$ngram_name"
+    fi
+  elif [ "$ngram_dir" != "$model_dir" ]; then
     printf 'It is not beside the model, so serve with --ngram-volume "%s"\n' "$ngram_dir/$ngram_name"
     printf '(run.bat on Windows: set NINFER_NGRAM_VOLUME to that file).\n'
   fi
