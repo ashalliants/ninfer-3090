@@ -1035,6 +1035,15 @@ MTP2 against MTP3 was measured in A B B A order (3 runs a leg). MTP2 is 0.5-1.5%
 code, Chinese and French and 2% slower on thinking: geometric mean 118.7-118.8 against 118.4-118.6.
 The router serves MTP2.
 
+**Images and video** (`--vision`, the artifact with the mmproj tower). Text decode is unchanged:
+with and without `--vision` on the same artifact, in A B B A order (MTP2, 3 runs a leg), the
+geometric means were 119.2 and 118.1 without it and 118.7 and 118.6 with it. The expert cache keeps
+the same 8,175 frames; `--vision` costs 10 MiB of VRAM standing. The tower (0.84 GiB) stays in
+pinned host RAM. Each prompt with images borrows expert-cache frames only while it encodes: a
+320 x 240 image (80 tokens) took 279 ms with 197 MiB lent, a 1280 x 640 one (800 tokens) 285 ms with
+258 MiB lent. Nearly all of that is streaming the 852 MiB tower over the x4 link, so it hardly grows
+with the image.
+
 The figures above use a 262,144-token envelope. A 1,048,576-token envelope measured the same with
 `--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
 prompt takes about 16 minutes.

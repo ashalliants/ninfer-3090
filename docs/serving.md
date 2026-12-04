@@ -143,7 +143,9 @@ different from the Qwen3.5 models:
   embeddings until the prompt has been read. A 768 x 512 image is 384 tokens and encodes in about
   50-100 ms; a 1920 x 1200 one, 2,280 tokens, in about 0.4 s. Startup encodes one blank image (about
   2 s) so the first real image does not pay the tower's one-time setup. `--vision-residency` has no
-  effect for this model.
+  effect for this model. Video (`video_url` parts) goes through the same tower. Qwen4-35B-A3B takes
+  images and video the same way, from an artifact with its own mmproj (its tower's merger projects to
+  2048); see [weight conversion](weight-conversion.md) for adding it to an artifact already converted.
 - **DSpark speculation** (Inkling-2, `--spec dspark [--draft-tokens N] [--draft-min-p P] [--dspark-adaptive on|off]`):
   greedy and sampled requests, output unchanged token for token (a sampled request draws the tokens plain sampling
   draws under the same seed); see [cli.md](cli.md#speculative-decoding). `N` (1 to 7, default 7 on V100 builds, 3 elsewhere) is the most drafts
