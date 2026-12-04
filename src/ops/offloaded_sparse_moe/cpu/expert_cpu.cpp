@@ -245,6 +245,68 @@ ExpertSub q8_0(const std::uint8_t* b) {
     return out;
 }
 
+// ggml's get_scale_min_k4: the 6-bit scale and min of sub-block ib from the 12 packed bytes at b + 4.
+void scale_min_k4(const std::uint8_t* b, int ib, int& sc, int& mn) {
+    const std::uint8_t* q = b + 4;
+    if (ib < 4) {
+        sc = q[ib] & 63;
+        mn = q[ib + 4] & 63;
+    } else {
+        sc = (q[ib + 4] & 0x0F) | ((q[ib - 4] >> 6) << 4);
+        mn = (q[ib + 4] >> 4) | ((q[ib] >> 6) << 4);
+    }
+}
+
+// Q4_K, 144 bytes per 256 values: fp16 d, fp16 dmin, scales[12], qs[128]. Sub-block ib takes the low (even
+// ib) or high (odd ib) nibbles of qs[32 (ib / 2)..+31]: value = d sc q - dmin mn.
+ExpertSub q4_k(const std::uint8_t* b, int ib) {
+    ExpertSub out{};
+    int sc = 0, mn = 0;
+    scale_min_k4(b, ib, sc, mn);
+    const std::uint8_t* qs = b + 16 + 32 * (ib / 2);
+    for (int j = 0; j < 32; ++j) { out.w[j] = static_cast<std::int8_t>((qs[j] >> (4 * (ib % 2))) & 0xF); }
+    out.m[0] = out.m[1] = sc;
+    out.c               = fp16_to_f32(load_u16(b));
+    out.o               = canon::mul_rn(fp16_to_f32(load_u16(b + 2)), static_cast<float>(mn));
+    return out;
+}
+
+// Q5_K, 176 bytes per 256 values: Q4_K's header, qh[32], qs[128]; the code is the nibble plus 16 times bit ib
+// of qh[l].
+ExpertSub q5_k(const std::uint8_t* b, int ib) {
+    ExpertSub out{};
+    int sc = 0, mn = 0;
+    scale_min_k4(b, ib, sc, mn);
+    const std::uint8_t* qh = b + 16;
+    const std::uint8_t* qs = b + 48 + 32 * (ib / 2);
+    for (int j = 0; j < 32; ++j) {
+        out.w[j] = static_cast<std::int8_t>(((qs[j] >> (4 * (ib % 2))) & 0xF) | (((qh[j] >> ib) & 1) << 4));
+    }
+    out.m[0] = out.m[1] = sc;
+    out.c               = fp16_to_f32(load_u16(b));
+    out.o               = canon::mul_rn(fp16_to_f32(load_u16(b + 2)), static_cast<float>(mn));
+    return out;
+}
+
+// Q6_K, 210 bytes per 256 values: ql[128], qh[64], int8 scales[16], fp16 d. Sub-block ib is half h = ib / 4 and
+// quarter t = ib % 4 of ggml's layout: the low (t < 2) or high (t >= 2) nibbles of ql[64 h + 32 (t % 2)..+31] and
+// two bits of qh[32 h + l] at 2 t; the two 16-value halves have the scales sc[8 h + 2 t] and sc[8 h + 2 t + 1];
+// value = d scale (code - 32).
+ExpertSub q6_k(const std::uint8_t* b, int ib) {
+    ExpertSub out{};
+    const int h = ib / 4, t = ib % 4;
+    const std::uint8_t* ql = b + 64 * h + 32 * (t % 2);
+    const std::uint8_t* qh = b + 128 + 32 * h;
+    for (int l = 0; l < 32; ++l) {
+        const int low = (ql[l] >> (4 * (t / 2))) & 0xF;
+        out.w[l]      = static_cast<std::int8_t>((low | (((qh[l] >> (2 * t)) & 3) << 4)) - 32);
+    }
+    out.m[0] = static_cast<std::int8_t>(b[192 + 8 * h + 2 * t]);
+    out.m[1] = static_cast<std::int8_t>(b[192 + 8 * h + 2 * t + 1]);
+    out.c    = fp16_to_f32(load_u16(b + 208));
+    return out;
+}
+
 } // namespace
 
 ExpertSub decode_sub(QType format, const std::uint8_t* row, int s) {
@@ -259,6 +321,9 @@ ExpertSub decode_sub(QType format, const std::uint8_t* row, int s) {
     case QType::GGML_IQ4_XS: return iq4_xs(row + static_cast<std::size_t>(s / 8) * 136, s % 8);
     case QType::GGML_IQ4_NL: return iq4_nl(row + static_cast<std::size_t>(s) * 18);
     case QType::GGML_Q8_0: return q8_0(row + static_cast<std::size_t>(s) * 34);
+    case QType::GGML_Q4_K: return q4_k(row + static_cast<std::size_t>(s / 8) * 144, s % 8);
+    case QType::GGML_Q5_K: return q5_k(row + static_cast<std::size_t>(s / 8) * 176, s % 8);
+    case QType::GGML_Q6_K: return q6_k(row + static_cast<std::size_t>(s / 8) * 210, s % 8);
     default: throw std::invalid_argument("offloaded_sparse_moe: not an expert block format");
     }
 }
@@ -281,6 +346,11 @@ void row_values_scalar(QType format, const std::uint8_t* matrix, std::size_t row
                 const std::int32_t p = sub.m[0] * half[0] + sub.m[1] * half[1];
                 float& lane          = partial[c][s % canon::kLanes];
                 lane                 = canon::accumulate(lane, sub.c, acts[c].d[s], p);
+                if (is_affine_format(format)) {
+                    std::int32_t sum = 0;
+                    for (int j = 0; j < 32; ++j) { sum += q[j]; }
+                    lane = canon::accumulate_offset(lane, sub.o, acts[c].d[s], sum);
+                }
             }
         }
         for (int c = 0; c < ncols; ++c) {

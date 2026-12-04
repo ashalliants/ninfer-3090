@@ -27,6 +27,13 @@
 //        IQ4_XS   c = d, m = ls - 32 (signed), w = kvalues_iq4nl[code]     |w| <= 127, |m| <= 32
 //        IQ4_NL   c = d, m = 1, w = kvalues_iq4nl[code]                    |w| <= 127
 //        Q2_0     c = d, m = 1, w = code - 1                               |w| <= 2
+//        Q8_0     c = d, m = 1, w = the int8 value                         |w| <= 128
+//        Q6_K     c = d, m_h = the int8 scale of each half, w = code - 32  |w| <= 32, |m| <= 128
+//        Q4_K     c = d, m = sc (6 bits), w = code (4 bits), offset o = dmin mn   w <= 15, m <= 63
+//        Q5_K     c = d, m = sc (6 bits), w = code (5 bits), offset o = dmin mn   w <= 31, m <= 63
+//      Q4_K and Q5_K are affine: W[r, 32 s + j] = c m w - o. Each of c m w and o is exact in binary32 (at
+//      most 11 + 6 + 5 and 11 + 6 significant bits); their difference is rounded once, as ggml's own
+//      dequantisation does, and the dot product takes the offset as a second term (step 4b).
 //      Each product c * m * w is exact in binary32 (at most 11 + 5 + 7 significant bits), so it is
 //      ggml's reference value (tests/ops/test_offloaded_moe_cpu.cpp checks every format).
 //   3. P_s = m_0 sum_{j<16} w_j q_j + m_1 sum_{j>=16} w_j q_j, an exact int32 with |q_j| <= 127:
@@ -37,6 +44,8 @@
 //      of |w| and +-q) are at most 2 * 127^2 = 32,258 < 2^15, so they never saturate.
 //   4. Lane partials: partial[l] = +0 for l < 32, then for s = 0, 1, ..., K/32 - 1 in order
 //      partial[s % 32] = fma(c_s * d_s, float(P_s), partial[s % 32]) (one FP32 product, one fma).
+//   4b. Affine formats only (Q4_K, Q5_K): then partial[s % 32] = fma(-(o_s * d_s), float(S_s), partial[s % 32])
+//      with S_s the exact int32 sum of the sub-block's 32 activation codes (|S_s| <= 4064).
 //   5. The row value is the butterfly of the 32 partials: for o = 16, 8, 4, 2, 1 each lane i adds
 //      lane i ^ o (reduce_lanes). This is a warp's __shfl_xor reduction, lane 0's value.
 //
@@ -123,6 +132,13 @@ NINFER_CANON_HD float a8_quantize_bf16(const std::uint16_t* v, std::int8_t* q) {
 // and exact product sum p.
 NINFER_CANON_HD float accumulate(float partial, float c, float d, std::int32_t p) {
     return fma_rn(mul_rn(c, d), static_cast<float>(p), partial);
+}
+
+// Step 4b for the affine K-quants (Q4_K, Q5_K), after step 4's accumulate for the same sub-block: the
+// partial after subtracting the sub-block's offset o (dmin * m, exact) times the A8 scale d and the exact
+// integer sum s of the sub-block's 32 activation codes.
+NINFER_CANON_HD float accumulate_offset(float partial, float o, float d, std::int32_t s) {
+    return fma_rn(-mul_rn(o, d), static_cast<float>(s), partial);
 }
 
 // Step 5 on 32 partials held in an array (the host form; a warp uses __shfl_xor_sync with the

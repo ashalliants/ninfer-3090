@@ -74,7 +74,13 @@ struct ExpertSub {
     std::int8_t w[32];
     int m[2];
     float c;
+    float o; // the offset of an affine format (Q4_K, Q5_K): W[j] = c m w - o; 0 for the others
 };
+
+// Q4_K and Q5_K sub-blocks carry an offset (canonical_ggml.h step 4b).
+constexpr bool is_affine_format(QType format) noexcept {
+    return format == QType::GGML_Q4_K || format == QType::GGML_Q5_K;
+}
 
 // Sub-block s (0-based along K) of a row of `format`.
 ExpertSub decode_sub(QType format, const std::uint8_t* row, int s);

@@ -71,6 +71,11 @@ enum class QType : std::uint16_t {
     GGML_REC_NVFP4_NVFP4 = 45,
     // Q8_0 gate/up and down: Unsloth's Qwen4-35B-A3B Q8_0 GGUF (and its MTP drafter's experts).
     GGML_REC_Q8_0_Q8_0 = 46,
+    // Unsloth's UD-Q4_K_XL Qwen4-35B-A3B GGUF picks a K-quant per layer for gate/up and for down.
+    GGML_REC_Q4_K_Q5_K = 47,
+    GGML_REC_Q5_K_Q6_K = 48,
+    GGML_REC_Q4_K_Q6_K = 49,
+    GGML_REC_Q5_K_Q5_K = 50,
 };
 
 // One GGML block: `values` consecutive K values encoded in `bytes` bytes, scales included.
@@ -156,6 +161,14 @@ struct GgmlRecordParts {
         return {QType::GGML_IQ4_XS, QType::GGML_IQ4_NL};
     case QType::GGML_REC_Q8_0_Q8_0:
         return {QType::GGML_Q8_0, QType::GGML_Q8_0};
+    case QType::GGML_REC_Q4_K_Q5_K:
+        return {QType::GGML_Q4_K, QType::GGML_Q5_K};
+    case QType::GGML_REC_Q5_K_Q6_K:
+        return {QType::GGML_Q5_K, QType::GGML_Q6_K};
+    case QType::GGML_REC_Q4_K_Q6_K:
+        return {QType::GGML_Q4_K, QType::GGML_Q6_K};
+    case QType::GGML_REC_Q5_K_Q5_K:
+        return {QType::GGML_Q5_K, QType::GGML_Q5_K};
     case QType::GGML_REC_IQ1_M_IQ1_M:
         return {QType::GGML_IQ1_M, QType::GGML_IQ1_M};
     case QType::GGML_REC_NVFP4_NVFP4:

@@ -312,6 +312,91 @@ struct Fmt<QType::GGML_Q8_0> {
     }
 };
 
+// The K-quants. A chunk is one 256-value super-block of eight sub-blocks.
+//
+// ggml's get_scale_min_k4 of sub-block ib (the 12 packed bytes at b + 4), as in the scalar decoder.
+NINFER_AVX2 inline void scale_min(const std::uint8_t* b, int ib, int& sc, int& mn) {
+    const std::uint8_t* q = b + 4;
+    if (ib < 4) {
+        sc = q[ib] & 63;
+        mn = q[ib + 4] & 63;
+    } else {
+        sc = (q[ib + 4] & 0x0F) | ((q[ib - 4] >> 6) << 4);
+        mn = (q[ib + 4] >> 4) | ((q[ib] >> 6) << 4);
+    }
+}
+
+// The codes of 32 packed bytes' low (shift 0) or high (shift 4) nibbles.
+NINFER_AVX2 inline __m256i nibbles(const std::uint8_t* qs, int shift) {
+    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs));
+    return _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(shift)), _mm256_set1_epi8(0x0F));
+}
+
+// Q4_K and Q5_K: unsigned codes (the sign vector is +1), the multiplier sc, and the offset dmin mn in os.
+template <>
+struct Fmt<QType::GGML_Q4_K> {
+    static constexpr bool kAffine = true;
+    NINFER_AVX2 static void decode(const std::uint8_t* row, int ch, int, Sub* subs, float* cs, float* os) {
+        const std::uint8_t* b = row + static_cast<std::size_t>(ch) * 144;
+        const float d = fp16_to_f32(load_u16(b)), dmin = fp16_to_f32(load_u16(b + 2));
+        for (int ib = 0; ib < 8; ++ib) {
+            int sc, mn;
+            scale_min(b, ib, sc, mn);
+            subs[ib].aw = nibbles(b + 16 + 32 * (ib / 2), 4 * (ib % 2));
+            subs[ib].sg = _mm256_set1_epi8(1);
+            subs[ib].m  = _mm256_set1_epi16(static_cast<short>(sc));
+            cs[ib]      = d;
+            os[ib]      = canon::mul_rn(dmin, static_cast<float>(mn));
+        }
+    }
+};
+
+template <>
+struct Fmt<QType::GGML_Q5_K> {
+    static constexpr bool kAffine = true;
+    NINFER_AVX2 static void decode(const std::uint8_t* row, int ch, int, Sub* subs, float* cs, float* os) {
+        const std::uint8_t* b = row + static_cast<std::size_t>(ch) * 176;
+        const float d = fp16_to_f32(load_u16(b)), dmin = fp16_to_f32(load_u16(b + 2));
+        const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 16));
+        for (int ib = 0; ib < 8; ++ib) {
+            int sc, mn;
+            scale_min(b, ib, sc, mn);
+            const __m256i high = _mm256_slli_epi16(
+                _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(ib)), _mm256_set1_epi8(1)), 4);
+            subs[ib].aw = _mm256_or_si256(nibbles(b + 48 + 32 * (ib / 2), 4 * (ib % 2)), high);
+            subs[ib].sg = _mm256_set1_epi8(1);
+            subs[ib].m  = _mm256_set1_epi16(static_cast<short>(sc));
+            cs[ib]      = d;
+            os[ib]      = canon::mul_rn(dmin, static_cast<float>(mn));
+        }
+    }
+};
+
+// Q6_K: signed codes (code - 32, |w| <= 32) and each half's int8 scale as its multiplier.
+template <>
+struct Fmt<QType::GGML_Q6_K> {
+    NINFER_AVX2 static void decode(const std::uint8_t* row, int ch, int, Sub* subs, float* cs) {
+        const std::uint8_t* b = row + static_cast<std::size_t>(ch) * 210;
+        const float d         = fp16_to_f32(load_u16(b + 208));
+        for (int ib = 0; ib < 8; ++ib) {
+            const int h = ib / 4, t = ib % 4;
+            const __m256i low = nibbles(b + 64 * h + 32 * (t % 2), 4 * (t / 2));
+            const __m256i qh  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 128 + 32 * h));
+            const __m256i hi  = _mm256_slli_epi16(
+                _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(2 * t)), _mm256_set1_epi8(3)), 4);
+            const __m256i w = _mm256_sub_epi8(_mm256_or_si256(low, hi), _mm256_set1_epi8(32));
+            subs[ib].aw     = _mm256_abs_epi8(w);
+            subs[ib].sg     = w;
+            subs[ib].m      = half_multipliers(static_cast<std::int8_t>(b[192 + 8 * h + 2 * t]),
+                                               static_cast<std::int8_t>(b[192 + 8 * h + 2 * t + 1]));
+            cs[ib]          = d;
+        }
+    }
+};
+
+template <QType F>
+inline constexpr bool kAffineFmt = requires { Fmt<F>::kAffine; };
+
 // Lane j of the result = the sum of the eight int32 lanes of v[j].
 NINFER_AVX2 inline __m256i gather_sums(const __m256i* v) {
     const __m256i h01 = _mm256_hadd_epi32(v[0], v[1]);
@@ -350,8 +435,14 @@ NINFER_AVX2 void rows(const std::uint8_t* matrix, std::size_t row_bytes, int k, 
             const int n = subs - 8 * ch < 8 ? subs - 8 * ch : 8;
             Sub sub[8];
             alignas(32) float cs[8] = {};
-            Fmt<F>::decode(row, ch, n, sub, cs);
+            alignas(32) float os[8] = {};
+            if constexpr (kAffineFmt<F>) {
+                Fmt<F>::decode(row, ch, n, sub, cs, os);
+            } else {
+                Fmt<F>::decode(row, ch, n, sub, cs);
+            }
             const __m256 cvec = _mm256_load_ps(cs);
+            const __m256 ovec = _mm256_load_ps(os);
             for (int c = 0; c < NC; ++c) {
                 const std::int8_t* q = acts[c].q + 256 * ch;
                 __m256i v[8];
@@ -365,6 +456,21 @@ NINFER_AVX2 void rows(const std::uint8_t* matrix, std::size_t row_bytes, int k, 
                     }
                 }
                 const __m256i p = gather_sums(v);
+                __m256i sums    = _mm256_setzero_si256();
+                if constexpr (kAffineFmt<F>) {
+                    // The exact sum of each sub-block's 32 activation codes (canonical step 4b).
+                    __m256i sv[8];
+                    for (int j = 0; j < 8; ++j) {
+                        if (j < n) {
+                            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32 * j));
+                            sv[j] = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), qv),
+                                                      _mm256_set1_epi16(1));
+                        } else {
+                            sv[j] = _mm256_setzero_si256();
+                        }
+                    }
+                    sums = gather_sums(sv);
+                }
                 __m256 dvec;
                 if (n == 8) {
                     dvec = _mm256_loadu_ps(acts[c].d + 8 * ch);
@@ -375,6 +481,9 @@ NINFER_AVX2 void rows(const std::uint8_t* matrix, std::size_t row_bytes, int k, 
                 }
                 __m256& lane = partial[c][ch % 4];
                 lane         = _mm256_fmadd_ps(_mm256_mul_ps(cvec, dvec), _mm256_cvtepi32_ps(p), lane);
+                if constexpr (kAffineFmt<F>) {
+                    lane = _mm256_fnmadd_ps(_mm256_mul_ps(ovec, dvec), _mm256_cvtepi32_ps(sums), lane);
+                }
             }
         }
         for (int c = 0; c < NC; ++c) { out[static_cast<std::size_t>(r - r0) * NC + c] = reduce_lanes(partial[c]); }
@@ -412,6 +521,9 @@ void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_b
     case QType::GGML_IQ4_XS: rows_any<QType::GGML_IQ4_XS>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     case QType::GGML_IQ4_NL: rows_any<QType::GGML_IQ4_NL>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     case QType::GGML_Q8_0: rows_any<QType::GGML_Q8_0>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
+    case QType::GGML_Q4_K: rows_any<QType::GGML_Q4_K>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
+    case QType::GGML_Q5_K: rows_any<QType::GGML_Q5_K>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
+    case QType::GGML_Q6_K: rows_any<QType::GGML_Q6_K>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     default: throw std::invalid_argument("offloaded_sparse_moe: not an expert block format");
     }
 }

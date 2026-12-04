@@ -55,6 +55,10 @@ constexpr std::array kFormats = {
     std::pair{QType::GGML_REC_IQ2_XS_IQ2_XS, std::string_view{"ggml_rec_iq2_xs_iq2_xs"}},
     std::pair{QType::GGML_REC_NVFP4_NVFP4, std::string_view{"ggml_rec_nvfp4_nvfp4"}},
     std::pair{QType::GGML_REC_Q8_0_Q8_0, std::string_view{"ggml_rec_q8_0_q8_0"}},
+    std::pair{QType::GGML_REC_Q4_K_Q5_K, std::string_view{"ggml_rec_q4_k_q5_k"}},
+    std::pair{QType::GGML_REC_Q5_K_Q6_K, std::string_view{"ggml_rec_q5_k_q6_k"}},
+    std::pair{QType::GGML_REC_Q4_K_Q6_K, std::string_view{"ggml_rec_q4_k_q6_k"}},
+    std::pair{QType::GGML_REC_Q5_K_Q5_K, std::string_view{"ggml_rec_q5_k_q5_k"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
