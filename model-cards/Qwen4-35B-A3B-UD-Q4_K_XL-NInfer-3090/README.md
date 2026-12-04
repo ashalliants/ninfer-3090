@@ -94,12 +94,14 @@ GPU's throttle reasons, sampled at the end of a run, showed only the software po
 
 | Prompt | no MTP* | MTP, 2 drafts | MTP, 3 drafts | MTP, 4 drafts | MTP, 5 drafts | MTP, 7 drafts |
 |---|---:|---:|---:|---:|---:|---:|
-| code | | 207.5 | 193.2 | 179.8 | 167.5 | 148.4 |
-| story | | 186.8 | 173.6 | 160.4 | 149.6 | 131.9 |
-| thinking (a word problem) | | 222.1 | 213.8 | 199.7 | 186.9 | 165.4 |
-| Chinese | | 191.4 | 177.7 | 165.3 | 154.1 | 136.4 |
-| French | | 193.5 | 180.0 | 166.6 | 154.7 | 136.8 |
-| **mean of the five** | | **200.3** | 187.7 | 174.3 | 162.6 | 143.8 |
+| code | | 220.3 | 209.6 | 202.7 | | |
+| story | | 199.7 | 190.0 | 181.2 | | |
+| thinking (a word problem) | | 236.6 | 232.4 | 223.7 | | |
+| Chinese | | 203.0 | 193.0 | 184.1 | | |
+| French | | 194.5 | 185.0 | 176.4 | | |
+| **mean of the five** | | **210.8** | 202.0 | 193.6 | | |
+
+The drafter scores a 90,068-token list derived from the tokenizer (`--mtp-draft-vocab`, the default for this model; it costs 144 MiB of VRAM), not the whole 248,077-row head; the target still verifies every draft. With the full head the same run gave 200.3 (2 drafts), 187.7 (3), 174.3 (4), 162.6 (5) and 143.8 (7). 5 and 7 drafts were not re-measured with the list (blank cells).
 
 \* Without MTP the model was run once, for a 300-token story: **129 tok/s** (measured before the in-place expert decode), not a median and not the same
 prompts, so it is not in the table. Two drafts is the best of the counts tried here, on every prompt; one draft

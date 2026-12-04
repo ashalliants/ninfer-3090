@@ -440,14 +440,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (mtp) {
         // --mtp-draft-vocab: an explicit file on any card; "tokenizer" the list derived from the
         // artifact's tokenizer (tokenizer_draft_vocab) on any card; "auto" (the default) that list on
-        // a Tesla V100 (sm_70) only, where it was measured (the RTX 3090 keeps the full head: not
-        // measured there); off: the full head. A list file (such as the Basalt one
+        // every card: measured on the Tesla V100 and, for UD-Q4_K_XL, on the RTX 3090 (200.3 -> 212.2
+        // tok/s, the draft step's full-head read being the cost it removes); off: the full head. A list file (such as the Basalt one
         // scripts/download-model.sh fetches on request) is read only when named by its path.
         std::filesystem::path vocab;
         std::string source;
         const auto public_tokens = static_cast<std::int32_t>(plan.resources().public_token_count);
-        const bool from_tokenizer = next.mtp_draft_vocab == "tokenizer" ||
-                                    (next.mtp_draft_vocab == "auto" && device.compute_capability() == 70);
+        const bool from_tokenizer = next.mtp_draft_vocab == "tokenizer" || next.mtp_draft_vocab == "auto";
         if (from_tokenizer) {
             const auto& tokenizer = *plan.resources().tokenizer;
             const auto added      = tokenizer.added_token_ids();
