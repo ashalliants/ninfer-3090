@@ -811,7 +811,7 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
 # mix the engine cannot run fails at conversion, naming the tensor, rather than at load.
 _LINEAR_FORMATS = frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q4_k", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0"})
 _FORMATS_BY_ROLE = {
-    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q6_k", "ggml_q8_0"}),
+    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0"}),
     "output.weight": frozenset({"ggml_iq4_xs", "ggml_q6_k", "ggml_q5_k", "ggml_q8_0"}),
     "ffn_down_shexp.weight": _LINEAR_FORMATS | {"ggml_iq4_nl", "ggml_q2_0"},
     **{suffix: _LINEAR_FORMATS for suffix in (

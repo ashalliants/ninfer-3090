@@ -425,23 +425,6 @@ void test_coresident_blocks_values() {
     std::printf("coresident_blocks_values: 82 SMs x 2 -> 144, 1 x 2 -> 2\n");
 }
 
-// Random K-quant blocks (Q4_K, Q5_K, Q6_K) with finite fp16 scale fields: every byte random, then d (and dmin) set.
-void fill_kquant(QType format, std::uint8_t* out, std::size_t blocks, float scale, std::mt19937& rng) {
-    const auto block = ggml_block(format);
-    std::uniform_int_distribution<int> byte(0, 255);
-    std::uniform_real_distribution<float> factor(0.5F, 2.0F);
-    for (std::size_t b = 0; b < blocks; ++b) {
-        std::uint8_t* p = out + b * block.bytes;
-        for (std::size_t i = 0; i < block.bytes; ++i) { p[i] = static_cast<std::uint8_t>(byte(rng)); }
-        if (format == QType::GGML_Q6_K) {
-            put_u16(p + 208, fp16_bits(scale * factor(rng)));
-        } else {
-            put_u16(p, fp16_bits(scale * factor(rng)));
-            put_u16(p + 2, fp16_bits(scale * factor(rng)));
-        }
-    }
-}
-
 // Q4_K, Q5_K and Q6_K: the exact sub-block decode (c m w - o is ggml's reference value bit for bit), then the
 // canonical row dot at the Qwen4 expert widths (K = 2048 and 512): scalar against an FP64 dot product of the
 // reference values with the A8-cast activations, and AVX2 = scalar for every column count.
@@ -454,7 +437,7 @@ void test_kquants() {
         for (float scale : {1.3e-4F, 2.0e-3F, 3.0e4F}) {
             const int blocks = 2048;
             std::vector<std::uint8_t> bytes(static_cast<std::size_t>(blocks) * block.bytes);
-            fill_kquant(format, bytes.data(), blocks, scale, rng);
+            fill_blocks(format, bytes.data(), blocks, scale, rng);
             const auto ref = ninfer::test::ggml::decode_blocks(
                 format, std::span(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()));
             for (int s = 0; s < blocks * static_cast<int>(block.values) / 32; ++s) {
@@ -472,7 +455,7 @@ void test_kquants() {
             const int rows = 48;
             const std::size_t row_bytes = static_cast<std::size_t>(k) / block.values * block.bytes;
             std::vector<std::uint8_t> matrix(rows * row_bytes);
-            fill_kquant(format, matrix.data(), static_cast<std::size_t>(rows) * k / block.values, 2.0e-3F, rng);
+            fill_blocks(format, matrix.data(), static_cast<std::size_t>(rows) * k / block.values, 2.0e-3F, rng);
             const auto ref = ninfer::test::ggml::decode_blocks(
                 format, std::span(reinterpret_cast<const std::byte*>(matrix.data()), matrix.size()));
             const auto x = random_x(om::kMaxColumns, rng);

@@ -29,7 +29,12 @@ struct Sub {
     int v[8]; // values 4w..4w+3 as signed bytes
     int m0, m1;
     float c;
+    float o; // the offset of an affine format (Q4_K, Q5_K): W = c m w - o; set by those decoders only
 };
+
+// Q4_K and Q5_K sub-blocks carry an offset (canonical_ggml.h step 4b): their consumers add it after the scale term.
+template <QType F>
+inline constexpr bool kAffineExpert = F == QType::GGML_Q4_K || F == QType::GGML_Q5_K;
 
 __device__ __forceinline__ float half_scale(const std::uint8_t* p) {
     return __half2float(*reinterpret_cast<const __half*>(p));
@@ -183,6 +188,7 @@ __device__ __forceinline__ Sub from_linear(const ggml::SubBlock& block, int m0, 
     out.m0 = m0;
     out.m1 = m1;
     out.c  = c;
+    out.o  = 0.0F;
     return out;
 }
 
@@ -278,6 +284,67 @@ struct ExpertFormat<QType::GGML_Q8_0> {
         ggml::SubBlock block;
         ggml::Format<QType::GGML_Q8_0>::decode(row, s, tables, block); // aligned loads on Volta (ggml_blocks.cuh)
         return from_linear(block, 1, 1, half_scale(row + s * 34));
+    }
+};
+
+// The K-quants (ggml's linear decoders for the codes; the multipliers and scales formed here as canonical_ggml.h
+// defines them, the same integers the host decoder produces).
+//
+// Q4_K and Q5_K: 144 and 176 bytes per 256 values; c = d, m = sc (6 bits), w = the 4- or 5-bit code, and the offset
+// o = dmin mn (exact in binary32). get_scale_min_k4 over the 12 scale bytes at b + 4, without a branch on ib.
+__device__ __forceinline__ void k_quant_integers(const std::uint8_t* b, int ib, int& sc, int& mn) {
+    const int i  = ib & 3;
+    const int a0 = b[4 + i], a1 = b[8 + i], a2 = b[12 + i];
+    sc           = ib < 4 ? (a0 & 63) : ((a2 & 0x0F) | ((a0 >> 6) << 4));
+    mn           = ib < 4 ? (a1 & 63) : ((a2 >> 4) | ((a1 >> 6) << 4));
+}
+
+template <>
+struct ExpertFormat<QType::GGML_Q4_K> {
+    using Table = ggml::Tables;
+    __device__ static Table table() { return Table{{}, nullptr}; }
+    __device__ static Sub decode(const std::uint8_t* row, int s, const Table& tables) {
+        ggml::AffineSubBlock block;
+        ggml::Format<QType::GGML_Q4_K>::decode(row, s, tables, block);
+        const std::uint8_t* b = row + (s >> 3) * 144;
+        int sc, mn;
+        k_quant_integers(b, s & 7, sc, mn);
+        Sub out = from_linear(block, sc, sc, half_scale(b));
+        out.o   = __fmul_rn(half_scale(b + 2), static_cast<float>(mn));
+        return out;
+    }
+};
+
+template <>
+struct ExpertFormat<QType::GGML_Q5_K> {
+    using Table = ggml::Tables;
+    __device__ static Table table() { return Table{{}, nullptr}; }
+    __device__ static Sub decode(const std::uint8_t* row, int s, const Table& tables) {
+        ggml::AffineSubBlock block;
+        ggml::Format<QType::GGML_Q5_K>::decode(row, s, tables, block);
+        const std::uint8_t* b = row + (s >> 3) * 176;
+        int sc, mn;
+        k_quant_integers(b, s & 7, sc, mn);
+        Sub out = from_linear(block, sc, sc, half_scale(b));
+        out.o   = __fmul_rn(half_scale(b + 2), static_cast<float>(mn));
+        return out;
+    }
+};
+
+// Q6_K: 210 bytes per 256 values; c = d, the two 16-value halves' multipliers are their int8 scales, and
+// w = code - 32 in [-32, 31]. Rows of a K = 512 down are 420 bytes, so only 2-byte alignment is assumed (the
+// linear decoder's loads).
+template <>
+struct ExpertFormat<QType::GGML_Q6_K> {
+    using Table = ggml::Tables;
+    __device__ static Table table() { return Table{{}, nullptr}; }
+    __device__ static Sub decode(const std::uint8_t* row, int s, const Table& tables) {
+        ggml::SubBlock block;
+        ggml::Format<QType::GGML_Q6_K>::decode(row, s, tables, block);
+        const std::uint8_t* b = row + (s >> 3) * 210;
+        const int ib          = s & 7;
+        return from_linear(block, static_cast<std::int8_t>(b[192 + 2 * ib]), static_cast<std::int8_t>(b[193 + 2 * ib]),
+                           half_scale(b + 208));
     }
 };
 

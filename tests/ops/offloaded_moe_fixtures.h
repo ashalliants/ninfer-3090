@@ -58,6 +58,10 @@ inline const char* format_name(QType format) {
     case QType::GGML_REC_IQ3_S_IQ4_NL: return "iq3_s+iq4_nl";
     case QType::GGML_REC_IQ4_XS_IQ4_NL: return "iq4_xs+iq4_nl";
     case QType::GGML_REC_Q8_0_Q8_0: return "q8_0+q8_0";
+    case QType::GGML_REC_Q4_K_Q5_K: return "q4_k+q5_k";
+    case QType::GGML_REC_Q5_K_Q6_K: return "q5_k+q6_k";
+    case QType::GGML_REC_Q4_K_Q6_K: return "q4_k+q6_k";
+    case QType::GGML_REC_Q5_K_Q5_K: return "q5_k+q5_k";
     default: return "?";
     }
 }
@@ -99,6 +103,11 @@ inline void fill_blocks(QType format, std::uint8_t* out, std::size_t blocks, flo
                 const std::uint16_t v = static_cast<std::uint16_t>((w & 0x0FFFU) | (((d >> (4 * i)) & 0xFU) << 12));
                 put_u16(p + 48 + 2 * i, v);
             }
+        } else if (format == QType::GGML_Q6_K) {
+            put_u16(p + 208, d); // Q6_K's fp16 scale is the block's last field
+        } else if (format == QType::GGML_Q4_K || format == QType::GGML_Q5_K) {
+            put_u16(p, d);
+            put_u16(p + 2, fp16_bits(scale * factor(rng))); // dmin, finite too
         } else {
             put_u16(p, d);
         }

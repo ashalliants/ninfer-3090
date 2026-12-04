@@ -301,7 +301,7 @@ def test_v41_flash_expert_records_at_the_real_shapes():
     assert {f"ggml_rec_{a}_{b}" for a, b in pairs} <= set(GGML_RECORD_FORMATS)
     # The earlier thirteen are tested above, Inkling-2's NVFP4 record below, and Qwen4-35B-A3B's Q8_0 record in
     # test_q8_0_expert_record_at_the_qwen4_shape.
-    assert len(GGML_RECORD_FORMATS) == 13 + len(pairs) + 2
+    assert len(GGML_RECORD_FORMATS) == 13 + len(pairs) + 2 + 4  # + the four K-quant records
     for gate_up, down in pairs:
         name = f"ggml_rec_{gate_up}_{down}"
         g = ggml_expert_record_geometry(name, shape)
@@ -337,3 +337,32 @@ def test_q8_0_expert_record_at_the_qwen4_shape():
     parts = list(g.parts())
     assert [p[3] for p in parts] == [2176, 2176, 544]
     assert g.record_stride == 3 * 1_114_112
+
+
+@pytest.mark.parametrize(
+    "gate_up, down",
+    [("q4_k", "q5_k"), ("q5_k", "q6_k"), ("q4_k", "q6_k"), ("q5_k", "q5_k")],
+)
+def test_k_quant_expert_records_at_the_qwen4_shape(gate_up, down):
+    # Unsloth's UD-Q4_K_XL Qwen4-35B-A3B: [256 experts, hidden 2048, intermediate 512]. A K-quant block is 256 values,
+    # so a gate/up row is 8 blocks and a down row 2; Q4_K 144 bytes, Q5_K 176, Q6_K 210 (a Q6_K down row is 420 bytes,
+    # not a multiple of 16, which the kernels read with 2-byte loads).
+    from tools.artifact.formats import ggml_record_format
+    from tools.artifact.layouts import ggml_expert_record_geometry
+
+    block = {"q4_k": 144, "q5_k": 176, "q6_k": 210}
+    record = ggml_record_format(f"ggml_{gate_up}", f"ggml_{down}")
+    assert record.name == f"ggml_rec_{gate_up}_{down}"
+    shape = (256, 2048, 512)
+    g = ggml_expert_record_geometry(record.name, shape)
+    gate_bytes, down_bytes = 512 * 8 * block[gate_up], 2048 * 2 * block[down]
+    assert (g.gate_up_row_bytes, g.down_row_bytes) == (8 * block[gate_up], 2 * block[down])
+    assert (g.gate_bytes, g.down_bytes) == (gate_bytes, down_bytes)
+    assert g.up_offset % 256 == 0 and g.down_offset % 256 == 0 and g.record_stride % 256 == 0
+    rng = np.random.default_rng(7)
+    gate = rng.integers(0, 256, size=(2, 512, g.gate_up_row_bytes), dtype=np.uint8)
+    up = rng.integers(0, 256, size=(2, 512, g.gate_up_row_bytes), dtype=np.uint8)
+    dn = rng.integers(0, 256, size=(2, 2048, g.down_row_bytes), dtype=np.uint8)
+    records = pack_expert_records(record.name, (2, 2048, 512), gate, up, dn)
+    for a, b in zip(unpack_expert_records(records.tobytes(), record.name, (2, 2048, 512)), (gate, up, dn)):
+        assert np.array_equal(a, b)
