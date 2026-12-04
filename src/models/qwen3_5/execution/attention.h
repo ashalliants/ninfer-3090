@@ -18,5 +18,12 @@ void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query,
                DeviceExecutionView execution);
 void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query, Tensor& key,
                DeviceExecutionView execution);
+// The query/key head norms (unit offset) and their RoPE: one launch (ops::rmsnorm_pair_rope, the same
+// bits as rmsnorm + rmsnorm + text_rope) instead of three; NINFER_QK_NORM_ROPE_FUSED=0 keeps the
+// three calls.
+void text_qk_norm_rope(const Tensor& query, const Tensor& query_norm, Tensor& normalized_query,
+                       const Tensor& key, const Tensor& key_norm, Tensor& normalized_key, float eps,
+                       const Tensor& positions, const RopeConfig& config,
+                       DeviceExecutionView execution);
 
 } // namespace ninfer::models::qwen3_5::execution

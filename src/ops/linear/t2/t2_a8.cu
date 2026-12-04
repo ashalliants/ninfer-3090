@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <mutex>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -480,6 +481,10 @@ bool t2_a8_supported(const Weight& w, std::int32_t tokens) {
            route(tokens) != Route::None;
 }
 
+namespace {
+void prequant_reserve();
+} // namespace
+
 std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens) {
     const auto round  = [](std::size_t value) { return (value + 255) / 256 * 256; };
     std::size_t bytes = 0;
@@ -505,12 +510,14 @@ std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
 
 std::size_t t2_a8_workspace_bytes(std::int32_t output_rows, std::int32_t input_rows,
                                   LinearPolicy policy, std::int32_t max_tokens) {
+    prequant_reserve();
     if (!t2_a8_admits(policy) || !t2_a8_shape_supported(output_rows, input_rows)) { return 0; }
     return t2_a8_activation_bytes(input_rows, max_tokens);
 }
 
 bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input_rows,
                               std::int32_t tokens) {
+    prequant_reserve();
     const Route taken = route(tokens);
     if (taken == Route::None) { return false; }
     const bool tile          = taken == Route::Prefill && prefill_tile();
@@ -525,9 +532,106 @@ bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input
     return true;
 }
 
+namespace {
+
+struct PrequantSlots {
+    std::int8_t* codes[2] = {nullptr, nullptr};
+    __half* scales[2]     = {nullptr, nullptr};
+};
+constexpr int kPrequantDevices      = 32;
+constexpr std::int32_t kPrequantMaxK = 17408;
+PrequantSlots g_prequant[kPrequantDevices];
+std::mutex g_prequant_mutex;
+
+struct PendingPrequant {
+    const void* x = nullptr;
+    std::int32_t tokens = 0;
+    std::int32_t k      = 0;
+    int device          = -1;
+    int slot            = 0;
+};
+thread_local PendingPrequant t_pending;
+thread_local int t_next_slot = 0;
+
+bool prequant_enabled() {
+#if defined(NINFER_SM70)
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_T2_PREQUANT");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    return enabled && sm70_dp4a();
+#else
+    return false;
+#endif
+}
+
+int current_device() {
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kPrequantDevices) {
+        return -1;
+    }
+    return device;
+}
+
+// Host-side, at workspace planning (no stream capture is running then).
+void prequant_reserve() {
+    if (!prequant_enabled()) { return; }
+    const int device = current_device();
+    if (device < 0) { return; }
+    std::lock_guard<std::mutex> lock(g_prequant_mutex);
+    PrequantSlots& slots = g_prequant[device];
+    if (slots.codes[0] != nullptr) { return; }
+    const std::size_t code_bytes  = static_cast<std::size_t>(kT2PrequantMaxTokens) * kPrequantMaxK;
+    const std::size_t scale_bytes = static_cast<std::size_t>(kT2I8MaxColumns) *
+                                    (kPrequantMaxK / kT2I8ActivationK) * sizeof(__half);
+    PrequantSlots fresh;
+    for (int i = 0; i < 2; ++i) {
+        if (cudaMalloc(reinterpret_cast<void**>(&fresh.codes[i]), code_bytes) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void**>(&fresh.scales[i]), scale_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return; // stays disabled on this device
+        }
+    }
+    slots = fresh;
+}
+
+} // namespace
+
+T2A8PrequantSink t2_a8_prequant_claim(const Tensor& out, std::int32_t k) {
+    t_pending = {};
+    if (!prequant_enabled() || out.dtype != DType::BF16 || out.data == nullptr ||
+        !out.is_contiguous()) {
+        return {};
+    }
+    if (k <= 0 || k > kPrequantMaxK || !t2_a8_shape_supported(T2PrefillI8::kRows, k)) { return {}; }
+    const std::int64_t numel = out.numel();
+    if (numel % k != 0) { return {}; }
+    const std::int64_t tokens = numel / k;
+    if (tokens < 1 || tokens > kT2PrequantMaxTokens ||
+        route(static_cast<std::int32_t>(tokens)) != Route::SmallT) {
+        return {};
+    }
+    const int device = current_device();
+    if (device < 0 || g_prequant[device].codes[0] == nullptr) { return {}; }
+    const int slot = t_next_slot;
+    t_next_slot ^= 1;
+    t_pending = {out.data, static_cast<std::int32_t>(tokens), k, device, slot};
+    return {g_prequant[device].codes[slot], g_prequant[device].scales[slot]};
+}
+
 T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t tokens     = x.ne[1];
+    {
+        const PendingPrequant pending = t_pending;
+        t_pending                     = {};
+        if (pending.x != nullptr && pending.x == x.data && pending.tokens == tokens &&
+            pending.k == input_rows && x.ne[2] == 1 && x.ne[3] == 1 && prequant_enabled() &&
+            pending.device == current_device()) {
+            const PrequantSlots& slots = g_prequant[pending.device];
+            return {slots.codes[pending.slot], slots.scales[pending.slot], tokens, input_rows};
+        }
+    }
     if (x.dtype != DType::BF16 || x.data == nullptr || !x.is_contiguous() || x.ne[2] != 1 ||
         x.ne[3] != 1 || route(tokens) == Route::None || !t2_a8_shape_supported(T2PrefillI8::kRows, input_rows)) {
         throw std::invalid_argument("t2 a8: x must be a contiguous BF16 [K, T] of a registered K");

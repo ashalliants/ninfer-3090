@@ -33,7 +33,8 @@ __launch_bounds__(kRmsnormHadamardThreads) __global__
                                       const __nv_bfloat162* __restrict__ weight,
                                       const __nv_bfloat16* __restrict__ signs,
                                       __nv_bfloat16* __restrict__ out, std::int64_t rows,
-                                      float eps) {
+                                      float eps, std::int8_t* __restrict__ q_codes = nullptr,
+                                      __half* __restrict__ q_scales = nullptr) {
     constexpr int kBlock          = 256;
     constexpr int kWidth          = kRmsnormHadamardWidth;
     constexpr int kPairs          = kWidth / 2;
@@ -88,8 +89,10 @@ __launch_bounds__(kRmsnormHadamardThreads) __global__
         *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(staged) +
                                         block_base + quarter * kWarpSize * 8 + lane * 8),
         v);
-    hadamard_quarter_forward_store(v, signs + block_base, out + row * kWidth + block_base,
-                                   transform[group], quarter, lane, [] { __syncthreads(); });
+    hadamard_quarter_forward_store_q8(
+        v, signs + block_base, out + row * kWidth + block_base, transform[group], quarter, lane,
+        [] { __syncthreads(); }, q_codes != nullptr ? q_codes + row * kWidth + block_base : nullptr,
+        q_scales + row, block_base / 64);
 }
 
 inline constexpr int kGatedRmsnormHadamardHeadDim    = 128;
@@ -106,7 +109,8 @@ __launch_bounds__(kGatedRmsnormHadamardRowsPerCta* kWarpSize) __global__
                                             const __nv_bfloat16* __restrict__ signs,
                                             __nv_bfloat16* __restrict__ out,
                                             std::int32_t heads_per_column, std::int64_t rows,
-                                            float eps) {
+                                            float eps, std::int8_t* __restrict__ q_codes = nullptr,
+                                            __half* __restrict__ q_scales = nullptr) {
     constexpr int kD               = kGatedRmsnormHadamardHeadDim;
     constexpr int kPairs           = kD / 2;
     constexpr int kMaxPairsPerLane = 4;
@@ -172,8 +176,11 @@ __launch_bounds__(kGatedRmsnormHadamardRowsPerCta* kWarpSize) __global__
         for (int j = 0; j < 8; ++j) { v[j] = 0.0f; }
     }
     if (active) {
-        hadamard_quarter_forward_store(v, signs + offset, out + column * width + offset,
-                                       transform[group], quarter, lane, [] { __syncthreads(); });
+        hadamard_quarter_forward_store_q8(
+            v, signs + offset, out + column * width + offset, transform[group], quarter, lane,
+            [] { __syncthreads(); },
+            q_codes != nullptr ? q_codes + column * width + offset : nullptr, q_scales + column,
+            static_cast<int>(offset / 64));
     } else {
         __syncthreads();
         __syncthreads();
@@ -189,7 +196,9 @@ __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
     void silu_mul_hadamard_quarter_kernel(const __nv_bfloat16* __restrict__ plane,
                                           const __nv_bfloat16* __restrict__ signs,
                                           __nv_bfloat16* __restrict__ out, std::int64_t items,
-                                          std::int32_t blocks_per_column) {
+                                          std::int32_t blocks_per_column,
+                                          std::int8_t* __restrict__ q_codes = nullptr,
+                                          __half* __restrict__ q_scales     = nullptr) {
     __shared__ HadamardQuarterShared shared;
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const int warp          = static_cast<int>(threadIdx.x) / kWarpSize;
@@ -210,8 +219,11 @@ __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
     float v[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) { v[j] = __bfloat162float(__float2bfloat16_rn(silu(g[j]) * u[j])); }
-    hadamard_quarter_forward_store(v, signs + block_base, out + column * width + block_base, shared,
-                                   warp, lane, [] { __syncthreads(); });
+    hadamard_quarter_forward_store_q8(
+        v, signs + block_base, out + column * width + block_base, shared, warp, lane,
+        [] { __syncthreads(); },
+        q_codes != nullptr ? q_codes + column * width + block_base : nullptr, q_scales + column,
+        static_cast<int>(block_base / 64));
 }
 
 // sigmoid_mul's BF16 product x * sigmoid(gate), then the forward transform: one CTA of four warps
@@ -222,7 +234,9 @@ __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
                                              const __nv_bfloat16* x,
                                              const __nv_bfloat16* __restrict__ signs,
                                              __nv_bfloat16* out, std::int64_t items,
-                                             std::int32_t blocks_per_column) {
+                                             std::int32_t blocks_per_column,
+                                             std::int8_t* __restrict__ q_codes = nullptr,
+                                             __half* __restrict__ q_scales     = nullptr) {
     __shared__ HadamardQuarterShared shared;
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const int warp          = static_cast<int>(threadIdx.x) / kWarpSize;
@@ -246,8 +260,10 @@ __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
         v[j] = __bfloat162float(__float2bfloat16_rn(a[j] * sigmoid(g[j])));
     }
     const std::int64_t block_base = static_cast<std::int64_t>(block) * kHadamardTransformBlock;
-    hadamard_quarter_forward_store(v, signs + block_base, out + base, shared, warp, lane,
-                                   [] { __syncthreads(); });
+    hadamard_quarter_forward_store_q8(v, signs + block_base, out + base, shared, warp, lane,
+                                      [] { __syncthreads(); },
+                                      q_codes != nullptr ? q_codes + base : nullptr,
+                                      q_scales + column, static_cast<int>(block_base / 64));
 }
 
 // Rows of a Hadamard-rotated T2G128 table (a token embedding stored in the rotated basis) restored

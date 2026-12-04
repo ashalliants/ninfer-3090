@@ -2,7 +2,11 @@
 #include "models/qwen3_5/execution/rotation.h"
 
 #include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rope.h"
+
+#include <cstdlib>
+#include <string>
 
 #include <stdexcept>
 
@@ -76,6 +80,25 @@ void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query,
                DeviceExecutionView execution) {
     require_rope_axes(positions, config);
     ops::rope(positions, dimension(config.rotary_dim), config.rope_theta, query, key, execution);
+}
+
+void text_qk_norm_rope(const Tensor& query, const Tensor& query_norm, Tensor& normalized_query,
+                       const Tensor& key, const Tensor& key_norm, Tensor& normalized_key, float eps,
+                       const Tensor& positions, const RopeConfig& config,
+                       DeviceExecutionView execution) {
+    static const bool fused = [] {
+        const char* value = std::getenv("NINFER_QK_NORM_ROPE_FUSED");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    if (!fused) {
+        ops::rmsnorm(query, query_norm, eps, true, normalized_query, execution.stream);
+        ops::rmsnorm(key, key_norm, eps, true, normalized_key, execution.stream);
+        text_rope(positions, config, normalized_query, normalized_key, execution);
+        return;
+    }
+    require_rope_axes(positions, config);
+    ops::rmsnorm_pair_rope(query, query_norm, normalized_query, key, key_norm, normalized_key, eps,
+                           positions, dimension(config.rotary_dim), config.rope_theta, execution);
 }
 
 } // namespace ninfer::models::qwen3_5::execution

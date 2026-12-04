@@ -925,12 +925,11 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
                                        dimension(config_.attention->num_attention_heads), T});
     Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
                                              dimension(config_.attention->num_key_value_heads), T});
-    ops::rmsnorm(q, p.query_norm, config_.rms_norm_eps, true, qn, s);
-    ops::rmsnorm(k, p.key_norm, config_.rms_norm_eps, true, kn, s);
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
-    text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
+    text_qk_norm_rope(q, p.query_norm, qn, k, p.key_norm, kn, config_.rms_norm_eps, rope_for_op,
+                      *config_.rope_parameters, ctx_.execution_view());
     return {.gate = gate, .value = v, .query = qn, .key = kn, .attention = results.attention};
 }
 

@@ -12,6 +12,7 @@
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -104,6 +105,8 @@ hadamard_1024_butterfly(float (&v)[kHadamardTransformLaneVectors][8], int lane) 
 // element sees the one-warp transform's operations in the same order, so the result is bitwise
 // the same, with a quarter of the per-warp work.
 inline constexpr int kHadamardQuarterWarps = 4;
+// Columns of a T2 small-T scale plane (kT2I8MaxColumns, t2_small_t_i8.cuh).
+inline constexpr int kHadamardQ8ScaleColumns = 192;
 
 struct alignas(16) HadamardQuarterShared {
     float v[kHadamardQuarterWarps][kWarpSize * 8];
@@ -180,6 +183,85 @@ hadamard_quarter_forward_store(float (&v)[8], const __nv_bfloat16* __restrict__ 
             __floats2bfloat162_rn(__fmul_rn(t[r][0], kHadamardTransformNormalizer),
                                   __fmul_rn(t[r][1], kHadamardTransformNormalizer));
         *reinterpret_cast<__nv_bfloat162*>(out_block + r * kWarpSize * 8 + e) = packed;
+    }
+}
+
+// hadamard_quarter_forward_store, and the T2 small-T activation planes of the stored block
+// (t2_a8_prequant_claim): codes_block = the token's s8 row at the block's first element, scales_col
+// = scales + token, group0 = the block's first 64-group. Each (r, warp) owns the 64 contiguous
+// elements r*256 + 64*warp + [0, 64) as two per lane, exactly t2_small_t_i8_quantize_kernel's
+// warp-per-group layout, and quantises the BF16 values it stores with that kernel's arithmetic, so
+// the planes are bit-identical to quantising the stored block. No-op when codes_block is null.
+template <class Barrier>
+__device__ __forceinline__ void
+hadamard_quarter_forward_store_q8(float (&v)[8], const __nv_bfloat16* __restrict__ block_signs,
+                                  __nv_bfloat16* __restrict__ out_block,
+                                  HadamardQuarterShared& shared, int warp, int lane, Barrier barrier,
+                                  std::int8_t* __restrict__ codes_block,
+                                  __half* __restrict__ scales_col, int group0) {
+    hadamard_quarter_low_bits(v, block_signs + warp * kWarpSize * 8, lane);
+    *reinterpret_cast<float4*>(&shared.v[warp][lane * 8])     = make_float4(v[0], v[1], v[2], v[3]);
+    *reinterpret_cast<float4*>(&shared.v[warp][lane * 8 + 4]) = make_float4(v[4], v[5], v[6], v[7]);
+    barrier();
+    const int e = 64 * warp + 2 * lane;
+    float t[kHadamardQuarterWarps][2];
+#pragma unroll
+    for (int r = 0; r < kHadamardQuarterWarps; ++r) {
+        const float2 pair = *reinterpret_cast<const float2*>(&shared.v[r][e]);
+        t[r][0]           = pair.x;
+        t[r][1]           = pair.y;
+    }
+    barrier();
+#pragma unroll
+    for (int stride = 1; stride < kHadamardQuarterWarps; stride <<= 1) {
+#pragma unroll
+        for (int r = 0; r < kHadamardQuarterWarps; ++r) {
+            if ((r & stride) == 0) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const float low  = t[r][k];
+                    const float high = t[r + stride][k];
+                    t[r][k]          = __fadd_rn(low, high);
+                    t[r + stride][k] = __fsub_rn(low, high);
+                }
+            }
+        }
+    }
+    __nv_bfloat162 packed[kHadamardQuarterWarps];
+#pragma unroll
+    for (int r = 0; r < kHadamardQuarterWarps; ++r) {
+        packed[r] = __floats2bfloat162_rn(__fmul_rn(t[r][0], kHadamardTransformNormalizer),
+                                          __fmul_rn(t[r][1], kHadamardTransformNormalizer));
+        *reinterpret_cast<__nv_bfloat162*>(out_block + r * kWarpSize * 8 + e) = packed[r];
+    }
+    if (codes_block == nullptr) { return; }
+    // The four groups' reductions interleaved (independent chains).
+    float2 value[kHadamardQuarterWarps];
+    float amax[kHadamardQuarterWarps];
+#pragma unroll
+    for (int r = 0; r < kHadamardQuarterWarps; ++r) {
+        value[r] = __bfloat1622float2(packed[r]);
+        amax[r]  = fmaxf(fabsf(value[r].x), fabsf(value[r].y));
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+#pragma unroll
+        for (int r = 0; r < kHadamardQuarterWarps; ++r) {
+            amax[r] = fmaxf(amax[r], __shfl_xor_sync(0xffffffffu, amax[r], mask));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kHadamardQuarterWarps; ++r) {
+        const float a   = fmaxf(amax[r], 1.0e-20F);
+        const float inv = 127.0F / a;
+        const int low   = max(-127, min(127, __float2int_rn(value[r].x * inv)));
+        const int high  = max(-127, min(127, __float2int_rn(value[r].y * inv)));
+        *reinterpret_cast<std::uint16_t*>(codes_block + r * kWarpSize * 8 + e) =
+            static_cast<std::uint16_t>((low & 0xFF) | ((high & 0xFF) << 8));
+        if (lane == 0) {
+            scales_col[(group0 + r * kHadamardQuarterWarps + warp) * kHadamardQ8ScaleColumns] =
+                __float2half(a / 127.0F);
+        }
     }
 }
 

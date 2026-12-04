@@ -5,6 +5,9 @@
 #include "ops/op_tester.h"
 #include "core/device.h"
 #include "core/decode_graph.h"
+#if defined(NINFER_SM70)
+#include "ops/linear/t2/t2_a8.h"
+#endif
 
 #include <bit>
 #include <cmath>
@@ -395,6 +398,114 @@ int run_sigmoid_mul_hadamard_case(std::int32_t width, std::int64_t columns, bool
     return failures;
 }
 
+#if defined(NINFER_SM70)
+// sm_70: a Hadamard producer of a ternary small-T activation also writes the s8 codes and group-64
+// scales of what it stores (t2_a8_prequant_claim). The planes the next t2_a8_quantize hands back
+// must equal, byte for byte, the ones its own kernel computes from that stored BF16 block.
+int check_prequant(const std::string& label, const Tensor& out, std::int32_t k, std::int32_t t,
+                   DeviceContext& device, WorkspaceArena& work) {
+    constexpr std::int32_t kScaleColumns = 192; // kT2I8MaxColumns
+    const std::int32_t groups            = k / 64;
+    const auto read = [&](const ops::detail::T2A8Activations& planes) {
+        return std::pair{from_device<std::int8_t>(planes.codes, static_cast<std::size_t>(k) * t),
+                         from_device<std::uint16_t>(planes.scales,
+                                                    static_cast<std::size_t>(groups) * kScaleColumns)};
+    };
+    work.reset();
+    cuda_synchronize(device.stream);
+    const auto fused = ops::detail::t2_a8_quantize(out, work, device.stream);
+    cuda_synchronize(device.stream);
+    const auto fused_host = read(fused);
+    // The producer's record is consumed: this call runs the quantiser kernel.
+    const auto reference = ops::detail::t2_a8_quantize(out, work, device.stream);
+    cuda_synchronize(device.stream);
+    const auto reference_host = read(reference);
+    int failures = 0;
+    // Engaged, the planes are the producer's own device slots; otherwise they are workspace.
+    const auto* arena_begin = static_cast<const std::int8_t*>(work.base());
+    const bool in_workspace = fused.codes >= arena_begin && fused.codes < arena_begin + work.capacity();
+    if (in_workspace) {
+        std::cout << "FAIL " << label << ": the producer did not write the planes\n";
+        ++failures;
+    }
+    failures += verify_exact((label + " codes").c_str(), fused_host.first, reference_host.first);
+    std::vector<std::uint16_t> a, b;
+    for (std::int32_t g = 0; g < groups; ++g) {
+        for (std::int32_t c = 0; c < t; ++c) {
+            a.push_back(fused_host.second[static_cast<std::size_t>(g) * kScaleColumns + c]);
+            b.push_back(reference_host.second[static_cast<std::size_t>(g) * kScaleColumns + c]);
+        }
+    }
+    failures += verify_exact((label + " scales").c_str(), a, b);
+    return failures;
+}
+
+int run_prequant_case(std::int32_t t, std::uint32_t seed) {
+    WorkspaceArena work(8ULL << 20);
+    DeviceContext device;
+    // Registers the device's planes as a T2 workspace plan does (the claim declines without them).
+    (void)ops::detail::t2_a8_workspace_bytes(34816, 5120, ops::LinearPolicy::AllowA8Int, 8);
+    int failures = 0;
+    const auto signs_for = [&](std::int32_t width, std::uint32_t salt) {
+        return to_device_bf16(random_signs(width, seed + salt));
+    };
+    {   // silu_mul_hadamard, the FFN down input (K = 17,408).
+        constexpr std::int32_t k = 17408;
+        std::vector<float> plane(static_cast<std::size_t>(2 * k) * t);
+        fill_uniform(plane, seed, -4.0F, 4.0F);
+        round_to_bf16(plane);
+        DeviceBuffer d_plane = to_device_bf16(plane), d_signs = signs_for(k, 1U), d_out(static_cast<std::size_t>(k) * t * 2);
+        Tensor tp(d_plane.p, DType::BF16, {2 * k, t}), ts(d_signs.p, DType::BF16, {k}),
+            to(d_out.p, DType::BF16, {k, t});
+        ops::silu_mul_hadamard(tp, ts, to, device.stream);
+        failures += check_prequant("prequant silu_mul_hadamard T=" + std::to_string(t), to, k, t, device, work);
+    }
+    {   // rmsnorm_hadamard, the attention and post-attention inputs (K = 5,120).
+        constexpr std::int32_t k = 5120;
+        std::vector<float> x(static_cast<std::size_t>(k) * t), w(k);
+        fill_uniform(x, seed + 10U, -3.0F, 3.0F);
+        fill_uniform(w, seed + 11U, -0.5F, 0.5F);
+        round_to_bf16(x);
+        round_to_bf16(w);
+        DeviceBuffer d_x = to_device_bf16(x), d_w = to_device_bf16(w), d_signs = signs_for(k, 12U), d_out(static_cast<std::size_t>(k) * t * 2);
+        Tensor tx(d_x.p, DType::BF16, {k, t}), tw(d_w.p, DType::BF16, {k}),
+            ts(d_signs.p, DType::BF16, {k}), to(d_out.p, DType::BF16, {k, t});
+        ops::rmsnorm_hadamard(tx, tw, 1.0e-6F, true, ts, to, device.stream);
+        failures += check_prequant("prequant rmsnorm_hadamard T=" + std::to_string(t), to, k, t, device, work);
+    }
+    {   // gated_rmsnorm_hadamard, the GDN output (48 heads of 128).
+        constexpr std::int32_t kD = 128, heads = 48, k = kD * heads;
+        std::vector<float> x(static_cast<std::size_t>(k) * t), z(x.size()), w(kD);
+        fill_uniform(x, seed + 20U, -3.0F, 3.0F);
+        fill_uniform(z, seed + 21U, -4.0F, 4.0F);
+        fill_uniform(w, seed + 22U, 0.5F, 1.5F);
+        round_to_bf16(x);
+        round_to_bf16(z);
+        round_to_bf16(w);
+        DeviceBuffer d_x = to_device_bf16(x), d_z = to_device_bf16(z), d_w = to_device_bf16(w), d_signs = signs_for(k, 23U), d_out(static_cast<std::size_t>(k) * t * 2);
+        Tensor tx(d_x.p, DType::BF16, {kD, heads, t}), tz(d_z.p, DType::BF16, {kD, heads, t}),
+            tw(d_w.p, DType::BF16, {kD}), ts(d_signs.p, DType::BF16, {k}),
+            to(d_out.p, DType::BF16, {k, t});
+        ops::gated_rmsnorm_hadamard(tx, tw, tz, 1.0e-6F, ts, to, device.stream);
+        failures += check_prequant("prequant gated_rmsnorm_hadamard T=" + std::to_string(t), to, k, t, device, work);
+    }
+    {   // sigmoid_mul_hadamard, the attention output (K = 6,144).
+        constexpr std::int32_t k = 6144;
+        std::vector<float> gate(static_cast<std::size_t>(k) * t), x(gate.size());
+        fill_uniform(gate, seed + 30U, -6.0F, 6.0F);
+        fill_uniform(x, seed + 31U, -3.0F, 3.0F);
+        round_to_bf16(gate);
+        round_to_bf16(x);
+        DeviceBuffer d_gate = to_device_bf16(gate), d_x = to_device_bf16(x), d_signs = signs_for(k, 32U), d_out(static_cast<std::size_t>(k) * t * 2);
+        Tensor tg(d_gate.p, DType::BF16, {k, t}), tx(d_x.p, DType::BF16, {k, t}),
+            ts(d_signs.p, DType::BF16, {k}), to(d_out.p, DType::BF16, {k, t});
+        ops::sigmoid_mul_hadamard(tg, tx, ts, to, device.stream);
+        failures += check_prequant("prequant sigmoid_mul_hadamard T=" + std::to_string(t), to, k, t, device, work);
+    }
+    return failures;
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -439,6 +550,9 @@ int main() {
         failures += run_sigmoid_mul_hadamard_case(6144, t, false, seed++);
         failures += run_sigmoid_mul_hadamard_case(6144, t, true, seed++);
     }
+#if defined(NINFER_SM70)
+    for (const std::int32_t t : {1, 2, 3, 4, 8}) failures += run_prequant_case(t, seed += 100U);
+#endif
 
     std::cout << (failures ? "FAIL" : "OK") << " hadamard_transform\n";
     return failures ? 1 : 0;

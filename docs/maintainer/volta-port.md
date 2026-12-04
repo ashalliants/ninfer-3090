@@ -365,6 +365,28 @@ own, not the prefill route's. Decode (T = 1) and verify (T = 3) score identicall
 contract (rows not whole `kT2Dp4aWarps` x rows blocks, or K not whole 1,024-value warp chunks) stays
 on the emulated kernel (`dp4a_admits`) instead of throwing at launch.
 
+**Ternary activation quantisation folded into the producers (`NINFER_SM70_T2_PREQUANT`, on by
+default in an `sm_70` build).** Every ternary small-T linear is fed by a Hadamard-rotating kernel
+(`rmsnorm_hadamard_5120`, `gdn_norm_gating_27`, `gated_rmsnorm_hadamard_d128`, `silu_mul_hadamard`,
+`sigmoid_mul_hadamard`) whose BF16 block `t2_small_t_i8_quantize_kernel` then reads back to produce
+s8 codes and a scale per 64-k group: 256 of the 257 quantise launches of a decoded token. The
+producers now write the codes and scales of the block they store, with the quantiser's
+warp-per-group layout and arithmetic, to one of two device-resident slots
+(`t2_a8_prequant_claim`, `kPrequantMaxK` = 17,408 values) and leave a host-side pending record;
+`t2_a8_quantize` finds the record for that tensor and launches nothing. The record is host state
+set while a graph is captured, so a replay needs nothing from the host. The claim covers 1-8 tokens and K up to 17,408 and is declined otherwise; the two slots are
+allocated once per device outside the workspace arena (about 0.5 MB), and the scheme assumes the
+producer and its linear run in order on one stream. `NINFER_SM70_T2_PREQUANT=0` restores the
+separate launch. `ninfer_hadamard_transform_test` compares the planes with the quantiser's own output exactly
+for T = 1, 2, 3, 4, 8 on the five producers' shapes. The attention q and k head norms and the rotary
+embedding run as one `ops::rmsnorm_pair_rope` launch (`NINFER_QK_NORM_ROPE_FUSED=0` keeps three).
+On a CMP 100-210 (68 SMs, 120 W cap, power-bound) the gain did not clear the noise: Ternary Bonsai
+2.5 27B, INT8 KV, one stream, ABBA, plain decode 61.0 / 59.1 / 60.3 / 60.5 tok/s at 2K and
+61.0 / 61.5 / 61.4 / 61.1 for a 256-token answer (switches on / off / off / on); MTP3 60.3 / 61.0 / 61.6 / 60.7 at 2K and
+56.2 / 59.1 / 57.6 / 62.5 for a 256-token answer.
+Decoded text was identical in all four runs of both modes, and the decode-path KLD at windows 1 and 4
+is identical to the digit (PPL 7.905952, KLD mean 5.55e-4, top-1 98.53%).
+
 ### Decode: Qwen3.8-Flash-Next
 
 Same card at 250 W, Flash-Next IQ2_XS (`qwen4exp-iq2xs-mtp-vision.ninfer`), INT8 KV, 8K context,
