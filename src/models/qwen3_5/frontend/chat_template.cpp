@@ -47,7 +47,23 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
     context[name] = value;
 }
 
-Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens) {
+// Qwen4's template knows four efforts (xhigh, high, low, off; high is its default). The protocol's
+// seven map onto them: none -> off, minimal and low -> low, medium and high -> high, xhigh and max -> xhigh.
+void map_four_efforts(Json& context) {
+    if (!context.contains("reasoning_effort")) return;
+    const std::string effort = context["reasoning_effort"].get<std::string>();
+    if (effort == "none") {
+        context["reasoning_effort"] = "off";
+    } else if (effort == "minimal" || effort == "low") {
+        context["reasoning_effort"] = "low";
+    } else if (effort == "medium" || effort == "high") {
+        context["reasoning_effort"] = "high";
+    } else {
+        context["reasoning_effort"] = "xhigh";
+    }
+}
+
+Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens, bool four_efforts) {
     Json context = options.chat_template_kwargs_json.empty()
                        ? Json::object()
                        : Json::parse(options.chat_template_kwargs_json);
@@ -93,6 +109,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         }
         // The protocol's 'none' is an explicit disable. Other efforts retain template defaults.
         if (!thinking) context["enable_thinking"] = false;
+        if (four_efforts) map_four_efforts(context);
     }
     context.update(special_tokens);
     return context;
@@ -142,8 +159,9 @@ bool ChatMessage::has_media() const noexcept {
 
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
                                                    Json special_tokens) {
+    const bool four_efforts = source.find("Supported efforts are xhigh, high, low and off") != std::string_view::npos;
     return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens));
+                                std::move(special_tokens), four_efforts);
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
@@ -153,7 +171,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
-    Json context = template_parameters(options, special_tokens_);
+    Json context = template_parameters(options, special_tokens_, four_efforts_);
     if (continuation) {
         const auto& final = messages.back();
         if (final.role != ChatRole::Assistant || final.has_media() ||

@@ -21,6 +21,15 @@ inline constexpr int kUnits        = kIntermediate / kUnitRows;        // 20
 inline constexpr int kDownRowsPerItem = 64;                            // down rows per team item
 inline constexpr int kDownItems       = kHidden / kDownRowsPerItem;    // 40
 
+// The CPU routes' shape rule: gate/up units of 32 intermediates, down items of 64 rows and the A8 cast in eight
+// slices of a column's groups (hidden a multiple of 8 x 32 = 256, intermediate of 32, hidden of 64).
+inline void require_cpu_shape(const RecordGeometry& g) {
+    if (g.hidden <= 0 || g.intermediate <= 0 || g.hidden % 256 != 0 || g.intermediate % kUnitRows != 0 ||
+        g.hidden % kDownRowsPerItem != 0) {
+        throw std::invalid_argument("offloaded_sparse_moe: the CPU route needs hidden % 256 == 0 and intermediate % 32 == 0");
+    }
+}
+
 // The shared preflight of expert_forward_cpu and CpuExpertTeam::run: a record, 1..8 columns and a
 // non-null x and y for every active column (the workers dereference all of them).
 inline void require_expert_job(const char* who, const std::uint8_t* record, int ncols,

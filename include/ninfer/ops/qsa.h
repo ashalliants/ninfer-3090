@@ -47,7 +47,8 @@ struct QsaExecutionEnvelope {
     std::uint32_t max_visible_keys = 0;
 };
 
-inline constexpr std::uint32_t kQsaMaximumVisibleKeys = 262144;
+// Qwen4's native context (max_position_embeddings 1,048,576).
+inline constexpr std::uint32_t kQsaMaximumVisibleKeys = 1048576;
 
 /**
  * Shared definitions.

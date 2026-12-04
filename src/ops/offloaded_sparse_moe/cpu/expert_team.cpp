@@ -37,10 +37,12 @@ struct CpuExpertTeam::Impl {
     int max_jobs;
     int spin_iterations;
     std::uint32_t* progress = nullptr;
-    std::vector<std::int8_t> xq; // [job][col][kHidden]
-    std::vector<float> xd;       // [job][col][kGateUpGroups]
-    std::vector<std::int8_t> hq; // [job][col][kIntermediate]
-    std::vector<float> hd;       // [job][col][kHGroups]
+    // Column strides: the team's largest shape (Options::shape).
+    int hidden = 0, intermediate = 0, x_groups = 0, h_groups = 0;
+    std::vector<std::int8_t> xq; // [job][col][hidden]
+    std::vector<float> xd;       // [job][col][x_groups]
+    std::vector<std::int8_t> hq; // [job][col][intermediate]
+    std::vector<float> hd;       // [job][col][h_groups]
     std::vector<RecordGeometry> geometry; // [job]
     std::span<const CpuExpertJob> jobs;
 
@@ -73,15 +75,14 @@ struct CpuExpertTeam::Impl {
     }
 
     detail::A8Act x_act(int j, int c) const {
-        return {xq.data() + column(j, c) * kHidden, xd.data() + column(j, c) * detail::kGateUpGroups};
+        return {xq.data() + column(j, c) * hidden, xd.data() + column(j, c) * x_groups};
     }
 
     void work() {
         const int n_jobs = static_cast<int>(jobs.size());
         // Phase 0: the A8 cast of every job's columns, in slices of a column's groups (groups cast
         // independently, so slicing changes no bit).
-        constexpr int kSlices = 8, kSliceGroups = detail::kGateUpGroups / kSlices;
-        static_assert(detail::kGateUpGroups % kSlices == 0);
+        constexpr int kSlices = 8;
         const int quantize_items = n_jobs * kMaxColumns * kSlices;
         for (int i = next_quantize.fetch_add(1, std::memory_order_relaxed); i < quantize_items;
              i = next_quantize.fetch_add(1, std::memory_order_relaxed)) {
@@ -89,42 +90,48 @@ struct CpuExpertTeam::Impl {
             const int slice = i % kSlices, c = (i / kSlices) % kMaxColumns, j = i / (kSlices * kMaxColumns);
             const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
             if (c >= job.ncols) { continue; }
-            const int g0 = slice * kSliceGroups;
+            const int slice_groups = geometry[static_cast<std::size_t>(j)].hidden / canon::kA8Values / kSlices;
+            const int g0           = slice * slice_groups;
             detail::quantize_bf16(job.x[c] + static_cast<std::size_t>(g0) * canon::kA8Values,
-                                  kSliceGroups * canon::kA8Values,
-                                  xq.data() + column(j, c) * kHidden + static_cast<std::size_t>(g0) * canon::kA8Values,
-                                  xd.data() + column(j, c) * detail::kGateUpGroups + g0);
+                                  slice_groups * canon::kA8Values,
+                                  xq.data() + column(j, c) * hidden + static_cast<std::size_t>(g0) * canon::kA8Values,
+                                  xd.data() + column(j, c) * x_groups + g0);
         }
         barrier();
         // Phase A: gate/up units of 32 intermediates with SwiGLU and the A8 cast of their h group.
-        const int unit_items = n_jobs * detail::kUnits;
+        // Items run over the largest shape's units; a smaller job skips the ones it does not have.
+        const int max_units  = intermediate / detail::kUnitRows;
+        const int unit_items = n_jobs * max_units;
         for (int i = next_unit.fetch_add(1, std::memory_order_relaxed); i < unit_items;
              i = next_unit.fetch_add(1, std::memory_order_relaxed)) {
             tick();
-            const int j = i / detail::kUnits, u = i % detail::kUnits;
+            const int j = i / max_units, u = i % max_units;
             const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
+            if (u >= geometry[static_cast<std::size_t>(j)].intermediate / detail::kUnitRows) { continue; }
             detail::A8Act xa[kMaxColumns];
             std::int8_t* hq_ptr[kMaxColumns];
             float* hd_ptr[kMaxColumns];
             for (int c = 0; c < job.ncols; ++c) {
                 xa[c]     = x_act(j, c);
-                hq_ptr[c] = hq.data() + column(j, c) * kIntermediate;
-                hd_ptr[c] = hd.data() + column(j, c) * detail::kHGroups;
+                hq_ptr[c] = hq.data() + column(j, c) * intermediate;
+                hd_ptr[c] = hd.data() + column(j, c) * h_groups;
             }
             detail::gate_up_unit(isa, geometry[static_cast<std::size_t>(j)], job.record, xa, job.ncols, u, hq_ptr,
                                  hd_ptr);
         }
         barrier();
         // Phase B: down items of 64 rows, reading all of A8(h).
-        const int row_items = n_jobs * detail::kDownItems;
+        const int max_items = hidden / detail::kDownRowsPerItem;
+        const int row_items = n_jobs * max_items;
         for (int i = next_rows.fetch_add(1, std::memory_order_relaxed); i < row_items;
              i = next_rows.fetch_add(1, std::memory_order_relaxed)) {
             tick();
-            const int j = i / detail::kDownItems, r0 = (i % detail::kDownItems) * detail::kDownRowsPerItem;
+            const int j = i / max_items, r0 = (i % max_items) * detail::kDownRowsPerItem;
             const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
+            if (r0 >= geometry[static_cast<std::size_t>(j)].hidden) { continue; }
             detail::A8Act ha[kMaxColumns];
             for (int c = 0; c < job.ncols; ++c) {
-                ha[c] = {hq.data() + column(j, c) * kIntermediate, hd.data() + column(j, c) * detail::kHGroups};
+                ha[c] = {hq.data() + column(j, c) * intermediate, hd.data() + column(j, c) * h_groups};
             }
             detail::down_rows(isa, geometry[static_cast<std::size_t>(j)], job.record, ha, job.ncols, r0,
                               r0 + detail::kDownRowsPerItem, job.y);
@@ -163,11 +170,19 @@ CpuExpertTeam::CpuExpertTeam(Options options) : impl_(std::make_unique<Impl>()) 
     if (t.workers < 1 || t.workers > 64) { throw std::invalid_argument("CpuExpertTeam: workers must be in [1, 64]"); }
     if (t.max_jobs < 1) { throw std::invalid_argument("CpuExpertTeam: max_jobs must be positive"); }
     if (!cpu_isa_supported(t.isa)) { throw std::invalid_argument("CpuExpertTeam: unsupported CPU ISA"); }
+    RecordGeometry largest;
+    largest.hidden       = options.shape.hidden;
+    largest.intermediate = options.shape.intermediate;
+    detail::require_cpu_shape(largest);
+    t.hidden       = largest.hidden;
+    t.intermediate = largest.intermediate;
+    t.x_groups     = t.hidden / canon::kA8Values;
+    t.h_groups     = t.intermediate / canon::kA8Values;
     const auto columns = static_cast<std::size_t>(t.max_jobs) * kMaxColumns;
-    t.xq.resize(columns * kHidden);
-    t.xd.resize(columns * detail::kGateUpGroups);
-    t.hq.resize(columns * kIntermediate);
-    t.hd.resize(columns * detail::kHGroups);
+    t.xq.resize(columns * t.hidden);
+    t.xd.resize(columns * t.x_groups);
+    t.hq.resize(columns * t.intermediate);
+    t.hd.resize(columns * t.h_groups);
     t.geometry.resize(static_cast<std::size_t>(t.max_jobs));
     t.threads.reserve(static_cast<std::size_t>(t.workers - 1));
     for (int w = 1; w < t.workers; ++w) {
@@ -193,7 +208,11 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs) {
     for (std::size_t j = 0; j < jobs.size(); ++j) {
         const auto& job = jobs[j];
         detail::require_expert_job("CpuExpertTeam", job.record, job.ncols, job.x, job.y);
-        t.geometry[j] = record_geometry(job.format);
+        t.geometry[j] = record_geometry(job.format, job.shape);
+        if (job.shape.hidden > t.hidden || job.shape.intermediate > t.intermediate) {
+            throw std::invalid_argument("CpuExpertTeam: a job's shape exceeds the team's");
+        }
+        detail::require_cpu_shape(t.geometry[j]);
     }
     t.jobs = jobs;
     t.finished.store(0, std::memory_order_relaxed);

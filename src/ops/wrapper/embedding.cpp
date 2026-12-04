@@ -219,14 +219,17 @@ void require_fp8_metadata(const Weight& table, const Tensor& out) {
 
 // A ggml_blocks_v1 table of 256-value blocks (`name`, `block_bytes` each): rows of D/256 blocks,
 // codes only (scales live in the blocks).
-void require_ggml_metadata(const Weight& table, const Tensor& out, const std::string& name, std::uint64_t block_bytes) {
+void require_ggml_metadata(const Weight& table, const Tensor& out, const std::string& name, std::uint64_t block_bytes,
+                           std::int64_t block_values = 256) {
     require_weight_2d(table);
-    if (table.layout != QuantLayout::GgmlBlocks || table.shape[1] != out.ne[0] || out.ne[0] % 256 != 0 ||
+    if (table.layout != QuantLayout::GgmlBlocks || table.shape[1] != out.ne[0] || out.ne[0] % block_values != 0 ||
         table.qdata == nullptr) {
-        throw std::invalid_argument("embedding: GGML " + name + " table must be ggml_blocks_v1 [vocab,d], d % 256 == 0");
+        throw std::invalid_argument("embedding: GGML " + name + " table must be ggml_blocks_v1 [vocab,d], d % " +
+                                    std::to_string(block_values) + " == 0");
     }
-    const std::uint64_t expected = checked_mul_u64(static_cast<std::uint64_t>(table.shape[0]),
-                                                   static_cast<std::uint64_t>(out.ne[0]) / 256 * block_bytes);
+    const std::uint64_t expected =
+        checked_mul_u64(static_cast<std::uint64_t>(table.shape[0]),
+                        static_cast<std::uint64_t>(out.ne[0]) / static_cast<std::uint64_t>(block_values) * block_bytes);
     if (table.payload_bytes != 0 && table.payload_bytes < expected) {
         throw std::invalid_argument("embedding: GGML " + name + " payload is too small");
     }
@@ -310,6 +313,12 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
         if (is_empty_T(ids, out)) { return; }
         require_non_empty_tensors(ids, out);
         detail::embed_gather_ggml_q6_k_launch(ids, table, out, stream);
+        break;
+    case QType::GGML_Q8_0:
+        require_ggml_metadata(table, out, "Q8_0", 34, 32);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        detail::embed_gather_ggml_q8_0_launch(ids, table, out, stream);
         break;
     case QType::FP8_E4M3FN_ROW_BF16:
         require_fp8_metadata(table, out);

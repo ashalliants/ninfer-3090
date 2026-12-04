@@ -180,8 +180,15 @@ def ngram_table_rows(config: Mapping) -> int:
     )[2]
 
 
-def _ngram_parameters(m: Mapping, vocab_size: int, ngram: int, heads: int) -> dict:
-    """Infernix's hash parameters, proven equal to the GGUF's literal tables."""
+def _ngram_parameters(
+    m: Mapping, vocab_size: int, ngram: int, heads: int, table_rows: int | None = None
+) -> dict:
+    """Infernix's hash parameters, proven equal to the GGUF's literal tables.
+
+    The padding of the table's row count is not in the GGUF metadata: Qwen3.8-Flash-Next pads to a multiple of
+    128 rows, Qwen4-35B-A3B to 512 (its ``make_ngram_vocab_size_divisible_by``). With *table_rows* (the PLE
+    table's rows) the padding is the power of two that gives that count.
+    """
     offsets = _ints(m, _KEY + "ple.head_offsets", heads)
     sizes = _ints(m, _KEY + "ple.head_vocab_sizes", heads)
     multipliers = _ints(m, _KEY + "ple.layer_multipliers", ngram)
@@ -192,6 +199,13 @@ def _ngram_parameters(m: Mapping, vocab_size: int, ngram: int, heads: int) -> di
         base -= 1
     base += 1
     derived_sizes, derived_offsets, _ = head_tables(base, heads, NGRAM_DIVISIBLE_BY, 0)
+    divisible_by = NGRAM_DIVISIBLE_BY
+    if table_rows is not None:
+        unpadded = derived_offsets[-1] + derived_sizes[-1]
+        matches = [2**k for k in range(0, 21) if -(-unpadded // 2**k) * 2**k == table_rows]
+        # No padding matches: keep the default, and the table's shape check names the mismatch.
+        if matches and NGRAM_DIVISIBLE_BY not in matches:
+            divisible_by = max(matches)
     if (sizes, offsets) != (derived_sizes, derived_offsets):
         raise GgufError(
             "ple.head_vocab_sizes and ple.head_offsets are not consecutive primes and their "
@@ -204,12 +218,12 @@ def _ngram_parameters(m: Mapping, vocab_size: int, ngram: int, heads: int) -> di
         )
     return {
         "ngram_vocab_size_base": base,
-        "make_ngram_vocab_size_divisible_by": NGRAM_DIVISIBLE_BY,
+        "make_ngram_vocab_size_divisible_by": divisible_by,
         "seed": NGRAM_SEED,
     }
 
 
-def text_config(metadata: Mapping) -> dict:
+def text_config(metadata: Mapping, table_rows: int | None = None) -> dict:
     """Infernix's Qwen4Exp text config (its ``parse_config`` keys) from GGUF metadata.
 
     ``ngram_table`` is added by :func:`build_model` and its ``volume_id`` when the n-gram volume
@@ -227,13 +241,14 @@ def text_config(metadata: Mapping) -> dict:
     if not isinstance(tokens, list) or not tokens:
         raise GgufError("tokenizer.ggml.tokens is required")
     vocab_size = len(tokens)
-    layers = _int(m, _KEY + "block_count")
+    blocks = _int(m, _KEY + "block_count")
+    layers = blocks - nextn_layers(m)
     interval = _int(m, _KEY + "full_attention_interval")
     layer_types = [
         "full_attention" if (i + 1) % interval == 0 else "linear_attention"
         for i in range(layers)
     ]
-    ratios = _ints(m, _KEY + "attention.compress_ratios", layers)
+    ratios = _ints(m, _KEY + "attention.compress_ratios", blocks)[:layers]
     if any((ratio != 0) != (kind == "full_attention") for ratio, kind in zip(ratios, layer_types)):
         raise GgufError("attention.compress_ratios disagree with full_attention_interval")
     compress = sorted({ratio for ratio in ratios if ratio})
@@ -290,7 +305,7 @@ def text_config(metadata: Mapping) -> dict:
     index_dim = _int(m, _KEY + "attention.indexer.key_length")
     if budget % compress[0] or rotary > index_dim:
         raise GgufError("invalid QSA indexer geometry")
-    ple = _ple_config(m, layers, layer_types, vocab_size)
+    ple = _ple_config(m, layers, layer_types, vocab_size, table_rows)
     return {
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp_text",
@@ -323,7 +338,9 @@ def text_config(metadata: Mapping) -> dict:
     }
 
 
-def _ple_config(m: Mapping, layers: int, layer_types: list[str], vocab_size: int) -> dict:
+def _ple_config(
+    m: Mapping, layers: int, layer_types: list[str], vocab_size: int, table_rows: int | None = None
+) -> dict:
     """The PLE keys of the config: none (``ple_layer_ids`` empty) or one injection layer."""
     ple_layers = _ints(m, _KEY + "ple.layers") if _KEY + "ple.layers" in m else []
     if len(ple_layers) > 1:
@@ -350,7 +367,7 @@ def _ple_config(m: Mapping, layers: int, layer_types: list[str], vocab_size: int
         "ple_conv_kernel_size": _int(m, _KEY + "ple.conv_kernel"),
         "ngram_size": ngram,
         "heads_per_ngram": heads_per_ngram,
-        **_ngram_parameters(m, vocab_size, ngram, ple_heads),
+        **_ngram_parameters(m, vocab_size, ngram, ple_heads, table_rows),
         "split_ngram_parts": 1,
         "eos_token_id": eos,
     }
@@ -582,6 +599,55 @@ def _split_layer(name: str) -> tuple[int | None, str]:
     return int(layer), suffix
 
 
+def nextn_layers(metadata: Mapping) -> int:
+    """Blocks after the text layers that hold the MTP drafter (llama.cpp's NextN layout: Qwen4's GGUFs)."""
+    value = metadata.get(_KEY + "nextn_predict_layers", 0)
+    if type(value) is not int or value not in (0, 1):
+        raise GgufError(f"{_KEY}nextn_predict_layers: expected 0 or 1, got {value!r}")
+    return value
+
+
+# llama.cpp writes matrices that read one input as one weight, rows [a; b] (its _SHARED_INPUT_MERGES): suffix ->
+# (a suffix, b suffix, metadata that gives a's row count). The converter splits them back into the separate
+# tensors; the PACKED groups re-pack the pairs the model reads as one parent.
+_MERGED = {
+    "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight", "low_rank"),
+    "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight", "low_rank"),
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight", "qkv"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight", "value_heads"),
+}
+
+
+def split_merged_tensors(gguf: GgufModel) -> None:
+    """Replace each merged ``[a; b]`` tensor of *gguf* by its two row blocks (same file bytes, no copy)."""
+    m = gguf.metadata
+    rows = {}
+    for name in list(gguf.tensors):
+        layer, suffix = _split_layer(name)
+        if layer is None or suffix not in _MERGED:
+            continue
+        a_name, b_name, key = _MERGED[suffix]
+        if key not in rows:
+            rows[key] = {
+                "low_rank": lambda: _int(m, _KEY + "hyper_connection.low_rank"),
+                "qkv": lambda: 2 * _int(m, _KEY + "ssm.group_count") * _int(m, _KEY + "ssm.state_size")
+                + _int(m, _KEY + "ssm.inner_size"),
+                "value_heads": lambda: _int(m, _KEY + "ssm.time_step_rank"),
+            }[key]()
+        merged = gguf.tensors.pop(name)
+        if len(merged.ne) != 2 or not 0 < rows[key] < merged.rows:
+            raise GgufError(f"{name}: cannot split {merged.shape} after {rows[key]} rows")
+        a_rows = rows[key]
+        for part, first, count in ((a_name, 0, a_rows), (b_name, a_rows, merged.rows - a_rows)):
+            full = f"blk.{layer}.{part}"
+            if full in gguf.tensors:
+                raise GgufError(f"{name}: {full} is also stored separately")
+            gguf.tensors[full] = replace(
+                merged, name=full, ne=(merged.ne[0], count),
+                offset=merged.offset + first * merged.row_bytes, bytes=count * merged.row_bytes,
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class TensorMapping:
     """The logical destination of one GGUF tensor: its parameter, logical shape and inputs.
@@ -613,8 +679,11 @@ def name_map(gguf: GgufModel, config: dict) -> list[TensorMapping]:
             expected[layer] |= _PLE_SUFFIXES
     found: dict[int, set[str]] = {layer: set() for layer in range(layers)}
     result = []
+    drafter = layers + nextn_layers(gguf.metadata)
     for name, tensor in gguf.tensors.items():
         layer, suffix = _split_layer(name)
+        if layer is not None and layers <= layer < drafter:
+            continue  # the NextN drafter block: add_nextn_mtp
         if layer is None:
             if name == PLE_TABLE and has_ple(config):
                 result.append(TensorMapping(name, None, tensor.shape, ()))
@@ -734,7 +803,7 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
     if ffn_kind(config) == "moe":
         for layer in range(config["num_hidden_layers"]):
             _record_format(gguf, layer)
-    _check_formats(gguf)
+    _check_formats(gguf, config["num_hidden_layers"])
 
 
 # The GGML formats the engine has a route for, per tensor role (src/ops/linear/ggml/ggml_shapes.h: the
@@ -742,8 +811,8 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
 # mix the engine cannot run fails at conversion, naming the tensor, rather than at load.
 _LINEAR_FORMATS = frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q4_k", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0"})
 _FORMATS_BY_ROLE = {
-    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q6_k"}),
-    "output.weight": frozenset({"ggml_iq4_xs", "ggml_q6_k", "ggml_q5_k"}),
+    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q6_k", "ggml_q8_0"}),
+    "output.weight": frozenset({"ggml_iq4_xs", "ggml_q6_k", "ggml_q5_k", "ggml_q8_0"}),
     "ffn_down_shexp.weight": _LINEAR_FORMATS | {"ggml_iq4_nl", "ggml_q2_0"},
     **{suffix: _LINEAR_FORMATS for suffix in (
         "attn_qkv.weight", "attn_gate.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
@@ -752,9 +821,12 @@ _FORMATS_BY_ROLE = {
 }
 
 
-def _check_formats(gguf: GgufModel) -> None:
+def _check_formats(gguf: GgufModel, layers: int) -> None:
+    """The text layers' formats; a NextN drafter block (layer >= *layers*) is add_nextn_mtp's."""
     for name, tensor in gguf.tensors.items():
-        _, suffix = _split_layer(name)
+        layer, suffix = _split_layer(name)
+        if layer is not None and layer >= layers:
+            continue
         allowed = _FORMATS_BY_ROLE.get(suffix if suffix is not None else name)
         if allowed is None or tensor.type.format in allowed:
             continue
@@ -782,10 +854,12 @@ def _record_format(gguf: GgufModel, layer: int) -> str:
 
 def tokenizer_resources(metadata: Mapping, config: dict) -> dict[str, bytes]:
     """Synthesize Hugging Face tokenizer resources from the GGUF vocabulary and merges."""
-    if metadata.get("tokenizer.ggml.model") != "gpt2" or metadata.get(
-        "tokenizer.ggml.pre"
-    ) != "qwen35":
-        raise GgufError("only the gpt2 BPE tokenizer with the qwen35 pre-tokenizer is supported")
+    # "qwen4" (Qwen4) is Qwen3.5's split expression without the NFC normalizer, and its BPE looks a whole
+    # pre-token up in the vocabulary before merging (tiktoken's encoding; tokenizer.json ignore_merges).
+    pre = metadata.get("tokenizer.ggml.pre")
+    if metadata.get("tokenizer.ggml.model") != "gpt2" or pre not in ("qwen35", "qwen4"):
+        raise GgufError("only the gpt2 BPE tokenizer with the qwen35 or qwen4 pre-tokenizer is supported")
+    qwen4 = pre == "qwen4"
     tokens = metadata.get("tokenizer.ggml.tokens")
     types = metadata.get("tokenizer.ggml.token_type")
     merges = metadata.get("tokenizer.ggml.merges")
@@ -835,7 +909,7 @@ def tokenizer_resources(metadata: Mapping, config: dict) -> dict[str, bytes]:
         "truncation": None,
         "padding": None,
         "added_tokens": added,
-        "normalizer": {"type": "NFC"},
+        "normalizer": None if qwen4 else {"type": "NFC"},
         "pre_tokenizer": {
             "type": "Sequence",
             "pretokenizers": [
@@ -858,7 +932,7 @@ def tokenizer_resources(metadata: Mapping, config: dict) -> dict[str, bytes]:
             "end_of_word_suffix": "",
             "fuse_unk": False,
             "byte_fallback": False,
-            "ignore_merges": False,
+            "ignore_merges": qwen4,
             "vocab": vocab,
             "merges": list(merges),
         },
@@ -975,7 +1049,11 @@ def build_model(
     (:func:`add_mtp`). *vision* is the vision tower's ``mmproj`` GGUF; it adds the ``vision``
     component (:func:`add_vision`).
     """
-    config = text_config(gguf.metadata)
+    split_merged_tensors(gguf)
+    if mtp is not None:
+        split_merged_tensors(mtp)
+    table = gguf.tensors.get(PLE_TABLE)
+    config = text_config(gguf.metadata, table.rows if table is not None else None)
     mappings = name_map(gguf, config)
     resources = tokenizer_resources(gguf.metadata, config)
     for role, path in (resource_overrides or {}).items():
@@ -1081,6 +1159,8 @@ def build_model(
         if subset is not None:
             raise ValueError("a development subset takes no MTP drafter")
         add_mtp(model, mtp)
+    elif nextn_layers(gguf.metadata) and subset is None:
+        add_nextn_mtp(model, gguf)
     if vision is not None:
         if subset is not None:
             raise ValueError("a development subset takes no vision tower")
@@ -1321,6 +1401,123 @@ def add_mtp(model: Model, mtp: GgufModel) -> None:
         fused_gate_up=True,
     )
     add(MTP_EXPERTS, source.shape, source, ("mtp/layers/0/ffn_input",), source.format)
+
+
+# llama.cpp's NextN block (Qwen4's GGUFs: blk.<layers>.*) -> the drafter's HF tensor name, whose parameter and shape
+# _MTP_NORMS / _MTP_MATRICES / _MTP_FFN_MATRICES / _mtp_shapes give. The merged down/inject mixers are split by
+# split_merged_tensors first; eh_proj ([fc_embedding | fc_hidden] along K) and the experts are handled apart.
+_NEXTN_NAMES = {
+    "nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+    "nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+    "nextn.hc_head_norm.weight": "mtp.hyper_connection_mixer.hc_norm.weight",
+    "nextn.hc_head_down.weight": "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+    "nextn.hc_head_up.weight": "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    "hc_attn_norm.weight": "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+    "hc_attn_down.weight": "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+    "hc_attn_up.weight": "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+    "hc_attn_inject.weight": "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+    "hc_ffn_norm.weight": "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+    "hc_ffn_down.weight": "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+    "hc_ffn_up.weight": "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+    "hc_ffn_inject.weight": "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+    "attn_q.weight": "mtp.layers.0.self_attn.q_proj.weight",
+    "attn_k.weight": "mtp.layers.0.self_attn.k_proj.weight",
+    "attn_v.weight": "mtp.layers.0.self_attn.v_proj.weight",
+    "attn_output.weight": "mtp.layers.0.self_attn.o_proj.weight",
+    "attn_q_norm.weight": "mtp.layers.0.self_attn.q_norm.weight",
+    "attn_k_norm.weight": "mtp.layers.0.self_attn.k_norm.weight",
+    "indexer.q_norm.weight": "mtp.layers.0.self_attn.indexer.q_layernorm.weight",
+    "indexer.k_norm.weight": "mtp.layers.0.self_attn.indexer.k_layernorm.weight",
+    "ffn_gate_inp.weight": "mtp.layers.0.mlp.gate.weight",
+    "ffn_gate_inp_shexp.weight": "mtp.layers.0.mlp.shared_expert_gate.weight",
+    "ffn_gate_shexp.weight": "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+    "ffn_up_shexp.weight": "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+    "ffn_down_shexp.weight": "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+}
+_NEXTN_SPECIAL = {
+    "nextn.eh_proj.weight", "indexer.q_proj.weight", "indexer.k_proj.weight",
+    "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+}
+
+
+def add_nextn_mtp(model: Model, gguf: GgufModel) -> None:
+    """Adds the MTP drafter (component ``mtp``) from the NextN block that follows the text layers.
+
+    llama.cpp's export stores every norm as ``fl32(1 + gamma)`` (the text norms' convention), so the drafter's
+    RMSNorm gammas are recovered exactly (``narrow_exactly`` "gamma") and its mixer norms keep the stored
+    multiplier. Matrices the drafter reads as BF16 are stored as such; a Q8_0 source is decoded exactly and
+    rounded once to BF16 (counted), as for the text model's BF16 parameters. ``eh_proj`` is
+    ``[fc_embedding | fc_hidden]`` along its input axis. The routed experts keep their GGML blocks as records.
+    """
+    config = model.config
+    if ffn_kind(config) != "moe":
+        raise GgufError("a NextN drafter is supported for the routed (MoE) Qwen4 models only")
+    layer = config["num_hidden_layers"]
+    prefix = f"blk.{layer}."
+    present = {name.removeprefix(prefix) for name in gguf.tensors if name.startswith(prefix)}
+    expected = set(_NEXTN_NAMES) | _NEXTN_SPECIAL
+    if present != expected:
+        raise GgufError(
+            f"NextN block {layer}: missing {sorted(expected - present)}, unknown {sorted(present - expected)}"
+        )
+    shapes = _mtp_shapes(config)
+    h = config["hidden_size"]
+    model.components["mtp"] = json.loads(json.dumps(MTP_COMPONENT))
+    head = model.parameters["text/output_head"]
+    if "mtp/final_hidden" not in head.inputs:
+        model.parameters["text/output_head"] = replace(head, inputs=head.inputs + ("mtp/final_hidden",))
+    params = {hf: (name, ()) for hf, (name, _) in _MTP_NORMS.items()}
+    params |= _MTP_MATRICES | _MTP_FFN_MATRICES["moe"]
+    rounded = 0
+
+    def add(name: str, shape, source, inputs=(), direct_format="bf16"):
+        model.add(Parameter(name, tuple(shape), source, inputs=inputs, direct_format=direct_format, residency="mtp"))
+
+    def as_bf16(gguf_name: str, values: torch.Tensor) -> torch.Tensor:
+        nonlocal rounded
+        narrowed, n = bf16_for_model(gguf_name, values, exact_only=gguf.tensor(gguf_name).type.dtype is not None)
+        rounded += n
+        return narrowed
+
+    def values_of(gguf_name: str, shape) -> torch.Tensor:
+        return tensor_source(gguf, gguf_name, shape=gguf.tensor(gguf_name).shape).values().reshape(shape)
+
+    for suffix, hf in _NEXTN_NAMES.items():
+        gguf_name = prefix + suffix
+        shape = tuple(shapes[hf])
+        values = values_of(gguf_name, shape)
+        name, inputs = params[hf]
+        if hf in _MTP_NORMS:
+            if _MTP_NORMS[hf][1] == "words":
+                add(name, shape, array_source(narrow_exactly(gguf_name, values, "gamma"), gguf_name))
+            else:
+                add(name, shape, array_source(values.to(torch.float32).contiguous(), gguf_name), (), "fp32")
+            continue
+        add(name, shape, array_source(as_bf16(gguf_name, values), gguf_name), inputs)
+    eh = values_of(prefix + "nextn.eh_proj.weight", (h, 2 * h))
+    for column, name in ((0, "mtp.fc_embedding.weight"), (h, "mtp.fc_hidden.weight")):
+        parameter, inputs = _MTP_MATRICES[name]
+        part = eh[:, column : column + h].contiguous()
+        add(parameter, (h, h), array_source(as_bf16(prefix + "nextn.eh_proj.weight", part), name), inputs)
+    for part in ("query", "key"):
+        gguf_name = prefix + ("indexer.q_proj.weight" if part == "query" else "indexer.k_proj.weight")
+        shape = gguf.tensor(gguf_name).shape
+        add(f"mtp/layers/0/indexer/{part}", shape, array_source(as_bf16(gguf_name, values_of(gguf_name, shape)),
+                                                                gguf_name), ("mtp/layers/0/mixer_input",))
+    for group in MTP_PACKED:
+        model.packing_groups.append(group)
+    gate = gguf.tensor(prefix + "ffn_gate_exps.weight")
+    experts, intermediate, hidden = gate.shape
+    source = ExpertRecordSource(
+        (experts, hidden, intermediate),
+        f"{prefix}ffn_*_exps",
+        gguf,
+        tuple(prefix + f"ffn_{p}_exps.weight" for p in ("gate", "up", "down")),
+        _record_format(gguf, layer),
+    )
+    add(MTP_EXPERTS, source.shape, source, ("mtp/layers/0/ffn_input",), source.format)
+    if rounded:
+        print(f"MTP drafter: rounded {rounded:,} values to BF16 (the drafter reads its matrices as BF16)", flush=True)
 
 
 # ---------------------------------------------------------------------------- vision tower

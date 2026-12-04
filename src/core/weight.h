@@ -69,6 +69,8 @@ enum class QType : std::uint16_t {
     // another layout and a per-tensor divisor. Inkling-2-Mini's experts (docs/maintainer/inkling2-model.md).
     GGML_NVFP4           = 44,
     GGML_REC_NVFP4_NVFP4 = 45,
+    // Q8_0 gate/up and down: Unsloth's Qwen4-35B-A3B Q8_0 GGUF (and its MTP drafter's experts).
+    GGML_REC_Q8_0_Q8_0 = 46,
 };
 
 // One GGML block: `values` consecutive K values encoded in `bytes` bytes, scales included.
@@ -152,6 +154,8 @@ struct GgmlRecordParts {
         return {QType::GGML_IQ3_S, QType::GGML_IQ4_NL};
     case QType::GGML_REC_IQ4_XS_IQ4_NL:
         return {QType::GGML_IQ4_XS, QType::GGML_IQ4_NL};
+    case QType::GGML_REC_Q8_0_Q8_0:
+        return {QType::GGML_Q8_0, QType::GGML_Q8_0};
     case QType::GGML_REC_IQ1_M_IQ1_M:
         return {QType::GGML_IQ1_M, QType::GGML_IQ1_M};
     case QType::GGML_REC_NVFP4_NVFP4:

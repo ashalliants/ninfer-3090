@@ -47,6 +47,14 @@ constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.\n</think>\n\n";
 static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
+// Qwen4 closes its reasoning with a bare marker ("<think>...</think>answer"): the same control text,
+// with no line breaks around the marker.
+constexpr std::string_view kThinkingControlBare =
+    "\n\n Considering the limited time by the user, I have to give the solution based on the "
+    "thinking directly now.</think>";
+constexpr std::string_view reasoning_close_for(fi::Pipeline pipeline) noexcept {
+    return pipeline == fi::Pipeline::Qwen4 ? kThinkClose : fi::kCanonicalReasoningCloseSerialization;
+}
 constexpr double kRescaleFactor = 1.0 / 255.0;
 constexpr double kVideoFps      = 2.0;
 constexpr int kVideoMinFrames   = 4;
@@ -735,7 +743,9 @@ public:
             }
             defaults.token_ids.push_back(token);
         }
-        std::vector<TokenId> encoded = tokenizer->encode(kThinkingControl);
+        const std::string_view control =
+            tokenizer->pipeline() == fi::Pipeline::Qwen4 ? kThinkingControlBare : kThinkingControl;
+        std::vector<TokenId> encoded = tokenizer->encode(control);
         if (encoded.empty()) {
             throw std::invalid_argument(
                 "Qwen tokenizer cannot encode the canonical thinking control suffix");
@@ -744,7 +754,7 @@ public:
             tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = false});
         const std::string presented =
             tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = true});
-        if (exact != kThinkingControl || presented.find(kThinkClose) == std::string::npos) {
+        if (exact != control || presented.find(kThinkClose) == std::string::npos) {
             throw std::invalid_argument(
                 "Qwen tokenizer cannot present the canonical thinking control suffix");
         }
@@ -1271,7 +1281,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         }
         try {
             const auto close = prompt.data_->starts_in_reasoning
-                                   ? fi::kCanonicalReasoningCloseSerialization
+                                   ? reasoning_close_for(impl_->tokenizer->pipeline())
                                    : std::string_view{};
             if (tool_constraint) {
                 for (const auto& tool : tool_contract->tools) {

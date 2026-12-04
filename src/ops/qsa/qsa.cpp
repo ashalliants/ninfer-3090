@@ -37,7 +37,7 @@ void require_geometry(const QsaIndexerGeometry& g) {
 
 void require_envelope(QsaExecutionEnvelope envelope) {
     require(envelope.max_visible_keys >= 1 && envelope.max_visible_keys <= kQsaMaximumVisibleKeys,
-            "max_visible_keys must be in [1, 262144]");
+            "max_visible_keys must be in [1, 1048576]");
 }
 
 void require_interval(std::int32_t min_tokens, std::int32_t max_tokens) {

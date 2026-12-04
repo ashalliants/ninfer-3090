@@ -268,4 +268,17 @@ struct ExpertFormat<QType::GGML_IQ4_NL> {
     }
 };
 
+// Q8_0: 34 bytes per 32 values (one block per sub-block), the int8 values themselves; multiplier 1, c = d.
+// Takes the IQ4_NL table only to share its Table type; the decode reads none.
+template <>
+struct ExpertFormat<QType::GGML_Q8_0> {
+    using Table = ggml::Tables;
+    __device__ static Table table() { return iq4_tables(); }
+    __device__ static Sub decode(const std::uint8_t* row, int s, const Table& tables) {
+        ggml::SubBlock block;
+        ggml::Format<QType::GGML_Q8_0>::decode(row, s, tables, block); // aligned loads on Volta (ggml_blocks.cuh)
+        return from_linear(block, 1, 1, half_scale(row + s * 34));
+    }
+};
+
 } // namespace ninfer::ops::offloaded_moe::device

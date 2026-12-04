@@ -647,16 +647,17 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
                    "remove --vision");
         }
     }
-    // The CPU expert path (miss service, worker team), the register gate/up variant and the int8 and
-    // fused-read mixer routes are built for Qwen3.8-Flash-Next's geometry only: experts [E, 2560, 640]
-    // and hidden 2560. The routed Qwen4-35B-A3B ([256, 2048, 512]) runs its experts on the GPU's narrow
-    // route alone (ops::offloaded_moe::kQwen4A3bShape).
+    // The CPU expert path (miss service, worker team) serves Qwen3.8-Flash-Next's experts [E, 2560, 640] and the
+    // routed Qwen4-35B-A3B's [256, 2048, 512] (ops::offloaded_moe::kQwen4A3bShape, the narrow route); the register
+    // gate/up variant and the int8 and fused-read mixer routes are built for Flash-Next's geometry only.
     if (c.moe && (c.hidden_size != 2560 || c.moe->intermediate != 640)) {
         const std::string shape = " is built for Qwen3.8-Flash-Next's [E, 2560, 640] experts only, not this model's [" +
                                   std::to_string(c.moe->experts) + ", " + std::to_string(c.hidden_size) + ", " +
                                   std::to_string(c.moe->intermediate) + "]: remove it";
-        if (o.cpu_verify_misses) { refuse("--cpu-verify-misses" + shape); }
-        if (o.prefill_cpu_share_num != 0) { refuse("--prefill-cpu-share" + shape); }
+        const bool qwen4_a3b = c.hidden_size == ops::offloaded_moe::kQwen4A3bShape.hidden &&
+                               c.moe->intermediate == ops::offloaded_moe::kQwen4A3bShape.intermediate;
+        if (o.cpu_verify_misses && !qwen4_a3b) { refuse("--cpu-verify-misses" + shape); }
+        if (o.prefill_cpu_share_num != 0 && !qwen4_a3b) { refuse("--prefill-cpu-share" + shape); }
         if (o.moe_gate_up_registers) { refuse("--moe-gate-up-registers" + shape); }
     }
     if (c.hidden_size != 2560) {
@@ -1578,6 +1579,7 @@ public:
         o.workers     = p.workers;
         o.max_jobs    = p.max_jobs;
         o.max_columns = p.max_columns;
+        o.shape       = {static_cast<std::int32_t>(c_.hidden_size), static_cast<std::int32_t>(c_.moe->intermediate)};
         cpu_error_.emplace(64);
         std::memset(cpu_error_->data(), 0, 64);
         void* mapped = nullptr;

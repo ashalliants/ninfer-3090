@@ -59,7 +59,9 @@ using bf16 = __nv_bfloat16;
 
 constexpr int kStreams     = 4;
 constexpr int kHidden      = 2560;
-constexpr int kChunks      = kHidden / 256; // a lane's 8-weight chunks per stream slice
+// Qwen4-35B-A3B's mixers have hidden 2048 (kHiddenQwen4): the BF16 kernels take the hidden size as a template
+// parameter H (default kHidden); the int8 and fused-read routes stay at kHidden.
+constexpr int kHiddenQwen4 = 2048;
 constexpr int kMaxRank     = 512;
 // Rows of W_down per CTA (a row per warp). Volta: 9, so Flash-Next's 324 rows x 4 streams make 144
 // CTAs, one wave on 80 SMs at two per SM (8 made 164, a second wave of 4). The sums of squares
@@ -85,8 +87,8 @@ constexpr bool kUpScatter = true;
 #else
 constexpr bool kUpScatter = false;
 #endif
-constexpr std::size_t kDownSharedBytes =
-    static_cast<std::size_t>(kPassColumns) * kHidden * sizeof(float);
+template <int H = kHidden>
+constexpr std::size_t kDownSharedBytes = static_cast<std::size_t>(kPassColumns) * H * sizeof(float);
 
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -112,8 +114,9 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
 // Where feature i of a column sits in K1a's shared Rn: the first four values of every 8-value chunk
 // in one plane, the last four in the other, so lane l's float4 reads of chunk l are contiguous
 // across the warp (16 bytes apart) instead of 32 bytes apart, a two-way bank conflict.
+template <int H>
 __device__ __forceinline__ int rn_slot(int i) { // i % 4 == 0
-    return (i & 4) * (kHidden / 8) + (i >> 3) * 4;
+    return (i & 4) * (H / 8) + (i >> 3) * 4;
 }
 
 // block_sum for N values at once, each in the same order, under one barrier pair. Only the first
@@ -205,29 +208,29 @@ struct Int8Codec {
 // y = fold_y[t][d], the bits hyper_connection_inject writes (one FP32 fma, rounded once to
 // BF16), and the rest runs on R' unchanged; R is not written here. Without Fold the fold
 // arguments are unused.
-template <class Codec, bool Fold>
+template <class Codec, bool Fold, int H = kHidden>
 __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
     const bf16* __restrict__ residual, const float* __restrict__ norm_weight,
     typename Codec::Params down, int rows, int columns, float eps, float* __restrict__ partial,
     float* __restrict__ inv_out, const bf16* __restrict__ fold_y,
     const float* __restrict__ fold_inject) {
-    extern __shared__ __align__(16) float rn[]; // [kPassColumns][kHidden], features at rn_slot
+    extern __shared__ __align__(16) float rn[]; // [kPassColumns][H], features at rn_slot
     __shared__ float scratch[kPassColumns * (kSumThreads / 32)];
     __shared__ float inv[kPassColumns];
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int s    = static_cast<int>(blockIdx.y);
     const int row  = static_cast<int>(blockIdx.x) * kDownRows + warp;
     const bool live     = row < rows;
-    constexpr int width = kStreams * kHidden;
+    constexpr int width = kStreams * H;
 
     // 1. Weights first: this warp's row of the stream's K slice, before any activation.
     const std::int64_t source = live ? row : 0;
-    typename Codec::Chunk chunk[kChunks];
+    typename Codec::Chunk chunk[(H / 256)];
 #pragma unroll
-    for (int m = 0; m < kChunks; ++m) {
-        chunk[m] = Codec::load(down, source, s * kHidden + m * 256 + lane * 8);
+    for (int m = 0; m < (H / 256); ++m) {
+        chunk[m] = Codec::load(down, source, s * H + m * 256 + lane * 8);
     }
-    const float* w = norm_weight + static_cast<std::int64_t>(s) * kHidden;
+    const float* w = norm_weight + static_cast<std::int64_t>(s) * H;
 
 #pragma unroll 1
     for (int c0 = 0; c0 < columns; c0 += kPassColumns) {
@@ -238,20 +241,20 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
         float sum[kPassColumns];
 #pragma unroll
         for (int c = 0; c < kPassColumns; ++c) { sum[c] = 0.0F; }
-        for (int i = static_cast<int>(threadIdx.x) * 8; i < kHidden && static_cast<int>(threadIdx.x) < kSumThreads;
+        for (int i = static_cast<int>(threadIdx.x) * 8; i < H && static_cast<int>(threadIdx.x) < kSumThreads;
              i += kSumThreads * 8) {
 #pragma unroll
             for (int c = 0; c < kPassColumns; ++c) {
                 if (c < pass) {
                     const bf16* r = residual + static_cast<std::int64_t>(c0 + c) * width +
-                                    static_cast<std::int64_t>(s) * kHidden;
+                                    static_cast<std::int64_t>(s) * H;
                     const uint4 values = load_ldg<uint4>(r + i);
                     const float2 v0 = bf16x2_bits_to_float2(values.x), v1 = bf16x2_bits_to_float2(values.y);
                     const float2 v2 = bf16x2_bits_to_float2(values.z), v3 = bf16x2_bits_to_float2(values.w);
                     float v[8] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, v3.x, v3.y};
                     if constexpr (Fold) {
                         const std::int64_t t = c0 + c;
-                        const uint4 ys       = load_ldg<uint4>(fold_y + t * kHidden + i);
+                        const uint4 ys       = load_ldg<uint4>(fold_y + t * H + i);
                         const float g        = fold_inject[t * kStreams + s];
                         const float2 y0 = bf16x2_bits_to_float2(ys.x), y1 = bf16x2_bits_to_float2(ys.y);
                         const float2 y2 = bf16x2_bits_to_float2(ys.z), y3 = bf16x2_bits_to_float2(ys.w);
@@ -263,8 +266,8 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
                     }
 #pragma unroll
                     for (int j = 0; j < 8; ++j) { sum[c] += v[j] * v[j]; }
-                    *reinterpret_cast<float4*>(rn + c * kHidden + rn_slot(i))     = make_float4(v[0], v[1], v[2], v[3]);
-                    *reinterpret_cast<float4*>(rn + c * kHidden + rn_slot(i + 4)) = make_float4(v[4], v[5], v[6], v[7]);
+                    *reinterpret_cast<float4*>(rn + c * H + rn_slot<H>(i))     = make_float4(v[0], v[1], v[2], v[3]);
+                    *reinterpret_cast<float4*>(rn + c * H + rn_slot<H>(i + 4)) = make_float4(v[4], v[5], v[6], v[7]);
                 }
             }
         }
@@ -272,17 +275,17 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int c = 0; c < kPassColumns; ++c) {
-                if (c < pass) { inv[c] = rsqrtf(sum[c] / static_cast<float>(kHidden) + eps); }
+                if (c < pass) { inv[c] = rsqrtf(sum[c] / static_cast<float>(H) + eps); }
             }
         }
         __syncthreads();
         // Rn = R * inv * w, FP32: four features a step, w read once for every column.
-        for (int i = static_cast<int>(threadIdx.x) * 4; i < kHidden; i += kDownThreads * 4) {
+        for (int i = static_cast<int>(threadIdx.x) * 4; i < H; i += kDownThreads * 4) {
             const float4 wi = make_float4(__ldg(w + i), __ldg(w + i + 1), __ldg(w + i + 2), __ldg(w + i + 3));
 #pragma unroll
             for (int c = 0; c < kPassColumns; ++c) {
                 if (c < pass) {
-                    float4* p = reinterpret_cast<float4*>(rn + c * kHidden + rn_slot(i));
+                    float4* p = reinterpret_cast<float4*>(rn + c * H + rn_slot<H>(i));
                     float4 r  = *p;
                     r.x = r.x * inv[c] * wi.x, r.y = r.y * inv[c] * wi.y, r.z = r.z * inv[c] * wi.z,
                     r.w = r.w * inv[c] * wi.w;
@@ -299,20 +302,20 @@ __global__ __launch_bounds__(kDownThreads, 2) void hc_down_partials_kernel(
         //    pinned here: their decode is the same every pass, and hoisted above the pass loop it held
         //    80 unpacked weights live through the staging (spilled under the 96-register bound).
 #pragma unroll
-        for (int m = 0; m < kChunks; ++m) { Codec::pin(chunk[m]); }
+        for (int m = 0; m < (H / 256); ++m) { Codec::pin(chunk[m]); }
         float acc[kPassColumns];
 #pragma unroll
         for (int c = 0; c < kPassColumns; ++c) { acc[c] = 0.0F; }
 #pragma unroll
-        for (int m = 0; m < kChunks; ++m) {
+        for (int m = 0; m < (H / 256); ++m) {
             const int kk = m * 256 + lane * 8;
             float wv[8];
             Codec::decode(chunk[m], wv);
 #pragma unroll
             for (int c = 0; c < kPassColumns; ++c) {
                 if (c < pass) {
-                    const float4 a = *reinterpret_cast<const float4*>(rn + c * kHidden + rn_slot(kk));
-                    const float4 b = *reinterpret_cast<const float4*>(rn + c * kHidden + rn_slot(kk + 4));
+                    const float4 a = *reinterpret_cast<const float4*>(rn + c * H + rn_slot<H>(kk));
+                    const float4 b = *reinterpret_cast<const float4*>(rn + c * H + rn_slot<H>(kk + 4));
                     acc[c]         = fmaf(wv[0], a.x, acc[c]);
                     acc[c]         = fmaf(wv[1], a.y, acc[c]);
                     acc[c]         = fmaf(wv[2], a.z, acc[c]);
@@ -353,7 +356,7 @@ __device__ __forceinline__ int m_slot(int k, int rank) {
 // A warp's S rows (s*H + d) of W_up hold S * rank / 8 chunks of 8 weights; lane l owns chunks
 // l, l + 32, ... of that list (chunk j is stream j / (rank / 8), weights 8 (j % (rank / 8)) on), so
 // a lane carries at most PerLane of them and, for rank 320, no lane idles.
-template <class Codec, int PerLane, bool Scatter>
+template <class Codec, int PerLane, bool Scatter, int H = kHidden>
 __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kernel(
     const float* __restrict__ partial, const float* __restrict__ inv_in,
     const bf16* __restrict__ residual, const float* __restrict__ norm_weight,
@@ -363,8 +366,8 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
     __shared__ float inv[kStreams * kHcMixFusedMaxColumns];             // [S][T]
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int d    = static_cast<int>(blockIdx.x) * kUpFeatures + warp;
-    const bool live     = d < kHidden;
-    constexpr int width = kStreams * kHidden;
+    const bool live     = d < H;
+    constexpr int width = kStreams * H;
     const int chunks    = rank / 8;
     const int total     = kStreams * chunks;
 
@@ -375,7 +378,7 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
         const int j = lane + 32 * i;
         if (j < total) {
             const int s = j / chunks, c = j - s * chunks;
-            chunk[i] = Codec::load(up, static_cast<std::int64_t>(s) * kHidden + (live ? d : 0), c * 8);
+            chunk[i] = Codec::load(up, static_cast<std::int64_t>(s) * H + (live ? d : 0), c * 8);
         } else {
             chunk[i] = typename Codec::Chunk{};
         }
@@ -387,11 +390,11 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
     const auto load_residual = [&](int t0) {
         const int t = t0 + lane_column;
         return live && t < columns ? __bfloat162float(residual[static_cast<std::int64_t>(t) * width +
-                                                               static_cast<std::int64_t>(lane_stream) * kHidden + d])
+                                                               static_cast<std::int64_t>(lane_stream) * H + d])
                                    : 0.0F;
     };
     float lane_residual = load_residual(0);
-    const float lane_norm = live ? norm_weight[static_cast<std::int64_t>(lane_stream) * kHidden + d] : 0.0F;
+    const float lane_norm = live ? norm_weight[static_cast<std::int64_t>(lane_stream) * H + d] : 0.0F;
 
     // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S); CTA 0 writes the injects.
     const float inv_streams = 1.0F / static_cast<float>(kStreams);
@@ -483,7 +486,7 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
                 float sum = 0.0F;
 #pragma unroll
                 for (int s = 0; s < kStreams; ++s) { sum += gates[s] * rn[s]; }
-                x[static_cast<std::int64_t>(t) * kHidden + d] = __float2bfloat16_rn(sum * inv_streams);
+                x[static_cast<std::int64_t>(t) * H + d] = __float2bfloat16_rn(sum * inv_streams);
             }
         } else {
 #pragma unroll
@@ -495,18 +498,18 @@ __global__ __launch_bounds__(kUpThreads, kUpMinBlocks) void hc_up_collapse_kerne
                 float sum = 0.0F;
 #pragma unroll
                 for (int s = 0; s < kStreams; ++s) { sum += sigmoidf(acc[s]) * rn[s]; }
-                x[static_cast<std::int64_t>(t) * kHidden + d] = __float2bfloat16_rn(sum * inv_streams);
+                x[static_cast<std::int64_t>(t) * H + d] = __float2bfloat16_rn(sum * inv_streams);
             }
         }
     }
 }
 
-template <class Codec, int PerLane>
+template <class Codec, int PerLane, int H = kHidden>
 void launch_up(const float* partial, const float* inv, const bf16* residual,
                const float* norm_weight, typename Codec::Params up, int rank, int down_rows,
                int columns, float* inject, bf16* x, cudaStream_t stream) {
-    hc_up_collapse_kernel<Codec, PerLane, kUpScatter>
-        <<<(kHidden + kUpFeatures - 1) / kUpFeatures, kUpThreads, 0, stream>>>(
+    hc_up_collapse_kernel<Codec, PerLane, kUpScatter, H>
+        <<<(H + kUpFeatures - 1) / kUpFeatures, kUpThreads, 0, stream>>>(
             partial, inv, residual, norm_weight, up, rank, down_rows, columns, inject, x);
 }
 
@@ -523,14 +526,14 @@ Bf16Codec::Params bf16_params(const Weight& w) {
     return {static_cast<const bf16*>(w.qdata), bf16_stride(w)};
 }
 
-template <class Codec>
+template <class Codec, int H = kHidden>
 void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::Params down,
             typename Codec::Params up, int down_rows, int rank, int streams, float eps, Tensor& x,
             Tensor* inject, void* partials, cudaStream_t stream) {
     const bool configured = cuda_device_value_once([] {
         const cudaError_t error = cudaFuncSetAttribute(
-            hc_down_partials_kernel<Codec, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(kDownSharedBytes));
+            hc_down_partials_kernel<Codec, false, H>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDownSharedBytes<H>));
         if (error != cudaSuccess) {
             throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") +
                                      cudaGetErrorString(error));
@@ -542,8 +545,8 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     auto* partial     = static_cast<float*>(partials);
     const std::size_t at = hc_mix_fused_inv_offset(down_rows, streams, columns);
     auto* inv            = reinterpret_cast<float*>(static_cast<std::byte*>(partials) + at);
-    hc_down_partials_kernel<Codec, false>
-        <<<dim3((down_rows + kDownRows - 1) / kDownRows, streams), kDownThreads, kDownSharedBytes,
+    hc_down_partials_kernel<Codec, false, H>
+        <<<dim3((down_rows + kDownRows - 1) / kDownRows, streams), kDownThreads, kDownSharedBytes<H>,
            stream>>>(static_cast<const bf16*>(residual.data),
                      static_cast<const float*>(norm_weight.data), down, down_rows, columns, eps,
                      partial, inv, nullptr, nullptr);
@@ -551,9 +554,9 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     using UpLaunch = void (*)(const float*, const float*, const bf16*, const float*,
                               typename Codec::Params, int, int, int, float*, bf16*, cudaStream_t);
     // Chunks per lane: ceil(S * rank / 8 / 32), 1..8 for rank 8..512.
-    constexpr UpLaunch kUp[] = {launch_up<Codec, 1>, launch_up<Codec, 2>, launch_up<Codec, 3>,
-                                launch_up<Codec, 4>, launch_up<Codec, 5>, launch_up<Codec, 6>,
-                                launch_up<Codec, 7>, launch_up<Codec, 8>};
+    constexpr UpLaunch kUp[] = {launch_up<Codec, 1, H>, launch_up<Codec, 2, H>, launch_up<Codec, 3, H>,
+                                launch_up<Codec, 4, H>, launch_up<Codec, 5, H>, launch_up<Codec, 6, H>,
+                                launch_up<Codec, 7, H>, launch_up<Codec, 8, H>};
     const int per_lane = (kStreams * (rank / 8) + 31) / 32;
     kUp[per_lane - 1](partial, inv, static_cast<const bf16*>(residual.data),
                       static_cast<const float*>(norm_weight.data), up, rank, down_rows, columns,
@@ -568,10 +571,10 @@ bool hc_mix_fused_supported(const Weight& down, const Weight& up, std::int32_t h
                             std::int32_t streams, std::int32_t rank,
                             std::int32_t columns) noexcept {
     return bf16_contiguous(down) && bf16_contiguous(up) && columns >= 1 &&
-           columns <= kHcMixFusedMaxColumns && hidden == kHidden && streams == kStreams &&
-           rank > 0 && rank % 8 == 0 && rank <= kMaxRank && down.k == kStreams * kHidden &&
-           (down.n == rank || down.n == rank + kStreams) && up.n == kStreams * kHidden &&
-           up.k == rank;
+           columns <= kHcMixFusedMaxColumns && (hidden == kHidden || hidden == kHiddenQwen4) &&
+           streams == kStreams && rank > 0 && rank % 8 == 0 && rank <= kMaxRank &&
+           down.k == kStreams * hidden && (down.n == rank || down.n == rank + kStreams) &&
+           up.n == kStreams * hidden && up.k == rank;
 }
 
 std::size_t hc_mix_fused_workspace_bytes(std::int32_t down_rows, std::int32_t streams,
@@ -591,6 +594,11 @@ void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weigh
         throw std::invalid_argument(
             "hyper_connection_mix: injects need the down projection's injection rows");
     }
+    if (x.ne[0] == kHiddenQwen4) {
+        launch<Bf16Codec, kHiddenQwen4>(residual, norm_weight, bf16_params(down), bf16_params(up), down.n, rank,
+                                        streams, eps, x, inject, partials, stream);
+        return;
+    }
     launch<Bf16Codec>(residual, norm_weight, bf16_params(down), bf16_params(up), down.n, rank,
                       streams, eps, x, inject, partials, stream);
 }
@@ -602,7 +610,7 @@ void hc_mix_down_partials_int8(const Tensor& residual, const Tensor& norm_weight
     const auto configure = [](auto kernel) {
         const cudaError_t error = cudaFuncSetAttribute(kernel,
                                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                       static_cast<int>(kDownSharedBytes));
+                                                       static_cast<int>(kDownSharedBytes<>));
         if (error != cudaSuccess) {
             throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") +
                                      cudaGetErrorString(error));
@@ -625,7 +633,7 @@ void hc_mix_down_partials_int8(const Tensor& residual, const Tensor& norm_weight
     const Int8Codec::Params params{down.codes, down.scales, down.k, down.k / kHcInt8Group};
     auto* kernel = fold ? hc_down_partials_kernel<Int8Codec, true>
                         : hc_down_partials_kernel<Int8Codec, false>;
-    kernel<<<dim3((down.n + kDownRows - 1) / kDownRows, streams), kDownThreads, kDownSharedBytes,
+    kernel<<<dim3((down.n + kDownRows - 1) / kDownRows, streams), kDownThreads, kDownSharedBytes<>,
              stream>>>(static_cast<const bf16*>(residual.data),
                        static_cast<const float*>(norm_weight.data), params, down.n, columns, eps,
                        static_cast<float*>(partials), inv, static_cast<const bf16*>(fold_y),

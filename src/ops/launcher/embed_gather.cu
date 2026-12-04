@@ -380,4 +380,33 @@ void embed_gather_fp8_launch(const Tensor& ids, const Weight& table, Tensor& out
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+// Q8_0: {fp16 d; int8 qs[32]} per 32 values. One thread per output value: d * q in FP32 (exact: an
+// 11-bit significand times a 7-bit integer), then one rounding to BF16 (ggml's dequantize_row_q8_0).
+constexpr int kQ80BlockBytes = 34;
+__global__ void embed_gather_q8_0_kernel(const std::int32_t* __restrict__ ids, const std::uint8_t* __restrict__ table,
+                                         std::int64_t row_bytes, int d, __nv_bfloat16* __restrict__ out) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (v >= d) { return; }
+    const std::uint8_t* block = table + static_cast<std::int64_t>(ids[t]) * row_bytes +
+                                static_cast<std::int64_t>(v / 32) * kQ80BlockBytes;
+    const auto d_bits = static_cast<unsigned short>(block[0] | (static_cast<unsigned>(block[1]) << 8));
+    const int q       = static_cast<std::int8_t>(block[2 + v % 32]);
+    out[static_cast<std::size_t>(t) * d + v] =
+        __float2bfloat16_rn(__fmul_rn(__half2float(__ushort_as_half(d_bits)), static_cast<float>(q)));
+}
+
+} // namespace
+
+void embed_gather_ggml_q8_0_launch(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+    const int d = out.ne[0];
+    const std::int64_t row_bytes = static_cast<std::int64_t>(d / 32) * kQ80BlockBytes;
+    embed_gather_q8_0_kernel<<<dim3((d + 255) / 256, ids.ne[0]), 256, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata), row_bytes, d,
+        static_cast<__nv_bfloat16*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

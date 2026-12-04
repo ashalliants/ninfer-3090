@@ -95,7 +95,9 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
                     {}, "n-gram table");
     NgramTableConfig out;
     out.format = artifact::parse_format(artifact::require_id(value.at("format"), "n-gram table format"));
-    if (out.format != QType::GGML_IQ4_NL) { throw ArtifactError("n-gram table rows must be ggml_iq4_nl"); }
+    if (out.format != QType::GGML_IQ4_NL && out.format != QType::GGML_Q8_0) {
+        throw ArtifactError("n-gram table rows must be ggml_iq4_nl or ggml_q8_0");
+    }
     out.rows           = wide(value, "rows");
     out.row_bytes      = dimension(value, "row_bytes");
     out.rows_per_block = dimension(value, "rows_per_block");

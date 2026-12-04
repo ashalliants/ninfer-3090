@@ -143,7 +143,7 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
     // Text banks stay in pinned host memory (the expert cache stages them), or with partial RAM
     // residency in the file (the Program reads them); the drafter's 512 experts are device-resident.
     out.experts = b.parameter(p + "experts", {e, h, c.moe->intermediate}, input,
-                              drafter ? std::optional<QType>(QType::GGML_REC_Q2_0_Q2_0) : std::nullopt,
+                              std::nullopt, // the drafter's record format is checked once bound (Q2_0 or Q8_0)
                               drafter ? Residency::Device : partial ? Residency::File : Residency::Pinned);
     return out;
 }
@@ -372,18 +372,19 @@ QType bound_format(const artifact::Reader& reader, const PendingWeight& weight) 
 }
 
 // The token embedding and output head formats the forward runs (ops::embedding and projection_fp32's
-// GGML head): the GGUF packs' IQ4_XS or IQ3_S embedding, and IQ4_XS, Q6_K or Q5_K head.
+// GGML head): the GGUF packs' IQ4_XS, IQ3_S, Q6_K or Q8_0 embedding, and IQ4_XS, Q6_K, Q5_K or Q8_0 head.
 void require_text_formats(const artifact::Reader& reader, const std::vector<PendingWeight>& pending,
                           const TextWeights& text, bool hot_embedding) {
     const QType embedding = bound_format(reader, pending.at(text.token_embedding.index));
-    if (embedding != QType::GGML_IQ4_XS && embedding != QType::GGML_IQ3_S && embedding != QType::GGML_Q6_K) {
-        throw ArtifactError("text/token_embedding: expected ggml_iq4_xs, ggml_iq3_s or ggml_q6_k rows, got " +
+    if (embedding != QType::GGML_IQ4_XS && embedding != QType::GGML_IQ3_S && embedding != QType::GGML_Q6_K &&
+        embedding != QType::GGML_Q8_0) {
+        throw ArtifactError("text/token_embedding: expected ggml_iq4_xs, ggml_iq3_s, ggml_q6_k or ggml_q8_0 rows, got " +
                             std::string(artifact::format_name(embedding)));
     }
     require_hot_embedding_format(embedding, hot_embedding ? 1U : 0U);
     const QType head = bound_format(reader, pending.at(text.output_head.index));
-    if (head != QType::GGML_IQ4_XS && head != QType::GGML_Q6_K && head != QType::GGML_Q5_K) {
-        throw ArtifactError("text/output_head: expected ggml_iq4_xs, ggml_q6_k or ggml_q5_k, got " +
+    if (head != QType::GGML_IQ4_XS && head != QType::GGML_Q6_K && head != QType::GGML_Q5_K && head != QType::GGML_Q8_0) {
+        throw ArtifactError("text/output_head: expected ggml_iq4_xs, ggml_q6_k, ggml_q5_k or ggml_q8_0, got " +
                             std::string(artifact::format_name(head)));
     }
 }
@@ -573,8 +574,11 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     std::optional<ExpertBank> mtp_bank;
     if (p.mtp && p.mtp->moe) {
         mtp_bank = expert_bank(bound.at(p.mtp->moe->experts.index), p.config, /*device=*/true);
-        if (mtp_bank->format != QType::GGML_REC_Q2_0_Q2_0) {
-            throw ArtifactError("mtp: the drafter's experts must be ggml_rec_q2_0_q2_0 records");
+        // Strata's drafter (Flash-Next) has Q2_0 records; Qwen4-35B-A3B's NextN drafter keeps its GGUF's Q8_0.
+        const bool q8 = mtp_bank->format == QType::GGML_REC_Q8_0_Q8_0 && p.config.hidden_size == 2048;
+        if (mtp_bank->format != QType::GGML_REC_Q2_0_Q2_0 && !q8) {
+            throw ArtifactError("mtp: the drafter's experts must be ggml_rec_q2_0_q2_0 records (or "
+                                "ggml_rec_q8_0_q8_0 at hidden 2048)");
         }
     }
     std::optional<qwen3_5::VisionOverlayLayout> layout;

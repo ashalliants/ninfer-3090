@@ -87,6 +87,7 @@ struct CpuMissService::Impl {
             CpuExpertTeam team({.workers  = options.workers,
                                 .isa      = options.isa,
                                 .max_jobs = options.max_jobs,
+                                .shape    = options.shape,
                                 .progress = heartbeat});
             std::vector<CpuExpertJob> jobs(static_cast<std::size_t>(options.max_jobs));
             auto* volatile_sequence = reinterpret_cast<volatile std::uint32_t*>(&request->sequence);
@@ -128,10 +129,12 @@ struct CpuMissService::Impl {
                                      : layer.records + static_cast<std::uint64_t>(r.expert[j]) * layer.record_stride;
                     if (job.record == nullptr) { throw std::runtime_error("CPU miss request names an expert with no RAM copy"); }
                     job.format = layer.format;
+                    job.shape  = options.shape;
                     job.ncols  = r.ncols[j];
+                    const auto hidden = static_cast<std::size_t>(options.shape.hidden);
                     for (int c = 0; c < job.ncols; ++c) {
-                        job.x[c] = x + static_cast<std::size_t>(r.column[j][c]) * kHidden;
-                        job.y[c] = y + (static_cast<std::size_t>(j) * kMaxColumns + c) * kHidden;
+                        job.x[c] = x + static_cast<std::size_t>(r.column[j][c]) * hidden;
+                        job.y[c] = y + (static_cast<std::size_t>(j) * kMaxColumns + c) * hidden;
                     }
                 }
                 team.run(std::span<const CpuExpertJob>(jobs.data(), static_cast<std::size_t>(count)));
@@ -166,7 +169,8 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options) : imp
         throw std::invalid_argument("CPU miss service options are out of range");
     }
     for (const auto& layer : s.layers) {
-        if ((layer.records == nullptr && layer.slots == nullptr) || layer.record_stride < record_geometry(layer.format).bytes) {
+        if ((layer.records == nullptr && layer.slots == nullptr) ||
+            layer.record_stride < record_geometry(layer.format, o.shape).bytes) {
             throw std::invalid_argument("CPU miss service layer is incomplete");
         }
     }
@@ -177,8 +181,9 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options) : imp
         return p;
     };
     s.request   = static_cast<MissRequest*>(mapped(sizeof(MissRequest)));
-    s.x         = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * kHidden * o.max_columns));
-    s.y         = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * kHidden * o.max_jobs * kMaxColumns));
+    const auto hidden = static_cast<std::size_t>(o.shape.hidden);
+    s.x         = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * hidden * o.max_columns));
+    s.y         = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * hidden * o.max_jobs * kMaxColumns));
     s.done      = static_cast<std::uint32_t*>(mapped(64));
     s.heartbeat = s.done + 2;
     cuda_require(cudaMalloc(&s.sequence, sizeof(std::uint32_t)), "cudaMalloc");

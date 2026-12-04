@@ -131,8 +131,10 @@ struct BoundaryEncodedText {
 // level. Dsv4 (DeepSeek-V4): no normalizer, then three Splits (runs of up to three digits, runs of CJK and
 // kana, a word regex) and byte level. Inkling2 (Inkling-2): no normalizer, then one Split with an o200k-style word
 // regex (case runs, contractions, digits in threes) and byte level, and BPE with ignore_merges (a word that is a
-// vocabulary token is that token). Anything else is refused when the tokenizer is loaded.
-enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2 };
+// vocabulary token is that token). Qwen4 (Qwen4's tiktoken-derived tokenizer): Qwen's split regex and byte level
+// with no normalizer (no NFC), and BPE with ignore_merges, like Inkling2. Anything else is refused when the
+// tokenizer is loaded.
+enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4 };
 
 // Where the pipeline's pre-tokenizer ends each piece of `text` (byte offsets, increasing, the last is
 // text.size()); the encoder runs BPE inside each piece. NFC is NOT applied first. Public for tests.

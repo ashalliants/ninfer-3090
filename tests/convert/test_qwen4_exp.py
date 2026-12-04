@@ -863,7 +863,7 @@ def test_ple_free_model_takes_no_ngram_volume(tmp_path):
 @pytest.mark.parametrize(
     "name, kind",
     [("blk.0.ffn_gate.weight", fixture.IQ2_XS), ("blk.0.ffn_down.weight", fixture.IQ3_XXS),
-     ("token_embd.weight", fixture.Q8_0), ("output.weight", fixture.IQ3_S)],
+     ("token_embd.weight", fixture.IQ4_NL), ("output.weight", fixture.IQ3_S)],
 )
 def test_formats_without_an_engine_route_are_refused(tmp_path, name, kind):
     """A dense projection, head or embedding in a format the engine cannot run fails at conversion."""
@@ -873,3 +873,41 @@ def test_formats_without_an_engine_route_are_refused(tmp_path, name, kind):
     gguf = fixture.write(tmp_path / "bad.gguf", dense=True, ple=False, drop=(name,), extra=extra)
     with pytest.raises(GgufError, match=f"{name}: .* has no engine route"):
         qwen4_exp.build_model(GgufModel(gguf))
+
+
+def test_merged_shared_input_tensors_split_back_exactly(tmp_path):
+    """llama.cpp's merged [a; b] weights (Qwen4's GGUFs) convert to the same parameters as the separate tensors."""
+    from tests.convert.gguf_writer import write_gguf
+
+    merges = {
+        "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight"),
+        "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
+        "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+        "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+    }
+    separate = fixture.tensors()
+    by_name = {name: (kind, ne, data) for name, kind, ne, data in separate}
+    merged, taken = [], set()
+    for name, kind, ne, data in separate:
+        suffix = name.removeprefix("blk.0.")
+        pair = next((m for m, ab in merges.items() if suffix in ab), None) if name.startswith("blk.0.") else None
+        if pair is None:
+            merged.append((name, kind, ne, data))
+            continue
+        if pair in taken:
+            continue
+        taken.add(pair)
+        a, b = (by_name["blk.0." + part] for part in merges[pair])
+        assert a[0] == b[0] and a[1][0] == b[1][0]
+        merged.append(("blk.0." + pair, a[0], (a[1][0], a[1][1] + b[1][1]), a[2] + b[2]))
+    assert len(taken) == len(merges)
+    plain = fixture.write(tmp_path / "plain.gguf")
+    joined = write_gguf(tmp_path / "merged.gguf", fixture.metadata(), merged)
+    with GgufModel(plain) as g1, GgufModel(joined) as g2:
+        m1, m2 = qwen4_exp.build_model(g1), qwen4_exp.build_model(g2)
+        assert set(m1.parameters) == set(m2.parameters)
+        for name in ("gdn/qkv", "gdn/z", "gdn/a_projection", "gdn/b_projection", "attn_hc/down", "attn_hc/inject",
+                     "mlp_hc/down", "mlp_hc/inject"):
+            p1, p2 = m1.parameters[f"text/layers/0/{name}"], m2.parameters[f"text/layers/0/{name}"]
+            assert p1.shape == p2.shape and p1.direct_format == p2.direct_format
+            assert torch.equal(p1.source.values(), p2.source.values()), name

@@ -27,8 +27,8 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("projection_fp32: ") + message); }
 }
 
-// The decode route reads IQ4_XS codes as 8-byte words and Q5_K's as 16-byte words; Q6_K reads
-// two-byte words.
+// The decode route reads IQ4_XS codes as 8-byte words and Q5_K's as 16-byte words; Q6_K and Q8_0
+// read two-byte words.
 std::uintptr_t head_alignment(QType format) {
     return format == QType::GGML_IQ4_XS ? 8 : format == QType::GGML_Q5_K ? 16 : 2;
 }
@@ -62,7 +62,7 @@ void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStr
                 weight.group == static_cast<std::int32_t>(block.values) &&
                 weight.padded_shape[0] == weight.n && weight.padded_shape[1] == weight.k &&
                 reinterpret_cast<std::uintptr_t>(weight.qdata) % head_alignment(weight.qtype) == 0,
-            "the weight must be a ggml_blocks_v1 IQ4_XS (8-byte aligned), Q5_K (16-byte aligned) or Q6_K "
+            "the weight must be a ggml_blocks_v1 IQ4_XS (8-byte aligned), Q5_K (16-byte aligned), Q6_K or Q8_0 "
             "(2-byte aligned) matrix");
     const std::int32_t k = x.ne[0], columns = x.ne[1], rows = weight.n;
     require(detail::ggml_head_k_registered(weight.k) && k == weight.k && rows > 0 && columns > 0,
@@ -74,9 +74,14 @@ void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStr
     const auto at_k = [&]<QType F>() {
         // The decode kernel gives a warp whole groups of rows: every vocabulary is a whole number of them.
         const auto launch = [&]<int K>() {
-            constexpr int kRowsPerWarp = 32 / ggml::mmvq_lanes_per_row(K / ggml::kSubValues);
-            require(rows % kRowsPerWarp == 0, "the GGML head form needs N a multiple of the rows per warp");
-            run<F, K>(codes, xb, logits, rows, columns, stream);
+            // Q8_0 is compiled at the hidden sizes of the models that ship a Q8_0 head (Qwen4-35B-A3B: 2048).
+            if constexpr (detail::ggml_k_registered(F, K)) {
+                constexpr int kRowsPerWarp = 32 / ggml::mmvq_lanes_per_row(K / ggml::kSubValues);
+                require(rows % kRowsPerWarp == 0, "the GGML head form needs N a multiple of the rows per warp");
+                run<F, K>(codes, xb, logits, rows, columns, stream);
+            } else {
+                require(false, "the decode route does not compile this head format at this K");
+            }
         };
         switch (weight.k) {
         case 2048: return launch.template operator()<2048>();
@@ -89,6 +94,7 @@ void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStr
     case QType::GGML_IQ4_XS: return at_k.template operator()<QType::GGML_IQ4_XS>();
     case QType::GGML_Q6_K: return at_k.template operator()<QType::GGML_Q6_K>();
     case QType::GGML_Q5_K: return at_k.template operator()<QType::GGML_Q5_K>();
+    case QType::GGML_Q8_0: return at_k.template operator()<QType::GGML_Q8_0>();
     default: break;
     }
     require(false, "unregistered head format");

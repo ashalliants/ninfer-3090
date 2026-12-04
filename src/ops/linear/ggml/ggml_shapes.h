@@ -254,7 +254,7 @@ inline constexpr QType kGgmlPairFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3
 // formats of the packs, each through the decode route's instances at the models' hidden sizes
 // (Qwen3.8-Flash-Next 2560, Qwen4-35B-A3B 2048, Qwen4-27B 5120).
 inline constexpr std::int32_t kGgmlHeadKs[] = {2048, 2560, 5120};
-inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K};
+inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K, QType::GGML_Q8_0};
 
 [[nodiscard]] constexpr bool ggml_head_registered(QType format) {
     for (const QType f : kGgmlHeadFormats) {
@@ -272,7 +272,8 @@ inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_
 
 // ops::embedding's GGML table formats (src/ops/wrapper/embedding.cpp, its GGML cases): the packs'
 // token embeddings.
-inline constexpr QType kGgmlEmbeddingFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K};
+inline constexpr QType kGgmlEmbeddingFormats[] = {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K,
+                                                   QType::GGML_Q8_0};
 
 [[nodiscard]] constexpr bool ggml_embedding_registered(QType format) {
     for (const QType f : kGgmlEmbeddingFormats) {

@@ -295,6 +295,23 @@ struct Fmt<QType::GGML_IQ4_NL> {
     }
 };
 
+// Q8_0 (Qwen4-35B-A3B's experts): one 32-value block of an fp16 scale and 32 int8 values per sub-block. |w| <= 128
+// fits maddubs' unsigned operand, the sign moves to the activation, and the half multipliers are 1.
+template <>
+struct Fmt<QType::GGML_Q8_0> {
+    NINFER_AVX2 static void decode(const std::uint8_t* row, int ch, int n, Sub* subs, float* cs) {
+        const __m256i m = _mm256_set1_epi16(1);
+        for (int i = 0; i < n; ++i) {
+            const std::uint8_t* b = row + static_cast<std::size_t>(8 * ch + i) * 34;
+            const __m256i w       = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 2));
+            subs[i].aw            = _mm256_abs_epi8(w);
+            subs[i].sg            = w;
+            subs[i].m             = m;
+            cs[i]                 = fp16_to_f32(load_u16(b));
+        }
+    }
+};
+
 // Lane j of the result = the sum of the eight int32 lanes of v[j].
 NINFER_AVX2 inline __m256i gather_sums(const __m256i* v) {
     const __m256i h01 = _mm256_hadd_epi32(v[0], v[1]);
@@ -394,6 +411,7 @@ void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_b
     case QType::GGML_IQ3_S: rows_any<QType::GGML_IQ3_S>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     case QType::GGML_IQ4_XS: rows_any<QType::GGML_IQ4_XS>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     case QType::GGML_IQ4_NL: rows_any<QType::GGML_IQ4_NL>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
+    case QType::GGML_Q8_0: rows_any<QType::GGML_Q8_0>(ncols, matrix, row_bytes, k, r0, r1, acts, out); return;
     default: throw std::invalid_argument("offloaded_sparse_moe: not an expert block format");
     }
 }

@@ -85,6 +85,25 @@ __global__ void embed_iq4_nl_kernel(const std::uint8_t* __restrict__ rows, int r
         __float2bfloat16_rn(d * static_cast<float>(kIq4nlValues[code]));
 }
 
+// One thread per output value: row (h, t) holds `blocks` Q8_0 blocks (FP16 d, 32 int8 values; Qwen4-35B-A3B's
+// Q8_0 table). d * q is exact in FP32; one rounding to BF16, as the IQ4_NL decode.
+constexpr int kQ80BlockBytes = 34;
+__global__ void embed_q8_0_kernel(const std::uint8_t* __restrict__ rows, int row_bytes, int heads, int blocks,
+                                  bf16* __restrict__ out) {
+    const int values = blocks * kBlockSize;
+    const int i      = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t      = blockIdx.y;
+    if (i >= heads * values) { return; }
+    const int h = i / values, j = i - h * values;
+    const int b = j / kBlockSize, within = j - b * kBlockSize;
+    const std::uint8_t* block = rows + (static_cast<std::size_t>(t) * heads + h) * row_bytes +
+                                static_cast<std::size_t>(b) * kQ80BlockBytes;
+    const auto scale_bits = static_cast<unsigned short>(block[0] | (static_cast<unsigned>(block[1]) << 8));
+    const float d         = __half2float(__ushort_as_half(scale_bits));
+    out[static_cast<std::size_t>(t) * heads * values + i] =
+        __float2bfloat16_rn(d * static_cast<float>(static_cast<std::int8_t>(block[2 + within])));
+}
+
 // One CTA per (stream, column).
 __global__ void __launch_bounds__(kThreads)
     gate_kernel(const bf16* __restrict__ key, const bf16* __restrict__ value,
@@ -206,19 +225,26 @@ __global__ void commit_kernel(const bf16* __restrict__ normalized, int span, int
 } // namespace
 
 void ple_embed(const Tensor& rows, QType format, Tensor& out, cudaStream_t stream) {
-    require(format == QType::GGML_IQ4_NL, "embed decodes GGML IQ4_NL rows only");
+    require(format == QType::GGML_IQ4_NL || format == QType::GGML_Q8_0, "embed decodes GGML IQ4_NL or Q8_0 rows only");
     require(contiguous(rows, DType::U8) && contiguous(out, DType::BF16) && rows.ne[3] == 1 &&
                 out.ne[2] == 1 && out.ne[3] == 1,
             "embed requires contiguous U8 rows [B, heads, T] and BF16 output");
+    const bool q8 = format == QType::GGML_Q8_0;
+    const int block_bytes = q8 ? kQ80BlockBytes : kBlockBytes;
     const int row_bytes = rows.ne[0], heads = rows.ne[1], columns = rows.ne[2];
-    require(row_bytes > 0 && row_bytes % kBlockBytes == 0 && heads > 0 && columns > 0,
-            "embed rows must be whole IQ4_NL blocks");
-    const int blocks = row_bytes / kBlockBytes;
+    require(row_bytes > 0 && row_bytes % block_bytes == 0 && heads > 0 && columns > 0,
+            "embed rows must be whole blocks");
+    const int blocks = row_bytes / block_bytes;
     const int values = heads * blocks * kBlockSize;
     require(out.ne[0] == values && out.ne[1] == columns, "embed shapes disagree");
-    embed_iq4_nl_kernel<<<dim3((values + kThreads - 1) / kThreads, columns), kThreads, 0,
-                          stream>>>(static_cast<const std::uint8_t*>(rows.data), row_bytes, heads,
-                                    blocks, static_cast<bf16*>(out.data));
+    const dim3 grid((values + kThreads - 1) / kThreads, columns);
+    if (q8) {
+        embed_q8_0_kernel<<<grid, kThreads, 0, stream>>>(static_cast<const std::uint8_t*>(rows.data), row_bytes, heads,
+                                                         blocks, static_cast<bf16*>(out.data));
+    } else {
+        embed_iq4_nl_kernel<<<grid, kThreads, 0, stream>>>(static_cast<const std::uint8_t*>(rows.data), row_bytes,
+                                                           heads, blocks, static_cast<bf16*>(out.data));
+    }
     check_launch("embed");
 }
 

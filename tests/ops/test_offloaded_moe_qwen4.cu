@@ -4,7 +4,9 @@
 // independently decoded records, and bit for bit between placements (resident, zero-copy, staged, mixed with the
 // precast input) and between the two entries; widths 1, 3, 8, then 9 and 64 (jobs of more than 8 columns, several
 // passes over the staged slice: no wide route is built at this shape). Routing and the combine at E = 256, k = 8.
-// Plus the refusals: the CPU channel, the register gate/up variant, a caller's A8 input, K-quant downs.
+// CPU-served misses (the miss service at this shape) bit for bit against the GPU, in one call beside staged misses and
+// with a separate wait. Plus the refusals: an incomplete CPU channel, the register gate/up variant, a caller's A8
+// input, K-quant downs.
 //
 // --small: three formats and widths 1 and 9 (seconds).
 
@@ -69,10 +71,11 @@ std::vector<T> download(const void* device, std::size_t count) {
     return out;
 }
 
-// Every Qwen record format, the MTP drafter's Q2_0 + Q2_0 last.
+// Every Qwen record format, the MTP drafter's Q2_0 + Q2_0, then Qwen4-35B-A3B's Q8_0 + Q8_0 (this shape only).
 const std::vector<QType> kFormats = [] {
     std::vector<QType> out(std::begin(kRecordFormats), std::end(kRecordFormats));
     out.push_back(QType::GGML_REC_Q2_0_Q2_0);
+    out.push_back(QType::GGML_REC_Q8_0_Q8_0);
     return out;
 }();
 
@@ -232,7 +235,8 @@ Bank make_bank(QType format, std::mt19937& rng) {
 // One call in a placement, through moe_experts (`narrow` false: the model's entry, with its workspace size) or
 // moe_experts_narrow: BF16 outputs [k * T][H].
 std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Routed& r, const DeviceBuffer& x_dev,
-                               int columns, bool narrow) {
+                               int columns, bool narrow, const ops::MoeCpuChannel* cpu = nullptr,
+                               bool separate_wait = false) {
     const int max_jobs = std::min(kExperts, kTopK * columns);
     std::vector<std::int32_t> frames(kExperts, -1);
     for (int e = 0; e < kExperts; ++e) {
@@ -259,13 +263,15 @@ std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Route
     source.staging_slots    = p.staging_slots;
     source.zero_copy_misses = p.zero_copy_misses;
     source.precast_input    = p.precast;
+    if (cpu != nullptr) { source.cpu = *cpu; }
     const Tensor x(x_dev.p, DType::BF16, {kH, columns});
     Tensor out(outputs.p, DType::BF16, {kH, kTopK * columns});
     if (narrow) {
-        ops::moe_experts_narrow(kShape, x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr);
+        ops::moe_experts_narrow(kShape, x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr, !separate_wait);
     } else {
-        ops::moe_experts(x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr);
+        ops::moe_experts(x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr, !separate_wait);
     }
+    if (separate_wait) { ops::moe_experts_cpu_wait(x, r.view, source, max_jobs, workspace.p, out, nullptr); }
     cuda_ok(cudaDeviceSynchronize(), p.name);
     return download<std::uint16_t>(outputs.p, static_cast<std::size_t>(kTopK) * columns * kH);
 }
@@ -304,6 +310,17 @@ void check_combine(const Routed& r, const std::vector<std::uint16_t>& outputs, i
 
 void test_format(QType format, std::mt19937& rng) {
     const Bank bank = make_bank(format, rng);
+    // CPU-served misses (Qwen4-35B-A3B's --cpu-verify-misses): the miss service over this bank, every miss offered
+    // to the CPU (no PCIe share) up to 4 jobs a call, the rest staged on the GPU in the same call.
+    om::CpuMissService::Options cpu_options;
+    cpu_options.workers      = 4;
+    cpu_options.max_jobs     = 4;
+    cpu_options.max_columns  = 64;
+    cpu_options.pcie_divisor = 0;
+    cpu_options.shape        = kShape;
+    om::CpuMissService service({{bank.pinned->host, bank.stride, format}}, cpu_options);
+    const ops::MoeCpuChannel channel = service.channel(0);
+    const std::uint64_t served_before = service.served_experts();
     const std::vector<int> widths = g_small ? std::vector<int>{1, 9} : std::vector<int>{1, 3, 8, 9, 64};
     for (const int columns : widths) {
         const Routed r(columns, rng);
@@ -314,8 +331,15 @@ void test_format(QType format, std::mt19937& rng) {
         std::vector<std::vector<std::uint16_t>> results;
         for (const Placement& p : kPlacements) { results.push_back(run(bank, p, r, x_dev, columns, false)); }
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, true));
+        results.push_back(run(bank, kPlacements[2], r, x_dev, columns, false, &channel));
+        results.push_back(run(bank, kPlacements[1], r, x_dev, columns, true, &channel, /*separate_wait=*/true));
+        check(service.failure().empty(), "the CPU miss service failed: " + service.failure());
         for (std::size_t i = 1; i < results.size(); ++i) {
-            const std::string name = i < std::size(kPlacements) ? kPlacements[i].name : "moe_experts_narrow staged-4";
+            const std::size_t extra = i - std::size(kPlacements);
+            const std::string name  = i < std::size(kPlacements) ? kPlacements[i].name
+                                      : extra == 0              ? "moe_experts_narrow staged-4"
+                                      : extra == 1              ? "staged-4 + CPU misses"
+                                                                : "zero-copy + CPU misses, separate wait";
             check(results[i] == results[0], std::string(format_name(format)) + ": " + name + " differs from " +
                                                 kPlacements[0].name + " at T=" + std::to_string(columns));
         }
@@ -340,6 +364,10 @@ void test_format(QType format, std::mt19937& rng) {
         std::printf("%-16s T=%-2d %zu runs bit-identical; %zu entries vs FP64: normwise %.2e, worst %.2e; combine ok\n",
                     format_name(format), columns, results.size(), sample.size(), worst_norm, worst_elem);
     }
+    // The CPU really served some (a run that silently kept every miss on the GPU would pass the comparison).
+    check(service.served_experts() > served_before, std::string(format_name(format)) + ": the CPU served no expert");
+    std::printf("%-16s CPU-served misses: %llu experts, bit-identical to the GPU\n", format_name(format),
+                static_cast<unsigned long long>(service.served_experts() - served_before));
 }
 
 template <class F>
@@ -385,11 +413,12 @@ void test_refusals(std::mt19937& rng) {
     check(refuses([&] { call(registers); }), "the register gate/up variant is refused at [2048, 512]");
     ops::MoeExpertSource cpu = source;
     om::MissRequest request{};
-    std::uint16_t cpu_x[8]{};
-    cpu.cpu.request  = &request;
-    cpu.cpu.x        = cpu_x;
-    cpu.cpu.max_jobs = 1;
-    check(refuses([&] { call(cpu); }), "a CPU channel is refused at [2048, 512]");
+    alignas(16) std::uint16_t cpu_x[8]{};
+    cpu.cpu.request     = &request;
+    cpu.cpu.x           = cpu_x;
+    cpu.cpu.max_jobs    = 1;
+    cpu.cpu.max_columns = 8;
+    check(refuses([&] { call(cpu); }), "an incomplete CPU channel is refused at [2048, 512]");
     DeviceBuffer planes(static_cast<std::size_t>(kH) + 4 * (kH / 32) + 256);
     ops::MoeA8Input input;
     input.codes  = static_cast<const std::int8_t*>(planes.p);

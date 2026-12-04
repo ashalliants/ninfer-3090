@@ -95,11 +95,16 @@ def _function(value: str):
     return result
 
 
+def _path_or_url(value: str):
+    """A local path, or an http(s) URL kept as a string: a GGUF is then read with range requests."""
+    return value if value.startswith(("https://", "http://")) else Path(value)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model",
-        type=Path,
+        type=_path_or_url,
         required=True,
         help="primary checkpoint/config and default resources, or the first file of a GGUF",
     )
@@ -161,12 +166,12 @@ def main(argv=None):
     )
     parser.add_argument(
         "--mtp-gguf",
-        type=Path,
+        type=_path_or_url,
         help="GGUF: add the drafter from this GGUF, component mtp (Strata's mtp-q2_0.gguf) or dspark (Inkling-2)",
     )
     parser.add_argument(
         "--mmproj",
-        type=Path,
+        type=_path_or_url,
         help="GGUF: add the vision tower from this mmproj GGUF (image input), component vision (Qwen3.8 or Inkling-2)",
     )
     args = parser.parse_args(argv)
@@ -177,7 +182,13 @@ def main(argv=None):
     if "base" in paths:
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
-    gguf = args.model.suffix.lower() == ".gguf"
+    gguf = (
+        args.model.partition("?")[0].lower().endswith(".gguf")
+        if isinstance(args.model, str)
+        else args.model.suffix.lower() == ".gguf"
+    )
+    if isinstance(args.model, str) and not gguf:
+        raise ValueError("--model takes a URL only for a GGUF")
     if args.subset and not gguf:
         raise ValueError("--subset applies to a GGUF model")
     if gguf and (components != ("text",) or paths or args.proposal):

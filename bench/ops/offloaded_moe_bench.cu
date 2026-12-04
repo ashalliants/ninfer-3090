@@ -41,6 +41,12 @@ using namespace ninfer;
 namespace om  = ninfer::ops::offloaded_moe;
 namespace ops = ninfer::ops;
 
+// --shape qwen4: Qwen4-35B-A3B's [E, 2048, 512] experts in Q8_0 records instead of the [E, 2560, 640] formats.
+bool g_qwen4 = false;
+om::MoeShape shape() { return g_qwen4 ? om::kQwen4A3bShape : om::MoeShape{}; }
+int hidden() { return shape().hidden; }
+int intermediate() { return shape().intermediate; }
+
 void cuda_ok(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "CUDA %s: %s\n", what, cudaGetErrorString(e));
@@ -70,6 +76,7 @@ const char* name(QType f) {
     case QType::GGML_REC_IQ3_S_Q2_0: return "iq3_s";
     case QType::GGML_REC_IQ3_S_IQ4_NL: return "iq3_s+iq4_nl";
     case QType::GGML_REC_IQ4_XS_IQ4_NL: return "iq4_xs+iq4_nl";
+    case QType::GGML_REC_Q8_0_Q8_0: return "q8_0+q8_0";
     default: return "?";
     }
 }
@@ -103,18 +110,22 @@ void fill(QType block_format, std::uint8_t* p, std::size_t bytes, float scale, s
 }
 
 std::vector<std::uint8_t> bank_bytes(QType format, int experts, std::uint64_t stride, std::mt19937& rng) {
-    const auto g = om::record_geometry(format);
+    const auto g = om::record_geometry(format, shape());
     std::vector<std::uint8_t> out(static_cast<std::size_t>(experts) * stride, 0);
     for (int e = 0; e < experts; ++e) {
         std::uint8_t* r = out.data() + static_cast<std::size_t>(e) * stride;
-        fill(g.gate_up, r, g.gate_up_row_bytes * om::kIntermediate, 3e-4F, rng);
-        fill(g.gate_up, r + g.up_offset, g.gate_up_row_bytes * om::kIntermediate, 3e-4F, rng);
-        fill(g.down, r + g.down_offset, g.down_row_bytes * om::kHidden, 4e-3F, rng);
+        fill(g.gate_up, r, g.gate_up_row_bytes * intermediate(), 3e-4F, rng);
+        fill(g.gate_up, r + g.up_offset, g.gate_up_row_bytes * intermediate(), 3e-4F, rng);
+        fill(g.down, r + g.down_offset, g.down_row_bytes * hidden(), 4e-3F, rng);
     }
     return out;
 }
 
-std::uint64_t stride_of(QType format) { return (om::record_geometry(format).bytes + 255) / 256 * 256; }
+std::uint64_t stride_of(QType format) { return (om::record_geometry(format, shape()).bytes + 255) / 256 * 256; }
+std::vector<QType> formats() {
+    if (g_qwen4) { return {QType::GGML_REC_Q8_0_Q8_0, QType::GGML_REC_IQ2_XS_IQ4_NL, QType::GGML_REC_IQ4_XS_IQ4_NL}; }
+    return {std::begin(kFormats), std::end(kFormats)};
+}
 
 __global__ void flush_kernel(const uint4* p, std::size_t n, uint4* sink) {
     uint4 acc{};
@@ -152,10 +163,10 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
                 registers ? ", gate/up from registers" : "");
     std::printf("%-14s %-10s %3s %8s %9s %8s %9s %6s\n", "format", "placement", "T", "MB", "graph us", "eager us",
                 "GB/s", "of 936");
-    for (QType format : kFormats) {
+    for (QType format : formats()) {
         const std::uint64_t stride = stride_of(format);
         const auto bytes           = bank_bytes(format, experts, stride, rng);
-        const double record_mb     = static_cast<double>(om::record_geometry(format).bytes) * experts / 1e6;
+        const double record_mb     = static_cast<double>(om::record_geometry(format, shape()).bytes) * experts / 1e6;
         DeviceBuffer frames(bytes.size());
         frames.copy_from_host(bytes.data(), bytes.size());
         std::uint8_t* host = nullptr;
@@ -176,7 +187,7 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
             auto view = ops::carve_moe_dispatch(dispatch.p, experts, experts * t);
             ops::moe_route(Tensor(d_logits.p, DType::FP32, {experts + 1, t}), experts, routing, nullptr);
             ops::moe_dispatch(routing, experts, view, nullptr, nullptr);
-            std::vector<std::uint16_t> xh(static_cast<std::size_t>(om::kHidden) * t);
+            std::vector<std::uint16_t> xh(static_cast<std::size_t>(hidden()) * t);
             std::normal_distribution<float> n(0.0F, 1.0F);
             for (auto& v : xh) {
                 const float f = n(rng);
@@ -184,7 +195,7 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
                 std::memcpy(&u, &f, 4);
                 v = static_cast<std::uint16_t>(u >> 16);
             }
-            DeviceBuffer x(xh.size() * 2), out(static_cast<std::size_t>(experts) * t * om::kHidden * 2),
+            DeviceBuffer x(xh.size() * 2), out(static_cast<std::size_t>(experts) * t * hidden() * 2),
                 workspace(ops::moe_experts_workspace_bytes(experts, experts * t, t, precast));
             x.copy_from_host(xh.data(), xh.size() * 2);
             for (int placement = 0; placement < 6; ++placement) {
@@ -208,8 +219,8 @@ void bench_gpu(int experts, int reps, int misses, bool precast, bool registers) 
                 source.zero_copy_misses = placement == 4 ? misses : 0;
                 source.precast_input    = precast;
                 source.gate_up_variant  = registers ? ops::GateUpVariant::Registers : ops::GateUpVariant::Staged;
-                const Tensor xt(x.p, DType::BF16, {om::kHidden, t});
-                Tensor ot(out.p, DType::BF16, {om::kHidden, experts * t});
+                const Tensor xt(x.p, DType::BF16, {hidden(), t});
+                Tensor ot(out.p, DType::BF16, {hidden(), experts * t});
                 // The call as decode issues it, replayed from a CUDA graph, and launched eagerly.
                 cudaGraph_t graph = nullptr;
                 cudaGraphExec_t exec = nullptr;
@@ -299,6 +310,7 @@ int main(int argc, char** argv) {
         else if (k == "--misses") { misses = std::atoi(argv[i + 1]); }
         else if (k == "--precast") { precast = std::atoi(argv[i + 1]); }
         else if (k == "--registers") { registers = std::atoi(argv[i + 1]); }
+        else if (k == "--shape") { g_qwen4 = std::string(argv[i + 1]) == "qwen4"; }
         else {
             std::fprintf(stderr,
                          "usage: %s [--mode gpu|cpu|all] [--experts 10] [--reps 30] [--misses 1] [--precast 0|1 "

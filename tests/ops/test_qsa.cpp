@@ -1072,9 +1072,9 @@ void test_rejections() {
     expect(threw, "an unregistered head geometry is rejected");
     threw = false;
     try {
-        (void)ops::qsa_select_blocks_workspace_capacity_bytes(geometry(true), {262145}, 1, 1, exec);
+        (void)ops::qsa_select_blocks_workspace_capacity_bytes(geometry(true), {1048577}, 1, 1, exec);
     } catch (const std::invalid_argument&) { threw = true; }
-    expect(threw, "an envelope beyond 262144 keys is rejected");
+    expect(threw, "an envelope beyond 1048576 keys is rejected");
 
     // rope_positions must be exactly [T, 3] (axis-major); a same-numel [T, 1, 3] is interleaved.
     {
@@ -1136,6 +1136,9 @@ int run(bool small) {
         select_cases.push_back({"decode 32K blocks (128K keys)", {131071}});
         select_cases.push_back({"decode 65K blocks (262K keys)", {262143}});
         select_cases.push_back({"decode small context, 262K envelope", {3000}, Keys::Random, 0, 262144});
+        select_cases.push_back({"decode 262K blocks (1M keys)", {1048575}});
+        select_cases.push_back({"decode small context, 1M envelope", {3000}, Keys::Random, 0, 1048576});
+        select_cases.push_back({"concentrated 200K blocks, 1M envelope", {800000}, Keys::Concentrated, 0, 1048576});
         select_cases.push_back({"prefill 300 across the budget", straddle});
         select_cases.push_back({"prefill 129 columns (two groups)", wide});
         select_cases.push_back({"prefill 64 at 32K blocks", deep});
@@ -1162,6 +1165,7 @@ int run(bool small) {
         attention_cases.push_back({"unsplit 41 columns", 6000, 41});
         attention_cases.push_back({"prefill 96 straddling the budget", 2000, 96});
         attention_cases.push_back({"prefill 160 at 128K", 130900, 160});
+        attention_cases.push_back({"decode p=1000000 selected (1M context)", 1000000, 1});
         attention_cases.push_back({"prefill 48 short counts", 30000, 48, Selection::Short});
     }
     for (const auto& c : attention_cases) { test_attention(c, seed++); }

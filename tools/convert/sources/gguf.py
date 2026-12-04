@@ -23,6 +23,7 @@ from tools.artifact.codecs.ggml_blocks import decode_blocks
 from tools.artifact.file_io import open_read, pread
 from tools.artifact.formats import GGML_BLOCK_FORMATS
 from .logical import EncodedRows, LogicalSource
+from .remote import RemoteFile, is_url, split_urls
 
 MAGIC = b"GGUF"
 VERSION = 3
@@ -167,18 +168,22 @@ class GgufFile:
     """One validated GGUF v3 file; the header is parsed once, tensor data is read on demand."""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self.size = self.path.stat().st_size
+        # An http(s) URL is read with range requests (sources/remote.py); its path stays the URL string.
+        self.remote = RemoteFile(path) if is_url(path) else None
+        self.path = path if self.remote is not None else Path(path)
+        self.size = self.remote.size if self.remote is not None else self.path.stat().st_size
         window = min(self.size, 16 * 1024 * 1024)
-        with self.path.open("rb") as stream:
-            while True:
-                stream.seek(0)
-                data = stream.read(window)
-                try:
-                    infos = self._parse(data, complete=window >= self.size)
-                    break
-                except _Short:
-                    window = min(self.size, window * 4)
+        while True:
+            if self.remote is not None:
+                data = self.remote.read(0, window)
+            else:
+                with self.path.open("rb") as stream:
+                    data = stream.read(window)
+            try:
+                infos = self._parse(data, complete=window >= self.size)
+                break
+            except _Short:
+                window = min(self.size, window * 4)
         self.tensors: dict[str, GgufTensor] = {}
         for name, ne, type_id, offset in infos:
             if name in self.tensors:
@@ -270,6 +275,8 @@ class GgufFile:
 
 def split_paths(path: str | Path) -> tuple[Path, ...]:
     """All files of a split GGUF named ``<stem>-0000N-of-0000M.gguf``, or just *path*."""
+    if is_url(path):
+        return split_urls(path, _SPLIT_NAME)
     path = Path(path)
     match = _SPLIT_NAME.match(path.name)
     if match is None:
@@ -325,6 +332,7 @@ class GgufModel:
                 f"{len(self.tensors)}"
             )
         self._fds: dict[Path, int] = {}
+        self._remotes = {file.path: file.remote for file in self.files if file.remote is not None}
         self.bytes_read = 0
 
     def _check_splits(self) -> None:
@@ -370,12 +378,18 @@ class GgufModel:
         """Yield tensor bytes ``[begin, end)`` in bounded positional reads."""
         if not 0 <= begin <= end <= tensor.bytes:
             raise GgufError(f"{tensor.name}: byte range [{begin},{end}) is outside the tensor")
-        fd = self._fds.get(tensor.path)
-        if fd is None:
-            fd = self._fds[tensor.path] = open_read(tensor.path)
+        remote = self._remotes.get(tensor.path)
+        fd = None
+        if remote is None:
+            fd = self._fds.get(tensor.path)
+            if fd is None:
+                fd = self._fds[tensor.path] = open_read(tensor.path)
         while begin < end:
             count = min(end - begin, chunk_bytes)
-            data = pread(fd, count, tensor.offset + begin)
+            if remote is not None:
+                data = remote.read(tensor.offset + begin, count)
+            else:
+                data = pread(fd, count, tensor.offset + begin)
             if len(data) != count:
                 raise GgufError(f"{tensor.name}: short read at tensor byte {begin}")
             self.bytes_read += count
