@@ -16,6 +16,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _USER_AGENT = "ninfer-convert/1 (range reader)"
@@ -34,6 +35,26 @@ class RemoteError(OSError):
     """A remote range could not be read."""
 
 
+def _hf_origin(url: str) -> bool:
+    """True for an https URL on huggingface.co itself (the only place ``HF_TOKEN`` may be sent)."""
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme == "https" and parts.hostname == "huggingface.co"
+
+
+class _DropCredentialsOffOrigin(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but never carry the bearer token to a different host (Hugging Face's CDN needs none)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).hostname != urllib.parse.urlsplit(req.full_url).hostname:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_DropCredentialsOffOrigin)
+
+
 class RemoteFile:
     """A read-only file served over HTTP(S) that honours ``Range`` requests."""
 
@@ -45,7 +66,7 @@ class RemoteFile:
         self.bytes_read = 0
         headers = {"User-Agent": _USER_AGENT}
         token = os.environ.get("HF_TOKEN")
-        if token and "huggingface.co/" in url:
+        if token and _hf_origin(url):
             headers["Authorization"] = f"Bearer {token}"
         self._headers = headers
         _, total = self._get(0, 1, want_total=True)
@@ -81,7 +102,7 @@ class RemoteFile:
     def _get_once(self, offset: int, count: int) -> tuple[bytes, int]:
         end = offset + count - 1
         request = urllib.request.Request(self.url, headers={**self._headers, "Range": f"bytes={offset}-{end}"})
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        with _OPENER.open(request, timeout=self.timeout) as response:
             if response.status != 206:
                 raise RemoteError(f"{self.url}: expected 206 Partial Content, got {response.status}")
             match = _CONTENT_RANGE.match(response.headers.get("Content-Range", ""))
