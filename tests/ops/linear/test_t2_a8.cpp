@@ -19,7 +19,10 @@ constexpr Invocation a8(std::int32_t t) {
 int t2_a8_conformance() {
     int failures = 0;
 
-    constexpr std::array kWidths{a8(1),   a8(2),   a8(3),    a8(4),   a8(5),   a8(7),   a8(8),
+    // 2..16 also cover the sm_70 tensor-core verify kernel (t2_small_t_hmma.cuh) in one and two
+    // 8-column tiles, ragged tails included.
+    constexpr std::array kWidths{a8(1),   a8(2),   a8(3),    a8(4),   a8(5),   a8(6),   a8(7),   a8(8),
+                                 a8(10),  a8(13),
                                  a8(9),   a8(12),  a8(15),   a8(16),  a8(17),  a8(24),  a8(32),
                                  a8(33),  a8(40),  a8(63),   a8(64),  a8(65),  a8(95),  a8(100),
                                  a8(127), a8(128), a8(129),  a8(192), a8(193), a8(256), a8(300),
