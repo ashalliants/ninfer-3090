@@ -12,6 +12,10 @@ rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
 rem
+rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
+rem measured on a Tesla V100 under Linux only (scripts/run-v100.sh), never on Windows or an RTX 3090,
+rem so this launcher says so and stops rather than starting an untested setup.
+rem
 rem QWEN3.8-FLASH-NEXT-IQ3 is the same model quantized at 3 bits per routed weight (Unsloth Dynamic
 rem v3.1 UD-IQ3_XXS). It reads better than the IQ2_XS build on every text measured, at a lower decode
 rem speed, and needs the same 64 GB of RAM: its experts do not all fit beside Windows, so it runs with
@@ -226,8 +230,15 @@ if /i "%MODEL_KEY%"=="qwen38-flash-next-iq3" (
   set "TITLE=Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)"
   goto :model_known
 )
+if /i "%MODEL_KEY%"=="qwen4-35b-a3b" goto :model_v100_only
 echo Unknown model: %MODEL_KEY% 1>&2
 call :usage 1>&2
+exit /b 2
+
+:model_v100_only
+echo Qwen4-35B-A3B is not served by run.bat yet. It has been measured on a Tesla V100 under Linux 1>&2
+echo only, and has not been run on Windows or an RTX 3090. Serve it on a Linux machine with a V100 1>&2
+echo with:  scripts/run-v100.sh qwen4-35b-a3b 1>&2
 exit /b 2
 
 :choose_model

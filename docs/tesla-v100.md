@@ -1012,6 +1012,10 @@ Converted from Unsloth's Q8_0 GGUF, streamed from Hugging Face. See
 [weight conversion](weight-conversion.md) and the
 [maintainer doc](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf).
 
+Published as [WarlaxZ/Qwen4-35B-A3B-NInfer-V100](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100)
+(with the MTP drafter and the vision tower). `scripts/download-model.sh qwen4-35b-a3b` fetches the
+pinned files and checks them; `scripts/run-v100.sh qwen4-35b-a3b` serves them with the settings below.
+
 The experts take 31.9 GiB of pinned RAM, and about 80% of them are cached in VRAM. The rest are
 computed on the CPU during verification (`--cpu-verify-misses`), not copied over the x4 link.
 

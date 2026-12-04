@@ -1,0 +1,9 @@
+{
+  "kv-dtype": "int8",
+  "prefill-chunk": 1024,
+  "max-pending-requests": 16,
+  "pending-timeout-ms": 600000,
+  "shared-expert-stream": true,
+  "gdn-head-map": true,
+  "moe-precast-input": true
+}
