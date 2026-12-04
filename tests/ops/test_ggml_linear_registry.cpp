@@ -197,6 +197,13 @@ const Pack kQwen4RoutedPack{"Qwen4-35B-A3B",
                             {},
                             {},
                             false};
+// Unsloth's Q8_0 GGUF of the 35B-A3B (unsloth/Qwen4-35B-A3B-GGUF, Q8_0/): every dense projection, the
+// output head and the token embedding Q8_0. Its pairs are Q8_0 x Q8_0 at K = 2048 (kGgmlPairShapesQ8).
+const Pack kQwen4Q8Pack{"Qwen4-35B-A3B Q8_0",
+                        {{&kQ35QkvQ, {Q80}}, {&kQ35Gate, {Q80}}, {&kQ35Narrow, {Q80}}, {&kQ35Out, {Q80}}, {&kQ35Down, {Q80}}},
+                        {Q80},
+                        {Q80},
+                        false};
 
 // The two-projection families the forward runs through one linear_pair at decode width.
 constexpr std::pair<const Family*, const Family*> kPairs[] = {
@@ -224,6 +231,14 @@ int run() {
     packs.push_back(kV4Pack);
     packs.push_back(kQwen4DensePack);
     packs.push_back(kQwen4RoutedPack);
+    packs.push_back(kQwen4Q8Pack);
+    // The Q8_0 pack's pairs, head and embedding (its pairs are not kPairs' Flash-Next families).
+    for (const auto& [n1, n2] : {std::pair{8192, 4096}, std::pair{512, 512}}) {
+        if (!d::ggml_pair_registered(Q80, Q80, n1, n2, 2048)) { fail("Qwen4-35B-A3B Q8_0 pair: no linear_pair"); }
+    }
+    if (!d::ggml_head_registered(Q80) || !d::ggml_embedding_registered(Q80)) {
+        fail("Qwen4-35B-A3B Q8_0: no head or embedding");
+    }
     for (const auto& pack : packs) {
         for (const auto& entry : pack.dense) {
             const Family& f = *entry.family;
@@ -287,14 +302,14 @@ int run() {
     if (d::ggml_head_k_registered(4096)) { fail("an unregistered head K is admitted"); }
     for (const QType format : d::kGgmlHeadFormats) {
         bool used = false;
-        for (const auto& pack : kPacks) {
+        for (const auto& pack : packs) {
             for (const QType f : pack.output) used = used || f == format;
         }
         if (!used) { fail("head format " + std::to_string(static_cast<int>(format)) + " is no pack's head"); }
     }
     for (const QType format : d::kGgmlEmbeddingFormats) {
         bool used = false;
-        for (const auto& pack : kPacks) {
+        for (const auto& pack : packs) {
             for (const QType f : pack.token_embedding) used = used || f == format;
         }
         if (!used) {
@@ -304,8 +319,8 @@ int run() {
     // A format outside the registry is refused at a registered shape.
     if (d::ggml_linear_registered(QType::GGML_IQ2_XS, 640, 2560, false) ||
         d::ggml_linear_registered(Q80, 12288, 2560, false) ||
-        d::ggml_pair_registered(QType::GGML_IQ2_XS, Q80, 640, 2560) || d::ggml_head_registered(Q80) ||
-        d::ggml_embedding_registered(Q80)) {
+        d::ggml_pair_registered(QType::GGML_IQ2_XS, Q80, 640, 2560) || d::ggml_head_registered(Q4K) ||
+        d::ggml_embedding_registered(Q4K) || d::ggml_pair_registered(IQ4XS, IQ4XS, 512, 512, 2048)) {
         fail("an unregistered format is admitted");
     }
     if (failures == 0) {

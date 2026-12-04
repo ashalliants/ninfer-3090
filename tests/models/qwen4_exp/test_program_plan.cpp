@@ -273,21 +273,22 @@ void dense_and_ple_free_plans() {
     check(plan_passes_host_checks(kept, routed, strides),
           "a routed model with a PLE layer keeps its expert and n-gram options");
     check(plan_refuses(o, routed, "no expert banks"), "a routed model still needs its expert banks");
-    // The CPU expert path, the register gate/up variant and the int8 / fused-read mixers are built for
-    // Flash-Next's [E, 2560, 640] experts and hidden 2560 only.
+    // The CPU miss service serves the 35B-A3B's [256, 2048, 512] experts too.
+    {
+        q4::ProgramOptions cpu = kept;
+        cpu.cpu_verify_misses     = true;
+        cpu.prefill_cpu_share_num = 1;
+        cpu.prefill_cpu_share_den = 2;
+        check(plan_passes_host_checks(cpu, routed, strides),
+              "the 35B-A3B shape keeps --cpu-verify-misses and --prefill-cpu-share");
+    }
+    // The register gate/up variant and the int8 / fused-read mixers are built for Flash-Next's
+    // [E, 2560, 640] experts and hidden 2560 only.
     const auto routed_refuses = [&](const char* flag, auto set) {
         q4::ProgramOptions bad = o;
         set(bad);
         check(plan_refuses(bad, routed, flag, strides), std::string("the 35B-A3B shape refuses ") + flag);
     };
-    routed_refuses("--cpu-verify-misses", [](q4::ProgramOptions& x) {
-        x.cpu_verify_misses = true;
-        x.mtp_draft_tokens  = 1;
-    });
-    routed_refuses("--prefill-cpu-share", [](q4::ProgramOptions& x) {
-        x.prefill_cpu_share_num = 1;
-        x.prefill_cpu_share_den = 2;
-    });
     routed_refuses("--moe-gate-up-registers", [](q4::ProgramOptions& x) {
         x.moe_precast_input     = true;
         x.moe_gate_up_registers = true;

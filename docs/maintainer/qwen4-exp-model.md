@@ -23,9 +23,10 @@ decoding).
 
 ## Qwen4 instances (dense 27B, 35B-A3B)
 
-The same `qwen4exp` architecture also loads the expected Qwen4 open-weight models. Their configs are
-not published yet, so the geometry below is a pre-release assumption; every value is read from the
-GGUF metadata (nothing below is a constant in the engine), and the synthetic geometries in
+The same `qwen4exp` architecture also loads the Qwen4 open-weight models. Qwen4-35B-A3B runs from
+Unsloth's Q8_0 GGUF (see [Qwen4-35B-A3B from Unsloth's Q8_0 GGUF](#qwen4-35b-a3b-from-unsloths-q8_0-gguf)).
+The 27B's geometry below is still the pre-release assumption. Every value is read from the GGUF
+metadata (nothing below is a constant in the engine), and the synthetic geometries in
 `tests/convert/qwen4_exp_synthetic.py` are the one place that spells them out.
 
 | Quantity | Qwen4-27B | Qwen4-35B-A3B |
@@ -56,10 +57,11 @@ What differs from Flash-Next, and where:
   projections at K 5120, 6144 and 14336 (27B) and 2048, 4096 and 512 (35B-A3B); the decode chains
   compile K 512, 2048 and 14336 too, and the GGML head serves K 2048, 2560 and 5120. Pairs other
   than Flash-Next's run as two linears (`linear_pair_ggml_supported`), bit for bit the same.
-  BF16 projections without a tuned table (the hyper-connection mixers at S*H 20480 and 8192, GDN
-  a/b, the indexer, the drafter) take the untuned generic BF16 route (`shapes/generic.cu`); the
-  composed hyper-connection mixer serves H up to 6144 (the fused and int8 mixer routes remain
-  S = 4, H = 2560 only).
+  BF16 projections without a tuned table (the hyper-connection mixers at S*H 20480, GDN a/b, the
+  indexer, the drafter) take the generic BF16 route (`shapes/generic.cu`), which also serves
+  `linear_columnwise` for any shape. The composed hyper-connection mixer serves H up to 6144. The
+  fused BF16 mixer serves S = 4 with H = 2560 or 2048: at H = 2048 K1a takes 13 rows a CTA and K1b
+  26 features a CTA. The int8 mixer and the fused read stay H = 2560 only.
 - **Formats.** The dense projections must be in a registered linear format: IQ4_XS, IQ3_S, Q4_K,
   Q5_K, Q6_K or Q8_0 (IQ4_NL and Q2_0 for the shared-expert down). There is no linear route for
   IQ2_*, IQ3_XXS or IQ1_M, so an "IQ2" or "IQ3_XXS" mix may use those types only for routed
@@ -90,16 +92,87 @@ llama-quantize --token-embedding-type iq4_xs --output-tensor-type q6_k \\
   Qwen4-35B-A3B-BF16.gguf Qwen4-35B-A3B-IQ2_S.gguf IQ2_S
 ```
 
-These command lines are untested: no Qwen4 checkpoint exists yet, and llama.cpp's support for the
-architecture (its tensor names and which tensors it keeps F32) has to be checked against the release.
+These command lines are untested. llama.cpp's support for the architecture (its tensor names and
+which tensors it keeps F32) has to be checked against the release. For the 35B-A3B, converting Unsloth's
+published Q8_0 GGUF (below) needs no requantization.
 The converter refuses a dense projection, head or embedding in a format with no engine route, naming
 the tensor, so a wrong mix fails at conversion, not at load.
 
-### Status
+### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
-No Qwen4 checkpoint exists yet, so everything below ran on synthetic checkpoints of the full geometry
-with random weights: they prove the engine computes these models correctly and exactly, not how
-fast or how well the real ones run.
+The converter reads the GGUF straight from Hugging Face with HTTP range requests
+(`tools/convert/sources/remote.py`), so the 37 GB source never lands on disk:
+
+```bash
+python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu \
+  --model https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --out qwen4_35b_a3b_q8_0.ninfer --ngram-out qwen4_35b_a3b_q8_0.ngram
+```
+
+On the V100 box, at about 60 MB/s, this took 26 minutes. It writes a 38.6 GB artifact in two files
+and a 21.8 GB engram (n-gram) volume. Keep the volume on NVMe. The tokenizer is synthesized from the
+GGUF vocabulary. `--resource tokenizer.json=<Qwen's tokenizer.json>` checks it against Qwen's file;
+the conversion above ran with that check, and the two were identical.
+
+What the conversion and the engine handle for this checkpoint:
+
+- **Q8_0 throughout.** The experts become `ggml_rec_q8_0_q8_0` records. The token embedding, the
+  output head and the engram rows stay Q8_0. llama.cpp's merged tensors are split back. The NextN
+  block becomes the MTP drafter, whose experts stay Q8_0 and whose matrices are read as BF16. The
+  engram table's padding (512 rows) is inferred from the table.
+- **UD-Q8_K_XL was not picked.** Its dense projections are BF16, which run on the generic BF16 route
+  and read about twice the bytes per token. Q8_0's dense projections hit the tuned Q8_0 shapes.
+- **Tokenizer and template.** Qwen4 marks `<think>` and `<tool_call>` as special tokens; they are
+  presented as text. Qwen4 writes `</think>` with no line breaks, so the reasoning split, the
+  tool-call and JSON grammars and the thinking-budget text use the bare marker. The template knows
+  only xhigh, high, low and off. The API's seven efforts map onto them: none to off, minimal and low
+  to low, medium and high to high, xhigh and max to xhigh.
+- **1M context.** QSA's envelope cap is 1,048,576 tokens. The block selection is a general radix
+  select with a bin-overflow fallback, and its scratch is sized by the envelope. `ninfer_qsa_test`
+  covers selection over 262K blocks, a small context in a 1M envelope and attention at position
+  1,000,000. KV pages grow into expert-cache frames only as a chat grows, so a short chat at 1M keeps
+  79.3% of the experts cached (79.6% at 262K).
+- **CPU miss service.** The service now covers [2048, 512] experts and Q8_0, with an AVX2 decoder.
+  `--cpu-verify-misses` and `--prefill-cpu-share` are accepted for this model. When every expert of a
+  call is cached, the planning kernel returns at once (4.4 us instead of 13.8).
+- **Decode-path kernels.** Each Q8_0 projection pair runs in one launch, and the K = 4096 projection
+  reads a staged activation. The GDN control projection and gates run in fewer launches.
+- **Draft head.** The MTP draft head gets an IQ4_XS copy at load. It is lossy, but only for drafts:
+  the verify decides every token.
+- **Narrow-call input uploads.** These copy only the start of each IO region they use.
+
+Measured on a Tesla V100 32 GB, 200 W, 2026-12-04. Each figure is the mean of warm runs of 512 tokens
+at temperature 0.6, with `--spec mtp --draft-tokens 3 --mtp-joint-acceptance --mtp-staged-drafts
+--gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --cpu-verify-misses
+--kv-dtype int8` and a 262,144-token envelope. There was no thermal throttling.
+
+| | story | code | Chinese | French | thinking |
+|---|---:|---:|---:|---:|---:|
+| First serving build, without `--cpu-verify-misses` | 72-75 | 62-63 | 65 | 63 | 56-57 |
+| First serving build | 84 | 98 | 79 | 86 | 103 |
+| This branch, MTP3 | 108.9 | 138.5 | 102.2 | 110.6 | **135.6** |
+| **This branch, MTP2** | **109.8** | **139.4** | **103.7** | **111.8** | 133.5 |
+
+12 greedy answers are identical before and after every kernel change in this list. At 1M context
+the speed is the same, as measured with `--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K
+tokens and 842 tok/s at 840K, and a needle is found at both lengths.
+
+Measured, no gain:
+- 4 drafts instead of 3, which measured the same. 2 drafts edge 3 by 0.25% on the geometric mean
+  in an A B B A run: faster on prose and code, slower on thinking. The router serves 2;
+- streaming (evict-first) expert loads;
+- one kernel for the router projection, top-k and dispatch: 36 us against about 25 us for the
+  three, because the routing tail runs in one CTA after the projection's fence;
+- a tree top-k in `route_column`;
+- splitting the verify graph into segments.
+
+The RTX 3090 has not run this model (NOT RUN).
+
+### Status (synthetic checkpoints)
+
+Before the release, everything below ran on synthetic checkpoints of the full geometry with random
+weights. They prove the engine computes these models correctly and exactly; the real 35B-A3B
+figures are in the section above.
 
 - **Conversion.** `tests/convert/test_qwen4_exp.py` (tiny dense and PLE-free GGUFs) and
   `tests/convert/test_qwen4_exp_synthetic.py` (both full geometries, metadata and shapes). The
@@ -135,11 +208,15 @@ fast or how well the real ones run.
   shapes at K 8192 (131 to 54 us) and 2304 (46 to 17 us); every other registered K holds 6 or fewer
   sub-blocks per lane and compiles to the same code as before. The 35B-A3B test step is the expert
   staging copy (host RAM over the V100's PCIe x4 link), which the serving expert cache removes.
-- **Not done:** the RTX 3090 has not run any of this (the changed kernels compile for sm_86); the generic
-  BF16 route is untuned (its column GEMV re-reads the weight per column, a cost at MTP widths); the
-  fused and int8 hyper-connection mixers, the wide MoE route and CPU expert service remain H = 2560
-  only; the `llama-quantize` recipes above are untested; quality (KLD, perplexity) and real decode
-  speed wait for the release.
+- **Not done:**
+  - The RTX 3090 has not run any of this. The changed kernels compile for sm_86.
+  - The generic BF16 route is untuned: its column GEMV re-reads the weight per column, which costs
+    at MTP widths.
+  - The int8 hyper-connection mixer and the wide MoE route are still H = 2560 only.
+  - The `llama-quantize` recipes above are untested.
+  - The 27B has no real checkpoint run.
+  - No quality measurements (KLD, perplexity) exist for the 35B-A3B.
+  - The 35B-A3B has no vision (mmproj) support.
 
 ## Forward
 
