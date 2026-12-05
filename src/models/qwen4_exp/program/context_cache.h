@@ -113,16 +113,60 @@ public:
     HostTier& operator=(const HostTier&) = delete;
     [[nodiscard]] std::uint32_t slabs() const noexcept override { return slabs_; }
     [[nodiscard]] std::size_t slab_bytes() const noexcept override { return slab_bytes_; }
+    // copy() first waits (on `stream`) for the copy_async() calls still writing any slab it touches:
+    // a slab an earlier background write still fills can be restored, or freed and written again, in
+    // stream order.
     void copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t stream) override;
+    // Device -> slabs on a background stream (a finish's endpoint, staged in device memory first so the
+    // lane can be reused at once). `buffer` (< async_buffers()) names the descriptor set; it waits for that
+    // buffer's previous copy, and the caller's staging buffer of the same index is free once
+    // async_idle(buffer). Every later copy(), read() and write() is ordered after it.
+    void copy_async(std::span<const SlabCopy> copies, std::size_t buffer, cudaStream_t stream);
+    // The same for a whole image: `slabs` filled from `staging` (slab i at i * slab_bytes()), `bytes`
+    // in all, by the copy engine (no SMs), a run of consecutive slabs per copy.
+    void copy_image_async(std::span<const std::uint32_t> slabs, const std::byte* staging, std::size_t bytes,
+                          std::size_t buffer, cudaStream_t stream);
+    // Sets up `count` descriptor sets for copy_async(), each for `descriptors` gather pieces.
+    void reserve_async(std::size_t count, std::size_t descriptors);
+    [[nodiscard]] std::size_t async_buffers() const noexcept { return async_.size(); }
+    // Whether copy_async(..., buffer, ...)'s last copy has finished (true when it never ran).
+    [[nodiscard]] bool async_idle(std::size_t buffer) const;
+    // Waits on the host for copy_async(..., buffer, ...)'s last copy.
+    void wait_async(std::size_t buffer) const;
+    // read() and write() first wait for every copy so far, background or not.
     void read(std::span<const std::uint32_t> slabs, std::span<std::byte> bytes) override;
     void write(std::span<const std::uint32_t> slabs, std::span<const std::byte> bytes) override;
 
 private:
+    // A pinned, identity-mapped descriptor array and the event after the last gather that read it.
+    struct Descriptors {
+        void* p           = nullptr;
+        std::size_t bytes = 0;
+        cudaEvent_t done  = nullptr;
+        std::uint64_t sequence = 0; // the last copy_async() through this set (0: none)
+    };
+    // Calls f(slab) for every slab `copy` touches.
+    template <class F>
+    void for_each_slab(const SlabCopy& copy, F&& f) const;
+    void allocate(Descriptors& d, std::size_t bytes);
+    void launch(std::span<const SlabCopy> copies, bool to_tier, Descriptors& d, cudaStream_t stream);
+    void wait_all() const;
+
     std::uint32_t slabs_;
     std::size_t slab_bytes_;
     void* memory_ = nullptr;
-    void* descriptors_ = nullptr;
-    std::size_t descriptor_bytes_ = 0;
+    // copy()'s descriptor sets: it takes an idle one (growing the pool up to kCopySets) rather than
+    // wait on the host for a gather still queued behind a forward.
+    static constexpr std::size_t kCopySets = 8;
+    std::vector<Descriptors> sync_;
+    std::size_t descriptors_hint_ = 0;
+    std::vector<Descriptors> async_;
+    bool any_async_ = false;
+    std::uint64_t sequence_ = 0;
+    // Per slab: the copy_async() sequence number that last wrote it and its descriptor set. That
+    // write is finished when the set has run a later one (a set is reused only once idle).
+    std::vector<std::uint64_t> slab_sequence_;
+    std::vector<std::uint32_t> slab_buffer_;
 };
 
 // One prompt media item, for pricing a prefill: its token spans [begin, begin + count) and patches.

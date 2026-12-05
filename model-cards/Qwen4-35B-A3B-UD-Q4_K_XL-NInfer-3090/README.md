@@ -110,8 +110,19 @@ prompts, so it is not in the table. Two drafts is the best of the counts tried h
 was not tried.
 
 Start-up: the engine is ready in 20-26 s from a warm disk cache. Prefill: 34-39 token prompts only, so none
-is a prefill speed (about 330-400 tok/s on those). Not measured: long prompts, long outputs, two lanes,
-perplexity or any task benchmark, other GPUs.
+is a prefill speed (about 330-400 tok/s on those). Not measured on the RTX 3090: long prompts, long outputs,
+two lanes, perplexity or any task benchmark.
+
+### Tesla V100: batch labelling
+
+The same artifact also runs on a Tesla V100 32 GB under Linux, where every expert fits in VRAM. This
+was measured on 2026-12-05 at 200 W with no thermal throttling, through `ninfer-serve`. The job was 160
+labelling requests, each a shared 190-token instruction plus a unique 150-word item, answered with a
+one-word label (greedy, thinking off). The flags were MTP2 (`--spec mtp --draft-tokens 2
+--mtp-joint-acceptance`), `--max-concurrency 8 --prefill-batch-tokens 4096 --prefill-chunk 4096
+--ngram-ram-mib auto`, int8 KV and a 32K context. With 8 requests in flight it ran at **6.83-6.96
+requests/s** over three runs, against 3.33 without batched prefill. With 1 in flight it ran at 4.02.
+[Conditions](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#qwen4-35b-a3b).
 
 ## Run it
 

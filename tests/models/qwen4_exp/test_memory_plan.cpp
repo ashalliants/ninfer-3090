@@ -224,6 +224,10 @@ void test_graph_bound() {
     require(graph_bound(1, 8, 3) == 1 + 8 + 8 + 3, "C = 1, W = 8 with MTP 3");
     require(graph_bound(2, 16, 0) == 2 + 32, "n-gram only: decode and verification graphs");
     require(graph_bound(8, 16, 7) == 320, "C = 8 with MTP 7 and n-gram 15");
+    // The rows round's lists of two or more lanes, capped at kRowsGraphPairs.
+    require(rows_graph_pairs(1) == 0, "one lane: no rows round");
+    require(rows_graph_pairs(2) == 1 && rows_graph_pairs(3) == 4 && rows_graph_pairs(4) == 11, "every list below the cap");
+    require(rows_graph_pairs(5) == kRowsGraphPairs && rows_graph_pairs(8) == kRowsGraphPairs, "capped from five lanes (26 lists)");
 }
 
 void test_display_headroom() {

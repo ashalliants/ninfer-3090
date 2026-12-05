@@ -455,6 +455,12 @@ std::uint32_t graph_bound(std::uint32_t lanes, std::uint32_t max_width, std::uin
     return graphs;
 }
 
+std::uint32_t rows_graph_pairs(std::uint32_t lanes) noexcept {
+    if (lanes < 2) { return 0; }
+    const std::uint64_t lists = (std::uint64_t{1} << std::min<std::uint32_t>(lanes, 32)) - lanes - 1; // two or more lanes
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(kRowsGraphPairs, lists));
+}
+
 std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional<std::uint64_t> requested) {
     if (requested) { return *requested; }
     if (display == DisplayState::Headless) { return 256 * kLedgerMiB; }

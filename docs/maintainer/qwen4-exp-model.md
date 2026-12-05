@@ -198,8 +198,10 @@ at temperature 0.6, with `--spec mtp --draft-tokens 3 --mtp-joint-acceptance --m
 | **This branch, MTP2** | **109.8** | **139.4** | **103.7** | **111.8** | 133.5 |
 
 12 greedy answers are identical before and after every kernel change in this list. At 1M context
-the speed is the same, as measured with `--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K
-tokens and 842 tok/s at 840K, and a needle is found at both lengths.
+the speed is the same, as measured with `--cpu-verify-misses`. Prefill ran at 1,140 tok/s at 251K
+tokens and 842 tok/s at 840K, and a needle is found at both lengths. With the tensor-core expert kernels
+(below) it runs at 1,269-1,342 tok/s at 285K, against 1,151-1,183 with them off (A B B A, 2026-12-05);
+840K was not re-measured.
 
 Measured, no gain:
 - 4 drafts instead of 3, which measured the same. 2 drafts edge 3 by 0.25% on the geometric mean
@@ -302,8 +304,56 @@ tok/s in total (MTP2) and 93.8 (plain), against 120.3 queued one at a time with 
 second lane gives up MTP for both rows unless `--mtp-rows-verify` is on. With it (2026-12-05) both rows keep MTP
 and the answers are identical (md5 per prompt), but two lanes still serve no more than one: 118.5 tok/s in total
 with MTP2 and 107.7 with MTP3, against 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. The lanes exactness
-test (`--exact --mtp 3`) passes on the Flash-Next artifact. So one lane stays the default for this model; batched decode and batched prefill as Qwen3.6-35B-A3B has them are not built for the
-qwen4exp path.
+test (`--exact --mtp 3`) passes on the Flash-Next artifact. So one lane stays the default for the Q8_0 build,
+whose experts do not all fit in VRAM.
+
+### Batch labelling: lanes and batched prefill (Qwen4-35B-A3B UD-Q4_K_XL, Tesla V100)
+
+On the UD-Q4_K_XL build every expert is resident in VRAM. This makes it the build for many short
+requests at once. On a labelling job of 160 requests, 8 in flight, it runs **6.83-6.96 requests/s**:
+3.33 without batching, and Qwen3.6-35B-A3B runs 6.67 on the same card. The table and the conditions
+are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
+
+- **Lanes up to 8.** Each lane has its own state slot. A rows round decodes every decoding lane in one
+  forward. Its CUDA graphs are keyed by the lane list: a graph binds the lanes' state, logits and
+  sampling words. One graph replayed for another lane set read stale logits and produced garbage
+  (ascending ASCII runs, `<think>` loops).
+- **Batched prefill** (`Program::advance_prefill_batch`, `execution::ForwardSegment`). One forward
+  runs several prompts' steps side by side. Projections, PLE, routing and the experts run once over
+  all their columns. The causal convolution, the Gated DeltaNet recurrence, KV append, QSA block
+  selection and attention run per segment, on that segment's slot. A prompt joins only when it
+  needs no expert lease, no vision, no LoRA and no DFlash2, and has no capture pending
+  (`batchable_prefill_tokens`). When batching is on, a prompt whose rest fits one step runs through
+  every split point, including the thinking-off rewrite frontier at n-2. Without that, each prompt
+  took a second step that read every expert for two columns. A resumed request then splits its
+  recurrent state differently from a cold one, which matches to rounding, as a batched step already
+  does.
+- **FP16 tensor-core expert kernels for prefill-width calls** (`expert_hmma_sm70.cu`, calls of 64
+  or more columns, `NINFER_SM70_MOE_EXPERT_HMMA=0` turns them off). They decode each Q8_0, Q4_K or
+  Q5_K gate/up sub-block, and each Q8_0, Q5_K or Q6_K down sub-block, once per pass as FP16. Each
+  pass multiplies two 32-column tiles by WMMA. Registers are capped at 128, so two CTAs share an
+  SM where shared memory allows it: Q4_K gate/up (45 KiB a CTA) and Q5_K or Q6_K down (40 or 44
+  KiB). Q5_K or Q8_0 gate/up (49 or 61 KiB) and Q8_0 down (52 KiB) run one CTA per SM. On the labelling job, two tiles ran 6.11-6.19 requests/s, against about 5.45 for one or four
+  tiles. `ninfer_offloaded_moe_qwen4_test` checks widths up to 4,608. The tensor-core route is held to
+  the A8 formula's own distance from exact FP64 plus 2^-8, since above 64 columns the CPU route that
+  defines the canonical sums does not serve.
+- **Endpoint captures written in the background.** At a finish, the lane's 63 MiB state image is
+  copied into a VRAM staging buffer, one per lane (`ProgramDevicePlan::endpoint_staging`). The copy
+  engine writes it to the pinned Host tier on a low-priority stream, and nothing waits for it. Before,
+  the finish waited about 21 ms over the x4 link, and labelling ran at 6.2 requests/s with the cache
+  on against 7.0 with it off. `HostTier` records which background write last filled each slab. A
+  later `copy()` waits on the GPU only for those slabs, while `read()` and `write()` wait for
+  everything. `copy()` takes an idle descriptor set from a pool of up to 8, rather than waiting on the
+  host for a gather queued behind a forward. An NVMe tier keeps the synchronous path.
+  `ninfer_qwen4_exp_nvme_tier_test` checks the ordering (it fails with the per-slab wait removed). The
+  lanes exactness test (`--exact --cache`, with and without `--mtp 2`) passes. Twelve two-turn chats,
+  where each second turn resumes from the endpoint, gave identical output with the synchronous and
+  the background write.
+- **Batched-prefill accuracy.** In `ninfer_qwen4_exp_forward_real_test --rows`, a batched call is held
+  to the split-call baseline, not to bit equality. Each prompt prefilled alone in two calls moves the
+  logits by 2.4-3.1 (max abs) from one call, and flips one of three first tokens. The batched call
+  must stay within 25% of that distance, with as many decode ids agreeing, less one flip per row.
+  Measured: 2.22 / 2.42 / 2.74 batched, against 2.37 / 2.83 / 3.05 split.
 
 ### Status (synthetic checkpoints)
 

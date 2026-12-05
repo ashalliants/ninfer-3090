@@ -47,11 +47,30 @@ launcher's default when it is downloaded), A B B A against MTP2, the same condit
 Geometric mean 123.8 against 119.0 (+4.0%); over 8 sampling seeds 121.8 against 117.4 (+3.7%). Greedy maths: 253.6
 against 155.0 tok/s, with byte-identical answers.
 
-Context reaches 1,048,576 tokens. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K.
+Context reaches 1,048,576 tokens. Prefill runs at **1,269-1,342 tok/s** at 285K tokens with the FP16 tensor-core expert kernels (1,151-1,183 with them off, the same session, A B B A); 842 tok/s at 840K was measured before them and not re-measured.
 Conditions, flags and what was tried without gain are in
 [docs/tesla-v100.md](tesla-v100.md#qwen4-35b-a3b) and
 [the maintainer doc](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf).
 RTX 3090: NOT RUN.
+
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B batch labelling (2026-12-05)
+
+The UD-Q4_K_XL build, 160 requests of a shared 190-token instruction, a unique 150-word item and a
+one-word label (greedy, thinking off, the first 20 as warm-up). Flags: MTP2 with joint acceptance,
+`--gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input`, int8 KV, a 32K
+context. Run through `ninfer-serve` at 200 W with no thermal throttling:
+
+| UD-Q4_K_XL on a Tesla V100, 160 requests | Requests/s |
+|---|---:|
+| **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **6.83-6.96** |
+| 8 in flight, batched, n-gram table on disk | 5.58 |
+| 8 in flight, no batching | 3.33 |
+| 1 in flight, the same flags | 4.02 |
+| Qwen3.6-35B-A3B, the same job, 8 in flight (1 in flight) | 6.67 (5.85) |
+
+Batched prefill, the FP16 tensor-core expert kernels and the n-gram table in RAM make up the gain. A
+finish also no longer waits for its context-cache endpoint to be written to RAM. Details are in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
 
 ## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B batched prefill of a burst (2026-12-01, opt-in)
 

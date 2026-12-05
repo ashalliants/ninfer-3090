@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <span>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp::execution {
@@ -135,7 +136,15 @@ struct MtpChunk {
     const VisionInput* vision = nullptr;
 };
 
-// One call: T consecutive positions of the sequence.
+// One prompt's columns in a batched prefill call (ForwardBatch::segments): columns [column, column + width) are positions
+// of the sequence in state slot `slot` (ForwardRowsState), consecutive from positions[column].
+struct ForwardSegment {
+    std::int32_t slot = 0, column = 0, width = 0;
+    Tensor block_start_rope;             // I32 [3]: the segment's pooled-block start (ops::qsa_pool_keys)
+    const MtpChunk* mtp_chunk = nullptr; // when set: the segment's drafter cells (run_back writes them)
+};
+
+// One call: T consecutive positions of the sequence, or (segments) several sequences' prompt columns side by side.
 struct ForwardBatch {
     Tensor ids;              // I32 [T]
     Tensor positions;        // I32 [T]: KV positions, consecutive
@@ -156,6 +165,12 @@ struct ForwardBatch {
     // LoRA (ForwardOptions::lora): I32 [1], the call's adapter slot or -1 for none, read by the
     // kernels. Unset: no adapter.
     Tensor lora;
+    // Batched prefill: when not empty, the call's columns are these segments, in column order and covering all T. The
+    // projections, norms, mixers' dense parts, the experts and the head run once over every column; each segment's PLE
+    // convolution, GDN convolution and recurrence, KV append, QSA pooling, selection and attention, and drafter cells
+    // run on its own slot. Needs the slotted state (ForwardRowsState); no verify, vision or drafter taps. The forward is
+    // left on the last segment's slot: select_row before a single-sequence call.
+    std::span<const ForwardSegment> segments;
 };
 
 // The MTP drafter's own QSA layer (a 13th attention layer through the same block table) and state.
@@ -711,6 +726,9 @@ private:
     Tensor mtp_frames_; // I32 [E]: every drafter expert resident at its own index
     DeviceBuffer mtp_frames_backing_;
     Tensor residual_; // the call's residual stream, in the workspace from run_front to run_back
+    // A segmented call's per-segment RoPE positions, contiguous I32 [width, 3] copies (the call's are axis-major
+    // [T, 3], so a column range of them is not contiguous), in the workspace from run_front to run_back.
+    std::vector<Tensor> segment_rope_;
     // Several sequences: the slotted state and KV, and each slot's single-sequence views.
     struct Rows {
         ForwardRowsState state;

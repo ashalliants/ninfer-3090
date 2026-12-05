@@ -351,6 +351,11 @@ struct VramSizing {
 // a caller that splits one decode into several graphs (the front/back split) multiplies it by the
 // number of parts, as the qwen4_exp Program's sizing does (2 * graph_bound(1, 1, 0)).
 [[nodiscard]] std::uint32_t graph_bound(std::uint32_t lanes, std::uint32_t max_width, std::uint32_t mtp_draft_tokens);
+// The qwen4_exp Program's plain rows round binds a list of lanes into its graphs, one front/back pair
+// per list (with eight lanes, 247 lists of two or more). It keeps at most kRowsGraphPairs pairs, the
+// least recently used evicted, so its graph reserve stays bounded: rows_graph_pairs is that count.
+inline constexpr std::uint32_t kRowsGraphPairs = 16;
+[[nodiscard]] std::uint32_t rows_graph_pairs(std::uint32_t lanes) noexcept;
 // The headroom left for the display and other programs: the requested one, else 256 MiB without a
 // display and, with one (or when unknown), 512 MiB for an elastic pool or 1 GiB for a fixed one.
 [[nodiscard]] std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional<std::uint64_t> requested);

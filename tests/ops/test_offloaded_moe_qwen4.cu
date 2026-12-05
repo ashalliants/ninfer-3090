@@ -2,7 +2,7 @@
 // moe_experts hands a call whose x is 2048 wide to the narrow route of that shape (moe_experts_narrow). Every Qwen
 // record format (the Flash-Next packs' pairs and the MTP drafter's Q2_0 + Q2_0) against an FP64 oracle over
 // independently decoded records, and bit for bit between placements (resident, zero-copy, staged, mixed with the
-// precast input) and between the two entries; widths 1, 3, 8, then 9 and 64 (jobs of more than 8 columns, several
+// precast input) and between the two entries; widths 1, 3, 8, then 9, 64, 1024 and 4608 (jobs of more than 8 columns, several
 // passes over the staged slice: no wide route is built at this shape). Routing and the combine at E = 256, k = 8.
 // CPU-served misses (the miss service at this shape) bit for bit against the GPU, in one call beside staged misses and
 // with a separate wait. Plus the refusals: an incomplete CPU channel, the register gate/up variant, a caller's A8
@@ -17,6 +17,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "offloaded_moe_fixtures.h"
+#include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
 
 #include <cuda_runtime.h>
 
@@ -109,8 +110,9 @@ std::vector<std::uint16_t> random_shape_x(int columns, std::mt19937& rng) {
 }
 
 // FP64 oracle of one expert on one BF16 column at [2048, 512]: offloaded_sparse_moe.h's formula (A8 cast of x, the
-// gate/up rowdots, the plain SwiGLU rounded to binary32, A8 cast of h, the down rowdot).
-std::vector<double> oracle(QType format, const std::uint8_t* record, const std::uint16_t* x) {
+// gate/up rowdots, the plain SwiGLU rounded to binary32, A8 cast of h, the down rowdot). a8 false: no casts, the
+// expert's exact value (what sm_70's FP16 tensor-core route approximates, expert_hmma_sm70.h).
+std::vector<double> oracle(QType format, const std::uint8_t* record, const std::uint16_t* x, bool a8 = true) {
     const auto g       = om::record_geometry(format, kShape);
     const auto span_of = [&](std::uint64_t offset, std::uint64_t bytes) {
         return std::span<const std::byte>(reinterpret_cast<const std::byte*>(record) + offset, bytes);
@@ -124,7 +126,7 @@ std::vector<double> oracle(QType format, const std::uint8_t* record, const std::
     for (int s = 0; s < kH / 32; ++s) {
         std::int8_t q[32];
         const double d = a8_cast(xf.data() + 32 * s, 32, q);
-        for (int j = 0; j < 32; ++j) { xa[32 * s + j] = d * q[j]; }
+        for (int j = 0; j < 32; ++j) { xa[32 * s + j] = a8 ? d * q[j] : xf[32 * s + j]; }
     }
     std::vector<float> h(kI);
     for (int r = 0; r < kI; ++r) {
@@ -139,7 +141,7 @@ std::vector<double> oracle(QType format, const std::uint8_t* record, const std::
     for (int s = 0; s < kI / 32; ++s) {
         std::int8_t q[32];
         const double d = a8_cast(h.data() + 32 * s, 32, q);
-        for (int j = 0; j < 32; ++j) { ha[32 * s + j] = d * q[j]; }
+        for (int j = 0; j < 32; ++j) { ha[32 * s + j] = a8 ? d * q[j] : h[32 * s + j]; }
     }
     std::vector<double> y(kH);
     for (int r = 0; r < kH; ++r) {
@@ -327,7 +329,7 @@ void test_format(QType format, std::mt19937& rng) {
     om::CpuMissService service({{bank.pinned->host, bank.stride, format}}, cpu_options);
     const ops::MoeCpuChannel channel = service.channel(0);
     const std::uint64_t served_before = service.served_experts();
-    const std::vector<int> widths = g_small ? std::vector<int>{1, 9} : std::vector<int>{1, 3, 8, 9, 64};
+    const std::vector<int> widths = g_small ? std::vector<int>{1, 9} : std::vector<int>{1, 3, 8, 9, 64, 1024, 4608};
     for (const int columns : widths) {
         const Routed r(columns, rng);
         check_routing(r, columns);
@@ -340,35 +342,80 @@ void test_format(QType format, std::mt19937& rng) {
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, false, &channel));
         results.push_back(run(bank, kPlacements[1], r, x_dev, columns, true, &channel, /*separate_wait=*/true));
         check(service.failure().empty(), "the CPU miss service failed: " + service.failure());
+        // On sm_70 a call this wide runs the FP16 tensor-core kernels unless the CPU serves misses: the placements
+        // agree bit for bit among themselves, the CPU-served runs among themselves (canonical, as narrower calls).
+        const auto parts      = om::record_geometry(format, kShape);
+        const bool tensor     = om::hmma::enabled() && columns >= om::hmma::kMinColumns &&
+                                om::hmma::serves(parts.gate_up, parts.down);
+        const std::size_t cpu = std::size(kPlacements) + 1; // the first CPU-served run
+        // The CPU serves calls of at most max_columns: a wider call's "CPU-served" runs are tensor-core runs too, and
+        // no run is canonical.
+        const bool cpu_canonical = columns <= static_cast<int>(cpu_options.max_columns);
+        const bool split         = tensor && cpu_canonical;
         for (std::size_t i = 1; i < results.size(); ++i) {
+            const std::size_t ref   = split && i >= cpu ? cpu : 0;
+            if (i == ref) { continue; }
             const std::size_t extra = i - std::size(kPlacements);
             const std::string name  = i < std::size(kPlacements) ? kPlacements[i].name
                                       : extra == 0              ? "moe_experts_narrow staged-4"
                                       : extra == 1              ? "staged-4 + CPU misses"
                                                                 : "zero-copy + CPU misses, separate wait";
-            check(results[i] == results[0], std::string(format_name(format)) + ": " + name + " differs from " +
-                                                kPlacements[0].name + " at T=" + std::to_string(columns));
+            check(results[i] == results[ref], std::string(format_name(format)) + ": " + name + " differs from " +
+                                                  (ref == 0 ? kPlacements[0].name : "staged-4 + CPU misses") +
+                                                  " at T=" + std::to_string(columns));
         }
         // FP64 on the first column's slots and the last column's first.
         std::map<int, int> sample;
         for (int slot = 0; slot < kTopK; ++slot) { sample[slot] = 1; }
         sample[(columns - 1) * kTopK] = 1;
-        double worst_norm = 0.0, worst_elem = 0.0;
+        double worst_norm = 0.0, worst_elem = 0.0, worst_tc_norm = 0.0;
         for (const auto& [entry, unused] : sample) {
             (void)unused;
             const int expert = r.host_ids[entry], column = entry / kTopK;
-            const auto want  = oracle(format, bank.records[expert].data(), x.data() + static_cast<std::size_t>(column) * kH);
-            const auto got   = std::span<const std::uint16_t>(results[0]).subspan(static_cast<std::size_t>(entry) * kH, kH);
-            const auto c     = measure(got, want);
-            check(accept(c), std::string(format_name(format)) + ": entry " + std::to_string(entry) + " T=" +
-                                 std::to_string(columns) + " is outside the A8 criterion against FP64 (normwise " +
+            const std::uint16_t* xc = x.data() + static_cast<std::size_t>(column) * kH;
+            const auto got = [&](std::size_t run) {
+                return std::span<const std::uint16_t>(results[run]).subspan(static_cast<std::size_t>(entry) * kH, kH);
+            };
+            // The canonical route against the A8 formula; the tensor-core route against the exact value, within
+            // FP16's rounding of x, the weights and h (and the BF16 output), well inside the A8 cast's error.
+            // The canonical run (the CPU-served one at a tensor-core width) against the A8 formula; with no canonical
+            // run, the tensor-core run against the exact value. The tensor-core route replaces the A8 one, so it may
+            // be no further from the exact value than the A8 formula itself is, plus twice the BF16 output's rounding
+            // floor (~1.7e-3 normwise, which every route measures): FP16's rounding of x, the weights and h, but not a
+            // wrong column. (A cancelling entry magnifies both: one at T = 4608 measures 6.2e-3, its A8 formula more.)
+            const auto exact = oracle(format, bank.records[expert].data(), xc, false);
+            double a8_gap = 0.0;
+            if (tensor) {
+                const auto a8 = oracle(format, bank.records[expert].data(), xc, true);
+                double diff = 0.0, norm = 0.0;
+                for (std::size_t i = 0; i < exact.size(); ++i) {
+                    diff += (a8[i] - exact[i]) * (a8[i] - exact[i]);
+                    norm += exact[i] * exact[i];
+                }
+                a8_gap = norm > 0.0 ? std::sqrt(diff / norm) : 0.0;
+            }
+            const double tc_bound = a8_gap + 0x1p-8;
+            const bool canonical = !tensor || split;
+            const auto c = measure(got(split ? cpu : 0), canonical ? oracle(format, bank.records[expert].data(), xc) : exact);
+            check(canonical ? accept(c) : c.finite && c.normwise <= tc_bound,
+                  std::string(format_name(format)) + ": entry " + std::to_string(entry) + " T=" +
+                                 std::to_string(columns) + " is outside its criterion against FP64 (normwise " +
                                  std::to_string(c.normwise) + ", worst " + std::to_string(c.worst) + ")");
+            if (tensor) {
+                const auto t = measure(got(0), exact);
+                check(t.finite && t.normwise <= tc_bound,
+                      std::string(format_name(format)) + ": entry " + std::to_string(entry) + " T=" +
+                          std::to_string(columns) + ": the tensor-core route is outside FP16's criterion against FP64 "
+                          "(normwise " + std::to_string(t.normwise) + ", worst " + std::to_string(t.worst) + ")");
+                worst_tc_norm = std::max(worst_tc_norm, t.normwise);
+            }
             worst_norm = std::max(worst_norm, c.normwise);
             worst_elem = std::max(worst_elem, c.worst);
         }
         check_combine(r, results[0], columns, rng);
         std::printf("%-16s T=%-2d %zu runs bit-identical; %zu entries vs FP64: normwise %.2e, worst %.2e; combine ok\n",
                     format_name(format), columns, results.size(), sample.size(), worst_norm, worst_elem);
+        if (tensor) { std::printf("%-16s T=%-2d tensor cores vs exact FP64: normwise %.2e\n", format_name(format), columns, worst_tc_norm); }
     }
     // The CPU really served some (a run that silently kept every miss on the GPU would pass the comparison).
     check(service.served_experts() > served_before, std::string(format_name(format)) + ": the CPU served no expert");
