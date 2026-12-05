@@ -41,11 +41,11 @@ launcher's default when it is downloaded), A B B A against MTP2, the same condit
 
 | | story | code | Chinese | French | thinking |
 |---|---:|---:|---:|---:|---:|
-| Decode, DFlash2, tok/s | 105.1 | **169.9** | 97.3 | 109.4 | **163.5** |
-| Decode, MTP2 (same session), tok/s | **109.9** | 139.9 | **104.0** | **111.8** | 133.8 |
+| Decode, DFlash2, tok/s | 105.2 | **163.2** | 95.8 | 108.5 | **163.1** |
+| Decode, MTP2 (same session), tok/s | **110.0** | 139.7 | **103.9** | **112.0** | 133.8 |
 
-Geometric mean 125.5 against 119.0 (+5.5%). Greedy maths: 260.5 against 155.8 tok/s, with byte-identical
-answers.
+Geometric mean 123.8 against 119.0 (+4.0%); over 8 sampling seeds 121.8 against 117.4 (+3.7%). Greedy maths: 253.6
+against 155.0 tok/s, with byte-identical answers.
 
 Context reaches 1,048,576 tokens. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K.
 Conditions, flags and what was tried without gain are in

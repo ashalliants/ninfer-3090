@@ -41,9 +41,9 @@ and video. The RTX 3090 has not been run with it.
 
 ## Why this build
 
-- **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **169.9 tok/s** on
-  code and **163.5** while thinking (temperature 0.6), **260.5** on greedy maths; 105.1 on a story, 97.3 in
-  Chinese and 109.4 in French. With MTP alone: 139.4 on code, 109.9 on a story.
+- **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **163.2 tok/s** on
+  code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
+  Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story.
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
   tokens. Prefill runs at 1,140 tok/s at 251K and 842 tok/s at 840K.
 - **Images and video at no cost to text.** The vision tower stays in host RAM and borrows a few hundred
@@ -136,19 +136,21 @@ verification the CPU computes the ones that miss the cache instead of copying th
 calls, reasoning and thinking budgets (the template's rungs are off, low, high and xhigh), stop
 strings, and images and video as `image_url` and `video_url` parts. One request runs at a time.
 
-## Performance (one Tesla V100-PCIE-32GB, 2026-12-04)
+## Performance (one Tesla V100-PCIE-32GB, 2026-12-05)
 
 200 W, PCIe x4, no thermal throttling. Decode is the mean of warm runs of 512 tokens at temperature
 0.6 through `ninfer-serve`:
 
 | | story | code | Chinese | French | thinking |
 |---|---:|---:|---:|---:|---:|
-| **DFlash2 + MTP** (the launcher's default with the drafter) | 105.1 | **169.9** | 97.3 | 109.4 | **163.5** |
-| MTP2 (same session, A B B A) | **109.9** | 139.9 | **104.0** | **111.8** | 133.8 |
+| **DFlash2 + MTP** (the launcher's default with the drafter) | 105.2 | **163.2** | 95.8 | 108.5 | **163.1** |
+| MTP2 (same session, A B B A) | **110.0** | 139.7 | **103.9** | **112.0** | 133.8 |
 | MTP3 (earlier session) | 108.9 | 138.5 | 102.2 | 110.6 | 135.6 |
 
-- **Greedy** (DFlash2 against MTP2, byte-identical answers): code 189.5 against 149.4 tok/s, maths 260.5
-  against 155.8, chat 146.7 against 137.3, story 111.5 against 119.3.
+- **Greedy** (DFlash2 against MTP2, byte-identical answers): code 187.2 against 148.9 tok/s, maths 253.6
+  against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0.
+- **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
+  117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
 - **Prefill**, long prompts: 1,140 tok/s at 251K tokens, 842 tok/s at 840K.
 - **Vision**: a 320 x 240 image (80 tokens) encodes in 279 ms and a 1280 x 640 one (800 tokens) in

@@ -51,6 +51,10 @@ public:
     // After a forward call over positions [begin, begin + width) of `history`: commits its first `count` of them
     // (count < width: a verification's accepted prefix). The taps hold the call's last min(width, window) columns.
     void commit(std::span<const std::int32_t> history, std::int64_t begin, std::int32_t width, std::int32_t count);
+    // After a token committed with no forward of its own (an exact cache hit, the first token after a prefill): if the
+    // drafter followed this history up to its anchor (the same prompt again), rewind onto it, so the next round drafts.
+    // Otherwise nothing; the next forward call's commit restarts it.
+    void resume(std::span<const std::int32_t> history);
     // Whether the drafter holds `history` up to its last token (the anchor), so a draft can follow it.
     [[nodiscard]] bool ready(std::span<const std::int32_t> history) const;
     // The first n (1 .. max_drafts()) greedy drafts after history.back(); requires ready(history). probs, when not

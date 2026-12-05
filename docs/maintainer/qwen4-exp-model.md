@@ -236,7 +236,8 @@ rows, a sixth of the full head's bytes) instead of the full Q8_0 head. Story +2.
 but maths accepted 5.34 tokens a round instead of 6.12, so the geometric mean fell to 123.9 from 125.4
 (A B B A). Running the draft as a CUDA graph (it is about 100 eager launches) is the next lever.
 
-Final figures, 2026-12-04, Tesla V100 at 200 W, no thermal throttling (sampled every 5 s through the run), served
+Final figures, 2026-12-05 (after the review fixes: the drafter commits only rounds that ran a forward, and rewinds
+onto its own history after an exact cache hit), Tesla V100 at 200 W, no thermal throttling (sampled every 5 s through the run), served
 through `ninfer-serve` with a 262,144-token envelope and `--mtp-joint-acceptance --mtp-staged-drafts
 --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --cpu-verify-misses --kv-dtype int8`,
 in A B B A order (MTP2 = `--spec mtp --draft-tokens 2`; DFlash2 = `--spec dflash2 --draft-model DIR --draft-tokens 7
@@ -244,22 +245,30 @@ in A B B A order (MTP2 = `--spec mtp --draft-tokens 2`; DFlash2 = `--spec dflash
 
 | tok/s | story | code | Chinese | French | thinking | geometric mean |
 |---|---:|---:|---:|---:|---:|---:|
-| MTP2, temperature 0.6 (the published set) | **109.9** | 139.4-139.9 | **103.8-104.0** | **111.8** | 133.5-133.8 | 118.9-119.1 |
-| DFlash2, temperature 0.6 | 105.1 | **169.4-169.9** | 97.3-97.5 | 109.4-109.7 | **163.1-163.5** | **125.5** |
+| MTP2, temperature 0.6 (the published set, seed 7) | **109.9-110.0** | 139.3-139.7 | **103.8-103.9** | **111.7-112.0** | 133.6-133.8 | 118.9-119.0 |
+| DFlash2, temperature 0.6, seed 7 | 105.2 | **162.2-163.2** | 95.7-95.8 | 108.4-108.6 | **162.6-163.1** | **123.6-123.8** |
+| MTP2, 8 seeds | **108.1** | 131.5 | **103.9** | **107.8** | 140.2 | 117.4 |
+| DFlash2, 8 seeds | 102.0 | **156.9** | 94.6 | 107.1 | **165.3** | **121.8** |
 
 | tok/s, greedy | code | maths | chat | story |
 |---|---:|---:|---:|---:|
-| MTP2 | 149.1-149.4 | 155.6-155.8 | 137.3 | **119.1-119.3** |
-| DFlash2 | **189.2-189.5** | **260.4-260.5** | **145.9-146.7** | 111.3-111.5 |
+| MTP2 | 148.0-148.9 | 154.3-155.0 | 136.3-136.8 | **118.8-119.0** |
+| DFlash2 | **185.9-187.2** | **252.4-253.6** | **144.1-144.8** | 112.1-112.3 |
 
-Greedy answers are byte-identical between the two on all four prompts. DFlash2 is the launcher's default when the
-drafter is downloaded (+5.5% on the geometric mean, +22% on code and thinking, +67% on greedy maths; 2-6% slower
-on long prose and Chinese).
+Greedy answers are byte-identical between the two on all four prompts. Sampled output depends on the drafts (the
+draws that accept or reject them), so one seed is one trajectory: the 8-seed rows are one reply per prompt for each
+of seeds 1-6, 8 and 9. Before the review fixes the drafter's first commit after a prefill or an exact hit re-wrote
+the prompt's last position from the wrong tap column; it measured 125.1-125.5 on seed 7 but 121.1 over the 8 seeds,
+against 121.7-121.8 after (A B B A, greedy the same within 1%). DFlash2 is the launcher's default when the drafter
+is downloaded (+4% on the geometric mean, +17% on code and +22% thinking at seed 7, +64% on greedy maths; 3-8%
+slower on long prose and Chinese).
 
 Concurrency (the same day, greedy, mixed prompts): two requests at once with `--max-concurrency 2` served 93.1
 tok/s in total (MTP2) and 93.8 (plain), against 120.3 queued one at a time with MTP2 and 122.0 with DFlash2. A
-second lane gives up MTP for both rows (`--mtp-rows-verify` is still off by default), so one lane stays the
-default for this model; batched decode and batched prefill as Qwen3.6-35B-A3B has them are not built for the
+second lane gives up MTP for both rows unless `--mtp-rows-verify` is on. With it (2026-12-05) both rows keep MTP
+and the answers are identical (md5 per prompt), but two lanes still serve no more than one: 118.5 tok/s in total
+with MTP2 and 107.7 with MTP3, against 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. The lanes exactness
+test (`--exact --mtp 3`) passes on the Flash-Next artifact. So one lane stays the default for this model; batched decode and batched prefill as Qwen3.6-35B-A3B has them are not built for the
 qwen4exp path.
 
 ### Status (synthetic checkpoints)

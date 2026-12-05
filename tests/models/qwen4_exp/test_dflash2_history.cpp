@@ -55,6 +55,14 @@ int main() {
         other[2]  = 999;
         require(can_rewind(kept, other, 12, 20, 18, window), "a difference outside the window blocked a rewind");
 
+        // An exact cache hit on the prompt the drafter just followed (resume): it followed the prompt [0, 6) and a
+        // reply to position 20; the hit's history is the prompt and its first token, so it rewinds to the anchor (6).
+        std::vector<std::int32_t> hit = range(7);
+        require(can_rewind(kept, hit, 12, 20, 6, window) == false, "a hit before the rings' window rewound");
+        require(can_rewind(kept, hit, 0, 20, 6, window), "a hit on the followed prompt did not rewind");
+        hit[3] = 999;
+        require(!can_rewind(kept, hit, 0, 20, 6, window), "a hit on another prompt rewound");
+
         // ready: the rings hold the history up to the anchor (its last token).
         require(ready(kept, range(21), 12, 20, window), "the drafter was not ready at its own anchor");
         require(!ready(kept, range(22), 12, 20, window), "the drafter was ready one position behind");

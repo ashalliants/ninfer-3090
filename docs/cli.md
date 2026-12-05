@@ -338,8 +338,8 @@ For Qwen4-35B-A3B, `--spec dflash2 --draft-model DIR --draft-tokens 7` drafts wi
 (`RadixArk/Qwen4-35B-A3B-Dflash2`, which `download-model qwen4-35b-a3b` fetches) beside the MTP drafter: a round takes
 DFlash2's drafts while their joint probability stays at least `--draft-min-p` (0.5), and MTP's (at most 2) otherwise.
 It takes every MTP option, needs `--max-concurrency 1`, and the output is the same as MTP's. On a Tesla V100,
-against MTP2: +22% on code and thinking at temperature 0.6 (169.9 and 163.5 tok/s), +67% on greedy maths (260.5),
-+5.5% on the geometric mean of five prompts, and 2-6% slower on long prose and Chinese; see
+against MTP2: +17% on code and +22% on thinking at temperature 0.6 (163.2 and 163.1 tok/s), +64% on greedy maths
+(253.6), +4% on the geometric mean of five prompts, and 3-8% slower on long prose and Chinese; see
 [the Qwen4 notes](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
 `ninfer-serve --speed fast` (lossy, opt-in,
 server only) trades exactness for more speed on top of these defaults; see [serving.md](serving.md). Measured on a Tesla V100 (master

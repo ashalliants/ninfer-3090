@@ -100,6 +100,16 @@ void DFlash2Drafter::commit(std::span<const std::int32_t> history, std::int64_t 
     tokens_.insert(tokens_.end(), history.begin() + begin, history.begin() + begin + count);
 }
 
+void DFlash2Drafter::resume(std::span<const std::int32_t> history) {
+    const std::int64_t anchor = static_cast<std::int64_t>(history.size()) - 1;
+    const dflash2::Program::State& state = program_->state();
+    if (anchor < 1 || state.position == anchor) { return; }
+    if (dflash2_history::can_rewind(tokens_, history, state.first, state.position, anchor, window_)) {
+        program_->rewind(anchor);
+        tokens_.resize(static_cast<std::size_t>(anchor));
+    }
+}
+
 bool DFlash2Drafter::ready(std::span<const std::int32_t> history) const {
     const dflash2::Program::State& state = program_->state();
     return dflash2_history::ready(tokens_, history, state.first, state.position, window_);

@@ -2542,8 +2542,15 @@ public:
             // The drafter's cell of the round's position, from its exported residual.
             if (catch_up) { mtp_catch_up(static_cast<std::int32_t>(L().state_tokens) - 1, 1); }
             // DFlash2 the same: only a plain round ran a one-column forward whose taps are this position's. The first
-            // token after a prefill (committed with its chunks) or an exact cache hit (no forward at all) has none.
-            if (catch_up && dflash2_) { dflash2_->commit(L().history, static_cast<std::int32_t>(L().state_tokens) - 1, 1, 1); }
+            // token after a prefill (committed with its chunks) or an exact cache hit (no forward at all) has none; a
+            // hit on the prompt the drafter just followed rewinds onto it instead.
+            if (dflash2_) {
+                if (catch_up) {
+                    dflash2_->commit(L().history, static_cast<std::int32_t>(L().state_tokens) - 1, 1, 1);
+                } else {
+                    dflash2_->resume(L().history);
+                }
+            }
             L().phase = d.terminal ? Phase::Finishable : Phase::Decode;
             out.rows[0].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
             // The prompt's last capture group is offered once its first token is committed (the
