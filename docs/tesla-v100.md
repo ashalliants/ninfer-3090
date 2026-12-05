@@ -812,8 +812,9 @@ Every run produced master's text (md5 of each answer). Code is 2.4-3.5% faster, 
 router's thinking request varied between 102.3 and 106.3 tok/s across the four runs at the same
 acceptance. The Basalt list stays selectable by path (`NINFER_DRAFT_VOCAB=basalt
 scripts/download-model.sh qwen38-flash-next` fetches it, `--mtp-draft-vocab <model>.draft-vocab` reads
-it), and `--mtp-draft-vocab tokenizer` picks the new list on any card. The RTX 3090 keeps the full head
-(`auto` is `off` there); the list was not measured on it. The rule was chosen on this box from single
+it), and `--mtp-draft-vocab tokenizer` picks the new list on any card. On the RTX 3090 Flash-Next keeps the
+full head (`auto` is `off` there for it; the list was not measured on it), while Qwen4-35B-A3B takes the list
+on every card. The rule was chosen on this box from single
 runs of other lists (without the graft): the first 65,536 ids alone drop Chinese to 57 tok/s, CJK only
 up to 100,000 drops it to 73, the first 49,152 ids lose 3-4 tok/s on French and 2 on Chinese, and
 more CJK (up to 150,000, 118K ids) makes the list larger and code 1 tok/s slower.

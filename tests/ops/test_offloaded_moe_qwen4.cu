@@ -9,6 +9,7 @@
 // input, K-quant downs.
 //
 // --small: three formats and widths 1 and 9 (seconds).
+// --only NAME: just the formats whose name contains NAME (for example q4_k+q5_k), for a profiler run.
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -446,8 +447,10 @@ void test_refusals(std::mt19937& rng) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::string only;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--small") { g_small = true; }
+        if (std::string(argv[i]) == "--only" && i + 1 < argc) { only = argv[++i]; }
     }
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -459,7 +462,18 @@ int main(int argc, char** argv) {
     const std::vector<QType> formats =
         g_small ? std::vector<QType>{QType::GGML_REC_IQ2_S_Q2_0, QType::GGML_REC_IQ3_S_IQ4_NL, QType::GGML_REC_Q2_0_Q2_0}
                 : kFormats;
-    for (const QType format : formats) { test_format(format, rng); }
+    int tested = 0;
+    for (const QType format : formats) {
+        if (only.empty() || std::string(format_name(format)).find(only) != std::string::npos) {
+            test_format(format, rng);
+            ++tested;
+        }
+    }
+    if (tested == 0) {
+        // A typo or a stale --only name would otherwise test nothing and still print ok.
+        std::fprintf(stderr, "FAIL: --only %s matches none of the formats\n", only.c_str());
+        return 1;
+    }
     std::printf("offloaded_moe at [256, 2048, 512] top-8: ok\n");
     return 0;
 }

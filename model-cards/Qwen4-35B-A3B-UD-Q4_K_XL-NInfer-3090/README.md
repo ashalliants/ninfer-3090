@@ -91,17 +91,21 @@ One RTX 3090 (315 W power limit), WSL2 Ubuntu, one request at a time, 32,768-tok
 600 generated tokens, a short prompt. Speeds are the server's own `predicted_per_second`; each cell
 is the median of three runs (the first run of a prompt is the slowest while the expert cache fills). The
 GPU's throttle reasons, sampled at the end of a run, showed only the software power cap, not temperature.
+**Not yet validated as thermal-clean:** the throttle reasons were not sampled during the runs, so a brief
+thermal slowdown inside a run cannot be ruled out. A re-measurement with in-run sampling is pending.
 
 | Prompt | no MTP* | MTP, 2 drafts | MTP, 3 drafts | MTP, 4 drafts | MTP, 5 drafts | MTP, 7 drafts |
 |---|---:|---:|---:|---:|---:|---:|
-| code | | 197.0 | 180.5 | 171.4 | 161.0 | 142.5 |
-| story | | 177.9 | 165.2 | 153.3 | 143.4 | 127.0 |
-| thinking (a word problem) | | 210.9 | 202.2 | 189.9 | 178.3 | 158.3 |
-| Chinese | | 181.8 | 168.4 | 157.6 | 147.4 | 130.9 |
-| French | | 184.7 | 171.7 | 158.9 | 148.8 | 131.9 |
-| **mean of the five** | | **190.4** | 177.6 | 166.2 | 155.8 | 138.1 |
+| code | | 220.3 | 209.6 | 202.7 | | |
+| story | | 199.7 | 190.0 | 181.2 | | |
+| thinking (a word problem) | | 236.6 | 232.4 | 223.7 | | |
+| Chinese | | 203.0 | 193.0 | 184.1 | | |
+| French | | 194.5 | 185.0 | 176.4 | | |
+| **mean of the five** | | **210.8** | 202.0 | 193.6 | | |
 
-\* Without MTP the model was run once, for a 300-token story: **129 tok/s**, not a median and not the same
+The drafter scores a 90,068-token list derived from the tokenizer (`--mtp-draft-vocab`, the default for this model; it costs 144 MiB of VRAM), not the whole 248,077-row head; the target still verifies every draft. With the full head the same run gave 200.3 (2 drafts), 187.7 (3), 174.3 (4), 162.6 (5) and 143.8 (7). 5 and 7 drafts were not re-measured with the list (blank cells).
+
+\* Without MTP the model was run once, for a 300-token story: **129 tok/s** (measured before the in-place expert decode), not a median and not the same
 prompts, so it is not in the table. Two drafts is the best of the counts tried here, on every prompt; one draft
 was not tried.
 

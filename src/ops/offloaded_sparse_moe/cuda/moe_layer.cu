@@ -642,7 +642,7 @@ constexpr bool kGateUpInPlace =
 #if defined(NINFER_SM70)
     F == QType::GGML_Q8_0;
 #else
-    false;
+    F == QType::GGML_Q4_K || F == QType::GGML_Q5_K || F == QType::GGML_Q6_K;
 #endif
 
 // row_dots for rows of 16 sub-blocks (Qwen4-35B-A3B's down rows, 512 values), two rows at once: half-warp h
@@ -1011,10 +1011,12 @@ int coresident_grid() {
 // at the barrier for the whole slice before any computed (barrier stalls led the kernel's profile);
 // in place, each warp starts on its rows as they arrive, and a warp's small decode loads share L1
 // lines. The rows' bytes, and so the bits, are the same.
+template <QType D>
+constexpr bool kDownInPlaceFor =
 #if defined(NINFER_SM70)
-constexpr bool kDownInPlace = true;
+    true;
 #else
-constexpr bool kDownInPlace = false;
+    D == QType::GGML_Q4_K || D == QType::GGML_Q5_K || D == QType::GGML_Q6_K;
 #endif
 
 template <class Dm, int NC>
@@ -1033,7 +1035,7 @@ __global__ void __launch_bounds__(kThreads)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     constexpr int RD      = kDownRowsPerWarp;
     const int slice_bytes = kDownRows * static_cast<int>(g.down_row_bytes);
-    auto& sm = *reinterpret_cast<DownShared<Dm, NC>*>(smem_raw + (kDownInPlace ? 0 : slice_bytes));
+    auto& sm = *reinterpret_cast<DownShared<Dm, NC>*>(smem_raw + (kDownInPlaceFor<D> ? 0 : slice_bytes));
     const int job         = job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
     const int expert           = dispatch.jobs[job];
@@ -1041,8 +1043,8 @@ __global__ void __launch_bounds__(kThreads)
     const std::uint8_t* record = job_record(source, job_records, expert, job);
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
     const std::uint8_t* slice = record + g.down_offset + static_cast<std::size_t>(tile) * slice_bytes;
-    const std::uint8_t* stage = kDownInPlace ? slice : smem_raw;
-    if constexpr (!kDownInPlace) {
+    const std::uint8_t* stage = kDownInPlaceFor<D> ? slice : smem_raw;
+    if constexpr (!kDownInPlaceFor<D>) {
         stage_async(slice, smem_raw, slice_bytes / 2);
         stage_async(slice + slice_bytes / 2, smem_raw + slice_bytes / 2, slice_bytes / 2);
     }
@@ -1050,7 +1052,7 @@ __global__ void __launch_bounds__(kThreads)
     constexpr int kSubs = Dm::kIntermediate / canon::kA8Values;
     const auto table    = moe::device::ExpertFormat<D>::table();
     // Rows of 16 sub-blocks, decoded in place: each half-warp takes RD of the warp's 2 RD rows (row_dots_half16).
-    constexpr bool kHalfRows = kDownInPlace && kSubs == 16 && kDownRows == 2 * RD * kWarps;
+    constexpr bool kHalfRows = kDownInPlaceFor<D> && kSubs == 16 && kDownRows == 2 * RD * kWarps;
     for (int pass = 0; pass < count; pass += NC) {
         const int n = min(NC, count - pass);
         __syncthreads();
@@ -1087,14 +1089,14 @@ __global__ void __launch_bounds__(kThreads)
             continue;
         }
         for (int half = 0; half < 2; ++half) {
-            if constexpr (!kDownInPlace) {
+            if constexpr (!kDownInPlaceFor<D>) {
                 if (half == 0) {
                     stage_wait_but_one();
                 } else {
                     stage_wait();
                 }
             }
-            if (!kDownInPlace || half == 0) { __syncthreads(); } // the cast columns, and the staged half
+            if (!kDownInPlaceFor<D> || half == 0) { __syncthreads(); } // the cast columns, and the staged half
             for (int row0 = half * kDownRows / 2 + RD * warp; row0 < (half + 1) * kDownRows / 2; row0 += RD * kWarps) {
                 float v[RD][NC];
                 if (kSingleColumnJobPath && NC > 1 && n == 1) {
@@ -1152,7 +1154,7 @@ void launch_down(const MoeDispatch& dispatch, const MoeExpertSource& source, con
                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                  const float* h_rows, bf16* outputs, cudaStream_t stream) {
     const int down_smem =
-        (kDownInPlace ? 0 : kDownRows * static_cast<int>(g.down_row_bytes)) + static_cast<int>(sizeof(DownShared<Dm, NC>));
+        (kDownInPlaceFor<D> ? 0 : kDownRows * static_cast<int>(g.down_row_bytes)) + static_cast<int>(sizeof(DownShared<Dm, NC>));
     configure_cuda_device_once([] {
         const void* kernel = reinterpret_cast<const void*>(down_kernel<Dm, D, NC>);
         cudaError_t e      = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSmem);
