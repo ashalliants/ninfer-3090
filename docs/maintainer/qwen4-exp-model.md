@@ -133,7 +133,8 @@ has the files, hashes and measurements.
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
 The converter reads the GGUF straight from Hugging Face with HTTP range requests
-(`tools/convert/sources/remote.py`), so the 37 GB source never lands on disk:
+(`tools/convert/sources/remote.py`), so the 60 GB source (two shards of 38.2 and 21.8 GB) never
+lands on disk:
 
 ```bash
 python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu \
@@ -164,6 +165,15 @@ What the conversion and the engine handle for this checkpoint:
   covers selection over 262K blocks, a small context in a 1M envelope and attention at position
   1,000,000. KV pages grow into expert-cache frames only as a chat grows, so a short chat at 1M keeps
   79.3% of the experts cached (79.6% at 262K).
+- **Vision (images and video).** Unsloth's `mmproj-BF16.gguf` is the same Qwen3.5 tower as
+  Flash-Next's (27 blocks of width 1152, two temporal frames, a 2 x 2 merger, no deepstack) with the
+  merger projecting to 2048, so `--mmproj` converts it unchanged and the engine runs it through
+  Flash-Next's vision path (`--vision`; the encode borrows expert-cache frames). Run 2026-12-04 on
+  the V100: a test image, a test video (24 frames of a moving ball) and a chart image with text and
+  numbers were all described correctly. Text decode is unchanged by `--vision` (A B B A, within
+  noise) and it holds 10 MiB of VRAM between images; figures in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). `python -m tools.convert.add_mmproj BASE MMPROJ OUT` adds the
+  tower to an artifact already converted, copying every base object unchanged, so the 60 GB GGUF is
+  not streamed again; the vision artifact on the V100 router was made that way (39.5 GB).
 - **CPU miss service.** The service now covers [2048, 512] experts and Q8_0, with an AVX2 decoder.
   `--cpu-verify-misses` and `--prefill-cpu-share` are accepted for this model. When every expert of a
   call is cached, the planning kernel returns at once (4.4 us instead of 13.8).
@@ -248,7 +258,6 @@ figures are in the section above.
   - The `llama-quantize` recipes above are untested.
   - The 27B has no real checkpoint run.
   - No quality measurements (KLD, perplexity) exist for the 35B-A3B.
-  - The 35B-A3B has no vision (mmproj) support.
 
 ## Forward
 

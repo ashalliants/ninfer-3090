@@ -512,6 +512,45 @@ def test_vision_tower_is_stored_exactly(tmp_path):
         verify(out, gguf, vision=mmproj)
 
 
+
+def test_mmproj_added_to_a_converted_artifact(tmp_path):
+    """tools.convert.add_mmproj: the vision tower grafted onto a text-only artifact passes the same
+    exactness check as a --mmproj conversion, and every base object is copied unchanged."""
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import ArtifactError
+    from tools.convert.add_mmproj import add_mmproj
+
+    path = _record_gguf(tmp_path)
+    mmproj_path = fixture.write_mmproj(tmp_path / "mmproj.gguf")
+    base, out = tmp_path / "text.ninfer", tmp_path / "grafted.ninfer"
+    with GgufModel(path) as gguf:
+        model = qwen4_exp.build_model(gguf)
+        qwen4_exp.bind_ngram_volume(model, os.urandom(16))
+        recipe = Recipe(model)
+        qwen4_exp_gguf(model, recipe, {"base": gguf})
+        convert(model, recipe, base, device="cpu")
+    add_mmproj(base, mmproj_path, out, progress=lambda _: None)
+    with GgufModel(path) as gguf, GgufModel(mmproj_path) as mmproj:
+        summary = verify(out, gguf, vision=mmproj)
+    vision = 9 + 16 * fixture.VDEPTH
+    assert summary["vision_identical"] == vision - 4 * fixture.VDEPTH
+    with Artifact(base) as a, Artifact(out) as b:
+        assert b.directory.components["text"] == a.directory.components["text"]
+        assert b.directory.components["vision"]["target"] == "text"
+        for name, binding in a.directory.bindings.items():
+            assert b.directory.bindings[name] == binding
+        for obj in a.directory.objects:
+            assert b"".join(b.iter_object(obj.id)) == b"".join(a.iter_object(obj.id))
+        grafted = [
+            part["object"]
+            for name, binding in b.directory.bindings.items() if name.startswith("vision/")
+            for part in (binding.get("parts") or [binding])
+        ]
+        assert grafted and all(object_id.startswith("vision/") for object_id in grafted)
+    with pytest.raises(ArtifactError, match="already has a vision component"):
+        add_mmproj(out, mmproj_path, tmp_path / "twice.ninfer", progress=lambda _: None)
+
+
 @pytest.mark.parametrize(
     "kwargs, message",
     [

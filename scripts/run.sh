@@ -11,6 +11,9 @@
 #   qwen36-35b-a3b    tuned (default)
 #   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 #   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
+#   qwen4-35b-a3b     tuned (default)      <- Qwen4-35B-A3B from Unsloth's Q8_0 GGUF. Measured on a Tesla
+#                                             V100 32 GB only (serve it with run-v100.sh); not run on the
+#                                             RTX 3090
 #
 # `tuned` is the recommended profile: rk4v4 KV, speculation plus the draft head, the memory flags,
 # vision in overlay residency, and an 8 GiB pinned Host context budget for the cache. `int8` and
@@ -45,6 +48,16 @@
 # One copy serves both the plain and the -mtp artifact when the -mtp one was converted with
 # --ngram-reuse, as docs/weight-conversion.md shows; the server refuses a volume from another
 # conversion. NINFER_NGRAM_VOLUME is refused for any other model, rather than silently ignored.
+#
+# QWEN4-35B-A3B: the same engine path as Flash-Next (qwen4exp), with the flags the V100 router serves it
+# with (profiles/qwen4-35b-a3b-tuned.json plus the block below): one request at a time, a 1,048,576-token
+# context in INT8 KV, MTP with up to 2 drafts (NINFER_DRAFT_TOKENS), staged drafts and CPU-computed
+# verification misses, images (NINFER_VISION=off: text only), the reasoning-loop guard at conclude
+# (NINFER_REASONING_LOOP), a 4,096-token default thinking budget and sampling at temperature 1.0, top-p
+# 0.95, top-k 20 (NINFER_DEFAULT_THINKING_BUDGET, NINFER_TEMPERATURE, NINFER_TOP_P, NINFER_TOP_K). Its
+# n-gram volume is qwen4_35b_a3b_q8_0.ngram, passed with --ngram-volume from beside the model unless
+# NINFER_NGRAM_VOLUME names another copy. It pins about 32 GiB of experts in host RAM
+# (NINFER_ALLOW_UNLOCKED_HOST_MEMORY as for Flash-Next).
 #
 # Every measurement behind these defaults, the memory model, and the reasoning for each flag are
 # in docs/maintainer/launcher-profiles.md. What follows is what you need to run it.
@@ -161,7 +174,7 @@
 # NINFER_DEFAULT_GRAFT (--default-graft, NAME or NAME+NAME).
 # NINFER_LORA (NAME=PATH;NAME=PATH, each --lora) and NINFER_DEFAULT_LORA (--default-lora).
 # Not here: the repeatable --context-store-peer, router mode (--models-*), and
-# --allow-unlocked-host-memory (NINFER_ALLOW_UNLOCKED_HOST_MEMORY, Flash-Next only, above). The S3
+# --allow-unlocked-host-memory (NINFER_ALLOW_UNLOCKED_HOST_MEMORY, Flash-Next and Qwen4-35B-A3B, above). The S3
 # store reads its credentials from the environment (NINFER_S3_ACCESS_KEY_ID,
 # NINFER_S3_SECRET_ACCESS_KEY), never from a flag.
 #
@@ -177,6 +190,7 @@ usage() {
   printf '  qwen36-35b-a3b   tuned (default)\n'
   printf '  qwen38-flash-next tuned (default)      (preview)\n'
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
+  printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
 }
 
 model_key="${1:-}"
@@ -188,15 +202,17 @@ case "$model_key" in
   qwen36-35b-a3b)     artifact='qwen3_6_35b_a3b.ninfer'; title='Qwen3.6-35B-A3B' ;;
   qwen38-flash-next)  artifact='qwen4exp-iq2xs.ninfer';  title='Qwen3.8-Flash-Next (IQ2_XS)' ;;
   qwen38-flash-next-iq3) artifact='qwen4exp-ud-iq3xxs-mtp-vision.ninfer'; title='Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)' ;;
+  qwen4-35b-a3b)      artifact='qwen4_35b_a3b_q8_0_vision.ninfer'; title='Qwen4-35B-A3B (Q8_0)' ;;
   '') usage >&2; exit 2 ;;
   *) printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2 ;;
 esac
-# NINFER_NGRAM_VOLUME only means anything for Flash-Next's n-gram copy drafting: refuse rather than
-# silently ignore it elsewhere. Every other once-Flash-Next-only override (devices, stage layers,
+# NINFER_NGRAM_VOLUME only means anything for the qwen4exp models' n-gram volume (Flash-Next and
+# Qwen4-35B-A3B): refuse rather than silently ignore it elsewhere. Every other once-Flash-Next-only override (devices, stage layers,
 # expert state and headroom, the NVMe tier directory) is now a plain passthrough flag below, since
 # the server itself decides whether a flag applies to the model it loaded.
-if [[ -n "${NINFER_NGRAM_VOLUME:-}" && "$model_key" != 'qwen38-flash-next' && "$model_key" != 'qwen38-flash-next-iq3' ]]; then
-  printf 'NINFER_NGRAM_VOLUME is for the qwen38-flash-next models only; clear it to serve %s\n' "$model_key" >&2
+if [[ -n "${NINFER_NGRAM_VOLUME:-}" && "$model_key" != 'qwen38-flash-next' && "$model_key" != 'qwen38-flash-next-iq3' &&
+      "$model_key" != 'qwen4-35b-a3b' ]]; then
+  printf 'NINFER_NGRAM_VOLUME is for the qwen38-flash-next models and qwen4-35b-a3b only; clear it to serve %s\n' "$model_key" >&2
   exit 2
 fi
 
@@ -634,6 +650,113 @@ case "$model_key/$profile" in
     # Not the shared tuned profile: no vision/host-cache/sampling-guard block below, no host-pin
     # retry at the bottom. Renamed so both skip it cleanly, same trick as run.bat's PROFILE rename.
     profile='flash-next' ;;
+
+  qwen4-35b-a3b/tuned)
+    # The V100 router's flags for this model (measured there, ~119 tok/s geomean at 200 W; never run on
+    # an RTX 3090): the file holds INT8 KV, the prefill chunk, the request queue and the expert-path
+    # switches (no --hc-int8, --hc-fused-read or --moe-gate-up-registers: those are Flash-Next's). Like
+    # Flash-Next it skips the tuned block below: no overlay vision, no sampling guard, no context fit,
+    # no host retry.
+    use_profile qwen4-35b-a3b-tuned
+    CONTEXT="${NINFER_CONTEXT:-1048576}"
+    case "${NINFER_CONCURRENCY:-1}" in
+      1) ;;
+      *) printf 'NINFER_CONCURRENCY must be 1 for Qwen4-35B-A3B (one request at a time is what was measured), got %s\n' \
+           "$NINFER_CONCURRENCY" >&2; exit 2 ;;
+    esac
+    SPEC="${NINFER_SPEC:-mtp}"
+    DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-2}"
+    spec_args=()
+    case "$SPEC" in
+      # Every MTP-only option rides with --spec mtp, since the server refuses them without it. Staged
+      # drafts and CPU-computed verification misses are on unless NINFER_MTP_STAGED_DRAFTS=off or
+      # NINFER_CPU_VERIFY_MISSES=off.
+      mtp)
+        spec_args=(--spec mtp --draft-tokens "$DRAFT_TOKENS" --mtp-joint-acceptance --gdn-async-commit)
+        case "${NINFER_MTP_STAGED_DRAFTS:-on}" in
+          on) spec_args+=(--mtp-staged-drafts) ;;
+          off) ;;
+          *) printf 'NINFER_MTP_STAGED_DRAFTS must be on or off, got %s\n' "$NINFER_MTP_STAGED_DRAFTS" >&2; exit 2 ;;
+        esac
+        case "${NINFER_CPU_VERIFY_MISSES:-on}" in
+          on) spec_args+=(--cpu-verify-misses) ;;
+          off) ;;
+          *) printf 'NINFER_CPU_VERIFY_MISSES must be on or off, got %s\n' "$NINFER_CPU_VERIFY_MISSES" >&2; exit 2 ;;
+        esac
+        spec_label="MTP, up to $DRAFT_TOKENS drafts" ;;
+      none) spec_label='no speculation' ;;
+      *) printf 'NINFER_SPEC must be mtp or none for Qwen4-35B-A3B, got %s\n' "$SPEC" >&2; exit 2 ;;
+    esac
+    # Handled above, so the passthrough loop below does not pass the switch a second time.
+    unset NINFER_MTP_STAGED_DRAFTS
+    q4_vision_args=(--vision)
+    q4_input='text and images'
+    case "${NINFER_VISION:-on}" in
+      on) ;;
+      off) q4_vision_args=(); q4_input='text only' ;;
+      *) printf 'NINFER_VISION must be on or off, got %s\n' "$NINFER_VISION" >&2; exit 2 ;;
+    esac
+    # Prefix reuse from the pinned Host tier, as for Flash-Next (NINFER_PREFIX_CACHE=off turns it off,
+    # NINFER_HOST_CONTEXT_MIB sizes it); NINFER_CONTEXT_STORE keeps it across restarts.
+    q4_cache_args=()
+    q4_cache_label='prefix cache'
+    case "${NINFER_PREFIX_CACHE:-on}" in
+      on)
+        [[ -z "${NINFER_HOST_CONTEXT_MIB:-}" ]] || q4_cache_args+=(--host-context-mib "$NINFER_HOST_CONTEXT_MIB")
+        if [[ -n "${NINFER_CONTEXT_STORE:-}" ]]; then
+          q4_cache_args+=(--context-store "$NINFER_CONTEXT_STORE")
+          [[ -z "${NINFER_CONTEXT_STORE_MAX_GIB:-}" ]] || q4_cache_args+=(--context-store-max-gib "$NINFER_CONTEXT_STORE_MAX_GIB")
+        fi ;;
+      off) q4_cache_args=(--host-context-mib 0); q4_cache_label='no prefix cache' ;;
+      *) printf 'NINFER_PREFIX_CACHE must be on or off, got %s\n' "$NINFER_PREFIX_CACHE" >&2; exit 2 ;;
+    esac
+    # About 32 GiB of experts are pinned in host RAM; see the Flash-Next note on the memory-lock limit.
+    case "${NINFER_ALLOW_UNLOCKED_HOST_MEMORY:-off}" in
+      on) q4_memlock_args=(--allow-unlocked-host-memory) ;;
+      off) q4_memlock_args=() ;;
+      *) printf 'NINFER_ALLOW_UNLOCKED_HOST_MEMORY must be on or off, got %s\n' \
+           "$NINFER_ALLOW_UNLOCKED_HOST_MEMORY" >&2; exit 2 ;;
+    esac
+    # The volume is qwen4_35b_a3b_q8_0.ngram, not <model>.ngram, so it is always named: the copy
+    # NINFER_NGRAM_VOLUME points at (a faster drive), else the one beside the model. A missing volume
+    # is refused here with the download to run, rather than by the server after a long load.
+    model_folder="$(dirname -- "$MODEL")"
+    q4_volume="${NINFER_NGRAM_VOLUME:-$model_folder/qwen4_35b_a3b_q8_0.ngram}"
+    if [[ -d "$q4_volume" ]]; then
+      printf 'NINFER_NGRAM_VOLUME must name the .ngram file itself, not a folder: %s\n' "$q4_volume" >&2
+      exit 2
+    fi
+    # (A missing model is reported below instead, with its own download line.)
+    if [[ ! -f "$q4_volume" && -f "$MODEL" ]]; then
+      printf 'Missing n-gram volume: %s\n' "$q4_volume" >&2
+      printf 'Download it with the model (./download-model.sh qwen4-35b-a3b), or point NINFER_NGRAM_VOLUME at your copy.\n' >&2
+      exit 2
+    fi
+    ngram_note="N-gram volume: $q4_volume"
+    [[ -z "${NINFER_NGRAM_VOLUME:-}" ]] || ngram_note="$ngram_note  (NINFER_NGRAM_VOLUME)"
+    # The serving defaults the router measured with; each NINFER_ variable overrides its value.
+    NINFER_REASONING_LOOP="${NINFER_REASONING_LOOP:-conclude}"
+    NINFER_DEFAULT_THINKING_BUDGET="${NINFER_DEFAULT_THINKING_BUDGET:-4096}"
+    NINFER_TEMPERATURE="${NINFER_TEMPERATURE:-1.0}"
+    NINFER_TOP_P="${NINFER_TOP_P:-0.95}"
+    NINFER_TOP_K="${NINFER_TOP_K:-20}"
+    reasoning_loop_guard
+    fn_sampling=()
+    [[ -z "${NINFER_MIN_P:-}" || "$NINFER_MIN_P" == 'default' ]] || fn_sampling+=(--min-p "$NINFER_MIN_P")
+    [[ -z "${NINFER_PRESENCE_PENALTY:-}" || "$NINFER_PRESENCE_PENALTY" == 'default' ]] ||
+      fn_sampling+=(--presence-penalty "$NINFER_PRESENCE_PENALTY")
+    (( ${#fn_sampling[@]} == 0 )) || profile_args+=("${fn_sampling[@]}")
+    fn_sampling_note="Sampling: temperature $NINFER_TEMPERATURE, top-p $NINFER_TOP_P, top-k $NINFER_TOP_K${fn_sampling[*]:+, ${fn_sampling[*]}}  (NINFER_TEMPERATURE, NINFER_TOP_P, NINFER_TOP_K)"
+    profile_args=(
+      --max-concurrency 1 --max-context "$CONTEXT" --kv-capacity "$CONTEXT"
+      ${spec_args[@]+"${spec_args[@]}"} ${q4_vision_args[@]+"${q4_vision_args[@]}"}
+      ${q4_cache_args[@]+"${q4_cache_args[@]}"} ${q4_memlock_args[@]+"${q4_memlock_args[@]}"}
+      --ngram-volume "$q4_volume"
+      ${profile_args[@]+"${profile_args[@]}"}
+    )
+    label="one request  |  context $CONTEXT  |  INT8 KV  |  $q4_input, $spec_label  |  $q4_cache_label"
+    prefill_note='Loads in a few minutes: about 32 GiB of experts are pinned in host RAM. Measured on a Tesla V100 32 GB only (run-v100.sh); not run on an RTX 3090'
+    profile='qwen4' ;;
 
   qwen38-27b/int8)
     # Every flag is in the file: one lane at 64K of INT8 KV, MTP3 and the draft head.

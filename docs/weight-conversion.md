@@ -438,6 +438,18 @@ python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cp
   --out out/qwen4_35b_a3b_q8_0.ninfer --ngram-out out/qwen4_35b_a3b_q8_0.ngram
 ```
 
+For images and video add `--mmproj` with Unsloth's vision tower from the same repository
+(`mmproj-BF16.gguf`, 0.9 GB; download it first, since the converter reads it in many small
+pieces). The tower is Flash-Next's, with its merger projecting to the 35B's width of 2048, and the
+artifact grows to 39.5 GB. To give an artifact you already converted a vision tower without
+streaming the 60 GB GGUF again, `tools.convert.add_mmproj` writes a new artifact with every object
+of the old one copied unchanged plus the tower; the n-gram volume still applies:
+
+```bash
+python -m tools.convert.add_mmproj out/qwen4_35b_a3b_q8_0.ninfer mmproj-BF16.gguf \
+  out/qwen4_35b_a3b_q8_0_vision.ninfer
+```
+
 The same recipe takes the other Qwen4 models of this architecture: a dense one (the 27B, whose GGUF
 has `feed_forward_length` and `ffn_{gate,up,down}` tensors instead of experts) and models with no PLE
 layer (no `ple.*` metadata; the converter then writes no n-gram volume and refuses `--ngram-*`).
@@ -487,7 +499,7 @@ python -m tools.convert \
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (llama.cpp's `qwen3vl_merger` export, GGUF architecture
 `clip`). The tower is Qwen3.5's vision encoder (27 blocks of width 1152, a 2 x 2 merger to the text
 width 2560, no deepstack), so the component takes Qwen3.5's vision config and parameter names and
-it is laid out to bind through the same Vision contract (the artifact is conversion-only here; see below). The converter undoes llama.cpp's split of
+it is laid out to bind through the same Vision contract. The converter undoes llama.cpp's split of
 the temporal patch convolution (`v.patch_embd.weight` and `.weight.1` stack back into
 `[1152, 3, 2, 16, 16]`), splits `attn_qkv` into its query, key and value rows, and maps `v.post_ln`
 to the merger's LayerNorm and `mm.0` / `mm.2` to its two projections. Every value is stored as BF16
@@ -497,8 +509,7 @@ refuses any value that would round. The mmproj carries no resize bounds, so the 
 (`preprocessor_config.json`, `video_preprocessor_config.json`) are the Qwen3.5-family processor
 settings, copied from the Qwen3.6 checkpoints' files (the Qwen3.8 checkpoint's own were not available
 to compare, so the bounds are assumed to carry over); the converter refuses an mmproj whose patch size, frames, merge size or 0.5/0.5
-normalization differ from them. The tower adds 0.86 GB. This is an artifact-only change: the runtime does not load the vision
-component yet, and `--vision` support arrives in the stacked changes (#271, #272).
+normalization differ from them. The tower adds 0.86 GB; the server runs it with `--vision`.
 
 ```bash
 python -m tools.convert \
