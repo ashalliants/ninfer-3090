@@ -41,8 +41,9 @@ and video. The RTX 3090 has not been run with it.
 
 ## Why this build
 
-- **Fast on a V100.** At 200 W, one stream with MTP: **139.4 tok/s** on code, 109.8 on a story, 103.7
-  in Chinese and 111.8 in French; 135.6 while thinking.
+- **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **163.2 tok/s** on
+  code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
+  Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story.
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
   tokens. Prefill runs at 1,140 tok/s at 251K and 842 tok/s at 840K.
 - **Images and video at no cost to text.** The vision tower stays in host RAM and borrows a few hundred
@@ -114,12 +115,19 @@ Linux ([V100 guide](https://github.com/ashalliants/ninfer-3090/blob/master/docs/
 ```bash
 git clone https://github.com/ashalliants/ninfer-3090 && cd ninfer-3090
 BUILD_DIR=$HOME/build-v100 scripts/v100_build.sh ninfer ninfer-serve
-scripts/download-model.sh qwen4-35b-a3b     # the three files above, pinned and checksummed
-scripts/run-v100.sh qwen4-35b-a3b           # serves on port 8080 with MTP2, 1M context and vision
+scripts/download-model.sh qwen4-35b-a3b     # the three files above and the DFlash2 drafter, pinned and checksummed
+scripts/run-v100.sh qwen4-35b-a3b           # serves on port 8080 with DFlash2 + MTP, 1M context and vision
 ```
 
-The launcher passes `--spec mtp --draft-tokens 2 --cpu-verify-misses --vision --max-context 1048576
---kv-dtype int8` and the n-gram volume, with the rest of the measured settings. About 80% of the
+The download also fetches RadixArk's DFlash2 drafter
+([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 754 MiB, pinned
+at `cb9d9b21`) from its own repository into `qwen4-35b-a3b-dflash2/` beside the model
+(`NINFER_DFLASH2=off` skips it). With it there, the launcher passes `--spec dflash2 --draft-model
+<that folder> --draft-tokens 7 --cpu-verify-misses --vision --max-context 1048576 --kv-dtype int8` and
+the n-gram volume, with the rest of the measured settings; without it, `--spec mtp --draft-tokens 2`
+(`NINFER_SPEC=mtp` chooses MTP alone either way). DFlash2 drafts beside MTP: a round takes its drafts
+while their joint probability stays at least 0.5, and MTP's otherwise, so the output is the same as
+MTP's. About 80% of the
 routed experts stay cached in VRAM; the rest live in 31.9 GiB of pinned host RAM, and during MTP
 verification the CPU computes the ones that miss the cache instead of copying them over PCIe
 (`--cpu-verify-misses`).
@@ -128,15 +136,21 @@ verification the CPU computes the ones that miss the cache instead of copying th
 calls, reasoning and thinking budgets (the template's rungs are off, low, high and xhigh), stop
 strings, and images and video as `image_url` and `video_url` parts. One request runs at a time.
 
-## Performance (one Tesla V100-PCIE-32GB, 2026-12-04)
+## Performance (one Tesla V100-PCIE-32GB, 2026-12-05)
 
 200 W, PCIe x4, no thermal throttling. Decode is the mean of warm runs of 512 tokens at temperature
 0.6 through `ninfer-serve`:
 
 | | story | code | Chinese | French | thinking |
 |---|---:|---:|---:|---:|---:|
-| MTP2 (the launcher's default) | 109.8 | **139.4** | 103.7 | 111.8 | 133.5 |
-| MTP3 | 108.9 | 138.5 | 102.2 | 110.6 | **135.6** |
+| **DFlash2 + MTP** (the launcher's default with the drafter) | 105.2 | **163.2** | 95.8 | 108.5 | **163.1** |
+| MTP2 (same session, A B B A) | **110.0** | 139.7 | **103.9** | **112.0** | 133.8 |
+| MTP3 (earlier session) | 108.9 | 138.5 | 102.2 | 110.6 | 135.6 |
+
+- **Greedy** (DFlash2 against MTP2, byte-identical answers): code 187.2 against 148.9 tok/s, maths 253.6
+  against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0.
+- **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
+  117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
 - **Prefill**, long prompts: 1,140 tok/s at 251K tokens, 842 tok/s at 840K.
 - **Vision**: a 320 x 240 image (80 tokens) encodes in 279 ms and a 1280 x 640 one (800 tokens) in
@@ -155,7 +169,9 @@ with text and numbers were all described correctly on the V100.
 
 Apache 2.0, as the base model. Model by the [Qwen team](https://huggingface.co/Qwen); GGUF conversion
 and the vision tower's mmproj by [Unsloth](https://huggingface.co/unsloth); this `.ninfer` conversion
-and the V100 engine by the [NInfer-3090](https://github.com/ashalliants/ninfer-3090) project.
+and the V100 engine by the [NInfer-3090](https://github.com/ashalliants/ninfer-3090) project. The DFlash2
+drafter is [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), fetched from their
+repository and not redistributed here.
 
 ---
 

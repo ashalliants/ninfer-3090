@@ -1078,6 +1078,17 @@ int main() {
                               serve_rejects({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "4", "--draft-min-p", "0.3"},
                                             "--draft-min-p"),
                           "Qwen's --spec dflash2 lost its own validation");
+        // Qwen4-35B-A3B's DFlash2 drafts beside MTP, so the MTP verification options ride with --draft-model too
+        // (Inkling-2 refuses them itself, as Flash-Next options); without one they still need --spec mtp.
+        const ninfer::EngineOptions q4 = make_engine_options(
+            parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-model", "/drafter", "--draft-tokens", "7", "--mtp-joint-acceptance",
+                   "--mtp-staged-drafts", "--gdn-async-commit", "--cpu-verify-misses", "--ngram-prefetch"}));
+        failures += check(q4.flash_next.mtp_joint_acceptance && q4.flash_next.mtp_staged_drafts && q4.flash_next.gdn_async_commit &&
+                              q4.flash_next.cpu_verify_misses && q4.flash_next.ngram_prefetch && q4.speculative.draft_tokens == 7,
+                          "--spec dflash2 --draft-model refused or dropped MTP's verification options");
+        failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "4", "--mtp-joint-acceptance"},
+                                        "--spec mtp"),
+                          "Qwen's --spec dflash2 without --draft-model accepted --mtp-joint-acceptance");
     }
     failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens", "0"}, "[1,7]"),
                       "--spec dspark accepted an explicit 0 drafts");

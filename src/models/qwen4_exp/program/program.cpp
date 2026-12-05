@@ -27,6 +27,7 @@
 // that does not fit fails the request instead of waiting for another lane.
 
 #include "models/qwen4_exp/program/program.h"
+#include "models/qwen4_exp/program/dflash2_drafter.h"
 
 #include "artifact/reader.h"
 
@@ -103,6 +104,13 @@
 #include <system_error>
 
 namespace ninfer::models::qwen4_exp {
+
+// --spec dflash2: the most drafts an MTP round takes beside DFlash2, and the most rounds DFlash2 rests after one
+// whose drafts it kept none of (program.cpp, try_speculate). Measured on a V100 (2026-12-04): rests capped at 4,
+// 8, 16 or 32 rounds served the same; resting after rounds that verified fewer than 1, 2 or 3 drafts lost more on
+// code and chat (-2 to -11%) than it won on prose (+2 to +6%).
+constexpr std::int32_t kDFlash2MtpDrafts = 2;
+constexpr std::int32_t kDFlash2MaxRest   = 8;
 namespace detail {
 
 using Clock = std::chrono::steady_clock;
@@ -731,6 +739,13 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
         throw std::invalid_argument(M + ": --mtp-joint-acceptance chooses how many drafts each round "
                                     "verifies and --mtp-fixed always verifies --draft-tokens: use one of them");
     }
+    if (o.dflash2) {
+        if (o.mtp_draft_tokens == 0 || o.max_concurrency != 1) {
+            throw std::invalid_argument(M + ": the DFlash2 drafter (--spec dflash2) needs MTP drafts and one lane (--max-concurrency 1)");
+        }
+        DFlash2Drafter::check(o.dflash2->config(), c);
+        if (!(o.dflash2_min_p >= 0.0F && o.dflash2_min_p <= 1.0F)) { throw std::invalid_argument(M + ": --draft-min-p must be in [0, 1]"); }
+    }
     if (o.cpu_verify_misses && o.mtp_draft_tokens == 0) {
         throw std::invalid_argument(M + ": --cpu-verify-misses computes MTP verification rounds' misses "
                                     "on the CPU and needs --spec mtp: add --spec mtp or remove --cpu-verify-misses");
@@ -898,6 +913,7 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     b.cpu_misses              = plan_cpu_misses(o).device;
     b.hc_int8_bytes           = plan_hc_int8(o, c);
     b.mtp_draft_head          = plan_mtp_draft_head(o);
+    b.dflash2                 = o.dflash2 ? DFlash2Drafter::device_bytes(o.dflash2->config(), c, static_cast<std::int32_t>(public_tokens)) : 0;
     b.steering                = plan_steering(o, c);
     b.lora                    = plan_lora(o, c, std::max(widest, d.wide_chunk));
     b.ngram_flag_wait         = plan_ngram_flag_wait(o).device;
@@ -979,6 +995,8 @@ public:
         std::uint64_t mtp_policy_rounds = 0;
         // Per draft position: rounds that drafted it, and rounds that accepted it.
         std::array<std::uint64_t, 8> mtp_offered{}, mtp_taken{};
+        std::uint64_t dflash2_rounds = 0; // verification rounds whose drafts were DFlash2's (--spec dflash2)
+        std::int32_t dflash2_backoff = 0, dflash2_rest = 0; // rounds DFlash2 rests after one that kept no draft
         // --mtp-joint-acceptance: the request's threshold, and the probabilities of the drafts the
         // pending verification offers (joint_offered of them; observed at its commit).
         JointAcceptanceThreshold joint_threshold;
@@ -1185,6 +1203,12 @@ public:
         allocated += plan_.bytes.residency;
         // Partial RAM residency: the CPU miss service reads the residency's host slot tables.
         if (options_.partial_ram_residency && plan_.bytes.cpu_misses != 0) { start_cpu_misses(); }
+        // --spec dflash2: the drafter is built after the forward (it writes taps through it), so its VRAM is held
+        // here, before the expert cache takes what is left, and handed back just before the drafter allocates it.
+        if (plan_.bytes.dflash2 != 0) {
+            dflash2_reserve_ = DeviceBuffer(plan_.bytes.dflash2);
+            allocated += plan_.bytes.dflash2;
+        }
         if (allocated != plan_.bytes.fixed_bytes()) {
             throw std::logic_error("Qwen3.8-Flash-Next: the Program's device allocations differ from its plan");
         }
@@ -1391,6 +1415,11 @@ public:
         forward_ = std::make_unique<execution::Forward>(
             parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts), std::move(drafter),
             forward_options());
+        // --spec dflash2: the drafter, and the taps every forward call writes for it from here on.
+        if (options_.dflash2) {
+            dflash2_reserve_ = DeviceBuffer();
+            dflash2_ = std::make_unique<DFlash2Drafter>(*options_.dflash2, c_, plan_.token_domain, *forward_, device_.stream);
+        }
         if (options_.shared_expert_stream) {
             // The plan was made before the weights were read: refuse weights whose shared expert
             // Linears need more scratch than the static workspace or a wide call's lent arena hold.
@@ -2238,6 +2267,7 @@ public:
             out.processed_prompt_tokens = static_cast<std::uint32_t>(width);
             out.complete                = last;
             run_call(begin, width, wide);
+            if (dflash2_) { dflash2_->commit(L().history, begin, width, width); }
             if (!last) {
                 // The next call's n-gram rows, read from the volume while the device runs this one.
                 const std::int32_t next = begin + width;
@@ -2423,6 +2453,7 @@ public:
             while (begin < end) {
                 const std::int32_t width = std::min(plan_.chunk, end - begin);
                 run_call(begin, width, false);
+                if (dflash2_) { dflash2_->commit(L().history, begin, width, width); }
                 cache_route_download(device_.stream, width);
                 device_.synchronize();
                 cache_after_round(device_.stream, width, kDecodePromotionsPerLayer);
@@ -2510,6 +2541,16 @@ public:
             L().history.push_back(pending_token_);
             // The drafter's cell of the round's position, from its exported residual.
             if (catch_up) { mtp_catch_up(static_cast<std::int32_t>(L().state_tokens) - 1, 1); }
+            // DFlash2 the same: only a plain round ran a one-column forward whose taps are this position's. The first
+            // token after a prefill (committed with its chunks) or an exact cache hit (no forward at all) has none; a
+            // hit on the prompt the drafter just followed rewinds onto it instead.
+            if (dflash2_) {
+                if (catch_up) {
+                    dflash2_->commit(L().history, static_cast<std::int32_t>(L().state_tokens) - 1, 1, 1);
+                } else {
+                    dflash2_->resume(L().history);
+                }
+            }
             L().phase = d.terminal ? Phase::Finishable : Phase::Decode;
             out.rows[0].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
             // The prompt's last capture group is offered once its first token is committed (the
@@ -5181,10 +5222,37 @@ private:
                                                          static_cast<std::int64_t>(L().extent) - L().state_tokens - 1);
         const std::int32_t limit = static_cast<std::int32_t>(std::clamp<std::int64_t>(room, 0, plan_.drafts));
         if (limit <= 0) { return std::nullopt; }
+        const bool constrained = masks != nullptr && masks->constrained(0);
+        // --spec dflash2: its drafts while the selector is confident in them; none kept falls back to MTP.
+        // --spec dflash2: its drafts while their joint probability (the selector's, multiplied along the block) stays
+        // at least --draft-min-p; a round that keeps none drafts with MTP. Its draft costs about 2.4 ms on a V100,
+        // so after one that kept none it rests for 1, 2, 4 .. kDFlash2MaxRest rounds (MTP drafting), until one keeps
+        // drafts again.
+        if (dflash2_ && !constrained && L().dflash2_rest > 0) {
+            --L().dflash2_rest;
+        } else if (dflash2_ && !constrained && dflash2_->ready(L().history)) {
+            const std::int32_t n = std::min(limit, dflash2_->max_drafts());
+            dflash2_drafts_      = dflash2_->draft(L().history, n, &dflash2_probs_);
+            std::size_t kept     = 0;
+            float joint          = 1.0F;
+            while (kept < dflash2_drafts_.size() && (joint *= dflash2_probs_[kept]) >= options_.dflash2_min_p) { ++kept; }
+            if (kept > 0) {
+                L().dflash2_backoff = 0;
+                ++L().dflash2_rounds;
+                L().joint_offered = 0; // the MTP threshold learns from MTP rounds only
+                mtp_write_pending();   // the MTP drafter's cells stay current for its own rounds (catch-up at commit)
+                return verify(row, std::span<const TokenId>(dflash2_drafts_.data(), kept), start, nullptr);
+            }
+            L().dflash2_backoff = std::min(kDFlash2MaxRest, std::max(1, 2 * L().dflash2_backoff));
+            L().dflash2_rest    = L().dflash2_backoff;
+        }
+        // --spec dflash2 sizes the verification for DFlash2's 7 drafts; MTP's own rounds keep the 2 they are
+        // fastest at (MTP2 against MTP7 on a V100: code 152 against 150 tok/s, story 119 against 118).
+        const std::int32_t mtp_limit = dflash2_ ? std::min(limit, kDFlash2MtpDrafts) : limit;
         // --mtp-joint-acceptance (phase A): draft the ceiling, then verify the prefix the joint rule
         // keeps under the request's threshold (at least the first draft). A constrained row's masks
         // are filled for the verified drafts only.
-        std::int32_t steps = options_.mtp_joint_acceptance ? limit : choose_draft_length(limit);
+        std::int32_t steps = options_.mtp_joint_acceptance ? mtp_limit : choose_draft_length(mtp_limit);
         if (steps == 0) { return std::nullopt; }
         auto drafts = options_.mtp_staged_drafts && options_.mtp_joint_acceptance
                           ? mtp_draft_staged(steps, L().joint_threshold.current())
@@ -5507,6 +5575,7 @@ private:
         stage_rope(L().rope, static_cast<std::uint32_t>(S), k, std::span<std::int32_t>(rope, 3ULL * k), k, 0);
         upload_pinned(base + plan_.io.rope, rope, 12ULL * k, s);
         mtp_catch_up(S, k);
+        if (dflash2_) { dflash2_->commit(L().history, S, W, k); }
         L().phase = d.terminal ? Phase::Finishable : Phase::Decode;
         out.rows[0].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
         out.rows[0].timings     = timings();
@@ -6489,9 +6558,9 @@ private:
                 }
                 char line[400];
                 std::snprintf(line, sizeof(line),
-                              "mtp: %llu verification rounds, %llu plain; %llu drafted, %llu accepted (%.1f%%); "
-                              "%.2f tokens per verification round; draft position 1.. offered:accepted [%s]",
-                              static_cast<unsigned long long>(sp.rounds),
+                              "mtp: %llu verification rounds (%llu DFlash2), %llu plain; %llu drafted, %llu accepted "
+                              "(%.1f%%); %.2f tokens per verification round; draft position 1.. offered:accepted [%s]",
+                              static_cast<unsigned long long>(sp.rounds), static_cast<unsigned long long>(L().dflash2_rounds),
                               static_cast<unsigned long long>(sp.fallback_steps),
                               static_cast<unsigned long long>(sp.drafted_tokens),
                               static_cast<unsigned long long>(sp.accepted_tokens),
@@ -6665,6 +6734,10 @@ private:
     // --hc-int8: the mixers' int8 copies (declared before the forward, which reads them).
     std::unique_ptr<execution::HcInt8Copies> hc_int8_;
     std::unique_ptr<execution::Forward> forward_;
+    DeviceBuffer dflash2_reserve_;            // the drafter's VRAM, held from the plan's check until it is built
+    std::unique_ptr<DFlash2Drafter> dflash2_; // --spec dflash2; after forward_, which it writes taps through
+    std::vector<TokenId> dflash2_drafts_;     // the round's DFlash2 drafts (verify reads them as a span)
+    std::vector<float> dflash2_probs_;
     // Wide prefill: the frames lent for the prompt (workspace, stream tables, ring), the arena over
     // their workspace part, and the stream.
     std::unique_ptr<execution::ExpertStream> stream_;

@@ -210,6 +210,99 @@ Measured, no gain:
 
 The RTX 3090 has not run this model (NOT RUN).
 
+### DFlash2 drafter (Qwen4-35B-A3B)
+
+`--spec dflash2 --draft-model DIR --draft-tokens 7` drafts with RadixArk's DFlash2 release
+([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), pinned at
+`cb9d9b21`, 754 MiB; `download-model.sh qwen4-35b-a3b` fetches it into `qwen4-35b-a3b-dflash2/`
+beside the model) **beside** MTP, not instead of it. The code is
+`src/models/qwen4_exp/program/dflash2_drafter.{h,cpp}` on top of the shared `dflash2::Program`
+(`src/models/dflash2/`, moved there from Inkling-2's tree; Inkling-2 keeps a thin adapter).
+
+The release: 5 causal GQA layers (hidden 2048, 16/2 heads of 128), a 2,048-token sliding window,
+blocks of 8 (the anchor and 7 mask tokens), a rank-256 selector without a softcap, taps
+`target_layer_ids [19, 23, 27, 31, 35]`. It borrows the target's token embedding (no norm) and output
+head, both Q8_0 here.
+
+**The taps.** With four hyper-connection streams, "the output of layer L" is not one vector. The
+drafter reads layer L + 1's **mixed attention input** (`xa`, the `attn_hc` mix of the streams that
+layer L wrote). Found offline against the release with a PyTorch reference on 7 greedy replies
+(2026-12-04, code at stride 8, tokens a round with 7 drafts): that tap 5.30; the summed streams 3.43;
+the summed streams of the layer before 3.05; the MoE block's input 2.76; layer L's own mixed input
+2.64; any one stream 1.54-2.28; the MoE block's output 1.11. With it, at stride 3: code 5.1, maths
+6.3, reasoning code 6.0, chat 1.8-3.5, story 1.9 tokens a round. The forward copies those five
+columns (FP32, the last 2,048 of a call) into tap buffers (`execution::DrafterTaps`) in `layer()`,
+`layer_rows()` and `layer_rows_verify()`.
+
+**Rounds.** The drafter follows the lane: it commits every position each forward call settles (a
+prefill chunk, a forced call, a plain round, a verification's accepted prefix) with its token. A call
+that continues another history (a restored prefix) rewinds onto what the window shares, or restarts
+with an empty context there. A round drafts with DFlash2 when the drafter holds the history up to the
+anchor and the row is not grammar-constrained, keeping the drafts while their **joint** probability
+(the selector's, multiplied along the block) stays at least `--draft-min-p` (default 0.5). Otherwise,
+MTP drafts the round as before, at most 2 drafts. A DFlash2 draft costs about 2.4 ms on the V100, so
+after a round that kept no draft, DFlash2 rests for 1, 2, 4, then 8 rounds. The MTP cells stay current
+through DFlash2 rounds, so the two drafters alternate freely. Verification is MTP's (the same
+graphs, `--mtp-joint-acceptance`, `--cpu-verify-misses`, `--gdn-async-commit`), so the output is the
+same as MTP's: greedy answers are byte-identical to MTP2's on every prompt measured.
+
+VRAM: the drafter (Q8_0 matrices, BF16 selector codebooks, rings, workspace) and its taps take
+about 0.8 GB, planned as `ProgramDevicePlan::bytes.dflash2` and held from the plan's check until the
+drafter is built, so the expert cache gives up 239 of its 8,175 frames (77.5% of the routed experts
+cached instead of 79.8%). It needs `--max-concurrency 1`.
+
+Tuning, all on the V100, greedy, 512 tokens (tok/s; MTP2 the same day: code 152, maths 158, chat 138,
+story 119):
+
+| Rule | code | maths | chat | story |
+|---|---:|---:|---:|---:|
+| Each draft's own probability at least 0 / 0.3 / 0.5 / 0.7 | 166 / 170 / 196 / 200 | 256 / 256 / 274 / 262 | 121 / 131 / 148 / 148 | 81 / 93 / 107 / 104 |
+| **Joint probability at least 0.5, rest after a round that kept none** | **205** | **278** | **149** | **111** |
+| ... and rest after a round that verified fewer than 1 / 2 / 3 drafts | 202 / 193 / 183 | 274 / 274 / 268 | 148 / 138 / 138 | 113 / 115-117 / 117 |
+| Rests capped at 4, 8, 16 or 32 rounds | the same | | | |
+
+Where prose loses: drafting every round but never using the drafts costs story 14% (101 against
+118 tok/s), keeping the drafter's context current only 1%. The remaining story loss is the rounds
+whose kept drafts fail. Measured, no gain: drafting through MTP's reduced IQ4_XS draft head (90,068
+rows, a sixth of the full head's bytes) instead of the full Q8_0 head. Story +2.5% and greedy code +2%,
+but maths accepted 5.34 tokens a round instead of 6.12, so the geometric mean fell to 123.9 from 125.4
+(A B B A). Running the draft as a CUDA graph (it is about 100 eager launches) is the next lever.
+
+Final figures, 2026-12-05 (after the review fixes: the drafter commits only rounds that ran a forward, and rewinds
+onto its own history after an exact cache hit), Tesla V100 at 200 W, no thermal throttling (sampled every 5 s through the run), served
+through `ninfer-serve` with a 262,144-token envelope and `--mtp-joint-acceptance --mtp-staged-drafts
+--gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --cpu-verify-misses --kv-dtype int8`,
+in A B B A order (MTP2 = `--spec mtp --draft-tokens 2`; DFlash2 = `--spec dflash2 --draft-model DIR --draft-tokens 7
+--draft-min-p 0.5`), warm means of 512-token replies:
+
+| tok/s | story | code | Chinese | French | thinking | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP2, temperature 0.6 (the published set, seed 7) | **109.9-110.0** | 139.3-139.7 | **103.8-103.9** | **111.7-112.0** | 133.6-133.8 | 118.9-119.0 |
+| DFlash2, temperature 0.6, seed 7 | 105.2 | **162.2-163.2** | 95.7-95.8 | 108.4-108.6 | **162.6-163.1** | **123.6-123.8** |
+| MTP2, 8 seeds | **108.1** | 131.5 | **103.9** | **107.8** | 140.2 | 117.4 |
+| DFlash2, 8 seeds | 102.0 | **156.9** | 94.6 | 107.1 | **165.3** | **121.8** |
+
+| tok/s, greedy | code | maths | chat | story |
+|---|---:|---:|---:|---:|
+| MTP2 | 148.0-148.9 | 154.3-155.0 | 136.3-136.8 | **118.8-119.0** |
+| DFlash2 | **185.9-187.2** | **252.4-253.6** | **144.1-144.8** | 112.1-112.3 |
+
+Greedy answers are byte-identical between the two on all four prompts. Sampled output depends on the drafts (the
+draws that accept or reject them), so one seed is one trajectory: the 8-seed rows are one reply per prompt for each
+of seeds 1-6, 8 and 9. Before the review fixes the drafter's first commit after a prefill or an exact hit re-wrote
+the prompt's last position from the wrong tap column; it measured 125.1-125.5 on seed 7 but 121.1 over the 8 seeds,
+against 121.7-121.8 after (A B B A, greedy the same within 1%). DFlash2 is the launcher's default when the drafter
+is downloaded (+4% on the geometric mean, +17% on code and +22% thinking at seed 7, +64% on greedy maths; 3-8%
+slower on long prose and Chinese).
+
+Concurrency (the same day, greedy, mixed prompts): two requests at once with `--max-concurrency 2` served 93.1
+tok/s in total (MTP2) and 93.8 (plain), against 120.3 queued one at a time with MTP2 and 122.0 with DFlash2. A
+second lane gives up MTP for both rows unless `--mtp-rows-verify` is on. With it (2026-12-05) both rows keep MTP
+and the answers are identical (md5 per prompt), but two lanes still serve no more than one: 118.5 tok/s in total
+with MTP2 and 107.7 with MTP3, against 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. The lanes exactness
+test (`--exact --mtp 3`) passes on the Flash-Next artifact. So one lane stays the default for this model; batched decode and batched prefill as Qwen3.6-35B-A3B has them are not built for the
+qwen4exp path.
+
 ### Status (synthetic checkpoints)
 
 Before the release, everything below ran on synthetic checkpoints of the full geometry with random

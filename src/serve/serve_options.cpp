@@ -1551,14 +1551,18 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         throw std::invalid_argument("--draft-context-rows adds rows to the draft head's proposals and needs "
                                     "--spec mtp, dflash or dflash2");
     }
+    // MTP's verification rounds: --spec mtp, or a DFlash2 release drafting beside MTP (Qwen4-35B-A3B; Inkling-2 refuses
+    // these Flash-Next options itself).
+    const bool mtp_rounds = options.speculative.backend == SpeculativeBackend::Mtp ||
+                            (options.speculative.backend == SpeculativeBackend::DFlash2 && !options.speculative.draft_model.empty());
     if (options.flash_next.mtp_constrained.value_or(false) &&
-        options.speculative.backend != SpeculativeBackend::Mtp) {
+        !mtp_rounds) {
         throw std::invalid_argument("--mtp-constrained keeps MTP speculation on for constrained requests and "
-                                    "needs --spec mtp");
+                                    "needs --spec mtp (or Qwen4's --spec dflash2 --draft-model)");
     }
-    if (options.flash_next.mtp_joint_acceptance && options.speculative.backend != SpeculativeBackend::Mtp) {
+    if (options.flash_next.mtp_joint_acceptance && !mtp_rounds) {
         throw std::invalid_argument("--mtp-joint-acceptance chooses how many MTP drafts a round verifies and "
-                                    "needs --spec mtp");
+                                    "needs --spec mtp (or Qwen4's --spec dflash2 --draft-model)");
     }
     if (options.flash_next.mtp_staged_drafts && !options.flash_next.mtp_joint_acceptance) {
         throw std::invalid_argument("--mtp-staged-drafts stops drafting by the joint-acceptance window and "
@@ -1568,17 +1572,17 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         throw std::invalid_argument("--mtp-rows-verify batches draft-and-verify across lanes under the same "
                                     "joint-acceptance window and needs --mtp-joint-acceptance");
     }
-    if (options.flash_next.ngram_prefetch && options.speculative.backend != SpeculativeBackend::Mtp) {
+    if (options.flash_next.ngram_prefetch && !mtp_rounds) {
         throw std::invalid_argument("--ngram-prefetch reads the anchor column's n-gram rows while the MTP "
-                                    "drafter runs and needs --spec mtp");
+                                    "drafter runs and needs --spec mtp (or Qwen4's --spec dflash2 --draft-model)");
     }
-    if (options.flash_next.cpu_verify_misses && options.speculative.backend != SpeculativeBackend::Mtp) {
+    if (options.flash_next.cpu_verify_misses && !mtp_rounds) {
         throw std::invalid_argument("--cpu-verify-misses computes MTP verification rounds' misses on the CPU and "
-                                    "needs --spec mtp");
+                                    "needs --spec mtp (or Qwen4's --spec dflash2 --draft-model)");
     }
-    if (options.flash_next.gdn_async_commit && options.speculative.backend != SpeculativeBackend::Mtp) {
+    if (options.flash_next.gdn_async_commit && !mtp_rounds) {
         throw std::invalid_argument("--gdn-async-commit folds MTP verification commits on a side stream and needs "
-                                    "--spec mtp");
+                                    "--spec mtp (or Qwen4's --spec dflash2 --draft-model)");
     }
     if (options.flash_next.prefill_cpu_max_columns != 8 && options.flash_next.prefill_cpu_share.num == 0) {
         throw std::invalid_argument("--prefill-cpu-max-columns widens the CPU share of prefill calls and needs "

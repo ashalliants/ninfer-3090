@@ -1,6 +1,6 @@
 // Written for NInfer-3090. See dflash2.h.
 
-#include "models/inkling2/dflash2.h"
+#include "models/dflash2/release.h"
 
 #include "ninfer/ops/dspark_fp32.h"
 
@@ -12,12 +12,12 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace ninfer::models::inkling2 {
+namespace ninfer::models::dflash2 {
 namespace {
 
 using Json = nlohmann::json;
 
-// The release is about 1 GB; a file far past that is not a DFlash2 drafter for this model.
+// A release is about 1 GB; a file far past that is not a DFlash2 drafter.
 constexpr std::uint64_t kMaxFileBytes = 4ULL << 30;
 
 [[noreturn]] void fail(const std::string& message) { throw std::invalid_argument("--draft-model: " + message); }
@@ -29,6 +29,12 @@ std::uint32_t dimension(const Json& v, const char* key) {
     require(v.contains(key) && v.at(key).is_number_unsigned() && v.at(key).get<std::uint64_t>() > 0 && v.at(key).get<std::uint64_t>() < (1ULL << 31),
             std::string("config.json: ") + key + " must be a positive integer");
     return v.at(key).get<std::uint32_t>();
+}
+// An optional true/false: absent or null is false.
+bool flag(const Json& v, const char* key) {
+    if (!v.contains(key) || v.at(key).is_null()) { return false; }
+    require(v.at(key).is_boolean(), std::string("config.json: ") + key + " must be true, false or null");
+    return v.at(key).get<bool>();
 }
 float real(const Json& v, const char* key) {
     require(v.contains(key) && v.at(key).is_number(), std::string("config.json: ") + key + " must be a number");
@@ -49,7 +55,7 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
 
 } // namespace
 
-DFlash2Config parse_dflash2_config(const std::string& config_json, const TextConfig& text) {
+Config parse_config(const std::string& config_json, const Target& target) {
     Json v;
     try {
         v = Json::parse(config_json);
@@ -60,7 +66,7 @@ DFlash2Config parse_dflash2_config(const std::string& config_json, const TextCon
             "config.json is not a DFlash2DraftModel's");
     require(v.contains("dflash_config") && v.at("dflash_config").is_object(), "config.json has no dflash_config");
     const Json& d = v.at("dflash_config");
-    DFlash2Config c;
+    Config c;
     c.layers            = dimension(v, "num_hidden_layers");
     c.hidden_size       = dimension(v, "hidden_size");
     c.intermediate_size = dimension(v, "intermediate_size");
@@ -74,7 +80,12 @@ DFlash2Config parse_dflash2_config(const std::string& config_json, const TextCon
     c.sliding_window      = dimension(v, "sliding_window");
     c.block_size          = dimension(d, "block_size");
     c.conv_group          = dimension(d, "conv_group_size");
-    c.final_logit_softcap = real(d, "final_logit_softcapping");
+    // null (Qwen4's): no softcap; a number (Inkling-2's 30): the selector's tanh cap.
+    if (d.contains("final_logit_softcapping") && !d.at("final_logit_softcapping").is_null()) {
+        c.final_logit_softcap = real(d, "final_logit_softcapping");
+        require(c.final_logit_softcap > 0, "final_logit_softcapping must be positive or null");
+    }
+    c.causal = flag(v, "is_causal");
     require(d.contains("mask_token_id") && d.at("mask_token_id").is_number_unsigned(), "config.json: mask_token_id");
     c.mask_token_id = d.at("mask_token_id").get<std::uint32_t>();
     require(d.contains("target_layer_ids") && d.at("target_layer_ids").is_array(), "config.json: target_layer_ids");
@@ -85,6 +96,16 @@ DFlash2Config parse_dflash2_config(const std::string& config_json, const TextCon
     require(v.contains("layer_types") && v.at("layer_types").is_array() && v.at("layer_types").size() == c.layers, "config.json: layer_types");
     for (const Json& t : v.at("layer_types")) { require(t == "sliding_attention", "every layer must be sliding attention"); }
     require(d.value("selector_softcap_mode", std::string("after_correction")) == "after_correction", "selector_softcap_mode must be after_correction");
+    // Variants of the release format these kernels do not run (absent, or their neutral values).
+    require(!d.contains("attention_mode") || d.at("attention_mode") == "gqa", "attention_mode must be gqa");
+    require(!d.contains("output_multiplier") || d.at("output_multiplier").is_null() ||
+                (d.at("output_multiplier").is_number() && d.at("output_multiplier").get<double>() == 1.0),
+            "output_multiplier must be 1");
+    for (const char* key : {"projector_type", "attention_value_scale"}) {
+        require(!d.contains(key) || d.at(key).is_null(), std::string("config.json: ") + key + " must be null");
+    }
+    require(!flag(d, "attention_sink_bias") && !flag(v, "attention_sink_bias"), "attention sinks are not supported");
+    require(!flag(v, "use_gemma_norm"), "Gemma-style norms are not supported");
     // The kernels' geometry (include/ninfer/ops/dspark_fp32.h).
     require(c.head_dim == 128 && c.heads % c.kv_heads == 0, "the drafter's attention takes heads of 128 in whole groups");
     require(dimension(d, "conv_kernel_size") == 2 && c.hidden_size % c.conv_group == 0, "a two-tap convolution in whole groups");
@@ -92,24 +113,21 @@ DFlash2Config parse_dflash2_config(const std::string& config_json, const TextCon
             "a top-16 selector of rank 256");
     require(c.block_size == 8, "a block of 8");
     // The target it drafts for.
-    require(c.hidden_size == text.hidden_size, "hidden_size differs from the text model's");
-    require(dimension(v, "vocab_size") == text.vocab_size, "vocab_size differs from the text model's");
-    require(c.mask_token_id < text.unpadded_vocab_size, "mask_token_id is not a token");
-    require(c.final_logit_softcap > 0, "final_logit_softcapping must be positive");
-    // As DSpark's (config.cpp): the last tap is the final normed state, which the drafter's fusion expects.
-    require(!c.target_visits.empty() && c.target_visits.size() <= 8 && c.target_visits.back() == text.num_layer_visits,
-            "one to eight taps, the last the final state (target_layer_ids ending in " + std::to_string(text.num_layer_visits) + ")");
+    require(c.hidden_size == target.hidden_size, "hidden_size differs from the target model's");
+    require(dimension(v, "vocab_size") == target.vocab_size, "vocab_size differs from the target model's");
+    require(c.mask_token_id < target.vocab_size, "mask_token_id is past the embedding table");
+    require(!c.target_visits.empty() && c.target_visits.size() <= 8, "one to eight taps (target_layer_ids)");
     for (std::size_t i = 1; i < c.target_visits.size(); ++i) { require(c.target_visits[i] > c.target_visits[i - 1], "the taps must increase"); }
     return c;
 }
 
-std::unique_ptr<DFlash2Release> DFlash2Release::load(const std::filesystem::path& directory, const TextConfig& text) {
+std::unique_ptr<Release> Release::load(const std::filesystem::path& directory, const Target& target) {
     require(std::filesystem::is_directory(directory),
             "'" + directory.string() + "' is not a directory (the DFlash2 release: config.json and model.safetensors)");
-    auto out = std::unique_ptr<DFlash2Release>(new DFlash2Release());
+    auto out = std::unique_ptr<Release>(new Release());
     {
         const std::vector<std::uint8_t> config = read_file(directory / "config.json");
-        out->config_ = parse_dflash2_config(std::string(config.begin(), config.end()), text);
+        out->config_ = parse_config(std::string(config.begin(), config.end()), target);
     }
     out->file_                  = read_file(directory / "model.safetensors");
     const std::vector<std::uint8_t>& file = out->file_;
@@ -149,8 +167,8 @@ std::unique_ptr<DFlash2Release> DFlash2Release::load(const std::filesystem::path
         out->tensors_.emplace(name, std::move(entry));
     }
     // Every tensor the program reads, at its shape; nothing else.
-    const DFlash2Config& c   = out->config_;
-    const std::uint64_t h    = c.hidden_size, f = c.intermediate_size, v = text.vocab_size, r = ops::kDFlash2Rank;
+    const Config& c          = out->config_;
+    const std::uint64_t h    = c.hidden_size, f = c.intermediate_size, v = target.vocab_size, r = ops::kDFlash2Rank;
     const std::uint64_t q    = std::uint64_t(c.heads) * c.head_dim, kv = std::uint64_t(c.kv_heads) * c.head_dim;
     const std::uint64_t conv = 4 * (h / c.conv_group);
     std::map<std::string, std::vector<std::uint64_t>> want = {
@@ -193,16 +211,16 @@ std::unique_ptr<DFlash2Release> DFlash2Release::load(const std::filesystem::path
     return out;
 }
 
-std::span<const std::uint16_t> DFlash2Release::words(const std::string& name) const {
+std::span<const std::uint16_t> Release::words(const std::string& name) const {
     const auto it = tensors_.find(name);
     if (it == tensors_.end()) { throw std::out_of_range("dflash2: no tensor " + name); }
     return {reinterpret_cast<const std::uint16_t*>(file_.data() + it->second.offset), it->second.count};
 }
 
-const std::vector<std::uint64_t>& DFlash2Release::shape(const std::string& name) const {
+const std::vector<std::uint64_t>& Release::shape(const std::string& name) const {
     const auto it = tensors_.find(name);
     if (it == tensors_.end()) { throw std::out_of_range("dflash2: no tensor " + name); }
     return it->second.shape;
 }
 
-} // namespace ninfer::models::inkling2
+} // namespace ninfer::models::dflash2
