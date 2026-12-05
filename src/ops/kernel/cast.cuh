@@ -41,4 +41,13 @@ __global__ void cast_fp32_to_bf16_scalar_kernel(const float* source, __nv_bfloat
     }
 }
 
+// The BF16 bits as the FP32 word's top half (exact, NaN payloads kept).
+__global__ void cast_bf16_to_fp32_kernel(const std::uint16_t* source, std::uint32_t* destination, std::int64_t count) {
+    const std::int64_t start  = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = start; i < count; i += stride) {
+        destination[i] = static_cast<std::uint32_t>(source[i]) << 16U;
+    }
+}
+
 } // namespace ninfer::ops

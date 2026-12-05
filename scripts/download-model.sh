@@ -51,6 +51,15 @@ set -euo pipefail
 #                    Also fetches Inco's DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2, Apache-2.0, 944 MiB)
 #                    into inkling2-dflash2/ beside it, for --spec dflash2 --draft-model <that folder>, the
 #                    fastest drafter. NINFER_DFLASH2=off skips it.
+#   qwen4-35b-a3b    Qwen4-35B-A3B (Tesla V100 32 GB, Linux; not run on the RTX 3090), this fork's exact
+#                    conversion of Unsloth's Q8_0 GGUF (Apache-2.0) with the MTP drafter and the vision
+#                    tower (WarlaxZ/Qwen4-35B-A3B-NInfer-V100). Three files: the model, its .part-0001
+#                    continuation (36.8 GiB together, read once, at load) and the 20.3 GiB n-gram volume,
+#                    read on every prompt, so keep it on NVMe (NINFER_NGRAM_DIR, as for Flash-Next).
+#                    Also fetches RadixArk's DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 754 MiB) into
+#                    qwen4-35b-a3b-dflash2/ beside it, which drafts beside MTP (V100: +22% on code and
+#                    thinking, +67% on greedy maths). NINFER_DFLASH2=off skips it.
+#                    Serve it with scripts/run-v100.sh qwen4-35b-a3b.
 #
 # To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
 # the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
@@ -66,14 +75,14 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  inkling2-mini (Tesla V100 or RTX 3090)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n' \
     "${0##*/}" >&2
 }
 
-# Only the qwen38-flash-next models have continuation parts and an n-gram volume.
+# Only the qwen38-flash-next models and qwen4-35b-a3b have continuation parts and an n-gram volume.
+# ngram_gib and ngram_title describe the volume in the messages below (Flash-Next's unless a block sets them).
 part_sizes=() part_sha256s=() ngram_name='' ngram_repo='' draft_vocab='' dflash2=''
-# What the n-gram volume prompt says: the model's name and the volume's size (Flash-Next's own by default).
-model_title='Qwen3.8-Flash-Next' ngram_gib='27.1' ngram_free_gib='28'
+ngram_gib='27.1' ngram_title='Qwen3.8-Flash-Next' serve_hint=''
 case "${1:-}" in
   qwen38-27b)
     artifact='qwen3_8_27b.ninfer'
@@ -134,7 +143,7 @@ case "${1:-}" in
     expected_sha256='2167c0c0ff2ebb5d9dcf7ea5c8289ce13239bdc5104aac053af79a3b8cf009c1'
     label='the Inkling-2-Mini model for the Tesla V100 and RTX 3090 (22.3 GiB)'
     tests_variable='NINFER_TEST_INKLING2_ARTIFACT'
-    dflash2=1
+    dflash2=inkling2
     ;;
   # The n-gram volume is pinned to the commit that uploaded it; the model file and its part are pinned
   # to the revision that published the model card with them. The volume is unchanged in that revision.
@@ -189,11 +198,37 @@ case "${1:-}" in
     ngram_revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
     ngram_size=11703123968
     ngram_sha256='6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102'
-    model_title='Qwen4-35B-A3B'
     ngram_gib='10.9'
-    ngram_free_gib='11'
+    ngram_title='Qwen4-35B-A3B'
+    serve_hint='ulimit -l unlimited; ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4 (see the model card, Run it)'
     label='the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
+    ;;
+  # Qwen4-35B-A3B (qwen4exp, the Flash-Next engine path) from Unsloth's Q8_0 GGUF, with the MTP drafter
+  # and the vision tower. Its volume is not named <model>.ngram, so the launchers pass --ngram-volume.
+  # Measured on a Tesla V100 32 GB under Linux only. The MTP draft vocabulary is derived from the
+  # tokenizer at load, so there is no draft-vocab file. Also fetches RadixArk's DFlash2 drafter
+  # (RadixArk/Qwen4-35B-A3B-Dflash2, 754 MiB) into qwen4-35b-a3b-dflash2/ beside it, which the launcher's
+  # profile drafts with beside MTP.
+  qwen4-35b-a3b)
+    artifact='qwen4_35b_a3b_q8_0_vision.ninfer'
+    owner='WarlaxZ'
+    repo='Qwen4-35B-A3B-NInfer-V100'
+    revision='f741ec51ec0d7c872243e5daee677dedbb08ab59'
+    expected_size=32000000000
+    expected_sha256='dbbadbb297eaca01ef66692ce2518e6fed0fa9e3ad4176a6fc1cf8d46e328df9'
+    part_sizes=(7476022016)
+    part_sha256s=('770e38072f505452c8a4f5f66933ef9060e5be3bbf85be0c31edc9bce8b0ba86')
+    ngram_name='qwen4_35b_a3b_q8_0.ngram'
+    ngram_revision="$revision"
+    ngram_size=21845827584
+    ngram_sha256='5909bab3535d295ae392c6122a0e225afe3dce608db67c3725df9c8a7cdfb6b3'
+    ngram_gib='20.3'
+    ngram_title='Qwen4-35B-A3B'
+    serve_hint='scripts/run-v100.sh qwen4-35b-a3b on a Tesla V100 (it passes --ngram-volume)'
+    label='the Qwen4-35B-A3B model for the Tesla V100 (36.8 GiB in two files)'
+    tests_variable=''  # the qwen4_exp real-model tests are written against Flash-Next's artifact
+    dflash2=qwen4
     ;;
   -h|--help) usage; exit 0 ;;
   *) usage; exit 2 ;;
@@ -351,18 +386,34 @@ fetch_draft_vocab() {
   printf 'MTP draft vocabulary ready: %s\n' "$path"
 }
 
-# Inkling-2-Mini's DFlash2 drafter: Inco's release folder (config.json and model.safetensors, Apache-2.0),
-# which ninfer-serve reads as it is (--spec dflash2 --draft-model <folder>). Pinned to a revision and sha256
-# like the model; NINFER_DFLASH2=off skips it. A failure stops the script, as for the model: rerun to resume.
+# The model's DFlash2 drafter: its publisher's release folder (config.json and model.safetensors), which
+# ninfer-serve reads as it is (--spec dflash2 --draft-model <folder>), fetched from their repository rather
+# than copied into ours. Inkling-2-Mini's is Inco's (Apache-2.0); Qwen4-35B-A3B's is RadixArk's. Pinned to a
+# revision and sha256 like the model; NINFER_DFLASH2=off skips it. A failure stops the script, as for the
+# model: rerun to resume.
 fetch_dflash2() {
   [ -n "$dflash2" ] && [ "${NINFER_DFLASH2:-}" != 'off' ] || return 0
-  local dir="$model_dir/inkling2-dflash2" rev='4f9088ea66c21f2b99ed657d1941c306b03e84d2'
+  local dir rev config_size config_sha256 weights_size weights_sha256 weights_mib
+  case "$dflash2" in
+    inkling2)
+      dir="$model_dir/inkling2-dflash2" rev='4f9088ea66c21f2b99ed657d1941c306b03e84d2'
+      owner='incoai' repo='Inkling-2-Mini-DFlash2'
+      config_size=1311 config_sha256='d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa'
+      weights_size=989975616 weights_sha256='217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee'
+      weights_mib=944 ;;
+    qwen4)
+      dir="$model_dir/qwen4-35b-a3b-dflash2" rev='cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7'
+      owner='RadixArk' repo='Qwen4-35B-A3B-Dflash2'
+      config_size=2072 config_sha256='62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f'
+      weights_size=790326352 weights_sha256='50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d'
+      weights_mib=754 ;;
+    *) return 1 ;;
+  esac
   mkdir -p -- "$dir" || return 1
-  owner='incoai' repo='Inkling-2-Mini-DFlash2'
-  fetch_file "$dir" config.json 1311 'd094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa' \
+  fetch_file "$dir" config.json "$config_size" "$config_sha256" \
     "$rev" "the DFlash2 drafter's config" drafter || return 1
-  fetch_file "$dir" model.safetensors 989975616 '217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee' \
-    "$rev" 'the DFlash2 drafter (944 MiB)' drafter || return 1
+  fetch_file "$dir" model.safetensors "$weights_size" "$weights_sha256" \
+    "$rev" "the DFlash2 drafter ($weights_mib MiB)" drafter || return 1
   printf 'DFlash2 drafter ready: %s\n' "$dir"
   printf 'Serve with:  --spec dflash2 --draft-model %s\n' "$dir"
 }
@@ -429,9 +480,9 @@ choose_ngram_dir() {
   ngram_dir="${NINFER_NGRAM_DIR:-$model_dir}"
   if [ -z "${NINFER_NGRAM_DIR:-}" ] && [ -t 0 ]; then
     printf '\n%s\n%s\n%s\n\n  Model folder: %s\n\n' \
-      "$model_title reads its $ngram_gib GiB n-gram volume on every prompt, and the model only once," \
+      "$ngram_title reads its $ngram_gib GiB n-gram volume on every prompt, and the model only once," \
       'at load. Prompts were processed 1.1-1.4x faster with the volume on an NVMe drive than on a' \
-      "SATA SSD, so put it on your fastest drive ($ngram_free_gib GiB free). The model can stay where it is." \
+      "SATA SSD, so put it on your fastest drive ($(( ${ngram_gib%.*} + 1 )) GiB free). The model can stay where it is." \
       "$model_dir"
     read -r -p 'Folder for the n-gram volume (Enter = the model folder): ' answer || answer=''
     [ -n "$answer" ] && ngram_dir="$answer"
@@ -462,8 +513,14 @@ printf 'Model ready: %s\n' "$model"
 if [ -n "$ngram_name" ]; then
   printf 'N-gram volume ready: %s\n' "$ngram_dir/$ngram_name"
   # The server reads <model>.ngram beside the model unless --ngram-volume (in run.bat,
-  # NINFER_NGRAM_VOLUME) names another file. Flash-Next is served on Windows only.
-  if [ "$ngram_dir" != "$model_dir" ]; then
+  # NINFER_NGRAM_VOLUME) names another file. Flash-Next is served on Windows only. Qwen4-35B-A3B's
+  # volume has its own name: its launchers pass it from beside the model, or from NINFER_NGRAM_VOLUME.
+  if [ -n "$serve_hint" ]; then
+    printf 'Serve with:  %s\n' "$serve_hint"
+    if [ "$ngram_dir" != "$model_dir" ]; then
+      printf 'The volume is not beside the model, so set NINFER_NGRAM_VOLUME="%s"\n' "$ngram_dir/$ngram_name"
+    fi
+  elif [ "$ngram_dir" != "$model_dir" ]; then
     printf 'It is not beside the model, so serve with --ngram-volume "%s"\n' "$ngram_dir/$ngram_name"
     printf '(run.bat on Windows: set NINFER_NGRAM_VOLUME to that file).\n'
   fi

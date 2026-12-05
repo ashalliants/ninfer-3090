@@ -4,6 +4,7 @@
 #
 #   run-v100.sh <model> [profile]          e.g.  run-v100.sh qwen38-flash-next
 #                                                run-v100.sh qwen36-35b-a3b
+#                                                run-v100.sh qwen4-35b-a3b
 #
 # Every run.sh variable (NINFER_*) still applies and wins over what this script picks; run.sh's
 # header documents them. What this adds:
@@ -82,6 +83,14 @@
 #     (NINFER_SM70_TENSOR_CORES=1; =0 turns it off): a 3.9K-token prompt 6.9 -> 6.0 s, close to but
 #     not bit for bit the plain server's output (docs/maintainer/volta-port.md "Flash-Next: the
 #     tensor-core route");
+#   - Qwen4-35B-A3B (qwen4-35b-a3b): run.sh's profile for it, which is already the V100 router's flag set
+#     (one request, a 1,048,576-token INT8 KV context, RadixArk's DFlash2 drafter beside MTP when
+#     download-model.sh fetched it into qwen4-35b-a3b-dflash2/ (about 125 tok/s geomean at 200 W; MTP2
+#     alone without it, or with NINFER_SPEC=mtp: about 119), staged drafts and CPU-computed verification
+#     misses, images, the reasoning-loop guard at conclude). What this adds is the V100's part: the FP16 tensor-core prefill route
+#     (NINFER_SM70_TENSOR_CORES=1), the on-disk context store below, and the memory-lock limit for its
+#     ~32 GiB of pinned experts, as for Flash-Next. Its n-gram volume (qwen4_35b_a3b_q8_0.ngram) is
+#     read from beside the model, or from NINFER_NGRAM_VOLUME (keep it on NVMe);
 #   - checks before starting: the card is a V100 (a warning otherwise), no other process is on it
 #     (a warning: the server sizes itself to the free memory), and the power limit (the card's
 #     default is 250 W; a lower cap slows decode, which is clock-bound on Volta).
@@ -94,6 +103,7 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd -- "$script_dir/.." && pwd)"
 model_key="${1:-}"
+v100_pinned_title=''
 
 if [[ -z "${NINFER_SERVER:-}" ]]; then
   # scripts/v100_build.sh's tree: BUILD_DIR, else its default build-v100/ inside the checkout; then
@@ -196,34 +206,47 @@ case "$model_key" in
     # cores instead of emulated Ampere MMA: a 3.9K-token prompt 6.9 -> 6.0 s, more accurate per op,
     # not bit for bit the same output. NINFER_SM70_TENSOR_CORES=0 turns it off.
     export NINFER_SM70_TENSOR_CORES="${NINFER_SM70_TENSOR_CORES:-1}"
-    # The context cache is kept on disk as well as in RAM, so a restart does not make every
-    # conversation prefill again from scratch (a 112K-token prompt is ~5 minutes on this card).
-    # Each build gets its own directory, created here; NINFER_CONTEXT_STORE=off keeps the cache in
-    # RAM only, and NINFER_CONTEXT_STORE_MAX_GIB bounds the disk it uses (a 128K-token
-    # conversation is ~2 GiB). With NINFER_PREFIX_CACHE=off there is no cache to keep, so no store
-    # is chosen or created (run.sh passes none then either).
-    if [[ "${NINFER_CONTEXT_STORE:-}" == 'off' || "${NINFER_PREFIX_CACHE:-on}" == 'off' ]]; then
-      unset NINFER_CONTEXT_STORE NINFER_CONTEXT_STORE_MAX_GIB
-    else
-      export NINFER_CONTEXT_STORE="${NINFER_CONTEXT_STORE:-${XDG_CACHE_HOME:-$HOME/.cache}/ninfer/context-store/$model_key}"
-      export NINFER_CONTEXT_STORE_MAX_GIB="${NINFER_CONTEXT_STORE_MAX_GIB:-4}"
-      if ! mkdir -p -- "$NINFER_CONTEXT_STORE"; then
-        printf 'Cannot create the context store %s (NINFER_CONTEXT_STORE=off skips it).\n' "$NINFER_CONTEXT_STORE" >&2
-        exit 1
-      fi
-    fi
-    lock_kib="$(ulimit -l)"
-    need_kib=$(( v100_pin_gib * 1024 * 1024 ))
-    if [[ "$lock_kib" != 'unlimited' ]] && (( lock_kib < need_kib )); then
-      if ulimit -l unlimited 2>/dev/null || ulimit -l "$need_kib" 2>/dev/null; then
-        :
-      elif [[ -z "${NINFER_ALLOW_UNLOCKED_HOST_MEMORY:-}" ]]; then
-        printf 'Memory-lock limit is %s KiB, below the %s GiB Flash-Next pins; continuing with\n' "$lock_kib" "$v100_experts_gib"
-        printf 'NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on (see the top of this script to lift the limit).\n'
-        export NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on
-      fi
-    fi ;;
+    v100_pinned_title='Flash-Next' ;;
+  qwen4-35b-a3b)
+    # The FP16 tensor-core prefill route, as for Flash-Next (the same qwen4exp engine path; the router
+    # serves this model with it). NINFER_SM70_TENSOR_CORES=0 turns it off.
+    export NINFER_SM70_TENSOR_CORES="${NINFER_SM70_TENSOR_CORES:-1}"
+    v100_pin_gib=36 # about 32 GiB of experts and their neighbours
+    v100_experts_gib=32
+    v100_pinned_title='Qwen4-35B-A3B' ;;
 esac
+
+# The qwen4exp models (Flash-Next and Qwen4-35B-A3B) pin their experts in host RAM and keep a context
+# cache there; the two steps below are theirs.
+if [[ -n "${v100_pinned_title:-}" ]]; then
+  # The context cache is kept on disk as well as in RAM, so a restart does not make every
+  # conversation prefill again from scratch (a 112K-token prompt is ~5 minutes on this card).
+  # Each build gets its own directory, created here; NINFER_CONTEXT_STORE=off keeps the cache in
+  # RAM only, and NINFER_CONTEXT_STORE_MAX_GIB bounds the disk it uses (a 128K-token
+  # conversation is ~2 GiB). With NINFER_PREFIX_CACHE=off there is no cache to keep, so no store
+  # is chosen or created (run.sh passes none then either).
+  if [[ "${NINFER_CONTEXT_STORE:-}" == 'off' || "${NINFER_PREFIX_CACHE:-on}" == 'off' ]]; then
+    unset NINFER_CONTEXT_STORE NINFER_CONTEXT_STORE_MAX_GIB
+  else
+    export NINFER_CONTEXT_STORE="${NINFER_CONTEXT_STORE:-${XDG_CACHE_HOME:-$HOME/.cache}/ninfer/context-store/$model_key}"
+    export NINFER_CONTEXT_STORE_MAX_GIB="${NINFER_CONTEXT_STORE_MAX_GIB:-4}"
+    if ! mkdir -p -- "$NINFER_CONTEXT_STORE"; then
+      printf 'Cannot create the context store %s (NINFER_CONTEXT_STORE=off skips it).\n' "$NINFER_CONTEXT_STORE" >&2
+      exit 1
+    fi
+  fi
+  lock_kib="$(ulimit -l)"
+  need_kib=$(( v100_pin_gib * 1024 * 1024 ))
+  if [[ "$lock_kib" != 'unlimited' ]] && (( lock_kib < need_kib )); then
+    if ulimit -l unlimited 2>/dev/null || ulimit -l "$need_kib" 2>/dev/null; then
+      :
+    elif [[ -z "${NINFER_ALLOW_UNLOCKED_HOST_MEMORY:-}" ]]; then
+      printf 'Memory-lock limit is %s KiB, below the %s GiB %s pins; continuing with\n' "$lock_kib" "$v100_experts_gib" "$v100_pinned_title"
+      printf 'NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on (see the top of this script to lift the limit).\n'
+      export NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on
+    fi
+  fi
+fi
 
 if command -v nvidia-smi >/dev/null 2>&1; then
   gpu_name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)"

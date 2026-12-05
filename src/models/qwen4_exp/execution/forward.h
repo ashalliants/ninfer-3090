@@ -309,6 +309,15 @@ struct ForwardRowsVerifyBatch {
 // Optional observation of every block, for reference comparison: BF16 copies per block of the
 // residual after it ([S*H, T]), its routed expert ids (I32 [top k, T]), and the mixer (GDN/QSA)
 // and MoE inputs and outputs ([H, T]), so each op chain can be checked on identical inputs.
+// --spec dflash2 (models/dflash2/program.h): the drafter's taps. For each of `layers`, that layer's mixed attention
+// input (the hyper-connection mix of the streams the layer before it wrote: the release's tap of layer - 1) of a
+// call's last min(T, capacity) columns, widened to FP32, goes to columns 0 .. of the matching `out` (FP32 [H,
+// capacity]). Every single-sequence call writes them: prefill (run, run_front/run_back), plain decode rows and verify.
+struct DrafterTaps {
+    std::vector<std::uint32_t> layers;
+    std::vector<Tensor> out;
+};
+
 struct ForwardTap {
     std::vector<Tensor>* residuals     = nullptr;
     std::vector<Tensor>* routes        = nullptr;
@@ -478,6 +487,12 @@ public:
     // The next prefill calls' CPU share (ForwardBatch::cpu_share) takes every miss of at most 8
     // columns, as a streamed call's does, instead of the channel's share (--prefill-cpu-all-columns).
     void set_prefill_cpu_all(bool all) noexcept { prefill_cpu_all_ = all; }
+    // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
+    void set_drafter_taps(const DrafterTaps* taps) noexcept { drafter_taps_ = taps; }
+    // What a DFlash2 drafter borrows (models/dflash2/program.h), on the forward's stream: the token embedding of ids
+    // I32 [n] as BF16 [H, n], and the output head's FP32 logits [V, n] of BF16 states [H, n].
+    void embed_tokens(const Tensor& ids, Tensor& out) const { embed(ids, out, device_.stream); }
+    void head_logits(const Tensor& x, Tensor& logits) const;
 
     // The same call in two parts: run_front(batch, end) runs the embedding and layers [0, end), at
     // most up to rows_layer(), so it reads no batch.ngram_rows (a caller may still be writing them,
@@ -552,6 +567,8 @@ private:
     // just wrote (one launch); nothing when steering is off, the layer is not steered, or the call
     // selects no column.
     void steer(std::uint32_t layer, Tensor& residual, const Tensor& select);
+    // DrafterTaps: layer's mixed attention input xa into its tap, when the drafter reads this layer.
+    void drafter_tap(std::uint32_t layer, const Tensor& xa);
     // ForwardOptions::lora: the selection of the layer being run (lora_call_, lora_block_), set for
     // the scope of one layer of the text model and cleared after it, so the drafter never adapts.
     class LoraLayerScope {
@@ -683,6 +700,7 @@ private:
     const HcInt8Copies* hc_int8_ = nullptr; // ForwardOptions::hc_int8
     bool hc_fused_read_ = false; // ForwardOptions::hc_fused_read
     const SteeringTable* steering_ = nullptr; // ForwardOptions::steering
+    const DrafterTaps* drafter_taps_ = nullptr; // set_drafter_taps
     const LoraTable* lora_ = nullptr;          // ForwardOptions::lora
     std::unique_ptr<WorkspaceArena> lora_work_; // over ForwardOptions::lora_workspace
     LoraCall lora_call_;                        // the running layer's selection (LoraLayerScope)

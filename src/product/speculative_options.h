@@ -156,10 +156,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options, 
     }
     if ((options.draft_min_p != 0.0F || options.dspark_adaptive || given.draft_min_p || given.dspark_adaptive) &&
         !is_block_drafter(options)) {
-        throw std::invalid_argument("--draft-min-p and --dspark-adaptive need --spec dspark (or Inkling-2's --spec dflash2 --draft-model)");
+        throw std::invalid_argument("--draft-min-p and --dspark-adaptive need --spec dspark, or --spec dflash2 --draft-model (Inkling-2, Qwen4-35B-A3B)");
     }
     if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2) {
-        throw std::invalid_argument("--draft-model is Inkling-2's DFlash2 drafter and needs --spec dflash2");
+        throw std::invalid_argument("--draft-model is a DFlash2 drafter's release (Inkling-2, Qwen4-35B-A3B) and needs --spec dflash2");
     }
     validate_ngram_cli_options(options);
     validate_adaptive_cli_options(options);

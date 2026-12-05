@@ -11,7 +11,6 @@
 #include "core/host_memory.h"
 #include "core/startup.h"
 #include "models/inkling2/program/adapters.h"
-#include "models/inkling2/dflash2.h"
 #include "models/inkling2/program/dflash2_program.h"
 #include "models/inkling2/program/dspark_program.h"
 #include "ninfer/ops/dspark_fp32.h"
@@ -602,7 +601,7 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
     const ink::VisionConfig* vision = options_.enable_vision ? model_->vision_config() : nullptr;
     // --spec dflash2 --draft-model: the release, read once (its device forms are built with the programs).
     if (options_.speculative.backend == SpeculativeBackend::DFlash2 && slots_ == 1) {
-        dflash2_ = ink::DFlash2Release::load(options_.speculative.draft_model, model_->config());
+        dflash2_ = ink::load_dflash2_release(options_.speculative.draft_model, model_->config());
     }
     for (const auto& adapter : loras) {
         loras_.push_back(std::make_unique<ink::DeviceLora>(adapter));

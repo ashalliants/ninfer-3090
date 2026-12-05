@@ -1,0 +1,180 @@
+---
+library_name: ninfer
+pipeline_tag: image-text-to-text
+inference: false
+license: apache-2.0
+base_model: Qwen/Qwen4-35B-A3B
+base_model_relation: quantized
+tags:
+  - ninfer
+  - qwen4
+  - moe
+  - multimodal
+  - conversational
+  - speculative-decoding
+  - long-context
+  - cuda
+  - tesla-v100
+  - gguf-derived
+---
+
+# Qwen4-35B-A3B for NInfer on the Tesla V100
+
+[![GitHub: ashalliants/ninfer-3090](https://img.shields.io/badge/GitHub-ashalliants%2Fninfer--3090-2a78d6?logo=github)](https://github.com/ashalliants/ninfer-3090)
+[![Stars](https://img.shields.io/github/stars/ashalliants/ninfer-3090?style=flat&color=2a78d6)](https://github.com/ashalliants/ninfer-3090/stargazers)
+[![Release](https://img.shields.io/github/v/release/ashalliants/ninfer-3090?label=release&color=2a78d6)](https://github.com/ashalliants/ninfer-3090/releases/latest)
+[![License](https://img.shields.io/github/license/ashalliants/ninfer-3090?color=2a78d6)](https://github.com/ashalliants/ninfer-3090/blob/master/LICENSE)
+
+> **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and builds this artifact is made and tested with. Releases, issues and updates live there, and a star helps others find it.
+
+This model card is the version-controlled source for
+[WarlaxZ/Qwen4-35B-A3B-NInfer-V100](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100).
+
+The repository holds [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), Qwen's 35B-parameter
+mixture-of-experts model (about 3B active per token), for NInfer
+([ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)). It is Unsloth's
+[Q8_0 GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) rewritten into NInfer's `.ninfer`
+container, with the model's MTP drafter and its vision tower. It is not a Transformers checkpoint,
+Safetensors distribution or GGUF file, and it needs NInfer's executables. It runs on one **Tesla V100
+32 GB** (`sm_70`, Linux, built from source) with about 32 GiB of free host RAM. It takes text, images
+and video. The RTX 3090 has not been run with it.
+
+## Why this build
+
+- **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **163.2 tok/s** on
+  code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
+  Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story.
+- **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
+  tokens. Prefill runs at 1,140 tok/s at 251K and 842 tok/s at 840K.
+- **Images and video at no cost to text.** The vision tower stays in host RAM and borrows a few hundred
+  MiB of GPU memory only while it encodes (about 0.3 s an image); text decode measured the same with
+  and without it.
+
+## Get NInfer
+
+This artifact runs only on **[NInfer-3090](https://github.com/ashalliants/ninfer-3090)**, a
+from-scratch C++/CUDA inference engine built for and tuned on exactly two cards: the **RTX 3090** and
+the **Tesla V100 32 GB**. It provides drop-in OpenAI and Anthropic APIs, so Claude Code, Codex, Cursor,
+Cline and other tools can point at your own GPU.
+
+- **[Source, build guides and docs](https://github.com/ashalliants/ninfer-3090)**. The
+  [V100 guide](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md) covers this model's build.
+- **[Issues](https://github.com/ashalliants/ninfer-3090/issues)**: bug reports, model requests and questions.
+- **[Star the repo](https://github.com/ashalliants/ninfer-3090/stargazers)** if this is useful. It's
+  how other 3090 and V100 owners find it.
+
+## The model
+
+- 35B parameters in total, about 3B active per token; hidden size 2048; vocabulary of 248,320 tokens.
+- 40 blocks: three Gated DeltaNet (linear attention) blocks to every QSA block (sparse attention that
+  reads 2,048 tokens' worth of selected KV blocks), with four hyper-connection streams.
+- 256 routed experts (intermediate 512), top 8, plus a shared expert.
+- One per-layer-embedding (engram) layer, whose n-gram table is the separate 21.8 GB volume below.
+- A one-layer MTP (NextN) drafter, and a Qwen3.5-family vision tower (27 blocks of width 1152, a 2 x 2
+  merger to 2048).
+
+## What the conversion does
+
+- **Text weights** (from `Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf`): the routed experts, the
+  attention and GDN projections, the shared experts, the token embedding and the output head keep their
+  Q8_0 blocks byte for byte. Each layer's experts become one bank of per-expert records
+  (`ggml_rec_q8_0_q8_0`), so an expert is one contiguous byte range. The small tensors the engine reads
+  as BF16 (the hyper-connection mixers, the GDN alpha and beta projections, the routers, the engram key
+  and value projections and the QSA indexer; 354M values, about 1% of the model) are rounded once from
+  Q8_0 to BF16.
+- **MTP drafter** (component `mtp`): the GGUF's NextN block. Its experts keep their Q8_0 records; its
+  matrices are read as BF16 (49M values rounded once).
+- **Vision tower** (component `vision`, from `mmproj-BF16.gguf`): every value kept exactly as BF16.
+- **Engram table**: written as the n-gram volume, bound to this artifact by a volume id.
+- **Tokenizer and chat template** come from the GGUF; the tokenizer was checked against Qwen's
+  `tokenizer.json` and the two were identical.
+
+## Files
+
+| File | Bytes | SHA-256 | Read |
+|---|---:|---|---|
+| `qwen4_35b_a3b_q8_0_vision.ninfer` (the model, with MTP and vision) | 32,000,000,000 | `dbbadbb297eaca01ef66692ce2518e6fed0fa9e3ad4176a6fc1cf8d46e328df9` | once, at load |
+| `qwen4_35b_a3b_q8_0_vision.ninfer.part-0001` (its continuation) | 7,476,022,016 | `770e38072f505452c8a4f5f66933ef9060e5be3bbf85be0c31edc9bce8b0ba86` | once, at load |
+| `qwen4_35b_a3b_q8_0.ngram` (the n-gram volume) | 21,845,827,584 | `5909bab3535d295ae392c6122a0e225afe3dce608db67c3725df9c8a7cdfb6b3` | on every prompt: keep it on NVMe |
+
+Artifact id `c9674fc1d0ad40b898339739fa419530`, components `text`, `mtp` and `vision`, 1,198 objects.
+
+Sources (Unsloth's `unsloth/Qwen4-35B-A3B-GGUF`, revision `85a51187d937d87d799be9a10fa30732ee31432c`):
+
+| Source | Bytes | SHA-256 |
+|---|---:|---|
+| `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` | 38,232,743,776 | `f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8` |
+| `Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
+| `mmproj-BF16.gguf` | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
+
+## Running it
+
+Get [NInfer-3090](https://github.com/ashalliants/ninfer-3090) and build it for the V100 from source on
+Linux ([V100 guide](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md)), then:
+
+```bash
+git clone https://github.com/ashalliants/ninfer-3090 && cd ninfer-3090
+BUILD_DIR=$HOME/build-v100 scripts/v100_build.sh ninfer ninfer-serve
+scripts/download-model.sh qwen4-35b-a3b     # the three files above and the DFlash2 drafter, pinned and checksummed
+scripts/run-v100.sh qwen4-35b-a3b           # serves on port 8080 with DFlash2 + MTP, 1M context and vision
+```
+
+The download also fetches RadixArk's DFlash2 drafter
+([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 754 MiB, pinned
+at `cb9d9b21`) from its own repository into `qwen4-35b-a3b-dflash2/` beside the model
+(`NINFER_DFLASH2=off` skips it). With it there, the launcher passes `--spec dflash2 --draft-model
+<that folder> --draft-tokens 7 --cpu-verify-misses --vision --max-context 1048576 --kv-dtype int8` and
+the n-gram volume, with the rest of the measured settings; without it, `--spec mtp --draft-tokens 2`
+(`NINFER_SPEC=mtp` chooses MTP alone either way). DFlash2 drafts beside MTP: a round takes its drafts
+while their joint probability stays at least 0.5, and MTP's otherwise, so the output is the same as
+MTP's. About 80% of the
+routed experts stay cached in VRAM; the rest live in 31.9 GiB of pinned host RAM, and during MTP
+verification the CPU computes the ones that miss the cache instead of copying them over PCIe
+(`--cpu-verify-misses`).
+
+`ninfer-serve` serves the OpenAI chat, Anthropic messages and Responses routes, with streaming, tool
+calls, reasoning and thinking budgets (the template's rungs are off, low, high and xhigh), stop
+strings, and images and video as `image_url` and `video_url` parts. One request runs at a time.
+
+## Performance (one Tesla V100-PCIE-32GB, 2026-12-05)
+
+200 W, PCIe x4, no thermal throttling. Decode is the mean of warm runs of 512 tokens at temperature
+0.6 through `ninfer-serve`:
+
+| | story | code | Chinese | French | thinking |
+|---|---:|---:|---:|---:|---:|
+| **DFlash2 + MTP** (the launcher's default with the drafter) | 105.2 | **163.2** | 95.8 | 108.5 | **163.1** |
+| MTP2 (same session, A B B A) | **110.0** | 139.7 | **103.9** | **112.0** | 133.8 |
+| MTP3 (earlier session) | 108.9 | 138.5 | 102.2 | 110.6 | 135.6 |
+
+- **Greedy** (DFlash2 against MTP2, byte-identical answers): code 187.2 against 148.9 tok/s, maths 253.6
+  against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0.
+- **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
+  117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
+
+- **Prefill**, long prompts: 1,140 tok/s at 251K tokens, 842 tok/s at 840K.
+- **Vision**: a 320 x 240 image (80 tokens) encodes in 279 ms and a 1280 x 640 one (800 tokens) in
+  285 ms, borrowing 197 and 258 MiB of the expert cache for that time. With `--vision` the decode
+  geometric mean was 118.7 and 118.6 tok/s against 119.2 and 118.1 without it (A B B A).
+
+The RTX 3090 has not been run with this model.
+
+## Accuracy
+
+No perplexity or KL-divergence measurements exist for this build yet. The conversion keeps Unsloth's
+Q8_0 bytes for every large tensor, MTP never changes greedy output, and images, a video and a chart
+with text and numbers were all described correctly on the V100.
+
+## License and credits
+
+Apache 2.0, as the base model. Model by the [Qwen team](https://huggingface.co/Qwen); GGUF conversion
+and the vision tower's mmproj by [Unsloth](https://huggingface.co/unsloth); this `.ninfer` conversion
+and the V100 engine by the [NInfer-3090](https://github.com/ashalliants/ninfer-3090) project. The DFlash2
+drafter is [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), fetched from their
+repository and not redistributed here.
+
+---
+
+**Running a 3090 or a V100?** [NInfer-3090 on GitHub](https://github.com/ashalliants/ninfer-3090) has
+every model this project supports, measured figures for each card, and the launchers to serve them.
+Issues and PRs are welcome, and a ⭐ helps others find it.

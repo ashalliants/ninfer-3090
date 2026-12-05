@@ -42,6 +42,12 @@ rem                    n-gram volume, which is read on every prompt. The script 
 rem                    goes (default: beside the model); a different folder is for a faster drive,
 rem                    since prefill from an NVMe drive measured 1.1-1.4x that from a SATA SSD. The
 rem                    launcher is then told with NINFER_NGRAM_VOLUME, which the script prints.
+rem   qwen4-35b-a3b    Qwen4-35B-A3B, this fork's exact conversion of Unsloth's Q8_0 GGUF (Apache-2.0)
+rem                    with the MTP drafter and the vision tower (WarlaxZ/Qwen4-35B-A3B-NInfer-V100):
+rem                    the model and its .part-0001 (36.8 GiB together) and a 20.3 GiB n-gram volume,
+rem                    asked about like Flash-Next's. Served on a Tesla V100 under Linux only
+rem                    (scripts/run-v100.sh); it has not been run on Windows or an RTX 3090, and
+rem                    run.bat does not serve it.
 rem
 rem To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
 rem the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
@@ -55,21 +61,24 @@ rem
 rem Environment: NINFER_MODEL_DIR (default: models\ at the repo root in a checkout, or beside this
 rem file in the release archive), NINFER_SKIP_SHA256=1 to accept a file on size alone. qwen38-27b also
 rem fetches the private godmode graft when HF_TOKEN, or `hf auth login`, grants access to it.
-rem qwen38-flash-next: NINFER_NGRAM_DIR is the folder for the n-gram volume, which skips the question.
+rem qwen38-flash-next and qwen4-35b-a3b: NINFER_NGRAM_DIR is the folder for the n-gram volume, which
+rem skips the question.
 rem
 rem Uses aria2c (16 parallel ranges) when it is on PATH, since single-stream curl against these
 rem artifacts has been observed to throttle to ~1 MB/s or stall outright; falls back to curl
 rem otherwise. Install it with `winget install aria2.aria2` or `choco install aria2` to opt in.
 
-rem Only qwen38-flash-next has continuation parts and an n-gram volume. Cleared here because setlocal
-rem inherits the caller's environment.
+rem Only the qwen38-flash-next models and qwen4-35b-a3b have continuation parts and an n-gram volume.
+rem Cleared here because setlocal inherits the caller's environment. NGRAM_GIB, NGRAM_FREE and
+rem NGRAM_TITLE describe the volume in the messages (Flash-Next's unless a block sets them); MODEL_KEY
+rem is the name the closing lines tell the user to start.
 set "PART_COUNT=0"
 set "NGRAM_NAME="
 set "NGRAM_REPO="
-rem What the n-gram volume prompt says: the model's name and the volume's size (Flash-Next's own by default).
-set "MODEL_TITLE=Qwen3.8-Flash-Next"
 set "NGRAM_GIB=27.1"
-set "NGRAM_FREE_GIB=28"
+set "NGRAM_FREE=28"
+set "NGRAM_TITLE=Qwen3.8-Flash-Next"
+set "MODEL_KEY="
 
 if "%~1"=="" goto :menu
 if /i "%~1"=="qwen38-27b" goto :model_qwen38_27b
@@ -81,6 +90,7 @@ if /i "%~1"=="qwen38-flash-next" goto :model_qwen38_flash_next
 if /i "%~1"=="qwen38-flash-next-iq3" goto :model_qwen38_flash_next_iq3
 if /i "%~1"=="qwen4-35b-a3b-q4-k-xl" goto :model_qwen4_35b_a3b_q4_k_xl
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
+if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
 goto :usage_error
@@ -96,13 +106,15 @@ echo   5 = Ternary Bonsai 2.5 27B          bonsai2-27b
 echo   6 = Qwen3.8-Flash-Next UD-IQ3_XXS    qwen38-flash-next-iq3   (preview, needs 64 GB of RAM)
 echo   7 = Inkling-2-Mini                  inkling2-mini
 echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, slower; preview)
-echo   9 = Qwen4-35B-A3B UD-Q4_K_XL      qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
+echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Linux only; needs 64 GB of RAM)
+echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo.
-choice /c 123456789 /n /m "Choose 1-9: "
+choice /c 1234567890 /n /m "Choose 1-9 or 0: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
-if errorlevel 9 goto :model_qwen4_35b_a3b_q4_k_xl
+if errorlevel 10 goto :model_qwen4_35b_a3b_q4_k_xl
+if errorlevel 9 goto :model_qwen4_35b_a3b
 if errorlevel 8 goto :model_qwen38_27b_qad
 if errorlevel 7 goto :model_inkling2_mini
 if errorlevel 6 goto :model_qwen38_flash_next_iq3
@@ -133,6 +145,7 @@ echo   qwen38-flash-next (preview)
 echo   qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)
 echo   qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)
 echo   inkling2-mini
+echo   qwen4-35b-a3b (Tesla V100, Linux)
 exit /b 0
 
 :model_qwen38_27b
@@ -207,6 +220,7 @@ set "NGRAM_REVISION=95b1b0169bd25db96ceb772a8a67cc6e87088a1f"
 set "NGRAM_SIZE=29127258112"
 set "NGRAM_SHA256=7623459b2385eef4505891c2ff133b3dd8ad4ecd0ad334c901878f3fa1d1b051"
 set "LABEL=the Qwen3.8-Flash-Next model (38.2 GiB in two files)"
+set "MODEL_KEY=qwen38-flash-next"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
@@ -228,6 +242,7 @@ set "NGRAM_REVISION=95b1b0169bd25db96ceb772a8a67cc6e87088a1f"
 set "NGRAM_SIZE=29127258112"
 set "NGRAM_SHA256=7623459b2385eef4505891c2ff133b3dd8ad4ecd0ad334c901878f3fa1d1b051"
 set "LABEL=the Qwen3.8-Flash-Next UD-IQ3_XXS model (53.17 GiB in two files)"
+set "MODEL_KEY=qwen38-flash-next-iq3"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
@@ -245,9 +260,10 @@ set "NGRAM_NAME=qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram"
 set "NGRAM_REVISION=0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b"
 set "NGRAM_SIZE=11703123968"
 set "NGRAM_SHA256=6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102"
-set "MODEL_TITLE=Qwen4-35B-A3B"
 set "NGRAM_GIB=10.9"
-set "NGRAM_FREE_GIB=11"
+set "NGRAM_FREE=11"
+set "NGRAM_TITLE=Qwen4-35B-A3B"
+set "MODEL_KEY=qwen4-35b-a3b-q4-k-xl"
 set "LABEL=the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
@@ -262,6 +278,29 @@ set "EXPECTED_SHA256=2167c0c0ff2ebb5d9dcf7ea5c8289ce13239bdc5104aac053af79a3b8cf
 set "LABEL=the Inkling-2-Mini model for the RTX 3090 (22.3 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_INKLING2_ARTIFACT"
 set "DFLASH2=1"
+goto :model_selected
+
+rem Qwen4-35B-A3B from Unsloth's Q8_0 GGUF with the MTP drafter and the vision tower. Its volume is not
+rem named <model>.ngram, so run-v100.sh passes --ngram-volume. No draft-vocab file and no DFlash2.
+:model_qwen4_35b_a3b
+set "ARTIFACT=qwen4_35b_a3b_q8_0_vision.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=Qwen4-35B-A3B-NInfer-V100"
+set "REVISION=f741ec51ec0d7c872243e5daee677dedbb08ab59"
+set "EXPECTED_SIZE=32000000000"
+set "EXPECTED_SHA256=dbbadbb297eaca01ef66692ce2518e6fed0fa9e3ad4176a6fc1cf8d46e328df9"
+set "PART_COUNT=1"
+set "PART_1_SIZE=7476022016"
+set "PART_1_SHA256=770e38072f505452c8a4f5f66933ef9060e5be3bbf85be0c31edc9bce8b0ba86"
+set "NGRAM_NAME=qwen4_35b_a3b_q8_0.ngram"
+set "NGRAM_REVISION=%REVISION%"
+set "NGRAM_SIZE=21845827584"
+set "NGRAM_SHA256=5909bab3535d295ae392c6122a0e225afe3dce608db67c3725df9c8a7cdfb6b3"
+set "NGRAM_GIB=20.3"
+set "NGRAM_FREE=21"
+set "NGRAM_TITLE=Qwen4-35B-A3B"
+set "LABEL=the Qwen4-35B-A3B model for the Tesla V100 (36.8 GiB in two files)"
+set "MODEL_KEY=qwen4-35b-a3b"
 goto :model_selected
 
 :model_selected
@@ -419,9 +458,9 @@ if defined NINFER_NGRAM_DIR set "NGRAM_DIR=!NINFER_NGRAM_DIR!"
 if defined NINFER_NGRAM_DIR set "NGRAM_DIR=!NGRAM_DIR:"=!"
 if defined NINFER_NGRAM_DIR goto :ngram_dir_chosen
 echo.
-echo !MODEL_TITLE! reads its !NGRAM_GIB! GiB n-gram volume on every prompt, and the model only once,
+echo %NGRAM_TITLE% reads its %NGRAM_GIB% GiB n-gram volume on every prompt, and the model only once,
 echo at load. Prompts were processed 1.1-1.4x faster with the volume on an NVMe drive than on a
-echo SATA SSD, so put it on your fastest drive ^(!NGRAM_FREE_GIB! GiB free^). The model can stay where it is.
+echo SATA SSD, so put it on your fastest drive (%NGRAM_FREE% GiB free). The model can stay where it is.
 echo.
 echo   Model folder: !MODEL_DIR_FULL!
 echo.
@@ -516,10 +555,28 @@ rem <model>.ngram otherwise). Not a ( ) block: a folder may contain ")".
 call :join_path NGRAM_PATH NGRAM_DIR "%NGRAM_NAME%"
 echo N-gram volume ready: !NGRAM_PATH!
 echo.
+if /i "%MODEL_KEY%"=="qwen4-35b-a3b" goto :ngram_summary_v100
+if /i "%MODEL_KEY%"=="qwen4-35b-a3b-q4-k-xl" goto :ngram_summary_serve
 echo Start it with:
 if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo   set "NINFER_NGRAM_VOLUME=!NGRAM_PATH!"
 if defined NINFER_MODEL_DIR echo   set "NINFER_MODEL_DIR=!MODEL_DIR_FULL!"
-echo   "!ROOT!run.bat" qwen38-flash-next
+echo   "!ROOT!run.bat" %MODEL_KEY%
+echo.
+exit /b 0
+rem The UD-Q4_K_XL build has no run.bat key yet: the ninfer-serve line from its model card.
+:ngram_summary_serve
+echo Start it with ninfer-serve ^(the flags from its model card's "Run it" section^):
+echo   ninfer-serve "!MODEL!" --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4
+if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo with --ngram-volume "!NGRAM_PATH!" added ^(the volume is not beside the model^).
+echo.
+exit /b 0
+rem Qwen4-35B-A3B is served on a Tesla V100 under Linux only: copy the files there and start it with
+rem run-v100.sh, which reads the volume from beside the model or from NINFER_NGRAM_VOLUME.
+:ngram_summary_v100
+echo This model is served on a Tesla V100 under Linux only ^(not yet run on Windows or an RTX 3090^).
+echo Copy the files to that machine and start it there with:
+echo   scripts/run-v100.sh qwen4-35b-a3b
+echo with NINFER_NGRAM_VOLUME set to the volume's path there if it is not beside the model.
 echo.
 exit /b 0
 

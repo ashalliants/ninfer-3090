@@ -79,7 +79,8 @@ cat > "$tmp/ninfer-serve" <<'SERVER'
 printf '%s\n' "$@" > "$NINFER_TEST_ARGS"
 SERVER
 chmod +x "$tmp/ninfer-serve"
-touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_8_27b_nvfp4_qad.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer"
+touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_8_27b_nvfp4_qad.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer" \
+  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram"
 
 # Hermetic fixtures. A developer's shell may already export NINFER_MODEL, NINFER_HOST and friends
 # -- the machine this was written on exports both -- and inheriting them makes every assertion below
@@ -579,6 +580,46 @@ refuse_flag '35B default' "$recorded" '--embedding-q4'
 recorded="$(record 35bnone NINFER_SPEC=none -- qwen36-35b-a3b)"
 refuse_flag '35B NINFER_SPEC=none' "$recorded" '--spec'
 
+# Qwen4-35B-A3B: the V100 router's flag set, whole (profiles/qwen4-35b-a3b-tuned.json plus the launcher's
+# part). Its volume is not <model>.ngram, so it is always named. Flash-Next's expert-path switches
+# (--hc-int8, --hc-fused-read, --moe-gate-up-registers) must never reach it, and nothing of the shared
+# tuned block (overlay vision, sampling guard, context fit) applies.
+recorded="$(record q4_default -- qwen4-35b-a3b)"
+expect_config 'Qwen4-35B-A3B default' "$recorded" qwen4-35b-a3b-tuned
+expect_options 'Qwen4-35B-A3B default' "$recorded" --host 127.0.0.1 --port 8080 \
+  --kv-dtype int8 --prefill-chunk 1024 --max-pending-requests 16 --pending-timeout-ms 600000 \
+  --shared-expert-stream --gdn-head-map --moe-precast-input \
+  --max-concurrency 1 --max-context 1048576 --kv-capacity 1048576 \
+  --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses \
+  --vision --ngram-volume "$tmp/qwen4_35b_a3b_q8_0.ngram" --reasoning-loop conclude \
+  --default-thinking-budget 4096 --temperature 1.0 --top-p 0.95 --top-k 20
+for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --vision-residency --fit-context --min-p; do
+  refuse_flag 'Qwen4-35B-A3B default' "$recorded" "$flag"
+done
+# With RadixArk's DFlash2 drafter downloaded (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR),
+# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher stays on MTP2.
+mkdir -p -- "$tmp/q4-df2" && touch "$tmp/q4-df2/model.safetensors"
+recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)"
+expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
+  "--spec dflash2 --draft-model $tmp/q4-df2 --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses"
+expect_flags 'Qwen4-35B-A3B NINFER_SPEC=mtp beside the drafter' \
+  "$(record q4_mtp_over NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" '--spec mtp --draft-tokens 2'
+expect_flags 'Qwen4-35B-A3B NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on' \
+  "$(record q4_unlocked NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on -- qwen4-35b-a3b)" '--allow-unlocked-host-memory'
+recorded="$(record q4_none NINFER_SPEC=none NINFER_MTP_STAGED_DRAFTS=on -- qwen4-35b-a3b)"
+for flag in --spec --draft-tokens --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses; do
+  refuse_flag 'Qwen4-35B-A3B NINFER_SPEC=none' "$recorded" "$flag"
+done
+touch "$tmp/volume.ngram"
+recorded="$(record q4_overrides NINFER_VISION=off NINFER_DRAFT_TOKENS=3 NINFER_CPU_VERIFY_MISSES=off \
+  NINFER_MTP_STAGED_DRAFTS=off NINFER_REASONING_LOOP=off NINFER_TEMPERATURE=0.7 NINFER_TOP_K=40 \
+  NINFER_CONTEXT=262144 NINFER_NGRAM_VOLUME="$tmp/volume.ngram" -- qwen4-35b-a3b)"
+expect_flags 'Qwen4-35B-A3B overrides' "$recorded" '--draft-tokens 3' '--temperature 0.7' '--top-k 40' \
+  '--max-context 262144 --kv-capacity 262144' "--ngram-volume $tmp/volume.ngram"
+for flag in --vision --cpu-verify-misses --mtp-staged-drafts --reasoning-loop; do
+  refuse_flag 'Qwen4-35B-A3B overrides' "$recorded" "$flag"
+done
+
 # Bad input is refused rather than falling through to a profile: no model, an unknown model, a
 # profile the model does not have, an unknown speculation setting -- and --help succeeds.
 serve_env=(NINFER_SERVER="$tmp/ninfer-serve" NINFER_MODEL_DIR="$tmp" NINFER_TEST_ARGS="$tmp/unused.args")
@@ -605,6 +646,20 @@ expect_exit 2 'NINFER_NGRAM_VOLUME on the 27B' clear_env "${serve_env[@]}" NINFE
 expect_exit 2 'NINFER_NGRAM_VOLUME on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp/volume.ngram" \
   "$root/run.sh" qwen36-35b-a3b
 refuse_flag '27B default' "$(record no_volume -- qwen38-27b)" '--ngram-volume'
+expect_exit 2 'Qwen4-35B-A3B two lanes' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" qwen4-35b-a3b
+expect_exit 2 'Qwen4-35B-A3B NINFER_SPEC=dflash2 without the drafter' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
+expect_exit 2 'Qwen4-35B-A3B NINFER_VISION=typo' clear_env "${serve_env[@]}" NINFER_VISION=typo "$root/run.sh" qwen4-35b-a3b
+expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME missing' clear_env "${serve_env[@]}" \
+  NINFER_NGRAM_VOLUME="$tmp/no-such.ngram" "$root/run.sh" qwen4-35b-a3b
+expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME folder' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp" \
+  "$root/run.sh" qwen4-35b-a3b
+mkdir -- "$tmp/q4-no-volume"
+touch "$tmp/q4-no-volume/qwen4_35b_a3b_q8_0_vision.ninfer"
+q4_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" \
+  NINFER_MODEL_DIR="$tmp/q4-no-volume" "$root/run.sh" qwen4-35b-a3b 2>&1)" && {
+  printf 'run.sh served Qwen4-35B-A3B without its n-gram volume\n' >&2; exit 1; }
+[[ "$q4_out" == *'download-model.sh qwen4-35b-a3b'* ]] || {
+  printf 'run.sh did not say how to get the missing Qwen4-35B-A3B volume: %s\n' "$q4_out" >&2; exit 1; }
 expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 
 # A desktop holding VRAM can leave too little for the default context, and the tuned profile is
@@ -931,7 +986,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1
@@ -1111,6 +1166,38 @@ fn_output="$(PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$fn_models" NINFER_SKIP_SHA
   fn_fail "a fetch with no volume folder failed: $fn_output"
 fn_size_ok "$fn_models/$fn_ngram" "$fn_ngram_size" || fn_fail 'did not put the volume beside the model by default'
 [[ "$fn_output" == *'--ngram-volume'* ]] && fn_fail "printed a volume override for a volume beside the model: $fn_output"
+
+# qwen4-35b-a3b goes through the same three-file path: its model, part and volume (its own name, not
+# <model>.ngram) at their pinned sizes, the volume into NINFER_NGRAM_DIR, and closing lines that name
+# its V100 launcher and, for a volume elsewhere, NINFER_NGRAM_VOLUME rather than Flash-Next's run.bat line.
+q4_fail() { printf 'download-model.sh qwen4-35b-a3b: %s\n' "$1" >&2; exit 1; }
+q4_block="$(sed -n '/^  qwen4-35b-a3b)$/,/^    ;;$/p' "$downloader")"
+q4_artifact='qwen4_35b_a3b_q8_0_vision.ninfer'
+q4_part="$q4_artifact.part-0001"
+q4_ngram='qwen4_35b_a3b_q8_0.ngram'
+q4_size="$(expected_size_of qwen4-35b-a3b)"
+q4_part_size="$(sed -n 's/^ *part_sizes=(\([0-9]\+\))$/\1/p' <<<"$q4_block")"
+q4_ngram_size="$(sed -n 's/^ *ngram_size=\([0-9]\+\)$/\1/p' <<<"$q4_block")"
+if [[ -z "$q4_size" || -z "$q4_part_size" || -z "$q4_ngram_size" ]] ||
+   ! grep -q "^ *artifact='$q4_artifact'\$" <<<"$q4_block" || ! grep -q "^ *ngram_name='$q4_ngram'\$" <<<"$q4_block"; then
+  q4_fail 'its block no longer pins the model, one part and the volume this check expects'
+fi
+grep -q 'draft_vocab=' <<<"$q4_block" && q4_fail 'fetches a draft vocabulary it does not have'
+grep -q '^ *dflash2=qwen4$' <<<"$q4_block" || q4_fail "no longer fetches RadixArk's DFlash2 drafter"
+q4_sizes="$q4_artifact=$q4_size $q4_part=$q4_part_size $q4_ngram=$q4_ngram_size config.json=2072 model.safetensors=790326352"
+q4_output="$(PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$tmp/q4-models" NINFER_NGRAM_DIR="$tmp/q4-volumes" \
+  NINFER_SKIP_SHA256=1 NINFER_TEST_FAKE_SIZES="$q4_sizes" "$downloader" qwen4-35b-a3b 2>&1 </dev/null)" ||
+  q4_fail "a fresh fetch failed: $q4_output"
+fn_size_ok "$tmp/q4-models/$q4_artifact" "$q4_size" || q4_fail 'did not promote the model at its pinned size'
+fn_size_ok "$tmp/q4-models/$q4_part" "$q4_part_size" || q4_fail 'did not promote the part at its pinned size'
+fn_size_ok "$tmp/q4-volumes/$q4_ngram" "$q4_ngram_size" || q4_fail 'did not promote the volume into NINFER_NGRAM_DIR'
+fn_size_ok "$tmp/q4-models/qwen4-35b-a3b-dflash2/model.safetensors" 790326352 &&
+  fn_size_ok "$tmp/q4-models/qwen4-35b-a3b-dflash2/config.json" 2072 ||
+  q4_fail 'did not put the DFlash2 drafter in qwen4-35b-a3b-dflash2/ beside the model'
+[[ "$q4_output" == *'run-v100.sh qwen4-35b-a3b'* &&
+   "$q4_output" == *"NINFER_NGRAM_VOLUME=\"$tmp/q4-volumes/$q4_ngram\""* &&
+   "$q4_output" == *'n-gram volume (20.3 GiB)'* && "$q4_output" != *'run.bat'* ]] ||
+  q4_fail "closing lines do not name its launcher and volume: $q4_output"
 
 # The qwen38-27b godmode graft is fetched best-effort after the model is in place. It is a pair the
 # launcher trusts by the .bin alone and the loader needs whole with its .json, so the contract is
@@ -1301,6 +1388,32 @@ if out="$(run_v100_35b NINFER_VISION_RESIDENCY=overlay 2>&1)"; then v100_fail '3
   v100_fail "35B-A3B overlay was not refused before starting: $out"
 run_v100_35b NINFER_VISION=off NINFER_VISION_RESIDENCY=overlay >/dev/null 2>&1 || v100_fail '35B-A3B text only did not start'
 ! grep -q -- '--vision' "$tmp/v100.args" || v100_fail '35B-A3B NINFER_VISION=off still passed --vision'
+
+# run-v100.sh serves Qwen4-35B-A3B with run.sh's profile for it, the FP16 tensor-core route in the server's
+# environment, and Flash-Next's context store under ~/.cache/ninfer; the stub records that variable too.
+mkdir -p -- "$tmp/q4-v100"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$NINFER_TEST_ARGS"\nprintf "%%s\\n" "${NINFER_SM70_TENSOR_CORES:-unset}" > "$NINFER_TEST_WHO"\n' \
+  > "$tmp/q4-v100/ninfer-serve"
+chmod +x "$tmp/q4-v100/ninfer-serve"
+run_v100_q4() {
+  clear_env HOME="$v100_home" NINFER_TEST_WHO="$tmp/v100.who" NINFER_TEST_ARGS="$tmp/v100.args" \
+    NINFER_MODEL_DIR="$tmp" NINFER_SERVER="$tmp/q4-v100/ninfer-serve" "$@" "$root/run-v100.sh" qwen4-35b-a3b
+}
+run_v100_q4 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B did not start'
+[[ "$(cat -- "$tmp/v100.who")" == 1 ]] || v100_fail 'Qwen4-35B-A3B did not turn on NINFER_SM70_TENSOR_CORES'
+grep -qF -- 'qwen4-35b-a3b-tuned.json' "$tmp/v100.args" || v100_fail 'Qwen4-35B-A3B did not use its profile'
+for want in '--spec mtp --draft-tokens 2' '--cpu-verify-misses' '--mtp-staged-drafts' '--vision' \
+            "--ngram-volume $tmp/qwen4_35b_a3b_q8_0.ngram" '--max-context 1048576' '--max-concurrency 1' \
+            "--context-store $v100_home/.cache/ninfer/context-store/qwen4-35b-a3b"; do
+  v100_has "$want" || v100_fail "Qwen4-35B-A3B did not pass $want"
+done
+for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --prefill-cpu-share --hot-embedding-rows; do
+  ! grep -qxF -- "$flag" "$tmp/v100.args" || v100_fail "Qwen4-35B-A3B was given Flash-Next's $flag"
+done
+grep -qE '"(hc-int8|hc-fused-read|moe-gate-up-registers)"' "$root/profiles/qwen4-35b-a3b-tuned.json" &&
+  v100_fail "the Qwen4-35B-A3B profile carries one of Flash-Next's expert-path switches"
+run_v100_q4 NINFER_SM70_TENSOR_CORES=0 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B with the tensor cores off did not start'
+[[ "$(cat -- "$tmp/v100.who")" == 0 ]] || v100_fail 'Qwen4-35B-A3B overrode NINFER_SM70_TENSOR_CORES=0'
 
 # package-release.sh ships the CLI as a link to ninfer-serve when the server runs as the CLI under the name
 # `ninfer` (apps/serve/main.cpp), and a separate `ninfer` binary otherwise. Exercise both on fake build trees in a

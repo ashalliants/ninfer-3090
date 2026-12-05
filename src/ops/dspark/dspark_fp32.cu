@@ -304,6 +304,7 @@ struct BlockAttentionArgs {
     const float *k_block, *v_block;
     std::int64_t lo;
     int capacity, n_ctx, w, group, heads, kv, run_keys, splits;
+    bool causal; // block key j only for query columns >= j
     float scale;
     float* out;
     float* parts; // [W, heads, splits, 2 + D] with splits > 1
@@ -364,21 +365,27 @@ __global__ void __launch_bounds__(kAttnThreads) block_attention_kernel(BlockAtte
 #pragma unroll
                 for (int u = 0; u < 2; ++u) { dot[u] = fmaf(qv, ks[sj + 16 * u][d], dot[u]); }
             }
+            const int column = col_of(q0 + sq);
 #pragma unroll
-            for (int u = 0; u < 2; ++u) { ps[sq][sj + 16 * u] = sj + 16 * u < nk ? dot[u] * a.scale : -INFINITY; }
+            for (int u = 0; u < 2; ++u) {
+                const int j    = sj + 16 * u;
+                const bool see = j < nk && !(a.causal && k0 + j - a.n_ctx > column);
+                ps[sq][j]      = see ? dot[u] * a.scale : -INFINITY;
+            }
         }
         __syncthreads();
-        { // online softmax: warp w takes queries 2w and 2w + 1, lane = key (every tile has a key, so the maxima are finite)
+        { // online softmax: warp w takes queries 2w and 2w + 1, lane = key. A causal tile can hide every key from a
+          // query (its maximum stays -inf): that tile adds nothing and leaves the running sums as they were.
             const int warp = tid >> 5, lane = tid & 31;
             for (int qi = warp * 2; qi < warp * 2 + 2; ++qi) {
                 const float sv  = ps[qi][lane];
                 const float top = fmaxf(warp_max(sv), row_m[qi]);
-                const float e   = expf(sv - top);
+                const float e   = top == -INFINITY ? 0.0F : expf(sv - top);
                 const float sum = warp_sum(e);
                 ps[qi][lane] = e;
                 __syncwarp();
                 if (lane == 0) {
-                    const float rescale = expf(row_m[qi] - top);
+                    const float rescale = top == -INFINITY ? 1.0F : expf(row_m[qi] - top);
                     row_scale[qi] = rescale;
                     row_l[qi]     = fmaf(row_l[qi], rescale, sum);
                     row_m[qi]     = top;
@@ -1297,7 +1304,8 @@ void dspark_block_attention_fp32(const Tensor& q, const Tensor& k_ring, const Te
     require(qc.rows == s.heads * s.head_dim && oc.rows == qc.rows && oc.cols == qc.cols, op, "q and out must be [D * heads, W]");
     require(kr.rows == kv && vr.rows == kv && kr.cols == vr.cols, op, "the rings must be [D * kv_heads, capacity]");
     require(kb.rows == kv && vb.rows == kv && kb.cols == qc.cols && vb.cols == qc.cols, op, "the block keys must be [D * kv_heads, W]");
-    const std::int64_t lo = s.window > 0 ? std::max<std::int64_t>(0, anchor - s.window) : 0;
+    require(s.first >= 0 && s.first <= anchor, op, "first must be in [0, anchor]");
+    const std::int64_t lo = std::max<std::int64_t>(s.first, s.window > 0 ? anchor - s.window : 0);
     const std::int64_t n_ctx = anchor - lo;
     require(n_ctx <= kr.cols, op, "the visible context exceeds the ring");
     require(n_ctx + qc.cols <= INT32_MAX, op, "too many keys");
@@ -1315,6 +1323,7 @@ void dspark_block_attention_fp32(const Tensor& q, const Tensor& k_ring, const Te
     a.k_block = static_cast<const float*>(k_block.data), a.v_block = static_cast<const float*>(v_block.data);
     a.lo = lo, a.capacity = static_cast<int>(kr.cols), a.n_ctx = static_cast<int>(n_ctx), a.w = static_cast<int>(qc.cols);
     a.group = s.heads / s.kv_heads, a.heads = s.heads, a.kv = kv, a.run_keys = run_tiles * kAttnKeys, a.splits = splits;
+    a.causal = s.causal;
     a.scale = 1.0F / std::sqrt(static_cast<float>(s.head_dim));
     a.out = static_cast<float*>(out.data), a.parts = static_cast<float*>(workspace.data);
     const int query_tiles = (a.group * a.w + kAttnQueries - 1) / kAttnQueries;
@@ -1607,7 +1616,10 @@ __global__ void __launch_bounds__(256) dflash2_select_kernel(const int* __restri
                 acc = fmaf(s[lane * 8 + 2 * q + 1], __uint_as_float(words[q] & 0xFFFF0000U), acc);
             }
             for (int o = 16; o > 0; o >>= 1) { acc += __shfl_xor_sync(0xFFFFFFFFU, acc, o); }
-            if (lane == 0) { e[c] = cap * tanhf((scores[i * K + c] + acc) / cap); }
+            if (lane == 0) {
+                const float raw = scores[i * K + c] + acc;
+                e[c]            = cap > 0.0F ? cap * tanhf(raw / cap) : raw; // cap 0: none
+            }
         }
         __syncthreads();
         if (threadIdx.x == 0 && pick.temperature > 0.0F) {
@@ -1714,7 +1726,7 @@ void dflash2_select(const Tensor& ids, const Tensor& scores, const Tensor& g, co
         require(cb->data != nullptr && cb->dtype == DType::BF16 && cb->is_contiguous() && cb->ne[0] == kDFlash2Rank, op, "codebooks BF16 [256, V]");
         require(reinterpret_cast<std::uintptr_t>(cb->data) % 16 == 0, op, "codebooks 16-byte aligned");
     }
-    require(tokens != nullptr && cap > 0, op, "tokens [n + 1]; cap > 0");
+    require(tokens != nullptr && cap >= 0, op, "tokens [n + 1]; cap >= 0 (0: none)");
     require(pick.temperature <= 0.0F || canonical != nullptr, op, "a sampled pick takes one uniform per draft");
     dflash2_select_kernel<<<1, 256, 0, stream>>>(static_cast<const int*>(ids.data), static_cast<const float*>(scores.data),
                                                  static_cast<const float*>(g.data), static_cast<const std::uint16_t*>(predecessor.data),

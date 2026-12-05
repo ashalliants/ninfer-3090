@@ -15,6 +15,7 @@
 #include "core/startup.h"
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
+#include "models/dflash2/release.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen4_exp/execution/lora.h"
 #include "models/qwen4_exp/lora.h"
@@ -154,8 +155,15 @@ void validate(const EngineOptions& options) {
     }
     if (options.kv_cache != KvCacheStorage::Int8Group64) { refuse("its attention cache is INT8: use --kv-dtype int8"); }
     const auto& spec = options.speculative;
-    if (spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp) {
-        refuse("drafts with its MTP drafter only: use --spec mtp");
+    // --spec dflash2 --draft-model DIR: a DFlash2 drafter beside MTP (models/qwen4_exp/program/dflash2_drafter.h); its
+    // rounds verify through MTP's, which drafts whenever DFlash2 does not, so every MTP option applies to it too.
+    const bool dflash2 = spec.backend == SpeculativeBackend::DFlash2 && !spec.draft_model.empty();
+    const bool uses_mtp = spec.backend == SpeculativeBackend::Mtp || dflash2;
+    if (spec.backend != SpeculativeBackend::None && !uses_mtp) {
+        refuse("drafts with its MTP drafter, or a DFlash2 drafter beside it: use --spec mtp or --spec dflash2 --draft-model DIR");
+    }
+    if (dflash2 && options.max_concurrency != 1) {
+        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for two lanes)");
     }
     if (spec.ngram_draft_tokens != 0) {
         refuse("has no context-lookup drafts: remove --ngram-draft-tokens");
@@ -171,9 +179,9 @@ void validate(const EngineOptions& options) {
         refuse("drafts with its full output head, so every token can already be drafted: remove "
                "--draft-context-rows");
     }
-    if (spec.backend == SpeculativeBackend::Mtp) {
+    if (uses_mtp) {
         if (spec.draft_tokens < 1 || spec.draft_tokens > 7) {
-            refuse("verifies at most 7 MTP drafts per round: use --draft-tokens 1..7");
+            refuse("verifies at most 7 drafts per round: use --draft-tokens 1..7");
         }
     } else {
         // Plain decode: no speculative field may be set, so a direct EngineOptions caller cannot
@@ -198,15 +206,15 @@ void validate(const EngineOptions& options) {
         refuse("has no context fit (its KV grows per request): remove --fit-context");
     }
     const auto& next = options.flash_next;
-    if (next.mtp_constrained.value_or(false) && spec.backend != SpeculativeBackend::Mtp) {
+    if (next.mtp_constrained.value_or(false) && !uses_mtp) {
         refuse("--mtp-constrained keeps MTP speculation on for constrained requests and needs --spec mtp: add "
                "--spec mtp or remove --mtp-constrained");
     }
-    if (next.mtp_draft_vocab != "auto" && spec.backend != SpeculativeBackend::Mtp) {
+    if (next.mtp_draft_vocab != "auto" && !uses_mtp) {
         refuse("--mtp-draft-vocab chooses the MTP drafter's head and needs --spec mtp: add --spec mtp or remove "
                "--mtp-draft-vocab");
     }
-    if (next.mtp_joint_acceptance && spec.backend != SpeculativeBackend::Mtp) {
+    if (next.mtp_joint_acceptance && !uses_mtp) {
         refuse("--mtp-joint-acceptance chooses how many MTP drafts a round verifies and needs --spec mtp: add "
                "--spec mtp or remove --mtp-joint-acceptance");
     }
@@ -234,7 +242,7 @@ void validate(const EngineOptions& options) {
         refuse("--hc-fused-read reads the int8 mixer copies that --hc-int8 makes and needs it: add --hc-int8 or "
                "remove --hc-fused-read");
     }
-    if (next.cpu_verify_misses && spec.backend != SpeculativeBackend::Mtp) {
+    if (next.cpu_verify_misses && !uses_mtp) {
         refuse("--cpu-verify-misses computes MTP verification rounds' misses on the CPU and needs --spec mtp: add "
                "--spec mtp or remove --cpu-verify-misses");
     }
@@ -243,11 +251,11 @@ void validate(const EngineOptions& options) {
         next.prefill_cpu_share.num > next.prefill_cpu_share.den) {
         refuse("--prefill-cpu-share must be a fraction in [0, 1] (denominator 1..32767)");
     }
-    if (next.gdn_async_commit && spec.backend != SpeculativeBackend::Mtp) {
+    if (next.gdn_async_commit && !uses_mtp) {
         refuse("--gdn-async-commit folds MTP verification commits on a side stream and needs --spec mtp: add "
                "--spec mtp or remove --gdn-async-commit");
     }
-    if (next.ngram_prefetch && spec.backend != SpeculativeBackend::Mtp) {
+    if (next.ngram_prefetch && !uses_mtp) {
         refuse("--ngram-prefetch reads the anchor column's n-gram rows while the MTP drafter runs and needs "
                "--spec mtp: add --spec mtp or remove --ngram-prefetch");
     }
@@ -385,7 +393,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     // The drafter (its own QSA layer and 512 device-resident Q2_0 experts, ~0.86 GiB) loads only for
     // --spec mtp; the proposal-head choice is moot: it drafts with the text head.
-    const bool mtp = options.speculative.backend == SpeculativeBackend::Mtp;
+    const bool dflash2 = options.speculative.backend == SpeculativeBackend::DFlash2 && !options.speculative.draft_model.empty();
+    const bool mtp     = options.speculative.backend == SpeculativeBackend::Mtp || dflash2; // DFlash2 verifies through MTP's rounds
     // The vision tower (0.84 GiB, pinned beside the experts) loads only for --vision.
     const bool vision = options.enable_vision;
     if (vision && !models::qwen4_exp::has_vision(reader)) {
@@ -437,6 +446,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.mtp_joint_acceptance = next.mtp_joint_acceptance;
     program_options.mtp_rows_verify      = next.mtp_rows_verify;
     program_options.mtp_staged_drafts    = next.mtp_staged_drafts;
+    if (dflash2) {
+        // The release, read once (the drafter's device forms are built with the Program).
+        program_options.dflash2       = models::dflash2::Release::load(
+            options.speculative.draft_model, {config.hidden_size, config.vocab_size, config.vocab_size});
+        program_options.dflash2_min_p = options.speculative.draft_min_p;
+        report("dflash2: " + program_options.dflash2->source() + ", up to " + std::to_string(options.speculative.draft_tokens) +
+               " drafts a round, kept while their joint probability is at least " + std::to_string(options.speculative.draft_min_p).substr(0, 4));
+    }
     if (mtp) {
         // --mtp-draft-vocab: an explicit file on any card; "tokenizer" the list derived from the
         // artifact's tokenizer (tokenizer_draft_vocab) on any card; "auto" (the default) that list where

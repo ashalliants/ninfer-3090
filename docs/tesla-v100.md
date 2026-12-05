@@ -55,7 +55,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | | Qwen4-35B-A3B (Q8_0) |
 |---|---:|
 | **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
-| **Decode**, one stream, MTP | **139.4 tok/s** on code, 109.8 story, 103.7 Chinese, 111.8 French (MTP2); 135.6 thinking (MTP3); `--cpu-verify-misses`, warm cache |
+| **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache |
 | **Prefill**, long prompts | 1,140 tok/s at 251K tokens, 842 tok/s at 840K |
 
 ## Comparison charts
@@ -1013,6 +1013,10 @@ Converted from Unsloth's Q8_0 GGUF, streamed from Hugging Face. See
 [weight conversion](weight-conversion.md) and the
 [maintainer doc](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf).
 
+Published as [WarlaxZ/Qwen4-35B-A3B-NInfer-V100](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100)
+(with the MTP drafter and the vision tower). `scripts/download-model.sh qwen4-35b-a3b` fetches the
+pinned files and checks them; `scripts/run-v100.sh qwen4-35b-a3b` serves them with the settings below.
+
 The experts take 31.9 GiB of pinned RAM, and about 80% of them are cached in VRAM. The rest are
 computed on the CPU during verification (`--cpu-verify-misses`), not copied over the x4 link.
 
@@ -1036,9 +1040,37 @@ MTP2 against MTP3 was measured in A B B A order (3 runs a leg). MTP2 is 0.5-1.5%
 code, Chinese and French and 2% slower on thinking: geometric mean 118.7-118.8 against 118.4-118.6.
 The router serves MTP2.
 
+**Images and video** (`--vision`, the artifact with the mmproj tower). Text decode is unchanged:
+with and without `--vision` on the same artifact, in A B B A order (MTP2, 3 runs a leg), the
+geometric means were 119.2 and 118.1 without it and 118.7 and 118.6 with it. The expert cache keeps
+the same 8,175 frames; `--vision` costs 10 MiB of VRAM standing. The tower (0.84 GiB) stays in
+pinned host RAM. Each prompt with images borrows expert-cache frames only while it encodes: a
+320 x 240 image (80 tokens) took 279 ms with 197 MiB lent, a 1280 x 640 one (800 tokens) 285 ms with
+258 MiB lent. Nearly all of that is streaming the 852 MiB tower over the x4 link, so it hardly grows
+with the image.
+
 The figures above use a 262,144-token envelope. A 1,048,576-token envelope measured the same with
 `--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
 prompt takes about 16 minutes.
+
+**DFlash2** (`--spec dflash2 --draft-model DIR --draft-tokens 7`, RadixArk's drafter, which
+`download-model.sh qwen4-35b-a3b` fetches; the launcher's default when it is there). It drafts beside MTP, so
+every flag above stays. A B B A against MTP2, 2026-12-05, 200 W, no thermal throttling, same conditions:
+
+| tok/s | story | code | Chinese | French | thinking | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP2, temperature 0.6 | **109.9-110.0** | 139.3-139.7 | **103.8-103.9** | **111.7-112.0** | 133.6-133.8 | 118.9-119.0 |
+| **DFlash2**, temperature 0.6 | 105.2 | **162.2-163.2** | 95.7-95.8 | 108.4-108.6 | **162.6-163.1** | **123.6-123.8** |
+| MTP2, 8 seeds | **108.1** | 131.5 | **103.9** | **107.8** | 140.2 | 117.4 |
+| **DFlash2**, 8 seeds | 102.0 | **156.9** | 94.6 | 107.1 | **165.3** | **121.8** |
+
+The first two rows are seed 7; the 8-seed rows are one reply per prompt for each of 8 seeds (sampled output depends
+on the drafts, so one seed is one trajectory). Greedy (byte-identical answers): code 187.2 against 148.9, maths 253.6
+against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter costs 239 expert-cache frames (77.5% of the experts cached instead of
+79.8%). One request at a time: two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
+(a second lane gives up MTP), 118.5 with `--mtp-rows-verify` (MTP kept for both rows, identical answers), against
+119.5-120.2 queued with MTP2 and 123.0 with DFlash2. Details in the
+[maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
 
 RTX 3090: NOT RUN.
 
