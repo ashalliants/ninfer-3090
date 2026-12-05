@@ -7,7 +7,7 @@
 // sums, built for decode. A prefill call gives each expert tens to hundreds of columns, and there they ran at about
 // 1.2K tokens/s on the V100 (UD-Q4_K_XL, every expert resident). These kernels take the same work (a job is one
 // expert's entries, dispatch order), read the same records, and write the same h rows (FP32 [entry][512]) and outputs
-// (BF16 [column][2048]), but decode each sub-block once per 32-column tile as FP16 weights (c m w - o, one rounding)
+// (BF16 [column][2048]), but decode each sub-block once per 32-column tile as FP16 weights (c m w - o in FP16 arithmetic)
 // and multiply them with WMMA (m16n16k16, FP16 in, FP32 accumulation), as Qwen3.6-35B-A3B's sm_70 prefill does
 // (ops/sparse_moe/prefill/sparse_moe_prefill_hmma_sm70.h). The activations are staged as FP16: x is the normed MoE
 // input, and h is saturated to FP16's range. Not canonical: the sums differ from the dp4a route's in their last bits,

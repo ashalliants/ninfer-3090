@@ -81,26 +81,31 @@ __device__ __forceinline__ const std::uint8_t* record_of(const MoeExpertSource& 
                       : source.host_records + static_cast<std::uint64_t>(expert) * source.record_stride;
 }
 
-// Sub-block s of `row` as 32 FP16 weights c m w - o at `out` (16-byte aligned).
+// Sub-block s of `row` as 32 FP16 weights c m w - o at `out` (16-byte aligned), in FP16 arithmetic: each signed byte
+// w becomes the FP16 1024 + (w + 128) by a byte permute (exponent byte 0x64), an exact subtraction leaves w, and one
+// HFMA2 a pair computes (c m) w - o with c m and o rounded to FP16 first. sm_70 converts int to float and float to
+// half at a quarter of its FMA rate, and the FP32 form spent two such conversions on every weight.
 template <QType F>
 __device__ __forceinline__ void decode_f16(const std::uint8_t* row, int s, const typename device::ExpertFormat<F>::Table& table,
                                            __half* out) {
     const device::Sub sub = device::ExpertFormat<F>::decode(row, s, table);
-    const float c0 = sub.c * static_cast<float>(sub.m0), c1 = sub.c * static_cast<float>(sub.m1);
-    float o = 0.0F;
-    if constexpr (device::kAffineExpert<F>) { o = sub.o; }
+    const __half2 c0 = __float2half2_rn(sub.c * static_cast<float>(sub.m0));
+    const __half2 c1 = __float2half2_rn(sub.c * static_cast<float>(sub.m1));
+    const __half2 bias = __float2half2_rn(1152.0F); // 1024 + 128
+    __half2 o = __float2half2_rn(0.0F);
+    if constexpr (device::kAffineExpert<F>) { o = __float2half2_rn(-sub.o); }
 #pragma unroll
     for (int q = 0; q < 4; ++q) { // values 8q .. 8q + 7: words 2q and 2q + 1
-        const float c = q < 2 ? c0 : c1;
+        const __half2 c = q < 2 ? c0 : c1;
         uint4 packed;
         auto* h2 = reinterpret_cast<__half2*>(&packed);
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            const int word = sub.v[2 * q + p / 2];
-            const int lo   = 16 * (p % 2); // bytes 0, 1 or 2, 3 of the word
-            const float w0 = static_cast<float>(static_cast<std::int8_t>((word >> lo) & 0xFF));
-            const float w1 = static_cast<float>(static_cast<std::int8_t>((word >> (lo + 8)) & 0xFF));
-            h2[p]          = __floats2half2_rn(fmaf(c, w0, -o), fmaf(c, w1, -o));
+            const unsigned word = static_cast<unsigned>(sub.v[2 * q + p / 2]) ^ 0x80808080U;
+            // bytes 0, 1 (p even) or 2, 3 (p odd) of the word, each under a 0x64 exponent byte
+            const unsigned bits = __byte_perm(word, 0x64646464U, p % 2 == 0 ? 0x5140U : 0x7362U);
+            const __half2 w     = __hsub2(*reinterpret_cast<const __half2*>(&bits), bias);
+            h2[p]               = __hfma2(c, w, o);
         }
         reinterpret_cast<uint4*>(out)[q] = packed;
     }
@@ -130,14 +135,16 @@ __device__ __forceinline__ uint4 f32x8_to_f16x8(float4 a, float4 b) {
 template <int Rows>
 using Acc = nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>[Rows / 64][kTiles];
 
-// One K step of a Rows x (tiles x kCols) pass: warp (wr, wc) multiplies its Rows / 4 rows by 16 columns of each live
-// column tile into acc, loading its weight fragments once for every tile.
+// One K step of a Rows x n-column pass: warp (wr, wc) multiplies its Rows / 4 rows by its 16 columns of each column
+// tile holding any of the n into acc, loading its weight fragments once for every tile. A warp whose 16 columns are all
+// past n skips them (its accumulators stay zero and are never read): an expert's call often has fewer than 16 columns.
 template <int Rows>
-__device__ __forceinline__ void mma_step(const __half* As, const __half* Bs, Acc<Rows>& acc, int tiles) {
+__device__ __forceinline__ void mma_step(const __half* As, const __half* Bs, Acc<Rows>& acc, int n) {
     using namespace nvcuda;
     constexpr int kM = Rows / 64; // m16 fragments a warp
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int wr = warp >> 1, wc = warp & 1;
+    if (wc * 16 >= n) { return; }
 #pragma unroll
     for (int ks = 0; ks < kStepK / 16; ++ks) {
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[kM];
@@ -145,7 +152,7 @@ __device__ __forceinline__ void mma_step(const __half* As, const __half* Bs, Acc
         for (int m = 0; m < kM; ++m) { wmma::load_matrix_sync(a[m], As + (wr * 16 * kM + m * 16) * kLd + ks * 16, kLd); }
 #pragma unroll
         for (int t = 0; t < kTiles; ++t) {
-            if (t < tiles) {
+            if (t * kCols + wc * 16 < n) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
                 wmma::load_matrix_sync(b, Bs + (t * kCols + wc * 16) * kLd + ks * 16, kLd);
 #pragma unroll
@@ -265,7 +272,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                     }
                 }
                 __syncthreads();
-                mma_step<kGateUpRows>(As, Bs, acc, tiles);
+                mma_step<kGateUpRows>(As, Bs, acc, n);
                 __syncthreads();
             }
         }
@@ -348,7 +355,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                 }
             }
             __syncthreads();
-            mma_step<kDownRows>(As, Bs, acc, tiles);
+            mma_step<kDownRows>(As, Bs, acc, n);
             __syncthreads();
         }
         auto* Cs = reinterpret_cast<float*>(As);
