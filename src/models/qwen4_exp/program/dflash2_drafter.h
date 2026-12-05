@@ -58,9 +58,6 @@ public:
     std::vector<std::int32_t> draft(std::span<const std::int32_t> history, std::int32_t n, std::vector<float>* probs = nullptr);
 
 private:
-    // Whether tokens_ and `history` agree on the positions [from, to).
-    [[nodiscard]] bool same(std::span<const std::int32_t> history, std::int64_t from, std::int64_t to) const;
-
     execution::Forward& forward_;
     std::int32_t hidden_, window_;
     DeviceBuffer tap_memory_;

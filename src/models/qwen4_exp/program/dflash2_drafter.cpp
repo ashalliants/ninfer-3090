@@ -2,6 +2,8 @@
 
 #include "models/qwen4_exp/program/dflash2_drafter.h"
 
+#include "models/qwen4_exp/program/dflash2_history.h"
+
 #include "ninfer/ops/cast.h"
 
 #include <algorithm>
@@ -72,11 +74,6 @@ DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig
 
 DFlash2Drafter::~DFlash2Drafter() { forward_.set_drafter_taps(nullptr); }
 
-bool DFlash2Drafter::same(std::span<const std::int32_t> history, std::int64_t from, std::int64_t to) const {
-    if (to > static_cast<std::int64_t>(history.size()) || to > static_cast<std::int64_t>(tokens_.size())) { return false; }
-    return std::equal(tokens_.begin() + from, tokens_.begin() + to, history.begin() + from);
-}
-
 void DFlash2Drafter::commit(std::span<const std::int32_t> history, std::int64_t begin, std::int32_t width, std::int32_t count) {
     if (count < 1 || count > width || begin + count > static_cast<std::int64_t>(history.size())) {
         throw std::logic_error("qwen4 dflash2: a commit outside its call");
@@ -85,7 +82,7 @@ void DFlash2Drafter::commit(std::span<const std::int32_t> history, std::int64_t 
     const std::int64_t first_tapped = begin + width - kept;
     // Continue from `begin`: on the drafter's own history (rewinding over what it shares), or from nothing.
     const dflash2::Program::State& state = program_->state();
-    if (begin <= state.position && same(history, std::max(state.first, begin - window_), begin)) {
+    if (dflash2_history::can_rewind(tokens_, history, state.first, state.position, begin, window_)) {
         program_->rewind(begin);
     } else {
         program_->restart(begin);
@@ -104,9 +101,8 @@ void DFlash2Drafter::commit(std::span<const std::int32_t> history, std::int64_t 
 }
 
 bool DFlash2Drafter::ready(std::span<const std::int32_t> history) const {
-    const std::int64_t anchor = static_cast<std::int64_t>(history.size()) - 1;
     const dflash2::Program::State& state = program_->state();
-    return anchor >= 1 && state.position == anchor && same(history, std::max<std::int64_t>(state.first, anchor - window_), anchor);
+    return dflash2_history::ready(tokens_, history, state.first, state.position, window_);
 }
 
 std::vector<std::int32_t> DFlash2Drafter::draft(std::span<const std::int32_t> history, std::int32_t n, std::vector<float>* probs) {
