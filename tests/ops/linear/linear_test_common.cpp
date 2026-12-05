@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "ops/op_tester.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/linear/common/sm70_tensor_core.h"
 
 #include <cuda_runtime.h>
 
@@ -454,6 +455,34 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                     device_activation.copy_from_host(activation_bits.data(),
                                                      device_activation.bytes);
                 }
+            }
+            // sm_70 tensor-core route: a call wider than its planned GEMM slice, in an arena with room past the
+            // query, widens the slice into it (fewer, wider GEMMs); held to the same oracle.
+            if (!invocation.graph_replay && invocation.call_form != CallForm::A16Convenience &&
+                capacity != 0 && invocation.t > ops::detail::kSm70TensorCoreSliceTokens &&
+                ops::detail::sm70_tensor_core_admits(shape.n, shape.k, invocation.t)) {
+                const std::size_t spare = static_cast<std::size_t>(invocation.t) *
+                                          (static_cast<std::size_t>(shape.k) * 2 + static_cast<std::size_t>(shape.n) * 4 + 4);
+                DeviceArena roomy(capacity + spare + (std::size_t{1} << 20));
+                output.poison();
+                ops::linear(input, weight, destination, invocation.policy, roomy, stream);
+                cuda_check(cudaStreamSynchronize(stream), "synchronize linear (wide slice)");
+                const std::string wide_label = case_label + " (wide slice)";
+                if (roomy.used() != 0 || roomy.peak_used() <= workspace.peak_used()) { // more than the planned slice took
+                    std::cerr << wide_label << ": workspace scope mismatch, or the slice did not widen\n";
+                    ++failures;
+                }
+                failures += output.verify_guards(wide_label);
+                const std::span<const std::int32_t> columns(oracle_columns.data(),
+                                                            static_cast<std::size_t>(invocation.t));
+                OutputRead actual = read_output(output.data(), shape.n, invocation.t, oracle_rows, columns,
+                                                wide_label);
+                failures += actual.failures;
+                failures += compare_output(wide_label, actual.selected,
+                                           std::span<const double>(reference_all.data(),
+                                                                   checked_elements(oracle_n, invocation.t,
+                                                                                    "reference prefix")),
+                                           activation_compute);
             }
         } catch (const std::exception& error) {
             if (unsupported_arch_refusal(error)) {
