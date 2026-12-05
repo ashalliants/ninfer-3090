@@ -694,8 +694,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         }
         out.mtp_prefill = finish(mtp_prefill);
 
+        // An n-gram copy round (mixed speculation, one lane) verifies the copy window's columns.
+        const std::int32_t wide_drafts =
+            std::max(drafts, static_cast<std::int32_t>(max_verify_drafts(plan.round_shapes)));
+        const std::int32_t wide = wide_drafts + 1;
         WorkspaceLayoutBuilder mtp_batch;
-        mtp_full_call(mtp_batch, verify, text_envelope, false);
+        mtp_full_call(mtp_batch, wide, text_envelope, false);
         WorkspaceLayoutBuilder mtp_ar;
         mtp_full_call(mtp_ar, 1, text_envelope, true);
         WorkspaceLayoutBuilder mtp_align;
@@ -703,7 +707,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         WorkspaceLayoutBuilder mtp_proposal;
         proposal_scratch(mtp_proposal, 1);
         const std::size_t accept = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-            dimension(parameters.model.resources().public_token_count), drafts, drafts, 1, 1);
+            dimension(parameters.model.resources().public_token_count), drafts, wide_drafts, 1, 1);
         out.mtp_round = std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
         out.ordinary_round = std::max(out.ordinary_round, finish(mtp_align));
         if (mtp_plain_rounds(plan)) {
@@ -720,11 +724,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const auto drafting_batches = static_cast<std::int32_t>(
             std::min(plan.max_concurrency, kMaximumDraftingConcurrency));
         for (std::int32_t batch = 1; batch <= drafting_batches; ++batch) {
-            const std::int32_t aggregate = batch * verify;
+            const std::int32_t round_verify = batch == 1 ? wide : verify;
+            const std::int32_t round_drafts = batch == 1 ? wide_drafts : drafts;
+            const std::int32_t aggregate    = batch * round_verify;
             WorkspaceLayoutBuilder target;
             matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
             target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
-                        GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
+                        GdnWorkspacePath::ReplayRecord, batch, round_verify, round_verify,
+                        text_envelope);
 
             const auto mtp_decode_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t width) {
                 const std::int32_t tokens = batch * width;
@@ -745,15 +752,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             };
 
             WorkspaceLayoutBuilder alignment;
-            mtp_decode_core(alignment, verify);
+            mtp_decode_core(alignment, round_verify);
             WorkspaceLayoutBuilder ar;
             mtp_decode_core(ar, 1);
             WorkspaceLayoutBuilder proposal;
             proposal_scratch(proposal, batch);
             const std::size_t batch_accept =
                 ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                    dimension(parameters.model.resources().public_token_count), drafts, drafts,
-                    batch, batch);
+                    dimension(parameters.model.resources().public_token_count), drafts,
+                    round_drafts, batch, batch);
             out.mtp_round = std::max({out.mtp_round, finish(target), finish(alignment), finish(ar),
                                       finish(proposal), batch_accept});
         }
@@ -1175,11 +1182,14 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("n-gram minimum match must be in [4,64]");
     }
     if (options.speculative.ngram_draft_tokens != 0) {
-        // A copy round verifies a copy beside DFlash2's sparse verifier. Its window is bounded by
-        // the 16-column verification domain and may equal the drafter's own window (a copy family
-        // of its own, keyed by kind; batched rounds then propose straight into the frame).
-        if (options.speculative.backend != SpeculativeBackend::DFlash2) {
-            throw std::invalid_argument("n-gram copy drafting requires the DFlash2 backend");
+        // A copy round verifies a copy beside DFlash2's sparse verifier, or beside MTP's (mixed
+        // speculation: the round verifies the copy at the copy window and proposes the MTP window
+        // for the next round). Its window is bounded by the 16-column verification domain and may
+        // equal the drafter's own window (a copy family of its own, keyed by kind; batched rounds
+        // then propose straight into the frame).
+        if (options.speculative.backend != SpeculativeBackend::DFlash2 &&
+            options.speculative.backend != SpeculativeBackend::Mtp) {
+            throw std::invalid_argument("n-gram copy drafting requires the DFlash2 or MTP backend");
         }
         if (options.speculative.ngram_draft_tokens > kDFlashDecodeMaximumDrafts ||
             options.speculative.ngram_draft_tokens < options.speculative.draft_tokens) {
@@ -1378,6 +1388,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             impl->graph_allowance_bytes =
                 checked_mul(per_batch_allowance * lora_variants, impl->max_concurrency,
                             "MTP exact-b graph allowance");
+            // The n-gram copy family (mixed speculation) captures one lane's rounds at the copy
+            // window; charged like a wide neural class, which errs toward refusing.
+            for (const SpeculativeRoundShape& shape : impl->round_shapes) {
+                if (shape.kind != SpeculativeRoundKind::Copy) { continue; }
+                const auto copy_profiles = mtp_graph_profiles(
+                    impl->capacity, shape.verify_drafts, impl->draft_window, target_attention);
+                const std::size_t copy_allowance = graph_topology_allowance(
+                    copy_profiles,
+                    [&](GraphExecutionProfile profile) {
+                        const std::uint64_t final_visible = std::min<std::uint64_t>(
+                            impl->capacity, static_cast<std::uint64_t>(profile.max) +
+                                                shape.verify_drafts + impl->draft_window);
+                        return (final_visible <= 4096 ? 16ULL : 90ULL) * kMiB;
+                    },
+                    "MTP copy graph allowance");
+                impl->graph_allowance_bytes =
+                    checked_add(impl->graph_allowance_bytes, copy_allowance * lora_variants,
+                                "MTP copy graph allowance");
+            }
         } else {
             const auto class_allowance = [&](const SpeculativeRoundShape& shape,
                                              std::uint32_t batch_size) {

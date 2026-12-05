@@ -419,17 +419,25 @@ void ProgramImpl::prepare_graphs() {
         using execution::SpeculativePhase;
         const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
         // An MTP round verifies its own proposal: a neural family at the draft window, and one
-        // at each narrower window a batch width runs (mtp_batch_window).
+        // at each narrower window a batch width runs (mtp_batch_window). A copy family (an n-gram
+        // copy beside --spec mtp) verifies a copy at its wider window and proposes the window of
+        // batch width one for the next round; copies run one lane only (decode_mtp_batch).
         const std::uint32_t verify_drafts = round.shape.verify_drafts;
         const bool copy_round             = round.shape.kind == SpeculativeRoundKind::Copy;
-        if (mtp && (verify_drafts == 0 || verify_drafts > draft_window || copy_round)) {
-            throw std::logic_error("MTP runs only neural families up to the draft window");
+        if (mtp && (verify_drafts == 0 || (!copy_round && verify_drafts > draft_window) ||
+                    (copy_round && verify_drafts < draft_window))) {
+            throw std::logic_error(
+                "MTP runs neural families up to the draft window and copies above it");
         }
+        const std::uint32_t proposal_drafts =
+            mtp && copy_round ? mtp_batch_window[0] : verify_drafts;
         // The family's batch widths: MTP captures only the widths whose window it is.
         const std::uint32_t family_batch_limit =
-            round_family_batch_limit(round.shape, max_concurrency, draft_window);
+            mtp && copy_round ? 1U
+                              : round_family_batch_limit(round.shape, max_concurrency, draft_window);
         const auto family_holds_batch = [&](std::uint32_t batch) {
-            return !mtp || mtp_batch_window[batch - 1U] == verify_drafts;
+            if (!mtp) { return true; }
+            return copy_round ? proposal_drafts != 0 : mtp_batch_window[batch - 1U] == verify_drafts;
         };
         bool family_used = false;
         for (std::uint32_t batch = 1; batch <= family_batch_limit; ++batch) {
@@ -437,7 +445,7 @@ void ProgramImpl::prepare_graphs() {
         }
         if (!family_used) { continue; }
         std::optional<qwen3_5::MtpDecodeState> mtp_frame;
-        if (mtp) { mtp_frame.emplace(io.mtp_decode->narrowed(verify_drafts)); }
+        if (mtp) { mtp_frame.emplace(io.mtp_decode->verification_view(verify_drafts, proposal_drafts)); }
         // sm_86 topology classes: MTP breaks on the target's attention routes; DFlash breaks per
         // exact B, because its verify attention route changes with the batch's query width.
         const auto& attention = *parameters.model.config().text.attention;
@@ -449,7 +457,8 @@ void ProgramImpl::prepare_graphs() {
             .target_storages      = target_kv_storages(kv_layers),
             .multiprocessor_count = device.multiprocessor_count()};
         const auto forward_profiles_for = [&](std::uint32_t batch) {
-            auto profiles = mtp ? mtp_graph_profiles(capacity, verify_drafts, target_attention)
+            auto profiles = mtp ? mtp_graph_profiles(capacity, verify_drafts, proposal_drafts,
+                                                     target_attention)
                                 : dflash_graph_profiles(speculative_backend, capacity,
                                                         verify_drafts, batch, target_attention);
             validate_graph_profiles(profiles, capacity - 1, "speculative forward");
@@ -498,9 +507,9 @@ void ProgramImpl::prepare_graphs() {
             if (mtp) {
                 auto state = mtp_context(adapted);
                 execution::mtp_decode_batch(
-                    state, batch, verify_drafts,
-                    mtp_causal_attention_envelopes(frontier, verify_drafts, capacity), executable,
-                    phase);
+                    state, batch, verify_drafts, proposal_drafts,
+                    mtp_causal_attention_envelopes(frontier, verify_drafts, proposal_drafts, capacity),
+                    executable, phase);
             } else {
                 auto state = dflash_context(adapted);
                 execution::dflash_decode_batch(state, batch, verify_drafts,
@@ -515,8 +524,8 @@ void ProgramImpl::prepare_graphs() {
             if (mtp) {
                 auto state = mtp_context(adapted);
                 execution::capture_mtp_decode_batch(
-                    state, batch, verify_drafts,
-                    mtp_causal_attention_envelopes(frontier, verify_drafts, capacity),
+                    state, batch, verify_drafts, proposal_drafts,
+                    mtp_causal_attention_envelopes(frontier, verify_drafts, proposal_drafts, capacity),
                     profile.definition, phase);
             } else {
                 auto state = dflash_context(adapted);

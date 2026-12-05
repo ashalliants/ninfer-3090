@@ -80,18 +80,18 @@ std::vector<ops::CausalAttentionLaunchShape> dflash_verify_shape(std::uint32_t c
 // autoregressive draft steps (T=1). The round's envelopes carry only a maximum, so this is exactly
 // what a profile captured at that frontier records.
 std::vector<ops::CausalAttentionLaunchShape> mtp_attention_shapes(
-    std::uint32_t capacity, std::uint32_t draft_window, std::uint32_t frontier,
-    const MtpGraphAttention& attention) {
+    std::uint32_t capacity, std::uint32_t draft_window, std::uint32_t proposal_window,
+    std::uint32_t frontier, const MtpGraphAttention& attention) {
     const auto visible = [capacity](std::uint64_t value) {
         return static_cast<std::uint32_t>(std::min<std::uint64_t>(capacity, value));
     };
     std::vector<ops::CausalAttentionLaunchShape> shapes;
-    shapes.reserve(draft_window);
+    shapes.reserve(proposal_window);
     shapes.push_back(ops::causal_softmax_attention_launch_shape(
         attention.geometry, attention.storage,
         {1U, visible(static_cast<std::uint64_t>(frontier) + draft_window + 1ULL)}, 1,
         static_cast<std::int32_t>(draft_window) + 1, {nullptr, attention.multiprocessor_count}));
-    for (std::uint32_t step = 0; step + 1 < draft_window; ++step) {
+    for (std::uint32_t step = 0; step + 1 < proposal_window; ++step) {
         shapes.push_back(ops::causal_softmax_attention_launch_shape(
             attention.geometry, attention.storage,
             {1U, visible(static_cast<std::uint64_t>(frontier) + draft_window + step + 2ULL)}, 1,
@@ -243,18 +243,28 @@ std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacit
 std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
                                                       std::uint32_t draft_window,
                                                       const MtpGraphAttention& attention) {
-    if (draft_window == 0 || capacity == 0) { return {}; }
+    return mtp_graph_profiles(capacity, draft_window, draft_window, attention);
+}
+
+std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
+                                                      std::uint32_t draft_window,
+                                                      std::uint32_t proposal_window,
+                                                      const MtpGraphAttention& attention) {
+    if (draft_window == 0 || proposal_window == 0 || capacity == 0) { return {}; }
     // Bound the final AR window E+2K at split-policy transitions until the grid reaches its cap.
     std::vector<std::uint32_t> ends;
     const auto add_shifted = [&](std::uint32_t visible_end, std::uint32_t offset) {
         if (visible_end >= offset) { ends.push_back(visible_end - offset); }
     };
     for (const std::uint32_t visible_end : {128U, 512U, 2048U, 4096U, 8198U, 16390U, 32768U}) {
-        add_shifted(visible_end, 2 * draft_window);
+        add_shifted(visible_end, draft_window + proposal_window);
     }
     // Target verify and MTP batch both have T=K+1 and W=E+K+1. Preserve one concrete INT8
     // implementation per range at the T=4/5/6 launch boundaries.
-    if (draft_window == 3) {
+    // (A copy round, which verifies wider than it proposes, takes its breaks from the launch
+    // shapes below.)
+    if (draft_window != proposal_window) {
+    } else if (draft_window == 3) {
         add_shifted(1029, draft_window + 1);
     } else if (draft_window == 4) {
         for (const std::uint32_t visible_end : {128U, 512U, 1029U}) {
@@ -272,7 +282,7 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
     // exactly when every attention in the round enqueues the same number of kernels.
     const std::uint32_t max_frontier = capacity - 1;
     const auto shapes                = [&](std::uint32_t frontier) {
-        return mtp_attention_shapes(capacity, draft_window, frontier, attention);
+        return mtp_attention_shapes(capacity, draft_window, proposal_window, frontier, attention);
     };
     std::vector<std::uint32_t> changes;
     if (attention.target_storages.empty()) {
@@ -365,13 +375,20 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
 execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,
                                                                       std::uint32_t k,
                                                                       std::uint32_t capacity) {
+    return mtp_causal_attention_envelopes(max_frontier, k, k, capacity);
+}
+
+execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,
+                                                                      std::uint32_t k,
+                                                                      std::uint32_t proposal_k,
+                                                                      std::uint32_t capacity) {
     const auto visible = [capacity](std::uint64_t value) {
         return static_cast<std::uint32_t>(std::min<std::uint64_t>(capacity, value));
     };
     execution::MtpCausalAttentionEnvelopes out;
     out.target_verify = {1, visible(static_cast<std::uint64_t>(max_frontier) + k + 1ULL)};
     out.batch         = out.target_verify;
-    for (std::uint32_t step = 0; step + 1 < k; ++step) {
+    for (std::uint32_t step = 0; step + 1 < proposal_k; ++step) {
         out.ar[step] = {1, visible(static_cast<std::uint64_t>(max_frontier) + k + step + 2ULL)};
     }
     return out;

@@ -378,6 +378,39 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     }
 }
 
+MtpDecodeState MtpDecodeState::verification_view(std::uint32_t verify_drafts,
+                                                 std::uint32_t proposal_drafts) const {
+    // current_drafts is [allocated drafts, rows]; next_drafts is [rows, allocated drafts].
+    const auto allocated = static_cast<std::uint32_t>(current_drafts.ne[0]);
+    if (verify_drafts == 0 || verify_drafts > allocated || proposal_drafts == 0 ||
+        proposal_drafts > static_cast<std::uint32_t>(next_drafts.ne[1])) {
+        throw std::invalid_argument("MTP round width exceeds its allocated frame");
+    }
+    if (verify_drafts == allocated && proposal_drafts == allocated) { return *this; }
+    MtpDecodeState result = *this;
+    const auto drafts     = static_cast<std::int32_t>(verify_drafts);
+    const auto width      = drafts + 1;
+    const auto rows       = current_drafts.ne[1];
+    const auto steps      = std::max(static_cast<std::int32_t>(proposal_drafts) - 1, 1);
+    for (Tensor* tensor : {&result.target_rope_positions, &result.licensed_tokens,
+                           &result.verify_ids, &result.target_positions, &result.target_argmax,
+                           &result.alignment_ids}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {width, rows});
+    }
+    result.current_drafts =
+        Tensor(current_drafts.data, current_drafts.dtype, {drafts, rows});
+    for (Tensor* tensor : {&result.target_hidden, &result.target_logits, &result.alignment_hidden}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {tensor->ne[0], width, rows});
+    }
+    result.next_drafts = Tensor(next_drafts.data, next_drafts.dtype,
+                                {rows, static_cast<std::int32_t>(proposal_drafts)});
+    for (Tensor* tensor :
+         {&result.ar_positions, &result.ar_rope_positions, &result.ar_valid_columns}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {rows, steps});
+    }
+    return result;
+}
+
 DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
                                      std::uint32_t batch_capacity, std::uint32_t draft_window) {
     if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
