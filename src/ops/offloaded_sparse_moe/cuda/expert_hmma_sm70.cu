@@ -528,7 +528,9 @@ __device__ __forceinline__ Q6Raw q6_load(const std::uint8_t* b, int q) {
     const int lane  = static_cast<int>(threadIdx.x) & 31;
     const int next  = (lane & ~12) | (((q + 1) & 3) << 2);    // the row's lane of quad pair q + 1
     // Word x of the block from aligned words: misaligned, the low half of aligned x and the high half of aligned x + 1,
-    // which the lane of quad pair q + 1 loaded (quad pair 0 sends quad pair 3 its next index's).
+    // which the lane of quad pair q + 1 loaded. The shuffled value is the one the *source* lane passes: each lane reads
+    // from quad pair q + 1 and so serves quad pair q - 1. Quad pairs 1-3 serve 0-2 their own index i; quad pair 0
+    // serves quad pair 3, whose next word starts the following 16 bytes, so it passes index i + 1 (hence q == 0).
     std::uint32_t a[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) { a[i] = (i < 8 || mis) ? __ldg(w + q + 4 * i) : 0U; }
