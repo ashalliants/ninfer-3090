@@ -120,8 +120,9 @@ was measured on 2026-12-05 at 200 W with no thermal throttling, through `ninfer-
 labelling requests, each a shared 190-token instruction plus a unique 150-word item, answered with a
 one-word label (greedy, thinking off). The flags were MTP2 (`--spec mtp --draft-tokens 2
 --mtp-joint-acceptance`), `--max-concurrency 8 --prefill-batch-tokens 4096 --prefill-chunk 4096
---ngram-ram-mib auto`, int8 KV and a 32K context. With 8 requests in flight it ran at **6.83-6.96
-requests/s** over three runs, against 3.33 without batched prefill. With 1 in flight it ran at 4.02.
+--ngram-ram-mib auto`, int8 KV and a 32K context. With 8 requests in flight it ran at **7.79-8.21
+requests/s** over three runs, against 4.64-4.70 without batched prefill. With 1 in flight it ran at
+5.03. The same server prefills a 9.1K-token prompt in 3.09-3.10 s (about 2,930 tok/s).
 [Conditions](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#qwen4-35b-a3b).
 
 ## Run it

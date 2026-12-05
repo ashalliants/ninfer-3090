@@ -167,6 +167,7 @@ These are the model defaults it sets:
 | `NINFER_SM70_FLASH_PACKED_KV=0` | 27B, 35B-A3B | Runs prompt attention (17 or more columns, one sequence) over an `rk8v4` or `rk4v4` cache on the emulated FA2 prompt kernel instead of the default FP16 flash route that `int8` KV takes: 35B-A3B 1,098 instead of 3,117 tok/s at 40.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0` | 35B-A3B | Prefills the shared expert (Q8 gate/up and down) on its emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 2,402 instead of 2,836 tok/s at 4.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_HMMA=0` | 35B-A3B | Prefills the routed experts (Q4 gate/up, Q5/Q6 down) on the emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 765 instead of 1,160 tok/s at 4.2K tokens |
+| `NINFER_SM70_MOE_EXPERT_MARLIN=0` | Qwen4-35B-A3B UD-Q4_K_XL | Prefills the K-quant routed experts (Q4_K / Q5_K gate/up, Q5_K / Q6_K down) on the WMMA block kernels instead of the default barrier-free warp kernels: a 9.1K-token prompt in 3.87-3.92 instead of 3.37-3.38 s (512-token GEMM slices both); a number limits the warp kernels to experts with at most that many columns |
 | `NINFER_SM70_Q8_VERIFY_A8=0` | 35B-A3B | Runs the Q8 mixer projections of an MTP3 verify (the GDN and attention input projections, 12,288 and 9,216 x 2,048, and the 2,048 x 4,096 output projections) on the A16 streaming GEMV instead of the default int8-activation `dp4a` passes under `--verify-a8`: 5-14% slower MTP3, decode-path KLD at four tokens 2.71e-3 instead of 3.37e-3 |
 | `NINFER_SM70_VERIFY_PROMPT_ATTN=1` | 35B-A3B | Lets a DFlash or MTP verify of 6-16 columns take the FA2 prompt attention kernel at short contexts (its RTX 3090 limits, up to 288-1,024 keys) instead of the default small-T routes; the prompt kernel is emulated `mma.sync` on Volta: DFlash K7 structured JSON 293 instead of 319 tok/s |
 | `NINFER_SM70_Q6_35_STREAM=0` | 35B-A3B | Runs the Q6 output head of a 2-32-column call (an MTP3 verify) on the emulated `mma.sync` sliced-K kernels and the one-token call on the A16 GEMV, instead of the default streaming GEMV (int8-activation `dp4a` passes of eight under `--verify-a8`): 4.1 instead of 0.5 ms per MTP3 verify |
@@ -1091,20 +1092,28 @@ throttling:
 
 | UD-Q4_K_XL on a Tesla V100, 160 requests | Requests/s |
 |---|---:|
-| **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **6.83-6.96** |
-| 8 in flight, batched, n-gram table on disk | 5.58 |
-| 8 in flight, no batching | 3.33 |
-| 1 in flight, the same flags | 4.02 |
+| **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **7.79-8.21** |
+| 8 in flight, batched, n-gram table on disk (2 runs: cold, then in the page cache) | 6.17, 8.00 |
+| 8 in flight, no batching (2 runs) | 4.64-4.70 |
+| 1 in flight, the same flags (2 runs) | 5.03 |
 | Qwen3.6-35B-A3B, the same job, 8 in flight (1 in flight) | 6.67 (5.85) |
 
-Three changes give the gain. First, batched prefill (`--prefill-batch-tokens`): several prompts
+Four changes give the gain. First, batched prefill (`--prefill-batch-tokens`): several prompts
 prefill as one step, and a thinking-off prompt no longer takes a second two-token step. Second, the
-FP16 tensor-core expert kernels for prefill-width calls. Third, the n-gram table held in RAM
-(`--ngram-ram-mib auto`, 10.9 GiB). A finish also no longer waits for its context-cache endpoint to be
-written to RAM, which had cost about 21 ms per request. Labels from batched and unbatched runs agree
-to rounding, not bit for bit (see [serving.md](serving.md#execution-behavior)). With one request in
-flight the build is slower than Qwen3.6-35B-A3B (4.02 against 5.85). The Q8_0 build was not measured
-on this job.
+sm_70 expert kernels for prefill-width calls: warp kernels that decode the K-quant experts straight
+into tensor-core fragments with no block barriers (expert time per 340-token request 79 -> 62 ms).
+Third, the dense projections' cuBLAS GEMMs run in slices of up to 4,096 tokens instead of 512. Fourth,
+the n-gram table held in RAM (`--ngram-ram-mib auto`, 10.9 GiB). A finish also no longer waits for its
+context-cache endpoint to be written to RAM, which had cost about 21 ms per request. Labels from
+batched and unbatched runs agree to rounding, not bit for bit (see
+[serving.md](serving.md#execution-behavior)); one request at a time, repeated runs and server starts
+give the same labels. With one request in flight the build is still slower than Qwen3.6-35B-A3B
+(5.03 against 5.85); with 8 it is faster (7.79-8.21 against 6.67). The Q8_0 build was not measured on
+this job.
+
+The same server (one request in flight) prefills a unique 9.1K-token prompt in **3.09-3.10 s**, about
+**2,930 tok/s** (request time with 8 tokens out, three prompts of 9,092-9,136 tokens). With the WMMA
+expert kernels and 512-token GEMM slices it took 3.87-3.92 s.
 
 RTX 3090: NOT RUN.
 

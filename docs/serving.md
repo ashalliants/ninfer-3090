@@ -3493,9 +3493,10 @@ including the rewrite frontier two tokens before the end of a thinking-off chat 
 every such prompt would take a second step that reads every expert again for just two columns. A
 labelling job (a shared 190-token instruction, a unique 150-word item, a one-word answer, greedy,
 thinking off, 8 requests in flight, 160 requests) on the UD-Q4_K_XL build on a Tesla V100 (200 W, no
-throttling, MTP2) ran at **6.83-6.96 requests/s** with `--prefill-batch-tokens 4096 --prefill-chunk
-4096 --ngram-ram-mib auto`, against 3.33 without batching. With the n-gram table read from disk
-instead of held in RAM it ran at 5.58. Qwen3.6-35B-A3B ran the same job at 6.67 on the same card.
+throttling, MTP2) ran at **7.79-8.21 requests/s** with `--prefill-batch-tokens 4096 --prefill-chunk
+4096 --ngram-ram-mib auto`, against 4.64-4.70 without batching. With the n-gram table read from disk
+instead of held in RAM it ran at 6.17 on a cold page cache. Qwen3.6-35B-A3B ran the same job at 6.67
+on the same card.
 
 `--prefill-order shortest` changes which resident prefill takes each turn. In rotation, two prompts
 prefilling side by side share the card step by step, and since one prefill step already uses the whole
