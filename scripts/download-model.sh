@@ -200,7 +200,7 @@ case "${1:-}" in
     ngram_sha256='6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102'
     ngram_gib='10.9'
     ngram_title='Qwen4-35B-A3B'
-    serve_hint='ulimit -l unlimited; ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4 (see the model card, Run it)'
+    serve_hint='ulimit -l unlimited && ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4'
     label='the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
     ;;
@@ -515,7 +515,15 @@ if [ -n "$ngram_name" ]; then
   # The server reads <model>.ngram beside the model unless --ngram-volume (in run.bat,
   # NINFER_NGRAM_VOLUME) names another file. Flash-Next is served on Windows only. Qwen4-35B-A3B's
   # volume has its own name: its launchers pass it from beside the model, or from NINFER_NGRAM_VOLUME.
-  if [ -n "$serve_hint" ]; then
+  if [ -n "$serve_hint" ] && [ "${serve_hint#*<model>}" != "$serve_hint" ]; then
+    # A direct ninfer-serve line (no launcher reads NINFER_NGRAM_VOLUME for it): the model's path, and the
+    # volume's when it is not beside the model.
+    hint="${serve_hint/<model>/\"$model\"}"
+    [ "$ngram_dir" = "$model_dir" ] || hint="$hint --ngram-volume \"$ngram_dir/$ngram_name\""
+    printf 'Serve with:  %s\n' "$hint"
+    printf 'If ulimit -l fails (WSL caps the hard limit at 64 MB), raise it for your shell first:\n'
+    printf '  sudo prlimit --memlock=unlimited:unlimited --pid $$  (run in the shell you start the server from)\n'
+  elif [ -n "$serve_hint" ]; then
     printf 'Serve with:  %s\n' "$serve_hint"
     if [ "$ngram_dir" != "$model_dir" ]; then
       printf 'The volume is not beside the model, so set NINFER_NGRAM_VOLUME="%s"\n' "$ngram_dir/$ngram_name"
