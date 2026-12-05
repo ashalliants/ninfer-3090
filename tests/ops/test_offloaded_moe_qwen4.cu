@@ -76,6 +76,11 @@ const std::vector<QType> kFormats = [] {
     std::vector<QType> out(std::begin(kRecordFormats), std::end(kRecordFormats));
     out.push_back(QType::GGML_REC_Q2_0_Q2_0);
     out.push_back(QType::GGML_REC_Q8_0_Q8_0);
+    // Unsloth's UD-Q4_K_XL: the four K-quant pairs its layers use (and the drafter's Q5_K + Q5_K).
+    out.push_back(QType::GGML_REC_Q4_K_Q5_K);
+    out.push_back(QType::GGML_REC_Q5_K_Q6_K);
+    out.push_back(QType::GGML_REC_Q4_K_Q6_K);
+    out.push_back(QType::GGML_REC_Q5_K_Q5_K);
     return out;
 }();
 

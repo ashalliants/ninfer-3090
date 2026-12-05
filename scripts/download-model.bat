@@ -88,6 +88,7 @@ if /i "%~1"=="qwen36-27b" goto :model_qwen36_27b
 if /i "%~1"=="qwen36-35b-a3b" goto :model_qwen36_35b_a3b
 if /i "%~1"=="qwen38-flash-next" goto :model_qwen38_flash_next
 if /i "%~1"=="qwen38-flash-next-iq3" goto :model_qwen38_flash_next_iq3
+if /i "%~1"=="qwen4-35b-a3b-q4-k-xl" goto :model_qwen4_35b_a3b_q4_k_xl
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
 if /i "%~1"=="-h" goto :usage_help
@@ -106,11 +107,13 @@ echo   6 = Qwen3.8-Flash-Next UD-IQ3_XXS    qwen38-flash-next-iq3   (preview, ne
 echo   7 = Inkling-2-Mini                  inkling2-mini
 echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, slower; preview)
 echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Linux only; needs 64 GB of RAM)
+echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo.
-choice /c 123456789 /n /m "Choose 1-9: "
+choice /c 1234567890 /n /m "Choose 1-9 or 0: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 10 goto :model_qwen4_35b_a3b_q4_k_xl
 if errorlevel 9 goto :model_qwen4_35b_a3b
 if errorlevel 8 goto :model_qwen38_27b_qad
 if errorlevel 7 goto :model_inkling2_mini
@@ -140,6 +143,7 @@ echo   qwen36-27b
 echo   qwen36-35b-a3b
 echo   qwen38-flash-next (preview)
 echo   qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)
+echo   qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)
 echo   inkling2-mini
 echo   qwen4-35b-a3b (Tesla V100, Linux)
 exit /b 0
@@ -239,6 +243,28 @@ set "NGRAM_SIZE=29127258112"
 set "NGRAM_SHA256=7623459b2385eef4505891c2ff133b3dd8ad4ecd0ad334c901878f3fa1d1b051"
 set "LABEL=the Qwen3.8-Flash-Next UD-IQ3_XXS model (53.17 GiB in two files)"
 set "MODEL_KEY=qwen38-flash-next-iq3"
+set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
+goto :model_selected
+
+:model_qwen4_35b_a3b_q4_k_xl
+rem Unsloth's UD-Q4_K_XL build of Qwen4-35B-A3B (Apache-2.0), with the model's own MTP drafter and no vision
+rem tower. Its n-gram volume (the model is bound to it) is in the same repository; both files are pinned to
+rem the revision that holds them.
+set "ARTIFACT=qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090"
+set "REVISION=0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b"
+set "EXPECTED_SIZE=25322546944"
+set "EXPECTED_SHA256=59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9"
+set "NGRAM_NAME=qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram"
+set "NGRAM_REVISION=0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b"
+set "NGRAM_SIZE=11703123968"
+set "NGRAM_SHA256=6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102"
+set "NGRAM_GIB=10.9"
+set "NGRAM_FREE=11"
+set "NGRAM_TITLE=Qwen4-35B-A3B"
+set "MODEL_KEY=qwen4-35b-a3b-q4-k-xl"
+set "LABEL=the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
@@ -530,10 +556,18 @@ call :join_path NGRAM_PATH NGRAM_DIR "%NGRAM_NAME%"
 echo N-gram volume ready: !NGRAM_PATH!
 echo.
 if /i "%MODEL_KEY%"=="qwen4-35b-a3b" goto :ngram_summary_v100
+if /i "%MODEL_KEY%"=="qwen4-35b-a3b-q4-k-xl" goto :ngram_summary_serve
 echo Start it with:
 if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo   set "NINFER_NGRAM_VOLUME=!NGRAM_PATH!"
 if defined NINFER_MODEL_DIR echo   set "NINFER_MODEL_DIR=!MODEL_DIR_FULL!"
 echo   "!ROOT!run.bat" %MODEL_KEY%
+echo.
+exit /b 0
+rem The UD-Q4_K_XL build has no run.bat key yet: the ninfer-serve line from its model card.
+:ngram_summary_serve
+echo Start it with ninfer-serve ^(the flags from its model card's "Run it" section^):
+echo   ninfer-serve "!MODEL!" --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4
+if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo with --ngram-volume "!NGRAM_PATH!" added ^(the volume is not beside the model^).
 echo.
 exit /b 0
 rem Qwen4-35B-A3B is served on a Tesla V100 under Linux only: copy the files there and start it with

@@ -75,7 +75,7 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n' \
     "${0##*/}" >&2
 }
 
@@ -182,6 +182,26 @@ case "${1:-}" in
     ngram_sha256='7623459b2385eef4505891c2ff133b3dd8ad4ecd0ad334c901878f3fa1d1b051'
     draft_vocab=1
     label='the Qwen3.8-Flash-Next UD-IQ3_XXS model (53.17 GiB in two files)'
+    tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
+    ;;
+  # Unsloth's UD-Q4_K_XL build of Qwen4-35B-A3B (Apache-2.0), with the model's own MTP drafter and no vision
+  # tower. It has its own n-gram volume (the model is bound to it), in the same repository; both files are
+  # pinned to the revision that holds them.
+  qwen4-35b-a3b-q4-k-xl)
+    artifact='qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer'
+    owner='WarlaxZ'
+    repo='Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090'
+    revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
+    expected_size=25322546944
+    expected_sha256='59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9'
+    ngram_name='qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram'
+    ngram_revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
+    ngram_size=11703123968
+    ngram_sha256='6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102'
+    ngram_gib='10.9'
+    ngram_title='Qwen4-35B-A3B'
+    serve_hint='ulimit -l unlimited && ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4'
+    label='the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
     ;;
   # Qwen4-35B-A3B (qwen4exp, the Flash-Next engine path) from Unsloth's Q8_0 GGUF, with the MTP drafter
@@ -495,7 +515,15 @@ if [ -n "$ngram_name" ]; then
   # The server reads <model>.ngram beside the model unless --ngram-volume (in run.bat,
   # NINFER_NGRAM_VOLUME) names another file. Flash-Next is served on Windows only. Qwen4-35B-A3B's
   # volume has its own name: its launchers pass it from beside the model, or from NINFER_NGRAM_VOLUME.
-  if [ -n "$serve_hint" ]; then
+  if [ -n "$serve_hint" ] && [ "${serve_hint#*<model>}" != "$serve_hint" ]; then
+    # A direct ninfer-serve line (no launcher reads NINFER_NGRAM_VOLUME for it): the model's path, and the
+    # volume's when it is not beside the model.
+    hint="${serve_hint/<model>/\"$model\"}"
+    [ "$ngram_dir" = "$model_dir" ] || hint="$hint --ngram-volume \"$ngram_dir/$ngram_name\""
+    printf 'Serve with:  %s\n' "$hint"
+    printf 'If ulimit -l fails (WSL caps the hard limit at 64 MB), raise it for your shell first:\n'
+    printf '  sudo prlimit --memlock=unlimited:unlimited --pid $$  (run in the shell you start the server from)\n'
+  elif [ -n "$serve_hint" ]; then
     printf 'Serve with:  %s\n' "$serve_hint"
     if [ "$ngram_dir" != "$model_dir" ]; then
       printf 'The volume is not beside the model, so set NINFER_NGRAM_VOLUME="%s"\n' "$ngram_dir/$ngram_name"

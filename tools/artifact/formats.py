@@ -136,6 +136,11 @@ GGML_REC_IQ3_S_IQ4_NL = GgmlExpertRecordFormat("ggml_rec_iq3_s_iq4_nl", GGML_IQ3
 GGML_REC_IQ4_XS_IQ4_NL = GgmlExpertRecordFormat("ggml_rec_iq4_xs_iq4_nl", GGML_IQ4_XS, GGML_IQ4_NL)
 # Q8_0 throughout: Unsloth's Qwen4-35B-A3B Q8_0 GGUF and its MTP drafter's experts.
 GGML_REC_Q8_0_Q8_0 = GgmlExpertRecordFormat("ggml_rec_q8_0_q8_0", GGML_Q8_0, GGML_Q8_0)
+# Unsloth's UD-Q4_K_XL Qwen4-35B-A3B GGUF: a K-quant per layer for gate/up and for down.
+GGML_REC_Q4_K_Q5_K = GgmlExpertRecordFormat("ggml_rec_q4_k_q5_k", GGML_Q4_K, GGML_Q5_K)
+GGML_REC_Q5_K_Q6_K = GgmlExpertRecordFormat("ggml_rec_q5_k_q6_k", GGML_Q5_K, GGML_Q6_K)
+GGML_REC_Q4_K_Q6_K = GgmlExpertRecordFormat("ggml_rec_q4_k_q6_k", GGML_Q4_K, GGML_Q6_K)
+GGML_REC_Q5_K_Q5_K = GgmlExpertRecordFormat("ggml_rec_q5_k_q5_k", GGML_Q5_K, GGML_Q5_K)
 # The pairs of the GSQ-RCO V4.1-Flash IQ2_XXS build, which picks gate/up and down types per layer:
 GGML_REC_IQ1_M_IQ1_M = GgmlExpertRecordFormat("ggml_rec_iq1_m_iq1_m", GGML_IQ1_M, GGML_IQ1_M)
 GGML_REC_IQ2_XXS_IQ1_M = GgmlExpertRecordFormat("ggml_rec_iq2_xxs_iq1_m", GGML_IQ2_XXS, GGML_IQ1_M)
@@ -198,6 +203,10 @@ GGML_RECORD_FORMATS = MappingProxyType(
             GGML_REC_IQ3_S_IQ4_NL,
             GGML_REC_IQ4_XS_IQ4_NL,
             GGML_REC_Q8_0_Q8_0,
+            GGML_REC_Q4_K_Q5_K,
+            GGML_REC_Q5_K_Q6_K,
+            GGML_REC_Q4_K_Q6_K,
+            GGML_REC_Q5_K_Q5_K,
             GGML_REC_IQ1_M_IQ1_M,
             GGML_REC_IQ2_XXS_IQ1_M,
             GGML_REC_IQ2_XXS_IQ2_XXS,
@@ -336,6 +345,10 @@ __all__ = [
     "GGML_REC_IQ3_S_IQ4_NL",
     "GGML_REC_IQ4_XS_IQ4_NL",
     "GGML_REC_Q8_0_Q8_0",
+    "GGML_REC_Q4_K_Q5_K",
+    "GGML_REC_Q5_K_Q6_K",
+    "GGML_REC_Q4_K_Q6_K",
+    "GGML_REC_Q5_K_Q5_K",
     "GGML_REC_IQ1_M_IQ1_M",
     "GGML_REC_IQ2_XXS_IQ1_M",
     "GGML_REC_IQ2_XXS_IQ2_XXS",

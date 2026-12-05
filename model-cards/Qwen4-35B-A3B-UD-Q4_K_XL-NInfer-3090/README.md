@@ -1,0 +1,163 @@
+---
+library_name: ninfer
+pipeline_tag: text-generation
+inference: false
+license: apache-2.0
+base_model: Qwen/Qwen4-35B-A3B
+base_model_relation: quantized
+tags:
+  - ninfer
+  - qwen4
+  - moe
+  - conversational
+  - cuda
+  - rtx-3090
+  - gguf-derived
+  - unsloth
+---
+
+# Qwen4-35B-A3B, Unsloth UD-Q4_K_XL, for NInfer on the RTX 3090
+
+> **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and release builds these artifacts are made and tested with. Releases, issues and updates live there, and a star helps others find it.
+
+This is Unsloth's [Dynamic `UD-Q4_K_XL` GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) of
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (40 layers, 256 routed experts, 8 active)
+rewritten into NInfer's `.ninfer` container for the RTX 3090 fork,
+[ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090), with the model's own MTP drafter.
+It averages about 5.3 bits per routed weight and the whole model is 25 GB, so it fits a 24 GB card with
+most of its experts resident and runs with 32 GB of RAM. It is not a Transformers checkpoint,
+Safetensors distribution or GGUF file, and it needs this fork's executables.
+
+## What the conversion does
+
+Every value is stored as the source holds it, with the two exceptions below.
+
+- **Text weights** (from `UD-Q4_K_XL`): block tensors keep their GGML blocks byte for byte. The routed
+  experts' gate and up are Q4_K or Q5_K and their down Q5_K or Q6_K, chosen per layer by Unsloth (16 layers
+  Q4_K+Q5_K, 16 Q5_K+Q6_K, 8 Q4_K+Q6_K). Each layer's 256 experts become one bank in `ggml_expert_record_v1`,
+  one record per expert holding its gate, up and down blocks unchanged, so an expert moves between host RAM
+  and the GPU as one byte range. The dense projections and shared experts of the text layers are Q8_0 and the
+  output head is Q6_K.
+- **Q4_K and Q5_K are read exactly.** The engine computes their dot products in the same integer arithmetic on
+  the GPU and the CPU (each 32-value sub-block's scale and minimum are applied as an exact integer sum
+  and one fused multiply-add), so a CPU-served expert matches a GPU-served one bit for bit. The GPU test
+  (`ninfer_offloaded_moe_qwen4_test`) checks this for every record pair in this file.
+- **Exception 1: the token embedding.** Unsloth stores it as IQ4_NL, which the engine cannot gather. It is
+  stored as Q8_0 blocks holding exactly the same values (an IQ4_NL value is the block scale times a
+  codebook entry, and a Q8_0 value is the block scale times an int8, so the codebook entries become the int8
+  values; no value changes). The file grows by 0.25 GB for it.
+- **Exception 2: values rounded to BF16.** The model reads some tensors as BF16 (the drafter's dense
+  matrices among them). Where Unsloth stores such a tensor as Q8_0 or Q5_K it is decoded exactly to FP32 and rounded once to nearest even: 333,515,091 values in 302
+  text tensors, and 50,111,709 values in the drafter. Each changes by at most half a BF16 step (a relative
+  error of at most 2^-8). Nothing else is rounded.
+- **MTP drafter** (component `mtp`): the NextN block that Unsloth's GGUF carries (layer 40), with its experts as
+  one more record bank (Q5_K gate and up, Q5_K down); its dense matrices, Q5_K in the GGUF, are read as BF16.
+- **N-gram volume**: the model's per-layer-embedding ("engram") n-gram table, 160,003,584 IQ4_NL rows from
+  the same GGUF. The artifact is bound to this volume's id and the server refuses any other. It is a
+  separate 11.7 GB file, read on every prompt.
+- **No vision tower.** This conversion was run without Unsloth's `mmproj`, so the file takes text only.
+
+## Files
+
+| File | Bytes | SHA-256 | Read |
+|---|---:|---|---|
+| `qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer` (the model) | 25,322,546,944 | `59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9` | once, at load |
+| `qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram` (n-gram volume) | 11,703,123,968 | `6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102` | on every prompt |
+
+The model is one artifact (id `e2e55da7f1c646778a979357ef69e6ba`, components `text` and `mtp`, 863 objects).
+`artifact-manifest.json` lists the same files and the sources.
+
+```bash
+sha256sum --check SHA256SUMS
+```
+
+## Hardware
+
+- **GPU:** RTX 3090 (24 GB). In the runs below, with MTP and a 32,768-token INT8 KV cache, 8,117 of the
+  10,240 routed experts were resident in VRAM (79.3%, 17.4 GiB) beside 3.65 GiB of dense weights; a
+  plain run at 8,192 tokens held 8,545 (83.4%).
+- **RAM:** the rest of the experts (about 5.0 GiB) are pinned in host RAM, plus a 4 GiB prefix cache that
+  the server shrinks if it cannot spare it. Started on a 32 GB machine with 27.8 GiB available.
+- **Locked memory (Linux and WSL):** the server pins that RAM, and its refusal at startup names the limit. A default
+  `ulimit -l` (64 MB) is far too low: raise it for the server's process (`ulimit -l unlimited`, or
+  `LimitMEMLOCK=infinity` for a service) rather than use `--allow-unlocked-host-memory`, which the server
+  warns is likely to be very slow at that shortfall (not tried here).
+- **Disk:** 37.0 GB: the model and the n-gram volume (keep the volume on an SSD).
+
+## Measurements
+
+One RTX 3090 (315 W power limit), WSL2 Ubuntu, one request at a time, 32,768-token context, INT8 KV,
+`--partial-ram-residency`, the n-gram volume from this repository, greedy decoding with thinking on,
+600 generated tokens, a short prompt. Speeds are the server's own `predicted_per_second`; each cell
+is the median of three runs (the first run of a prompt is the slowest while the expert cache fills). The
+GPU's throttle reasons, sampled at the end of a run, showed only the software power cap, not temperature.
+
+| Prompt | no MTP* | MTP, 2 drafts | MTP, 3 drafts | MTP, 4 drafts | MTP, 5 drafts | MTP, 7 drafts |
+|---|---:|---:|---:|---:|---:|---:|
+| code | | 197.0 | 180.5 | 171.4 | 161.0 | 142.5 |
+| story | | 177.9 | 165.2 | 153.3 | 143.4 | 127.0 |
+| thinking (a word problem) | | 210.9 | 202.2 | 189.9 | 178.3 | 158.3 |
+| Chinese | | 181.8 | 168.4 | 157.6 | 147.4 | 130.9 |
+| French | | 184.7 | 171.7 | 158.9 | 148.8 | 131.9 |
+| **mean of the five** | | **190.4** | 177.6 | 166.2 | 155.8 | 138.1 |
+
+\* Without MTP the model was run once, for a 300-token story: **129 tok/s**, not a median and not the same
+prompts, so it is not in the table. Two drafts is the best of the counts tried here, on every prompt; one draft
+was not tried.
+
+Start-up: the engine is ready in 20-26 s from a warm disk cache. Prefill: 34-39 token prompts only, so none
+is a prefill speed (about 330-400 tok/s on those). Not measured: long prompts, long outputs, two lanes,
+perplexity or any task benchmark, other GPUs.
+
+## Run it
+
+```bash
+sha256sum --check SHA256SUMS
+
+ulimit -l unlimited        # needs a raised hard limit (see Hardware)
+ninfer-serve qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer \
+  --ngram-volume qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram --partial-ram-residency \
+  --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 \
+  --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit \
+  --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4
+```
+
+`scripts/download-model.sh qwen4-35b-a3b-q4-k-xl` in the fork fetches both files at a pinned revision and
+checks each one's size and SHA-256. The Flash-Next flag `--moe-gate-up-registers` is refused by this model
+(its experts have another shape): leave it out.
+
+## Provenance
+
+| Field | Value |
+|---|---|
+| Base model | `Qwen/Qwen4-35B-A3B` (Apache-2.0) |
+| Text weights and drafter | `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187d937d87d799be9a10fa30732ee31432c`: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (24,719,106,144 bytes, `c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8`) and `...-00002-of-00002.gguf` (11,520,258,240 bytes, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`) |
+| Recipe | `qwen4_exp_gguf` |
+| Converter | `python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer --ngram-out qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram` |
+
+The GGUF hashes are those Hugging Face reports for that revision, and the local copies that were converted
+have the same SHA-256 values. Unsloth's repository also holds an importance matrix; this conversion does
+not use it, because it re-quantizes nothing: the quantization is Unsloth's own.
+
+## Limits
+
+- **A preview.** It loads, serves and answers coherently on the RTX 3090, and that is what has been
+  checked. There is **no perplexity, no task benchmark and no comparison with the full-precision model or
+  with another quantization** here, and the independent checker used for the fork's other builds
+  (`tests/convert/qwen4_exp_verify.py`) has **not** been run on this file.
+- **Text only, one request at a time by default**, INT8 KV only, as for the fork's other Qwen4 builds.
+- **Tested on WSL2 with 32 GB of RAM and an RTX 3090.** Windows, other Linux hosts, other GPUs, and
+  machines with less RAM were not tried.
+- **Rounded tensors.** Part of the BF16-read tensors were rounded once from Q8_0 (above); their effect on
+  output was not measured separately.
+- **Only the speeds above are measured**; nothing here is extrapolated from another card or build.
+
+## License
+
+The weights are Qwen's. Qwen4-35B-A3B is released under the **Apache License 2.0**, included here as
+`LICENSE`, and this conversion is distributed under the same license. A quantization does not change the
+license of the weights it encodes.
+
+---
+
+Built and maintained by [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090). Development is sponsored by [NeverMetered](https://nevermetered.com/?ref=ninfer-3090-hf), hosted Qwen3.8-27B for coding agents.

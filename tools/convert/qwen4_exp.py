@@ -63,7 +63,7 @@ from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
 from .resources import token_domain
 from .sources.gguf import GgufError, GgufModel, tensor_source
-from .sources.logical import array_source
+from .sources.logical import EncodedRows, LogicalSource, array_source
 
 ARCHITECTURE = "qwen4exp"
 _KEY = ARCHITECTURE + "."
@@ -811,7 +811,8 @@ def _check_shapes(gguf: GgufModel, config: dict) -> None:
 # mix the engine cannot run fails at conversion, naming the tensor, rather than at load.
 _LINEAR_FORMATS = frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q4_k", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0"})
 _FORMATS_BY_ROLE = {
-    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q6_k", "ggml_q8_0"}),
+    # IQ4_NL (Unsloth's UD-Q4_K_XL) is stored as Q8_0, which holds its values exactly (iq4_nl_as_q8_0).
+    "token_embd.weight": frozenset({"ggml_iq4_xs", "ggml_iq3_s", "ggml_q5_k", "ggml_q6_k", "ggml_q8_0", "ggml_iq4_nl"}),
     "output.weight": frozenset({"ggml_iq4_xs", "ggml_q6_k", "ggml_q5_k", "ggml_q8_0"}),
     "ffn_down_shexp.weight": _LINEAR_FORMATS | {"ggml_iq4_nl", "ggml_q2_0"},
     **{suffix: _LINEAR_FORMATS for suffix in (
@@ -835,6 +836,37 @@ def _check_formats(gguf: GgufModel, layers: int) -> None:
             f"{', '.join(sorted(f.removeprefix('ggml_').upper() for f in allowed))}); IQ2 and IQ3_XXS "
             "types serve routed experts only"
         )
+
+
+_KVALUES_IQ4_NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.int8)
+
+
+def iq4_nl_as_q8_0(source: LogicalSource) -> LogicalSource:
+    """An IQ4_NL tensor as Q8_0 blocks holding exactly the same values.
+
+    An IQ4_NL value is ``d * kvalues_iq4nl[code]`` and a Q8_0 value ``d * q`` with an int8 ``q``, so a 32-value block
+    keeps its fp16 ``d`` and stores the codebook entries as its ``q`` (34 bytes in place of 18). The engine has an
+    embedding gather for Q8_0 and not for IQ4_NL.
+    """
+    if source.read_encoded is None:
+        raise GgufError(f"{source.label}: an IQ4_NL tensor must expose its blocks")
+    read_encoded = source.read_encoded
+
+    def encoded(begin: int, end: int) -> EncodedRows:
+        rows = read_encoded(begin, end)
+        if rows.format != "ggml_iq4_nl":
+            raise GgufError(f"{source.label}: expected ggml_iq4_nl rows, got {rows.format}")
+        blocks = rows.codes.numpy().reshape(end - begin, -1, 18)
+        out = np.empty(blocks.shape[:2] + (34,), dtype=np.uint8)
+        out[..., :2] = blocks[..., :2]
+        codes = blocks[..., 2:]
+        out[..., 2:18] = _KVALUES_IQ4_NL[codes & 0x0F].view(np.uint8)
+        out[..., 18:34] = _KVALUES_IQ4_NL[codes >> 4].view(np.uint8)
+        return EncodedRows(
+            "ggml_q8_0", torch.from_numpy(out.reshape(end - begin, -1)), torch.empty((end - begin, 0), dtype=torch.uint8)
+        )
+
+    return LogicalSource(source.shape, source.label, source.read_values, encoded)
 
 
 def _record_format(gguf: GgufModel, layer: int) -> str:
@@ -1101,6 +1133,8 @@ def build_model(
         source = tensor_source(gguf, item.gguf, shape=item.shape[::-1] if transposed else item.shape)
         # Unassigned block tensors fall back to their exact FP32 decode, never a rounding.
         direct_format = tensor.type.format if tensor.type.dtype is not None else "fp32"
+        if item.gguf == "token_embd.weight" and tensor.type.format == "ggml_iq4_nl":
+            source, direct_format = iq4_nl_as_q8_0(source), "ggml_q8_0"
         rule = NARROWED.get(layer_suffix(item.gguf))
         if rule is not None:
             # The rules (and the verifier's inverse) are defined on the F32 words; any other source

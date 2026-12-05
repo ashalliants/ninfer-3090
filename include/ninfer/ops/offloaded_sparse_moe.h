@@ -73,6 +73,10 @@ namespace ninfer::ops {
  *   (MoeCpuChannel). Every positive T; an expert with any number of columns.
  *   GGML_REC_Q2_0_Q2_0 (the MTP drafter's Q2_0 gate/up and down) is supported on the narrow route
  *   only: an expert of such a call takes at most offloaded_moe::kMaxColumns columns.
+ *   The K-quant pairs of Qwen4-35B-A3B's UD-Q4_K_XL build (GGML_REC_Q4_K_Q5_K, GGML_REC_Q5_K_Q6_K,
+ *   GGML_REC_Q4_K_Q6_K, GGML_REC_Q5_K_Q5_K) are served at kQwen4A3bShape ([E, 2048, 512]) only, on
+ *   the shape-aware route (record_geometry(format, shape), moe_experts_narrow, or moe_experts with
+ *   x.ne[0] == 2048); record_geometry(format) without a shape refuses them.
  *
  * Numeric:
  *   moe_experts is exact under its arithmetic: every output bit depends only on the record and the

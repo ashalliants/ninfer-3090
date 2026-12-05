@@ -372,13 +372,13 @@ QType bound_format(const artifact::Reader& reader, const PendingWeight& weight) 
 }
 
 // The token embedding and output head formats the forward runs (ops::embedding and projection_fp32's
-// GGML head): the GGUF packs' IQ4_XS, IQ3_S, Q6_K or Q8_0 embedding, and IQ4_XS, Q6_K, Q5_K or Q8_0 head.
+// GGML head): the GGUF packs' IQ4_XS, IQ3_S, Q5_K, Q6_K or Q8_0 embedding, and IQ4_XS, Q6_K, Q5_K or Q8_0 head.
 void require_text_formats(const artifact::Reader& reader, const std::vector<PendingWeight>& pending,
                           const TextWeights& text, bool hot_embedding) {
     const QType embedding = bound_format(reader, pending.at(text.token_embedding.index));
-    if (embedding != QType::GGML_IQ4_XS && embedding != QType::GGML_IQ3_S && embedding != QType::GGML_Q6_K &&
-        embedding != QType::GGML_Q8_0) {
-        throw ArtifactError("text/token_embedding: expected ggml_iq4_xs, ggml_iq3_s, ggml_q6_k or ggml_q8_0 rows, got " +
+    if (embedding != QType::GGML_IQ4_XS && embedding != QType::GGML_IQ3_S && embedding != QType::GGML_Q5_K &&
+        embedding != QType::GGML_Q6_K && embedding != QType::GGML_Q8_0) {
+        throw ArtifactError("text/token_embedding: expected ggml_iq4_xs, ggml_iq3_s, ggml_q5_k, ggml_q6_k or ggml_q8_0 rows, got " +
                             std::string(artifact::format_name(embedding)));
     }
     require_hot_embedding_format(embedding, hot_embedding ? 1U : 0U);
@@ -574,11 +574,13 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     std::optional<ExpertBank> mtp_bank;
     if (p.mtp && p.mtp->moe) {
         mtp_bank = expert_bank(bound.at(p.mtp->moe->experts.index), p.config, /*device=*/true);
-        // Strata's drafter (Flash-Next) has Q2_0 records; Qwen4-35B-A3B's NextN drafter keeps its GGUF's Q8_0.
-        const bool q8 = mtp_bank->format == QType::GGML_REC_Q8_0_Q8_0 && p.config.hidden_size == 2048;
-        if (mtp_bank->format != QType::GGML_REC_Q2_0_Q2_0 && !q8) {
+        // Strata's drafter (Flash-Next) has Q2_0 records; Qwen4-35B-A3B's NextN drafter keeps its GGUF's Q8_0, or
+        // Q5_K (UD-Q4_K_XL's drafter experts are Q5_K throughout).
+        const bool q4a3b = p.config.hidden_size == 2048;
+        const bool kept  = mtp_bank->format == QType::GGML_REC_Q8_0_Q8_0 || mtp_bank->format == QType::GGML_REC_Q5_K_Q5_K;
+        if (mtp_bank->format != QType::GGML_REC_Q2_0_Q2_0 && !(kept && q4a3b)) {
             throw ArtifactError("mtp: the drafter's experts must be ggml_rec_q2_0_q2_0 records (or "
-                                "ggml_rec_q8_0_q8_0 at hidden 2048)");
+                                "ggml_rec_q8_0_q8_0 or ggml_rec_q5_k_q5_k at hidden 2048)");
         }
     }
     std::optional<qwen3_5::VisionOverlayLayout> layout;

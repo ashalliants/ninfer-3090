@@ -560,6 +560,24 @@ __device__ void copy_precast_columns(Column column, int n, const std::int8_t* __
     }
 }
 
+// The exact int32 sum of one sub-block's 32 activation codes (canonical_ggml.h step 4b), for the affine formats
+// only; 0 for the rest, where the compiler drops it.
+template <QType F>
+__device__ __forceinline__ int code_sum(const int4& a0, const int4& a1) {
+    if constexpr (moe::device::kAffineExpert<F>) {
+        int sum = __dp4a(0x01010101, a0.x, 0);
+        sum     = __dp4a(0x01010101, a0.y, sum);
+        sum     = __dp4a(0x01010101, a0.z, sum);
+        sum     = __dp4a(0x01010101, a0.w, sum);
+        sum     = __dp4a(0x01010101, a1.x, sum);
+        sum     = __dp4a(0x01010101, a1.y, sum);
+        sum     = __dp4a(0x01010101, a1.z, sum);
+        return __dp4a(0x01010101, a1.w, sum);
+    } else {
+        return 0;
+    }
+}
+
 // The canonical rowdot of R consecutive rows (shared memory, row_bytes apart) against n <= NC A8
 // columns (shared memory), the whole warp: lane l takes sub-blocks l, l + 32, ... of every row, each
 // row keeping its own lane partials, so the rows' latency chains overlap without changing any row's
@@ -586,6 +604,7 @@ __device__ __forceinline__ void row_dots(const std::uint8_t* rows, std::uint32_t
                 const int4* a  = reinterpret_cast<const int4*>(q + (c * groups + s) * canon::kA8Values);
                 const int4 a0  = a[0], a1 = a[1];
                 const float da = d[c * groups + s];
+                const int sum  = code_sum<F>(a0, a1);
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     int lo = __dp4a(w[r].v[0], a0.x, 0);
@@ -597,6 +616,9 @@ __device__ __forceinline__ void row_dots(const std::uint8_t* rows, std::uint32_t
                     hi     = __dp4a(w[r].v[6], a1.z, hi);
                     hi     = __dp4a(w[r].v[7], a1.w, hi);
                     v[r][c] = canon::accumulate(v[r][c], w[r].c, da, w[r].m0 * lo + w[r].m1 * hi);
+                    if constexpr (moe::device::kAffineExpert<F>) {
+                        v[r][c] = canon::accumulate_offset(v[r][c], w[r].o, da, sum);
+                    }
                 }
             }
         }
@@ -647,6 +669,7 @@ __device__ __forceinline__ void row_dots_half16(const std::uint8_t* rows, std::u
             const int4* a  = reinterpret_cast<const int4*>(q + (c * groups + s) * canon::kA8Values);
             const int4 a0  = a[0], a1 = a[1];
             const float da = d[c * groups + s];
+            const int sum  = code_sum<F>(a0, a1);
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int lo = __dp4a(w[r].v[0], a0.x, 0);
@@ -658,6 +681,9 @@ __device__ __forceinline__ void row_dots_half16(const std::uint8_t* rows, std::u
                 hi     = __dp4a(w[r].v[6], a1.z, hi);
                 hi     = __dp4a(w[r].v[7], a1.w, hi);
                 v[r][c] = canon::accumulate(v[r][c], w[r].c, da, w[r].m0 * lo + w[r].m1 * hi);
+                if constexpr (moe::device::kAffineExpert<F>) {
+                    v[r][c] = canon::accumulate_offset(v[r][c], w[r].o, da, sum);
+                }
             }
         }
     }
@@ -1161,6 +1187,18 @@ void launch_down_format(QType down, const MoeDispatch& dispatch, const MoeExpert
                 return;
             }
             break;
+        case QType::GGML_Q5_K:
+        case QType::GGML_Q6_K:
+            // K-quant records (Unsloth's UD-Q4_K_XL): this shape only too.
+            if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
+                if (down == QType::GGML_Q5_K) {
+                    run(std::integral_constant<QType, QType::GGML_Q5_K>{});
+                } else {
+                    run(std::integral_constant<QType, QType::GGML_Q6_K>{});
+                }
+                return;
+            }
+            break;
         default: break;
         }
     } else {
@@ -1310,6 +1348,20 @@ void launch_pass(QType gate_up, QType down, int columns, const bf16* x, const Mo
             return;
         }
         require(false, "Q8_0 expert records are built for the [E, 2048, 512] shape only");
+        return;
+    case QType::GGML_Q4_K:
+    case QType::GGML_Q5_K:
+        if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
+            if (gate_up == QType::GGML_Q4_K) {
+                launch_pass_format<Dm, QType::GGML_Q4_K>(columns, down, x, dispatch, source, g, top_k, job_records,
+                                                         flags, base, jobs, h_rows, outputs, precast, stream);
+            } else {
+                launch_pass_format<Dm, QType::GGML_Q5_K>(columns, down, x, dispatch, source, g, top_k, job_records,
+                                                         flags, base, jobs, h_rows, outputs, precast, stream);
+            }
+            return;
+        }
+        require(false, "K-quant expert records are built for the [E, 2048, 512] shape only");
         return;
     default: require(false, "unsupported gate/up format");
     }
@@ -1956,6 +2008,12 @@ bool qwen4_q8_record(QType gate_up, QType down) noexcept {
     return gate_up == QType::GGML_Q8_0 && down == QType::GGML_Q8_0;
 }
 
+// K-quant records (Unsloth's UD-Q4_K_XL: Q4_K or Q5_K gate/up with a Q5_K or Q6_K down) likewise.
+bool qwen4_kquant_record(QType gate_up, QType down) noexcept {
+    return (gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K) &&
+           (down == QType::GGML_Q5_K || down == QType::GGML_Q6_K);
+}
+
 // The validated call of moe_experts_narrow for one instantiation, from its first launch on.
 template <class Dm>
 void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
@@ -2068,9 +2126,11 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
     } else {
         require((qwen_gate_up_part(geometry.gate_up) &&
                  (geometry.down == QType::GGML_Q2_0 || geometry.down == QType::GGML_IQ4_NL)) ||
-                    qwen4_q8_record(geometry.gate_up, geometry.down),
+                    qwen4_q8_record(geometry.gate_up, geometry.down) ||
+                    qwen4_kquant_record(geometry.gate_up, geometry.down),
                 "the [E, 2048, 512] narrow route serves IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and IQ4_XS "
-                "gate/up parts with Q2_0 or IQ4_NL downs, and Q8_0 records");
+                "gate/up parts with Q2_0 or IQ4_NL downs, Q8_0 records, and Q4_K or Q5_K gate/up with Q5_K or Q6_K "
+                "downs");
     }
     const Geometry g = device_geometry(geometry);
     require(dsv4 ? narrow_slices_fit<Dsv4Dims>(g) : narrow_slices_fit<Qwen4A3bDims>(g),
