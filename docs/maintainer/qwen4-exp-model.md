@@ -332,7 +332,8 @@ are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
   or more columns, `NINFER_SM70_MOE_EXPERT_HMMA=0` turns them off). They decode each Q8_0, Q4_K or
   Q5_K gate/up sub-block, and each Q8_0, Q5_K or Q6_K down sub-block, once per pass as FP16. Each
   pass multiplies two 32-column tiles by WMMA. Registers are capped at 128, so two CTAs share an
-  SM. On the labelling job, two tiles ran 6.11-6.19 requests/s, against about 5.45 for one or four
+  SM where shared memory allows it: Q4_K gate/up (45 KiB a CTA) and Q5_K or Q6_K down (40 or 44
+  KiB). Q5_K or Q8_0 gate/up (49 or 61 KiB) and Q8_0 down (52 KiB) run one CTA per SM. On the labelling job, two tiles ran 6.11-6.19 requests/s, against about 5.45 for one or four
   tiles. `ninfer_offloaded_moe_qwen4_test` checks widths up to 4,608. The tensor-core route is held to
   the A8 formula's own distance from exact FP64 plus 2^-8, since above 64 columns the CPU route that
   defines the canonical sums does not serve.

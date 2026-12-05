@@ -161,8 +161,7 @@ private:
     std::vector<Descriptors> sync_;
     std::size_t descriptors_hint_ = 0;
     std::vector<Descriptors> async_;
-    cudaEvent_t written_ = nullptr; // after the last copy_async()
-    bool any_async_      = false;
+    bool any_async_ = false;
     std::uint64_t sequence_ = 0;
     // Per slab: the copy_async() sequence number that last wrote it and its descriptor set. That
     // write is finished when the set has run a later one (a set is reused only once idle).

@@ -97,11 +97,6 @@ HostTier::HostTier(std::uint32_t slabs, std::size_t slab_bytes, std::size_t desc
         descriptors_hint_ = std::max<std::size_t>(descriptors, 64);
         sync_.emplace_back();
         allocate(sync_.back(), descriptors_hint_ * sizeof(GatherCopy));
-        if (cudaEventCreateWithFlags(&written_, cudaEventDisableTiming) != cudaSuccess) {
-            (void)cudaGetLastError();
-            written_ = nullptr;
-            throw std::runtime_error("cudaEventCreate failed");
-        }
     } catch (...) {
         for (Descriptors& d : sync_) {
             if (d.done != nullptr) { cudaEventDestroy(d.done); }
@@ -140,13 +135,13 @@ HostTier::~HostTier() {
         if (d.done != nullptr) { cudaEventDestroy(d.done); }
         if (d.p != nullptr) { cudaFreeHost(d.p); }
     }
-    if (written_ != nullptr) { cudaEventDestroy(written_); }
     if (memory_ != nullptr) { cudaFreeHost(memory_); }
 }
 
 void HostTier::wait_all() const {
+    // Every set's own event: background copies run on different streams, so no one event follows them all.
     for (const Descriptors& d : sync_) { (void)cudaEventSynchronize(d.done); }
-    if (any_async_ && written_ != nullptr) { (void)cudaEventSynchronize(written_); }
+    for (const Descriptors& d : async_) { (void)cudaEventSynchronize(d.done); }
 }
 
 void HostTier::copy_image_async(std::span<const std::uint32_t> slabs, const std::byte* staging, std::size_t bytes,
@@ -168,7 +163,6 @@ void HostTier::copy_image_async(std::span<const std::uint32_t> slabs, const std:
         i = j;
     }
     CUDA_CHECK(cudaEventRecord(d.done, stream));
-    CUDA_CHECK(cudaEventRecord(written_, stream));
     d.sequence = ++sequence_;
     for (std::size_t k = 0; k * slab_bytes_ < bytes; ++k) {
         slab_sequence_[slabs[k]] = d.sequence;
@@ -272,7 +266,6 @@ void HostTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
 void HostTier::copy_async(std::span<const SlabCopy> copies, std::size_t buffer, cudaStream_t stream) {
     Descriptors& d = async_.at(buffer);
     launch(copies, true, d, stream);
-    CUDA_CHECK(cudaEventRecord(written_, stream));
     d.sequence = ++sequence_;
     for (const SlabCopy& c : copies) {
         for_each_slab(c, [&](std::uint32_t slab) {

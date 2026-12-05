@@ -929,11 +929,15 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     b.ngram_flag_wait         = plan_ngram_flag_wait(o).device;
     b.staging   = d.staging;
     b.state     = d.state_total;
-    // An NVMe tier copies synchronously; a Host tier (the RAM fallback included) uses the staging.
-    b.endpoint_staging =
-        o.context_cache_bytes != 0
-            ? endpoint_staging_buffers(d.lanes) * static_cast<std::uint64_t>(align(checkpoint_geometry(d, c).image_bytes))
-            : 0;
+    // Only a Host tier uses the staging. An NVMe tier copies synchronously, so a configuration that
+    // plans one reserves none (a Host tier it falls back to at startup then copies synchronously too).
+    b.endpoint_staging = 0;
+    if (o.context_cache_bytes != 0) {
+        const CheckpointGeometry geometry = checkpoint_geometry(d, c);
+        if (!geometry.holds_two_checkpoints(o.context_nvme_bytes)) {
+            b.endpoint_staging = endpoint_staging_buffers(d.lanes) * static_cast<std::uint64_t>(align(geometry.image_bytes));
+        }
+    }
     // Logits of the widest round (FP32 and BF16; at least one column per lane), then the sampling
     // words (a config, the counts and a mask per lane).
     const std::uint64_t logit_columns = logit_columns_for(d.max_width, d.lanes, o.mtp_rows_verify);
@@ -946,11 +950,12 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     b.max_frames           = ExpertResidency::max_frames(c);
     // Each lane's decode forward in two parts (and with MTP its verification forwards in two parts
     // per width, a draft graph per step count, a drafter catch-up per committed count and the
-    // pending cell's), plus the plain round over every lane in two parts. --ngram-flag-wait's one
-    // graph per round replaces a round's two parts (they then run only eagerly), so the bound holds.
+    // pending cell's), plus the plain rows round's two parts for each list of lanes it keeps
+    // (rows_graph_pairs). --ngram-flag-wait's one graph per round replaces a round's two parts (they
+    // then run only eagerly), so the bound holds.
     b.graph_bound = d.lanes * (2 * graph_bound(1, 1, 0) +
                                (d.drafts > 0 ? static_cast<std::uint32_t>(2 * d.drafts + d.drafts + d.max_width + 1) : 0U)) +
-                    (d.lanes > 1 ? 2 * graph_bound(1, 1, 0) + (d.drafts > 0 ? 1U : 0U) * d.lanes : 0U);
+                    2 * rows_graph_pairs(d.lanes) + (d.lanes > 1 && d.drafts > 0 ? d.lanes : 0U);
     return d;
 }
 
@@ -4954,9 +4959,21 @@ private:
         const std::vector<std::uint32_t> held(lanes.begin(), lanes.end());
         std::uint64_t key = static_cast<std::uint64_t>(B);
         for (const std::uint32_t lane : lanes) { key = key << 4 | lane; } // kMaximumLanes <= 16
-        auto& slot = rows_graphs_[key];
-        if (!slot) { slot = std::make_unique<RowsGraphs>(); }
-        RowsGraphs& g = *slot;
+        auto found = rows_graphs_.find(key);
+        if (found == rows_graphs_.end()) {
+            // Bounded (rows_graph_pairs, the plan's graph reserve): evict the least recently used list's pair. A
+            // destroyed executable still in flight is freed when it completes.
+            if (rows_graphs_.size() >= rows_graph_pairs(plan_.lanes)) {
+                auto oldest = rows_graphs_.begin();
+                for (auto it = rows_graphs_.begin(); it != rows_graphs_.end(); ++it) {
+                    if (it->second->last_use < oldest->second->last_use) { oldest = it; }
+                }
+                rows_graphs_.erase(oldest);
+            }
+            found = rows_graphs_.emplace(key, std::make_unique<RowsGraphs>()).first;
+        }
+        RowsGraphs& g = *found->second;
+        g.last_use    = ++rows_graph_uses_;
         const auto body = [this, held, part, B] {
             const auto batch = rows_batch(held);
             if (part == Part::Front) {
@@ -7122,13 +7139,15 @@ private:
     };
     std::vector<LaneGraphs> lane_graphs_;
     LaneGraphs& G() noexcept { return lane_graphs_[cur_]; }
-    // The plain rows round's graphs, one pair per list of lanes (run_rows_part).
+    // The plain rows round's graphs, one pair per list of lanes (run_rows_part), least recently used evicted.
     struct RowsGraphs {
         DecodeGraphDefinition front_graph, back_graph;
         DecodeGraphExecutable front_exec, back_exec;
         std::uint64_t front_runs = 0, back_runs = 0;
+        std::uint64_t last_use   = 0;
     };
-    std::unordered_map<std::uint64_t, std::unique_ptr<RowsGraphs>> rows_graphs_;
+    std::unordered_map<std::uint64_t, std::unique_ptr<RowsGraphs>> rows_graphs_; // at most rows_graph_pairs(lanes)
+    std::uint64_t rows_graph_uses_ = 0;
     // MTP speculation (see the MTP section).
     DeviceBuffer spec_backing_;
     PinnedHostBuffer spec_host_{1};

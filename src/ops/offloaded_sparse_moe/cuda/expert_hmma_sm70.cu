@@ -68,6 +68,10 @@ struct Smem {
     static_assert(Rows * kCLd * 4 <= kA, "the result tile must fit the weight step");
 };
 
+// Occupancy: __launch_bounds__(kThreads, 2) caps the kernels at 128 registers, so two CTAs share an SM wherever
+// shared memory (96 KiB an SM on the V100) holds two: Q4_K gate/up (Smem 45 KiB) and Q5_K or Q6_K down (40, 44 KiB).
+// Q5_K and Q8_0 gate/up (49, 61 KiB) and Q8_0 down (52 KiB) run one CTA per SM.
+
 __device__ __forceinline__ const std::uint8_t* record_of(const MoeExpertSource& source,
                                                          const std::uint8_t* const* job_records, int expert, int job) {
     if (job_records != nullptr) { return job_records[job]; }
