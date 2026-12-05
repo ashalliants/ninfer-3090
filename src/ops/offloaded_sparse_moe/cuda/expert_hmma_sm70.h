@@ -13,6 +13,11 @@
 // input, and h is saturated to FP16's range. Not canonical: the sums differ from the dp4a route's in their last bits,
 // so a prompt's KV can differ slightly from the one a decode-width call would write.
 //
+// K-quant records (Q4_K / Q5_K gate/up, Q5_K / Q6_K down: UD-Q4_K_XL's) take warp kernels instead, which decode
+// weights straight into mma.m8n8k4 fragments with no block barrier per K step (Marlin's approach, for sm_70's HMMA):
+// at a 340-token prefill a layer's experts took 2.1 ms on the WMMA block kernels and 1.5 ms on these.
+// NINFER_SM70_MOE_EXPERT_MARLIN=<columns> limits them to jobs of at most that many columns (0: off).
+//
 // On by default in sm_70 builds for calls of at least kMinColumns columns; NINFER_SM70_MOE_EXPERT_HMMA=0 keeps the
 // narrow kernels. Other architectures do not compile them.
 
@@ -42,10 +47,10 @@ struct RecordLayout {
 
 // One pass over jobs [base, base + jobs) of `dispatch` for Qwen4-35B-A3B's shape: gate/up and SwiGLU into h_rows,
 // then down into outputs. job_records, flags: as the narrow kernels take them (staged records; CPU-served jobs
-// skipped). Requires serves(gate_up, down).
+// skipped); columns: the call's token columns (x's). Requires serves(gate_up, down).
 void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const MoeDispatch& dispatch,
                        const MoeExpertSource& source, const RecordLayout& record, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
-                       float* h_rows, __nv_bfloat16* outputs, cudaStream_t stream);
+                       int columns, float* h_rows, __nv_bfloat16* outputs, cudaStream_t stream);
 
 } // namespace ninfer::ops::offloaded_moe::hmma
