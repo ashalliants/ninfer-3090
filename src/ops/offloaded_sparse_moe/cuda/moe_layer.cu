@@ -2074,8 +2074,8 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
         if (tensor_cores) {
             moe::hmma::experts_qwen4_a3b(geometry.gate_up, geometry.down, static_cast<const bf16*>(x.data), dispatch,
                                          source, {g.up_offset, g.down_offset, g.gate_up_row_bytes, g.down_row_bytes},
-                                         top_k, records, flags, base, jobs, layout.h_rows,
-                                         static_cast<bf16*>(outputs.data), stream);
+                                         top_k, records, flags, base, jobs, static_cast<int>(x.ne[1]),
+                                         layout.h_rows, static_cast<bf16*>(outputs.data), stream);
             continue;
         }
         launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, g,

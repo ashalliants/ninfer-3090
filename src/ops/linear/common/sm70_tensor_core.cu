@@ -238,7 +238,13 @@ bool sm70_staging(WorkspaceArena* arena, int rows, int k, int tokens, Sm70Stagin
         return false;
     }
     const std::size_t r = static_cast<std::size_t>(rows), kk = static_cast<std::size_t>(k);
-    const std::size_t slice = static_cast<std::size_t>(std::min(tokens, kSm70TensorCoreSliceTokens));
+    // The planned slice, widened by whole 64-token steps into the room left past `need` (each token: its FP16
+    // activations, FP32 results and inverse scale).
+    std::size_t slice = static_cast<std::size_t>(std::min(tokens, kSm70TensorCoreSliceTokens));
+    const std::size_t room = arena->capacity() - arena->used() - need, per_token = kk * 2 + r * 4 + 4;
+    const std::size_t widest = static_cast<std::size_t>(std::min(tokens, kSm70TensorCoreMaxSliceTokens));
+    if (widest > slice) { slice = std::min(widest, slice + room / per_token / 64 * 64); }
+    out.slice            = static_cast<int>(slice);
     out.weight           = static_cast<__half*>(arena->alloc_bytes(r * kk * 2).data);
     out.weight_inverse   = static_cast<float*>(arena->alloc_bytes(r * 4).data);
     out.acts             = static_cast<__half*>(arena->alloc_bytes(slice * kk * 2).data);
@@ -250,7 +256,7 @@ bool sm70_staging(WorkspaceArena* arena, int rows, int k, int tokens, Sm70Stagin
 
 void sm70_tensor_core_gemm(const Sm70Staging& st, int rows, int k, const void* x, int tokens, void* out,
                            bool residual, cudaStream_t stream) {
-    const int slice = std::min(tokens, kSm70TensorCoreSliceTokens);
+    const int slice = std::min(tokens, st.slice);
     cublasHandle_t h = handle();
     check_blas(cublasSetStream(h, stream), "cublasSetStream");
     // After the stream: cublasSetStream resets the workspace to the handle's default pool.

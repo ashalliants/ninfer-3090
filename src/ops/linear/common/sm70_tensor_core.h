@@ -33,8 +33,11 @@ inline constexpr int kSm70TensorCoreMinTokens = 64;
 // The largest weight the route stages (elements): Flash-Next's widest prefill linears are ~33M
 // ([12800, 2560]); anything larger (an LM head) keeps the default kernels.
 inline constexpr long long kSm70TensorCoreMaxWeight = 33LL << 20;
-// Tokens per GEMM: bounds the FP16 activation and FP32 result buffers.
-inline constexpr int kSm70TensorCoreSliceTokens = 512;
+// Tokens per GEMM: bounds the FP16 activation and FP32 result buffers. A call plans (and needs) room for this slice;
+// sm70_staging widens it, up to kSm70TensorCoreMaxSliceTokens, into whatever more room the arena has (fewer, wider
+// GEMMs and conversions: a 9.1K-token Qwen4-35B-A3B prefill in 3.07 s instead of 3.37 at 4,096-token calls).
+inline constexpr int kSm70TensorCoreSliceTokens    = 512;
+inline constexpr int kSm70TensorCoreMaxSliceTokens = 4096;
 // cuBLAS's workspace for one GEMM (set per call from the arena; its default pool is per handle,
 // which two streams would share).
 inline constexpr std::size_t kSm70CublasWorkspaceBytes = std::size_t{4} << 20;
@@ -77,6 +80,7 @@ struct Sm70Staging {
     float* accum;           // slice x rows
     float* token_inverse;   // slice
     void* cublas_workspace; // kSm70CublasWorkspaceBytes
+    int slice;              // tokens per GEMM (at least min(tokens, kSm70TensorCoreSliceTokens))
 };
 
 // Whether the route can launch on `stream` now: false only while the stream is capturing a graph
@@ -85,7 +89,8 @@ struct Sm70Staging {
 bool sm70_tensor_core_can_launch(cudaStream_t stream);
 
 // Carves the staging for a [rows, k] call of `tokens`, or returns false (allocating nothing) when the
-// arena's remaining room is below sm70_tensor_core_workspace_bytes. `arena` may be null (false).
+// arena's remaining room is below sm70_tensor_core_workspace_bytes; the slice widens into any further room.
+// `arena` may be null (false).
 bool sm70_staging(WorkspaceArena* arena, int rows, int k, int tokens, Sm70Staging& out);
 
 // The GEMM and epilogue above, given the staged weight; x is BF16 [tokens][k], out BF16

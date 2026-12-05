@@ -310,8 +310,9 @@ whose experts do not all fit in VRAM.
 ### Batch labelling: lanes and batched prefill (Qwen4-35B-A3B UD-Q4_K_XL, Tesla V100)
 
 On the UD-Q4_K_XL build every expert is resident in VRAM. This makes it the build for many short
-requests at once. On a labelling job of 160 requests, 8 in flight, it runs **6.83-6.96 requests/s**:
-3.33 without batching, and Qwen3.6-35B-A3B runs 6.67 on the same card. The table and the conditions
+requests at once. On a labelling job of 160 requests, 8 in flight, it runs **7.79-8.21 requests/s**:
+4.64-4.70 without batching, and Qwen3.6-35B-A3B runs 6.67 on the same card. One request at a time it
+runs 5.03 (Qwen3.6: 5.85). The table and the conditions
 are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
 
 - **Lanes up to 8.** Each lane has its own state slot. A rows round decodes every decoding lane in one
@@ -337,6 +338,29 @@ are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
   tiles. `ninfer_offloaded_moe_qwen4_test` checks widths up to 4,608. The tensor-core route is held to
   the A8 formula's own distance from exact FP64 plus 2^-8, since above 64 columns the CPU route that
   defines the canonical sums does not serve.
+- **Barrier-free warp kernels for the K-quant records** (`expert_hmma_sm70.cu`, namespace `marlin`;
+  UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_K / Q6_K down; `NINFER_SM70_MOE_EXPERT_MARLIN=<columns>`
+  limits them, 0 turns them off). The WMMA kernels above stage each decoded weight step in shared
+  memory between two block barriers. A labelling prompt gives each expert about 10 columns, and there
+  they were issue-active only ~38% of the time, mostly waiting at those barriers. Here each warp
+  decodes its own 8 rows straight into `mma.m8n8k4` fragments, Marlin's approach on sm_70's native
+  HMMA shape. Its four quad pairs split each super-block's K four ways, so a row's bytes are read
+  contiguously by four lanes. They add their partial sums at the end in a fixed order, so a call's
+  bits repeat. Gate and up share each activation fragment read. Loads run one super-block ahead. A
+  Q5_K row's qh bytes and a Q6_K block's straddling words (its 210-byte blocks are only 2-byte
+  aligned) pass between lanes by shuffle. Only the activations are staged, as a 16-column tile (32 for
+  down when the call averages more than 16 columns an expert). Each block finds its (job, row block,
+  tile) from a prefix over the launch's jobs, so the grid follows the call's columns, not the widest
+  possible job. A row block's tiles are adjacent blocks, so its later tiles find the weights in L2.
+  They beat the WMMA kernels at every width measured: expert time per 340-token labelling request
+  79 -> 62 ms, and a 9.1K-token prompt 3.88 -> 3.37 s at 4,096-token calls. Q8_0 records keep the
+  WMMA kernels.
+- **Wider tensor-core GEMM slices** (`ops/linear/common/sm70_tensor_core`). The dense projections'
+  FP16 cuBLAS route ran a call as 512-token slices, each with its own conversion, GEMM and epilogue.
+  `sm70_staging` still plans 512, then widens the slice, up to 4,096, into whatever room the arena
+  has. A 9.1K-token prompt went 3.37 -> 3.09 s on the UD-Q4_K_XL build at 4,096-token calls. The
+  Q8_0 build at the router's 1,024-token calls showed no measurable change: 9.1K tokens took 8.7-9.6 s
+  with either slice (ABBA, four runs each; its prefill is bound by streaming experts from RAM).
 - **Endpoint captures written in the background.** At a finish, the lane's 63 MiB state image is
   copied into a VRAM staging buffer, one per lane (`ProgramDevicePlan::endpoint_staging`). The copy
   engine writes it to the pinned Host tier on a low-priority stream, and nothing waits for it. Before,

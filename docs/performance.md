@@ -62,15 +62,17 @@ context. Run through `ninfer-serve` at 200 W with no thermal throttling:
 
 | UD-Q4_K_XL on a Tesla V100, 160 requests | Requests/s |
 |---|---:|
-| **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **6.83-6.96** |
-| 8 in flight, batched, n-gram table on disk | 5.58 |
-| 8 in flight, no batching | 3.33 |
-| 1 in flight, the same flags | 4.02 |
+| **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **7.79-8.21** |
+| 8 in flight, batched, n-gram table on disk (2 runs: cold, then in the page cache) | 6.17, 8.00 |
+| 8 in flight, no batching (2 runs) | 4.64-4.70 |
+| 1 in flight, the same flags (2 runs) | 5.03 |
 | Qwen3.6-35B-A3B, the same job, 8 in flight (1 in flight) | 6.67 (5.85) |
 
-Batched prefill, the FP16 tensor-core expert kernels and the n-gram table in RAM make up the gain. A
-finish also no longer waits for its context-cache endpoint to be written to RAM. Details are in
-[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
+Batched prefill, the sm_70 expert kernels (barrier-free warp kernels for the K-quant records) and the
+n-gram table in RAM make up the gain. A finish also no longer waits for its context-cache endpoint to
+be written to RAM. The same server prefills a 9.1K-token prompt in 3.09-3.10 s (about 2,930 tok/s,
+request time with 8 tokens out). Details are in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX
+3090 NOT RUN.
 
 ## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B batched prefill of a burst (2026-12-01, opt-in)
 
