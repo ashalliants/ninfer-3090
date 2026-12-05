@@ -200,6 +200,7 @@ case "${1:-}" in
     serve_hint='ulimit -l unlimited; ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4 (see the model card, Run it)'
     label='the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
+    ;;
   # Qwen4-35B-A3B (qwen4exp, the Flash-Next engine path) from Unsloth's Q8_0 GGUF, with the MTP drafter
   # and the vision tower. Its volume is not named <model>.ngram, so the launchers pass --ngram-volume.
   # Measured on a Tesla V100 32 GB under Linux only. The MTP draft vocabulary is derived from the
