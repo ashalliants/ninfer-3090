@@ -84,9 +84,10 @@
 #     not bit for bit the plain server's output (docs/maintainer/volta-port.md "Flash-Next: the
 #     tensor-core route");
 #   - Qwen4-35B-A3B (qwen4-35b-a3b): run.sh's profile for it, which is already the V100 router's flag set
-#     (one request, a 1,048,576-token INT8 KV context, MTP2 with staged drafts and CPU-computed
-#     verification misses, images, the reasoning-loop guard at conclude): about 119 tok/s geomean at
-#     200 W. What this adds is the V100's part: the FP16 tensor-core prefill route
+#     (one request, a 1,048,576-token INT8 KV context, RadixArk's DFlash2 drafter beside MTP when
+#     download-model.sh fetched it into qwen4-35b-a3b-dflash2/ (about 125 tok/s geomean at 200 W; MTP2
+#     alone without it, or with NINFER_SPEC=mtp: about 119), staged drafts and CPU-computed verification
+#     misses, images, the reasoning-loop guard at conclude). What this adds is the V100's part: the FP16 tensor-core prefill route
 #     (NINFER_SM70_TENSOR_CORES=1), the on-disk context store below, and the memory-lock limit for its
 #     ~32 GiB of pinned experts, as for Flash-Next. Its n-gram volume (qwen4_35b_a3b_q8_0.ngram) is
 #     read from beside the model, or from NINFER_NGRAM_VOLUME (keep it on NVMe);

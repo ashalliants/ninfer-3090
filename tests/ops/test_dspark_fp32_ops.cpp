@@ -241,7 +241,9 @@ void test_fuse_taps() {
 
 // fp16: the rings are FP16, written by dspark_ring_write from FP32 columns (checked against the host's round to
 // nearest), and the oracle reads the values they hold.
-void test_attention(std::int64_t anchor, int capacity, int window, const std::string& label, int w = 8, bool fp16 = false) {
+// causal: block key j only for query columns t >= j; first: the earliest context position the rings hold.
+void test_attention(std::int64_t anchor, int capacity, int window, const std::string& label, int w = 8, bool fp16 = false,
+                    bool causal = false, std::int64_t first = 0) {
     const int d = 128, heads = 24, kv_heads = 8, kv = kv_heads * d;
     const auto q = randoms(static_cast<std::size_t>(heads) * d * w, -1, 1);
     auto kr = randoms(static_cast<std::size_t>(kv) * capacity, -1, 1), vr = randoms(static_cast<std::size_t>(kv) * capacity, -2, 2);
@@ -274,7 +276,9 @@ void test_attention(std::int64_t anchor, int capacity, int window, const std::st
         tkr = hk.tensor({kv, capacity}, DType::FP16), tvr = hv.tensor({kv, capacity}, DType::FP16);
     }
     Tensor tkb = dkb.tensor({kv, w}), tvb = dvb.tensor({kv, w}), to = out.tensor({heads * d, w});
-    const ninfer::ops::DSparkAttentionShape shape{heads, kv_heads, d, window};
+    ninfer::ops::DSparkAttentionShape shape{heads, kv_heads, d, window};
+    shape.causal = causal;
+    shape.first  = first;
     Buf ws(ninfer::ops::dspark_block_attention_workspace_bytes(shape, w));
     Tensor tws = ws.tensor({static_cast<std::int32_t>(ninfer::ops::dspark_block_attention_workspace_bytes(shape, w) / 4)});
     {
@@ -287,7 +291,7 @@ void test_attention(std::int64_t anchor, int capacity, int window, const std::st
         check(refused, "dspark_block_attention_fp32 takes a workspace without storage (" + label + ")");
     }
     ninfer::ops::dspark_block_attention_fp32(tq, tkr, tvr, tkb, tvb, anchor, shape, to, tws, nullptr);
-    const std::int64_t lo = window > 0 ? std::max<std::int64_t>(0, anchor - window) : 0;
+    const std::int64_t lo = std::max<std::int64_t>(first, window > 0 ? anchor - window : 0);
     Vec want(q.size());
     for (int t = 0; t < w; ++t) {
         for (int h = 0; h < heads; ++h) {
@@ -297,7 +301,7 @@ void test_attention(std::int64_t anchor, int capacity, int window, const std::st
                 keys.push_back(kr.data() + (j % capacity) * kv + g * d);
                 values.push_back(vr.data() + (j % capacity) * kv + g * d);
             }
-            for (int j = 0; j < w; ++j) {
+            for (int j = 0; j < (causal ? t + 1 : w); ++j) {
                 keys.push_back(kb.data() + static_cast<std::size_t>(j) * kv + g * d);
                 values.push_back(vb.data() + static_cast<std::size_t>(j) * kv + g * d);
             }
@@ -919,7 +923,8 @@ double bf16_value(std::uint16_t w) {
 }
 
 // DFlash2's exact top 16 (through the 16-a-tile candidates) and the selector path, against FP64, with a NaN and ties.
-void test_dflash2_select(int v, int valid, int n, bool with_probs, const ninfer::ops::DraftPick& pick = {}) {
+// cap: the selector softcap (Inkling-2: 30; 0, Qwen4's release: none).
+void test_dflash2_select(int v, int valid, int n, bool with_probs, const ninfer::ops::DraftPick& pick = {}, float cap = 30.0F) {
     using ninfer::ops::kCandidateTile;
     using ninfer::ops::kDFlash2Rank;
     using ninfer::ops::kDFlash2TopK;
@@ -952,7 +957,7 @@ void test_dflash2_select(int v, int valid, int n, bool with_probs, const ninfer:
     for (auto& x : uniforms) { x = (uniform(0.0F, 1.0F) + 1.0) / 2.0 * 0.999; }
     ninfer::DeviceBuffer du(uniforms.size() * 8);
     if (cudaMemcpy(du.p, uniforms.data(), uniforms.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess) { throw std::runtime_error("copy"); }
-    ninfer::ops::dflash2_select(ti, ts, dg.tensor({r, n}), Tensor(dp.p, DType::BF16, {r, v}), Tensor(ds.p, DType::BF16, {r, v}), 30.0F, pick,
+    ninfer::ops::dflash2_select(ti, ts, dg.tensor({r, n}), Tensor(dp.p, DType::BF16, {r, v}), Tensor(ds.p, DType::BF16, {r, v}), cap, pick,
                                 sampled ? static_cast<const double*>(du.p) : nullptr, static_cast<std::int32_t*>(tokens.p), with_probs ? static_cast<float*>(probs.p) : nullptr, nullptr);
     std::vector<std::int32_t> hids(std::size_t(k) * n), htok(std::size_t(n + 1));
     std::vector<float> hprob(static_cast<std::size_t>(n));
@@ -977,7 +982,7 @@ void test_dflash2_select(int v, int valid, int n, bool with_probs, const ninfer:
             for (int q = 0; q < r; ++q) {
                 dot += bf16_value(pred[std::size_t(prev) * r + q]) * gv[std::size_t(t) * r + q] * bf16_value(succ[std::size_t(all[c].second) * r + q]);
             }
-            e[c] = 30.0 * std::tanh((all[c].first + dot) / 30.0);
+            e[c] = cap > 0 ? cap * std::tanh((all[c].first + dot) / cap) : all[c].first + dot;
             if (e[c] > e[best]) { best = c; }
         }
         const int got = htok[std::size_t(t) + 1];
@@ -1040,6 +1045,8 @@ int main() {
     test_dflash2_select(5000, 4999, 3, false);
     test_dflash2_select(201088, 201024, 7, true, {.temperature = 0.8F, .top_k = 10, .top_p = 0.9F, .min_p = 0.02F});
     test_dflash2_select(5000, 4999, 5, true, {.temperature = 1.5F, .top_k = 40, .top_p = 1.0F, .min_p = 0.0F});
+    test_dflash2_select(248320, 248077, 7, true, {}, 0.0F);
+    test_dflash2_select(248320, 248077, 7, true, {.temperature = 0.8F, .top_k = 10, .top_p = 0.9F, .min_p = 0.02F}, 0.0F);
     try {
         test_projection(true, 3072, 2304, 8, false, 1e-7);
         test_projection(true, 2304, 9216, 8, false, 1e-7);
@@ -1081,6 +1088,16 @@ int main() {
         test_attention(30000, 30720, 0, "global, 30,008 keys", 16);
         test_attention(5000, 1024, 1024, "FP16 rings, local, wrapped ring", 16, true);
         test_attention(30000, 30720, 0, "FP16 rings, global, 30,008 keys", 16, true);
+        // Causal blocks: one run; a last tile holding only later block keys (30 context keys, so block keys 2 .. 7
+        // sit alone in tile 1); split runs where a run sees no key for the first columns; a late first position.
+        test_attention(0, 2048, 2048, "causal, anchor 0 (block only)", 8, false, true);
+        test_attention(30, 2048, 2048, "causal, a tile of later block keys only", 8, false, true);
+        test_attention(5000, 2048, 2048, "causal, local, wrapped ring", 8, false, true);
+        test_attention(30000, 30720, 0, "causal, global, split runs", 8, false, true);
+        test_attention(5000, 2048, 2048, "causal, FP16 rings", 8, true, true);
+        test_attention(5000, 2048, 2048, "causal, first 4,990 (10 context keys)", 8, false, true, 4990);
+        test_attention(5000, 2048, 2048, "causal, first at the anchor (no context)", 8, false, true, 5000);
+        test_attention(700, 1024, 1024, "non-causal, first 600", 8, false, false, 600);
         test_markov();
         test_markov_compact();
         test_argmax();

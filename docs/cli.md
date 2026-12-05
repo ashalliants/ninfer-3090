@@ -219,7 +219,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--draft-min-p P` | Inkling-2 `--spec dspark`: a round's drafts stop before the first whose drafter probability is under P, in [0,1); `0` keeps every draft. Only speed changes, never the output | `0.5` |
 | `--dspark-adaptive on\|off` | Inkling-2 `--spec dspark`: each round drafts 1 to `--draft-tokens`, the count recent acceptance and measured round costs favour; `off` drafts `--draft-tokens` every round. Only speed changes | `on` |
 | `--dspark-window auto\|N` | Inkling-2 `--spec dspark` only (refused otherwise, `auto` included): the drafter's global layer attends over the last N context positions (`0`: the whole context; else at least the drafter's sliding window). Only the drafts change, never the output. `auto` keeps the whole context when it fits beside `--max-context` and falls back to 32768, then 16384 | `auto` |
-| `--draft-model DIR` | Inkling-2 `--spec dflash2` only (refused otherwise): drafts with Inco's DFlash2 drafter read from its Hugging Face release directory (`config.json` and `model.safetensors` of `incoai/Inkling-2-Mini-DFlash2`) in DSpark's place. It takes DSpark's round options and defaults, `--draft-tokens` 1 to 7; only the speed changes, never the output. See [Speculative decoding](#speculative-decoding) | unset |
+| `--draft-model DIR` | `--spec dflash2` with Inkling-2 or Qwen4-35B-A3B only (refused otherwise): drafts with a DFlash2 drafter read from its Hugging Face release directory (`config.json` and `model.safetensors`). Inkling-2: Inco's (`incoai/Inkling-2-Mini-DFlash2`) in DSpark's place, with DSpark's round options and defaults. Qwen4-35B-A3B: RadixArk's (`RadixArk/Qwen4-35B-A3B-Dflash2`) beside MTP, with MTP's options (`--mtp-joint-acceptance`, `--cpu-verify-misses`, ...), `--draft-tokens 7` and `--draft-min-p` (default 0.5); one request at a time. `--draft-tokens` 1 to 7; only the speed changes, never the output. See [Speculative decoding](#speculative-decoding) | unset |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`) | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
 | `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2`: when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run at one or two lanes in a round; see [Speculative decoding](#n-gram-copy-drafting) | `0` (off) |
@@ -334,6 +334,13 @@ refused. With `--max-concurrency` above 1 requests decode without DSpark.
 as-is). Rounds, verification and every option above work as with DSpark, so the output is again the plain decode's.
 It accepts more drafts a round than DSpark (3.4 against 2.4 of 7 over 12 chat requests in a reference run) and is
 the faster drafter on chat and prose; see [the Inkling-2 notes](maintainer/inkling2-model.md#dflash2-drafter).
+For Qwen4-35B-A3B, `--spec dflash2 --draft-model DIR --draft-tokens 7` drafts with RadixArk's DFlash2 release
+(`RadixArk/Qwen4-35B-A3B-Dflash2`, which `download-model qwen4-35b-a3b` fetches) beside the MTP drafter: a round takes
+DFlash2's drafts while their joint probability stays at least `--draft-min-p` (0.5), and MTP's (at most 2) otherwise.
+It takes every MTP option, needs `--max-concurrency 1`, and the output is the same as MTP's. On a Tesla V100,
+against MTP2: +17% on code and +22% on thinking at temperature 0.6 (163.2 and 163.1 tok/s), +64% on greedy maths
+(253.6), +4% on the geometric mean of five prompts, and 3-8% slower on long prose and Chinese; see
+[the Qwen4 notes](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
 `ninfer-serve --speed fast` (lossy, opt-in,
 server only) trades exactness for more speed on top of these defaults; see [serving.md](serving.md). Measured on a Tesla V100 (master
 `dad1623b`, 2026-11-22): up to 120.7 tok/s on a maths prompt; over 12 chat requests of 300 tokens (ABBA), 93.4-94.4

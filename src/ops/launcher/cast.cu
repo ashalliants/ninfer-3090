@@ -43,4 +43,11 @@ void cast_fp32_to_bf16_launch(const Tensor& source, Tensor& destination, cudaStr
     CUDA_CHECK(cudaGetLastError());
 }
 
+void cast_bf16_to_fp32_launch(const Tensor& source, Tensor& destination, cudaStream_t stream) {
+    const std::int64_t count = source.numel();
+    cast_bf16_to_fp32_kernel<<<cast_grid(count), kBlock, 0, stream>>>(static_cast<const std::uint16_t*>(source.data),
+                                                                       static_cast<std::uint32_t*>(destination.data), count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

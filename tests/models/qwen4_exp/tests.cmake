@@ -15,6 +15,11 @@ ninfer_add_test(ninfer_qwen4_exp_draft_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_policy.cpp"
   LIBRARIES ninfer_core)
 
+# Host only, header only: the DFlash2 drafter's history checks (when its rings continue a call, when it can draft).
+ninfer_add_test(ninfer_qwen4_exp_dflash2_history_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_history.cpp"
+  LIBRARIES ninfer_core)
+
 # Host only, header only: the CPU miss service's error word (--cpu-verify-misses,
 # --prefill-cpu-share): a code a thrown call left behind does not fail the next healthy call.
 ninfer_add_test(ninfer_qwen4_exp_cpu_error_word_test

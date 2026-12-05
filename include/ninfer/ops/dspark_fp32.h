@@ -115,12 +115,14 @@ void dspark_fuse_taps_fp32(std::span<const Tensor* const> taps, const Tensor& fu
                            Tensor& out, cudaStream_t stream);
 
 /**
- * Op: dspark_block_attention_fp32 (non-causal block over a context ring)
+ * Op: dspark_block_attention_fp32 (a block over a context ring; non-causal, or causal within the block)
  *
  *   The block's W queries sit at positions a .. a + W - 1 (a = anchor). Every query of the block sees the same
- *   keys: context positions j in [lo, a) with lo = window ? max(0, a - window) : 0 (slot j mod capacity of the
- *   rings), then the block's W keys. For head h (kv head g = h / (heads / kv_heads)):
+ *   context keys: positions j in [lo, a) with lo = max(first, window ? a - window : 0) (slot j mod capacity of the
+ *   rings). It then sees the block's W keys, or with `causal` only block keys 0 .. t for query column t. For head h
+ *   (kv head g = h / (heads / kv_heads)):
  *   out[h, :, t] = sum_j softmax_j(q[h, :, t] . k_j[g] / sqrt(D)) v_j[g]
+ *   `first` is the earliest position the rings hold (a drafter that started late, after a restored prefix).
  *
  * Any number of keys: they are split into at most kDSparkAttentionMaxSplits runs of whole 32-key tiles; one block per
  * (kv head, 16 of its heads x W queries, run) folds its run's tiles into an online softmax (FP32), and a second
@@ -135,6 +137,8 @@ void dspark_fuse_taps_fp32(std::span<const Tensor* const> taps, const Tensor& fu
  */
 struct DSparkAttentionShape {
     int heads = 0, kv_heads = 0, head_dim = 0, window = 0;
+    bool causal         = false; // block key j is seen only by query columns t >= j
+    std::int64_t first  = 0;     // the earliest context position the rings hold
 };
 inline constexpr int kDSparkAttentionMaxSplits = 64;
 [[nodiscard]] std::size_t dspark_block_attention_workspace_bytes(const DSparkAttentionShape& shape, int w);
@@ -321,7 +325,7 @@ void tile_top_candidates(const Tensor& base, const Tensor* hb, std::int32_t vali
  * the last one.
  *
  * dflash2_select: the selector path. tokens[0] (device) is the anchor; for i < n, with prev = tokens[i]:
- *   e[c] = cap tanh((scores[c, i] + sum_r pred[r, prev] g[r, i] succ[r, ids[c, i]]) / cap)
+ *   e[c] = cap tanh((scores[c, i] + sum_r pred[r, prev] g[r, i] succ[r, ids[c, i]]) / cap)   (cap 0: no tanh)
  *   tokens[i + 1] = ids[argmax_c e, i]   (the lowest rank c among equals)
  * pred, succ BF16 [256, V] (the release's [V][256]) contiguous and 16-byte aligned; g FP32 [256, n]. probs (device,
  * n floats; may be null): the winner's softmax probability over the column's distinct candidates' e (the vocabulary
