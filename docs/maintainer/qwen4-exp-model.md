@@ -125,7 +125,8 @@ has the files, hashes and measurements.
 - **Serving on WSL.** `RLIMIT_MEMLOCK` is 64 MB there and the server refuses to start; raise it for the server's
   process only (`sudo prlimit --memlock=unlimited:unlimited --pid <shell>`). `--moe-gate-up-registers` is
   refused by this model, so leave it out of the tuned profile.
-- **Measured on the RTX 3090** (315 W, 32,768 context, 600 greedy tokens, median of three): MTP with 2 drafts
+- **Measured on the RTX 3090** (315 W, 32,768 context, 600 greedy tokens, median of three; throttle reasons
+  sampled only at the end of each run, so not yet validated as thermal-clean): MTP with 2 drafts
   210.8 tok/s over code, story, thinking, Chinese and French, against 202.0 for 3 and 193.6 for 4 (5 and 7 not re-measured). The drafter scores the tokenizer-derived 90,068-token list by default (`--mtp-draft-vocab auto`; 144 MiB of VRAM); with the full head it was 200.3, 187.7, 174.3, 162.6 and 143.8 for 2, 3, 4, 5 and 7 drafts. One flag at a time on top of that: `--mtp-staged-drafts` 200.1, `--cpu-verify-misses` 196.3, `--moe-fused-route` 199.6, `--ngram-prefetch` 197.9 (each against the 200.3 full-head baseline, so none helps); `--hot-embedding-rows` is refused (needs an IQ4_XS or Q6_K embedding).
   (Before the in-place K-quant expert decode, which skips the shared-memory staging of the expert rows: 190.4, and 177.6, 166.2, 155.8, 138.1.)
   Two drafts won on every prompt. Prefill, long contexts, two lanes and quality (perplexity, benchmarks) were not

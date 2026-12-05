@@ -462,8 +462,17 @@ int main(int argc, char** argv) {
     const std::vector<QType> formats =
         g_small ? std::vector<QType>{QType::GGML_REC_IQ2_S_Q2_0, QType::GGML_REC_IQ3_S_IQ4_NL, QType::GGML_REC_Q2_0_Q2_0}
                 : kFormats;
+    int tested = 0;
     for (const QType format : formats) {
-        if (only.empty() || std::string(format_name(format)).find(only) != std::string::npos) { test_format(format, rng); }
+        if (only.empty() || std::string(format_name(format)).find(only) != std::string::npos) {
+            test_format(format, rng);
+            ++tested;
+        }
+    }
+    if (tested == 0) {
+        // A typo or a stale --only name would otherwise test nothing and still print ok.
+        std::fprintf(stderr, "FAIL: --only %s matches none of the formats\n", only.c_str());
+        return 1;
     }
     std::printf("offloaded_moe at [256, 2048, 512] top-8: ok\n");
     return 0;

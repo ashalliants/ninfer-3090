@@ -439,14 +439,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.mtp_staged_drafts    = next.mtp_staged_drafts;
     if (mtp) {
         // --mtp-draft-vocab: an explicit file on any card; "tokenizer" the list derived from the
-        // artifact's tokenizer (tokenizer_draft_vocab) on any card; "auto" (the default) that list on
-        // every card: measured on the Tesla V100 and, for UD-Q4_K_XL, on the RTX 3090 (200.3 -> 212.2
-        // tok/s, the draft step's full-head read being the cost it removes); off: the full head. A list file (such as the Basalt one
-        // scripts/download-model.sh fetches on request) is read only when named by its path.
+        // artifact's tokenizer (tokenizer_draft_vocab) on any card; "auto" (the default) that list where
+        // it was measured: Qwen4-35B-A3B on every card (the RTX 3090 with UD-Q4_K_XL, 200.3 -> 212.2 tok/s,
+        // the draft step's full-head read being the cost it removes) and the other models on a Tesla V100
+        // (sm_70) only, so Flash-Next on an RTX 3090 keeps the full head; off: the full head. A list file
+        // (such as the Basalt one scripts/download-model.sh fetches on request) is read only when named by
+        // its path.
         std::filesystem::path vocab;
         std::string source;
         const auto public_tokens = static_cast<std::int32_t>(plan.resources().public_token_count);
-        const bool from_tokenizer = next.mtp_draft_vocab == "tokenizer" || next.mtp_draft_vocab == "auto";
+        const bool auto_measured = device.compute_capability() == 70 || models::qwen4_exp::model_label(config) == "Qwen4-35B-A3B";
+        const bool from_tokenizer = next.mtp_draft_vocab == "tokenizer" || (next.mtp_draft_vocab == "auto" && auto_measured);
         if (from_tokenizer) {
             const auto& tokenizer = *plan.resources().tokenizer;
             const auto added      = tokenizer.added_token_ids();

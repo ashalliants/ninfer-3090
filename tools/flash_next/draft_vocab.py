@@ -3,8 +3,8 @@
 
   python tools/flash_next/draft_vocab.py TOKENIZER_JSON OUT.bin [TOKENIZER_CONFIG_JSON]
 
-ninfer-serve builds the same list itself from the artifact's tokenizer (--mtp-draft-vocab auto on a
-Tesla V100, or tokenizer); this script writes it out for inspection or for another engine. The rule
+ninfer-serve builds the same list itself from the artifact's tokenizer (--mtp-draft-vocab auto for
+Qwen4-35B-A3B on any card and for the other models on a Tesla V100, or tokenizer); this script writes it out for inspection or for another engine. The rule
 (models::qwen4_exp::tokenizer_draft_vocab): every id below 65,536, the ids in [65,536, 120,000)
 whose bytes are CJK text, and every added token; sorted, distinct, padded to an even count by
 repeating the last id. The added tokens are tokenizer.json's added_tokens plus, when

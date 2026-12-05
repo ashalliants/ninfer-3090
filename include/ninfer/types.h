@@ -788,8 +788,8 @@ struct FlashNextOptions {
     // proposes only those tokens; verification is unchanged, so output is the same token for token,
     // though acceptance drops where the list is thin. "tokenizer" derives the list from the
     // artifact's tokenizer (models::qwen4_exp::tokenizer_draft_vocab: every id below 65,536, the CJK
-    // ids below 120,000 and the added tokens) on any card; "auto" (the default) means "tokenizer" on
-    // a Tesla V100 (sm_70) and "off" elsewhere; a path reads that file of int32 token ids on any card
+    // ids below 120,000 and the added tokens) on any card; "auto" (the default) means "tokenizer" for
+    // Qwen4-35B-A3B on every card and for the other models on a Tesla V100 (sm_70), "off" elsewhere; a path reads that file of int32 token ids on any card
     // (startup fails when it does not load); "off" keeps the full head.
     std::string mtp_draft_vocab = "auto";
     // Batches a genuine draft-and-verify across every eligible row when two or more lanes decode

@@ -91,6 +91,8 @@ One RTX 3090 (315 W power limit), WSL2 Ubuntu, one request at a time, 32,768-tok
 600 generated tokens, a short prompt. Speeds are the server's own `predicted_per_second`; each cell
 is the median of three runs (the first run of a prompt is the slowest while the expert cache fills). The
 GPU's throttle reasons, sampled at the end of a run, showed only the software power cap, not temperature.
+**Not yet validated as thermal-clean:** the throttle reasons were not sampled during the runs, so a brief
+thermal slowdown inside a run cannot be ruled out. A re-measurement with in-run sampling is pending.
 
 | Prompt | no MTP* | MTP, 2 drafts | MTP, 3 drafts | MTP, 4 drafts | MTP, 5 drafts | MTP, 7 drafts |
 |---|---:|---:|---:|---:|---:|---:|
