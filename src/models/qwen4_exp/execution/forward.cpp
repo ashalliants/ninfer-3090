@@ -786,6 +786,28 @@ void Forward::run_front(const ForwardBatch& batch, std::uint32_t end, const Forw
     }
     work_->reset();
     residual_ = work_->alloc(DType::BF16, {W, T});
+    segment_rope_.clear();
+    if (!batch.segments.empty()) {
+        if (!rows_ || batch.verify != nullptr || batch.vision != nullptr || drafter_taps_ != nullptr ||
+            batch.mtp_chunk != nullptr || batch.segments.size() > rows_->slot_state.size()) {
+            throw std::invalid_argument("Qwen4Exp forward: a segmented call needs the slotted state, and no verify, "
+                                        "vision, drafter taps or call-wide drafter cells");
+        }
+        std::int32_t at = 0;
+        for (const ForwardSegment& segment : batch.segments) {
+            if (segment.column != at || segment.width <= 0 || segment.slot < 0 ||
+                segment.slot >= static_cast<std::int32_t>(rows_->slot_state.size()) || segment.block_start_rope.ne[0] != 3) {
+                throw std::invalid_argument("Qwen4Exp forward: the segments do not tile the call");
+            }
+            at += segment.width;
+            Tensor rope = work_->alloc(DType::I32, {segment.width, 3});
+            CUDA_CHECK(cudaMemcpy2DAsync(rope.data, 4ULL * segment.width,
+                                         static_cast<const std::int32_t*>(batch.rope_positions.data) + segment.column,
+                                         4ULL * T, 4ULL * segment.width, 3, cudaMemcpyDeviceToDevice, s));
+            segment_rope_.push_back(rope);
+        }
+        if (at != T) { throw std::invalid_argument("Qwen4Exp forward: the segments do not tile the call"); }
+    }
     {
         auto scope = work_->scope();
         Tensor x0  = work_->alloc(DType::BF16, {H, T});
@@ -824,6 +846,11 @@ void Forward::run_back(const ForwardBatch& batch, std::uint32_t begin, Tensor& l
         CUDA_CHECK(cudaMemcpyAsync(batch.residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
     }
     if (batch.mtp_chunk != nullptr) { mtp_cells(*batch.mtp_chunk, residual); }
+    for (const ForwardSegment& segment : batch.segments) {
+        if (segment.mtp_chunk == nullptr) { continue; }
+        select_row(segment.slot);
+        mtp_cells(*segment.mtp_chunk, residual.slice(1, segment.column, segment.width));
+    }
     auto scope       = work_->scope();
     Tensor final_x   = mix(parameters_.final_mixer, residual, nullptr);
     Tensor last    = work_->alloc(DType::BF16, {H, batch.logit_columns.ne[0]});
@@ -966,6 +993,16 @@ void Forward::ple(const PleParameters& p, Tensor& residual, const ForwardBatch& 
     // Otherwise the one sequence's slot is updated in place. The slot index is state (no per-call
     // memset: a memset node splits the decode graph's kernel chain).
     const bool verify = batch.verify != nullptr;
+    if (!batch.segments.empty()) {
+        // Each segment's columns continue its own slot's convolution history.
+        for (const ForwardSegment& segment : batch.segments) {
+            ForwardState& slot = rows_->slot_state[static_cast<std::size_t>(segment.slot)];
+            Tensor columns     = residual.slice(1, segment.column, segment.width);
+            ple_inject(p, columns, batch.ngram_rows.slice(2, segment.column, segment.width), false, nullptr, slot.ple_conv,
+                       slot.ple_slot, slot.ple_slot);
+        }
+        return;
+    }
     ple_inject(p, residual, batch.ngram_rows, verify, verify ? &batch.verify->ple_inputs : nullptr, state_.ple_conv,
                state_.ple_slot, verify ? Tensor{} : state_.ple_slot);
 }
@@ -1041,6 +1078,22 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     Tensor q = work_->alloc(DType::BF16, {KW, T});
     Tensor k = work_->alloc(DType::BF16, {KW, T});
     Tensor v = work_->alloc(DType::BF16, {VW, T});
+    if (!batch.segments.empty()) {
+        // Each segment's convolution and recurrence continue its own slot's state.
+        for (const ForwardSegment& segment : batch.segments) {
+            ForwardState& slot = rows_->slot_state[static_cast<std::size_t>(segment.slot)];
+            Tensor& state      = slot.gdn_conv.at(index);
+            const std::int32_t c0 = segment.column, w = segment.width;
+            Tensor qs = q.slice(1, c0, w), ks = k.slice(1, c0, w), vs = v.slice(1, c0, w);
+            Tensor gs = gate.slice(1, c0, w), bs = beta.slice(1, c0, w);
+            if (packed_gates) {
+                ops::causal_conv1d_silu_split_gated(qkv.slice(1, c0, w), p.convolution, state, state, qs, ks, vs,
+                                                    ab.slice(1, c0, w), p.decay, p.dt_bias, gs, bs, s);
+            } else {
+                ops::causal_conv1d_silu_split(qkv.slice(1, c0, w), p.convolution, state, state, qs, ks, vs, s);
+            }
+        }
+    } else {
     Tensor& conv_state = state_.gdn_conv.at(index);
     // Verification reads the live convolution window and discards the advanced one.
     Tensor conv_out = batch.verify != nullptr ? batch.verify->conv_scratch : conv_state;
@@ -1049,6 +1102,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                                             gate, beta, s);
     } else {
         ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state, conv_out, q, k, v, s);
+    }
     }
     const GdnQk qk     = gdn_qk(q, k, DK, NK, NV, T, gdn_head_map_, *work_, s);
     const std::int32_t NQ = qk.q.ne[1];
@@ -1065,6 +1119,16 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                                            gate.view({NV, T, 1}), beta.view({NV, T, 1}), scale, states, Tensor{},
                                            batch.verify->initial_slot, records.key, records.value, records.gate,
                                            out, s, qk.map);
+    } else if (!batch.segments.empty()) {
+        const Tensor v3 = v.view({DV, NV, T});
+        for (const ForwardSegment& segment : batch.segments) {
+            const std::int32_t c0 = segment.column, w = segment.width;
+            Tensor os = o.slice(2, c0, w);
+            ops::gated_delta_net(qk.q.slice(2, c0, w), qk.k.slice(2, c0, w), v3.slice(2, c0, w), gate.slice(1, c0, w),
+                                 beta.slice(1, c0, w), scale, /*normalize_qk=*/true, *work_,
+                                 rows_->slot_state[static_cast<std::size_t>(segment.slot)].gdn_recurrent.at(index), os,
+                                 device_.execution_view(), qk.map);
+        }
     } else {
         ops::gated_delta_net(qk.q, qk.k, v.view({DV, NV, T}), gate, beta, scale, /*normalize_qk=*/true, *work_,
                              state_.gdn_recurrent.at(index), o, device_.execution_view(), qk.map);
@@ -1132,9 +1196,40 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::ui
     ops::rmsnorm_pair_rope(q, p.query_norm, qn, k, p.key_norm, kn, config_.rms_norm_eps, batch.rope_positions,
                            dim(config_.rope.rotary_dim), config_.rope.theta, device_.execution_view());
 
+    const auto geometry = qsa_geometry(config_);
+    if (!batch.segments.empty()) {
+        // Each segment appends to, pools from, selects over and attends to its own slot's KV and tail.
+        ops::qsa_index_query(batch.rope_positions, p.index_query_norm, geometry, iq, s);
+        const std::int32_t top = dim(config_.qsa.budget / config_.qsa.compress_ratio);
+        Tensor selected = work_->alloc(DType::I32, {top, T});
+        Tensor counts   = work_->alloc(DType::I32, {T});
+        Tensor out      = work_->alloc(DType::BF16, {D, NH, T});
+        for (std::size_t i = 0; i < batch.segments.size(); ++i) {
+            const ForwardSegment& segment = batch.segments[i];
+            const std::int32_t c0 = segment.column, w = segment.width;
+            ForwardKV& kv         = rows_->slot_kv[static_cast<std::size_t>(segment.slot)];
+            ForwardState& slot    = rows_->slot_state[static_cast<std::size_t>(segment.slot)];
+            const PagedKVLayerView& cache = kv.layers.at(index);
+            const Tensor positions = batch.positions.slice(0, c0, w);
+            ops::kv_cache_append(kn.slice(2, c0, w), v.slice(2, c0, w), positions, cache, s);
+            ops::qsa_pool_keys(ik.slice(1, c0, w), positions, segment_rope_[i], segment.block_start_rope,
+                               p.index_key_norm, geometry, kv.block_table, slot.qsa_tails.at(index), kv.pooled.at(index), s);
+            Tensor sel = selected.slice(1, c0, w), cnt = counts.slice(0, c0, w);
+            ops::qsa_select_blocks(iq.slice(2, c0, w), positions, kv.block_table, kv.pooled.at(index), geometry,
+                                   {kv.max_visible_keys}, *work_, sel, cnt, device_.execution_view());
+            Tensor os = out.slice(2, c0, w);
+            ops::qsa_attention(qn.slice(2, c0, w), positions, sel, cnt, {D, NH, KVH}, geometry,
+                               static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), cache, *work_, os,
+                               device_.execution_view());
+        }
+        ops::sigmoid_mul(gate, out, s);
+        Tensor y = work_->alloc(DType::BF16, {H, T});
+        project(out.view({QW, T}), p.output, y, *work_, s, ggml_decode_mma_);
+        adapt_mixer_output(out.view({QW, T}), y);
+        return y;
+    }
     const PagedKVLayerView& cache = kv_.layers.at(index);
     ops::kv_cache_append(kn, v, batch.positions, cache, s);
-    const auto geometry = qsa_geometry(config_);
     // Verification pools from a copy of the live tail (and advances the copy).
     Tensor tail = batch.verify != nullptr ? batch.verify->qsa_tails.at(index) : state_.qsa_tails.at(index);
     ops::qsa_pool_keys(ik, batch.positions, batch.rope_positions, batch.block_start_rope, p.index_key_norm, geometry,

@@ -56,7 +56,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 |---|---:|
 | **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
 | **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache |
-| **Prefill**, long prompts | 1,140 tok/s at 251K tokens, 842 tok/s at 840K |
+| **Prefill**, long prompts | **1,269-1,342 tok/s** at 285K tokens; 842 tok/s at 840K (before the tensor-core expert kernels, not re-measured) |
 
 ## Comparison charts
 
@@ -1050,8 +1050,17 @@ pinned host RAM. Each prompt with images borrows expert-cache frames only while 
 with the image.
 
 The figures above use a 262,144-token envelope. A 1,048,576-token envelope measured the same with
-`--cpu-verify-misses`. Prefill runs at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
-prompt takes about 16 minutes.
+`--cpu-verify-misses`. Prefill ran at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
+prompt took about 16 minutes. The FP16 tensor-core expert kernels (2026-12-05) made long-prompt prefill
+faster. Measured A B B A through `ninfer-serve` with the router's flags (MTP2, a 1M envelope, 200 W, no
+thermal throttling), on the same binary with `NINFER_SM70_MOE_EXPERT_HMMA=0` for the old path:
+
+| Prompt | Expert kernels on | Off (the old dp4a kernels) |
+|---|---:|---:|
+| 285K tokens | **1,269-1,342 tok/s** | 1,151-1,183 tok/s |
+| 9.1K tokens | **933-965 tok/s** | 883-903 tok/s |
+
+840K was not re-measured.
 
 **DFlash2** (`--spec dflash2 --draft-model DIR --draft-tokens 7`, RadixArk's drafter, which
 `download-model.sh qwen4-35b-a3b` fetches; the launcher's default when it is there). It drafts beside MTP, so
@@ -1071,6 +1080,31 @@ against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter 
 (a second lane gives up MTP), 118.5 with `--mtp-rows-verify` (MTP kept for both rows, identical answers), against
 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. Details in the
 [maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
+
+**Batch labelling on the UD-Q4_K_XL build** (`download-model.sh qwen4-35b-a3b-q4-k-xl`, 2026-12-05).
+The 4-bit build's experts all fit in the V100's VRAM, so it serves many short requests at once. The job
+is a shared 190-token instruction, a unique 150-word item and a one-word label, greedy, thinking off,
+measured with the first 20 requests as warm-up. It ran through `ninfer-serve` with `--max-concurrency 8
+--spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream
+--gdn-head-map --moe-precast-input --kv-dtype int8 --max-context 32768`, at 200 W with no thermal
+throttling:
+
+| UD-Q4_K_XL on a Tesla V100, 160 requests | Requests/s |
+|---|---:|
+| **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **6.83-6.96** |
+| 8 in flight, batched, n-gram table on disk | 5.58 |
+| 8 in flight, no batching | 3.33 |
+| 1 in flight, the same flags | 4.02 |
+| Qwen3.6-35B-A3B, the same job, 8 in flight (1 in flight) | 6.67 (5.85) |
+
+Three changes give the gain. First, batched prefill (`--prefill-batch-tokens`): several prompts
+prefill as one step, and a thinking-off prompt no longer takes a second two-token step. Second, the
+FP16 tensor-core expert kernels for prefill-width calls. Third, the n-gram table held in RAM
+(`--ngram-ram-mib auto`, 10.9 GiB). A finish also no longer waits for its context-cache endpoint to be
+written to RAM, which had cost about 21 ms per request. Labels from batched and unbatched runs agree
+to rounding, not bit for bit (see [serving.md](serving.md#execution-behavior)). With one request in
+flight the build is slower than Qwen3.6-35B-A3B (4.02 against 5.85). The Q8_0 build was not measured
+on this job.
 
 RTX 3090: NOT RUN.
 

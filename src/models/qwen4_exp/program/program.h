@@ -246,6 +246,13 @@ struct PrefillProgress {
     std::vector<runtime::ContextTransferObservation> landed_transfers;
 };
 
+// A batched prefill step (Program::advance_prefill_batch): one progress per member, in the order given, and one Begin
+// transaction over the members that finished their prompts (their first tokens, in member order).
+struct PrefillBatchProgress {
+    std::vector<PrefillProgress> members;
+    std::optional<PendingBatch> pending;
+};
+
 struct CommitRowResult {
     runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
     GenerationTimings timings;
@@ -379,6 +386,10 @@ struct ProgramDevicePlan {
     // --spec dflash2 --draft-model: the DFlash2 drafter's weights, state, workspace and taps
     // (DFlash2Drafter::device_bytes; 0 without it).
     std::uint64_t dflash2 = 0;
+    // The context cache's endpoint staging (with a pinned Host tier): copies of a finished lane's
+    // state image that the tier is written from in the background (plan_endpoint_staging; 0 when
+    // prefix reuse is off).
+    std::uint64_t endpoint_staging = 0;
     std::uint64_t expert_record_stride = 0; // one expert frame
     std::uint32_t max_frames           = 0; // the most frames the expert cache uses
     std::uint32_t graph_bound          = 0; // CUDA graph executables the Program may instantiate (counts both halves of the split decode)
@@ -386,7 +397,7 @@ struct ProgramDevicePlan {
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + staging + state + io + residency + speculation + shared_expert_workspace +
                mtp_constrained_masks + mtp_draft_probs + hot_embedding + cpu_misses + hc_int8_bytes +
-               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2;
+               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2 + endpoint_staging;
     }
 };
 
@@ -880,6 +891,15 @@ public:
                                       runtime::CommitObservation observation  = runtime::CommitObservation::AllRows,
                                       runtime::ExecutionTiming* failed_timing = nullptr);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&& pending) noexcept;
+
+    // Batched prefill (--prefill-batch-tokens; the Engine's kPrefillBatchCapable): the tokens the sequence's next
+    // prefill step would take in a batch, or 0 when it must run alone (an exact hit, images, LoRA, DFlash2, or a prompt
+    // that streams its experts); one forward over several sequences' steps; and the Engine's capture-merge switch
+    // (members already stop at their capture splits).
+    [[nodiscard]] std::uint32_t batchable_prefill_tokens(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] PrefillBatchProgress advance_prefill_batch(std::span<const SequenceHandle> sequences,
+                                                             runtime::ExecutionTiming* failed_timing);
+    void set_merge_capture_splits(bool merge) noexcept;
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     void fail_all_cleanup() noexcept;

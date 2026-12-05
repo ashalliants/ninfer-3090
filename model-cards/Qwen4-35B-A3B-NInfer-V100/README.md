@@ -45,7 +45,7 @@ and video. The RTX 3090 has not been run with it.
   code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
   Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story.
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
-  tokens. Prefill runs at 1,140 tok/s at 251K and 842 tok/s at 840K.
+  tokens. Prefill runs at 1,269-1,342 tok/s at 285K tokens (842 tok/s at 840K, measured on an earlier build).
 - **Images and video at no cost to text.** The vision tower stays in host RAM and borrows a few hundred
   MiB of GPU memory only while it encodes (about 0.3 s an image); text decode measured the same with
   and without it.
@@ -152,7 +152,7 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
-- **Prefill**, long prompts: 1,140 tok/s at 251K tokens, 842 tok/s at 840K.
+- **Prefill**, long prompts: 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
 - **Vision**: a 320 x 240 image (80 tokens) encodes in 279 ms and a 1280 x 640 one (800 tokens) in
   285 ms, borrowing 197 and 258 MiB of the expert cache for that time. With `--vision` the decode
   geometric mean was 118.7 and 118.6 tok/s against 119.2 and 118.1 without it (A B B A).

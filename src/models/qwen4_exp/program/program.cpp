@@ -275,9 +275,9 @@ constexpr std::uint32_t kKvBaseTokens = 32768;
 constexpr std::uint32_t kKvGrowPages = 64;
 // Misses staged per pass of a layer's experts.
 constexpr std::int32_t kStagingSlots = 64;
-// Lanes (requests decoded in the same rounds): two. Three and four give +14% and +17% over two at
-// 41 and 32 tok/s per stream (docs/maintainer/flash-next-lanes-spike.md).
-constexpr std::uint32_t kMaximumLanes = 2;
+// Lanes (requests decoded in the same rounds): up to the forward's row bound (kMaxForwardRows, 8).
+constexpr std::uint32_t kMaximumLanes = static_cast<std::uint32_t>(execution::kMaxForwardRows);
+static_assert(kMaximumLanes < 16, "run_rows_part keys a round's lanes 4 bits each");
 // Wide prefill calls: their workspace and the expert stream's ring are frames lent by the expert
 // cache for the prompt, so the static workspace stays sized for the configured chunk. A prompt
 // shorter than kStreamMinColumns runs static calls without the stream.
@@ -454,8 +454,9 @@ struct IoLayout {
             }
         }
         if (drafts > 0) {
-            const std::size_t cells     = columns + 1;
-            const std::size_t subchunks = (cells + execution::kMtpChunkColumns - 1) / execution::kMtpChunkColumns;
+            // A batched prefill call's segments each may prepend one cell and start their own sub-chunks.
+            const std::size_t cells     = columns + std::max<std::size_t>(lanes, 1);
+            const std::size_t subchunks = (cells + execution::kMtpChunkColumns - 1) / execution::kMtpChunkColumns + lanes;
             out.mtp_ids          = at;
             out.mtp_cells        = align(out.mtp_ids + 4 * cells);
             out.mtp_rope         = align(out.mtp_cells + 4 * cells);
@@ -713,13 +714,22 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
     }
 }
 
+CheckpointGeometry checkpoint_geometry(const Layout& plan, const TextConfig& c);
+
+// Endpoint staging buffers (ProgramDevicePlan::endpoint_staging): a finish copies its lane's state
+// image into one and the Host tier is written from it in the background, so the finish neither waits
+// for the copy over the bus nor holds the compute stream for it (about 21 ms for the 63 MiB image over
+// a Tesla V100's x4 link, once per request). Several lanes often finish in one round; a finish that
+// finds every buffer still copying waits for the oldest.
+std::uint32_t endpoint_staging_buffers(std::uint32_t lanes) noexcept { return lanes; }
+
 Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t public_tokens,
                    std::span<const std::uint64_t> strides) {
     const std::string M = model_label(c); // the model in messages
     if (o.max_concurrency < 1 || o.max_concurrency > kMaximumLanes) {
         throw std::invalid_argument(
-            M + " serves one or two requests at once: use --max-concurrency 1 or 2 "
-            "(three or more lanes lose to two on one RTX 3090: docs/maintainer/flash-next-lanes-spike.md)");
+            M + " serves 1 to " + std::to_string(kMaximumLanes) + " requests at once: use --max-concurrency 1.." +
+            std::to_string(kMaximumLanes));
     }
     if (o.max_context == 0 || o.prefill_chunk == 0) {
         throw std::invalid_argument(M + ": max_context and prefill_chunk must be nonzero");
@@ -919,6 +929,11 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     b.ngram_flag_wait         = plan_ngram_flag_wait(o).device;
     b.staging   = d.staging;
     b.state     = d.state_total;
+    // An NVMe tier copies synchronously; a Host tier (the RAM fallback included) uses the staging.
+    b.endpoint_staging =
+        o.context_cache_bytes != 0
+            ? endpoint_staging_buffers(d.lanes) * static_cast<std::uint64_t>(align(checkpoint_geometry(d, c).image_bytes))
+            : 0;
     // Logits of the widest round (FP32 and BF16; at least one column per lane), then the sampling
     // words (a config, the counts and a mask per lane).
     const std::uint64_t logit_columns = logit_columns_for(d.max_width, d.lanes, o.mtp_rows_verify);
@@ -1186,6 +1201,10 @@ public:
         allocated += plan_.bytes.hc_int8_bytes;
         if (plan_.bytes.steering != 0) { build_steering_table(); }
         allocated += plan_.bytes.steering;
+        if (plan_.bytes.endpoint_staging != 0) {
+            endpoint_staging_ = DeviceBuffer(plan_.bytes.endpoint_staging);
+            allocated += plan_.bytes.endpoint_staging;
+        }
         if (plan_.bytes.lora != 0) { build_lora_table(); }
         allocated += plan_.bytes.lora;
 
@@ -1449,6 +1468,11 @@ public:
         try {
             device_.synchronize();
         } catch (...) {}
+        if (endpoint_stream_ != nullptr) {
+            (void)cudaStreamSynchronize(endpoint_stream_);
+            (void)cudaStreamDestroy(endpoint_stream_);
+        }
+        if (endpoint_staged_ != nullptr) { (void)cudaEventDestroy(endpoint_staged_); }
         if (cpu_misses_) {
             // The service outlives the forward (declared before it) and stops after this
             // synchronization, when no call can be waiting for it.
@@ -1986,6 +2010,7 @@ public:
         capture_frontiers.reserve(groups.size());
         for (const auto& group : groups) { capture_frontiers.push_back(group.frontier); }
         base->splits = prefill_splits(capture_frontiers, execution, n);
+
         // What a source restoring before an image leaves to encode (inspect_source's pricing).
         for (const auto& item : data.vision_items) {
             MediaCost cost{.patches = item.patch_count};
@@ -2275,6 +2300,7 @@ public:
             }
             const bool owns_lease = lease_.valid() && lease_owner_ == cur_;
             L().state_tokens += static_cast<std::uint32_t>(width);
+            skip_passed_captures();
             // A capture group at the end of this call (not the prompt's end, which the first token's
             // commit offers): the Engine captures before the next unit.
             if (!last && L().next_capture < L().captures.size() &&
@@ -2320,6 +2346,238 @@ public:
         } catch (...) {
             if (failed != nullptr) { failed->submit_host_ns += elapsed_ns(start); }
             release_lane();
+            throw;
+        }
+    }
+
+    // ---------------------------------------------------------------- batched prefill
+    // --prefill-batch-tokens: several lanes' next prefill calls as one forward (Engine::run_prefill_batch), the way
+    // Qwen3.6 batches them. The projections, norms, experts and head run once over every member's columns, so the
+    // experts' weights are read once for all of them; each member's PLE and GDN convolution, recurrence, KV, QSA tail,
+    // attention and drafter cells run on its own slot (execution::ForwardSegment). Static-route calls only: no
+    // streamed (leased) call, images, DFlash2 taps or LoRA. Results match a lone call to rounding (the routes pick
+    // kernels by the call's width), as Qwen3.6's batches do.
+
+    // A lane's next prefill call from `begin` on the static route: the chunk, the prompt's end or the next capture
+    // group's frontier, whichever comes first (call_span for any lane).
+    std::int32_t static_span(const Lane& lane, std::int32_t begin) const noexcept {
+        const std::int32_t remaining = static_cast<std::int32_t>(lane.prompt_tokens) - begin;
+        std::int32_t width = std::min(plan_.chunk, remaining);
+        for (const std::uint32_t split : splits_for(lane, remaining)) {
+            if (static_cast<std::int32_t>(split) > begin) {
+                width = std::min(width, static_cast<std::int32_t>(split) - begin);
+                break;
+            }
+        }
+        return width;
+    }
+
+    // Whether a prompt with `remaining` tokens would stream its experts (wide_ready's lease): never batched.
+    bool would_stream(std::int32_t remaining) const noexcept {
+        return stream_ && plan_.wide_work != 0 && remaining >= kStreamMinColumns &&
+               residency_->frames() < ExpertResidency::max_frames(c_);
+    }
+
+    std::uint32_t batchable_prefill_tokens(SequenceHandle sequence) const noexcept {
+        if (!valid(sequence) || pending_ != 0 || dflash2_ || any_lease()) { return 0; }
+        const Lane& lane = lanes_[ContractAccess::lane(sequence)];
+        if (lane.phase != Phase::Prefill || lane.capture_pending || !lane.vision_items.empty() || lane.base == nullptr ||
+            lane.base->lora >= 0) {
+            return 0;
+        }
+        const auto begin     = static_cast<std::int32_t>(lane.state_tokens);
+        const auto remaining = static_cast<std::int32_t>(lane.prompt_tokens) - begin;
+        if (remaining <= 0 || would_stream(remaining)) { return 0; } // an exact hit samples alone
+        return static_cast<std::uint32_t>(static_span(lane, begin));
+    }
+
+    // --prefill-batch-tokens: a prompt whose rest fits one step runs through its capture points and the typed
+    // rewrite's execution frontiers, so a burst prefills in one batched step instead of that step and a short one
+    // after each split (a thinking-off chat prompt has one two tokens before its end: every prompt took a second step
+    // that read every expert's weights for two columns). The captures inside the step are skipped; the prompt's end
+    // is still captured. A request resumed at a rewrite frontier then decomposes its recurrent state differently
+    // from a cold one, which batching already allows (a batched step matches a lone call only to rounding).
+    void set_merge_capture_splits(bool merge) noexcept { merge_capture_splits_ = merge; }
+    // A merged step passed these capture groups' frontiers: the next one offered is the first at or after the state.
+    void skip_passed_captures() noexcept {
+        while (L().next_capture < L().captures.size() && L().captures[L().next_capture].frontier < L().state_tokens) {
+            ++L().next_capture;
+        }
+    }
+    std::span<const std::uint32_t> splits_for(const Lane& lane, std::int32_t remaining) const noexcept {
+        if (merge_capture_splits_ && remaining <= plan_.chunk) { return {}; }
+        return lane.base->splits;
+    }
+
+    PrefillBatchProgress advance_prefill_batch(std::span<const SequenceHandle> sequences, runtime::ExecutionTiming* failed) {
+        const auto start = Clock::now();
+        const std::size_t n = sequences.size();
+        if (n < 2 || n > plan_.lanes) { throw std::logic_error("Qwen3.8-Flash-Next: batched prefill membership is invalid"); }
+        struct Member {
+            std::uint32_t lane;
+            std::int32_t begin, width;
+            bool last;
+        };
+        std::array<Member, kMaximumLanes> members{};
+        std::int32_t total = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (batchable_prefill_tokens(sequences[i]) == 0) {
+                throw std::logic_error("Qwen3.8-Flash-Next: batched prefill of a lane that must prefill alone");
+            }
+            const std::uint32_t lane = ContractAccess::lane(sequences[i]);
+            for (std::size_t j = 0; j < i; ++j) {
+                if (members[j].lane == lane) { throw std::logic_error("Qwen3.8-Flash-Next: a lane twice in one batch"); }
+            }
+            const Lane& l   = lanes_[lane];
+            const auto begin = static_cast<std::int32_t>(l.state_tokens);
+            const std::int32_t width = static_span(l, begin);
+            members[i] = {lane, begin, width, width == static_cast<std::int32_t>(l.prompt_tokens) - begin};
+            total += width;
+        }
+        if (total > plan_.chunk) { throw std::logic_error("Qwen3.8-Flash-Next: a batched prefill wider than the chunk"); }
+        // The finished members' segments first, so their logits are the first columns sample_rows reads.
+        std::array<std::size_t, kMaximumLanes> order{};
+        std::size_t finished = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (members[i].last) { order[finished++] = i; }
+        }
+        for (std::size_t i = 0, at = finished; i < n; ++i) {
+            if (!members[i].last) { order[at++] = i; }
+        }
+        const nvtx::ScopedRange range(nvtx::Name::Prefill, nvtx::Category::Prefill);
+        PrefillBatchProgress out;
+        out.members.resize(n);
+        try {
+            join_gdn_fold();
+            const auto& io = plan_.io;
+            auto* host     = static_cast<std::byte*>(io_host_.data());
+            auto* device   = static_cast<std::byte*>(io_device_.p);
+            auto* ids      = reinterpret_cast<std::int32_t*>(host + io.ids);
+            auto* pos      = reinterpret_cast<std::int32_t*>(host + io.positions);
+            auto* rope     = reinterpret_cast<std::int32_t*>(host + io.rope);
+            auto* steer    = reinterpret_cast<std::int32_t*>(host + io.steer);
+            auto* blocks   = reinterpret_cast<std::int32_t*>(host + io.rows_block);
+            auto* columns  = reinterpret_cast<std::int32_t*>(host + io.logit_columns);
+            reinterpret_cast<std::int32_t*>(host + io.lora)[0] = -1;
+            std::int32_t column = 0, cells = 0, subchunks = 0;
+            for (std::size_t k = 0; k < n; ++k) {
+                const Member& m = members[order[k]];
+                select_lane(m.lane);
+                const std::int32_t selected = L().base->steering;
+                for (std::int32_t t = 0; t < m.width; ++t) {
+                    ids[column + t]   = L().history[static_cast<std::size_t>(m.begin + t)];
+                    pos[column + t]   = m.begin + t;
+                    steer[column + t] = selected;
+                }
+                const auto first = static_cast<std::uint32_t>(m.begin);
+                stage_rope(L().rope, first, m.width, std::span<std::int32_t>(rope, 3ULL * total), total, column);
+                stage_rope_value(block_start_rope(L().rope, first, c_.qsa.compress_ratio),
+                                 std::span<std::int32_t>(blocks + 3 * k, 3), 1, 0);
+                columns[k] = column + m.width - 1;
+                execution::ForwardSegment& segment = batch_segments_[k];
+                segment = {static_cast<std::int32_t>(m.lane), column, m.width,
+                           Tensor(device + io.rows_block + 12 * k, DType::I32, {3}), nullptr};
+                if (plan_.drafts > 0) {
+                    std::int32_t used_cells = 0, used_subchunks = 0;
+                    batch_mtp_[k] = mtp_chunk_at(m.begin, m.width, cells, subchunks, used_cells, used_subchunks);
+                    cells += used_cells;
+                    subchunks += used_subchunks;
+                    segment.mtp_chunk = &batch_mtp_[k];
+                }
+                column += m.width;
+            }
+            mtp_chunk_.reset();
+            call_vision_ = nullptr;
+            upload_input_words(total);
+            cache_before_round(device_.stream);
+            execution::ForwardBatch b = batch(total);
+            b.logit_columns = Tensor(device + io.logit_columns, DType::I32, {static_cast<std::int32_t>(n)});
+            b.segments      = std::span<const execution::ForwardSegment>(batch_segments_.data(), n);
+            b.cpu_share     = false;
+            forward_->set_prefill_cpu_all(false);
+            cpu_error_word_.skip();
+            const std::uint32_t split = forward_->rows_layer();
+            forward_->run_front(b, split);
+            // Every member's n-gram rows at its columns, read while the front runs, then one upload.
+            std::size_t row_bytes = 0;
+            for (std::size_t k = 0; k < n; ++k) {
+                const Member& m = members[order[k]];
+                select_lane(m.lane);
+                row_bytes += read_rows(m.begin, m.width, batch_segments_[k].column);
+            }
+            upload_pinned(device + io.ngram, host + io.ngram, row_bytes, device_.stream);
+            Tensor logits32(logits32_.data, DType::FP32, {vocab_, static_cast<std::int32_t>(n)});
+            Tensor logits16(logits16_.data, DType::BF16, {vocab_, static_cast<std::int32_t>(n)});
+            forward_->run_back(b, split, logits32);
+            ops::cast_fp32_to_bf16(logits32, logits16, device_.stream);
+            std::array<std::uint32_t, kMaximumLanes> done_lanes{};
+            std::array<SequenceHandle, kMaximumLanes> done_rows{};
+            for (std::size_t k = 0; k < n; ++k) {
+                const std::size_t i = order[k];
+                CUDA_CHECK(cudaMemcpyAsync(lane_logits_ptr(members[i].lane),
+                                           static_cast<const std::byte*>(logits16_.data) + 2ULL * static_cast<std::size_t>(vocab_) * k,
+                                           2ULL * c_.vocab_size, cudaMemcpyDeviceToDevice, device_.stream));
+                lanes_[members[i].lane].state_tokens += static_cast<std::uint32_t>(members[i].width);
+                if (k < finished) {
+                    done_lanes[k] = members[i].lane;
+                    done_rows[k]  = sequences[i];
+                }
+            }
+            std::array<bool, kMaximumLanes> constraint_failed{};
+            if (finished > 0) { sample_rows({done_lanes.data(), finished}, nullptr, constraint_failed); }
+            cache_route_download(device_.stream, total);
+            const auto wait = Clock::now();
+            device_.synchronize();
+            runtime::ExecutionTiming timing;
+            timing.device_wait_ns = elapsed_ns(wait);
+            std::array<TokenId, kMaximumLanes> tokens{};
+            for (std::size_t k = 0; k < finished; ++k) { tokens[k] = sampled_token(k); }
+            cache_after_round(device_.stream, total, 0); // promotions wait for decode (a prefill-width call)
+            check_cpu_prefill();
+            apply_vram_target(false);
+            timing.submit_host_ns = elapsed_ns(start) - timing.device_wait_ns;
+            for (std::size_t i = 0; i < n; ++i) {
+                const Member& m = members[i];
+                select_lane(m.lane);
+                skip_passed_captures();
+                PrefillProgress& progress        = out.members[i];
+                progress.summary                 = L().begin;
+                progress.processed_prompt_tokens = static_cast<std::uint32_t>(m.width);
+                progress.complete                = m.last;
+                progress.timing                  = timing;
+                if (!m.last && L().next_capture < L().captures.size() &&
+                    L().captures[L().next_capture].frontier == L().state_tokens) {
+                    L().capture_pending    = true;
+                    progress.capture_ready = true;
+                }
+                L().prefill_ns += elapsed_ns(start);
+                L().permit = false;
+                if (m.last) { L().phase = Phase::Pending; }
+            }
+            if (finished == 1) {
+                select_lane(done_lanes[0]);
+                pending_token_ = tokens[0];
+                pending_       = ++transaction_;
+                out.pending.emplace(ContractAccess::make_pending(this, pending_, done_rows[0], {&pending_token_, 1}, timing,
+                                                                 constraint_failed[0]));
+            } else if (finished > 1) {
+                for (std::size_t k = 0; k < finished; ++k) {
+                    round_tokens_[k]    = tokens[k];
+                    round_catch_up_[k]  = false;
+                }
+                pending_ = ++transaction_;
+                out.pending.emplace(ContractAccess::make_rows(this, pending_, {done_rows.data(), finished},
+                                                              {round_tokens_.data(), finished}, timing,
+                                                              {constraint_failed.data(), finished}));
+            }
+            ++batched_prefills_;
+            return out;
+        } catch (...) {
+            if (failed != nullptr) { failed->submit_host_ns += elapsed_ns(start); }
+            for (std::size_t i = 0; i < n; ++i) {
+                select_lane(members[i].lane);
+                release_lane();
+            }
             throw;
         }
     }
@@ -3247,7 +3505,12 @@ private:
     // mirror. The returned record holds one reference on each of its slabs (it must go to
     // HostCheckpointStore::insert_group, which always consumes them); on a throw every reference
     // `slabs` and this call took is released. Identity and role are the caller's.
-    HostCheckpoint capture_record(SlabRefs&& slabs, bool logits) {
+    //
+    // `staged` (an endpoint, with the staging set up): the KV pages still copy on the compute stream,
+    // ordered before any later write to them, but the image is copied into a staging buffer there and
+    // written to the tier on endpoint_stream_, and nothing waits. The Host tier orders every later
+    // copy, read and write of its slabs after that write (HostTier::copy_async).
+    HostCheckpoint capture_record(SlabRefs&& slabs, bool logits, bool staged = false) {
         SlabRefs own(std::move(slabs));
         const std::uint32_t frontier = L().state_tokens;
         const std::uint32_t limit    = plan_.drafts > 0 ? std::min(frontier, L().mtp_cells) : frontier;
@@ -3279,9 +3542,21 @@ private:
         r.image.assign(all.begin() + pages, all.end());
         copies_.clear();
         add_page_copies(std::span<const std::uint32_t>(r.pages).subspan(mirrored), mirrored);
-        add_image_copies(r.image, logits);
-        run_copies(true);
-        device_.synchronize();
+        if (staged && host_tier_ != nullptr) {
+            run_copies(true);
+            const std::size_t buffer = take_endpoint_buffer();
+            auto* staging = static_cast<std::byte*>(endpoint_staging_.p) + buffer * endpoint_stride_;
+            for_each_image_region([&](std::byte* device, std::size_t offset, std::size_t bytes) {
+                CUDA_CHECK(cudaMemcpyAsync(staging + offset, device, bytes, cudaMemcpyDeviceToDevice, device_.stream));
+            }, logits);
+            CUDA_CHECK(cudaEventRecord(endpoint_staged_, device_.stream));
+            CUDA_CHECK(cudaStreamWaitEvent(endpoint_stream_, endpoint_staged_, 0));
+            host_tier_->copy_image_async(r.image, staging, logits ? image_bytes_ : image_logits_, buffer, endpoint_stream_);
+        } else {
+            add_image_copies(r.image, logits);
+            run_copies(true);
+            device_.synchronize();
+        }
         // The full pages it copied join the mirror (their device KV equals them from now on).
         L().mirror.reserve(full);
         for (std::uint32_t page = mirrored; page < full; ++page) {
@@ -3368,7 +3643,7 @@ private:
             identity->ledger.assign(L().history.begin(), L().history.begin() + frontier);
             identity->prefix_identity.append_generated(added.size(), L().base->rope_delta);
             identity->digests.append_generated(added, L().base->rope_delta);
-            auto r         = capture_record(std::move(slabs), false);
+            auto r         = capture_record(std::move(slabs), false, true);
             r.identity     = std::move(identity);
             constexpr runtime::CheckpointRole kRole[] = {runtime::CheckpointRole::Continuation};
             const auto out = cache_->insert_group(std::move(r), kRole);
@@ -3557,7 +3832,9 @@ private:
     // The copies of the state image: [0, state) the state block, then the saved residual (with
     // MTP), then (with `logits`) the last position's BF16 logits, laid over the image's slabs as
     // rows of kGatherRow bytes.
-    void add_image_copies(std::span<const std::uint32_t> slabs, bool logits) {
+    // With `staged`, the image is read from that copy of it (laid out at the image's own offsets)
+    // instead of the lane's state.
+    void add_image_copies(std::span<const std::uint32_t> slabs, bool logits, std::byte* staged = nullptr) {
         const std::size_t slab_bytes = cache_->slab_bytes();
         const auto region = [&](std::byte* device, std::size_t offset, std::size_t bytes) {
             std::size_t done = 0;
@@ -3579,15 +3856,58 @@ private:
                 done += chunk;
             }
         };
-        // The lane's pieces of state, in image order (the slot word is no part of the image).
+        for_each_image_region([&](std::byte* device, std::size_t offset, std::size_t bytes) {
+            region(staged != nullptr ? staged + offset : device, offset, bytes);
+        }, logits);
+    }
+
+    // The lane's pieces of state as (device address, image offset, bytes), in image order (the slot
+    // word is no part of the image).
+    template <class F>
+    void for_each_image_region(F&& f, bool logits) {
         auto* backing = static_cast<std::byte*>(state_backing_.p);
         for (const auto& section : plan_.sections) {
-            region(backing + section.at + cur_ * section.bytes, section.image, section.bytes);
+            f(backing + section.at + cur_ * section.bytes, section.image, section.bytes);
         }
         if (plan_.drafts > 0) {
-            region(spec_base() + plan_.spec.saved + cur_ * plan_.spec.saved_stride, image_saved_, 2ULL * c_.residual_width());
+            f(spec_base() + plan_.spec.saved + cur_ * plan_.spec.saved_stride, image_saved_, 2ULL * c_.residual_width());
         }
-        if (logits) { region(lane_logits_ptr(cur_), image_logits_, 2ULL * c_.vocab_size); }
+        if (logits) { f(lane_logits_ptr(cur_), image_logits_, 2ULL * c_.vocab_size); }
+    }
+
+    // A staging buffer free for the next endpoint: the first idle one from endpoint_next_, else
+    // (every one still copying) the oldest, waited for.
+    std::size_t take_endpoint_buffer() {
+        const std::size_t buffers = host_tier_->async_buffers();
+        for (std::size_t k = 0; k < buffers; ++k) {
+            const std::size_t b = (endpoint_next_ + k) % buffers;
+            if (host_tier_->async_idle(b)) {
+                endpoint_next_ = (b + 1) % buffers;
+                return b;
+            }
+        }
+        const std::size_t b = endpoint_next_;
+        host_tier_->wait_async(b);
+        endpoint_next_ = (b + 1) % buffers;
+        return b;
+    }
+
+    // The staged endpoint path (capture_record): the staging buffers planned for a Host tier, a
+    // low-priority stream for their copies to the tier, and a descriptor set per buffer. Without the
+    // staging (not planned, or an NVMe tier) every capture copies on the compute stream and waits.
+    void setup_endpoint_staging(HostTier& tier, std::size_t descriptors) {
+        if (plan_.bytes.endpoint_staging == 0) { return; }
+        const std::uint32_t buffers = endpoint_staging_buffers(plan_.lanes);
+        endpoint_stride_            = align(image_bytes_);
+        if (static_cast<std::uint64_t>(buffers) * endpoint_stride_ > plan_.bytes.endpoint_staging) {
+            throw std::logic_error("Qwen3.8-Flash-Next: the endpoint staging does not match the context cache's image");
+        }
+        tier.reserve_async(buffers, descriptors);
+        int lowest = 0, highest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lowest, &highest));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&endpoint_stream_, cudaStreamNonBlocking, lowest));
+        CUDA_CHECK(cudaEventCreateWithFlags(&endpoint_staged_, cudaEventDisableTiming));
+        host_tier_ = &tier;
     }
 
     // Moves the staged copies on the compute stream (after every earlier kernel that wrote or reads
@@ -3670,6 +3990,7 @@ private:
                            "checkpoints); prefix reuse is off");
                 return;
             }
+            setup_endpoint_staging(static_cast<HostTier&>(*tier_), descriptors);
             char line[300];
             std::snprintf(line, sizeof(line), "%.2f GiB pinned Host tier", static_cast<double>(slabs) * record / (1ULL << 30));
             where = line;
@@ -3820,10 +4141,11 @@ private:
     }
 
     // Reads the n-gram rows each column reads into the pinned block; returns their bytes.
-    std::size_t read_rows(std::int32_t begin, std::int32_t width) {
+    std::size_t read_rows(std::int32_t begin, std::int32_t width, std::int32_t column = 0) {
         if (!volume_) { return 0; } // no PLE layer: no rows
         const auto& io = plan_.io;
-        auto* host     = static_cast<std::byte*>(io_host_.data());
+        auto* host     = static_cast<std::byte*>(io_host_.data()) +
+                     static_cast<std::size_t>(column) * hash_->heads() * c_.ple->table.row_bytes;
         // n-gram rows: the window of ngram_size - 1 earlier tokens, EOS-padded at the start.
         row_ids_.resize(static_cast<std::size_t>(width) * hash_->heads());
         ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
@@ -3895,8 +4217,9 @@ private:
     // The prefill call from `begin`: the route's width, ending at the prompt's end or at the next
     // capture group's frontier, whichever comes first (a capture copies the state there).
     std::int32_t call_span(std::int32_t begin, bool wide) const noexcept {
-        std::int32_t width = std::min(call_width(wide), static_cast<std::int32_t>(L().prompt_tokens) - begin);
-        for (const std::uint32_t split : L().base->splits) {
+        const std::int32_t remaining = static_cast<std::int32_t>(L().prompt_tokens) - begin;
+        std::int32_t width = std::min(call_width(wide), remaining);
+        for (const std::uint32_t split : wide ? std::span<const std::uint32_t>(L().base->splits) : splits_for(L(), remaining)) {
             if (static_cast<std::int32_t>(split) > begin) {
                 width = std::min(width, static_cast<std::int32_t>(split) - begin);
                 break;
@@ -3939,6 +4262,11 @@ private:
             return_lease();
         }
         if (!stream_ || plan_.wide_work == 0 || remaining < kStreamMinColumns) { return false; }
+        // A cache that holds every expert it can (the whole bank but one, ExpertResidency::max_frames: a build that
+        // fits the card, such as UD-Q4_K_XL on a 32 GB Tesla V100) has nothing to stream. Lending would only evict
+        // resident experts that decode then promotes back over the link: a 340-token prompt measured 4.6 s with the
+        // lease (4.5% of its experts hit) against 0.3 s through the static route.
+        if (residency_->frames() >= ExpertResidency::max_frames(c_)) { return false; }
         // The workspace of this prompt's widest call (not the planned wide_chunk columns), replayed
         // from the Forward's own allocations (Forward::call_workspace_bytes: 0.86 GiB at 3.9K
         // columns, where the configuration-only bound said 1.67). The keys stay the planned
@@ -4618,11 +4946,17 @@ private:
         return b;
     }
 
-    // One part of the rows round: eager on its first use, then captured once and replayed (the
-    // lanes of a round are fixed by their rows, so one pair serves the two-lane round).
+    // One part of the rows round: eager on its first use, then captured and replayed. A graph binds its rows' lanes
+    // (their slots, KV and n-gram rows), so each list of lanes has its own pair: with more than two lanes a round's rows
+    // are any subset of them, and replaying another subset's graph computed the wrong rows (stale logits for the rest).
     void run_rows_part(std::span<const std::uint32_t> lanes, Part part) {
         const auto B = static_cast<std::int32_t>(lanes.size());
         const std::vector<std::uint32_t> held(lanes.begin(), lanes.end());
+        std::uint64_t key = static_cast<std::uint64_t>(B);
+        for (const std::uint32_t lane : lanes) { key = key << 4 | lane; } // kMaximumLanes <= 16
+        auto& slot = rows_graphs_[key];
+        if (!slot) { slot = std::make_unique<RowsGraphs>(); }
+        RowsGraphs& g = *slot;
         const auto body = [this, held, part, B] {
             const auto batch = rows_batch(held);
             if (part == Part::Front) {
@@ -4635,9 +4969,9 @@ private:
             ops::cast_fp32_to_bf16(wide32, wide16, device_.stream);
         };
         if (part == Part::Front) {
-            replay(rows_front_graph_, rows_front_exec_, rows_front_runs_, body);
+            replay(g.front_graph, g.front_exec, g.front_runs, body);
         } else {
-            replay(rows_back_graph_, rows_back_exec_, rows_back_runs_, body);
+            replay(g.back_graph, g.back_exec, g.back_runs, body);
         }
     }
 
@@ -5023,6 +5357,14 @@ private:
     void write_mtp_chunk(std::int32_t begin, std::int32_t width) {
         mtp_chunk_.reset();
         if (plan_.drafts == 0) { return; }
+        std::int32_t cells = 0, subchunks = 0;
+        mtp_chunk_ = mtp_chunk_at(begin, width, 0, 0, cells, subchunks);
+    }
+
+    // The current lane's drafter cells of a call over positions [begin, begin + width), staged at cell `at` and
+    // sub-chunk `sub_at` of the block's drafter regions; `cells` and `subchunks` return what they took.
+    execution::MtpChunk mtp_chunk_at(std::int32_t begin, std::int32_t width, std::int32_t at, std::int32_t sub_at,
+                                     std::int32_t& used_cells, std::int32_t& used_subchunks) {
         const bool prepend = begin > 0 && L().mtp_cells < static_cast<std::uint32_t>(begin);
         const bool known   = L().history.size() > static_cast<std::size_t>(begin + width);
         const std::int32_t columns = known ? width : width - 1;
@@ -5030,11 +5372,13 @@ private:
         const std::int32_t cells   = (prepend ? 1 : 0) + columns;
         const auto& io = plan_.io;
         auto* host     = static_cast<std::byte*>(io_host_.data());
-        auto* ids      = reinterpret_cast<std::int32_t*>(host + io.mtp_ids);
-        auto* positions = reinterpret_cast<std::int32_t*>(host + io.mtp_cells);
-        auto* rope     = reinterpret_cast<std::int32_t*>(host + io.mtp_rope);
-        auto* block    = reinterpret_cast<std::int32_t*>(host + io.mtp_block_rope);
+        auto* ids      = reinterpret_cast<std::int32_t*>(host + io.mtp_ids) + at;
+        auto* positions = reinterpret_cast<std::int32_t*>(host + io.mtp_cells) + at;
+        auto* rope     = reinterpret_cast<std::int32_t*>(host + io.mtp_rope) + 3 * at;
+        auto* block    = reinterpret_cast<std::int32_t*>(host + io.mtp_block_rope) + 3 * sub_at;
         const std::int32_t K = execution::kMtpChunkColumns;
+        used_cells     = cells;
+        used_subchunks = (cells + K - 1) / K;
         for (std::int32_t i = 0; i < cells; ++i) {
             positions[i] = first + i;
             ids[i]       = L().history[static_cast<std::size_t>(first + i + 1)];
@@ -5054,13 +5398,13 @@ private:
         chunk.columns = columns;
         if (cells > 0) {
             auto* base             = static_cast<std::byte*>(io_device_.p);
-            chunk.ids              = Tensor(base + io.mtp_ids, DType::I32, {cells});
-            chunk.positions        = Tensor(base + io.mtp_cells, DType::I32, {cells});
-            chunk.rope_positions   = reinterpret_cast<std::int32_t*>(base + io.mtp_rope);
-            chunk.block_start_rope = reinterpret_cast<std::int32_t*>(base + io.mtp_block_rope);
+            chunk.ids              = Tensor(reinterpret_cast<std::int32_t*>(base + io.mtp_ids) + at, DType::I32, {cells});
+            chunk.positions        = Tensor(reinterpret_cast<std::int32_t*>(base + io.mtp_cells) + at, DType::I32, {cells});
+            chunk.rope_positions   = reinterpret_cast<std::int32_t*>(base + io.mtp_rope) + 3 * at;
+            chunk.block_start_rope = reinterpret_cast<std::int32_t*>(base + io.mtp_block_rope) + 3 * sub_at;
             chunk.vision           = stage_mtp_vision(first, cells);
         }
-        mtp_chunk_ = chunk;
+        return chunk;
     }
 
     // Writes the drafter's round words: the anchor, and for step j the cell S - 1 + j, its RoPE
@@ -6778,9 +7122,13 @@ private:
     };
     std::vector<LaneGraphs> lane_graphs_;
     LaneGraphs& G() noexcept { return lane_graphs_[cur_]; }
-    DecodeGraphDefinition rows_front_graph_, rows_back_graph_;
-    DecodeGraphExecutable rows_front_exec_, rows_back_exec_;
-    std::uint64_t rows_front_runs_ = 0, rows_back_runs_ = 0;
+    // The plain rows round's graphs, one pair per list of lanes (run_rows_part).
+    struct RowsGraphs {
+        DecodeGraphDefinition front_graph, back_graph;
+        DecodeGraphExecutable front_exec, back_exec;
+        std::uint64_t front_runs = 0, back_runs = 0;
+    };
+    std::unordered_map<std::uint64_t, std::unique_ptr<RowsGraphs>> rows_graphs_;
     // MTP speculation (see the MTP section).
     DeviceBuffer spec_backing_;
     PinnedHostBuffer spec_host_{1};
@@ -6788,6 +7136,11 @@ private:
     void* tails_base_ = nullptr;
     std::size_t tail_layer_stride_ = 0; // bytes between one layer's tail and the next, of one lane
     std::optional<execution::MtpChunk> mtp_chunk_;
+    // A batched prefill call's segments and their drafter cells (advance_prefill_batch).
+    std::array<execution::ForwardSegment, kMaximumLanes> batch_segments_{};
+    std::array<execution::MtpChunk, kMaximumLanes> batch_mtp_{};
+    std::uint64_t batched_prefills_ = 0;
+    bool merge_capture_splits_      = false;
     // The staged call's image columns and its drafter cells' (per sub-chunk).
     execution::VisionInput vision_input_;
     const execution::VisionInput* call_vision_ = nullptr;
@@ -6797,7 +7150,7 @@ private:
     // records_ above, at record_capacity == plan_.lanes -- a separate region, never shared.
     std::vector<std::optional<GdnReplayRecords>> rows_records_;
     // The N-row batched verify's own commit fold plan (rows_fold), Program-level like
-    // rows_front_graph_/rows_back_graph_ (not per-lane: row i is lane i for the server's whole
+    // rows_graphs_ (not per-lane: row i is lane i for the server's whole
     // life, so the view below never changes which physical state it binds).
     std::vector<std::optional<ops::GdnReplayFoldPlan>> rows_folds_;
     // --gdn-async-commit: the fold stream (null when off). Declared after the state and the
@@ -6855,6 +7208,14 @@ private:
     // capture transaction's checkpoints, the gather's descriptors, and counters.
     std::unique_ptr<CheckpointTier> tier_;
     NvmeTier* nvme_ = nullptr; // tier_ when it is the NVMe tier
+    // tier_ when it is the pinned Host tier and the endpoint staging is set up: a finish's endpoint
+    // is written from endpoint_staging_ on endpoint_stream_ (capture_record's staged path).
+    HostTier* host_tier_ = nullptr;
+    DeviceBuffer endpoint_staging_;
+    std::size_t endpoint_stride_ = 0;  // one staging buffer
+    std::size_t endpoint_next_   = 0;  // the buffer the next endpoint tries first
+    cudaStream_t endpoint_stream_ = nullptr;
+    cudaEvent_t endpoint_staged_  = nullptr; // the compute stream's staging copies are done
     std::unique_ptr<HostCheckpointStore> cache_;
     CheckpointLayout layout_;  // the checkpoint images' layout
     std::vector<std::array<std::size_t, 5>> record_planes_;
@@ -7317,6 +7678,17 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
                                          std::uint32_t) {
     return impl_->advance_prefill(sequence, failed_timing, masks);
 }
+
+std::uint32_t Program::batchable_prefill_tokens(SequenceHandle sequence) const noexcept {
+    return impl_->batchable_prefill_tokens(sequence);
+}
+
+PrefillBatchProgress Program::advance_prefill_batch(std::span<const SequenceHandle> sequences,
+                                                    runtime::ExecutionTiming* failed_timing) {
+    return impl_->advance_prefill_batch(sequences, failed_timing);
+}
+
+void Program::set_merge_capture_splits(bool merge) noexcept { impl_->set_merge_capture_splits(merge); }
 
 ReplayProgress Program::advance_replay(SequenceHandle, runtime::ExecutionTiming*) {
     throw std::logic_error("Qwen3.8-Flash-Next does not pause, so it never replays");

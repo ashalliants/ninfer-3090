@@ -3122,7 +3122,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--yield-long-prefill-ms N` | let the request at the head of the queue pause a prefill with at least N ms of work left, when its own prefill costs at most a quarter of that; see [execution behavior](#execution-behavior) | off |
 | `--prefill-decode-share P` | after each prefill step, while another lane decodes, run decode rounds for P percent (0-90) of the step's time before the next step; see [execution behavior](#execution-behavior) | off |
 | `--prefill-layer-slices N` | while another lane decodes, run each text prefill chunk as N slices of layers with that lane's decode round between slices (2-16); see [execution behavior](#execution-behavior) | off |
-| `--prefill-batch-tokens N` | Qwen3.5/3.6: run the prefill steps of several waiting prompts as one step of at most N tokens (and one `--prefill-chunk`): the projections and FFN once over all of them, attention and recurrence per prompt. Cuts a burst's time to first token (35B-A3B on a V100: 8 chats of 250 tokens 707 → 502 ms mean). Output matches unbatched prefill to rounding, not bit for bit. Not with a stall budget, a decode share or layer slices; see [execution behavior](#execution-behavior) | off |
+| `--prefill-batch-tokens N` | Qwen3.5/3.6 and Qwen4-35B-A3B: run the prefill steps of several waiting prompts as one step of at most N tokens (and one `--prefill-chunk`): the projections and FFN once over all of them, attention and recurrence per prompt. Cuts a burst's time to first token (35B-A3B on a V100: 8 chats of 250 tokens 707 → 502 ms mean). Output matches unbatched prefill to rounding, not bit for bit. Not with a stall budget, a decode share or layer slices; see [execution behavior](#execution-behavior) | off |
 | `--prefill-order rotate\|shortest` | which resident prefill runs next: `rotate` takes turns; `shortest` runs the earliest deadline first, a request's deadline being when it was submitted plus its own predicted prefill time, so short prompts overtake long ones and two long ones run one after the other instead of both finishing late; see [execution behavior](#execution-behavior). | `rotate` |
 | `--lossy-prefill-min-tokens N` | **experimental, opt-in, lossy.** Filter a cold prompt whose part after the product prompt (leading system/developer messages and tools) has more than N tokens: a scout scores it and only the kept blocks are prefilled, so the model never sees the dropped text. Text-only Qwen3.5 dense on one device; never when the conversation itself is cached. See [lossy long-prompt prefill](#lossy-long-prompt-prefill-experimental) | `0` (off) |
 | `--lossy-prefill-keep F` | share of the filtered part kept, (0, 1], at most `--lossy-prefill-skip` | `0.3` |
@@ -3453,7 +3453,7 @@ a sliced prefill matched the unsliced run token for token in the engine test
 (`sliced_prefill_matches_whole`) and in a served 56K-token prompt with a stream and a short request
 beside it.
 
-`--prefill-batch-tokens N` (Qwen3.5 and Qwen3.6 text models) runs the prefill steps of several
+`--prefill-batch-tokens N` (Qwen3.5, Qwen3.6 and Qwen4-35B-A3B text models) runs the prefill steps of several
 waiting prompts as one step of at most N tokens, and at most one `--prefill-chunk`. A prefill step pays
 a fixed cost for reading the layers' weights, so a burst of short prompts prefilled one at a time reads
 every weight once per prompt, and the last prompt waits for all the others. In a batched step each
@@ -3485,6 +3485,17 @@ and off without batching, and 0.25-0.50 with it; first tokens matched exactly. T
 requests served alone on a batching server, whose capture splits are merged too.
 `ninfer_batched_prefill_steps_total` and `ninfer_batched_prefill_members_total` count the batched
 steps and the prompt steps they carried. Off by default. RTX 3090 NOT RUN.
+
+On Qwen4-35B-A3B a prompt joins a batched step only when it is plain text and the step needs no
+expert streaming: not with `--vision` images, a LoRA, `--spec dflash2`, or a prompt whose experts
+must be streamed in from RAM. A prompt whose rest fits one step runs through all of its split points,
+including the rewrite frontier two tokens before the end of a thinking-off chat prompt. Without that,
+every such prompt would take a second step that reads every expert again for just two columns. A
+labelling job (a shared 190-token instruction, a unique 150-word item, a one-word answer, greedy,
+thinking off, 8 requests in flight, 160 requests) on the UD-Q4_K_XL build on a Tesla V100 (200 W, no
+throttling, MTP2) ran at **6.83-6.96 requests/s** with `--prefill-batch-tokens 4096 --prefill-chunk
+4096 --ngram-ram-mib auto`, against 3.33 without batching. With the n-gram table read from disk
+instead of held in RAM it ran at 5.58. Qwen3.6-35B-A3B ran the same job at 6.67 on the same card.
 
 `--prefill-order shortest` changes which resident prefill takes each turn. In rotation, two prompts
 prefilling side by side share the card step by step, and since one prefill step already uses the whole

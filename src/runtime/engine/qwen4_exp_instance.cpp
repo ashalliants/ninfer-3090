@@ -149,9 +149,8 @@ void validate(const EngineOptions& options) {
     if (options.purpose != EnginePurpose::Generation) {
         refuse("serves generation only (perplexity scoring is not available for this model yet)");
     }
-    if (options.max_concurrency < 1 || options.max_concurrency > 2) {
-        refuse("serves one or two requests at once: use --max-concurrency 1 or 2 (three or more lanes lose to two on "
-               "one RTX 3090: docs/maintainer/flash-next-lanes-spike.md)");
+    if (options.max_concurrency < 1 || options.max_concurrency > 8) {
+        refuse("serves 1 to 8 requests at once: use --max-concurrency 1..8");
     }
     if (options.kv_cache != KvCacheStorage::Int8Group64) { refuse("its attention cache is INT8: use --kv-dtype int8"); }
     const auto& spec = options.speculative;

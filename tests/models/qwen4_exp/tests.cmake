@@ -107,8 +107,9 @@ ninfer_add_test(ninfer_qwen4_exp_context_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_cache.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
-# GPU, no artifact: the context cache's NVMe tier on a scratch file (RAM frames, write-through and
-# eviction, direct captures, host I/O, a failing disk, no frames); --bench DIR [MiB] measures it.
+# GPU, no artifact: the context cache's Host tier background writes, and its NVMe tier on a scratch
+# file (RAM frames, write-through and eviction, direct captures, host I/O, a failing disk, no
+# frames); --bench DIR [MiB] measures it.
 ninfer_add_test(ninfer_qwen4_exp_nvme_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvme_tier.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)

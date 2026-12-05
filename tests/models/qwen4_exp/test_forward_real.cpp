@@ -463,6 +463,75 @@ std::vector<float> to_float(const DeviceBuffer& logits, std::size_t count) {
     return out;
 }
 
+// One batched prefill call (ForwardBatch::segments): every prompt whole, prompt i in state slot i, side by side; the
+// logits are each prompt's last column.
+struct SegmentedCall {
+    std::vector<Call> parts; // each prompt's own inputs, for its n-gram rows and block start
+    Call call;
+    std::vector<ex::ForwardSegment> segments;
+};
+
+SegmentedCall make_segmented_call(const q4::TextConfig& c, const q4::NgramVolume* volume,
+                                  const std::vector<std::vector<std::int32_t>>& prompts,
+                                  const std::vector<std::int32_t>& slots) {
+    SegmentedCall out;
+    std::vector<std::int32_t> ids, positions, last;
+    std::vector<std::int32_t> widths;
+    std::int32_t T = 0;
+    for (const auto& tokens : prompts) {
+        const auto n = static_cast<std::int32_t>(tokens.size());
+        out.parts.push_back(make_call(c, volume, tokens, 0, n, false));
+        ids.insert(ids.end(), tokens.begin(), tokens.end());
+        for (std::int32_t t = 0; t < n; ++t) { positions.push_back(t); }
+        T += n;
+        last.push_back(T - 1);
+        widths.push_back(n);
+    }
+    std::vector<std::int32_t> rope(3 * static_cast<std::size_t>(T));
+    for (int a = 0; a < 3; ++a) {
+        for (std::int32_t t = 0; t < T; ++t) { rope[a * T + t] = positions[static_cast<std::size_t>(t)]; }
+    }
+    std::size_t ngram_bytes = 0;
+    for (const auto& part : out.parts) {
+        if (part.batch.ngram_rows.data != nullptr) { ngram_bytes += part.batch.ngram_rows.bytes(); }
+    }
+    const auto padded_bytes = [](std::size_t n) { return (n + 255) / 256 * 256; };
+    const std::size_t i32   = sizeof(std::int32_t);
+    out.call.buffer = DeviceBuffer(padded_bytes(T * i32) * 2 + padded_bytes(rope.size() * i32) + padded_bytes(3 * i32) +
+                                   padded_bytes(last.size() * i32) + padded_bytes(ngram_bytes) + 256);
+    auto* base         = static_cast<std::byte*>(out.call.buffer.p);
+    std::size_t offset = 0;
+    auto put           = [&](const void* data, std::size_t n) {
+        out.call.buffer.copy_from_host(data, n, offset);
+        void* q = base + offset;
+        offset += padded_bytes(n);
+        return q;
+    };
+    auto& b            = out.call.batch;
+    b.ids              = Tensor(put(ids.data(), ids.size() * i32), DType::I32, {T});
+    b.positions        = Tensor(put(positions.data(), positions.size() * i32), DType::I32, {T});
+    b.rope_positions   = Tensor(put(rope.data(), rope.size() * i32), DType::I32, {T, 3});
+    const std::int32_t zero[3] = {0, 0, 0};
+    b.block_start_rope = Tensor(put(zero, 3 * i32), DType::I32, {3});
+    b.logit_columns    = Tensor(put(last.data(), last.size() * i32), DType::I32, {static_cast<std::int32_t>(last.size())});
+    if (ngram_bytes > 0) {
+        auto* rows = base + offset;
+        for (const auto& part : out.parts) {
+            CUDA_CHECK(cudaMemcpy(rows, part.batch.ngram_rows.data, part.batch.ngram_rows.bytes(), cudaMemcpyDeviceToDevice));
+            rows += part.batch.ngram_rows.bytes();
+        }
+        const auto& first = out.parts.front().batch.ngram_rows;
+        b.ngram_rows      = Tensor(base + offset, DType::U8, {first.ne[0], first.ne[1], T});
+    }
+    std::int32_t column = 0;
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        out.segments.push_back({slots[i], column, widths[i], out.parts[i].batch.block_start_rope, nullptr});
+        column += widths[i];
+    }
+    b.segments = out.segments;
+    return out;
+}
+
 std::vector<int> top(const float* v, std::size_t n, int k) {
     std::vector<int> index(n);
     std::iota(index.begin(), index.end(), 0);
@@ -543,7 +612,8 @@ struct RowsHarness {
         }
         std::vector<std::int32_t> ids(n);
         std::iota(ids.begin(), ids.end(), 0);
-        state.slot_ids = Tensor(p, DType::I32, {slots});
+        state.slot_ids  = Tensor(p, DType::I32, {slots});
+        slot_ids_offset = static_cast<std::size_t>(p - static_cast<std::byte*>(state_backing.p));
         state_backing.copy_from_host(ids.data(), n * 4, static_cast<std::size_t>(p - static_cast<std::byte*>(state_backing.p)));
 
         const std::int32_t pages = (context + kPagedKVPageSize - 1) / kPagedKVPageSize, pool = pages * slots;
@@ -618,6 +688,13 @@ struct RowsHarness {
         CUDA_CHECK(cudaMemcpy(state_saved.p, state_backing.p, state_backing.bytes, cudaMemcpyDeviceToDevice));
         CUDA_CHECK(cudaMemcpy(kv_saved.p, kv_backing.p, kv_backing.bytes, cudaMemcpyDeviceToDevice));
     }
+    void zero() {
+        device.synchronize();
+        state_backing.fill(0);
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(slots));
+        std::iota(ids.begin(), ids.end(), 0);
+        state_backing.copy_from_host(ids.data(), ids.size() * 4, slot_ids_offset);
+    }
     void restore() {
         device.synchronize();
         CUDA_CHECK(cudaMemcpy(state_backing.p, state_saved.p, state_backing.bytes, cudaMemcpyDeviceToDevice));
@@ -662,6 +739,7 @@ struct RowsHarness {
     std::int32_t frame_capacity = 0;
     std::vector<std::int32_t> tables_host;
     DeviceBuffer state_backing, kv_backing, frames_backing, frame_pool, staging, route_log, state_saved, kv_saved;
+    std::size_t slot_ids_offset = 0;
     std::unique_ptr<WorkspaceArena> work;
     std::unique_ptr<ex::Forward> forward;
 };
@@ -816,6 +894,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
     // argmax, then one per decode call) and each decode call's logits.
     std::vector<std::vector<std::int32_t>> reference(static_cast<std::size_t>(P));
     std::vector<std::vector<std::vector<float>>> reference_logits(static_cast<std::size_t>(P));
+    std::vector<std::vector<float>> prefill_logits(static_cast<std::size_t>(P));
     DeviceBuffer logits(vocab * ex::kMaxForwardRows * sizeof(float));
     std::vector<float> host(vocab * ex::kMaxForwardRows);
     double ngram_ms = 0.0;
@@ -831,6 +910,7 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
             device.synchronize();
         }
         logits.copy_to_host(host.data(), vocab * 4);
+        prefill_logits[static_cast<std::size_t>(i)].assign(host.begin(), host.begin() + vocab);
         auto& ids = reference[static_cast<std::size_t>(i)];
         ids.push_back(argmax(host.data(), vocab));
         t0 = std::chrono::steady_clock::now();
@@ -925,6 +1005,165 @@ int rows_mode(int argc, char** argv, const char* artifact_env) {
         std::printf("B = %d: greedy ids equal to each prompt alone in %d of %d row-steps, logits bitwise equal in %d, "
                     "max |logit diff| %.6f%s\n",
                     B, ids_equal, B * steps, logits_equal, max_diff, equal ? "" : "  <-- FAIL");
+    }
+    // Batched prefill: every prompt in one segmented call from zeroed slots, then the decode rounds of all P rows. The
+    // prompts' first tokens and every round's ids must equal each prompt alone (the logits only to rounding: the
+    // routes' kernels are picked by the call's width).
+    {
+        std::int32_t total = 0;
+        for (const auto& p : prompts) { total += static_cast<std::int32_t>(p.size()); }
+        if (P > 1 && total <= kPrefillChunk) {
+            // NINFER_TEST_SEGMENTS=0,2 (a bisecting aid): only those prompts, each in its own slot.
+            // Prompt i alone in slot i, prefilled in two half-width calls (the chunking a long prompt gets),
+            // against its one-call prefill: the first call's max |logit diff| and whether its first token
+            // holds, then its decode calls teacher-forced on the reference ids (how many ids hold, the worst
+            // |logit diff|). The rounding a batched prefill is held to.
+            struct SplitBaseline {
+                double first_diff = 0, decode_diff = 0;
+                bool first_equal  = false;
+                std::int32_t ids_equal = 0;
+            };
+            const auto split_baseline = [&](std::int32_t i) {
+                SplitBaseline out;
+                const auto& tokens = prompts[static_cast<std::size_t>(i)];
+                const auto n       = static_cast<std::int32_t>(tokens.size());
+                rows.zero();
+                rows.forward->select_row(i);
+                Tensor one(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
+                auto a = make_call(c, volume.get(), tokens, 0, n / 2, false);
+                rows.forward->run(a.batch, one);
+                auto b = make_call(c, volume.get(), tokens, n / 2, n - n / 2, false);
+                rows.forward->run(b.batch, one);
+                device.synchronize();
+                logits.copy_to_host(host.data(), vocab * 4);
+                const auto& ref = prefill_logits[static_cast<std::size_t>(i)];
+                for (std::size_t v = 0; v < vocab; ++v) { out.first_diff = std::max(out.first_diff, std::abs(double(host[v]) - ref[v])); }
+                out.first_equal = argmax(host.data(), vocab) == reference[static_cast<std::size_t>(i)].front();
+                auto forced = tokens;
+                for (std::int32_t k = 0; k < steps; ++k) {
+                    forced.push_back(reference[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)]);
+                    auto step = make_call(c, volume.get(), forced, n + k, 1, false);
+                    rows.forward->run(step.batch, one);
+                    device.synchronize();
+                    logits.copy_to_host(host.data(), vocab * 4);
+                    const auto& r = reference_logits[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)];
+                    for (std::size_t v = 0; v < vocab; ++v) { out.decode_diff = std::max(out.decode_diff, std::abs(double(host[v]) - r[v])); }
+                    out.ids_equal += argmax(host.data(), vocab) == reference[static_cast<std::size_t>(i)][static_cast<std::size_t>(k) + 1];
+                }
+                return out;
+            };
+            if (const char* only = std::getenv("NINFER_TEST_SEGMENTS"); only != nullptr && only[0] == 'h') {
+                // h<i>: prompt i alone in slot i, in two half-width single-sequence calls.
+                const std::int32_t i = only[1] - '0';
+                const SplitBaseline base = split_baseline(i);
+                std::printf("segments %s: prompt %d in two calls: first token %s, max |logit diff| %.4f\n", only, i,
+                            base.first_equal ? "equal" : "DIFFERS", base.first_diff);
+                std::printf("segments %s: prompt %d decode (teacher-forced) ids equal %d of %d, max |logit diff| %.4f\n", only,
+                            i, base.ids_equal, steps, base.decode_diff);
+                return 0;
+            }
+            if (const char* only = std::getenv("NINFER_TEST_SEGMENTS")) {
+                std::vector<std::int32_t> slots;
+                std::vector<std::vector<std::int32_t>> some;
+                for (const char* q = only; *q != 0; ++q) {
+                    if (*q >= '0' && *q <= '9') {
+                        slots.push_back(*q - '0');
+                        some.push_back(prompts[static_cast<std::size_t>(*q - '0')]);
+                    }
+                }
+                rows.zero();
+                SegmentedCall call = make_segmented_call(c, volume.get(), some, slots);
+                const auto n = static_cast<std::int32_t>(some.size());
+                Tensor out(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), n});
+                rows.forward->run(call.call.batch, out);
+                device.synchronize();
+                logits.copy_to_host(host.data(), vocab * n * 4);
+                for (std::int32_t b = 0; b < n; ++b) {
+                    const float* row = host.data() + vocab * b;
+                    const auto& ref  = prefill_logits[static_cast<std::size_t>(slots[static_cast<std::size_t>(b)])];
+                    double diff = 0;
+                    for (std::size_t v = 0; v < vocab; ++v) { diff = std::max(diff, std::abs(double(row[v]) - ref[v])); }
+                    std::printf("segments %s: prompt %d first token %s, max |logit diff| %.4f\n", only,
+                                slots[static_cast<std::size_t>(b)],
+                                argmax(row, vocab) == reference[static_cast<std::size_t>(slots[static_cast<std::size_t>(b)])].front()
+                                    ? "equal" : "DIFFERS", diff);
+                }
+                // Then each slot's decode calls alone, teacher-forced on its reference ids: the state the call left.
+                for (std::int32_t b = 0; b < n; ++b) {
+                    const std::int32_t i = slots[static_cast<std::size_t>(b)];
+                    auto tokens          = prompts[static_cast<std::size_t>(i)];
+                    const auto len       = static_cast<std::int32_t>(tokens.size());
+                    rows.forward->select_row(i);
+                    Tensor one(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), 1});
+                    double worst = 0;
+                    std::int32_t equal = 0;
+                    for (std::int32_t k = 0; k < steps; ++k) {
+                        tokens.push_back(reference[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)]);
+                        auto step = make_call(c, volume.get(), tokens, len + k, 1, false);
+                        rows.forward->run(step.batch, one);
+                        device.synchronize();
+                        logits.copy_to_host(host.data(), vocab * 4);
+                        const auto& ref = reference_logits[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)];
+                        for (std::size_t v = 0; v < vocab; ++v) { worst = std::max(worst, std::abs(double(host[v]) - ref[v])); }
+                        equal += argmax(host.data(), vocab) == reference[static_cast<std::size_t>(i)][static_cast<std::size_t>(k) + 1];
+                    }
+                    std::printf("segments %s: prompt %d decode (teacher-forced) ids equal %d of %d, max |logit diff| %.4f\n",
+                                only, i, equal, steps, worst);
+                }
+                return 0;
+            }
+            // The baseline: each prompt alone in two calls. This model's prefill is width sensitive (the
+            // FP16 tensor-core GEMMs and the recurrence's decomposition round differently per call width):
+            // two calls instead of one move the logits by 2-3 and can flip a near-tied first token, which
+            // every chunked prompt already accepts. A batched call is held to that, not to bit equality.
+            std::vector<SplitBaseline> baseline;
+            std::int32_t baseline_ids = 0;
+            for (std::int32_t b = 0; b < P; ++b) {
+                baseline.push_back(split_baseline(b));
+                baseline_ids += baseline.back().ids_equal;
+            }
+            rows.zero();
+            std::vector<std::int32_t> all(static_cast<std::size_t>(P));
+            std::iota(all.begin(), all.end(), 0);
+            SegmentedCall call = make_segmented_call(c, volume.get(), prompts, all);
+            Tensor out(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), P});
+            rows.forward->run(call.call.batch, out);
+            device.synchronize();
+            logits.copy_to_host(host.data(), vocab * P * 4);
+            std::int32_t first_equal = 0;
+            bool within = true;
+            for (std::int32_t b = 0; b < P; ++b) {
+                const float* row = host.data() + vocab * b;
+                const auto& ref  = prefill_logits[static_cast<std::size_t>(b)];
+                double diff = 0;
+                for (std::size_t v = 0; v < vocab; ++v) { diff = std::max(diff, std::abs(double(row[v]) - ref[v])); }
+                // 25% over the split baseline: both are rounding, which varies from prompt to prompt.
+                const bool ok = diff <= 1.25 * baseline[static_cast<std::size_t>(b)].first_diff;
+                within        = within && ok;
+                std::printf("batched prefill: prompt %d max |logit diff| %.4f against it alone (in two calls: %.4f)%s\n", b,
+                            diff, baseline[static_cast<std::size_t>(b)].first_diff, ok ? "" : "  <-- FAIL");
+                first_equal += argmax(row, vocab) == reference[static_cast<std::size_t>(b)].front();
+            }
+            RowsInputs inputs(c, P);
+            Tensor rows_out(logits.p, DType::FP32, {static_cast<std::int32_t>(vocab), P});
+            std::int32_t ids_equal = 0;
+            for (std::int32_t k = 0; k < steps; ++k) {
+                stage_round(inputs, k);
+                rows.forward->run_rows(inputs.batch, rows_out);
+                device.synchronize();
+                logits.copy_to_host(host.data(), vocab * P * 4);
+                for (std::int32_t b = 0; b < P; ++b) {
+                    ids_equal += argmax(host.data() + vocab * b, vocab) ==
+                                 reference[static_cast<std::size_t>(b)][static_cast<std::size_t>(k) + 1];
+                }
+            }
+            // As close as the split baseline, less one more near-tie flip a row.
+            const bool equal = within && ids_equal >= baseline_ids - P;
+            all_equal        = all_equal && equal;
+            std::printf("batched prefill (%d prompts, %d columns, one call): first tokens equal in %d of %d, then rows "
+                        "decode ids equal in %d of %d (in two calls each: %d)%s\n",
+                        P, total, first_equal, P, ids_equal, P * steps, baseline_ids, equal ? "" : "  <-- FAIL");
+        }
     }
     if (!all_equal) {
         std::printf("FAIL: rows decode disagrees with the prompts decoded alone\n");

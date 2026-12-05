@@ -4,7 +4,10 @@
 // through the bounce halves; host reads and writes (checkpoint images) agree with device copies; a
 // discarded slab rewritten holds its new bytes; with a failing disk a frame whose write failed keeps
 // serving its bytes from RAM, a direct capture or a host write throws, and a failed read throws;
-// a tier with no frames works from the file alone.
+// a tier with no frames works from the file alone. The pinned Host tier's background writes (a
+// finish's endpoint, HostTier::copy_image_async) are ordered before every later copy, read and write
+// of their slabs: a restore issued at once on another stream reads the new bytes, a copy into one of
+// the slabs right after wins, and slabs nothing writes in the background are copied without waiting.
 //
 // --bench DIR [MiB]: capture and restore MiB (default 512) of 912 KiB slabs through the file in DIR,
 // five times each, with no RAM frames (the restore speed of a checkpoint that is only on disk) and
@@ -157,6 +160,86 @@ std::vector<std::uint32_t> range(std::uint32_t first, std::uint32_t count) {
     std::vector<std::uint32_t> out(count);
     std::iota(out.begin(), out.end(), first);
     return out;
+}
+
+void test_host_tier_background(cudaStream_t stream) {
+    constexpr std::size_t kBig = 1 << 20; // 1 MiB slabs: a background write long enough to still run
+    HostTier tier(64, kBig, 4096);
+    tier.reserve_async(2, 4096);
+    cudaStream_t side = nullptr;
+    cuda(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "side stream");
+    // Old bytes everywhere, so a copy that ran early reads them.
+    const auto old = pattern(64 * kBig, 9);
+    tier.write(range(0, 64), old);
+
+    // Everything is allocated and uploaded first: cudaMalloc and a device synchronization would
+    // wait for the background write and hide a missing order.
+    std::vector<std::uint32_t> image = range(0, 12); // an image over two runs, its last slab partly filled
+    for (const std::uint32_t s : range(20, 12)) { image.push_back(s); }
+    const std::size_t bytes = image.size() * kBig - 1000;
+    const auto fresh        = pattern(bytes, 1);
+    const std::vector<std::uint32_t> second = range(40, 8);
+    const auto image2 = pattern(8 * kBig, 2);
+    const auto one    = pattern(kBig, 3);
+    Device staging(bytes), staging2(8 * kBig), d(kBig), back(image.size() * kBig);
+    std::vector<std::unique_ptr<Device>> sources;
+    for (std::uint32_t k = 0; k < 10; ++k) { sources.push_back(std::make_unique<Device>(kBig)); }
+    cuda(cudaMemcpy(staging.data, fresh.data(), bytes, cudaMemcpyHostToDevice), "upload");
+    cuda(cudaMemcpy(staging2.data, image2.data(), 8 * kBig, cudaMemcpyHostToDevice), "upload");
+    cuda(cudaMemcpy(d.data, one.data(), kBig, cudaMemcpyHostToDevice), "upload");
+    for (std::uint32_t k = 0; k < 10; ++k) {
+        const auto bytes_k = pattern(kBig, 100 + k);
+        cuda(cudaMemcpy(sources[k]->data, bytes_k.data(), kBig, cudaMemcpyHostToDevice), "upload");
+    }
+    cuda(cudaDeviceSynchronize(), "upload");
+    // The restore reads the last slabs first, which the background write reaches last.
+    std::vector<SlabCopy> restore;
+    for (std::size_t i = image.size(); i-- > 0;) {
+        restore.push_back(SlabCopy{.slab = image[i], .offset = 0, .slab_pitch = kBig, .device = back.data + i * kBig,
+                                   .device_pitch = kBig, .width = kBig, .rows = 1});
+    }
+
+    // Restored at once on the other stream: the new bytes.
+    tier.copy_image_async(image, staging.data, bytes, 0, side);
+    tier.copy(restore, false, stream);
+    cuda(cudaStreamSynchronize(stream), "restore");
+    std::vector<std::byte> got(image.size() * kBig);
+    cuda(cudaMemcpy(got.data(), back.data, got.size(), cudaMemcpyDeviceToHost), "download");
+    require(same(std::vector<std::byte>(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(bytes)), fresh),
+            "a restore right after a background write reads its bytes");
+    tier.wait_async(0);
+    require(tier.async_idle(0), "a waited background write is idle");
+
+    // A background write, then at once a copy into its last slab: the copy's bytes stay. Then
+    // several copies in flight at once (each takes its own descriptor set), into slabs nothing
+    // writes in the background.
+    tier.copy_image_async(second, staging2.data, 8 * kBig, 1, side);
+    const SlabCopy over{.slab = 47, .offset = 0, .slab_pitch = kBig, .device = d.data, .device_pitch = kBig,
+                        .width = kBig, .rows = 1};
+    tier.copy(std::span<const SlabCopy>(&over, 1), true, stream);
+    for (std::uint32_t k = 0; k < 10; ++k) {
+        const SlabCopy c{.slab = 50 + k, .offset = 0, .slab_pitch = kBig, .device = sources[k]->data,
+                         .device_pitch = kBig, .width = kBig, .rows = 1};
+        tier.copy(std::span<const SlabCopy>(&c, 1), true, stream);
+    }
+    // read() waits for everything.
+    std::vector<std::byte> all(64 * kBig);
+    tier.read(range(0, 64), all);
+    const auto slab_bytes = [&](std::uint32_t s) {
+        return std::vector<std::byte>(all.begin() + static_cast<std::ptrdiff_t>(s * kBig),
+                                      all.begin() + static_cast<std::ptrdiff_t>((s + 1) * kBig));
+    };
+    require(same(slab_bytes(47), one), "a copy after a background write into the same slab wins");
+    for (const std::uint32_t s : {40U, 42U, 44U, 46U}) {
+        require(same(slab_bytes(s), std::vector<std::byte>(image2.begin() + static_cast<std::ptrdiff_t>((s - 40) * kBig),
+                                                           image2.begin() + static_cast<std::ptrdiff_t>((s - 39) * kBig))),
+                "the background write's other slabs");
+    }
+    for (std::uint32_t k = 0; k < 10; ++k) { require(same(slab_bytes(50 + k), pattern(kBig, 100 + k)), "a copy in flight"); }
+    require(same(slab_bytes(15), std::vector<std::byte>(old.begin() + 15 * kBig, old.begin() + 16 * kBig)),
+            "a slab nothing wrote keeps its bytes");
+    cudaStreamDestroy(side);
+    std::printf("ok: the Host tier orders its background writes\n");
 }
 
 void test_frames_eviction_and_direct(cudaStream_t stream) {
@@ -315,6 +398,7 @@ int main(int argc, char** argv) {
             bench(argv[2], argc >= 4 ? std::stoul(argv[3]) : 512, stream);
             return 0;
         }
+        test_host_tier_background(stream);
         test_frames_eviction_and_direct(stream);
         test_failing_disk(stream);
         test_no_frames(stream);

@@ -26,6 +26,7 @@
 #include "ops/offloaded_sparse_moe/coresident.h"
 #include "ops/offloaded_sparse_moe/cpu_selection.h"
 #include "ops/offloaded_sparse_moe/cuda/expert_decode.cuh"
+#include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
 #include "ops/offloaded_sparse_moe/cuda/route_column.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 
@@ -2054,6 +2055,10 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
         }
         precast = layout.precast;
     }
+    // sm_70 prefill-width calls of Qwen4-35B-A3B's records: the FP16 tensor-core kernels (expert_hmma_sm70.h).
+    // A call with CPU-served misses keeps the canonical kernels, so its GPU jobs' bits match the host's.
+    const bool tensor_cores = std::is_same_v<Dm, Qwen4A3bDims> && !cpu && x.ne[1] >= moe::hmma::kMinColumns &&
+                              moe::hmma::enabled() && moe::hmma::serves(geometry.gate_up, geometry.down);
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
         const std::uint8_t* const* records = nullptr;
@@ -2065,6 +2070,13 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
             precast_job      = PrecastJob{};
             precast_job_ctas = 0;
             records          = layout.job_records;
+        }
+        if (tensor_cores) {
+            moe::hmma::experts_qwen4_a3b(geometry.gate_up, geometry.down, static_cast<const bf16*>(x.data), dispatch,
+                                         source, {g.up_offset, g.down_offset, g.gate_up_row_bytes, g.down_row_bytes},
+                                         top_k, records, flags, base, jobs, layout.h_rows,
+                                         static_cast<bf16*>(outputs.data), stream);
+            continue;
         }
         launch_pass<Dm>(geometry.gate_up, geometry.down, x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, g,
                         top_k, records, flags, base, jobs, layout.h_rows, static_cast<bf16*>(outputs.data), precast,

@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/program/context_cache.h"
 
+#include "core/device.h"
 #include "core/host_gather.h"
 #include "core/paged_kv_cache.h"
 #include "runtime/engine/context_cache/recovery_loss.h"
@@ -92,22 +93,117 @@ HostTier::HostTier(std::uint32_t slabs, std::size_t slab_bytes, std::size_t desc
         memory_ = nullptr;
         throw std::runtime_error("pinned host memory is not identity-mapped on this device");
     }
-    descriptor_bytes_ = std::max<std::size_t>(descriptors, 64) * sizeof(GatherCopy);
-    if (cudaHostAlloc(&descriptors_, descriptor_bytes_, kMappedPinned) != cudaSuccess) {
-        (void)cudaGetLastError();
+    try {
+        descriptors_hint_ = std::max<std::size_t>(descriptors, 64);
+        sync_.emplace_back();
+        allocate(sync_.back(), descriptors_hint_ * sizeof(GatherCopy));
+        if (cudaEventCreateWithFlags(&written_, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            written_ = nullptr;
+            throw std::runtime_error("cudaEventCreate failed");
+        }
+    } catch (...) {
+        for (Descriptors& d : sync_) {
+            if (d.done != nullptr) { cudaEventDestroy(d.done); }
+            if (d.p != nullptr) { cudaFreeHost(d.p); }
+        }
         cudaFreeHost(memory_);
-        memory_      = nullptr;
-        descriptors_ = nullptr;
+        memory_ = nullptr;
+        throw;
+    }
+}
+
+void HostTier::allocate(Descriptors& d, std::size_t bytes) {
+    void* grown = nullptr;
+    if (cudaHostAlloc(&grown, bytes, kMappedPinned) != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error("cudaHostAlloc of the gather descriptors failed");
+    }
+    if (d.p != nullptr) { cudaFreeHost(d.p); }
+    d.p     = grown;
+    d.bytes = bytes;
+    if (d.done == nullptr && cudaEventCreateWithFlags(&d.done, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        d.done = nullptr;
+        throw std::runtime_error("cudaEventCreate failed");
     }
 }
 
 HostTier::~HostTier() {
-    if (descriptors_ != nullptr) { cudaFreeHost(descriptors_); }
+    // Gathers still running read the descriptors and write the slabs.
+    wait_all();
+    for (Descriptors& d : sync_) {
+        if (d.done != nullptr) { cudaEventDestroy(d.done); }
+        if (d.p != nullptr) { cudaFreeHost(d.p); }
+    }
+    for (Descriptors& d : async_) {
+        if (d.done != nullptr) { cudaEventDestroy(d.done); }
+        if (d.p != nullptr) { cudaFreeHost(d.p); }
+    }
+    if (written_ != nullptr) { cudaEventDestroy(written_); }
     if (memory_ != nullptr) { cudaFreeHost(memory_); }
 }
 
-void HostTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t stream) {
+void HostTier::wait_all() const {
+    for (const Descriptors& d : sync_) { (void)cudaEventSynchronize(d.done); }
+    if (any_async_ && written_ != nullptr) { (void)cudaEventSynchronize(written_); }
+}
+
+void HostTier::copy_image_async(std::span<const std::uint32_t> slabs, const std::byte* staging, std::size_t bytes,
+                                std::size_t buffer, cudaStream_t stream) {
+    if (bytes > slabs.size() * slab_bytes_) { throw std::logic_error("context cache: an image larger than its slabs"); }
+    for (const std::uint32_t slab : slabs) {
+        if (slab >= slabs_) { throw std::logic_error("context cache: a slab outside the Host tier"); }
+    }
+    Descriptors& d = async_.at(buffer);
+    if (cudaEventSynchronize(d.done) != cudaSuccess) { throw std::runtime_error("context cache: stream failed"); }
+    auto* memory = static_cast<std::byte*>(memory_);
+    std::size_t i = 0;
+    while (i * slab_bytes_ < bytes) {
+        std::size_t j = i + 1;
+        while (j * slab_bytes_ < bytes && slabs[j] == slabs[j - 1] + 1) { ++j; }
+        const std::size_t length = std::min(bytes, j * slab_bytes_) - i * slab_bytes_;
+        CUDA_CHECK(cudaMemcpyAsync(memory + static_cast<std::size_t>(slabs[i]) * slab_bytes_, staging + i * slab_bytes_,
+                                   length, cudaMemcpyDeviceToHost, stream));
+        i = j;
+    }
+    CUDA_CHECK(cudaEventRecord(d.done, stream));
+    CUDA_CHECK(cudaEventRecord(written_, stream));
+    d.sequence = ++sequence_;
+    for (std::size_t k = 0; k * slab_bytes_ < bytes; ++k) {
+        slab_sequence_[slabs[k]] = d.sequence;
+        slab_buffer_[slabs[k]]   = static_cast<std::uint32_t>(buffer);
+    }
+    any_async_ = true;
+}
+
+void HostTier::reserve_async(std::size_t count, std::size_t descriptors) {
+    if (count > 64) { throw std::invalid_argument("context cache: at most 64 background copy buffers"); }
+    slab_sequence_.assign(slabs_, 0);
+    slab_buffer_.assign(slabs_, 0);
+    while (async_.size() < count) {
+        async_.emplace_back();
+        allocate(async_.back(), std::max<std::size_t>(descriptors, 64) * sizeof(GatherCopy));
+    }
+}
+
+bool HostTier::async_idle(std::size_t buffer) const {
+    const cudaError_t status = cudaEventQuery(async_.at(buffer).done);
+    if (status == cudaErrorNotReady) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (status != cudaSuccess) { throw std::runtime_error("context cache: a background copy failed"); }
+    return true;
+}
+
+void HostTier::wait_async(std::size_t buffer) const {
+    if (cudaEventSynchronize(async_.at(buffer).done) != cudaSuccess) {
+        throw std::runtime_error("context cache: a background copy failed");
+    }
+}
+
+void HostTier::launch(std::span<const SlabCopy> copies, bool to_tier, Descriptors& d, cudaStream_t stream) {
     std::vector<GatherCopy> gather;
     gather.reserve(copies.size());
     for (const SlabCopy& c : copies) {
@@ -121,20 +217,70 @@ void HostTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
     split_gather_copies(gather, kGatherPiece);
     if (gather.empty()) { return; }
     const std::size_t bytes = gather.size() * sizeof(GatherCopy);
-    if (bytes > descriptor_bytes_) {
-        // The old descriptors may still be read by an earlier gather.
-        if (cudaStreamSynchronize(stream) != cudaSuccess) { throw std::runtime_error("context cache: stream failed"); }
-        void* grown = nullptr;
-        if (cudaHostAlloc(&grown, bytes + bytes / 2, kMappedPinned) != cudaSuccess) {
-            (void)cudaGetLastError();
-            throw std::runtime_error("cudaHostAlloc of the gather descriptors failed");
+    // The descriptors may still be read by this set's previous gather.
+    if (cudaEventSynchronize(d.done) != cudaSuccess) { throw std::runtime_error("context cache: stream failed"); }
+    if (bytes > d.bytes) { allocate(d, bytes + bytes / 2); }
+    std::memcpy(d.p, gather.data(), bytes);
+    gather_copies(std::span<const GatherCopy>(static_cast<const GatherCopy*>(d.p), gather.size()), stream);
+    CUDA_CHECK(cudaEventRecord(d.done, stream));
+}
+
+template <class F>
+void HostTier::for_each_slab(const SlabCopy& copy, F&& f) const {
+    if (copy.rows == 0) { return; }
+    const std::size_t end = copy.offset + (copy.rows - 1) * copy.slab_pitch + copy.width; // past the last byte
+    const std::uint32_t last = copy.slab + static_cast<std::uint32_t>((end - 1) / slab_bytes_);
+    for (std::uint32_t slab = copy.slab; slab <= last; ++slab) { f(slab); }
+}
+
+void HostTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t stream) {
+    if (any_async_) {
+        // The background writes still filling a slab of these copies, one wait per descriptor set.
+        std::uint64_t waits = 0; // bit per set (async_ has at most 64)
+        for (const SlabCopy& c : copies) {
+            if (c.slab >= slabs_) { continue; } // launch() refuses it
+            for_each_slab(c, [&](std::uint32_t slab) {
+                const std::uint64_t sequence = slab_sequence_[slab];
+                if (sequence != 0 && async_[slab_buffer_[slab]].sequence == sequence) {
+                    waits |= std::uint64_t{1} << slab_buffer_[slab];
+                }
+            });
         }
-        cudaFreeHost(descriptors_);
-        descriptors_      = grown;
-        descriptor_bytes_ = bytes + bytes / 2;
+        for (std::size_t b = 0; waits != 0; ++b, waits >>= 1) {
+            if ((waits & 1U) != 0) { CUDA_CHECK(cudaStreamWaitEvent(stream, async_[b].done, 0)); }
+        }
     }
-    std::memcpy(descriptors_, gather.data(), bytes);
-    gather_copies(std::span<const GatherCopy>(static_cast<const GatherCopy*>(descriptors_), gather.size()), stream);
+    // An idle descriptor set, a new one while the pool may grow, else the first (waited for).
+    Descriptors* set = nullptr;
+    for (Descriptors& d : sync_) {
+        const cudaError_t status = cudaEventQuery(d.done);
+        if (status == cudaSuccess) {
+            set = &d;
+            break;
+        }
+        if (status != cudaErrorNotReady) { throw std::runtime_error("context cache: stream failed"); }
+        (void)cudaGetLastError();
+    }
+    if (set == nullptr && sync_.size() < kCopySets) {
+        sync_.emplace_back();
+        allocate(sync_.back(), descriptors_hint_ * sizeof(GatherCopy));
+        set = &sync_.back();
+    }
+    launch(copies, to_tier, set != nullptr ? *set : sync_.front(), stream);
+}
+
+void HostTier::copy_async(std::span<const SlabCopy> copies, std::size_t buffer, cudaStream_t stream) {
+    Descriptors& d = async_.at(buffer);
+    launch(copies, true, d, stream);
+    CUDA_CHECK(cudaEventRecord(written_, stream));
+    d.sequence = ++sequence_;
+    for (const SlabCopy& c : copies) {
+        for_each_slab(c, [&](std::uint32_t slab) {
+            slab_sequence_[slab] = d.sequence;
+            slab_buffer_[slab]   = static_cast<std::uint32_t>(buffer);
+        });
+    }
+    any_async_ = true;
 }
 
 std::vector<std::uint32_t> prefill_splits(std::span<const std::uint32_t> capture_frontiers,
@@ -189,6 +335,7 @@ std::vector<std::uint32_t> SlabRefs::take() noexcept {
 }
 
 void HostTier::read(std::span<const std::uint32_t> slabs, std::span<std::byte> bytes) {
+    wait_all();
     if (bytes.size() != slabs.size() * slab_bytes_) { throw std::logic_error("context cache: slab read size mismatch"); }
     for (std::size_t i = 0; i < slabs.size(); ++i) {
         if (slabs[i] >= slabs_) { throw std::logic_error("context cache: a slab outside the Host tier"); }
@@ -198,6 +345,7 @@ void HostTier::read(std::span<const std::uint32_t> slabs, std::span<std::byte> b
 }
 
 void HostTier::write(std::span<const std::uint32_t> slabs, std::span<const std::byte> bytes) {
+    wait_all();
     if (bytes.size() != slabs.size() * slab_bytes_) { throw std::logic_error("context cache: slab write size mismatch"); }
     for (std::size_t i = 0; i < slabs.size(); ++i) {
         if (slabs[i] >= slabs_) { throw std::logic_error("context cache: a slab outside the Host tier"); }
