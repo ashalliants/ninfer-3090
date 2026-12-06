@@ -130,6 +130,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_qwen4_exp_constrained_window_test
   ninfer_qwen4_exp_cpu_error_word_test
   ninfer_qwen4_exp_draft_policy_test
+  ninfer_qwen4_exp_drafter_formats_test
   ninfer_qwen4_exp_dflash2_history_test
   ninfer_qwen4_exp_expert_cache_test
   ninfer_qwen4_exp_memory_plan_test

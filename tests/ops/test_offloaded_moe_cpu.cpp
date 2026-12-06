@@ -6,6 +6,8 @@
 //     (tests/ops/ggml_blocks_decode.h) bit for bit;
 //   - expert_forward_cpu (scalar) against the FP64 expert oracle over the decoded record and the
 //     A8-cast activations, for each record format at T in {1, 2, 7, 8};
+//   - the record pairs of Unsloth's Qwen4-35B-A3B mixes (IQ3, IQ4_XS and K-quant downs) as whole experts at
+//     [2048, 512] against the same oracle, and AVX2 = scalar;
 //   - AVX2 = scalar, and the worker team at 1, 2, 3, 8 and 16 workers = scalar, bit for bit;
 //   - extreme_magnitude_records: the largest |P_s| of the canonical arithmetic (IQ4_XS m = -32 and
 //     |w| = 127, IQ3_XXS grid 62, IQ4_NL |w| = 127, all against codes +-127) is exact on both ISAs,
@@ -500,12 +502,69 @@ void test_kquants() {
     }
 }
 
+// Unsloth's Qwen4-35B-A3B mixes beyond UD-Q4_K_XL (UD-IQ2_S to UD-Q6_K_XL): whole experts at kQwen4A3bShape
+// ([2048, 512]) for each record pair their layers and NextN drafters use, whose downs are IQ3_XXS, IQ3_S, IQ4_XS,
+// Q4_K, Q5_K or Q6_K blocks. Scalar against the FP64 expert oracle at T in {1, 2, 8}; AVX2 = scalar at T = 1..8.
+void test_qwen4_unsloth_records() {
+    using ops::offloaded_moe::CpuIsa;
+    constexpr om::MoeShape shape = om::kQwen4A3bShape;
+    const bool avx2 = ops::offloaded_moe::cpu_isa_supported(CpuIsa::kAvx2);
+    std::mt19937 rng(59);
+    for (QType format : {QType::GGML_REC_IQ2_S_IQ3_XXS, QType::GGML_REC_IQ2_S_IQ3_S, QType::GGML_REC_IQ3_XXS_IQ3_S,
+                         QType::GGML_REC_IQ3_XXS_IQ4_XS, QType::GGML_REC_IQ3_S_IQ4_XS, QType::GGML_REC_IQ3_S_Q4_K,
+                         QType::GGML_REC_IQ4_XS_Q4_K, QType::GGML_REC_Q4_K_Q4_K, QType::GGML_REC_IQ4_XS_Q5_K,
+                         QType::GGML_REC_Q6_K_Q6_K}) {
+        const auto record  = random_record(format, rng, shape);
+        const auto decoded = decode_record(format, record.data(), shape);
+        // Columns of 2048 values: the first 2048 of random_x's wider columns.
+        const auto wide = random_x(om::kMaxColumns, rng);
+        std::vector<std::uint16_t> x(static_cast<std::size_t>(om::kMaxColumns) * shape.hidden);
+        for (int c = 0; c < om::kMaxColumns; ++c) {
+            std::copy_n(wide.begin() + static_cast<std::ptrdiff_t>(c) * om::kHidden, shape.hidden,
+                        x.begin() + static_cast<std::ptrdiff_t>(c) * shape.hidden);
+        }
+        const auto forward = [&](CpuIsa isa, int ncols) {
+            std::vector<std::vector<std::uint16_t>> y(ncols, std::vector<std::uint16_t>(shape.hidden));
+            const std::uint16_t* xp[om::kMaxColumns];
+            std::uint16_t* yp[om::kMaxColumns];
+            for (int c = 0; c < ncols; ++c) {
+                xp[c] = x.data() + static_cast<std::size_t>(c) * shape.hidden;
+                yp[c] = y[c].data();
+            }
+            ops::offloaded_moe::expert_forward_cpu(isa, format, shape, record.data(), ncols, xp, yp);
+            return y;
+        };
+        double worst_norm = 0.0, worst_point = 0.0;
+        for (int t : {1, 2, 8}) {
+            const auto scalar = forward(CpuIsa::kScalar, t);
+            for (int c = 0; c < t; ++c) {
+                const auto want =
+                    expert_oracle(decoded, x.data() + static_cast<std::size_t>(c) * shape.hidden, shape);
+                const auto crit = measure(scalar[c], want);
+                worst_norm      = std::max(worst_norm, crit.normwise);
+                worst_point     = std::max(worst_point, crit.worst);
+                check(accept(crit), std::string("scalar expert outside the A8 criterion at [2048, 512]: ") +
+                                        format_name(format));
+            }
+        }
+        if (avx2) {
+            for (int t = 1; t <= om::kMaxColumns; ++t) {
+                check(forward(CpuIsa::kAvx2, t) == forward(CpuIsa::kScalar, t),
+                      std::string("AVX2 differs from scalar at [2048, 512]: ") + format_name(format));
+            }
+        }
+        std::printf("%-15s [2048, 512]: scalar vs FP64 normwise %.3e, worst %.3e%s\n", format_name(format), worst_norm,
+                    worst_point, avx2 ? "; AVX2 = scalar at T = 1..8" : "");
+    }
+}
+
 } // namespace
 
 int main() {
     test_a8_cast();
     test_decode();
     test_kquants();
+    test_qwen4_unsloth_records();
     test_oracle_and_isa();
     test_team();
     test_extreme_magnitude_records();

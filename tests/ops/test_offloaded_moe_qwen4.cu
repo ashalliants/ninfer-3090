@@ -1,6 +1,6 @@
 // The routed experts at Qwen4-35B-A3B's expert shape [E, 2048, 512] (offloaded_moe::kQwen4A3bShape), top-8 of 256:
 // moe_experts hands a call whose x is 2048 wide to the narrow route of that shape (moe_experts_narrow). Every Qwen
-// record format (the Flash-Next packs' pairs and the MTP drafter's Q2_0 + Q2_0) against an FP64 oracle over
+// record format (the Flash-Next packs' pairs, the MTP drafter's Q2_0 + Q2_0, and Unsloth's Qwen4-35B-A3B pairs) against an FP64 oracle over
 // independently decoded records, and bit for bit between placements (resident, zero-copy, staged, mixed with the
 // precast input) and between the two entries; widths 1, 3, 8, then 9, 64, 1024 and 4608 (jobs of more than 8 columns, several
 // passes over the staged slice: no wide route is built at this shape). Routing and the combine at E = 256, k = 8.
@@ -83,6 +83,14 @@ const std::vector<QType> kFormats = [] {
     out.push_back(QType::GGML_REC_Q5_K_Q6_K);
     out.push_back(QType::GGML_REC_Q4_K_Q6_K);
     out.push_back(QType::GGML_REC_Q5_K_Q5_K);
+    // Unsloth's other mixes (UD-IQ2_S to UD-Q6_K_XL): IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K downs, and the
+    // NextN drafters' Q4_K + Q4_K and Q6_K + Q6_K.
+    for (const QType f : {QType::GGML_REC_IQ2_S_IQ3_XXS, QType::GGML_REC_IQ2_S_IQ3_S, QType::GGML_REC_IQ3_XXS_IQ3_S,
+                          QType::GGML_REC_IQ3_XXS_IQ4_XS, QType::GGML_REC_IQ3_S_IQ4_XS, QType::GGML_REC_IQ3_S_Q4_K,
+                          QType::GGML_REC_IQ4_XS_Q4_K, QType::GGML_REC_Q4_K_Q4_K, QType::GGML_REC_IQ4_XS_Q5_K,
+                          QType::GGML_REC_Q6_K_Q6_K}) {
+        out.push_back(f);
+    }
     return out;
 }();
 

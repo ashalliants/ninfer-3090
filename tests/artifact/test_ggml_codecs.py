@@ -301,7 +301,8 @@ def test_v41_flash_expert_records_at_the_real_shapes():
     assert {f"ggml_rec_{a}_{b}" for a, b in pairs} <= set(GGML_RECORD_FORMATS)
     # The earlier thirteen are tested above, Inkling-2's NVFP4 record below, and Qwen4-35B-A3B's Q8_0 record in
     # test_q8_0_expert_record_at_the_qwen4_shape.
-    assert len(GGML_RECORD_FORMATS) == 13 + len(pairs) + 2 + 4  # + the four K-quant records
+    # + the four UD-Q4_K_XL K-quant records and the ten of the other Unsloth mixes (test_k_quant_expert_records_...)
+    assert len(GGML_RECORD_FORMATS) == 13 + len(pairs) + 2 + 4 + 10
     for gate_up, down in pairs:
         name = f"ggml_rec_{gate_up}_{down}"
         g = ggml_expert_record_geometry(name, shape)
@@ -341,16 +342,23 @@ def test_q8_0_expert_record_at_the_qwen4_shape():
 
 @pytest.mark.parametrize(
     "gate_up, down",
-    [("q4_k", "q5_k"), ("q5_k", "q6_k"), ("q4_k", "q6_k"), ("q5_k", "q5_k")],
+    [
+        # UD-Q4_K_XL
+        ("q4_k", "q5_k"), ("q5_k", "q6_k"), ("q4_k", "q6_k"), ("q5_k", "q5_k"),
+        # the other Unsloth mixes (UD-IQ2_S to UD-Q6_K_XL) and their NextN drafters (Q4_K and Q6_K throughout)
+        ("iq2_s", "iq3_xxs"), ("iq2_s", "iq3_s"), ("iq3_xxs", "iq3_s"), ("iq3_xxs", "iq4_xs"), ("iq3_s", "iq4_xs"),
+        ("iq3_s", "q4_k"), ("iq4_xs", "q4_k"), ("q4_k", "q4_k"), ("iq4_xs", "q5_k"), ("q6_k", "q6_k"),
+    ],
 )
 def test_k_quant_expert_records_at_the_qwen4_shape(gate_up, down):
-    # Unsloth's UD-Q4_K_XL Qwen4-35B-A3B: [256 experts, hidden 2048, intermediate 512]. A K-quant block is 256 values,
-    # so a gate/up row is 8 blocks and a down row 2; Q4_K 144 bytes, Q5_K 176, Q6_K 210 (a Q6_K down row is 420 bytes,
-    # not a multiple of 16, which the kernels read with 2-byte loads).
+    # Unsloth's Qwen4-35B-A3B mixes: [256 experts, hidden 2048, intermediate 512]. Every type here has 256-value blocks,
+    # so a gate/up row is 8 blocks and a down row 2; Q4_K 144 bytes, Q5_K 176, Q6_K 210, IQ2_S 82, IQ3_XXS 98, IQ3_S 110,
+    # IQ4_XS 136 (a Q6_K down row is 420 bytes and an IQ3_XXS one 196, not multiples of 16, which the kernels read
+    # with 2-byte loads).
     from tools.artifact.formats import ggml_record_format
     from tools.artifact.layouts import ggml_expert_record_geometry
 
-    block = {"q4_k": 144, "q5_k": 176, "q6_k": 210}
+    block = {"q4_k": 144, "q5_k": 176, "q6_k": 210, "iq2_s": 82, "iq3_xxs": 98, "iq3_s": 110, "iq4_xs": 136}
     record = ggml_record_format(f"ggml_{gate_up}", f"ggml_{down}")
     assert record.name == f"ggml_rec_{gate_up}_{down}"
     shape = (256, 2048, 512)

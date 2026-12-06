@@ -1017,7 +1017,7 @@ constexpr bool kDownInPlaceFor =
 #if defined(NINFER_SM70)
     true;
 #else
-    D == QType::GGML_Q4_K || D == QType::GGML_Q5_K || D == QType::GGML_Q6_K;
+    D == QType::GGML_Q4_K || D == QType::GGML_Q5_K || D == QType::GGML_Q6_K; // the K-quants, as kGateUpInPlace
 #endif
 
 template <class Dm, int NC>
@@ -1169,8 +1169,8 @@ void launch_down(const MoeDispatch& dispatch, const MoeExpertSource& source, con
     check_launch("down");
 }
 
-// The down half of a pass for the record's down format. Qwen's records: Q2_0 and IQ4_NL; DeepSeek-V4's: the
-// 256-value K-quant blocks (their decoders are the gate/up ones, down_kernel reads any format by sub-block).
+// The down half of a pass for the record's down format. Qwen's records: Q2_0 and IQ4_NL (and at Qwen4-35B-A3B's
+// shape Q8_0 and the 256-value IQ3, IQ4_XS and K-quant blocks); DeepSeek-V4's: the 256-value IQ1/IQ2 blocks (their decoders are the gate/up ones, down_kernel reads any format by sub-block).
 template <class Dm, int NC>
 void launch_down_format(QType down, const MoeDispatch& dispatch, const MoeExpertSource& source, const Geometry& g,
                         const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
@@ -1190,14 +1190,22 @@ void launch_down_format(QType down, const MoeDispatch& dispatch, const MoeExpert
                 return;
             }
             break;
+        case QType::GGML_IQ3_XXS:
+        case QType::GGML_IQ3_S:
+        case QType::GGML_IQ4_XS:
+        case QType::GGML_Q4_K:
         case QType::GGML_Q5_K:
         case QType::GGML_Q6_K:
-            // K-quant records (Unsloth's UD-Q4_K_XL): this shape only too.
+            // 256-value block downs (Unsloth's UD-IQ2_S to UD-Q6_K_XL): this shape only too, whose 512-value down
+            // rows are two blocks. Flash-Next's 640 is not a whole number of them.
             if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
-                if (down == QType::GGML_Q5_K) {
-                    run(std::integral_constant<QType, QType::GGML_Q5_K>{});
-                } else {
-                    run(std::integral_constant<QType, QType::GGML_Q6_K>{});
+                switch (down) {
+                case QType::GGML_IQ3_XXS: run(std::integral_constant<QType, QType::GGML_IQ3_XXS>{}); break;
+                case QType::GGML_IQ3_S: run(std::integral_constant<QType, QType::GGML_IQ3_S>{}); break;
+                case QType::GGML_IQ4_XS: run(std::integral_constant<QType, QType::GGML_IQ4_XS>{}); break;
+                case QType::GGML_Q4_K: run(std::integral_constant<QType, QType::GGML_Q4_K>{}); break;
+                case QType::GGML_Q5_K: run(std::integral_constant<QType, QType::GGML_Q5_K>{}); break;
+                default: run(std::integral_constant<QType, QType::GGML_Q6_K>{}); break;
                 }
                 return;
             }
@@ -1354,12 +1362,16 @@ void launch_pass(QType gate_up, QType down, int columns, const bf16* x, const Mo
         return;
     case QType::GGML_Q4_K:
     case QType::GGML_Q5_K:
+    case QType::GGML_Q6_K:
         if constexpr (std::is_same_v<Dm, Qwen4A3bDims>) {
             if (gate_up == QType::GGML_Q4_K) {
                 launch_pass_format<Dm, QType::GGML_Q4_K>(columns, down, x, dispatch, source, g, top_k, job_records,
                                                          flags, base, jobs, h_rows, outputs, precast, stream);
-            } else {
+            } else if (gate_up == QType::GGML_Q5_K) {
                 launch_pass_format<Dm, QType::GGML_Q5_K>(columns, down, x, dispatch, source, g, top_k, job_records,
+                                                         flags, base, jobs, h_rows, outputs, precast, stream);
+            } else {
+                launch_pass_format<Dm, QType::GGML_Q6_K>(columns, down, x, dispatch, source, g, top_k, job_records,
                                                          flags, base, jobs, h_rows, outputs, precast, stream);
             }
             return;
@@ -2011,10 +2023,15 @@ bool qwen4_q8_record(QType gate_up, QType down) noexcept {
     return gate_up == QType::GGML_Q8_0 && down == QType::GGML_Q8_0;
 }
 
-// K-quant records (Unsloth's UD-Q4_K_XL: Q4_K or Q5_K gate/up with a Q5_K or Q6_K down) likewise.
-bool qwen4_kquant_record(QType gate_up, QType down) noexcept {
-    return (gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K) &&
-           (down == QType::GGML_Q5_K || down == QType::GGML_Q6_K);
+// Records with 256-value block downs (Unsloth's mixes, UD-IQ2_S to UD-Q6_K_XL) likewise: any gate/up of
+// launch_pass's Qwen list or a K-quant, with an IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K or Q6_K down. The format table
+// holds only the pairs the GGUFs use (ggml_record_parts).
+bool qwen4_block_down_record(QType gate_up, QType down) noexcept {
+    const bool g = qwen_gate_up_part(gate_up) || gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K ||
+                   gate_up == QType::GGML_Q6_K;
+    const bool d = down == QType::GGML_IQ3_XXS || down == QType::GGML_IQ3_S || down == QType::GGML_IQ4_XS ||
+                   down == QType::GGML_Q4_K || down == QType::GGML_Q5_K || down == QType::GGML_Q6_K;
+    return g && d;
 }
 
 // The validated call of moe_experts_narrow for one instantiation, from its first launch on.
@@ -2141,10 +2158,10 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
         require((qwen_gate_up_part(geometry.gate_up) &&
                  (geometry.down == QType::GGML_Q2_0 || geometry.down == QType::GGML_IQ4_NL)) ||
                     qwen4_q8_record(geometry.gate_up, geometry.down) ||
-                    qwen4_kquant_record(geometry.gate_up, geometry.down),
+                    qwen4_block_down_record(geometry.gate_up, geometry.down),
                 "the [E, 2048, 512] narrow route serves IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and IQ4_XS "
-                "gate/up parts with Q2_0 or IQ4_NL downs, Q8_0 records, and Q4_K or Q5_K gate/up with Q5_K or Q6_K "
-                "downs");
+                "gate/up parts with Q2_0 or IQ4_NL downs, Q8_0 records, and those or Q4_K, Q5_K or Q6_K gate/up with "
+                "IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K or Q6_K downs");
     }
     const Geometry g = device_geometry(geometry);
     require(dsv4 ? narrow_slices_fit<Dsv4Dims>(g) : narrow_slices_fit<Qwen4A3bDims>(g),

@@ -295,6 +295,7 @@ _TYPE_NAMES = {
     fixture.IQ2_XXS: "iq2_xxs", fixture.IQ2_XS: "iq2_xs", fixture.IQ2_S: "iq2_s",
     fixture.IQ3_XXS: "iq3_xxs", fixture.IQ3_S: "iq3_s", fixture.IQ4_XS: "iq4_xs",
     fixture.IQ4_NL: "iq4_nl", fixture.Q2_0: "q2_0",
+    fixture.Q4_K: "q4_k", fixture.Q5_K: "q5_k", fixture.Q6_K: "q6_k",
 }
 
 
@@ -318,6 +319,28 @@ def test_iq3_pack_records_with_mixed_downs(tmp_path, experts):
         )
         for layer, (gate_up, down) in enumerate(experts)
     }
+
+
+# Unsloth's Qwen4-35B-A3B mixes beyond UD-Q4_K_XL pick a (gate/up, down) pair per layer, read from the published
+# GGUF headers: UD-IQ2_S and UD-IQ2_M (IQ2_S+IQ3_XXS, IQ2_S+IQ3_S, IQ3_XXS+IQ3_S), UD-Q2_K_XL (IQ3_XXS+IQ3_S,
+# IQ3_XXS+IQ4_XS), UD-IQ3_XXS and UD-IQ3_S (IQ3_XXS+IQ3_S, IQ3_S+IQ4_XS, IQ4_XS+Q4_K), UD-Q3_K_XL (IQ3_S+Q4_K,
+# IQ4_XS+Q4_K), UD-IQ4_XS and UD-IQ4_NL (IQ4_XS+Q4_K), UD-Q4_K_S, UD-Q4_K_M and UD-Q5_K_S (IQ4_XS+Q5_K), UD-Q5_K_XL and
+# UD-Q6_K (Q6_K+Q6_K); the NextN drafter block of the IQ2 to Q3 mixes is Q4_K throughout, and of the Q5 and Q6_K_XL
+# mixes Q6_K throughout. Their downs are 256-value blocks, so the tiny model's intermediate size is one block (256).
+_UNSLOTH_LAYERS = (
+    ((fixture.IQ2_S, fixture.IQ3_XXS), (fixture.IQ2_S, fixture.IQ3_S),
+     (fixture.IQ3_XXS, fixture.IQ3_S), (fixture.IQ3_XXS, fixture.IQ4_XS)),
+    ((fixture.IQ3_S, fixture.IQ4_XS), (fixture.IQ3_S, fixture.Q4_K),
+     (fixture.IQ4_XS, fixture.Q4_K), (fixture.Q4_K, fixture.Q4_K)),
+    ((fixture.IQ4_XS, fixture.Q5_K), (fixture.Q6_K, fixture.Q6_K),
+     (fixture.Q4_K, fixture.Q5_K), (fixture.Q5_K, fixture.Q6_K)),
+)
+
+
+@pytest.mark.parametrize("experts", _UNSLOTH_LAYERS)
+def test_unsloth_mix_records_with_block_downs(tmp_path, monkeypatch, experts):
+    monkeypatch.setattr(fixture, "F", 256)
+    test_iq3_pack_records_with_mixed_downs(tmp_path, experts)
 
 
 def test_unregistered_record_pair_is_refused(tmp_path):

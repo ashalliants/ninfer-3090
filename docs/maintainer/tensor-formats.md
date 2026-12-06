@@ -86,6 +86,21 @@ formats (Section 3.6):
 | `ggml_rec_iq2_xs_iq2_xxs` | `ggml_iq2_xs` | `ggml_iq2_xxs` |
 | `ggml_rec_iq2_xs_iq2_xs` | `ggml_iq2_xs` | `ggml_iq2_xs` |
 | `ggml_rec_nvfp4_nvfp4` | `ggml_nvfp4` | `ggml_nvfp4` |
+| `ggml_rec_q8_0_q8_0` | `ggml_q8_0` | `ggml_q8_0` |
+| `ggml_rec_q4_k_q5_k` | `ggml_q4_k` | `ggml_q5_k` |
+| `ggml_rec_q5_k_q6_k` | `ggml_q5_k` | `ggml_q6_k` |
+| `ggml_rec_q4_k_q6_k` | `ggml_q4_k` | `ggml_q6_k` |
+| `ggml_rec_q5_k_q5_k` | `ggml_q5_k` | `ggml_q5_k` |
+| `ggml_rec_iq2_s_iq3_xxs` | `ggml_iq2_s` | `ggml_iq3_xxs` |
+| `ggml_rec_iq2_s_iq3_s` | `ggml_iq2_s` | `ggml_iq3_s` |
+| `ggml_rec_iq3_xxs_iq3_s` | `ggml_iq3_xxs` | `ggml_iq3_s` |
+| `ggml_rec_iq3_xxs_iq4_xs` | `ggml_iq3_xxs` | `ggml_iq4_xs` |
+| `ggml_rec_iq3_s_iq4_xs` | `ggml_iq3_s` | `ggml_iq4_xs` |
+| `ggml_rec_iq3_s_q4_k` | `ggml_iq3_s` | `ggml_q4_k` |
+| `ggml_rec_iq4_xs_q4_k` | `ggml_iq4_xs` | `ggml_q4_k` |
+| `ggml_rec_q4_k_q4_k` | `ggml_q4_k` | `ggml_q4_k` |
+| `ggml_rec_iq4_xs_q5_k` | `ggml_iq4_xs` | `ggml_q5_k` |
+| `ggml_rec_q6_k_q6_k` | `ggml_q6_k` | `ggml_q6_k` |
 
 `ggml_rec_q2_0_q2_0` holds the Qwen3.8-Flash-Next MTP drafter's experts (Strata's
 `mtp-q2_0.gguf`, whose fused `gate_up_proj` the converter splits into each record's gate and up
@@ -95,6 +110,8 @@ The expert kernels do not run them yet. `ggml_rec_nvfp4_nvfp4` holds Inkling-2-M
 layers 0-19 ([inkling2-model.md](inkling2-model.md)); each expert's gate/up and down products also have an
 FP32 multiplier, which the converter stores as separate tensors beside the bank. Inkling-2's `moe_situ_experts`
 (`include/ninfer/ops/moe_situ.h`) consumes it; the shared expert kernels do not.
+The last fifteen hold Unsloth's Qwen4-35B-A3B GGUFs (Q8_0, UD-Q4_K_XL and the other mixes,
+[qwen4-exp-model.md](qwen4-exp-model.md)); offloaded_sparse_moe runs them at that model's [E, 2048, 512] only.
 
 The C++ registry accepts the GGML block and expert record formats and materializes them to Device,
 Host or Pinned memory unchanged. Linear and LinearAdd consume `ggml_iq4_xs`, `ggml_iq3_s`, `ggml_q6_k`,
