@@ -11,6 +11,8 @@
 //   * the copy-paste snippets: every value is quoted for its target (checked by running the shell
 //     snippets in a real bash, and by parsing the YAML and JSON ones back);
 //   * the test message: Enter held down starts one request, not one per key repeat;
+//   * LoRA and graft picking: read from a router model's arguments, sent by the test message and
+//     written into the snippets; using the panel keeps it open when the first request lands;
 //   * the request timeline: a router switching models, or a lane report that fails, does not merge
 //     two different requests that happen to share a lane and a number.
 //
@@ -320,6 +322,85 @@ test("test message: holding Enter sends one request, and the next send works aft
   assert.equal(count("POST", "/v1/chat/completions") - before, 2);
   assert.match(dom("test-out").textContent, /API key/);
   assert.equal(dom("test-send").disabled, false, "a failed request still frees the button");
+});
+
+test("LoRA and graft: read from the router's arguments, sent by the test message and the snippets", async () => {
+  await settle();
+  const withVariants = modelList([["Alpha", "loaded"], ["Beta", "unloaded"]]);
+  withVariants.data[1].status.args = ["--spec", "mtp", "--lora", "heretic=/m/loras/h", "--lora", "pi=/m/loras/pi",
+    "--graft", "uncensored=/m/v.gguf", "--default-lora", "pi"];
+  handlers["GET /v1/models"] = () => reply(200, withVariants);
+  try {
+    await ctx.refreshModels();
+    await settle();
+    const v = ctx.variantsOf(withVariants.data[1]);
+    assert.deepEqual([[...v.lora], [...v.graft], v.defaultLora, v.defaultGraft], [["heretic", "pi"], ["uncensored"], "pi", ""]);
+    assert.deepEqual(Object.keys(ctx.variantFields(withVariants.data[1])), [], "the server default adds no field");
+
+    ctx.pickModel("Beta", "heretic");
+    assert.equal(dom("f-model").textContent, "Beta");
+    assert.equal(dom("lora-row").hidden, false);
+    assert.equal(dom("f-lora").value, "heretic");
+    const curl = dom("snippet").textContent;
+    assert.match(curl, /"lora":"heretic"/);
+    run("$('snip-kind').value = 'python'; renderConnect()");
+    assert.match(dom("snippet").textContent, /extra_body=\{"lora":"heretic"\}/);
+    run("$('snip-kind').value = 'claude'; renderConnect()");
+    assert.match(dom("connect-hint").textContent, /cannot add "lora": "heretic"/);
+    run("$('snip-kind').value = 'curl'");
+
+    // Opting out of a server default sends an explicit empty name.
+    dom("f-lora").value = "";
+    dom("f-lora").dispatch("change");
+    assert.deepEqual({ ...ctx.variantFields(withVariants.data[1]) }, { lora: "" });
+
+    dom("f-lora").value = "heretic";
+    dom("f-lora").dispatch("change");
+    dom("f-graft").value = "uncensored";
+    dom("f-graft").dispatch("change");
+    handlers["POST /v1/chat/completions"] = () => reply(200, { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+    await ctx.sendTest();
+    const sent = fetchLog.filter((f) => f.method === "POST" && f.url === "/v1/chat/completions").at(-1).body;
+    assert.deepEqual([sent.model, sent.lora, sent.graft], ["Beta", "heretic", "uncensored"]);
+
+    // A model without adapters hides the pickers and adds nothing.
+    ctx.pickModel("Alpha");
+    assert.equal(dom("lora-row").hidden, true);
+    assert.equal(dom("graft-row").hidden, true);
+    assert.doesNotMatch(dom("snippet").textContent, /lora|graft/);
+  } finally {
+    resetServer();
+    run("pickedLora = null; pickedGraft = null; setupInUse = false");
+  }
+});
+
+test("setup panel: the first request closes it by itself, unless the user is using it", async () => {
+  await settle();
+  storage.delete("ninfer-dashboard-setup");
+  run("setupPref = null; setupInUse = false; previous = null");
+  const idle = "ninfer_decode_tokens_total 0\nninfer_prefill_tokens_total 0\nninfer_spec_decode_draft_window 0\n";
+  handlers["GET /metrics"] = () => reply(200, idle);
+  try {
+    await ctx.tick();
+    assert.equal(dom("setup").open, true, "a server that has served nothing opens it");
+    handlers["GET /metrics"] = () => reply(200, METRICS);
+    await ctx.tick();
+    assert.equal(dom("setup").open, false, "the first request closes it when nobody is using it");
+
+    handlers["GET /metrics"] = () => reply(200, idle);
+    run("previous = null");
+    await ctx.tick();
+    assert.equal(dom("setup").open, true);
+    dom("f-model").textContent = "Alpha";
+    handlers["POST /v1/chat/completions"] = () => reply(200, { choices: [{ message: { content: "hi" }, finish_reason: "stop" }] });
+    await ctx.sendTest();
+    handlers["GET /metrics"] = () => reply(200, METRICS);
+    await ctx.tick();
+    assert.equal(dom("setup").open, true, "the test message's own request must not close the panel it was sent from");
+  } finally {
+    resetServer();
+    run("setupInUse = false");
+  }
 });
 
 test("timeline: a router switching models never merges two requests that share a lane and a number", async () => {

@@ -673,22 +673,29 @@ same server and shows:
   request yet, to show a first client how to connect, and folds to a single line (the model and base
   URL) once the server has served anything. Click the bar, or the model name at the top left, to
   open or close it; the browser remembers that choice for this address and it then wins over the
-  automatic rule. It holds:
+  automatic rule. Using the panel (sending a test message, picking a model, LoRA or graft) keeps it
+  open for the rest of the visit, so the test message's own request does not fold it away. It holds:
   - **Models on this server**, from `GET /v1/models` (re-read every five seconds): each model's
     name, context length, input modalities and, in router mode, its state (`loaded`, `loading`,
-    `sleeping`, `unloaded`) and aliases. Click a name or alias to copy it. In router mode each row
+    `sleeping`, `unloaded`), aliases, and the LoRA adapters and grafts it was started with
+    (`--lora`, `--graft`; a single-model server does not list them). Click a name or alias to copy
+    it; click a LoRA or graft to pick that model with it below. In router mode each row
     also has **Load**, **Sleep**, **Wake** and **Unload** buttons that call `POST /models/load`,
     `/models/sleep` and `/models/unload`; Unload asks for a second click to confirm. These buttons
     change which model holds the GPU, so they need the API key like any other write;
   - **Connect a client**: the base URL (`<this address>/v1`), model name and API key, each with a
-    Copy button, and a ready-to-paste snippet for the model picked in the list. The formats are
+    Copy button, a **LoRA** and a **Graft** picker when the model has any (the server's
+    `--default-lora` / `--default-graft` is picked to begin with), and a ready-to-paste snippet for
+    the model picked in the list. A picked LoRA or graft goes into the snippet as the request's
+    `lora` / `graft` field (`extra_body` for Python, `requestOptions.extraBodyProperties` for
+    Continue); the formats that cannot carry a per-request field say so under the snippet. The formats are
     curl, the OpenAI Python library, environment variables, Claude Code (the Anthropic-style
     `/v1/messages` endpoint), Open WebUI, Continue, Cursor, a Pi `models.json` entry and a generic
     JSON config. The key shown is the one saved in this browser (the one you gave the page with
     **Use key**), or the placeholder `YOUR_API_KEY` when none is saved, so treat a copied snippet
     like a password;
-  - **Try it**: **Send test message** sends one short `POST /v1/chat/completions` to the picked model
-    and shows the reply with the tokens and time it took, so a first client can see the whole path
+  - **Try it**: **Send test message** sends one short `POST /v1/chat/completions` to the picked model,
+    with the picked LoRA and graft, and shows the reply with the tokens and time it took, so a first client can see the whole path
     work. It runs a real request, loading the model first if a router has it unloaded;
 - one row per lane from `/slots`: its state, request, prompt progress with the reused prefix,
   generated tokens, context use against `--max-context`, tokens/s and accepted drafts; and below
