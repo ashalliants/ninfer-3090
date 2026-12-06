@@ -132,6 +132,44 @@ has the files, hashes and measurements.
   Two drafts won on every prompt. Prefill, long contexts, two lanes and quality (perplexity, benchmarks) were not
   measured, and `tests/convert/qwen4_exp_verify.py` was not run on this file.
 
+### Qwen4-35B-A3B from Unsloth's other mixes (UD-IQ2_S to UD-Q6_K_XL)
+
+The same recipe takes twelve more of Unsloth's quants of `unsloth/Qwen4-35B-A3B-GGUF`. Each picks a (gate/up, down)
+pair per layer, and their downs are IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K or Q6_K, so this added ten expert records.
+The pairs below were read from the published GGUF headers (2026-12-06). "Drafter" is the NextN block's bank,
+which has one type throughout.
+
+| Quant | Layer pairs (gate/up + down) | Drafter |
+|---|---|---|
+| UD-IQ2_S | IQ2_S+IQ3_XXS, IQ2_S+IQ3_S, IQ3_XXS+IQ3_S | Q4_K |
+| UD-IQ2_M | IQ2_S+IQ3_XXS, IQ3_XXS+IQ3_S | Q4_K |
+| UD-Q2_K_XL | IQ3_XXS+IQ3_S, IQ3_XXS+IQ4_XS | Q4_K |
+| UD-IQ3_XXS, UD-IQ3_S | IQ3_XXS+IQ3_S, IQ3_S+IQ4_XS, IQ4_XS+Q4_K | Q4_K |
+| UD-Q3_K_XL | IQ3_S+Q4_K, IQ4_XS+Q4_K | Q4_K |
+| UD-IQ4_XS | IQ4_XS+Q4_K | Q5_K |
+| UD-IQ4_NL | IQ4_XS+Q4_K, Q4_K+Q5_K | Q5_K |
+| UD-Q4_K_S | IQ4_XS+Q5_K, Q4_K+Q5_K | Q5_K |
+| UD-Q4_K_M | IQ4_XS+Q5_K, Q4_K+Q5_K, Q5_K+Q6_K | Q5_K |
+| UD-Q6_K | Q5_K+Q6_K, Q6_K+Q6_K | Q8_0 |
+| UD-Q6_K_XL | Q6_K+Q6_K | Q8_0 |
+
+- **Expert records.** `ggml_rec_iq2_s_iq3_xxs`, `ggml_rec_iq2_s_iq3_s`, `ggml_rec_iq3_xxs_iq3_s`,
+  `ggml_rec_iq3_xxs_iq4_xs`, `ggml_rec_iq3_s_iq4_xs`, `ggml_rec_iq3_s_q4_k`, `ggml_rec_iq4_xs_q4_k`,
+  `ggml_rec_q4_k_q4_k`, `ggml_rec_iq4_xs_q5_k` and `ggml_rec_q6_k_q6_k`. The loader also takes a Q4_K or Q6_K drafter
+  bank. Like the UD-Q4_K_XL records, they run on the [E, 2048, 512] narrow route only. The down kernel reads
+  every format by 32-value sub-block, so a 512-value down row is two blocks of any of these types. The gate/up
+  decoders were already there; Q6_K gate/up is new on that route. The CPU route (scalar and AVX2) decodes
+  every format already, so a CPU-served miss equals the GPU bit for bit (`ninfer_offloaded_moe_qwen4_test`,
+  `ninfer_offloaded_moe_cpu_test`). sm_70's FP16 tensor-core prefill kernels (`expert_hmma_sm70.cu`) do not take
+  these pairs: a wide call of these layers runs the canonical narrow kernels instead. The RTX 3090 build reads a
+  Q4_K down in place, like the other K-quants; its IQ3 and IQ4_XS downs are staged.
+- **Not measured.** No speed, quality or end-to-end serve has been run on any of these quants yet. Only their
+  headers were checked: every one passes the converter's checks (tensor names, shapes and formats), and the
+  synthetic GGUF tests convert each pair byte for byte.
+- **Still refused.** UD-IQ1_S (IQ1_S gate/up), UD-IQ1_M, UD-IQ2_XXS and UD-IQ2_XS (IQ2_XS or IQ2_S downs) have
+  no expert route. UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL store the PLE table (`per_layer_token_embd`) as Q5_1, which
+  the reader does not take. UD-Q8_K_XL has BF16 shared experts and drafter experts.
+
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
 The converter reads the GGUF straight from Hugging Face with HTTP range requests

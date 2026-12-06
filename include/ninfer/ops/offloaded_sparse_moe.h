@@ -76,7 +76,11 @@ namespace ninfer::ops {
  *   The K-quant pairs of Qwen4-35B-A3B's UD-Q4_K_XL build (GGML_REC_Q4_K_Q5_K, GGML_REC_Q5_K_Q6_K,
  *   GGML_REC_Q4_K_Q6_K, GGML_REC_Q5_K_Q5_K) are served at kQwen4A3bShape ([E, 2048, 512]) only, on
  *   the shape-aware route (record_geometry(format, shape), moe_experts_narrow, or moe_experts with
- *   x.ne[0] == 2048); record_geometry(format) without a shape refuses them.
+ *   x.ne[0] == 2048); record_geometry(format) without a shape refuses them. So are the pairs of Unsloth's
+ *   other Qwen4-35B-A3B mixes, whose downs are IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K or Q6_K blocks
+ *   (GGML_REC_IQ2_S_IQ3_XXS, GGML_REC_IQ2_S_IQ3_S, GGML_REC_IQ3_XXS_IQ3_S, GGML_REC_IQ3_XXS_IQ4_XS,
+ *   GGML_REC_IQ3_S_IQ4_XS, GGML_REC_IQ3_S_Q4_K, GGML_REC_IQ4_XS_Q4_K, GGML_REC_Q4_K_Q4_K,
+ *   GGML_REC_IQ4_XS_Q5_K, GGML_REC_Q6_K_Q6_K).
  *
  * Numeric:
  *   moe_experts is exact under its arithmetic: every output bit depends only on the record and the

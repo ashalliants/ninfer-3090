@@ -438,6 +438,13 @@ python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cp
   --out out/qwen4_35b_a3b_q8_0.ninfer --ngram-out out/qwen4_35b_a3b_q8_0.ngram
 ```
 
+The same command takes Unsloth's other quants in that repository, by swapping the folder and file name:
+`UD-IQ2_S`, `UD-IQ2_M`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`,
+`UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and
+served end to end so far; for the others only the converter's header checks and the kernels' tests have run.
+`UD-IQ1_S` to `UD-IQ2_XS`, the three `UD-Q5_K_*` quants and `UD-Q8_K_XL` are refused at conversion, with the
+tensor named ([which and why](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-other-mixes-ud-iq2_s-to-ud-q6_k_xl)).
+
 For images and video add `--mmproj` with Unsloth's vision tower from the same repository
 (`mmproj-BF16.gguf`, 0.9 GB; download it first, since the converter reads it in many small
 pieces). The tower is Flash-Next's, with its merger projecting to the 35B's width of 2048, and the
