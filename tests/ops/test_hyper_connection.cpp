@@ -219,6 +219,7 @@ struct Problem {
     ninfer::Weight down_w, up_w;
     std::vector<float> norm; // the stored multiplier, 1 + gamma
     std::unique_ptr<Device> norm_device;
+    void* norm_view = nullptr; // when set, the norm weight's device copy the calls read instead
 };
 
 // huge_up_rows: every 97th W_up row times 2^100 (exact in BF16), as Qwen4-35B-A3B's checkpoint has rows near
@@ -348,7 +349,7 @@ Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject,
         id(static_cast<std::size_t>(kS) * T * 4);
     t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
     const Tensor R(rd.p, DType::BF16, {kW, T});
-    const Tensor w(p.norm_device->p, DType::FP32, {kW});
+    const Tensor w(p.norm_view != nullptr ? p.norm_view : p.norm_device->p, DType::FP32, {kW});
     Tensor x(xd.p, DType::BF16, {kH, T});
     Tensor inj(id.p, DType::FP32, {kS, T});
     const auto call = [&] {
@@ -972,6 +973,23 @@ int main() {
                 compare(got, oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, T), T <= 16, true,
                         "huge W_up rows H=" + std::to_string(kH) + " T=" + std::to_string(T));
             }
+        }
+        // A norm weight 4 bytes past a 16-byte boundary (a valid contiguous FP32 view) at a width the sm_70 route
+        // would otherwise take: it reads the norm weight as float4, so such a view stays on the composed route.
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}}) {
+            set_geometry(hidden, rank);
+            Problem p = make_problem(true);
+            Device norm_device((kW + 1) * 4);
+            t::cuda_check(cudaMemcpy(static_cast<float*>(norm_device.p) + 1, p.norm.data(), kW * 4,
+                                     cudaMemcpyHostToDevice),
+                          "offset norm");
+            const std::size_t capacity = ninfer::ops::hyper_connection_mix_workspace_capacity_bytes(
+                p.down_w, p.up_w, ninfer::ops::LinearPolicy::A16Only, kS, kRank, 64);
+            ninfer::WorkspaceArena ws(capacity);
+            const auto r = residual(64, 5150U);
+            p.norm_view  = static_cast<float*>(norm_device.p) + 1;
+            compare(run(p, r, 64, true, ws, stream), oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, 64),
+                    false, true, "norm weight off 16 bytes H=" + std::to_string(kH) + " T=64");
         }
         set_geometry(2560, 320); // the int8 and fused-read cases below are Flash-Next's
         // Shapes that disagree are refused.

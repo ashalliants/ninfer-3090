@@ -431,19 +431,24 @@ bool route_on() noexcept {
 } // namespace
 #endif
 
-bool hc_mix_sm70_supported(const Weight& down, const Weight& up, std::int32_t hidden, std::int32_t streams,
-                           std::int32_t rank, std::int32_t columns) noexcept {
+bool hc_mix_sm70_supported(const Weight& down, const Weight& up, const void* norm_weight, std::int32_t hidden,
+                           std::int32_t streams, std::int32_t rank, std::int32_t columns) noexcept {
 #if defined(NINFER_SM70)
-    const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; };
+    // The kernels read the norm weight as float4, so a norm view off 16 bytes stays on the composed route. They
+    // read weight rows k apart: padded rows are refused here (the composed route's BF16 Linear calls read them k
+    // apart as well, so only the fused T <= 16 route serves them).
+    const auto aligned  = [](const void* p) { return p != nullptr && reinterpret_cast<std::uintptr_t>(p) % 16 == 0; };
+    const auto unpadded = [](const Weight& w) { return w.padded_shape[1] <= w.k; };
     const std::int32_t width = streams * hidden;
     return sm70_tensor_cores_enabled() && route_on() && columns > kHcMixFusedMaxColumns && streams == kStreams &&
            hidden % 16 == 0 && width % kChunk == 0 && width <= kMaxWidth && rank % 16 == 0 && rank <= kMaxRank &&
            down.qtype == QType::BF16 && up.qtype == QType::BF16 && down.layout == QuantLayout::Contiguous &&
-           up.layout == QuantLayout::Contiguous && aligned(down.qdata) && aligned(up.qdata) &&
+           up.layout == QuantLayout::Contiguous && aligned(down.qdata) && aligned(up.qdata) && aligned(norm_weight) &&
+           unpadded(down) && unpadded(up) &&
            (down.n == rank || down.n == rank + streams) && down.n <= kMaxDownRows && down.k == width &&
            up.n == width && up.k == rank;
 #else
-    (void)down; (void)up; (void)hidden; (void)streams; (void)rank; (void)columns;
+    (void)down; (void)up; (void)norm_weight; (void)hidden; (void)streams; (void)rank; (void)columns;
     return false;
 #endif
 }

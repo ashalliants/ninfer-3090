@@ -251,7 +251,7 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
                              partials.data, stream);
         return;
     }
-    if (detail::hc_mix_sm70_supported(down, up, hidden, streams, rank, T)) {
+    if (detail::hc_mix_sm70_supported(down, up, norm_weight.data, hidden, streams, rank, T)) {
         const DeviceSpan scratch =
             workspace.alloc_bytes(detail::hc_mix_sm70_workspace_bytes(down.n, streams, rank, T, hidden));
         detail::hc_mix_sm70(residual, norm_weight, down, up, streams, rank, eps, x, inject,
