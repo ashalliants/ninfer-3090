@@ -123,7 +123,7 @@ resetServer();
 const documentStub = {
   hidden: false, title: "", fullscreenElement: null,
   body: makeElement("body"), documentElement: makeElement("html"),
-  getElementById: dom, createElement: makeElement,
+  getElementById: dom, createElement: makeElement, createTextNode: (t) => ({ textContent: String(t) }),
   querySelectorAll: () => [], querySelector: () => makeElement("div"),
   addEventListener() {},
 };
@@ -363,9 +363,12 @@ test("LoRA and graft: read from the router's arguments, sent by the test message
     const sent = fetchLog.filter((f) => f.method === "POST" && f.url === "/v1/chat/completions").at(-1).body;
     assert.deepEqual([sent.model, sent.lora, sent.graft], ["Beta", "heretic", "uncensored"]);
 
-    // A model without adapters hides the pickers and adds nothing.
+    // A model without adapters keeps the LoRA picker (disabled, saying how to add one), hides the
+    // graft picker, and adds nothing to the request.
     ctx.pickModel("Alpha");
-    assert.equal(dom("lora-row").hidden, true);
+    assert.equal(dom("lora-row").hidden, false);
+    assert.equal(dom("f-lora").disabled, true);
+    assert.match(dom("lora-note").children.map((c) => c.textContent).join(""), /--lora NAME=PATH/);
     assert.equal(dom("graft-row").hidden, true);
     assert.doesNotMatch(dom("snippet").textContent, /lora|graft/);
   } finally {

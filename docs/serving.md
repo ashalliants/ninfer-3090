@@ -684,8 +684,9 @@ same server and shows:
     `/models/sleep` and `/models/unload`; Unload asks for a second click to confirm. These buttons
     change which model holds the GPU, so they need the API key like any other write;
   - **Connect a client**: the base URL (`<this address>/v1`), model name and API key, each with a
-    Copy button, a **LoRA** and a **Graft** picker when the model has any (the server's
-    `--default-lora` / `--default-graft` is picked to begin with), and a ready-to-paste snippet for
+    Copy button, a **LoRA** picker (always shown; on a model without adapters it is disabled and
+    says how to add one with `--lora`), a **Graft** picker when the model has grafts (each picker
+    starts on the server's `--default-lora` / `--default-graft`), and a ready-to-paste snippet for
     the model picked in the list. A picked LoRA or graft goes into the snippet as the request's
     `lora` / `graft` field (`extra_body` for Python, `requestOptions.extraBodyProperties` for
     Continue); the formats that cannot carry a per-request field say so under the snippet. The formats are

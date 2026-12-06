@@ -215,6 +215,7 @@ button.chip { cursor: pointer; } button.chip:hover { color: var(--text); border-
 .copy.done { color: var(--good); border-color: var(--good); }
 .field { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
 .field label { color: var(--text-2); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+.field[hidden] { display: none; }
 .field select { min-width: 0; }
 .field .field-note { grid-column: 2 / 4; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .field .field-note code { font-size: 11px; padding: 0 3px; background: none; }
@@ -336,7 +337,7 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
     <h2>Connect a client</h2>
     <div class="field"><label>Base URL</label><code id="f-base"></code><button type="button" class="copy" data-copy="f-base">Copy</button></div>
     <div class="field"><label>Model</label><code id="f-model"></code><button type="button" class="copy" data-copy="f-model">Copy</button></div>
-    <div class="field" id="lora-row" hidden><label for="f-lora">LoRA</label><select id="f-lora" aria-describedby="lora-note"></select><span></span>
+    <div class="field" id="lora-row"><label for="f-lora">LoRA</label><select id="f-lora" aria-describedby="lora-note"></select><span></span>
       <span class="field-note" id="lora-note">Optional adapter that changes how the model behaves, sent as the <code>lora</code> field.</span></div>
     <div class="field" id="graft-row" hidden><label for="f-graft">Graft</label><select id="f-graft" aria-describedby="graft-note"></select><span></span>
       <span class="field-note" id="graft-note">Optional steering vector or prompt graft, sent as the <code>graft</code> field.</span></div>
@@ -1600,11 +1601,26 @@ function pickModel(id, lora, graft) {
 }
 
 // One <select> per kind, rebuilt only when its options change, so a poll never closes it under the
-// pointer or loses the keyboard focus.
-function fillVariantSelect(selectId, rowId, names, defaultName, picked) {
-  const sel = $(selectId);
-  $(rowId).hidden = names.length === 0;
-  const options = [['', defaultName ? 'None (the model without it)' : 'None (the stock model)']]
+// pointer or loses the keyboard focus. The LoRA row always shows, so users learn adapters exist:
+// on a model without any it is disabled and its note says how to add one. The graft row shows only
+// when the model has grafts.
+const VARIANT_NOTES = {
+  lora: ['Optional adapter that changes how the model behaves, sent as the ', 'lora', ' field.'],
+  loraNone: ['This model has no LoRA adapters yet. Start it with ', '--lora NAME=PATH', ' (a PEFT adapter folder) to offer one here.'],
+  graft: ['Optional steering vector or prompt graft, sent as the ', 'graft', ' field.'],
+};
+function setNoteText(id, parts) {
+  const code = document.createElement('code');
+  code.textContent = parts[1];
+  $(id).replaceChildren(document.createTextNode(parts[0]), code, document.createTextNode(parts[2]));
+}
+function fillVariantSelect(kind, names, defaultName, picked) {
+  const sel = $('f-' + kind);
+  const none = names.length === 0;
+  $(kind + '-row').hidden = none && kind !== 'lora';
+  sel.disabled = none;
+  setNoteText(kind + '-note', VARIANT_NOTES[none && kind === 'lora' ? 'loraNone' : kind]);
+  const options = [['', none ? 'None available for this model' : defaultName ? 'None (the model without it)' : 'None (the stock model)']]
     .concat(names.map((n) => [n, n + (n === defaultName ? ' (server default)' : '')]));
   const key = JSON.stringify(options);
   if (sel.dataset.options !== key) {
@@ -1757,8 +1773,8 @@ function renderConnect() {
   const m = models.find((x) => x.id === pickedModel);
   const id = m ? m.id : currentModel();
   const v = variantsOf(m);
-  fillVariantSelect('f-lora', 'lora-row', v.lora, v.defaultLora, pickedLora);
-  fillVariantSelect('f-graft', 'graft-row', v.graft, v.defaultGraft, pickedGraft);
+  fillVariantSelect('lora', v.lora, v.defaultLora, pickedLora);
+  fillVariantSelect('graft', v.graft, v.defaultGraft, pickedGraft);
   const extra = variantFields(m);
   const extraText = Object.entries(extra).map(([k, x]) => '"' + k + '": ' + JSON.stringify(x)).join(', ');
   show('f-base', base);
