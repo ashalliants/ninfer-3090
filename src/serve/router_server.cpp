@@ -178,6 +178,25 @@ std::string lower_ascii(std::string text) {
     return text;
 }
 
+// A model id as an HTTP header value. Ids from a models directory are file names and may hold
+// control characters, spaces at the ends or non-ASCII bytes, which a header cannot carry (the
+// server drops such a header whole). Everything outside printable ASCII, and '%' itself, is
+// written as %XX; catalog validation rejects a literal '%' in an id, so decoding is unambiguous.
+std::string header_safe_id(const std::string& id) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const unsigned char c : id) {
+        if (c > 0x20 && c < 0x7F && c != '%') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
 bool hop_by_hop(const std::string& name) {
     const std::string lower = lower_ascii(name);
     return lower == "connection" || lower == "keep-alive" || lower == "transfer-encoding" ||
@@ -837,6 +856,10 @@ void RouterServer::route_status(const httplib::Request& req, httplib::Response& 
         write_error(req, res, 503, "model_not_loaded", "no model is loaded");
         return;
     }
+    // Each status request is resolved on its own against the model that last served, so two
+    // requests a client sends together can be answered by different models. Name the one that
+    // answered, so a client (the dashboard) can tell when its readings do not belong together.
+    res.set_header("X-Ninfer-Model", header_safe_id(lease->model()));
     relay(req, res, std::move(*lease), req.method, without_model_param(req.target), {});
 }
 

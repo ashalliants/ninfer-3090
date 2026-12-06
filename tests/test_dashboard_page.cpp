@@ -36,6 +36,14 @@ void page_embedded() {
     check(contains(page, "'/slots'"), "page_embedded: polls /slots");
     check(contains(page, "'/metrics'"), "page_embedded: polls /metrics");
     check(contains(page, "'/v1/load'"), "page_embedded: polls /v1/load");
+    check(contains(page, "'/v1/models'"), "page_embedded: lists the models from /v1/models");
+    check(contains(page, "'/v1/chat/completions'"), "page_embedded: the test message posts to /v1/chat/completions");
+    for (const char* route : {"'/models/load'", "'/models/unload'", "'/models/sleep'"}) {
+        if (!contains(page, route)) {
+            std::fprintf(stderr, "FAIL: page_embedded: the router actions use %s\n", route);
+            ++failures;
+        }
+    }
     check(!contains(page, "http://"), "page_embedded: no http:// URL");
     check(!contains(page, "https://"), "page_embedded: no https:// URL");
     check(!contains(page, "//cdn"), "page_embedded: no protocol-relative CDN URL");
