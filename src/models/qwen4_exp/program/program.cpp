@@ -688,7 +688,8 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
     }
     // The CPU expert path (miss service, worker team) serves Qwen3.8-Flash-Next's experts [E, 2560, 640] and the
     // routed Qwen4-35B-A3B's [256, 2048, 512] (ops::offloaded_moe::kQwen4A3bShape, the narrow route); the register
-    // gate/up variant and the int8 and fused-read mixer routes are built for Flash-Next's geometry only.
+    // gate/up variant is built for Flash-Next's geometry only, and the int8 and fused-read mixer routes for hidden
+    // sizes 2560 and 2048.
     if (c.moe && (c.hidden_size != 2560 || c.moe->intermediate != 640)) {
         const std::string shape = " is built for Qwen3.8-Flash-Next's [E, 2560, 640] experts only, not this model's [" +
                                   std::to_string(c.moe->experts) + ", " + std::to_string(c.hidden_size) + ", " +
@@ -699,8 +700,8 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
         if (o.prefill_cpu_share_num != 0 && !qwen4_a3b) { refuse("--prefill-cpu-share" + shape); }
         if (o.moe_gate_up_registers) { refuse("--moe-gate-up-registers" + shape); }
     }
-    if (c.hidden_size != 2560) {
-        const std::string width = " is built for hidden size 2560 (Qwen3.8-Flash-Next) only, not this model's " +
+    if (c.hidden_size != 2560 && c.hidden_size != 2048) {
+        const std::string width = " is built for hidden sizes 2560 (Qwen3.8-Flash-Next) and 2048 (Qwen4-35B-A3B) only, not this model's " +
                                   std::to_string(c.hidden_size) + ": remove it";
         if (o.hc_fused_read) { refuse("--hc-fused-read" + width); }
         if (o.hc_int8) { refuse("--hc-int8" + width); }

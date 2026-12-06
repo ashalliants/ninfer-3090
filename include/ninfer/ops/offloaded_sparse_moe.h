@@ -388,8 +388,8 @@ inline void set_host_slots(MoeExpertSource& source, const std::uint8_t* const* t
 /// output for column t. max_jobs bounds the job count the grid covers (min(E, k*T)).
 ///
 /// H is 2560 ([E, 2560, 640] records, everything below) or 2048: a call with x.ne[0] == 2048 is
-/// moe_experts_narrow at offloaded_moe::kQwen4A3bShape (the narrow kernels at every width; no wide route, CPU
-/// channel, register variant or `input`, each refused), and moe_experts_workspace_bytes covers it.
+/// moe_experts_narrow at offloaded_moe::kQwen4A3bShape (the narrow kernels at every width, CPU-served misses and
+/// `input`; no wide route or register variant, each refused), and moe_experts_workspace_bytes covers it.
 ///
 /// Non-resident records are first copied to `staging_slots` device slots by a few CTAs that keep
 /// their reads within a compact address window, then read from there; the jobs run in passes of
@@ -416,7 +416,7 @@ inline void set_host_slots(MoeExpertSource& source, const std::uint8_t* const* t
 /// arguments before reading `outputs`. The workspace stays reserved until then.
 ///
 /// `input`, when its planes are set, is x's A8 cast already made by the caller (hc_fused_read
-/// writes it beside x): codes [T][2560] and FP32 scales [T][80], 16-byte aligned, the canonical
+/// writes it beside x): codes [T][H] and FP32 scales [T][H / 32], 16-byte aligned, the canonical
 /// cast's bits (those the precast kernel writes). The call then runs as with source.precast_input,
 /// reading these planes instead of casting x (no cast kernel), and the workspace needs no planes of
 /// its own (moe_experts_workspace_bytes with precast_input false suffices). The same outputs.
@@ -434,7 +434,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 /// below 10 (gate), as in training. Same contract as moe_experts (the staged/zero-copy placement of misses, the
 /// precast input, the canonical A8 arithmetic: the outputs are the bits the host decoder would give), without what
 /// DeepSeek-V4 does not use yet: CPU-served misses, the wide (prefill) route, the register gate/up variant and a
-/// caller-supplied A8 input; each is refused. Any number of columns is served (an expert with more than 8 takes
+/// caller-supplied A8 input (`input`, taken at Qwen4-35B-A3B's kQwen4A3bShape only); each is refused. Any number of columns is served (an expert with more than 8 takes
 /// several passes over its weights), only slowly past 8. `outputs` are BF16 [H, k*T] per expert entry, unweighted: the
 /// routing weight and the shared expert are the caller's (moe_combine does not fit DeepSeek-V4's mixing).
 /// Throws std::invalid_argument for a shape or record format it does not serve.
@@ -446,7 +446,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 // as moe_experts does at [2560, 640]: with wait_for_cpu == false the caller places them with moe_experts_cpu_wait.
 void moe_experts_narrow(offloaded_moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch,
                         const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                        Tensor& outputs, cudaStream_t stream, bool wait_for_cpu = true);
+                        Tensor& outputs, cudaStream_t stream, bool wait_for_cpu = true, MoeA8Input input = {});
 
 /// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
 /// its outputs; a no-op when that call published no request.

@@ -60,7 +60,7 @@ using bf16 = __nv_bfloat16;
 constexpr int kStreams     = 4;
 constexpr int kHidden      = 2560;
 // Qwen4-35B-A3B's mixers have hidden 2048 (kHiddenQwen4): the BF16 kernels take the hidden size as a template
-// parameter H (default kHidden); the int8 and fused-read routes stay at kHidden.
+// parameter H (default kHidden), the int8 and fused-read routes included.
 constexpr int kHiddenQwen4 = 2048;
 constexpr int kMaxRank     = 512;
 // Rows of W_down per CTA (a row per warp). Volta: 9, so Flash-Next's 324 rows x 4 streams make 144
@@ -700,14 +700,16 @@ void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weigh
                       streams, eps, x, inject, partials, stream);
 }
 
-void hc_mix_down_partials_int8(const Tensor& residual, const Tensor& norm_weight,
-                               const HcInt8Weights& down, std::int32_t streams, float eps,
-                               void* partials, cudaStream_t stream, const void* fold_y,
-                               const float* fold_inject) {
+namespace {
+
+template <int H>
+void launch_down_partials_int8(const Tensor& residual, const Tensor& norm_weight, const HcInt8Weights& down,
+                               std::int32_t streams, float eps, void* partials, cudaStream_t stream,
+                               const void* fold_y, const float* fold_inject) {
     const auto configure = [](auto kernel) {
         const cudaError_t error = cudaFuncSetAttribute(kernel,
                                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                       static_cast<int>(kDownSharedBytes<>));
+                                                       static_cast<int>(kDownSharedBytes<H>));
         if (error != cudaSuccess) {
             throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") +
                                      cudaGetErrorString(error));
@@ -717,25 +719,41 @@ void hc_mix_down_partials_int8(const Tensor& residual, const Tensor& norm_weight
     const bool fold = fold_y != nullptr;
     if (fold) {
         const bool configured = cuda_device_value_once(
-            [&] { return configure(hc_down_partials_kernel<Int8Codec, true>); });
+            [&] { return configure(hc_down_partials_kernel<Int8Codec, true, H>); });
         (void)configured;
     } else {
         const bool configured = cuda_device_value_once(
-            [&] { return configure(hc_down_partials_kernel<Int8Codec, false>); });
+            [&] { return configure(hc_down_partials_kernel<Int8Codec, false, H>); });
         (void)configured;
     }
     const int columns = residual.ne[1];
     auto* inv         = reinterpret_cast<float*>(static_cast<std::byte*>(partials) +
                                                  hc_mix_fused_inv_offset(down.n, streams, columns));
     const Int8Codec::Params params{down.codes, down.scales, down.k, down.k / kHcInt8Group};
-    auto* kernel = fold ? hc_down_partials_kernel<Int8Codec, true>
-                        : hc_down_partials_kernel<Int8Codec, false>;
-    kernel<<<dim3((down.n + kDownRows - 1) / kDownRows, streams), kDownThreads, kDownSharedBytes<>,
+    auto* kernel = fold ? hc_down_partials_kernel<Int8Codec, true, H>
+                        : hc_down_partials_kernel<Int8Codec, false, H>;
+    kernel<<<dim3((down.n + kDownRowsOf<H> - 1) / kDownRowsOf<H>, streams), kDownThreadsOf<H>, kDownSharedBytes<H>,
              stream>>>(static_cast<const bf16*>(residual.data),
                        static_cast<const float*>(norm_weight.data), params, down.n, columns, eps,
                        static_cast<float*>(partials), inv, static_cast<const bf16*>(fold_y),
                        fold_inject);
     check_mix_launch(fold ? "int8 down partials (fold)" : "int8 down partials");
+}
+
+} // namespace
+
+// The hidden size is the residual's per-stream width: Flash-Next's 2560 or Qwen4-35B-A3B's 2048.
+void hc_mix_down_partials_int8(const Tensor& residual, const Tensor& norm_weight,
+                               const HcInt8Weights& down, std::int32_t streams, float eps,
+                               void* partials, cudaStream_t stream, const void* fold_y,
+                               const float* fold_inject) {
+    if (residual.ne[0] == static_cast<std::int64_t>(streams) * kHiddenQwen4) {
+        launch_down_partials_int8<kHiddenQwen4>(residual, norm_weight, down, streams, eps, partials, stream, fold_y,
+                                                fold_inject);
+        return;
+    }
+    launch_down_partials_int8<kHidden>(residual, norm_weight, down, streams, eps, partials, stream, fold_y,
+                                       fold_inject);
 }
 
 } // namespace ninfer::ops::detail

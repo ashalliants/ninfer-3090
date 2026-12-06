@@ -1872,11 +1872,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     if (x.ne[0] == moe::kQwen4A3bShape.hidden) {
         // Qwen4-35B-A3B's [E, 2048, 512] records: the narrow kernels at that shape serve every width (a job of more
-        // than 8 columns takes several passes); no wide route, CPU channel or caller's cast is built for it.
-        require(input.codes == nullptr && input.scales == nullptr,
-                "the [E, 2048, 512] experts take no caller's A8 input (it is built for [E, 2560, 640] only)");
+        // than 8 columns takes several passes); no wide route is built for it. A caller's cast (hc_fused_read's
+        // planes) takes the place of the precast planes, as at [E, 2560, 640].
         moe_experts_narrow(moe::kQwen4A3bShape, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
-                           wait_for_cpu);
+                           wait_for_cpu, input);
         return;
     }
     require(x.ne[0] == moe::kHidden && outputs.ne[0] == moe::kHidden && outputs.ne[1] == x.ne[1] * top_k &&
@@ -2038,7 +2037,7 @@ bool qwen4_block_down_record(QType gate_up, QType down) noexcept {
 template <class Dm>
 void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
                          const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu) {
+                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu, MoeA8Input input) {
     const Geometry g  = device_geometry(geometry);
     const auto layout = carve_workspace(workspace, max_jobs, outputs.ne[1], source.precast_input ? x.ne[1] : 0,
                                         Dm::kHidden, Dm::kIntermediate);
@@ -2057,7 +2056,11 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
     PrecastInput precast;
     PrecastJob precast_job;
     int precast_job_ctas = 0;
-    if (source.precast_input) {
+    if (input.codes != nullptr) {
+        // The caller's cast (hc_fused_read's planes): the kernels read it as they read their own precast planes.
+        precast.q = const_cast<std::int8_t*>(input.codes);
+        precast.d = const_cast<float*>(input.scales);
+    } else if (source.precast_input) {
         const std::int64_t groups = static_cast<std::int64_t>(x.ne[1]) * Dm::kXGroups;
         const int precast_ctas =
             grid_blocks(groups * kPrecastLanes, kThreads, kGridMaxX, "precast input exceeds the launch grid");
@@ -2125,8 +2128,13 @@ std::size_t moe_experts_narrow_workspace_bytes(moe::MoeShape shape, std::int32_t
 
 void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                         std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream,
-                        bool wait_for_cpu) {
+                        bool wait_for_cpu, MoeA8Input input) {
     require(known_shape(shape), "no narrow route is built for this expert shape");
+    const bool cast_given = input.codes != nullptr || input.scales != nullptr;
+    require(!cast_given || (is_shape<Qwen4A3bDims>(shape) && input.codes != nullptr && input.scales != nullptr &&
+                            reinterpret_cast<std::uintptr_t>(input.codes) % 16 == 0 &&
+                            reinterpret_cast<std::uintptr_t>(input.scales) % 16 == 0),
+            "a caller's A8 input needs both 16-byte aligned planes, and the narrow route takes one at [E, 2048, 512] only");
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     require(x.ne[0] == shape.hidden && outputs.ne[0] == shape.hidden && outputs.ne[1] == x.ne[1] * top_k && top_k > 0,
             "experts geometry differs from the expert shape");
@@ -2173,10 +2181,11 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
                 "precast input exceeds INT_MAX groups");
     }
     if (dsv4) {
-        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true);
+        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true,
+                                      MoeA8Input{});
     } else {
         narrow_shape_passes<Qwen4A3bDims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
-                                          wait_for_cpu);
+                                          wait_for_cpu, input);
     }
 }
 

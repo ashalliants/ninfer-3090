@@ -5,8 +5,9 @@
 // precast input) and between the two entries; widths 1, 3, 8, then 9, 64, 1024 and 4608 (jobs of more than 8 columns, several
 // passes over the staged slice: no wide route is built at this shape). Routing and the combine at E = 256, k = 8.
 // CPU-served misses (the miss service at this shape) bit for bit against the GPU, in one call beside staged misses and
-// with a separate wait. Plus the refusals: an incomplete CPU channel, the register gate/up variant, a caller's A8
-// input, K-quant downs.
+// with a separate wait. A caller's A8 cast of x (hc_fused_read's planes: canon::a8_quantize_f32 on the host here) in
+// place of the precast planes, bit for bit against the placements, at widths up to 16. Plus the refusals: an
+// incomplete CPU channel, the register gate/up variant, a caller's A8 input missing a plane, K-quant downs.
 //
 // --small: three formats and widths 1 and 9 (seconds).
 // --only NAME: just the formats whose name contains NAME (for example q4_k+q5_k), for a profiler run.
@@ -17,6 +18,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "offloaded_moe_fixtures.h"
+#include "ops/common/canonical_ggml.h"
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
 
 #include <cuda_runtime.h>
@@ -252,7 +254,7 @@ Bank make_bank(QType format, std::mt19937& rng) {
 // moe_experts_narrow: BF16 outputs [k * T][H].
 std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Routed& r, const DeviceBuffer& x_dev,
                                int columns, bool narrow, const ops::MoeCpuChannel* cpu = nullptr,
-                               bool separate_wait = false) {
+                               bool separate_wait = false, bool caller_cast = false) {
     const int max_jobs = std::min(kExperts, kTopK * columns);
     std::vector<std::int32_t> frames(kExperts, -1);
     for (int e = 0; e < kExperts; ++e) {
@@ -280,12 +282,32 @@ std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Route
     source.zero_copy_misses = p.zero_copy_misses;
     source.precast_input    = p.precast;
     if (cpu != nullptr) { source.cpu = *cpu; }
+    // caller_cast: x's A8 cast made here, as hc_fused_read writes it beside x (codes [T][H], FP32 scales [T][H / 32]).
+    std::unique_ptr<DeviceBuffer> codes, scales;
+    ops::MoeA8Input input;
+    if (caller_cast) {
+        const std::size_t groups = static_cast<std::size_t>(columns) * kH / ops::canon::kA8Values;
+        std::vector<std::uint16_t> xs(static_cast<std::size_t>(columns) * kH);
+        cuda_ok(cudaMemcpy(xs.data(), x_dev.p, xs.size() * 2, cudaMemcpyDeviceToHost), "download x");
+        std::vector<std::int8_t> q(groups * ops::canon::kA8Values);
+        std::vector<float> d(groups);
+        float v[ops::canon::kA8Values];
+        for (std::size_t g = 0; g < groups; ++g) {
+            for (int j = 0; j < ops::canon::kA8Values; ++j) { v[j] = bf16_value(xs[g * ops::canon::kA8Values + j]); }
+            d[g] = ops::canon::a8_quantize_f32(v, q.data() + g * ops::canon::kA8Values);
+        }
+        codes  = std::make_unique<DeviceBuffer>(q.size());
+        scales = std::make_unique<DeviceBuffer>(d.size() * 4);
+        codes->copy_from_host(q.data(), q.size());
+        scales->copy_from_host(d.data(), d.size() * 4);
+        input = {static_cast<const std::int8_t*>(codes->p), static_cast<const float*>(scales->p)};
+    }
     const Tensor x(x_dev.p, DType::BF16, {kH, columns});
     Tensor out(outputs.p, DType::BF16, {kH, kTopK * columns});
     if (narrow) {
         ops::moe_experts_narrow(kShape, x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr, !separate_wait);
     } else {
-        ops::moe_experts(x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr, !separate_wait);
+        ops::moe_experts(x, r.view, source, kTopK, max_jobs, workspace.p, out, nullptr, !separate_wait, input);
     }
     if (separate_wait) { ops::moe_experts_cpu_wait(x, r.view, source, max_jobs, workspace.p, out, nullptr); }
     cuda_ok(cudaDeviceSynchronize(), p.name);
@@ -349,6 +371,11 @@ void test_format(QType format, std::mt19937& rng) {
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, true));
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, false, &channel));
         results.push_back(run(bank, kPlacements[1], r, x_dev, columns, true, &channel, /*separate_wait=*/true));
+        // The caller's cast (the fused read's widths: at most 16 columns), staged with zero-copy misses.
+        const bool cast_run = columns <= 16;
+        if (cast_run) {
+            results.push_back(run(bank, kPlacements[3], r, x_dev, columns, false, nullptr, false, /*caller_cast=*/true));
+        }
         check(service.failure().empty(), "the CPU miss service failed: " + service.failure());
         // On sm_70 a call this wide runs the FP16 tensor-core kernels unless the CPU serves misses: the placements
         // agree bit for bit among themselves, the CPU-served runs among themselves (canonical, as narrower calls).
@@ -361,13 +388,15 @@ void test_format(QType format, std::mt19937& rng) {
         const bool cpu_canonical = columns <= static_cast<int>(cpu_options.max_columns);
         const bool split         = tensor && cpu_canonical;
         for (std::size_t i = 1; i < results.size(); ++i) {
-            const std::size_t ref   = split && i >= cpu ? cpu : 0;
+            const bool cast         = cast_run && i == results.size() - 1;
+            const std::size_t ref   = split && i >= cpu && !cast ? cpu : 0;
             if (i == ref) { continue; }
             const std::size_t extra = i - std::size(kPlacements);
             const std::string name  = i < std::size(kPlacements) ? kPlacements[i].name
                                       : extra == 0              ? "moe_experts_narrow staged-4"
                                       : extra == 1              ? "staged-4 + CPU misses"
-                                                                : "zero-copy + CPU misses, separate wait";
+                                      : extra == 2              ? "zero-copy + CPU misses, separate wait"
+                                                                : "staged-8-zero-copy-2 with the caller's A8 cast";
             check(results[i] == results[ref], std::string(format_name(format)) + ": " + name + " differs from " +
                                                   (ref == 0 ? kPlacements[0].name : "staged-4 + CPU misses") +
                                                   " at T=" + std::to_string(columns));
@@ -484,7 +513,8 @@ void test_refusals(std::mt19937& rng) {
     ops::MoeA8Input input;
     input.codes  = static_cast<const std::int8_t*>(planes.p);
     input.scales = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(planes.p) + ((kH + 255) / 256 * 256));
-    check(refuses([&] { call(source, input); }), "a caller's A8 input is refused at [2048, 512]");
+    input.scales = nullptr;
+    check(refuses([&] { call(source, input); }), "a caller's A8 input without its scales is refused");
     ops::MoeExpertSource k_quant = source;
     k_quant.format               = QType::GGML_REC_IQ2_XXS_IQ2_XXS;
     check(refuses([&] { call(k_quant); }), "a K-quant down is refused at [2048, 512]");
