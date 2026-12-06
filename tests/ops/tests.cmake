@@ -144,10 +144,10 @@ ninfer_add_op_test(ninfer_hyper_connection_test
 # FP16 tensor-core mixer (hyper_connection_mix_sm70.cu), and again with that mixer off (NINFER_SM70_HC_MIX=0: the
 # composed route on the tensor cores). Separate processes: both switches are read once.
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
-  add_test(NAME ninfer_hyper_connection_tensor_cores_test COMMAND ninfer_tests ninfer_hyper_connection_test)
+  ninfer_add_test_variant(ninfer_hyper_connection_tensor_cores_test ninfer_hyper_connection_test)
   set_tests_properties(ninfer_hyper_connection_tensor_cores_test PROPERTIES
     ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
-  add_test(NAME ninfer_hyper_connection_tensor_cores_composed_test COMMAND ninfer_tests ninfer_hyper_connection_test)
+  ninfer_add_test_variant(ninfer_hyper_connection_tensor_cores_composed_test ninfer_hyper_connection_test)
   set_tests_properties(ninfer_hyper_connection_tensor_cores_composed_test PROPERTIES
     ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1;NINFER_SM70_HC_MIX=0" SKIP_RETURN_CODE 77)
 endif()
@@ -231,23 +231,23 @@ ninfer_add_op_test(ninfer_softmax_attention_test
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/context.cpp"
   LIBRARIES ninfer_ops)
 
-add_test(NAME ninfer_softmax_attention_nvfp4_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --nvfp4-only)
+ninfer_add_test_variant(ninfer_softmax_attention_nvfp4_test
+  ninfer_softmax_attention_test --nvfp4-only)
 
-add_test(NAME ninfer_softmax_attention_k8v4_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --k8v4-only)
+ninfer_add_test_variant(ninfer_softmax_attention_k8v4_test
+  ninfer_softmax_attention_test --k8v4-only)
 
 # Upstream's DFlash2 verification sweep. ~460 s: six storage families (five upstream, plus this
 # fork's rk8v4) over every narrow width, batch and base offset, so it gets a timeout well clear of
 # the default 1500 s only if the machine is slow -- left at the default here because it finishes in
 # under a third of it.
-add_test(NAME ninfer_softmax_attention_dflash2_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --dflash2-only)
+ninfer_add_test_variant(ninfer_softmax_attention_dflash2_test
+  ninfer_softmax_attention_test --dflash2-only)
 # INT8-family (INT8-G64, rk8v4, rk4v4) FA2 prompt route: full prefill chunks, short launches and
 # key splits over 4K-40K histories against the FP64 oracle at sampled query rows. ~530 s with the
 # oracle on 12 threads (546 cases; 45-60 min single-threaded). TIMEOUT leaves room for a busy host.
-add_test(NAME ninfer_softmax_attention_int8_prompt_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --int8-prompt-only)
+ninfer_add_test_variant(ninfer_softmax_attention_int8_prompt_test
+  ninfer_softmax_attention_test --int8-prompt-only)
 set_tests_properties(ninfer_softmax_attention_int8_prompt_test PROPERTIES TIMEOUT 1500)
 
 set_tests_properties(
@@ -277,11 +277,11 @@ ninfer_add_op_test(ninfer_context_kv_materialize_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_kv_materialize.cpp"
   LIBRARIES ninfer_ops)
 
-add_test(NAME ninfer_kv_cache_append_nvfp4_test
-  COMMAND ninfer_tests ninfer_kv_cache_append_test --nvfp4-only)
+ninfer_add_test_variant(ninfer_kv_cache_append_nvfp4_test
+  ninfer_kv_cache_append_test --nvfp4-only)
 
-add_test(NAME ninfer_kv_cache_append_k8v4_test
-  COMMAND ninfer_tests ninfer_kv_cache_append_test --k8v4-only)
+ninfer_add_test_variant(ninfer_kv_cache_append_k8v4_test
+  ninfer_kv_cache_append_test --k8v4-only)
 
 set_tests_properties(
   ninfer_kv_cache_append_nvfp4_test
@@ -428,12 +428,12 @@ ninfer_add_op_test(ninfer_inkling2_adapters_ops_test
 # suite inside a ScopedDraftA8 at the stream_a8 allowance (tests/ops/op_tester.h).
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   foreach(suite linear_topk linear_dynamic_grouped_conv_add linear_swiglu_q8_a16)
-    add_test(NAME ninfer_${suite}_draft_a8_test COMMAND ninfer_tests ninfer_${suite}_test)
+    ninfer_add_test_variant(ninfer_${suite}_draft_a8_test ninfer_${suite}_test)
     set_tests_properties(ninfer_${suite}_draft_a8_test PROPERTIES
       ENVIRONMENT "NINFER_TEST_DRAFT_A8=1" SKIP_RETURN_CODE 77)
   endforeach()
-  add_test(NAME ninfer_attn_input_proj_draft_a8_test
-    COMMAND ninfer_tests ninfer_attn_input_proj_test --dflash2-only)
+  ninfer_add_test_variant(ninfer_attn_input_proj_draft_a8_test
+    ninfer_attn_input_proj_test --dflash2-only)
   set_tests_properties(ninfer_attn_input_proj_draft_a8_test PROPERTIES
     ENVIRONMENT "NINFER_TEST_DRAFT_A8=1" SKIP_RETURN_CODE 77)
 endif()
@@ -443,7 +443,7 @@ endif()
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   foreach(test ninfer_attn_input_proj_test ninfer_gdn_input_proj_test
                ninfer_gdn_input_proj_conv_snapshot_test ninfer_gdn_input_proj_conv_record_test)
-    add_test(NAME ${test}_stream_a8 COMMAND ninfer_tests ${test})
+    ninfer_add_test_variant(${test}_stream_a8 ${test})
     set_tests_properties(${test}_stream_a8 PROPERTIES
       ENVIRONMENT "NINFER_STREAM_DP4A=1" SKIP_RETURN_CODE 77)
   endforeach()

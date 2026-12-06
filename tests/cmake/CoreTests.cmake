@@ -76,11 +76,11 @@ set_tests_properties(ninfer_device_test PROPERTIES
 set(sync_modes spin blocking yield auto)
 set(sync_flags 1 4 2 0)
 foreach(mode flags IN ZIP_LISTS sync_modes sync_flags)
-  add_test(NAME ninfer_device_sync_${mode}_test COMMAND ninfer_tests ninfer_device_test ${flags})
+  ninfer_add_test_variant(ninfer_device_sync_${mode}_test ninfer_device_test ${flags})
   set_tests_properties(ninfer_device_sync_${mode}_test PROPERTIES
     ENVIRONMENT "NINFER_CUDA_SYNC=${mode}" SKIP_RETURN_CODE 77)
 endforeach()
-add_test(NAME ninfer_device_sync_invalid_test COMMAND ninfer_tests ninfer_device_test --invalid-sync)
+ninfer_add_test_variant(ninfer_device_sync_invalid_test ninfer_device_test --invalid-sync)
 set_tests_properties(ninfer_device_sync_invalid_test PROPERTIES
   ENVIRONMENT "NINFER_CUDA_SYNC=invalid")
 
@@ -92,7 +92,7 @@ set_tests_properties(ninfer_device_sync_invalid_test PROPERTIES
 # it correctly throws. There is no Windows-side way to express "set to empty" through this
 # mechanism, so this case is POSIX-only.
 if(NOT WIN32)
-  add_test(NAME ninfer_device_sync_empty_test COMMAND ninfer_tests ninfer_device_test --invalid-sync)
+  ninfer_add_test_variant(ninfer_device_sync_empty_test ninfer_device_test --invalid-sync)
   set_tests_properties(ninfer_device_sync_empty_test PROPERTIES
     ENVIRONMENT "NINFER_CUDA_SYNC=")
 endif()

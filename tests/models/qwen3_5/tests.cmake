@@ -70,7 +70,7 @@ ninfer_add_test(ninfer_qwen3_5_native_transactions_test
 # (argument: the backend). DFlash v1 is not registered: the 27B artifact carries no `dflash`
 # component, so `ninfer_tests ninfer_qwen3_5_native_transactions_test dflash` runs only against an
 # artifact that has one.
-ninfer_bundle_command(ninfer_qwen3_5_native_transactions_command ninfer_tests
+ninfer_test_command(ninfer_qwen3_5_native_transactions_command
   ninfer_qwen3_5_native_transactions_test)
 add_test(NAME ninfer_qwen3_5_native_transactions_mtp_test
   COMMAND ${ninfer_qwen3_5_native_transactions_command} mtp)
@@ -144,7 +144,7 @@ ninfer_add_test(ninfer_qwen3_5_adaptive_draft_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_adaptive_draft_real.cpp"
   LIBRARIES ninfer_engine
   TEST_ARGS 1)
-ninfer_bundle_command(ninfer_qwen3_5_adaptive_draft_real_command ninfer_tests
+ninfer_test_command(ninfer_qwen3_5_adaptive_draft_real_command
   ninfer_qwen3_5_adaptive_draft_real_test)
 add_test(NAME ninfer_qwen3_5_adaptive_draft_eager_real_test
   COMMAND ${ninfer_qwen3_5_adaptive_draft_real_command} 0)
@@ -156,7 +156,7 @@ ninfer_add_test(ninfer_qwen3_5_mtp_batch_window_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_mtp_batch_window_real.cpp"
   LIBRARIES ninfer_engine
   TEST_ARGS 1)
-ninfer_bundle_command(ninfer_qwen3_5_mtp_batch_window_real_command ninfer_tests
+ninfer_test_command(ninfer_qwen3_5_mtp_batch_window_real_command
   ninfer_qwen3_5_mtp_batch_window_real_test)
 add_test(NAME ninfer_qwen3_5_mtp_batch_window_eager_real_test
   COMMAND ${ninfer_qwen3_5_mtp_batch_window_real_command} 0)
@@ -254,7 +254,7 @@ ninfer_add_test(ninfer_qwen3_5_visual_scatter_test
 # The context store under the launchers' DFlash2 profile (K=7, draft head, rk4v4, FP16 GDN state),
 # without and with n-gram copy drafting: the stored StateImages carry the draft's local rings, and
 # every restored continuation must match the warm control's output and speculation exactly.
-ninfer_bundle_command(ninfer_qwen3_5_context_store_real_command ninfer_tests
+ninfer_test_command(ninfer_qwen3_5_context_store_real_command
   ninfer_qwen3_5_context_store_real_test)
 add_test(NAME ninfer_qwen3_5_context_store_dflash2_real_test
   COMMAND ${ninfer_qwen3_5_context_store_real_command})
@@ -265,7 +265,7 @@ add_test(NAME ninfer_qwen3_5_context_store_ngram_real_test
 set_tests_properties(ninfer_qwen3_5_context_store_ngram_real_test PROPERTIES
   ENVIRONMENT "NINFER_STORE_REAL_SPEC=dflash2-ngram")
 
-ninfer_bundle_command(ninfer_qwen3_5_prefix_real_command ninfer_tests
+ninfer_test_command(ninfer_qwen3_5_prefix_real_command
   ninfer_qwen3_5_prefix_real_test)
 add_test(NAME ninfer_qwen3_5_agent_continuation_real_test
   COMMAND ${ninfer_qwen3_5_prefix_real_command})

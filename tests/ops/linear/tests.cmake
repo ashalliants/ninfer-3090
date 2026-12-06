@@ -24,16 +24,16 @@ ninfer_add_op_test(ninfer_linear_q8_a16_test
 # tokens take the FP16 tensor-core route (ops/linear/common/rowsplit_tensor_core_sm70.h).
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   foreach(format q4 q5 q6 q8)
-    add_test(NAME ninfer_linear_${format}_a16_tensor_cores_test
-      COMMAND ninfer_tests ninfer_linear_${format}_a16_test)
+    ninfer_add_test_variant(ninfer_linear_${format}_a16_tensor_cores_test
+      ninfer_linear_${format}_a16_test)
     set_tests_properties(ninfer_linear_${format}_a16_tensor_cores_test PROPERTIES
       ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
   endforeach()
   # The int8-activation streaming GEMV (EngineOptions::verify_a8, ops/linear/common/stream_dp4a.cuh)
   # forced on: the A16 suites at its allowance (tests/ops/op_tester.h, with_stream_a8_allowance).
   foreach(format q4 q5 q6 nvfp4)
-    add_test(NAME ninfer_linear_${format}_a16_stream_a8_test
-      COMMAND ninfer_tests ninfer_linear_${format}_a16_test)
+    ninfer_add_test_variant(ninfer_linear_${format}_a16_stream_a8_test
+      ninfer_linear_${format}_a16_test)
     set_tests_properties(ninfer_linear_${format}_a16_stream_a8_test PROPERTIES
       ENVIRONMENT "NINFER_STREAM_DP4A=1" SKIP_RETURN_CODE 77)
   endforeach()
