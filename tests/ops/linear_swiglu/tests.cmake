@@ -37,12 +37,12 @@ ninfer_add_op_test(ninfer_w4_cublas_prefill_test
 
 # sm_70: the int8-activation streaming GEMV forced on (see tests/ops/linear/tests.cmake).
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
-  add_test(NAME ninfer_linear_swiglu_q4_a16_stream_a8_test
-    COMMAND ninfer_tests ninfer_linear_swiglu_q4_a16_test)
+  ninfer_add_test_variant(ninfer_linear_swiglu_q4_a16_stream_a8_test
+    ninfer_linear_swiglu_q4_a16_test)
   set_tests_properties(ninfer_linear_swiglu_q4_a16_stream_a8_test PROPERTIES
     ENVIRONMENT "NINFER_STREAM_DP4A=1" SKIP_RETURN_CODE 77)
-  add_test(NAME ninfer_linear_swiglu_nvfp4_stream_a8_test
-    COMMAND ninfer_tests ninfer_linear_swiglu_nvfp4_test)
+  ninfer_add_test_variant(ninfer_linear_swiglu_nvfp4_stream_a8_test
+    ninfer_linear_swiglu_nvfp4_test)
   set_tests_properties(ninfer_linear_swiglu_nvfp4_stream_a8_test PROPERTIES
     ENVIRONMENT "NINFER_STREAM_DP4A=1" SKIP_RETURN_CODE 77)
 endif()

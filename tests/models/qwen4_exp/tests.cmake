@@ -143,56 +143,56 @@ set_tests_properties(ninfer_qwen4_exp_engine_real_test PROPERTIES SKIP_RETURN_CO
 # GPU, real artifact with the MTP drafter (skips otherwise): mtp_constrained_matches_plain, the
 # engine test's --mtp-constrained mode. A greedy JSON-schema request under --spec mtp's default (MTP
 # rounds, a grammar mask per verified position) gives the ids of --no-mtp-constrained's plain rounds.
-add_test(NAME ninfer_qwen4_exp_mtp_constrained_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --mtp-constrained)
+ninfer_add_test_variant(ninfer_qwen4_exp_mtp_constrained_test
+  ninfer_qwen4_exp_engine_real_test --mtp-constrained)
 set_tests_properties(ninfer_qwen4_exp_mtp_constrained_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips otherwise): partial_ram_residency_matches_full, the engine test's
 # --partial-ram-exact mode. Greedy ids with --partial-ram-residency (RAM slots for the experts the
 # VRAM cache does not hold, write-backs before a frame is reused) on a small expert cache equal those
 # with every bank pinned, and at least one promotion copied a slot a write-back had filled.
-add_test(NAME ninfer_qwen4_exp_partial_ram_residency_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --partial-ram-exact --expert-cache-mib 4096 --generate 256)
+ninfer_add_test_variant(ninfer_qwen4_exp_partial_ram_residency_test
+  ninfer_qwen4_exp_engine_real_test --partial-ram-exact --expert-cache-mib 4096 --generate 256)
 set_tests_properties(ninfer_qwen4_exp_partial_ram_residency_test PROPERTIES SKIP_RETURN_CODE 77)
 # The same with MTP and --cpu-verify-misses on the partial Engine (the CPU reads RAM slots).
-add_test(NAME ninfer_qwen4_exp_partial_ram_residency_cpu_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --partial-ram-exact --mtp 3 --cpu-verify-misses
+ninfer_add_test_variant(ninfer_qwen4_exp_partial_ram_residency_cpu_test
+  ninfer_qwen4_exp_engine_real_test --partial-ram-exact --mtp 3 --cpu-verify-misses
           --expert-cache-mib 4096 --generate 256)
 set_tests_properties(ninfer_qwen4_exp_partial_ram_residency_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips otherwise): hot_embedding_matches_plain, the engine test's
 # --hot-embedding-exact mode. Greedy ids with --hot-embedding-rows 8192 (the embedding's first rows in
 # VRAM, the rest read from pinned RAM) equal those with the whole table in VRAM.
-add_test(NAME ninfer_qwen4_exp_hot_embedding_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --hot-embedding-exact 8192)
+ninfer_add_test_variant(ninfer_qwen4_exp_hot_embedding_test
+  ninfer_qwen4_exp_engine_real_test --hot-embedding-exact 8192)
 set_tests_properties(ninfer_qwen4_exp_hot_embedding_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): gdn_head_map_matches_copies, the engine
 # test's --gdn-head-map-exact mode. Greedy ids with --gdn-head-map (the GDN's 16 key heads read in
 # place, MTP's replay records holding 16 key heads) equal those with the q/k copies, MTP rounds included.
-add_test(NAME ninfer_qwen4_exp_gdn_head_map_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --gdn-head-map-exact --mtp 3)
+ninfer_add_test_variant(ninfer_qwen4_exp_gdn_head_map_test
+  ninfer_qwen4_exp_engine_real_test --gdn-head-map-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_gdn_head_map_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): moe_precast_matches_plain, the engine
 # test's --moe-precast-exact mode. Greedy ids with --moe-precast-input (each routed-expert call casts
 # its input to A8 once) equal those of the per-block casts, prefill, decode and MTP rounds included.
-add_test(NAME ninfer_qwen4_exp_moe_precast_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --moe-precast-exact --mtp 3)
+ninfer_add_test_variant(ninfer_qwen4_exp_moe_precast_test
+  ninfer_qwen4_exp_engine_real_test --moe-precast-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_moe_precast_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): moe_gate_up_registers_matches_plain, the
 # engine test's --moe-gate-up-registers-exact mode. Greedy ids with --moe-gate-up-registers (and the
 # --moe-precast-input it needs) equal those of the staged gate/up kernel, MTP rounds included.
-add_test(NAME ninfer_qwen4_exp_moe_gate_up_registers_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --moe-gate-up-registers-exact --mtp 3)
+ninfer_add_test_variant(ninfer_qwen4_exp_moe_gate_up_registers_test
+  ninfer_qwen4_exp_engine_real_test --moe-gate-up-registers-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_moe_gate_up_registers_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): moe_fused_route_matches_plain, the engine
 # test's --moe-fused-route-exact mode. Greedy ids with --moe-fused-route (decode-width calls route and
 # dispatch in one launch) equal those of the two-launch route, MTP rounds included.
-add_test(NAME ninfer_qwen4_exp_moe_fused_route_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --moe-fused-route-exact --mtp 3)
+ninfer_add_test_variant(ninfer_qwen4_exp_moe_fused_route_test
+  ninfer_qwen4_exp_engine_real_test --moe-fused-route-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_moe_fused_route_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): cpu_verify_misses_matches_plain, the
@@ -200,8 +200,8 @@ set_tests_properties(ninfer_qwen4_exp_moe_fused_route_test PROPERTIES SKIP_RETUR
 # verification's misses partly computed on the CPU worker team) equal those of the GPU-only
 # verification, and so do the MTP rounds, drafts and acceptances; the CPU must serve at least one
 # expert. A 4 GiB expert cache (about 2,700 of the 24,576 experts) keeps verification misses common.
-add_test(NAME ninfer_qwen4_exp_cpu_verify_misses_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --cpu-verify-misses-exact --mtp 3 --expert-cache-mib 4096)
+ninfer_add_test_variant(ninfer_qwen4_exp_cpu_verify_misses_test
+  ninfer_qwen4_exp_engine_real_test --cpu-verify-misses-exact --mtp 3 --expert-cache-mib 4096)
 set_tests_properties(ninfer_qwen4_exp_cpu_verify_misses_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips otherwise): prefill_cpu_share_matches_plain, the engine test's
@@ -211,8 +211,8 @@ set_tests_properties(ninfer_qwen4_exp_cpu_verify_misses_test PROPERTIES SKIP_RET
 # 2,048-token prompts (one streamed call each, whose stream leaves each layer's predicted-cold
 # experts out for the share). The CPU must serve at least one expert and a stream must leave one
 # out. A 4 GiB expert cache keeps prefill misses common.
-add_test(NAME ninfer_qwen4_exp_prefill_cpu_share_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --prefill-cpu-share-exact --expert-cache-mib 4096
+ninfer_add_test_variant(ninfer_qwen4_exp_prefill_cpu_share_test
+  ninfer_qwen4_exp_engine_real_test --prefill-cpu-share-exact --expert-cache-mib 4096
           --prompt-lengths 300,1024,2048)
 set_tests_properties(ninfer_qwen4_exp_prefill_cpu_share_test PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -223,11 +223,11 @@ set_tests_properties(ninfer_qwen4_exp_prefill_cpu_share_test PROPERTIES SKIP_RET
 # only (at least one must run as one graph); the second (with the MTP drafter, skips without it) adds
 # the verifications, compares their rounds, drafts and acceptances, and needs at least one
 # verification run as one graph.
-add_test(NAME ninfer_qwen4_exp_ngram_flag_wait_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --ngram-flag-wait-exact)
+ninfer_add_test_variant(ninfer_qwen4_exp_ngram_flag_wait_test
+  ninfer_qwen4_exp_engine_real_test --ngram-flag-wait-exact)
 set_tests_properties(ninfer_qwen4_exp_ngram_flag_wait_test PROPERTIES SKIP_RETURN_CODE 77)
-add_test(NAME ninfer_qwen4_exp_ngram_flag_wait_mtp_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --ngram-flag-wait-exact --mtp 3)
+ninfer_add_test_variant(ninfer_qwen4_exp_ngram_flag_wait_mtp_test
+  ninfer_qwen4_exp_engine_real_test --ngram-flag-wait-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_ngram_flag_wait_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): gdn_async_commit_matches_serial, the
@@ -235,8 +235,8 @@ set_tests_properties(ninfer_qwen4_exp_ngram_flag_wait_mtp_test PROPERTIES SKIP_R
 # verification commit folds its GDN columns on a side stream; the next round's front waits for it)
 # equal those of the fold on the device stream, and so do the MTP rounds, drafts and acceptances; at
 # least one fold must run on the side stream.
-add_test(NAME ninfer_qwen4_exp_gdn_async_commit_test
-  COMMAND ninfer_tests ninfer_qwen4_exp_engine_real_test --gdn-async-commit-exact --mtp 3)
+ninfer_add_test_variant(ninfer_qwen4_exp_gdn_async_commit_test
+  ninfer_qwen4_exp_engine_real_test --gdn-async-commit-exact --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_gdn_async_commit_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Host only: the refusal-steering control vector reader (--graft NAME=PATH on Qwen3.8-Flash-Next).

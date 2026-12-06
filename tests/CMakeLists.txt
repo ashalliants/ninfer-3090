@@ -16,5 +16,12 @@ include(ops/tests.cmake)
 
 ninfer_finalize_bundle(ninfer_tests)
 
+# A misspelt NINFER_STANDALONE_TESTS entry would otherwise be ignored without a word.
+foreach(name IN LISTS NINFER_STANDALONE_TESTS)
+  if(NOT TARGET ${name})
+    message(FATAL_ERROR "NINFER_STANDALONE_TESTS names ${name}, which is not a test program")
+  endif()
+endforeach()
+
 # After every test above exists: label each one cpu or gpu (see the file for what that means).
 include(cmake/TestGpuClasses.cmake)

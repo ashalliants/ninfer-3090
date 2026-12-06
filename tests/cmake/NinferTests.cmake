@@ -57,15 +57,32 @@ function(ninfer_add_test name)
   add_test(NAME ${name} COMMAND ${command} ${arg_TEST_ARGS})
 endfunction()
 
-# The command that runs test program `name`, bundled or standalone, for add_test(COMMAND ...).
+# The command that runs test program `name`, bundled or standalone, for add_test(COMMAND ...). The
+# program may be declared later in the file, so a listed name counts before its target exists.
 function(ninfer_test_command out name)
-  get_target_property(type ${name} TYPE)
-  if(type STREQUAL "EXECUTABLE")
+  set(standalone OFF)
+  if(name IN_LIST NINFER_STANDALONE_TESTS)
+    set(standalone ON)
+  elseif(TARGET ${name})
+    get_target_property(type ${name} TYPE)
+    if(type STREQUAL "EXECUTABLE")
+      set(standalone ON)
+    endif()
+  endif()
+  if(standalone)
     set(${out} ${name} PARENT_SCOPE)
   else()
     ninfer_bundle_command(command ninfer_tests ${name})
     set(${out} ${command} PARENT_SCOPE)
   endif()
+endfunction()
+
+# A further CTest entry `variant` that runs test program `program` with other arguments. Use this,
+# not `COMMAND ninfer_tests <program>`, so the entry still works when the program is listed in
+# NINFER_STANDALONE_TESTS.
+function(ninfer_add_test_variant variant program)
+  ninfer_test_command(command ${program})
+  add_test(NAME ${variant} COMMAND ${command} ${ARGN})
 endfunction()
 
 # Apply these to the translation unit containing the oracle, including shared
