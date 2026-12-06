@@ -5,8 +5,10 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <future>
 #include <map>
 #include <stdexcept>
+#include <system_error>
 
 namespace ninfer::models::qwen3_5::frontend {
 namespace {
@@ -263,6 +265,49 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
+    // A new assistant turn needs two more renders of the whole conversation besides the prompt:
+    // the history alone (where the generation prompt starts) and the history followed by an empty
+    // user turn (whether the open turn survives into the next request). Each costs as much as the
+    // prompt (about 15 ms for a 300 KiB agentic chat), and neither depends on the prompt's output,
+    // so a long conversation renders them on two more threads while this one renders the prompt.
+    // They run without the cancellation checkpoint (it may not be callable off this thread); this
+    // thread checks it again once they are joined. Short chats (below
+    // ChatRenderOptions::parallel_probe_bytes, where a render takes a few milliseconds) render
+    // them in turn, as before.
+    const bool new_turn = !continuation && options.add_generation_prompt;
+    std::size_t input_bytes = 0;
+    for (const auto& message : messages) {
+        input_bytes += message.reasoning_content.size();
+        for (const auto& part : message.parts) input_bytes += part.text.size();
+    }
+    using Probe = std::optional<text::TemplateOutput>;
+    std::future<Probe> history_probe;
+    std::future<Probe> next_turn_probe;
+    const auto launch_probe = [&](Json probe, std::span<const text::TemplateInputRegion> probe_regions) {
+        auto probe_execution       = execution;
+        probe_execution.checkpoint = {};
+        probe_execution.regions    = probe_regions;
+        return std::async(std::launch::async,
+                          [this, probe = std::move(probe), probe_execution]() -> Probe {
+                              try {
+                                  return compiled_.render(probe, probe_execution);
+                              } catch (const std::invalid_argument&) { return std::nullopt; }
+                          });
+    };
+    if (new_turn && input_bytes >= options.parallel_probe_bytes) {
+        Json history                     = context;
+        history["add_generation_prompt"] = false;
+        Json next_turn                   = history;
+        next_turn["messages"].push_back({{"role", "user"}, {"content", ""}});
+        try {
+            history_probe   = launch_probe(std::move(history), regions);
+            next_turn_probe = launch_probe(std::move(next_turn), {});
+        } catch (const std::system_error&) {
+            // No thread to start: whichever probe has none renders in turn below.
+        }
+    }
+    // The probes read this frame's regions and control variables; if anything below throws, the
+    // futures' destructors (std::async's) still join them before those go.
     auto output = compiled_.render(context, execution);
     auto layout = inspect_prompt_layout(output, media);
     std::string continuation_content;
@@ -303,6 +348,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (count > messages.size()) return std::nullopt;
         if (const auto it = prefix_cache.find(count); it != prefix_cache.end()) return it->second;
         std::optional<std::size_t> boundary;
+        if (count == messages.size() && history_probe.valid()) {
+            const Probe rendered = history_probe.get();
+            check_preparation_control(control, "chat template");
+            if (rendered && same_prefix(output, *rendered, rendered->text.size()))
+                boundary = rendered->text.size();
+            prefix_cache.emplace(count, boundary);
+            result.message_boundaries[count] = boundary;
+            return boundary;
+        }
         Json probe = context;
         probe["messages"].erase(probe["messages"].begin() + static_cast<std::ptrdiff_t>(count),
                                 probe["messages"].end());
@@ -401,7 +455,13 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     // templates whose defaults or aliases differ from the typed request hint. This only chooses
     // the checkpoint to retain: subsequent requests still require exact token/state identity.
     bool retain_open_turn = context.value("preserve_thinking", false);
-    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
+    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed &&
+        next_turn_probe.valid()) {
+        const Probe next_turn = next_turn_probe.get();
+        check_preparation_control(control, "chat template");
+        const auto history_bytes = generation_begin.value_or(output.text.size());
+        retain_open_turn         = next_turn && same_prefix(*next_turn, output, history_bytes);
+    } else if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
         Json probe = context;
         probe["messages"].push_back({{"role", "user"}, {"content", ""}});
         probe["add_generation_prompt"] = false;

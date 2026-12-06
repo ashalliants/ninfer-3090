@@ -103,6 +103,10 @@ struct ChatRenderOptions {
     bool add_vision_id = false;
     std::vector<std::string> tool_jsons;
     std::vector<PromptCacheMarker> cache_markers;
+    // Internal renderer control: a conversation with at least this many bytes of message text
+    // renders the new turn's two proof renders on other threads beside the prompt's. The output
+    // is the same either way; tests set it to 0 or to the maximum to compare the two.
+    std::size_t parallel_probe_bytes = 64 * 1024;
 };
 
 struct RewriteCheckpointByteSpec {
