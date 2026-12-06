@@ -37,6 +37,12 @@ ninfer_add_test(ninfer_qwen4_exp_constrained_window_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_constrained_window.cpp"
   LIBRARIES ninfer_core)
 
+# Host only, header only: resident resume's bookkeeping (--no-resident-resume turns it off): when a
+# lane's next binding resumes in place without a restore, and which parked states a binding forgets.
+ninfer_add_test(ninfer_qwen4_exp_resident_lane_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resident_lane.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
@@ -139,6 +145,17 @@ ninfer_add_test(ninfer_qwen4_exp_engine_real_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_ops ninfer_core)
 set_tests_properties(ninfer_qwen4_exp_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# GPU, real artifact (skips otherwise): resident_matches_restore, the engine test's --resident mode. A
+# five-turn conversation (an unrelated prompt between turns 3 and 4) with resident resume (the
+# default) and with --no-resident-resume: identical greedy ids and reused tokens every turn, turns 2
+# and 3 resumed in place and turn 4 restored. The second runs it with MTP (its drafter cells resume too).
+ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_test
+  ninfer_qwen4_exp_engine_real_test --resident)
+set_tests_properties(ninfer_qwen4_exp_resident_resume_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_mtp_test
+  ninfer_qwen4_exp_engine_real_test --resident --mtp 3)
+set_tests_properties(ninfer_qwen4_exp_resident_resume_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): mtp_constrained_matches_plain, the
 # engine test's --mtp-constrained mode. A greedy JSON-schema request under --spec mtp's default (MTP

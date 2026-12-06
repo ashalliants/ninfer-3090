@@ -590,6 +590,12 @@ int main() {
                       "--partial-ram-residency does not reach the Engine");
     failures += check(serve_usage_text("ninfer-serve").find("--partial-ram-residency") != std::string::npos,
                       "the usage text does not name --partial-ram-residency");
+    failures += check(defaults.flash_next.resident_resume, "resident resume is off by default");
+    failures += check(!make_engine_options(parse({"ninfer-serve", "model.ninfer", "--no-resident-resume"}))
+                           .flash_next.resident_resume,
+                      "--no-resident-resume does not reach the Engine");
+    failures += check(serve_usage_text("ninfer-serve").find("--no-resident-resume") != std::string::npos,
+                      "the usage text does not name --no-resident-resume");
     failures += check(!defaults.flash_next.gdn_async_commit, "the GDN commit on a side stream is on by default");
     failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
                                                  "--gdn-async-commit"}))

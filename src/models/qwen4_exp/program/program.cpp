@@ -67,6 +67,7 @@
 #include "models/qwen4_exp/program/ngram_rows.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/program/nvme_tier.h"
+#include "models/qwen4_exp/program/resident_lane.h"
 #include "models/qwen4_exp/program/rope_positions.h"
 #include "models/qwen4_exp/program/vram_monitor.h"
 #include "ninfer/ops/argmax.h"
@@ -288,6 +289,8 @@ std::atomic<std::uint64_t> g_async_gdn_folds{0};
 // (Program::process_ngram_flag_rounds / process_ngram_flag_verifications).
 std::atomic<std::uint64_t> g_ngram_flag_rounds{0};
 std::atomic<std::uint64_t> g_ngram_flag_verifications{0};
+// Resident resume: bindings that resumed in place, without a restore (Program::process_resident_resumes).
+std::atomic<std::uint64_t> g_resident_resumes{0};
 static_assert(kWaitFlagTimeoutNs == ops::offloaded_moe::kHeartbeatTimeoutNs,
               "the n-gram flag wait times out like the CPU-miss wait");
 
@@ -1087,6 +1090,9 @@ public:
         bool consume_source = false, take_private = false;
         std::vector<CheckpointHandle> carried, retired;
         std::uint32_t reused = 0;
+        // Resident resume: the lane already holds the source's state (its endpoint was captured from
+        // this lane and nothing has written the lane or its pages since), so the restore copies nothing.
+        bool resident = false;
         // The Host pages equal to the device's leading full KV pages: one reference each, so a
         // capture copies only what follows them.
         std::vector<std::uint32_t> mirror;
@@ -2155,6 +2161,9 @@ public:
                                (kept.frontier == desired || (point == *handle && kept.frontier >= desired));
             if (input || kept.role == runtime::CheckpointRole::LongAnchor) { out.private_points.push_back(point); }
         }
+        // Resident resume: the lane holds this checkpoint's state, so binding it copies nothing (the
+        // Engine ranks it as a prefix held on the device). A binding that finds otherwise restores.
+        if (resident_enabled() && parked_[0].holds(*handle)) { return out; }
         const std::size_t pages = record.pages.size();
         out.transfers.push_back(runtime::ContextTransferRequirement{
             .resource  = runtime::ContextResourceClass::State,
@@ -2203,6 +2212,11 @@ public:
         const std::uint32_t need_pages = (extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
         std::vector<std::uint32_t> pages;
         if (!take_pages(need_pages, pages, out)) { return out; }
+        // From here the lane is rebound: its parked state is consumed (resumed in place) or forgotten,
+        // and so is any other lane's whose pages this binding took.
+        const bool resident =
+            bind_resident(std::span<ResidentLane<CheckpointHandle>>(parked_.data(), plan_.lanes), lane_id.value,
+                          actual ? candidate.checkpoint : std::nullopt, pages, resident_enabled());
         drop_lane_cache();
         {
             const std::uint64_t epoch = L().epoch;
@@ -2223,6 +2237,7 @@ public:
             }
             L().source       = candidate.checkpoint;
             L().reused       = actual->reused_tokens;
+            L().resident     = resident;
             L().carried      = actual->private_points;
             L().take_private = candidate.take_private;
             L().consume_source =
@@ -2953,6 +2968,11 @@ public:
             out.speculative = speculative_stats();
             out.checkpoint  = capture_endpoint();
             report_request();
+            // Resident resume: the lane's state is the endpoint's until something rebinds it.
+            if (out.checkpoint && resident_enabled()) {
+                parked_[cur_].park(*out.checkpoint, L().pages, L().state_tokens,
+                                   static_cast<std::uint32_t>(kPagedKVPageSize));
+            }
             release_lane();
             apply_vram_target(true);
             maintain_expert_state();
@@ -2998,6 +3018,7 @@ public:
         for (std::uint32_t lane = 0; lane < plan_.lanes; ++lane) {
             select_lane(lane);
             release_lane();
+            parked_[lane].clear(); // a failed unit may have written any lane's state
         }
         select_lane(0);
     }
@@ -3064,6 +3085,10 @@ public:
         out.evictable_resources.host_bytes = cache_->released_bytes({&handle, 1});
         return out;
     }
+
+    // Resident resume applies (ProgramOptions::resident_resume): one lane, so nothing but its own next
+    // binding can write its state or its pages, and a context cache to name the parked state with.
+    bool resident_enabled() const noexcept { return options_.resident_resume && plan_.lanes == 1 && cache_ != nullptr; }
 
     // Exact reuse: the checkpoint's tokens are a prefix of the prompt (digests first, then tokens,
     // three-axis positions and media items), under the same Program configuration.
@@ -3750,20 +3775,23 @@ private:
         const HostCheckpoint& source = cache_->at(*L().source);
         const std::uint32_t frontier = source.frontier;
         const auto before            = nvme_ != nullptr ? nvme_->stats() : NvmeTier::Stats{};
-        copies_.clear();
-        add_page_copies(source.pages, 0);
-        add_image_copies(source.image, source.logits);
-        try {
-            run_copies(false);
-        } catch (const std::system_error& error) {
+        const bool resident          = L().resident;
+        if (!resident) {
             copies_.clear();
-            diagnostic(std::string("context cache: a restore could not be read (") + error.what() +
-                       "); the request prefills its whole prompt");
-            L().reused = 0;
-            settle_source(out);
-            return;
+            add_page_copies(source.pages, 0);
+            add_image_copies(source.image, source.logits);
+            try {
+                run_copies(false);
+            } catch (const std::system_error& error) {
+                copies_.clear();
+                diagnostic(std::string("context cache: a restore could not be read (") + error.what() +
+                           "); the request prefills its whole prompt");
+                L().reused = 0;
+                settle_source(out);
+                return;
+            }
+            device_.synchronize();
         }
-        device_.synchronize();
         const std::uint64_t ns = elapsed_ns(start);
         L().state_tokens     = frontier;
         L().captured         = frontier;
@@ -3788,6 +3816,20 @@ private:
             L().mirror.push_back(source.pages[page]);
         }
         const std::uint64_t kv_bytes = source.pages.size() * page_kv_bytes_;
+        if (resident) {
+            // Resident resume: the state, the drafter's position and the mirror are the restore's;
+            // no bytes moved, so no transfer is reported.
+            g_resident_resumes.fetch_add(1, std::memory_order_relaxed);
+            settle_source(out);
+            char line[300];
+            std::snprintf(line, sizeof(line),
+                          "context cache: resumed in place at %u of %u prompt tokens (%.0f MiB already on the GPU, no "
+                          "restore; %.2f ms)",
+                          frontier, L().prompt_tokens, static_cast<double>(image_bytes_ + kv_bytes) / (1 << 20),
+                          static_cast<double>(ns) * 1e-6);
+            diagnostic(line);
+            return;
+        }
         out.transfers.push_back({.resource   = runtime::ContextResourceClass::State,
                                  .direction  = runtime::ContextTransferDirection::HostToDevice,
                                  .units      = 1,
@@ -7315,6 +7357,9 @@ private:
     // The lanes and the one the single-lane helpers act on (select_lane).
     std::array<Lane, kMaximumLanes> lanes_;
     std::uint32_t cur_         = 0;
+    // Resident resume (program/resident_lane.h): the endpoint checkpoint each lane's device state still
+    // equals since its request finished, and the pool pages holding its KV.
+    std::array<ResidentLane<CheckpointHandle>, kMaximumLanes> parked_;
     Lane& L() noexcept { return lanes_[cur_]; }
     const Lane& L() const noexcept { return lanes_[cur_]; }
     // The forward's state views (slot axis last), the drafter's tails, each pool page's use.
@@ -7728,6 +7773,9 @@ std::uint64_t Program::process_ngram_flag_rounds() noexcept {
 }
 std::uint64_t Program::process_ngram_flag_verifications() noexcept {
     return detail::g_ngram_flag_verifications.load(std::memory_order_relaxed);
+}
+std::uint64_t Program::process_resident_resumes() noexcept {
+    return detail::g_resident_resumes.load(std::memory_order_relaxed);
 }
 
 RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {

@@ -527,6 +527,12 @@ struct ProgramOptions {
     // load), so the Program does not reopen it; null: the Program opens context_nvme_path itself.
     std::shared_ptr<TierFile> context_nvme_file;
     std::uint64_t context_bounce_bytes = 128ULL << 20;
+    // Resident resume (FlashNextOptions::resident_resume, program/resident_lane.h): a finished
+    // request whose endpoint was captured leaves its lane's device state parked, and the next binding
+    // of that lane to that endpoint (the conversation's next turn) skips the Host-to-Device restore,
+    // since the copy would write the bytes already there. Only with one lane; any other binding, or one
+    // that takes the parked pages, forgets it. The same state, bit for bit. No memory.
+    bool resident_resume = true;
     // Each MoE block's shared expert on a side stream beside the routed experts (high priority in
     // eager calls; graph replays ignore it) (execution::ForwardOptions::shared_expert_stream).
     // Designed to give the same outputs, bit for bit; not yet checked on a GPU.
@@ -799,6 +805,9 @@ public:
     // has run as one graph waiting for their n-gram rows (a test's proof that the option's route ran).
     [[nodiscard]] static std::uint64_t process_ngram_flag_rounds() noexcept;
     [[nodiscard]] static std::uint64_t process_ngram_flag_verifications() noexcept;
+    // Resident resume: bindings every Program in this process resumed in place, without a restore
+    // (a test's proof that the route ran).
+    [[nodiscard]] static std::uint64_t process_resident_resumes() noexcept;
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);

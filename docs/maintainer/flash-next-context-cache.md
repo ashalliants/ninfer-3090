@@ -21,8 +21,43 @@ in pinned Host memory or in the NVMe tier's file (Storage tiers):
 | BF16 logits of position F - 1, when F is the end of a prefill call | ~0.5 MiB | the last call's logits |
 | Identity: tokens `[0, F)`, three-axis positions, media items, rolling digests; `mtp_cells`, `history[F]` | host vectors | the request |
 
-Nothing lives in VRAM: the expert cache keeps every frame it had. A restore copies Host (or disk,
-through Host) to the lane's own KV pool and state, so the source checkpoint is never written.
+No checkpoint lives in VRAM: the expert cache keeps every frame it had. A restore copies Host (or
+disk, through Host) to the lane's own KV pool and state, so the source checkpoint is never written.
+With one lane, the conversation's next turn usually skips that copy (Resident resume, below).
+
+## Resident resume
+
+At `finish` the endpoint E is captured from the lane, so right after it the lane's device state
+(its KV pages `[0, ceil(F/64))`, the state image's sections and the drafter's saved residual) is
+byte for byte E's contents. The next turn of an agent loop or chat resumes from E (its prompt is
+E's tokens plus the new ones), and restoring E would copy those same bytes back over the link:
+1,378 MiB at 112K tokens, about 434 ms over the V100 host's PCIe x4 link, every turn.
+
+So `finish` parks the lane (`program/resident_lane.h`): it records E's handle and the pool pages
+holding its KV. Nothing is reserved: the pages go back to the pool and the KV pool stays mapped
+between requests as it always did (it only resizes at the next binding's `take_pages`). At the next
+`start_binding`, after the pages are taken:
+
+- the binding resumes in place when its source is E (same slot and generation) on the same lane and
+  its block table's leading pages are the parked ones in order. `poll_context` then runs the
+  restore's bookkeeping (`state_tokens = F`, the drafter's position by MR6, the mirror, the source's
+  leases, retirements and consumption) and skips the copies; no transfer is reported;
+- anything else forgets the parked state: a binding of the lane to any other source or to the root,
+  and a binding of another lane that takes one of the parked pages. `fail_all_cleanup` forgets all.
+
+`inspect_source` quotes E with no Host-to-Device transfer while the lane holds it, so the Engine
+ranks it as a prefix held on the device (and `--admission-affinity` treats it as one). It applies
+only with one lane (`--max-concurrency 1`): with two, a round over one lane is not proven to leave
+the other lane's slot and pages alone, so two lanes always restore. A finish whose endpoint was
+skipped (no Host room) parks nothing. `--no-resident-resume` (`ProgramOptions::resident_resume`)
+always restores.
+
+The output is the restore path's bit for bit: the bytes the restore would write are already there,
+and every Lane field is set as the restore sets it. The DFlash2 drafter's rings, the logits buffer and
+anything else the image does not hold are not written by either path. Gates:
+`ninfer_qwen4_exp_resident_lane_test` (the bookkeeping, host only) and
+`ninfer_qwen4_exp_resident_resume_test` / `_mtp_test` (a five-turn conversation against
+`--no-resident-resume`, real artifact).
 
 ## Host tier
 
@@ -129,7 +164,7 @@ reference count:
 |---|---|
 | `plan_request` | capture groups exactly as Qwen3.5: InputReplay at the prompt's recovery frontier (or its end), LongAnchor and SharedPrefix at the frontend's opportunities; vision items are never split; `publish_continuation` when the cache is on and the prompt is reusable |
 | `inspect_source` | exact match (digests, then tokens, positions and media); remaining work from F, including the images it encodes again (any image with a token at or after F); one Host-to-Device transfer requirement of the restored bytes; carried private points and retirements as Qwen3.5 |
-| `start_binding` / `poll_context` | backs the request's extent, pins the source, restores pages and state, sets `state_tokens = F`, the mirror and the drafter's position (below); a consumed source is released after the restore |
+| `start_binding` / `poll_context` | backs the request's extent, pins the source, restores pages and state (skipped when the lane still holds the source: Resident resume), sets `state_tokens = F`, the mirror and the drafter's position (below); a consumed source is released after the restore |
 | prefill | a call stops at the next capture frontier; reaching a mid-prompt one returns `capture_ready`; the prompt-end group is offered at the Begin commit |
 | `prepare_capture` / `start_capture` / `skip_capture` | reserves slabs (the Engine's capture admission evicts for it), copies, publishes the checkpoint in the next `poll_context` |
 | `endpoint_need` / `finish` | the endpoint checkpoint E at `state_tokens` (Continuation role). Before `finish` the Engine reads its Host need (`endpoint_need`: pages past the mirror plus a state image, less the slabs the prompt-end capture set aside) and evicts for it under the continuation's capture admission; `finish` skips E only when that is refused. In an agent loop the prompt's recovery frontier is the loop's first assistant turn, so E is the only checkpoint past it: without room every turn prefills the whole loop again |

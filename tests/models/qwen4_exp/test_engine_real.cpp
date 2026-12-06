@@ -146,6 +146,14 @@
 //   (--host-mib 0 with it: every checkpoint on disk). --store DIR: restart survival through the
 //   context store (restart_check below).
 //
+// Resident resume mode (resident_matches_restore below, --no-resident-resume): an agent-style
+// conversation, each turn the previous prompt plus its output plus new tokens, on an Engine with
+// resident resume (the default) and on one restoring every turn from the Host tier. Every turn's
+// greedy ids and reused tokens must be identical; the first Engine must resume turns 2 and 3 in place
+// and restore turn 4 (an unrelated prompt ran on the lane between 3 and 4), the second none.
+//
+//   ninfer_qwen4_exp_engine_real_test --resident [--mtp K] [--host-mib N] [--generate N] [--max-context N]
+//
 // TOKENS is @FILE (ids separated by commas or whitespace) or a comma-separated id list.
 
 #include "core/side_stream_delay.h"
@@ -1634,6 +1642,118 @@ int cache_check(const std::string& artifact, const std::vector<std::string>& arg
     return ok ? 0 : 1;
 }
 
+// Resident resume against the restore path (see the mode's description at the top). P is 4,096
+// tokens; each later turn appends the previous turn's output and a new span (S: 600 doc tokens, T:
+// 200 code tokens, U: the rest of the doc fixture, 424 tokens); X is an unrelated 4,096-token prompt.
+//   1  P                         cold
+//   2  P + o1 + S                resumes from turn 1's endpoint: in place
+//   3  P + o1 + S + o2 + T       resumes from turn 2's endpoint: in place
+//   x  X                         another conversation on the lane (forgets the parked state)
+//   4  turn 3 + o3 + U           resumes from turn 3's endpoint: restored from the Host tier
+int resident_matches_restore(const std::string& artifact, const std::vector<std::string>& args,
+                             const std::vector<TokenId>& long_prompt, const std::vector<TokenId>& docs,
+                             const std::vector<TokenId>& code) {
+    std::uint32_t tokens = 32, mtp = 0, max_context = 16'384;
+    std::optional<std::uint64_t> host;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto value = [&] {
+            if (i + 1 >= args.size()) { throw std::invalid_argument(args[i] + " needs a value"); }
+            return std::stoull(args[++i]);
+        };
+        if (args[i] == "--mtp") {
+            mtp = static_cast<std::uint32_t>(value());
+        } else if (args[i] == "--host-mib") {
+            host = value() << 20U;
+        } else if (args[i] == "--generate") {
+            tokens = static_cast<std::uint32_t>(value());
+        } else if (args[i] == "--max-context") {
+            max_context = static_cast<std::uint32_t>(value());
+        } else {
+            throw std::invalid_argument("unknown --resident argument " + args[i]);
+        }
+    }
+    if (long_prompt.size() < 5'120 || docs.size() < 1'000 || code.size() < 200) {
+        throw std::invalid_argument("the resident check needs the fixtures' long prompt");
+    }
+    const std::vector<TokenId> P(long_prompt.begin(), long_prompt.begin() + 4'096);
+    std::vector<TokenId> X;
+    for (std::size_t i = 0; i < 4'096; ++i) { X.push_back(long_prompt[(i + 1'024) % long_prompt.size()]); }
+    const std::vector<TokenId> S(docs.begin(), docs.begin() + 600), U(docs.begin() + 600, docs.end());
+    const std::vector<TokenId> T(code.begin(), code.begin() + 200);
+
+    struct Conversation {
+        std::vector<Run> turns; // 1, 2, 3, x, 4
+        std::uint64_t resident = 0;
+    };
+    const auto converse = [&](bool resident) {
+        EngineOptions o                      = base_options(artifact, max_context);
+        o.flash_next.save_expert_state       = false;
+        o.flash_next.resident_resume         = resident;
+        o.context_cache.enabled              = true;
+        o.context_cache.host_capacity_bytes  = host;
+        if (mtp > 0) {
+            o.speculative.backend      = SpeculativeBackend::Mtp;
+            o.speculative.draft_tokens = mtp;
+        }
+        Conversation out;
+        const std::uint64_t before = models::qwen4_exp::Program::process_resident_resumes();
+        Engine engine(o);
+        const char* tag = resident ? "resident" : "restore";
+        std::vector<TokenId> prompt = P;
+        // Per step: its label, and the span its turn's output is followed by in the conversation's next
+        // turn (none for the unrelated prompt, which leaves the conversation alone, and the last turn).
+        const char* labels[]                = {"1", "2", "3", "x", "4"};
+        const std::vector<TokenId>* spans[] = {&S, &T, &U, nullptr, nullptr};
+        for (int step = 0; step < 5; ++step) {
+            const bool other = step == 3;
+            const auto& asked = other ? X : prompt;
+            Run r = generate_cached(engine, asked, tokens);
+            const std::string label = std::string(tag) + " turn " + labels[step];
+            print_run(label.c_str(), r, asked.size());
+            print_speculation(label.c_str(), r.speculative);
+            std::printf("%s: reused %u of %zu prompt tokens, first token %.3f s, prefill %.3f s\n", label.c_str(), r.reused,
+                        asked.size(), r.timings.first_token_seconds, r.timings.prefill_seconds);
+            if (spans[step] != nullptr) {
+                prompt.insert(prompt.end(), r.ids.begin(), r.ids.end());
+                prompt.insert(prompt.end(), spans[step]->begin(), spans[step]->end());
+            }
+            out.turns.push_back(std::move(r));
+        }
+        out.resident = models::qwen4_exp::Program::process_resident_resumes() - before;
+        return out;
+    };
+    const double ram_before = available_ram_gib();
+    const Conversation on = converse(true);
+    wait_for_ram(ram_before);
+    const Conversation off = converse(false);
+    bool ok = true;
+    const char* names[] = {"turn 1", "turn 2", "turn 3", "turn x", "turn 4"};
+    for (std::size_t i = 0; i < on.turns.size(); ++i) {
+        ok = same((std::string("resident_matches_restore ") + names[i]).c_str(), off.turns[i].ids, on.turns[i].ids) && ok;
+        if (on.turns[i].reused != off.turns[i].reused) {
+            std::printf("FAIL: %s reused %u prompt tokens resident, %u restored\n", names[i], on.turns[i].reused,
+                        off.turns[i].reused);
+            ok = false;
+        }
+    }
+    // Turns 2, 3 and 4 each resume from the previous turn's endpoint (its prompt and all but the last
+    // output token).
+    for (const std::size_t i : {std::size_t{1}, std::size_t{2}, std::size_t{4}}) {
+        if (off.turns[i].reused == 0) {
+            std::printf("FAIL: %s did not resume from the context cache\n", names[i]);
+            ok = false;
+        }
+    }
+    std::printf("resident resumes: %llu with the option on, %llu with it off\n",
+                static_cast<unsigned long long>(on.resident), static_cast<unsigned long long>(off.resident));
+    if (on.resident != 2 || off.resident != 0) {
+        std::printf("FAIL: expected exactly 2 resident resumes (turns 2 and 3) on and none off\n");
+        ok = false;
+    }
+    std::printf(ok ? "qwen4_exp resident resume checks passed\n" : "FAIL: qwen4_exp resident resume checks\n");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1690,10 +1810,11 @@ int main(int argc, char** argv) {
         }
         std::string tokens_arg = "@" + std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids";
         std::uint32_t generate_tokens = 48, max_context = 8192, prompt_tokens = 300;
-        bool kv_cycle_only = false, cache_mode = false;
+        bool kv_cycle_only = false, cache_mode = false, resident_mode = false;
         std::vector<std::string> cache_args;
-        if (!args.empty() && args.front() == "--cache") {
-            cache_mode = true;
+        if (!args.empty() && (args.front() == "--cache" || args.front() == "--resident")) {
+            cache_mode    = args.front() == "--cache";
+            resident_mode = !cache_mode;
             cache_args.assign(args.begin() + 1, args.end());
             args.clear();
         }
@@ -1722,12 +1843,16 @@ int main(int argc, char** argv) {
             const auto part = parse_tokens("@" + std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/" + name + ".ids");
             long_prompt.insert(long_prompt.end(), part.begin(), part.end());
         }
-        if (cache_mode) {
+        if (cache_mode || resident_mode) {
             const auto fixture = [&](const char* name, std::size_t count) {
                 auto ids = parse_tokens("@" + std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/" + name + ".ids");
                 ids.resize(std::min(ids.size(), count));
                 return ids;
             };
+            if (resident_mode) {
+                return resident_matches_restore(artifact, cache_args, long_prompt, fixture("ppl_tokens-doc", 1'024),
+                                                fixture("ppl_tokens-code", 200));
+            }
             return cache_check(artifact, cache_args, long_prompt, fixture("ppl_tokens-doc", 600),
                                fixture("ppl_tokens-code", 200));
         }
