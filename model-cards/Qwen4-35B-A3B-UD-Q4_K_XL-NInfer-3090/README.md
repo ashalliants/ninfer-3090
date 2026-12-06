@@ -121,8 +121,9 @@ labelling requests, each a shared 190-token instruction plus a unique 150-word i
 one-word label (greedy, thinking off). The flags were MTP2 (`--spec mtp --draft-tokens 2
 --mtp-joint-acceptance`), `--max-concurrency 8 --prefill-batch-tokens 4096 --prefill-chunk 4096
 --ngram-ram-mib auto`, int8 KV and a 32K context. With 8 requests in flight it ran at **7.79-8.21
-requests/s** over three runs, against 4.64-4.70 without batched prefill. With 1 in flight it ran at
-5.03. The same server prefills a 9.1K-token prompt in 3.09-3.10 s (about 2,930 tok/s).
+requests/s** over three runs, against 4.82-4.85 without batched prefill. With 1 in flight it ran at
+5.37-5.38. The same server prefills a 9.1K-token prompt in 3.06-3.07 s (about 2,960-2,970 tok/s).
+The 1-in-flight, unbatched and 9.1K figures were re-measured on 2026-12-06.
 [Conditions](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#qwen4-35b-a3b).
 
 ## Run it

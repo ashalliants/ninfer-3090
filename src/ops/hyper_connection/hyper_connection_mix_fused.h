@@ -37,6 +37,19 @@ void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weigh
                   const Weight& up, std::int32_t streams, std::int32_t rank, float eps, Tensor& x,
                   Tensor* inject, void* partials, cudaStream_t stream);
 
+// sm_70 with NINFER_SM70_TENSOR_CORES=1 (hyper_connection_mix_sm70.cu): the composed profile past the fused route's
+// columns on the FP16 tensor cores (stats, a per-stream down GEMM, the gates and an up GEMM with the collapse fused).
+// Serves 4 streams, hidden a multiple of 32 up to 6144, rank a multiple of 16 up to 256, BF16 contiguous 16-byte
+// aligned weights and more than kHcMixFusedMaxColumns columns.
+[[nodiscard]] bool hc_mix_sm70_supported(const Weight& down, const Weight& up, std::int32_t hidden,
+                                         std::int32_t streams, std::int32_t rank, std::int32_t columns) noexcept;
+[[nodiscard]] std::size_t hc_mix_sm70_workspace_bytes(std::int32_t down_rows, std::int32_t streams,
+                                                      std::int32_t rank, std::int32_t columns,
+                                                      std::int32_t hidden) noexcept;
+void hc_mix_sm70(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up,
+                 std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject, void* workspace,
+                 cudaStream_t stream);
+
 // The int8 form (--hc-int8; hyper_connection_mix_int8.cu): the same geometry with int8 copies
 // (rank a multiple of 32 up to 512) and 1..16 columns.
 [[nodiscard]] bool hc_mix_int8_fused_supported(const HcInt8Weights& down, const HcInt8Weights& up,

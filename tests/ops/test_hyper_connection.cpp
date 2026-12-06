@@ -112,6 +112,10 @@ struct Device {
 struct Reference {
     std::vector<double> x;      // [T][H]
     std::vector<double> inject; // [T][S]
+    // [T][H]: a stream's sigmoid(u) is not fixed by the routes' BF16 inputs. Rounding m (and z) to BF16 moves u
+    // by up to about 2^-6 sum_k |up_k m_k|; where that exceeds 1 and also |u|, u's sign, and so sigmoid(u), can go
+    // either way. Only rows far outside the model's scale (huge_up_rows) reach it.
+    std::vector<bool> undetermined;
 };
 
 Reference oracle(const std::vector<std::uint16_t>& r, const std::vector<float>& w,
@@ -120,6 +124,7 @@ Reference oracle(const std::vector<std::uint16_t>& r, const std::vector<float>& 
     Reference out;
     out.x.assign(static_cast<std::size_t>(T) * kH, 0.0);
     out.inject.assign(static_cast<std::size_t>(T) * kS, 0.0);
+    out.undetermined.assign(static_cast<std::size_t>(T) * kH, false);
     // Columns are independent; split them over host threads.
     const unsigned workers = std::max(1U, std::min<unsigned>(std::thread::hardware_concurrency(),
                                                              static_cast<unsigned>(T)));
@@ -154,15 +159,20 @@ Reference oracle(const std::vector<std::uint16_t>& r, const std::vector<float>& 
                 }
                 for (int d = 0; d < kH; ++d) {
                     double sum = 0;
+                    bool undetermined = false;
                     for (int s = 0; s < kS; ++s) {
                         const std::size_t row = static_cast<std::size_t>(s) * kH + d;
-                        double u              = 0;
+                        double u = 0, size = 0;
                         for (int k = 0; k < kRank; ++k) {
                             u += static_cast<double>(up[row * kRank + k]) * m[k];
+                            size += std::fabs(static_cast<double>(up[row * kRank + k]) * m[k]);
                         }
+                        const double moved = std::ldexp(size, -6);
+                        undetermined       = undetermined || (moved > 1.0 && std::fabs(u) < moved);
                         sum += rn[row] / (1.0 + std::exp(-u));
                     }
-                    out.x[static_cast<std::size_t>(c) * kH + d] = sum / kS;
+                    out.x[static_cast<std::size_t>(c) * kH + d]            = sum / kS;
+                    out.undetermined[static_cast<std::size_t>(c) * kH + d] = undetermined;
                 }
             }
         });
@@ -211,13 +221,26 @@ struct Problem {
     std::unique_ptr<Device> norm_device;
 };
 
-Problem make_problem(bool inject) {
+// huge_up_rows: every 97th W_up row times 2^100 (exact in BF16), as Qwen4-35B-A3B's checkpoint has rows near
+// 1e36, which overflow FP16 unless each row is scaled on its own.
+Problem make_problem(bool inject, bool huge_up_rows = false) {
     Problem p;
     p.down_rows = kRank + (inject ? kS : 0);
     p.down      = t::linear::make_bf16_weight(p.down_rows, kW, inject ? 511U : 513U);
     p.up        = t::linear::make_bf16_weight(kW, kRank, 519U);
     randomize_bf16(p.down, inject ? 611U : 613U);
     randomize_bf16(p.up, 617U);
+    if (huge_up_rows) {
+        for (int row = 0; row < kW; row += 97) {
+            for (int c = 0; c < kRank; ++c) {
+                const std::size_t i = static_cast<std::size_t>(row) * kRank + c;
+                std::uint16_t bits  = static_cast<std::uint16_t>(p.up.payload[2 * i] | (p.up.payload[2 * i + 1] << 8));
+                if ((bits & 0x7F80U) != 0) { bits = static_cast<std::uint16_t>(bits + (100U << 7)); }
+                p.up.payload[2 * i]     = static_cast<std::uint8_t>(bits & 0xFFU);
+                p.up.payload[2 * i + 1] = static_cast<std::uint8_t>(bits >> 8);
+            }
+        }
+    }
     p.down_values  = decode_bf16(p.down);
     p.up_values    = decode_bf16(p.up);
     p.down_payload = std::make_unique<Device>(p.down.payload.size());
@@ -374,15 +397,17 @@ void compare(const Result& got, const Reference& ref, bool fused, bool inject,
     // against their sizes, hence its absolute floor.
     const double abs = rms * (fused ? std::ldexp(1.0, -12) : std::ldexp(1.0, -6));
     double worst     = 0;
-    std::size_t bad  = 0;
+    std::size_t bad  = 0, skipped = 0;
     for (std::size_t i = 0; i < ref.x.size(); ++i) {
         const double v = static_cast<double>(t::bf16_to_f32(got.x[i]));
         const double e = std::fabs(v - ref.x[i]);
         if (!std::isfinite(v)) { ++bad; continue; }
+        if (ref.undetermined[i]) { ++skipped; continue; } // finite is all that is fixed
         worst = std::max(worst, e / (rel * std::fabs(ref.x[i]) + abs));
         bad += e > rel * std::fabs(ref.x[i]) + abs ? 1U : 0U;
     }
-    std::printf("%s: x worst %.3f of the bound\n", label.c_str(), worst);
+    std::printf("%s: x worst %.3f of the bound%s\n", label.c_str(), worst,
+                skipped > 0 ? (" (" + std::to_string(skipped) + " undetermined, finite)").c_str() : "");
     check(bad == 0, label + ": x within its bound (" + std::to_string(bad) + " outside, worst " +
                         std::to_string(worst) + " of the bound)");
     if (inject) {
@@ -933,6 +958,20 @@ int main() {
             check(captured17.x == eager17.x && captured17.inject == eager17.inject,
                   tag + ": a graph-captured composed call equals the eager call");
         }
+        }
+        // W_up rows far outside FP16's range (Qwen4-35B-A3B's checkpoint), on the composed and sm_70 routes.
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}}) {
+            set_geometry(hidden, rank);
+            Problem p = make_problem(true, true);
+            const std::size_t capacity = ninfer::ops::hyper_connection_mix_workspace_capacity_bytes(
+                p.down_w, p.up_w, ninfer::ops::LinearPolicy::A16Only, kS, kRank, 64);
+            ninfer::WorkspaceArena ws(capacity);
+            for (const int T : {16, 64}) {
+                const auto r     = residual(T, 3000U + static_cast<std::uint32_t>(T));
+                const Result got = run(p, r, T, true, ws, stream);
+                compare(got, oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, T), T <= 16, true,
+                        "huge W_up rows H=" + std::to_string(kH) + " T=" + std::to_string(T));
+            }
         }
         set_geometry(2560, 320); // the int8 and fused-read cases below are Flash-Next's
         // Shapes that disagree are refused.
