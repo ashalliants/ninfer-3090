@@ -27,6 +27,8 @@ tags:
 
 > **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and builds this artifact is made and tested with. Releases, issues and updates live there, and a star helps others find it.
 
+![Qwen4-35B-A3B on one Tesla V100 32 GB: decode per prompt with DFlash2 + MTP and MTP2, prefill, and batch labelling against Qwen3.6-35B-A3B](assets/v100-qwen4-35b-a3b.svg)
+
 This model card is the version-controlled source for
 [WarlaxZ/Qwen4-35B-A3B-NInfer-V100](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100).
 

@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1336" width="960" height="1336" role="img" aria-label="Qwen4-35B-A3B on one Tesla V100: decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.">
+  <title>Qwen4-35B-A3B on one Tesla V100 32 GB</title>
+  <desc>Qwen4-35B-A3B on one Tesla V100: decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.</desc>
+
+  <style>
+    .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
+    .t1 { fill: #0b0b0b; } .t2 { fill: #52514e; } .t3 { fill: #6f6e69; }
+    .grid { stroke: #e6e5df; } .base { stroke: #c3c2b7; } .ref { stroke: #52514e; stroke-dasharray: 4 3; }
+    .ours { fill: #2a78d6; } .alt { fill: #1baf7a; } .same { fill: #eb6834; } .prev { fill: #b5b3aa; }
+    .rep { fill: url(#hatch-v100-qwen4-35b-a3b); } .hatchbg { fill: #e4e2da; } .hatchln { stroke: #8f8d86; }
+    .win { fill: #1d5fb0; } .loss { fill: #b8471d; }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    @media (prefers-color-scheme: dark) {
+      .surface { fill: #1a1a19; stroke: rgba(255,255,255,0.12); }
+      .t1 { fill: #f4f3ef; } .t2 { fill: #c3c2b7; } .t3 { fill: #a3a29b; }
+      .grid { stroke: #2e2e2b; } .base { stroke: #4a4a46; } .ref { stroke: #c3c2b7; }
+      .ours { fill: #3987e5; } .alt { fill: #199e70; } .same { fill: #d95926; } .prev { fill: #6f6e69; }
+      .hatchbg { fill: #3a3935; } .hatchln { stroke: #8f8d86; }
+      .win { fill: #79b0f0; } .loss { fill: #f08a5d; }
+    }
+  </style>
+  <defs><pattern id="hatch-v100-qwen4-35b-a3b" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="hatchbg"/><line x1="0" y1="0" x2="0" y2="6" class="hatchln" stroke-width="2"/></pattern></defs>
+  <rect x="1" y="1" width="958" height="1334" rx="14" class="surface" stroke-width="1"/>
+  <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">Qwen4-35B-A3B on one Tesla V100 32 GB</text>
+  <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">ashalliants/ninfer-3090 through ninfer-serve, 200 W, no thermal throttling. No other engine has been measured with</text>
+  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">this model on this card yet, so each bar is set against our own earlier build or another mode.</text>
+  <text x="32.0" y="132.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Decode, one request (tok/s)</text>
+  <text x="32.0" y="152.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Q8_0 artifact at a 1,048,576-token envelope with --cpu-verify-misses, warm cache, temperature 0.6 (seed 7), 512 tokens. The best of A</text>
+  <text x="32.0" y="167.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">B B A runs. Greedy maths with DFlash2 + MTP: 253.6 tok/s.</text>
+  <path class="ours" d="M32.0,188.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, DFlash2 + MTP (launcher default)</title></path>
+  <text x="52.0" y="198.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, DFlash2 + MTP (launcher default)</text>
+  <path class="alt" d="M345.5,188.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, MTP2 alone</title></path>
+  <text x="365.5" y="198.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, MTP2 alone</text>
+  <path class="prev" d="M499.5,188.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>First serving build (MTP3, 2026-12-04)</title></path>
+  <text x="519.5" y="198.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">First serving build (MTP3, 2026-12-04)</text>
+  <line x1="152.0" y1="214.0" x2="152.0" y2="489.0" class="base" stroke-width="1"/>
+  <text x="152.0" y="503.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">0</text>
+  <line x1="316.0" y1="214.0" x2="316.0" y2="489.0" class="grid" stroke-width="1"/>
+  <text x="316.0" y="503.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">50</text>
+  <line x1="480.0" y1="214.0" x2="480.0" y2="489.0" class="grid" stroke-width="1"/>
+  <text x="480.0" y="503.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">100</text>
+  <line x1="644.0" y1="214.0" x2="644.0" y2="489.0" class="grid" stroke-width="1"/>
+  <text x="644.0" y="503.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">150</text>
+  <line x1="808.0" y1="214.0" x2="808.0" y2="489.0" class="grid" stroke-width="1"/>
+  <text x="808.0" y="503.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">200</text>
+  <text x="142.0" y="244.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">story</text>
+  <path class="ours" d="M152.0,218.0 h341.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-341.1 z"><title>Ours, DFlash2 + MTP (launcher default): story 105.2 tok/s</title></path>
+  <text x="502.1" y="228.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">105.2</text>
+  <path class="alt" d="M152.0,233.0 h356.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-356.8 z"><title>Ours, MTP2 alone: story 110 tok/s</title></path>
+  <text x="517.8" y="243.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">110</text>
+  <path class="prev" d="M152.0,248.0 h271.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-271.5 z"><title>First serving build (MTP3, 2026-12-04): story 84.0 tok/s</title></path>
+  <text x="432.5" y="258.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">84.0</text>
+  <text x="142.0" y="300.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">code</text>
+  <path class="ours" d="M152.0,274.0 h531.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-531.3 z"><title>Ours, DFlash2 + MTP (launcher default): code 163.2 tok/s</title></path>
+  <text x="692.3" y="284.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">163.2</text>
+  <path class="alt" d="M152.0,289.0 h454.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-454.2 z"><title>Ours, MTP2 alone: code 139.7 tok/s</title></path>
+  <text x="615.2" y="299.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">139.7</text>
+  <path class="prev" d="M152.0,304.0 h317.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-317.4 z"><title>First serving build (MTP3, 2026-12-04): code 98.0 tok/s</title></path>
+  <text x="478.4" y="314.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">98.0</text>
+  <text x="142.0" y="356.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Chinese</text>
+  <path class="ours" d="M152.0,330.0 h310.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-310.2 z"><title>Ours, DFlash2 + MTP (launcher default): Chinese 95.8 tok/s</title></path>
+  <text x="471.2" y="340.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">95.8</text>
+  <path class="alt" d="M152.0,345.0 h336.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-336.8 z"><title>Ours, MTP2 alone: Chinese 103.9 tok/s</title></path>
+  <text x="497.8" y="355.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">103.9</text>
+  <path class="prev" d="M152.0,360.0 h255.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-255.1 z"><title>First serving build (MTP3, 2026-12-04): Chinese 79.0 tok/s</title></path>
+  <text x="416.1" y="370.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">79.0</text>
+  <text x="142.0" y="412.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">French</text>
+  <path class="ours" d="M152.0,386.0 h351.9 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-351.9 z"><title>Ours, DFlash2 + MTP (launcher default): French 108.5 tok/s</title></path>
+  <text x="512.9" y="396.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">108.5</text>
+  <path class="alt" d="M152.0,401.0 h363.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-363.4 z"><title>Ours, MTP2 alone: French 112 tok/s</title></path>
+  <text x="524.4" y="411.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">112</text>
+  <path class="prev" d="M152.0,416.0 h278.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-278.1 z"><title>First serving build (MTP3, 2026-12-04): French 86.0 tok/s</title></path>
+  <text x="439.1" y="426.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">86.0</text>
+  <text x="142.0" y="468.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">thinking</text>
+  <path class="ours" d="M152.0,442.0 h531.0 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-531.0 z"><title>Ours, DFlash2 + MTP (launcher default): thinking 163.1 tok/s</title></path>
+  <text x="692.0" y="452.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">163.1</text>
+  <path class="alt" d="M152.0,457.0 h434.9 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-434.9 z"><title>Ours, MTP2 alone: thinking 133.8 tok/s</title></path>
+  <text x="595.9" y="467.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">133.8</text>
+  <path class="prev" d="M152.0,472.0 h333.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-333.8 z"><title>First serving build (MTP3, 2026-12-04): thinking 103 tok/s</title></path>
+  <text x="494.8" y="482.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">103</text>
+  <text x="808.0" y="519.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
+  <text x="32.0" y="541.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Prefill (tok/s)</text>
+  <text x="32.0" y="561.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">A fresh prompt each time. The Q8_0 build streams about 20% of its experts from host RAM over a PCIe Gen3 x4 link; the 4-bit UD-Q4_K_XL</text>
+  <text x="32.0" y="576.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">build fits them all in VRAM.</text>
+  <text x="32.0" y="615.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">UD-Q4_K_XL, 9.1K-token prompt</text>
+  <text x="279.2" y="615.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">--prefill-chunk 4096, 3.06-3.07 s</text>
+  <path class="ours" d="M32.0,621.0 h594.5 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-594.5 z"><title>UD-Q4_K_XL, 9.1K-token prompt --prefill-chunk 4096, 3.06-3.07 s: 2,970</title></path>
+  <text x="636.5" y="632.5" class="t1" font-size="12" font-weight="600" text-anchor="start">2,970</text>
+  <text x="32.0" y="659.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">UD-Q4_K_XL, before #728</text>
+  <text x="206.8" y="659.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">WMMA expert kernels, 512-token GEMM slices (3.87-3.92 s)</text>
+  <path class="prev" d="M32.0,665.0 h465.5 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-465.5 z"><title>UD-Q4_K_XL, before #728 WMMA expert kernels, 512-token GEMM slices (3.87-3.92 s): 2,330</title></path>
+  <text x="507.5" y="676.5" class="t2" font-size="12" font-weight="400" text-anchor="start">2,330</text>
+  <text x="32.0" y="703.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Q8_0, 285K-token prompt</text>
+  <text x="229.8" y="703.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">tensor-core expert kernels (1,269-1,342)</text>
+  <path class="ours" d="M32.0,709.0 h266.4 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-266.4 z"><title>Q8_0, 285K-token prompt tensor-core expert kernels (1,269-1,342): 1,342</title></path>
+  <text x="308.4" y="720.5" class="t1" font-size="12" font-weight="600" text-anchor="start">1,342</text>
+  <text x="32.0" y="747.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Q8_0, 285K, before them</text>
+  <text x="206.8" y="747.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">dp4a expert kernels (1,151-1,183)</text>
+  <path class="prev" d="M32.0,753.0 h234.4 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-234.4 z"><title>Q8_0, 285K, before them dp4a expert kernels (1,151-1,183): 1,183</title></path>
+  <text x="276.4" y="764.5" class="t2" font-size="12" font-weight="400" text-anchor="start">1,183</text>
+  <text x="32.0" y="791.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Q8_0, 9.1K-token prompt</text>
+  <text x="229.8" y="791.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">tensor-core expert kernels (933-965)</text>
+  <path class="ours" d="M32.0,797.0 h190.4 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-190.4 z"><title>Q8_0, 9.1K-token prompt tensor-core expert kernels (933-965): 965</title></path>
+  <text x="232.4" y="808.5" class="t1" font-size="12" font-weight="600" text-anchor="start">965</text>
+  <text x="32.0" y="835.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Q8_0, 9.1K, before them</text>
+  <text x="206.8" y="835.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">dp4a expert kernels (883-903)</text>
+  <path class="prev" d="M32.0,841.0 h178.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-178.0 z"><title>Q8_0, 9.1K, before them dp4a expert kernels (883-903): 903</title></path>
+  <text x="220.0" y="852.5" class="t2" font-size="12" font-weight="400" text-anchor="start">903</text>
+  <text x="32.0" y="885.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Batch labelling (requests/s)</text>
+  <text x="32.0" y="905.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_XL, 160 short labelling requests (a shared 190-token instruction, a 150-word item, a one-word label), greedy, thinking off,</text>
+  <text x="32.0" y="920.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">MTP2. Qwen3.6-35B-A3B ran the same job on the same card.</text>
+  <text x="32.0" y="959.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, 8 in flight, batched prefill</text>
+  <text x="320.5" y="959.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">--prefill-batch-tokens 4096, n-gram table in RAM (7.79-8.21)</text>
+  <path class="ours" d="M32.0,965.0 h657.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-657.7 z"><title>Ours, 8 in flight, batched prefill --prefill-batch-tokens 4096, n-gram table in RAM (7.79-8.21): 8.21</title></path>
+  <text x="699.7" y="976.5" class="t1" font-size="12" font-weight="600" text-anchor="start">8.21</text>
+  <text x="32.0" y="1003.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Qwen3.6-35B-A3B, 8 in flight</text>
+  <text x="243.0" y="1003.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">our engine, same job, same card</text>
+  <path class="prev" d="M32.0,1009.0 h533.6 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-533.6 z"><title>Qwen3.6-35B-A3B, 8 in flight our engine, same job, same card: 6.67</title></path>
+  <text x="575.6" y="1020.5" class="t2" font-size="12" font-weight="400" text-anchor="start">6.67</text>
+  <text x="32.0" y="1047.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, 1 in flight</text>
+  <text x="180.2" y="1047.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">5.37-5.38; 5.02-5.04 before the sm_70 hyper-connection kernels (#729)</text>
+  <path class="alt" d="M32.0,1053.0 h429.6 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-429.6 z"><title>Ours, 1 in flight 5.37-5.38; 5.02-5.04 before the sm_70 hyper-connection kernels (#729): 5.38</title></path>
+  <text x="471.6" y="1064.5" class="t1" font-size="12" font-weight="600" text-anchor="start">5.38</text>
+  <text x="32.0" y="1091.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Qwen3.6-35B-A3B, 1 in flight</text>
+  <text x="243.0" y="1091.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">our engine, same job, same card</text>
+  <path class="prev" d="M32.0,1097.0 h467.5 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-467.5 z"><title>Qwen3.6-35B-A3B, 1 in flight our engine, same job, same card: 5.85</title></path>
+  <text x="509.5" y="1108.5" class="t2" font-size="12" font-weight="400" text-anchor="start">5.85</text>
+  <text x="32.0" y="1135.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, 8 in flight, no batching</text>
+  <text x="287.5" y="1135.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">4.82-4.85</text>
+  <path class="alt" d="M32.0,1141.0 h386.9 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-386.9 z"><title>Ours, 8 in flight, no batching 4.82-4.85: 4.85</title></path>
+  <text x="428.9" y="1152.5" class="t1" font-size="12" font-weight="600" text-anchor="start">4.85</text>
+  <line x1="32" y1="1175.0" x2="928" y2="1175.0" class="grid" stroke-width="1"/>
+  <text x="32.0" y="1193.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">DFlash2 + MTP leads on code and thinking (+17% and +22% over MTP2) and gives up 4-8% on prose; the launcher drafts with it when the</text>
+  <text x="32.0" y="1208.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">drafter is downloaded. The context runs to 1,048,576 tokens (needle found at 251K and 840K); 840K prefilled at 842 tok/s on an earlier</text>
+  <text x="32.0" y="1223.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">build, not re-measured.</text>
+  <text x="32.0" y="1241.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">With one request in flight Qwen4-35B-A3B labels slower than Qwen3.6-35B-A3B (5.38 against 5.85 requests/s); with 8 in flight and</text>
+  <text x="32.0" y="1256.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">batched prefill it is faster (8.21 against 6.67).</text>
+  <text x="32.0" y="1277.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One Tesla V100-PCIE-32GB on a PCIe Gen3 x4 eGPU link, 59 GiB host RAM · 200 W limit · 2026-12-04 to 2026-12-06 · ours: decode</text>
+  <text x="32.0" y="1292.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">2026-12-05 (#726, DFlash2 beside MTP), prefill #727/#728, batch labelling #727-#729 (2026-12-06) · no other engine measured with this</text>
+  <text x="32.0" y="1307.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">model on this card; grey bars are our own earlier builds or Qwen3.6-35B-A3B on our engine</text>
+</svg>

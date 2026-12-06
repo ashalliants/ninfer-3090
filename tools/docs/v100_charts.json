@@ -128,6 +128,45 @@
       ]
     },
     {
+      "file": "v100-qwen4-35b-a3b.svg",
+      "title": "Qwen4-35B-A3B on one Tesla V100 32 GB",
+      "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, 200 W, no thermal throttling. No other engine has been measured with this model on this card yet, so each bar is set against our own earlier build or another mode.",
+      "desc": "Qwen4-35B-A3B on one Tesla V100: decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.",
+      "date": "2026-12-04 to 2026-12-06",
+      "footnote": "no other engine measured with this model on this card; grey bars are our own earlier builds or Qwen3.6-35B-A3B on our engine",
+      "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), prefill #727/#728, batch labelling #727-#729 (2026-12-06)",
+      "panels": [
+        {"type": "grouped", "title": "Decode, one request (tok/s)", "note": "Q8_0 artifact at a 1,048,576-token envelope with --cpu-verify-misses, warm cache, temperature 0.6 (seed 7), 512 tokens. The best of A B B A runs. Greedy maths with DFlash2 + MTP: 253.6 tok/s.",
+         "groups": ["story", "code", "Chinese", "French", "thinking"],
+         "series": [
+           {"name": "Ours, DFlash2 + MTP (launcher default)", "kind": "ours", "values": [105.2, 163.2, 95.8, 108.5, 163.1]},
+           {"name": "Ours, MTP2 alone", "kind": "alt", "values": [110.0, 139.7, 103.9, 112.0, 133.8]},
+           {"name": "First serving build (MTP3, 2026-12-04)", "kind": "prev", "values": [84, 98, 79, 86, 103]}
+         ]},
+        {"type": "rows", "title": "Prefill (tok/s)", "note": "A fresh prompt each time. The Q8_0 build streams about 20% of its experts from host RAM over a PCIe Gen3 x4 link; the 4-bit UD-Q4_K_XL build fits them all in VRAM.",
+         "rows": [
+           {"label": "UD-Q4_K_XL, 9.1K-token prompt", "detail": "--prefill-chunk 4096, 3.06-3.07 s", "value": 2970, "kind": "ours"},
+           {"label": "UD-Q4_K_XL, before #728", "detail": "WMMA expert kernels, 512-token GEMM slices (3.87-3.92 s)", "value": 2330, "kind": "prev"},
+           {"label": "Q8_0, 285K-token prompt", "detail": "tensor-core expert kernels (1,269-1,342)", "value": 1342, "kind": "ours"},
+           {"label": "Q8_0, 285K, before them", "detail": "dp4a expert kernels (1,151-1,183)", "value": 1183, "kind": "prev"},
+           {"label": "Q8_0, 9.1K-token prompt", "detail": "tensor-core expert kernels (933-965)", "value": 965, "kind": "ours"},
+           {"label": "Q8_0, 9.1K, before them", "detail": "dp4a expert kernels (883-903)", "value": 903, "kind": "prev"}
+         ]},
+        {"type": "rows", "title": "Batch labelling (requests/s)", "decimals": 2, "note": "UD-Q4_K_XL, 160 short labelling requests (a shared 190-token instruction, a 150-word item, a one-word label), greedy, thinking off, MTP2. Qwen3.6-35B-A3B ran the same job on the same card.",
+         "rows": [
+           {"label": "Ours, 8 in flight, batched prefill", "detail": "--prefill-batch-tokens 4096, n-gram table in RAM (7.79-8.21)", "value": 8.21, "kind": "ours"},
+           {"label": "Qwen3.6-35B-A3B, 8 in flight", "detail": "our engine, same job, same card", "value": 6.67, "kind": "prev"},
+           {"label": "Ours, 1 in flight", "detail": "5.37-5.38; 5.02-5.04 before the sm_70 hyper-connection kernels (#729)", "value": 5.38, "kind": "alt"},
+           {"label": "Qwen3.6-35B-A3B, 1 in flight", "detail": "our engine, same job, same card", "value": 5.85, "kind": "prev"},
+           {"label": "Ours, 8 in flight, no batching", "detail": "4.82-4.85", "value": 4.85, "kind": "alt"}
+         ]}
+      ],
+      "notes": [
+        "DFlash2 + MTP leads on code and thinking (+17% and +22% over MTP2) and gives up 4-8% on prose; the launcher drafts with it when the drafter is downloaded. The context runs to 1,048,576 tokens (needle found at 251K and 840K); 840K prefilled at 842 tok/s on an earlier build, not re-measured.",
+        "With one request in flight Qwen4-35B-A3B labels slower than Qwen3.6-35B-A3B (5.38 against 5.85 requests/s); with 8 in flight and batched prefill it is faster (8.21 against 6.67)."
+      ]
+    },
+    {
       "file": "v100-inkling2-mini.svg",
       "title": "Inkling-2-Mini on one Tesla V100 32 GB",
       "subtitle": "ashalliants/ninfer-3090 measured on this card, against every other single-V100 32 GB figure we found. Those are third-party reported (hatched): other machines, quants and prompts, not re-run by us.",
