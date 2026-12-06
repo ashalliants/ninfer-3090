@@ -252,6 +252,27 @@ struct ContractAccess {
 
 namespace {
 
+// An NVTX range named by a literal, in the ninfer domain, for the TTFT path's host-side steps that
+// have no nvtx::Name of their own (restore, capture, the n-gram row read, a prefill call's host
+// work). Free when no profiler is attached.
+class HostRange {
+public:
+    explicit HostRange(const char* name) noexcept {
+        nvtxEventAttributes_t attributes{};
+        attributes.version            = NVTX_VERSION;
+        attributes.size               = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+        attributes.category           = static_cast<std::uint32_t>(nvtx::Category::Runtime);
+        attributes.colorType          = NVTX_COLOR_ARGB;
+        attributes.color              = nvtx::color(nvtx::Category::Control);
+        attributes.messageType        = NVTX_MESSAGE_TYPE_ASCII;
+        attributes.message.ascii      = name;
+        nvtxDomainRangePushEx(nvtx::domain(), &attributes);
+    }
+    ~HostRange() { nvtxDomainRangePop(nvtx::domain()); }
+    HostRange(const HostRange&)            = delete;
+    HostRange& operator=(const HostRange&) = delete;
+};
+
 inline std::uint64_t elapsed_ns(Clock::time_point start) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
 }
@@ -1968,6 +1989,7 @@ public:
 
     // ---------------------------------------------------------------- admission
     RequestBasePlan plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {
+        const HostRange range("qwen4.plan_request");
         auto data = qwen3_5::PreparedPromptAccess::take(std::move(prompt));
         if (data.token_ids.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
         if (data.token_ids.size() > options_.max_context) {
@@ -3242,6 +3264,7 @@ public:
     // Captures the offered group at the lane's frontier into its reserved slabs (or free ones) and
     // opens the context transaction that publishes it (poll_context).
     bool start_capture(SequenceHandle sequence) {
+        const HostRange range("qwen4.capture");
         if (tx_ != Tx::None || pending_ != 0 || !cache_) { return false; }
         require_sequence(sequence);
         if (!L().capture_pending || L().next_capture >= L().captures.size()) { return false; }
@@ -3664,6 +3687,7 @@ private:
     // committed token, its identity the prompt plus the committed output. Best effort: skipped when
     // the Host tier has no room beyond what the prompt's capture set aside, or on any failure.
     std::optional<CheckpointHandle> capture_endpoint() noexcept {
+        const HostRange range("qwen4.capture_endpoint");
         if (!cache_ || !L().base || !L().base->reuse || L().state_tokens == 0 ||
             L().state_tokens <= L().captured || L().state_tokens < L().prompt_tokens) {
             return std::nullopt;
@@ -3721,6 +3745,7 @@ private:
     // the tier cannot read the bytes (an NVMe tier's I/O failure) the lane starts from the root
     // instead (L().reused = 0): the request prefills its whole prompt.
     void restore(ContextProgress& out) {
+        const HostRange range("qwen4.restore");
         const auto start             = Clock::now();
         const HostCheckpoint& source = cache_->at(*L().source);
         const std::uint32_t frontier = source.frontier;
@@ -4168,6 +4193,7 @@ private:
         }
     }
     void upload_rows(std::int32_t begin, std::int32_t width) {
+        const HostRange range("qwen4.ngram_rows");
         const std::size_t rows = read_rows(begin, width);
         upload_pinned(static_cast<std::byte*>(io_device_.p) + plan_.io.ngram,
                       static_cast<std::byte*>(io_host_.data()) + plan_.io.ngram, rows, device_.stream);
@@ -4742,6 +4768,7 @@ private:
     // A wide call allocates from the lent workspace and streams its non-resident experts. With MTP
     // the call also writes the drafter's cells of its positions.
     void run_call(std::int32_t begin, std::int32_t width, bool wide) {
+        const HostRange range(wide ? "qwen4.prefill_call.wide" : "qwen4.prefill_call.static");
         stage_inputs(begin, width);
         cache_before_round(device_.stream);
         auto b = batch(width);
