@@ -1740,8 +1740,11 @@ void Forward::layer_rows_verify(std::uint32_t layer, const ForwardRowsVerifyBatc
         // [C, T], since ple_gate/ple_conv_inject process every row's columns in one dense call. The
         // live PLE history is read but left unchanged (an empty destination), as the single-row
         // verify path does; source_slots is correctly one entry per row (ple_conv_inject takes
-        // I32[sequences], not one per column).
-        Tensor flat = batch.verify->ple_inputs.view({batch.verify->ple_inputs.ne[0], T});
+        // I32[sequences], not one per column). The records hold every lane ([C, W, lanes]); a round of
+        // B < lanes rows uses the first B, so only those are flattened.
+        const Tensor& records = batch.verify->ple_inputs;
+        const auto rows       = static_cast<std::int32_t>(batch.slots.size());
+        Tensor flat           = records.slice(2, 0, rows).view({records.ne[0], T});
         ple_inject(*block.ple, residual_, batch.ngram_rows, /*columnwise=*/true, &flat, rows_->state.ple_conv,
                   batch.slot_ids, Tensor{});
     }
