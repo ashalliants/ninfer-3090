@@ -28,6 +28,15 @@ It averages about 5.3 bits per routed weight and the whole model is 25 GB, so it
 most of its experts resident and runs with 32 GB of RAM. It is not a Transformers checkpoint,
 Safetensors distribution or GGUF file, and it needs this fork's executables.
 
+![Qwen4-35B-A3B on one RTX 3090: ashalliants/ninfer-3090 against other engines' reported figures](assets/rtx3090-qwen4-35b-a3b.svg)
+
+**Against what others report for this model on one RTX 3090:** 223.6 tok/s on average with DFlash2 beside
+MTP (206.2 with MTP alone), which is above every llama.cpp figure (1.4-2.0x) and above FreeToken's 198, and
+**below** Strata's 259 and inference.rs's 265 on code with DFlash2 (about 0.8x), both on the smaller
+UD-IQ4_XS quant. Their figures are their own, from other machines and prompts, not re-run here; every
+source and condition is in the
+[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
+
 ## What the conversion does
 
 Every value is stored as the source holds it, with the two exceptions below.

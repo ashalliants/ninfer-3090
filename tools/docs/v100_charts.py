@@ -293,7 +293,7 @@ def chart(spec, meta):
     y += 18
     for n in spec.get("notes", []):
         y = svg.wrap(PAD, y, n, W - 2 * PAD, "t2", 11.5) + 3
-    foot = (f'{meta["gpu"]} · {meta["power"]} · {spec.get("date", meta["date"])} · ours: {spec["build"]} · '
+    foot = (f'{spec.get("gpu", meta["gpu"])} · {spec.get("power", meta["power"])} · {spec.get("date", meta["date"])} · ours: {spec["build"]} · '
             + spec.get("footnote", "competitors measured on this box unless marked “reported”"))
     y = svg.wrap(PAD, y + 3, foot, W - 2 * PAD, "t3", 11.5)
     return svg.render(y + 14, spec["title"], spec.get("desc", spec["title"]))

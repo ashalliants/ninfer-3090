@@ -69,6 +69,129 @@
         "Where we lose: at 98K tokens of context open-jet reports 95.9 tok/s against our 94.0 (0.98x). syv-ai's batch mode reports about 1,035 tok/s at 64 requests; NInfer is built for one to eight.",
         "Quants differ: ours is this fork's Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet Unsloth's Q4_K_M. Conditions and sources for every figure: docs/performance.md, \"Qwen3.8-27B against the best published RTX 3090 figures\"."
       ]
+    },
+    {
+      "file": "rtx3090-qwen4-35b-a3b.svg",
+      "title": "Qwen4-35B-A3B on one RTX 3090: against other engines",
+      "subtitle": "ashalliants/ninfer-3090 through ninfer-serve with Unsloth's UD-Q4_K_XL. Every other bar is a third-party report (hatched): another machine, another quant (mostly the smaller UD-IQ4_XS), another prompt and an unstated power limit, none re-run by us. Read the order, not the ratios.",
+      "desc": "Qwen4-35B-A3B decode on one RTX 3090. Ours: 223.6 tok/s with DFlash2 + MTP and 206.2 with MTP2 (five-prompt means, UD-Q4_K_XL, 315 W). Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on the same quant. Ours is faster than every llama.cpp figure and slower than the two DFlash2 reports on code.",
+      "date": "2026-12-06",
+      "gpu": "One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8",
+      "power": "315 W limit, throttle sampled through the run (power cap only)",
+      "footnote": "other engines' figures are third-party reported (hatched), not run here; sources in docs/performance.md",
+      "build": "v0.24.0 (MTP2: #724/#725, 2026-12-05; DFlash2 + MTP A/B, 2026-12-06)",
+      "panels": [
+        {
+          "type": "rows",
+          "title": "Decode, one request, against other engines (tok/s)",
+          "note": "Ours are the mean of five prompts (code, story, a word problem, Chinese, French); each reported figure is one number, usually on code. Ours on code: 220.3 with MTP2, 202.7 with DFlash2 + MTP.",
+          "rows": [
+            {
+              "label": "Ours, DFlash2 + MTP",
+              "detail": "UD-Q4_K_XL, greedy, 600 tokens, 32K context",
+              "value": 223.6,
+              "kind": "ours"
+            },
+            {
+              "label": "Ours, MTP2",
+              "detail": "same prompts and sitting (210.8 on the model card's earlier prompts)",
+              "value": 206.2,
+              "kind": "alt"
+            },
+            {
+              "label": "inference.rs, DFlash2",
+              "detail": "UD-IQ4_XS, 3 drafts, code, 128K context",
+              "value": 265,
+              "kind": "reported"
+            },
+            {
+              "label": "Strata, DFlash2",
+              "detail": "UD-IQ4_XS, int8 KV, 41K context (203 at 249K), Windows",
+              "value": 259,
+              "kind": "reported"
+            },
+            {
+              "label": "FreeToken, MTP",
+              "detail": "UD-IQ4_XS, external Q8_0 MTP head, short code prompt",
+              "value": 198.0,
+              "kind": "reported"
+            },
+            {
+              "label": "Strata",
+              "detail": "UD-Q4_K_M, greedy; context and drafts not stated",
+              "value": 170.6,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp, patched MoE kernel, MTP K=2",
+              "detail": "UD-IQ4_XS, 4K context (stock K=1: 147.1)",
+              "value": 158.6,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp b12973, native MTP",
+              "detail": "UD-IQ4_XS, 57K context (109.6 without)",
+              "value": 147.6,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp b12969, stock",
+              "detail": "Q4_K_M, 64K context, benchmark run; drafts not stated",
+              "value": 113.5,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp b12973, MTP 2, tuned",
+              "detail": "UD-Q4_K_XL (our quant), 256K context, 14 GB expert cache",
+              "value": 109.7,
+              "kind": "reported"
+            }
+          ]
+        },
+        {
+          "type": "grouped",
+          "title": "Ours: DFlash2 beside MTP against MTP2, per prompt (tok/s)",
+          "note": "Greedy, 600 tokens, A B B A (two server starts per arm), the server's own decode rate; output byte-identical. DFlash2 gives up 2-5% on code and the story.",
+          "groups": [
+            "code",
+            "story",
+            "word problem",
+            "maths",
+            "Chinese",
+            "French"
+          ],
+          "series": [
+            {
+              "name": "Ours, DFlash2 + MTP",
+              "kind": "ours",
+              "values": [
+                202.7,
+                178.5,
+                312.9,
+                271.7,
+                192.8,
+                231.2
+              ]
+            },
+            {
+              "name": "Ours, MTP2",
+              "kind": "alt",
+              "values": [
+                206.6,
+                187.5,
+                234.3,
+                224.3,
+                193.0,
+                209.6
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "Where we lose: Strata's and inference.rs's DFlash2 reports are above ours on code (259 and 265 against 202.7-220.3, about 0.8x), on the smaller UD-IQ4_XS quant. We are above every llama.cpp figure (1.4-2.0x on the MTP ones) and above FreeToken's MTP figure (1.13x).",
+        "Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine's 450 and seppia's 598 (seppia's is a block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, \"Qwen4-35B-A3B against other engines' reported RTX 3090 figures\"."
+      ]
     }
   ]
 }
