@@ -131,6 +131,19 @@ has the files, hashes and measurements.
   (Before the in-place K-quant expert decode, which skips the shared-memory staging of the expert rows: 190.4, and 177.6, 166.2, 155.8, 138.1.)
   Two drafts won on every prompt. Prefill, long contexts, two lanes and quality (perplexity, benchmarks) were not
   measured, and `tests/convert/qwen4_exp_verify.py` was not run on this file.
+- **DFlash2 beside MTP on the RTX 3090** (2026-12-06, v0.24.0's `ninfer-serve`, the same UD-Q4_K_XL artifact, 315 W, 32,768
+  context, one request, 600 tokens, `predicted_per_second`, median of three, A B B A with two server starts per arm,
+  throttle reasons sampled every 5 s through the run: power cap and idle only). `--spec dflash2 --draft-model DIR
+  --draft-tokens 7 --draft-min-p 0.5` with every other flag as for MTP2. New prompts (code, story, a word problem, a
+  maths sum, Chinese, French), so the MTP2 column is this sitting's own, 206.2 against the table above's 210.8.
+  Greedy, MTP2 -> DFlash2: code 206.6 -> 202.7, story 187.5 -> 178.5, word problem 234.3 -> **312.9**, maths 224.3 ->
+  **271.7**, Chinese 193.0 -> 192.8, French 209.6 -> **231.2**; mean of the five (no maths) 206.2 -> **223.6** (+8.4%).
+  Temperature 0.6, seed 7: 199.6 -> **218.0** (+9.2%), with code and story 4-5% slower. Greedy answers were
+  byte-identical on all six prompts in all four passes. The drafter costs about 0.75 GiB: 7,324 experts cached
+  (71.5%) against 7,671 (74.9%) with 17.4 GiB free. A first run of the same A/B timed whole requests instead of
+  using the server's figure and had one thermal-bit throttle sample near the end of an MTP2 pass; it agreed in
+  direction (DFlash2 about +5% on the same mean) and is not quoted. Not measured: long contexts, prefill, quality, draft
+  counts other than 7. `download-model.sh qwen4-35b-a3b-q4-k-xl` does not fetch the drafter yet.
 
 ### Qwen4-35B-A3B from Unsloth's other mixes (UD-IQ2_S to UD-Q6_K_XL)
 

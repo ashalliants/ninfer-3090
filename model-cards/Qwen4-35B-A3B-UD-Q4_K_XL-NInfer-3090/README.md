@@ -113,6 +113,42 @@ Start-up: the engine is ready in 20-26 s from a warm disk cache. Prefill: 34-39 
 is a prefill speed (about 330-400 tok/s on those). Not measured on the RTX 3090: long prompts, long outputs,
 two lanes, perplexity or any task benchmark.
 
+### DFlash2 drafter beside MTP
+
+RadixArk's [Qwen4-35B-A3B DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (754 MiB,
+pinned at `cb9d9b21`) can draft beside MTP on the RTX 3090: add `--spec dflash2 --draft-model DIR
+--draft-tokens 7 --draft-min-p 0.5` in place of `--spec mtp --draft-tokens 2`, keeping every other flag.
+`download-model.sh qwen4-35b-a3b-q4-k-xl` does not fetch it yet (the `qwen4-35b-a3b` key does, but that is the
+39.5 GB V100 build): download `config.json` (2,072 bytes, SHA-256 `62812584...a0801f`) and `model.safetensors`
+(790,326,352 bytes, SHA-256 `50dd263e...ad3dc9d`) from the pinned revision into one folder and pass it as
+`--draft-model`. Verification is
+MTP's, so **greedy output is identical**: all six prompts below gave byte-identical answers in all four
+passes.
+
+Measured on 2026-12-06, same setup as above, in one sitting in A B B A order (two server starts per arm,
+three runs a cell), 600 tokens, one request, 32,768 context, 315 W. Speeds are the server's
+`predicted_per_second`. Throttle reasons were sampled every 5 s through the whole run and showed only the
+software power cap (and idle between server starts), never a thermal one. The prompts are new ones (a coding
+task, a story, a train word problem, a maths sum, Chinese and French explanations), not the ones in the table
+above, so compare columns within one table only. Median of three runs, then the mean of the two passes:
+
+| tok/s | code | story | thinking | maths | Chinese | French | mean of code, story, thinking, Chinese, French |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MTP, 2 drafts, greedy | **206.6** | **187.5** | 234.3 | 224.3 | **193.0** | 209.6 | 206.2 |
+| DFlash2 + MTP, greedy | 202.7 | 178.5 | **312.9** | **271.7** | 192.8 | **231.2** | **223.6** (+8.4%) |
+| MTP, 2 drafts, temperature 0.6, seed 7 | **199.1** | **182.4** | 232.8 | 219.1 | 188.5 | 195.2 | 199.6 |
+| DFlash2 + MTP, temperature 0.6, seed 7 | 189.7 | 174.5 | **313.9** | **300.7** | **208.1** | **203.8** | **218.0** (+9.2%) |
+
+It helps most where the answer is predictable: the word problem +34%, the maths sum +21% (greedy) to +37%
+(sampled), French +4-10%. **It is slower on code (2-5%) and on the story (4-5%)**, where its drafts are
+rejected more often and a draft costs time, so MTP alone is the better choice for prose-heavy or code-heavy
+work. Chinese was level when greedy and 10% faster when sampled. Cells repeat within about 4% (8% on the sampled maths cell).
+
+Costs: the drafter holds about 0.75 GiB of VRAM, so the server cached 7,324 experts (71.5%) beside MTP's 7,671
+(74.9%) in this sitting, with about 17.4 GiB free on the card with the desktop attached. DFlash2 needs
+`--max-concurrency 1`, and batched prefill is off beside it. Not measured: long contexts, prefill, quality
+(perplexity, benchmarks), and other draft counts than 7.
+
 ### Tesla V100: batch labelling
 
 The same artifact also runs on a Tesla V100 32 GB under Linux, where every expert fits in VRAM. This
