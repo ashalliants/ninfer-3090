@@ -52,7 +52,9 @@ STYLE = """
 KIND_CLASS = {"ours": "ours", "alt": "alt", "same": "same", "reported": "rep", "prev": "prev"}
 
 
-def fmt(v):
+def fmt(v, decimals=None):
+    if decimals is not None:
+        return f"{v:,.{decimals}f}"
     if v >= 1000:
         return f"{v:,.0f}"
     if v >= 100:
@@ -199,6 +201,7 @@ def rows_panel(svg, y, panel):
     y += 16
     x0, x1 = PAD, W - PAD - 90
     vmax = nice_max(max(r["value"] for r in panel["rows"]) * 1.02)
+    digits = panel.get("decimals")  # fixed decimals, for small values such as requests/s
     for r in panel["rows"]:
         strong = r["kind"] in ("ours", "alt")
         wt = 600 if strong else 400
@@ -207,8 +210,8 @@ def rows_panel(svg, y, panel):
             svg.text(x0 + text_w(r["label"], 12.5, wt) + 8, y + 12, r["detail"], "t3", 11.5)
         y += 18
         w = (x1 - x0) * r["value"] / vmax
-        svg.bar(x0, y, w, 14, r["kind"], f'{r["label"]} {r.get("detail", "")}: {fmt(r["value"])}')
-        svg.text(x0 + w + 6, y + 11.5, fmt(r["value"]) + (" reported" if r["kind"] == "reported" else ""),
+        svg.bar(x0, y, w, 14, r["kind"], f'{r["label"]} {r.get("detail", "")}: {fmt(r["value"], digits)}')
+        svg.text(x0 + w + 6, y + 11.5, fmt(r["value"], digits) + (" reported" if r["kind"] == "reported" else ""),
                  "t1" if strong else "t2", 12, wt)
         y += 14 + 12
     return y + 2
@@ -291,7 +294,7 @@ def chart(spec, meta):
     for n in spec.get("notes", []):
         y = svg.wrap(PAD, y, n, W - 2 * PAD, "t2", 11.5) + 3
     foot = (f'{meta["gpu"]} · {meta["power"]} · {spec.get("date", meta["date"])} · ours: {spec["build"]} · '
-            f'competitors measured on this box unless marked “reported”')
+            + spec.get("footnote", "competitors measured on this box unless marked “reported”"))
     y = svg.wrap(PAD, y + 3, foot, W - 2 * PAD, "t3", 11.5)
     return svg.render(y + 14, spec["title"], spec.get("desc", spec["title"]))
 
