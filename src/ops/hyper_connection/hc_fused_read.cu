@@ -110,22 +110,32 @@ __device__ __forceinline__ const uint4* row_start(const RouterRows& rows, int ro
 // expert id, the job count, and each expert's entries in ascending entry index (an entry's place is
 // its rank among the earlier entries routed to the same expert): offloaded_moe::plan_dispatch. An
 // id outside [0, experts) is logged but not dispatched, as moe_dispatch does.
-__device__ void dispatch_ordered(const std::int32_t* ids, int entries, int experts,
+__device__ void dispatch_ordered(const std::int32_t* ids, int entries, int top_k, int experts,
                                  const MoeDispatch& dispatch, std::int32_t* route_log) {
     __shared__ std::int32_t count[kMaxExperts];
+    __shared__ unsigned columns_of[kMaxExperts]; // bit t: column t routed to the expert
+    __shared__ int repeated;                     // a column routed one expert twice
     __shared__ std::int32_t cursor[kMaxExperts];
     __shared__ std::int32_t routed[kMaxEntries];
     __shared__ std::int32_t warp_totals[2][kRouteWarps];
     const int i = static_cast<int>(threadIdx.x), lane = i & 31, warp = i >> 5;
-    for (int e = i; e < kMaxExperts; e += kRouteThreads) { count[e] = 0; }
+    for (int e = i; e < kMaxExperts; e += kRouteThreads) {
+        count[e]      = 0;
+        columns_of[e] = 0U;
+    }
+    if (i == 0) { repeated = 0; }
     __syncthreads();
     const int id     = i < entries ? __ldcg(ids + i) : 0;
     const bool valid = i < entries && id >= 0 && id < experts;
+    const int column = i / top_k;
     if (i < entries) {
         routed[i] = id;
         if (route_log != nullptr) { route_log[i] = id; }
     }
-    if (valid) { atomicAdd(&count[id], 1); }
+    if (valid) {
+        atomicAdd(&count[id], 1);
+        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { repeated = 1; }
+    }
     __syncthreads();
     // Experts 2i and 2i + 1: an inclusive scan of the thread's count and used-expert sums.
     const int e0 = 2 * i, e1 = 2 * i + 1;
@@ -187,8 +197,14 @@ __device__ void dispatch_ordered(const std::int32_t* ids, int entries, int exper
     }
     __syncthreads();
     if (valid) {
+        // The earlier entries routed to this expert: one in each earlier column that routed to it, as a column's ids
+        // are distinct. A column of -inf logits can route one expert twice; then every earlier entry is counted.
         int rank = 0;
-        for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        if (repeated == 0) {
+            rank = __popc(columns_of[id] & ((1U << column) - 1U));
+        } else {
+            for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        }
         dispatch.entries[cursor[id] + rank] = i;
     }
 }
@@ -294,7 +310,7 @@ __global__ void __launch_bounds__(kRouteThreads)
     __syncthreads();
     if (last == 0) { return; }
     __threadfence();
-    dispatch_ordered(ids, columns * top_k, experts, dispatch, route_log);
+    dispatch_ordered(ids, columns * top_k, top_k, experts, dispatch, route_log);
 }
 
 } // namespace

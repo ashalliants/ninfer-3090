@@ -104,6 +104,11 @@ ninfer_add_op_test(ninfer_moe_dispatch_plan_test
 ninfer_add_op_test(ninfer_moe_cpu_selection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_cpu_selection.cpp"
   LIBRARIES ninfer_core)
+# route_column's two forms (warp reductions on sm_80 and newer, the shuffle butterfly) bit for bit on ties, signed
+# zeros, -inf and NaN, at 200, 256 and 512 experts and top-k 1 to 16.
+ninfer_add_op_test(ninfer_moe_route_column_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_route_column.cu"
+  LIBRARIES ninfer_core)
 ninfer_add_op_test(ninfer_offloaded_moe_layer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_layer.cu"
   LIBRARIES ninfer_ops ninfer_artifact)

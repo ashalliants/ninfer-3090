@@ -440,8 +440,12 @@ __global__ void __launch_bounds__(kRouteDispatchThreads)
     __shared__ std::int32_t cursor[kRouteDispatchThreads];
     __shared__ std::int32_t warp_totals[2][kDispatchThreads / 32];
     __shared__ std::int32_t routed[kRouteDispatchEntries];
+    __shared__ unsigned columns_of[kRouteDispatchThreads]; // bit t: column t routed to the expert
+    __shared__ int repeated;                               // a column routed one expert twice
     const int i = threadIdx.x, warp = i / 32;
-    count[i]    = 0;
+    count[i]      = 0;
+    columns_of[i] = 0U;
+    if (i == 0) { repeated = 0; }
     constexpr int kUnused = kDispatchThreads / 32 - kRouteDispatchWarps;
     if (i < 2 * kUnused) { warp_totals[i / kUnused][kRouteDispatchWarps + i % kUnused] = 0; }
     if (warp < columns) { route_column(logits, experts, top_k, warp, i % 32, ids, weights, shared_gate); }
@@ -450,19 +454,29 @@ __global__ void __launch_bounds__(kRouteDispatchThreads)
     const int entries = columns * top_k;
     const int id      = i < entries ? ids[i] : 0;
     const bool valid  = i < entries && id >= 0 && id < experts;
+    const int column = i / top_k;
     if (i < entries) {
         routed[i] = id;
         if (route_log != nullptr) { route_log[i] = id; }
     }
-    if (valid) { atomicAdd(&count[id], 1); }
+    if (valid) {
+        atomicAdd(&count[id], 1);
+        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { repeated = 1; }
+    }
     __syncthreads();
     const int c = count[i];
     if (i < experts) { dispatch.counts[i] = c; }
     dispatch_scan(c, experts, dispatch.offsets, cursor, dispatch.jobs, dispatch.job_count, warp_totals);
     __syncthreads();
     if (valid) {
+        // The earlier entries routed to this expert: one in each earlier column that routed to it, as a column's ids
+        // are distinct. A column of -inf logits can route one expert twice; then every earlier entry is counted.
         int rank = 0;
-        for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        if (repeated == 0) {
+            rank = __popc(columns_of[id] & ((1U << column) - 1U));
+        } else {
+            for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        }
         dispatch.entries[cursor[id] + rank] = i;
     }
 }
