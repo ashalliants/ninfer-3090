@@ -27,7 +27,7 @@ tags:
 
 > **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and builds this artifact is made and tested with. Releases, issues and updates live there, and a star helps others find it.
 
-![Qwen4-35B-A3B on one Tesla V100 32 GB: decode per prompt with DFlash2 + MTP and MTP2, prefill, and batch labelling against Qwen3.6-35B-A3B](assets/v100-qwen4-35b-a3b.svg)
+![Qwen4-35B-A3B on one Tesla V100 32 GB: decode against the other engines' reported single-card figures, decode per prompt, prefill, and batch labelling](assets/v100-qwen4-35b-a3b.svg)
 
 This model card is the version-controlled source for
 [WarlaxZ/Qwen4-35B-A3B-NInfer-V100](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100).
@@ -45,7 +45,8 @@ and video. The RTX 3090 has not been run with it.
 
 - **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **163.2 tok/s** on
   code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
-  Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story.
+  Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story. Over the five prompts, DFlash2 + MTP
+  averages 1.19x the fastest single-card figure reported for this model on a V100 32 GB (llama.cpp, 103.8 tok/s).
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
   tokens. Prefill runs at 1,269-1,342 tok/s at 285K tokens (842 tok/s at 840K, measured on an earlier build).
 - **Images and video at no cost to text.** The vision tower stays in host RAM and borrows a few hundred
