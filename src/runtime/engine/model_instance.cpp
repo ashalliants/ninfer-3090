@@ -334,6 +334,7 @@ void validate_flash_next_options_unused(const EngineOptions& options) {
     note(set.gdn_async_commit, "--gdn-async-commit");
     note(set.hc_int8, "--hc-int8");
     note(set.hc_fused_read, "--hc-fused-read");
+    note(set.no_hc_int8, "--no-hc-int8");
     note(set.ngram_flag_wait, "--ngram-flag-wait");
     note(set.ggml_decode_mma, "--ggml-decode-mma");
     note(set.context_nvme_bytes != 0, "--context-nvme-mib");

@@ -513,8 +513,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.prefill_cpu_all_columns = next.prefill_cpu_all_columns;
     program_options.prefill_cpu_max_columns = next.prefill_cpu_max_columns;
     program_options.gdn_async_commit      = next.gdn_async_commit;
-    program_options.hc_int8               = next.hc_int8;
-    program_options.hc_fused_read         = next.hc_fused_read;
+    // Qwen4-35B-A3B (hidden size 2048, routed experts) reads its mixers from int8 copies through the fused read by
+    // default on sm_80 and newer, where it was measured (RTX 3090, UD-IQ4_XS, one binary: plain decode 151.9 -> 164.0
+    // tok/s; beside DFlash2 it is level); --no-hc-int8 keeps BF16. The Tesla V100 keeps its sm_70 mixer, and every other
+    // model reads int8 only when asked.
+    const bool hc_int8_default = !next.no_hc_int8 && device.compute_capability() >= 80 && config.hidden_size == 2048 &&
+                                 config.moe.has_value();
+    program_options.hc_int8               = next.hc_int8 || hc_int8_default;
+    program_options.hc_fused_read         = next.hc_fused_read || hc_int8_default;
     program_options.ngram_flag_wait       = next.ngram_flag_wait;
     program_options.ggml_decode_mma       = next.ggml_decode_mma;
     program_options.partial_ram_residency = partial;

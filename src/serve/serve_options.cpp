@@ -270,7 +270,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--ngram-volume FILE] [--ngram-keepalive-ms N] [--ngram-ram-mib N|auto] [--expert-state FILE|--no-expert-state] [--default-expert-state FILE] "
            "[--vram-headroom-mib N] [--shared-expert-stream] [--mtp-constrained|--no-mtp-constrained] [--mtp-joint-acceptance] [--mtp-staged-drafts] [--mtp-draft-vocab PATH|auto|tokenizer|off] [--mtp-rows-verify] [--ngram-prefetch] "
            "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
-           "[--moe-fused-route] [--cpu-verify-misses] [--prefill-cpu-share F [--prefill-cpu-all-columns N] [--prefill-cpu-max-columns N]] [--cpu-verify-workers N] [--gdn-async-commit] [--hc-int8 [--hc-fused-read]] "
+           "[--moe-fused-route] [--cpu-verify-misses] [--prefill-cpu-share F [--prefill-cpu-all-columns N] [--prefill-cpu-max-columns N]] [--cpu-verify-workers N] [--gdn-async-commit] [--hc-int8 [--hc-fused-read] | --no-hc-int8] "
            "[--ngram-flag-wait] [--partial-ram-residency] [--ggml-decode-mma] "
            "[--ram-headroom-mib N] [--allow-unlocked-host-memory] [--expert-cache-mib N] [--engram-dir DIR] [--context-nvme-mib N [--context-nvme-dir DIR]] "
            "[--chat-template FILE] "
@@ -468,11 +468,13 @@ std::string serve_usage_text(const char* argv0) {
            "(--spec mtp) folds each verification's accepted columns into the GDN state on a side stream "
            "while the drafter catches up and drafts the next round (the same state, bit for bit; off by "
            "default); --hc-int8 makes int8 copies of the hyper-connection mixers' weights at startup and "
-           "reads those (fewer bytes per token; changes the numerics; about 0.68 GB more VRAM; off by "
-           "default); --hc-fused-read (with --hc-int8) reads each decode MoE block's input in one fused "
+           "reads those (fewer bytes per token; changes the numerics; about 0.68 GB more VRAM on "
+           "Qwen3.8-Flash-Next, 0.38 GB on Qwen4-35B-A3B; off by default except for Qwen4-35B-A3B on sm_80 and newer cards); "
+           "--hc-fused-read (with --hc-int8) reads each decode MoE block's input in one fused "
            "read: the previous inject, the int8 mixer, the router with its routing and dispatch, and the "
            "experts' A8 input (fewer launches; the same output as --hc-int8 alone, bit for bit; off by "
-           "default); --ngram-flag-wait runs a decode round (and an MTP verification) as one CUDA graph that "
+           "default except for Qwen4-35B-A3B on sm_80 and newer cards); --no-hc-int8 keeps the BF16 mixers "
+           "where --hc-int8 and --hc-fused-read are on by default; --ngram-flag-wait runs a decode round (and an MTP verification) as one CUDA graph that "
            "waits on the GPU for the host to read the round's n-gram rows, instead of two graphs around the "
            "read (the same output, bit for bit; off by default); --partial-ram-residency keeps only the "
            "experts the VRAM cache does not hold in RAM (the hottest are read straight into VRAM), so packs "
@@ -1254,6 +1256,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.flash_next.hc_int8 = true;
         } else if (arg == "--hc-fused-read") {
             options.flash_next.hc_fused_read = true;
+        } else if (arg == "--no-hc-int8") {
+            options.flash_next.no_hc_int8 = true;
         } else if (arg == "--ngram-flag-wait") {
             options.flash_next.ngram_flag_wait = true;
         } else if (arg == "--partial-ram-residency") {
@@ -1737,6 +1741,10 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     if (options.flash_next.moe_gate_up_registers && !options.flash_next.moe_precast_input) {
         throw std::invalid_argument("--moe-gate-up-registers reads the input that --moe-precast-input casts once "
                                     "per call: add --moe-precast-input");
+    }
+    if (options.flash_next.no_hc_int8 && (options.flash_next.hc_int8 || options.flash_next.hc_fused_read)) {
+        throw std::invalid_argument("--no-hc-int8 keeps the BF16 mixers: remove --hc-int8 and --hc-fused-read, or "
+                                    "--no-hc-int8");
     }
     if (options.flash_next.hc_fused_read && !options.flash_next.hc_int8) {
         throw std::invalid_argument("--hc-fused-read reads the int8 mixer copies that --hc-int8 makes: add --hc-int8");
