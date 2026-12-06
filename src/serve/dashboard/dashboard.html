@@ -1593,8 +1593,23 @@ function variantsOf(m) {
 function variantFields(m) {
   const v = variantsOf(m), extra = {};
   if (pickedLora !== null && pickedLora !== v.defaultLora && (pickedLora === '' || v.lora.includes(pickedLora))) extra.lora = pickedLora;
-  if (pickedGraft !== null && pickedGraft !== v.defaultGraft && (pickedGraft === '' || v.graft.includes(pickedGraft))) extra.graft = pickedGraft;
+  if (pickedGraft !== null && pickedGraft !== v.defaultGraft && (pickedGraft === '' || graftLoaded(v, pickedGraft))) extra.graft = pickedGraft;
   return extra;
+}
+
+// A graft selection may join loaded grafts with '+' (an alias's "persona+uncensored"), as the
+// router accepts; every part must be one the model loads.
+function graftLoaded(v, selection) {
+  const parts = String(selection).split('+');
+  return parts.every((p) => p !== '' && v.graft.includes(p));
+}
+
+// The LoRA and graft a request ends up with, after the server's defaults fill what it leaves out
+// ('' for none). Aliases and picks are compared on this, so a field that equals a default still
+// matches an alias that names it, or leaves it out.
+function effectiveFields(v, lora, graft) {
+  return JSON.stringify({ lora: (lora === null || lora === undefined ? v.defaultLora : lora) || '',
+    graft: (graft === null || graft === undefined ? v.defaultGraft : graft) || '' });
 }
 
 // What a model can be asked for, one entry each, for its row: every alias that stands for a
@@ -1620,14 +1635,29 @@ function variantChoices(m) {
 
 // The alias that asks for exactly `extra` (the fields a request would add), for clients that
 // can only choose a model name; '' when there is none.
-function aliasForFields(m, extra) {
+// The alias that gives a request the same LoRA and graft as the current pick (defaults filled in
+// on both sides: an alias leaves a field it does not set to the server's default), for clients
+// that can only choose a model name; '' when there is none.
+function aliasForFields(m) {
+  const v = variantsOf(m);
   const fields = m && m.alias_fields && typeof m.alias_fields === 'object' ? m.alias_fields : {};
-  const want = JSON.stringify({ lora: extra.lora, graft: extra.graft });
+  const want = effectiveFields(v, pickedLora, pickedGraft);
   for (const a of Array.isArray(m && m.aliases) ? m.aliases.map(String) : []) {
     const f = fields[a];
-    if (f && typeof f === 'object' && JSON.stringify({ lora: f.lora || undefined, graft: f.graft || undefined }) === want) return a;
+    if (f && typeof f === 'object' && effectiveFields(v, f.lora || null, f.graft || null) === want) return a;
   }
   return '';
+}
+
+// The combined graft selections the picker offers besides single names: the server default and
+// any an alias stands for.
+function graftCombos(m) {
+  const v = variantsOf(m), out = [];
+  const fields = m && m.alias_fields && typeof m.alias_fields === 'object' ? m.alias_fields : {};
+  for (const f of Object.values(fields)) {
+    if (f && typeof f === 'object' && f.graft && !v.graft.includes(f.graft) && graftLoaded(v, f.graft) && !out.includes(f.graft)) out.push(f.graft);
+  }
+  return out;
 }
 
 function pickModel(id, lora, graft) {
@@ -1653,7 +1683,7 @@ function setNoteText(id, parts) {
   code.textContent = parts[1];
   $(id).replaceChildren(document.createTextNode(parts[0]), code, document.createTextNode(parts[2]));
 }
-function fillVariantSelect(kind, names, defaultName, picked) {
+function fillVariantSelect(kind, names, defaultName, picked, combos) {
   const sel = $('f-' + kind);
   const none = names.length === 0;
   $(kind + '-row').hidden = none && kind !== 'lora';
@@ -1664,6 +1694,9 @@ function fillVariantSelect(kind, names, defaultName, picked) {
   // A default that combines names (--default-graft persona+uncensored) is no single option: it gets
   // its own, so the picker shows it and the user can go back to it after picking another.
   if (defaultName && !names.includes(defaultName)) options.splice(1, 0, [defaultName, defaultName.split('+').join(' + ') + ' (server default)']);
+  // Combined selections an alias stands for ("persona+uncensored"), so picking that alias's chip
+  // shows it here and it can be picked again.
+  for (const c of combos || []) if (c !== defaultName) options.push([c, c.split('+').join(' + ')]);
   const key = JSON.stringify(options);
   if (sel.dataset.options !== key) {
     sel.replaceChildren(...options.map(([value, label]) => {
@@ -1759,7 +1792,9 @@ function renderModels() {
         c.textContent = x.label + (x.alias ? ' · ' + x.alias : '') + (x.isDefault ? ' (default)' : '');
         c.title = 'Use ' + m.id + ' with ' + x.label + ' below' +
           (x.alias ? '. Clients that only take a model name get it by naming the model ' + x.alias : '');
-        c.addEventListener('click', () => pickModel(m.id, x.lora, x.graft));
+        // A chip sets both: what it does not carry goes back to the server's default (null), as a
+        // request naming its alias would get, so no field from an earlier pick is left behind.
+        c.addEventListener('click', () => pickModel(m.id, x.lora || null, x.graft || null));
         chips.appendChild(c);
       }
       row.appendChild(line);
@@ -1841,7 +1876,7 @@ function renderConnect() {
   const id = m ? m.id : currentModel();
   const v = variantsOf(m);
   fillVariantSelect('lora', v.lora, v.defaultLora, pickedLora);
-  fillVariantSelect('graft', v.graft, v.defaultGraft, pickedGraft);
+  fillVariantSelect('graft', v.graft, v.defaultGraft, pickedGraft, graftCombos(m));
   const extra = variantFields(m);
   const extraText = Object.entries(extra).map(([k, x]) => '"' + k + '": ' + JSON.stringify(x)).join(', ');
   show('f-base', base);
@@ -1850,7 +1885,7 @@ function renderConnect() {
   show('setup-sum', (id || 'no model') + (models.length > 1 ? ' + ' + (models.length - 1) + ' more' : '') + '  ·  ' + base);
   const kind = $('snip-kind').value;
   // A client that cannot send the fields gets the alias that stands for them, when there is one.
-  const alias = extraText && NO_EXTRA_FIELDS[kind] ? aliasForFields(m, extra) : '';
+  const alias = extraText && NO_EXTRA_FIELDS[kind] ? aliasForFields(m) : '';
   show('snippet', alias ? snippetFor(kind, base, alias, m, {}) : snippetFor(kind, base, id, m, extra));
   const extraHint = !extraText || !NO_EXTRA_FIELDS[kind] ? ''
     : alias ? 'Uses the model name ' + alias + ', which the server turns into ' + extraText + ' for clients that cannot send it. '
