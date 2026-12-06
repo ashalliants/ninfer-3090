@@ -43,6 +43,12 @@ ninfer_add_test(ninfer_qwen4_exp_resident_lane_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resident_lane.cpp"
   LIBRARIES ninfer_core)
 
+# Host only, header only: keeping a conversation's endpoint checkpoint in a full Host tier (which
+# capture groups a chat prompt's tail folds together, and which of its own points the endpoint displaces).
+ninfer_add_test(ninfer_qwen4_exp_endpoint_room_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_endpoint_room.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
@@ -156,6 +162,12 @@ set_tests_properties(ninfer_qwen4_exp_resident_resume_test PROPERTIES SKIP_RETUR
 ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_mtp_test
   ninfer_qwen4_exp_engine_real_test --resident --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_resident_resume_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# GPU, real artifact (skips otherwise): endpoint_room_check, the engine test's --endpoint-room mode. A
+# 20-turn chat through the frontend on a 384 MiB Host tier never skips its endpoint, and the tier fills.
+ninfer_add_test_variant(ninfer_qwen4_exp_endpoint_room_real_test
+  ninfer_qwen4_exp_engine_real_test --endpoint-room)
+set_tests_properties(ninfer_qwen4_exp_endpoint_room_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): mtp_constrained_matches_plain, the
 # engine test's --mtp-constrained mode. A greedy JSON-schema request under --spec mtp's default (MTP

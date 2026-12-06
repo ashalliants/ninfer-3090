@@ -67,6 +67,7 @@
 #include "models/qwen4_exp/program/ngram_rows.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/program/nvme_tier.h"
+#include "models/qwen4_exp/program/endpoint_room.h"
 #include "models/qwen4_exp/program/resident_lane.h"
 #include "models/qwen4_exp/program/rope_positions.h"
 #include "models/qwen4_exp/program/vram_monitor.h"
@@ -104,6 +105,7 @@
 #include <string>
 #include <unordered_map>
 #include <system_error>
+#include <utility>
 
 namespace ninfer::models::qwen4_exp {
 
@@ -161,6 +163,10 @@ struct BasePlanImpl {
     std::int32_t lora = -1;
     std::vector<CaptureGroup> captures;
     std::uint32_t recovery = 0; // the typed rewrite's recovery frontier (0: none)
+    // The template closes this turn by rewriting it (RewriteCheckpointKind::TurnClosure): the next
+    // turn's prompt does not extend this request's endpoint, so the endpoint never displaces the
+    // prompt's own checkpoints (endpoint_room_victims).
+    bool turn_closure = false;
     // The capture groups' and the typed rewrite's execution frontiers inside the prompt, ascending:
     // prefill calls end there whether or not the cache is on.
     std::vector<std::uint32_t> splits;
@@ -291,6 +297,10 @@ std::atomic<std::uint64_t> g_ngram_flag_rounds{0};
 std::atomic<std::uint64_t> g_ngram_flag_verifications{0};
 // Resident resume: bindings that resumed in place, without a restore (Program::process_resident_resumes).
 std::atomic<std::uint64_t> g_resident_resumes{0};
+// The context cache: endpoints skipped for lack of Host room, and endpoints that fitted only once
+// the conversation's superseded points went (Program::process_endpoints_skipped / _endpoint_room_releases).
+std::atomic<std::uint64_t> g_endpoints_skipped{0};
+std::atomic<std::uint64_t> g_endpoint_room_releases{0};
 static_assert(kWaitFlagTimeoutNs == ops::offloaded_moe::kHeartbeatTimeoutNs,
               "the n-gram flag wait times out like the CPU-miss wait");
 
@@ -1105,6 +1115,10 @@ public:
         std::vector<std::uint32_t> reserved;
         std::uint32_t reserved_frontier = 0;
         std::vector<std::uint32_t> endpoint; // slabs set aside for the endpoint at finish()
+        // The conversation's superseded points endpoint_room_victims offered for the endpoint (how
+        // many, and the Host bytes they free), for capture_endpoint's log line.
+        std::uint32_t endpoint_room_points = 0;
+        std::size_t endpoint_room_bytes    = 0;
         std::uint32_t captured          = 0;
         std::uint32_t permit_frontier   = 0;
         // The KV pool pages of the lane's extent, in logical order (its block table's column).
@@ -2075,6 +2089,7 @@ public:
         };
         const auto& rewrite = data.identity.rewrite_checkpoint;
         base->recovery      = rewrite ? rewrite->recovery_frontier : 0;
+        base->turn_closure  = rewrite && rewrite->kind == qwen3_5::RewriteCheckpointKind::TurnClosure;
         add(rewrite ? rewrite->recovery_frontier : n, runtime::CheckpointRole::InputReplay);
         for (const auto& opportunity : data.context_cache.opportunities) {
             add(opportunity.frontier, opportunity.kind == PromptCacheMarkerKind::PrivateLongAnchor
@@ -2082,6 +2097,8 @@ public:
                                           : runtime::CheckpointRole::SharedPrefix);
         }
         std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) { return a.frontier < b.frontier; });
+        // A prompt-end anchor a few tokens above the input-replay point joins it (endpoint_room.h).
+        fold_close_anchors(groups);
         // Calls also end at the typed rewrite's execution frontiers (the Qwen3.5 Program's prefill
         // does the same): a resumed request and its cold run must decompose the recurrent state
         // there identically. The prefix identity already compares them.
@@ -3181,6 +3198,33 @@ public:
                                      .host_bytes = static_cast<std::size_t>(need - reserved) * cache_->slab_bytes()};
     }
 
+    // Program::endpoint_room_victims: of `points` (the request's continuation owner's points the
+    // Engine may erase), those the lane's endpoint supersedes, to erase so `shortage` more Host bytes
+    // come free (plan_endpoint_room's order and minimal set), or none when they cannot free enough.
+    // Superseded: an unpinned prefix of the prompt below its end, when the template replays this
+    // turn verbatim in the next one (not a TurnClosure rewrite), so the next turn resumes from the
+    // endpoint and these points only serve a retry or an edit. A point at the prompt's end stays: it
+    // alone serves an exact repeat of this prompt (a raw prompt's input-replay point).
+    std::vector<CheckpointHandle> endpoint_room_victims(SequenceHandle sequence, std::span<const CheckpointHandle> points,
+                                                        std::size_t shortage) {
+        if (!cache_ || pending_ != 0 || shortage == 0 || !valid(sequence)) { return {}; }
+        Lane& lane = lanes_[ContractAccess::lane(sequence)];
+        if (lane.phase != Phase::Finishable || !lane.base || !lane.base->reuse || lane.base->turn_closure) { return {}; }
+        std::vector<EndpointRoomCandidate<CheckpointHandle>> candidates;
+        for (const auto handle : points) {
+            if (!cache_->valid(handle) || cache_->pinned(handle) || !matches(handle, *lane.base)) { continue; }
+            const std::uint32_t frontier = cache_->at(handle).frontier;
+            if (frontier >= lane.prompt_tokens) { continue; }
+            candidates.push_back({.handle = handle, .frontier = frontier});
+        }
+        auto out = plan_endpoint_room(std::move(candidates), shortage, [this](std::span<const CheckpointHandle> set) {
+            return cache_->released_bytes(set);
+        });
+        lane.endpoint_room_points = static_cast<std::uint32_t>(out.size());
+        lane.endpoint_room_bytes  = out.empty() ? 0 : cache_->released_bytes(out);
+        return out;
+    }
+
     // The prefill cost of prompt positions [begin, end): its tokens and calls (the wide route's
     // kWideChunk-token calls from `begin`, which is how a resumed prefill runs) and the images it
     // encodes again (any image with a token at or after `begin`: plan_lane_vision's set).
@@ -3225,8 +3269,13 @@ public:
 
     // Reserves the Host slabs of the next capture group the reserved unit reaches (the Qwen3.5
     // Program's prepare_capture): the pages past the lane's mirror and a state image; for the
-    // prompt's last group also an endpoint's image and up to kEndpointReserveTokens of its pages,
-    // which finish() uses (best effort: the capture alone is reserved when both do not fit).
+    // prompt's last group also an endpoint's image and the pages from the group to up to
+    // kEndpointReserveTokens generated tokens, which finish() uses (best effort: the capture alone is
+    // reserved when both do not fit). A chat prompt's last group sits a few tokens before its end
+    // (the end of the last message, before the generation prompt), so "last" is the deepest group
+    // within kEndpointReserveTokens of the end. Only a group at the prompt's end asks the Engine to
+    // evict for the endpoint too; for the others the endpoint's room comes from free slabs here, or
+    // at finish (Program::endpoint_room_victims and the Engine's make_endpoint_room).
     std::optional<CapturePreparation> prepare_capture(SequenceHandle sequence) {
         require_sequence(sequence);
         if (!cache_ || !L().permit) { return std::nullopt; }
@@ -3242,7 +3291,10 @@ public:
         if (frontier > L().permit_frontier && !L().capture_pending) { return std::nullopt; }
         release_reservation();
         const std::uint32_t need  = capture_slabs(frontier);
-        const std::uint32_t extra = frontier == L().prompt_tokens ? endpoint_reserve_slabs() : 0;
+        const bool at_end         = frontier == L().prompt_tokens;
+        const bool last           = L().next_capture + 1 == L().captures.size() &&
+                          L().prompt_tokens - frontier <= kEndpointReserveTokens;
+        const std::uint32_t extra = at_end || last ? endpoint_reserve_slabs(frontier) : 0;
         for (const std::uint32_t count : {need + extra, need}) {
             if (auto slabs = cache_->allocate(count)) {
                 L().reserved          = std::move(*slabs);
@@ -3252,7 +3304,7 @@ public:
         }
         CapturePreparation out{.frontier = frontier};
         // Ask for the capture and the endpoint when the tier could hold both, else the capture.
-        std::uint32_t ask = need + extra <= cache_->capacity_slabs() ? need + extra : need;
+        std::uint32_t ask = at_end && need + extra <= cache_->capacity_slabs() ? need + extra : need;
         if (ask > cache_->capacity_slabs()) { return out; } // never fits: the Engine skips it
         out.host_bytes            = static_cast<std::size_t>(ask) * cache_->slab_bytes();
         out.shortage.host_bytes   = static_cast<std::size_t>(ask - std::min(ask, cache_->free_slabs())) * cache_->slab_bytes();
@@ -3598,11 +3650,13 @@ private:
         return (pages > mirrored ? pages - mirrored : 0U) + image_slabs_;
     }
 
-    // Set aside at the prompt's capture for the endpoint: its image and the pages of up to
-    // kEndpointReserveTokens generated tokens (plus the partial page).
-    std::uint32_t endpoint_reserve_slabs() const {
+    // Set aside at the prompt's last capture (at `frontier`) for the endpoint: its image and the
+    // pages of the prompt's tail past the group and of up to kEndpointReserveTokens generated tokens
+    // (plus the partial pages).
+    std::uint32_t endpoint_reserve_slabs(std::uint32_t frontier) const {
         const std::uint32_t output = std::min(L().base->summary.effective_output_tokens, kEndpointReserveTokens);
-        return image_slabs_ + (output + kPagedKVPageSize - 1) / kPagedKVPageSize + 2;
+        const std::uint32_t tail   = L().prompt_tokens - std::min(frontier, L().prompt_tokens);
+        return image_slabs_ + (tail + output + kPagedKVPageSize - 1) / kPagedKVPageSize + 2;
     }
 
     // Copies the lane's execution position at state_tokens into `slabs` (exactly capture_slabs()):
@@ -3724,6 +3778,8 @@ private:
             if (plan_.drafts > 0) { mtp_write_pending(); }
             const std::uint32_t frontier = L().state_tokens;
             const std::uint32_t need     = capture_slabs(frontier);
+            const std::uint32_t released = std::exchange(L().endpoint_room_points, 0U);
+            const std::size_t released_bytes = std::exchange(L().endpoint_room_bytes, std::size_t{0});
             // The endpoint's slabs are owned by `slabs` from the moment they leave the lane's
             // reservation until the published record holds them (insert_group): every failure
             // below, including one in the catch's log line, releases them.
@@ -3737,6 +3793,7 @@ private:
                 if (!more) {
                     slabs = SlabRefs(*cache_); // releases what the reservation gave
                     ++endpoints_skipped_;
+                    g_endpoints_skipped.fetch_add(1, std::memory_order_relaxed);
                     diagnostic("context cache: no Host room for this request's endpoint (" +
                                std::to_string((static_cast<std::uint64_t>(need) * cache_->slab_bytes()) >> 20) +
                                " MiB); the next turn resumes from the prompt's checkpoint");
@@ -3755,6 +3812,12 @@ private:
             constexpr runtime::CheckpointRole kRole[] = {runtime::CheckpointRole::Continuation};
             const auto out = cache_->insert_group(std::move(r), kRole);
             L().captured = frontier;
+            if (released != 0) {
+                g_endpoint_room_releases.fetch_add(1, std::memory_order_relaxed);
+                diagnostic("context cache: released " + std::to_string(released) +
+                           " superseded checkpoint(s) of this conversation (" + std::to_string(released_bytes >> 20) +
+                           " MiB) for its endpoint");
+            }
             record_capture(start, frontier);
             return out.front();
         } catch (...) {
@@ -7774,6 +7837,19 @@ std::uint64_t Program::process_ngram_flag_rounds() noexcept {
 std::uint64_t Program::process_ngram_flag_verifications() noexcept {
     return detail::g_ngram_flag_verifications.load(std::memory_order_relaxed);
 }
+std::uint64_t Program::process_endpoints_skipped() noexcept {
+    return detail::g_endpoints_skipped.load(std::memory_order_relaxed);
+}
+std::uint64_t Program::process_endpoint_room_releases() noexcept {
+    return detail::g_endpoint_room_releases.load(std::memory_order_relaxed);
+}
+
+std::vector<CheckpointHandle> Program::endpoint_room_victims(SequenceHandle sequence,
+                                                             std::span<const CheckpointHandle> points,
+                                                             std::size_t shortage) {
+    return impl_->endpoint_room_victims(sequence, points, shortage);
+}
+
 std::uint64_t Program::process_resident_resumes() noexcept {
     return detail::g_resident_resumes.load(std::memory_order_relaxed);
 }

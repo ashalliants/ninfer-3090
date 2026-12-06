@@ -808,6 +808,11 @@ public:
     // Resident resume: bindings every Program in this process resumed in place, without a restore
     // (a test's proof that the route ran).
     [[nodiscard]] static std::uint64_t process_resident_resumes() noexcept;
+    // The context cache: endpoints every Program in this process skipped for lack of Host room, and
+    // endpoints that fitted only once their conversation's superseded points were erased
+    // (endpoint_room_victims; a test's proof that the Host tier was full and the endpoint kept).
+    [[nodiscard]] static std::uint64_t process_endpoints_skipped() noexcept;
+    [[nodiscard]] static std::uint64_t process_endpoint_room_releases() noexcept;
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);
@@ -856,6 +861,15 @@ public:
         std::size_t host_bytes = 0;
     };
     [[nodiscard]] std::optional<EndpointNeed> endpoint_need(SequenceHandle sequence) const;
+    // When the endpoint does not fit, the Engine first offers the request's continuation owner's
+    // points it may erase: this returns those the endpoint supersedes (prefixes of the prompt below
+    // its end, unpinned, unless the template rewrites the turn on closure), to erase so `shortage`
+    // more Host bytes come free, or none when they cannot free enough (program/endpoint_room.h).
+    // Without it the owner's own prompt checkpoint, captured minutes before and covering 3 tokens
+    // less, kept the endpoint out of a full tier, and the next turn prefilled the output again.
+    [[nodiscard]] std::vector<CheckpointHandle> endpoint_room_victims(SequenceHandle sequence,
+                                                                      std::span<const CheckpointHandle> points,
+                                                                      std::size_t shortage);
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     [[nodiscard]] bool reclaim_capture_reservation(runtime::ContextResourceUsage shortage);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;

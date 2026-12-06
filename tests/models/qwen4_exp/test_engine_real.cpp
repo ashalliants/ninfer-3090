@@ -154,6 +154,14 @@
 //
 //   ninfer_qwen4_exp_engine_real_test --resident [--mtp K] [--host-mib N] [--generate N] [--max-context N]
 //
+// Endpoint room mode (endpoint_room_check below): a 20-turn chat through the frontend (preserve
+// thinking, a private anchor at the prompt's end, as the router sends), each turn the previous
+// messages plus the reply and a new user message, on a small Host tier. No turn may skip its
+// endpoint, and the tier must have filled (some endpoint displaced its conversation's superseded
+// points), else the check proved nothing.
+//
+//   ninfer_qwen4_exp_engine_real_test --endpoint-room [--turns N] [--host-mib N] [--generate N] [--mtp K]
+//
 // TOKENS is @FILE (ids separated by commas or whitespace) or a comma-separated id list.
 
 #include "core/side_stream_delay.h"
@@ -1754,6 +1762,91 @@ int resident_matches_restore(const std::string& artifact, const std::vector<std:
     return ok ? 0 : 1;
 }
 
+// See the mode's description at the top. In the router session of 2026-12-06, 64 of 151 turns of a
+// chat like this skipped their endpoint for lack of Host room, and the next turn prefilled ~1,650
+// tokens again from the prompt's checkpoint.
+int endpoint_room_check(const std::string& artifact, const std::vector<std::string>& args) {
+    std::uint32_t turns = 20, tokens = 48, mtp = 0, max_context = 32'768;
+    std::uint64_t host = 384ULL << 20U;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto value = [&] {
+            if (i + 1 >= args.size()) { throw std::invalid_argument(args[i] + " needs a value"); }
+            return std::stoull(args[++i]);
+        };
+        if (args[i] == "--turns") {
+            turns = static_cast<std::uint32_t>(value());
+        } else if (args[i] == "--host-mib") {
+            host = value() << 20U;
+        } else if (args[i] == "--generate") {
+            tokens = static_cast<std::uint32_t>(value());
+        } else if (args[i] == "--mtp") {
+            mtp = static_cast<std::uint32_t>(value());
+        } else {
+            throw std::invalid_argument("unknown --endpoint-room argument " + args[i]);
+        }
+    }
+    const auto text = [](ChatRole role, std::string body) {
+        ChatMessage m;
+        m.role = role;
+        m.parts.push_back(MessagePart{.kind = MessagePartKind::Text, .text = std::move(body), .media = {}});
+        return m;
+    };
+    EngineOptions o                     = base_options(artifact, max_context);
+    o.flash_next.save_expert_state      = false;
+    o.context_cache.enabled             = true;
+    o.context_cache.host_capacity_bytes = host;
+    if (mtp > 0) {
+        o.speculative.backend      = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = mtp;
+    }
+    RequestOptions request;
+    request.execution.requested_output_tokens = tokens;
+    request.execution.allow_prefix_reuse      = true;
+    request.execution.sampling.temperature    = 0.0F;
+    const std::uint64_t skipped_before  = models::qwen4_exp::Program::process_endpoints_skipped();
+    const std::uint64_t released_before = models::qwen4_exp::Program::process_endpoint_room_releases();
+    Engine engine(o);
+    PromptInput chat;
+    chat.options.enable_thinking   = false;
+    chat.options.preserve_thinking = true;
+    std::uint32_t previous_prompt = 0, resumed = 0;
+    for (std::uint32_t turn = 1; turn <= turns; ++turn) {
+        chat.messages.push_back(text(ChatRole::User, "Revision " + std::to_string(turn) +
+                                                         " of src/pump/pressure.cpp follows. In one sentence, what "
+                                                         "does read_relief_pressure clamp to?\n\n" +
+                                                         ngram_source_file()));
+        // The router's automatic private anchor after the last message (translate.cpp).
+        chat.context_cache.markers = {PromptCacheMarker{.after_message_count = static_cast<std::uint32_t>(chat.messages.size()),
+                                                        .kind     = PromptCacheMarkerKind::PrivateLongAnchor,
+                                                        .location = PromptCacheMarkerLocation::MessageBoundary}};
+        const GenerationResult r = engine.generate(engine.prepare(chat), request);
+        const std::uint32_t prompt = r.prompt.prompt_tokens;
+        std::printf("endpoint room turn %u: %u prompt tokens, reused %u, %zu generated; Host tier %.0f of %.0f MiB\n", turn,
+                    prompt, r.reused_prompt_tokens, r.generated_token_ids.size(),
+                    static_cast<double>(engine.memory_summary().host_context_occupied_bytes) / (1 << 20),
+                    static_cast<double>(host) / (1 << 20));
+        if (turn > 1 && r.reused_prompt_tokens > previous_prompt) { ++resumed; }
+        previous_prompt = prompt;
+        chat.messages.push_back(text(ChatRole::Assistant, r.content));
+    }
+    const std::uint64_t skipped  = models::qwen4_exp::Program::process_endpoints_skipped() - skipped_before;
+    const std::uint64_t released = models::qwen4_exp::Program::process_endpoint_room_releases() - released_before;
+    std::printf("endpoint room: %llu endpoint(s) skipped, %llu kept by releasing superseded points; %u of %u turns "
+                "resumed past the previous prompt (from its endpoint)\n",
+                static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(released), resumed, turns - 1);
+    bool ok = true;
+    if (skipped != 0) {
+        std::printf("FAIL: a turn skipped its endpoint for lack of Host room\n");
+        ok = false;
+    }
+    if (released == 0) {
+        std::printf("FAIL: the Host tier never filled, so the check proved nothing: lower --host-mib or raise --turns\n");
+        ok = false;
+    }
+    std::printf(ok ? "qwen4_exp endpoint room checks passed\n" : "FAIL: qwen4_exp endpoint room checks\n");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1804,6 +1897,9 @@ int main(int argc, char** argv) {
         }
         if (!args.empty() && args.front() == "--partial-ram-exact") {
             return partial_ram_residency_matches_full(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
+        if (!args.empty() && args.front() == "--endpoint-room") {
+            return endpoint_room_check(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (!args.empty() && args.front() == "--mtp-constrained") {
             return mtp_constrained_matches_plain(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
