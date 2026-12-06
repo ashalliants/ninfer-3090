@@ -141,6 +141,17 @@ GGML_REC_Q4_K_Q5_K = GgmlExpertRecordFormat("ggml_rec_q4_k_q5_k", GGML_Q4_K, GGM
 GGML_REC_Q5_K_Q6_K = GgmlExpertRecordFormat("ggml_rec_q5_k_q6_k", GGML_Q5_K, GGML_Q6_K)
 GGML_REC_Q4_K_Q6_K = GgmlExpertRecordFormat("ggml_rec_q4_k_q6_k", GGML_Q4_K, GGML_Q6_K)
 GGML_REC_Q5_K_Q5_K = GgmlExpertRecordFormat("ggml_rec_q5_k_q5_k", GGML_Q5_K, GGML_Q5_K)
+# Unsloth's other Qwen4-35B-A3B mixes (UD-IQ2_S to UD-Q6_K_XL), and their NextN drafters' Q4_K or Q6_K experts.
+GGML_REC_IQ2_S_IQ3_XXS = GgmlExpertRecordFormat("ggml_rec_iq2_s_iq3_xxs", GGML_IQ2_S, GGML_IQ3_XXS)
+GGML_REC_IQ2_S_IQ3_S = GgmlExpertRecordFormat("ggml_rec_iq2_s_iq3_s", GGML_IQ2_S, GGML_IQ3_S)
+GGML_REC_IQ3_XXS_IQ3_S = GgmlExpertRecordFormat("ggml_rec_iq3_xxs_iq3_s", GGML_IQ3_XXS, GGML_IQ3_S)
+GGML_REC_IQ3_XXS_IQ4_XS = GgmlExpertRecordFormat("ggml_rec_iq3_xxs_iq4_xs", GGML_IQ3_XXS, GGML_IQ4_XS)
+GGML_REC_IQ3_S_IQ4_XS = GgmlExpertRecordFormat("ggml_rec_iq3_s_iq4_xs", GGML_IQ3_S, GGML_IQ4_XS)
+GGML_REC_IQ3_S_Q4_K = GgmlExpertRecordFormat("ggml_rec_iq3_s_q4_k", GGML_IQ3_S, GGML_Q4_K)
+GGML_REC_IQ4_XS_Q4_K = GgmlExpertRecordFormat("ggml_rec_iq4_xs_q4_k", GGML_IQ4_XS, GGML_Q4_K)
+GGML_REC_Q4_K_Q4_K = GgmlExpertRecordFormat("ggml_rec_q4_k_q4_k", GGML_Q4_K, GGML_Q4_K)
+GGML_REC_IQ4_XS_Q5_K = GgmlExpertRecordFormat("ggml_rec_iq4_xs_q5_k", GGML_IQ4_XS, GGML_Q5_K)
+GGML_REC_Q6_K_Q6_K = GgmlExpertRecordFormat("ggml_rec_q6_k_q6_k", GGML_Q6_K, GGML_Q6_K)
 # The pairs of the GSQ-RCO V4.1-Flash IQ2_XXS build, which picks gate/up and down types per layer:
 GGML_REC_IQ1_M_IQ1_M = GgmlExpertRecordFormat("ggml_rec_iq1_m_iq1_m", GGML_IQ1_M, GGML_IQ1_M)
 GGML_REC_IQ2_XXS_IQ1_M = GgmlExpertRecordFormat("ggml_rec_iq2_xxs_iq1_m", GGML_IQ2_XXS, GGML_IQ1_M)
@@ -207,6 +218,16 @@ GGML_RECORD_FORMATS = MappingProxyType(
             GGML_REC_Q5_K_Q6_K,
             GGML_REC_Q4_K_Q6_K,
             GGML_REC_Q5_K_Q5_K,
+            GGML_REC_IQ2_S_IQ3_XXS,
+            GGML_REC_IQ2_S_IQ3_S,
+            GGML_REC_IQ3_XXS_IQ3_S,
+            GGML_REC_IQ3_XXS_IQ4_XS,
+            GGML_REC_IQ3_S_IQ4_XS,
+            GGML_REC_IQ3_S_Q4_K,
+            GGML_REC_IQ4_XS_Q4_K,
+            GGML_REC_Q4_K_Q4_K,
+            GGML_REC_IQ4_XS_Q5_K,
+            GGML_REC_Q6_K_Q6_K,
             GGML_REC_IQ1_M_IQ1_M,
             GGML_REC_IQ2_XXS_IQ1_M,
             GGML_REC_IQ2_XXS_IQ2_XXS,
@@ -349,6 +370,16 @@ __all__ = [
     "GGML_REC_Q5_K_Q6_K",
     "GGML_REC_Q4_K_Q6_K",
     "GGML_REC_Q5_K_Q5_K",
+    "GGML_REC_IQ2_S_IQ3_XXS",
+    "GGML_REC_IQ2_S_IQ3_S",
+    "GGML_REC_IQ3_XXS_IQ3_S",
+    "GGML_REC_IQ3_XXS_IQ4_XS",
+    "GGML_REC_IQ3_S_IQ4_XS",
+    "GGML_REC_IQ3_S_Q4_K",
+    "GGML_REC_IQ4_XS_Q4_K",
+    "GGML_REC_Q4_K_Q4_K",
+    "GGML_REC_IQ4_XS_Q5_K",
+    "GGML_REC_Q6_K_Q6_K",
     "GGML_REC_IQ1_M_IQ1_M",
     "GGML_REC_IQ2_XXS_IQ1_M",
     "GGML_REC_IQ2_XXS_IQ2_XXS",

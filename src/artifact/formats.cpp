@@ -59,6 +59,16 @@ constexpr std::array kFormats = {
     std::pair{QType::GGML_REC_Q5_K_Q6_K, std::string_view{"ggml_rec_q5_k_q6_k"}},
     std::pair{QType::GGML_REC_Q4_K_Q6_K, std::string_view{"ggml_rec_q4_k_q6_k"}},
     std::pair{QType::GGML_REC_Q5_K_Q5_K, std::string_view{"ggml_rec_q5_k_q5_k"}},
+    std::pair{QType::GGML_REC_IQ2_S_IQ3_XXS, std::string_view{"ggml_rec_iq2_s_iq3_xxs"}},
+    std::pair{QType::GGML_REC_IQ2_S_IQ3_S, std::string_view{"ggml_rec_iq2_s_iq3_s"}},
+    std::pair{QType::GGML_REC_IQ3_XXS_IQ3_S, std::string_view{"ggml_rec_iq3_xxs_iq3_s"}},
+    std::pair{QType::GGML_REC_IQ3_XXS_IQ4_XS, std::string_view{"ggml_rec_iq3_xxs_iq4_xs"}},
+    std::pair{QType::GGML_REC_IQ3_S_IQ4_XS, std::string_view{"ggml_rec_iq3_s_iq4_xs"}},
+    std::pair{QType::GGML_REC_IQ3_S_Q4_K, std::string_view{"ggml_rec_iq3_s_q4_k"}},
+    std::pair{QType::GGML_REC_IQ4_XS_Q4_K, std::string_view{"ggml_rec_iq4_xs_q4_k"}},
+    std::pair{QType::GGML_REC_Q4_K_Q4_K, std::string_view{"ggml_rec_q4_k_q4_k"}},
+    std::pair{QType::GGML_REC_IQ4_XS_Q5_K, std::string_view{"ggml_rec_iq4_xs_q5_k"}},
+    std::pair{QType::GGML_REC_Q6_K_Q6_K, std::string_view{"ggml_rec_q6_k_q6_k"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},

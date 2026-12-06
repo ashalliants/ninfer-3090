@@ -76,6 +76,18 @@ enum class QType : std::uint16_t {
     GGML_REC_Q5_K_Q6_K = 48,
     GGML_REC_Q4_K_Q6_K = 49,
     GGML_REC_Q5_K_Q5_K = 50,
+    // Unsloth's other Qwen4-35B-A3B mixes (UD-IQ2_S to UD-Q6_K_XL): IQ3 and IQ4 types, Q4_K, Q5_K or Q6_K
+    // per layer for gate/up and for down, and the NextN drafter's Q4_K or Q6_K throughout.
+    GGML_REC_IQ2_S_IQ3_XXS = 51,
+    GGML_REC_IQ2_S_IQ3_S = 52,
+    GGML_REC_IQ3_XXS_IQ3_S = 53,
+    GGML_REC_IQ3_XXS_IQ4_XS = 54,
+    GGML_REC_IQ3_S_IQ4_XS = 55,
+    GGML_REC_IQ3_S_Q4_K = 56,
+    GGML_REC_IQ4_XS_Q4_K = 57,
+    GGML_REC_Q4_K_Q4_K = 58,
+    GGML_REC_IQ4_XS_Q5_K = 59,
+    GGML_REC_Q6_K_Q6_K = 60,
 };
 
 // One GGML block: `values` consecutive K values encoded in `bytes` bytes, scales included.
@@ -169,6 +181,26 @@ struct GgmlRecordParts {
         return {QType::GGML_Q4_K, QType::GGML_Q6_K};
     case QType::GGML_REC_Q5_K_Q5_K:
         return {QType::GGML_Q5_K, QType::GGML_Q5_K};
+    case QType::GGML_REC_IQ2_S_IQ3_XXS:
+        return {QType::GGML_IQ2_S, QType::GGML_IQ3_XXS};
+    case QType::GGML_REC_IQ2_S_IQ3_S:
+        return {QType::GGML_IQ2_S, QType::GGML_IQ3_S};
+    case QType::GGML_REC_IQ3_XXS_IQ3_S:
+        return {QType::GGML_IQ3_XXS, QType::GGML_IQ3_S};
+    case QType::GGML_REC_IQ3_XXS_IQ4_XS:
+        return {QType::GGML_IQ3_XXS, QType::GGML_IQ4_XS};
+    case QType::GGML_REC_IQ3_S_IQ4_XS:
+        return {QType::GGML_IQ3_S, QType::GGML_IQ4_XS};
+    case QType::GGML_REC_IQ3_S_Q4_K:
+        return {QType::GGML_IQ3_S, QType::GGML_Q4_K};
+    case QType::GGML_REC_IQ4_XS_Q4_K:
+        return {QType::GGML_IQ4_XS, QType::GGML_Q4_K};
+    case QType::GGML_REC_Q4_K_Q4_K:
+        return {QType::GGML_Q4_K, QType::GGML_Q4_K};
+    case QType::GGML_REC_IQ4_XS_Q5_K:
+        return {QType::GGML_IQ4_XS, QType::GGML_Q5_K};
+    case QType::GGML_REC_Q6_K_Q6_K:
+        return {QType::GGML_Q6_K, QType::GGML_Q6_K};
     case QType::GGML_REC_IQ1_M_IQ1_M:
         return {QType::GGML_IQ1_M, QType::GGML_IQ1_M};
     case QType::GGML_REC_NVFP4_NVFP4:
