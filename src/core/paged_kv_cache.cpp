@@ -908,7 +908,12 @@ DeviceKVPagePool::copy_host_pages(std::span<const DeviceKVPageHandle> pages,
                 const std::size_t high = std::min(group.first_plane + group.plane_count, plane_end);
                 if (low >= high) { continue; }
                 const std::size_t group_planes = high - low;
-                if (count < group_planes) {
+                // One copy per page reaches across every plane of the group, so its span covers the
+                // other pages of the planes in between. Lent pages are unmapped (EvictableKVPool
+                // lease), and the driver refuses a 2D copy whose span crosses an unmapped granule
+                // (cudaErrorInvalidValue, #722) even though no row touches it. While a loan is out,
+                // copy each plane's run instead: its span holds only the run's own pages.
+                if (count < group_planes && lent_pages_ == 0) {
                     // A group's planes share one rank, so the first plane's stream serves all.
                     const auto& plane  = planes_[low];
                     const auto& packed = host_transfer_planes_[low];
