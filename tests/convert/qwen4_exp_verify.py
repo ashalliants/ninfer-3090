@@ -272,6 +272,12 @@ def verify(path, gguf: GgufModel, subset: qwen4_exp.Subset | None = None, volume
                     expected = b"".join(_bf16_words(gguf, tensor) for tensor in tensors)
                     assert artifact.read_object(obj.id) == expected, obj.id
                     summary[f"bf16_from_{tensors[0].type.name.lower()}"] += 1
+                elif obj.format == "fp32" and tensors[0].type.name == "BF16":
+                    (tensor,) = tensors
+                    words = np.frombuffer(gguf.read_range(tensor, 0, tensor.bytes), dtype="<u2")
+                    widened = artifact.read_object(obj.id)
+                    assert widened == (words.astype(np.uint32) << 16).astype("<u4").tobytes(), obj.id
+                    summary["widened_bf16"] += 1
                 elif obj.format == "fp32" and tensors[0].type.name == "F16":
                     (tensor,) = tensors
                     source = gguf.read_range(tensor, 0, tensor.bytes)
