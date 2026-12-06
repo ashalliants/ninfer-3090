@@ -33,6 +33,7 @@
 
 namespace ninfer::ops::detail {
 
+#if defined(NINFER_SM70)
 namespace {
 constexpr int kStreams       = 4;    // the up kernel's row tile: 16 features of each of 4 streams
 constexpr int kMaxRank       = 256;  // the up kernel stages whole W_up rows and m columns
@@ -85,7 +86,7 @@ Carve carve(void* workspace, std::size_t rows, std::size_t width, std::size_t ra
 }
 } // namespace
 
-#if defined(NINFER_SM70)
+
 namespace {
 
 using bf16 = __nv_bfloat16;
@@ -455,11 +456,23 @@ bool hc_mix_sm70_supported(const Weight& down, const Weight& up, const void* nor
 
 std::size_t hc_mix_sm70_workspace_bytes(std::int32_t down_rows, std::int32_t streams, std::int32_t rank,
                                         std::int32_t columns, std::int32_t hidden) noexcept {
+#if defined(NINFER_SM70)
+    // Zero wherever the route cannot run (another build, the route off, or a geometry it does not serve), so plans
+    // reserve its scratch only for calls that may take it; supported() checks the same geometry.
+    const std::int64_t width = static_cast<std::int64_t>(streams) * hidden;
+    if (!sm70_tensor_cores_enabled() || !route_on() || columns <= kHcMixFusedMaxColumns || streams != kStreams ||
+        hidden % 16 != 0 || width % kChunk != 0 || width > kMaxWidth || rank % 16 != 0 || rank > kMaxRank ||
+        (down_rows != rank && down_rows != rank + streams) || down_rows > kMaxDownRows) {
+        return 0;
+    }
     const std::size_t T = static_cast<std::size_t>(columns), R = static_cast<std::size_t>(down_rows),
-                      W = static_cast<std::size_t>(streams) * static_cast<std::size_t>(hidden),
-                      K = static_cast<std::size_t>(rank);
+                      W = static_cast<std::size_t>(width), K = static_cast<std::size_t>(rank);
     return align256(T * 4) + align256(R * 4) + align256(partial_columns(R, T) * R * 4) + align256(T * 4) +
            align256(T * W * 2) + align256(R * W * 2) + align256(T * K * 2) + align256(W * 4) + align256(W * K * 2);
+#else
+    (void)down_rows; (void)streams; (void)rank; (void)columns; (void)hidden;
+    return 0;
+#endif
 }
 
 void hc_mix_sm70(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up,
