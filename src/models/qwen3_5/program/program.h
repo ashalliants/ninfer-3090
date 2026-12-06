@@ -465,6 +465,12 @@ struct CapturePreparation {
     bool reserved          = false;
     runtime::ContextResourceUsage shortage;
     std::size_t host_bytes = 0;
+    // A state image placed on the Host tier when the Device state pool is full takes one
+    // contiguous run of `host_unit` bytes; `host_placeable` is the free bytes in runs that hold
+    // one. The Engine then picks Host victims by the runs they leave, not by the bytes they free
+    // (#731). 0: `host_bytes` may take any free bytes.
+    std::size_t host_unit      = 0;
+    std::size_t host_placeable = 0;
 };
 enum class ContextOperationKind : std::uint8_t { Bind, Capture, Demote, Pause };
 

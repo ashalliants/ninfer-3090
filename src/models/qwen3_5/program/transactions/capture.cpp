@@ -182,6 +182,8 @@ std::optional<CapturePreparation> ProgramImpl::prepare_capture(SequenceHandle ha
         if (state_store->device_occupied() == state_store->device_capacity()) {
             result.shortage.state_slots = 1;
             result.host_bytes           = state_images->host_layout().image_bytes;
+            result.host_unit            = result.host_bytes;
+            result.host_placeable       = host_placeable_bytes(result.host_bytes);
         }
         const auto& group = request.capture_groups[request.next_capture];
         const bool private_point =

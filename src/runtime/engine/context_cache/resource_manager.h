@@ -611,6 +611,22 @@ public:
                                      cursor, evaluation, false, SIZE_MAX, false, reserve_bytes);
     }
 
+    // The Host history a capture displaces to place its state image when the Device state pool is
+    // full (#731). The image takes one contiguous run, as a state demotion's does: `placeable` is
+    // the free bytes in runs that hold one image, and the search ends when the runs a victim set
+    // leaves place it, not when it has freed `image_bytes` in total. Counting free bytes alone
+    // returned no victims on a fragmented Host tier (a context store's restored sessions filling
+    // it, then a turn's pages scattering the rest), so every later capture was skipped.
+    [[nodiscard]] std::optional<std::vector<Handle>>
+    capture_host_victims(Program& program, std::size_t image_bytes, std::size_t placeable,
+                         const ReclaimCursor& decision) {
+        prune(program);
+        Evaluation evaluation;
+        return host_victims_in_order(program, image_bytes, std::nullopt, {}, {}, decision.admission,
+                                     decision, evaluation, false, placeable, image_bytes > placeable,
+                                     0, image_bytes, true);
+    }
+
     void commit_host_victims(Program& program, std::span<const Handle> handles,
                              ReclaimCursor& cursor) {
         commit_release(program, handles, cursor);

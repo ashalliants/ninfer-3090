@@ -2597,6 +2597,57 @@ void test_state_demotion_releases_a_whole_image_when_no_run_fits() {
             "a state demotion with a free image run displaced Host history");
 }
 
+// #731: a capture whose Device state pool is full places its state image on the Host tier. Free
+// bytes there cover the image but no run fits it (scattered KV pages), so the victim search must
+// judge by the runs a release leaves, not by free bytes. Counting bytes returned no victims, and
+// every later capture of the conversation was skipped.
+void test_capture_image_displaces_history_when_no_run_fits() {
+    const auto places = [](const Program& program, std::span<const Handle> victims) {
+        return ninfer::runtime::host_places(program.host_free_runs_after_release(victims), 16, 16, true);
+    };
+    // Host (64 bytes): [0,8) KV, [8,16) free, [16,24) KV, [24,32) free, [32,48) a state image,
+    // [48,64) an external resident. 16 bytes are free, in two runs of 8.
+    Fixture f(64);
+    f.program.run_unit       = 16;
+    f.program.base_free_runs = {{8, 8}, {24, 8}};
+    (void)f.program.host_block(16, true);
+    const auto kv = f.program.add(tokens(4, 6000),
+                                  {f.program.host_block_at(0, 8), f.program.host_block_at(16, 8)});
+    const auto image = f.program.add(tokens(8, 7000), {f.program.host_block_at(32, 16)});
+    for (const auto handle : {kv, image}) {
+        f.program.contents[handle.index].device_state = false;
+        f.program.contents[handle.index].main_pages   = 0;
+        f.publish(handle);
+    }
+    const auto usage = f.program.physical_usage();
+    require(usage.capacity.host_bytes - usage.occupied.host_bytes == 16 &&
+                !places(f.program, {}) && f.program.host_placeable() == 0,
+            "fixture must have free bytes but no run for an image");
+    const Base base{.tokens = tokens(1000)};
+    const auto admission = f.cache.capture_admission(f.program, 0, base, 1000);
+    auto cursor          = f.cache.begin_reclaim(f.program, admission);
+    // What prepare_semantic_capture asked before: the free bytes cover the image, so no victims.
+    const auto by_bytes = f.cache.host_victims(f.program, 16, std::nullopt, {}, {}, admission, &cursor);
+    require(by_bytes && by_bytes->empty(), "fixture no longer shows the byte-count search's miss");
+    const auto victims = f.cache.capture_host_victims(f.program, 16, 0, cursor);
+    require(victims && !victims->empty() && places(f.program, *victims),
+            "a capture's image search left no run for its image");
+
+    // With a free run that holds the image the capture displaces nothing.
+    Fixture fits(64);
+    fits.program.run_unit       = 16;
+    fits.program.base_free_runs = {{48, 16}};
+    (void)fits.program.host_block(16, true);
+    const auto resident = fits.program.add(tokens(8, 7000), {fits.program.host_block_at(0, 32)});
+    fits.program.contents[resident.index].device_state = false;
+    fits.program.contents[resident.index].main_pages   = 0;
+    fits.publish(resident);
+    const auto fits_admission = fits.cache.capture_admission(fits.program, 0, base, 1000);
+    auto fits_cursor          = fits.cache.begin_reclaim(fits.program, fits_admission);
+    const auto none = fits.cache.capture_host_victims(fits.program, 16, 16, fits_cursor);
+    require(none && none->empty(), "a capture with a free image run displaced Host history");
+}
+
 void test_failed_demotion_releases_superseded_history_before_the_live_branch() {
     // Host: the abandoned endpoint and two external 16-byte residents; 16 bytes stay free.
     Fixture f(64);
@@ -3658,6 +3709,7 @@ int main() {
         test_placement_search_tries_the_joiner_first();
         test_placement_search_cap_misses_safely();
         test_state_demotion_releases_a_whole_image_when_no_run_fits();
+        test_capture_image_displaces_history_when_no_run_fits();
         test_inherited_owner_heat_cannot_spend_a_full_other_continuation();
         test_exact_repeated_candidate_can_replace_a_long_hotspot_with_common_fallback();
         test_old_candidate_demand_cannot_borrow_a_new_owner_epoch();

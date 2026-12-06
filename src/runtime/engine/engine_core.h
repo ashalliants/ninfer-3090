@@ -1945,12 +1945,26 @@ private:
             }
             const auto usage = instance_.program->physical_usage();
             if (capture->host_bytes && capture->host_bytes <= usage.capacity.host_bytes) {
-                if (capture->host_bytes > usage.capacity.host_bytes - usage.occupied.host_bytes) {
-                    (void)instance_.program->release_redundant_host({}, request->sequence);
+                // A state image takes one contiguous run (#731): free bytes in shorter runs do
+                // not place it, so its victims are chosen by the runs they leave.
+                std::size_t unit = 0, placeable = 0;
+                if constexpr (requires { capture->host_unit; }) {
+                    unit      = capture->host_unit;
+                    placeable = capture->host_placeable;
                 }
-                if (const auto victims = resources_.host_victims(
-                        *instance_.program, capture->host_bytes, std::nullopt, {}, {}, admission,
-                        &decision->reclaim)) {
+                const auto room = unit ? placeable
+                                       : usage.capacity.host_bytes - usage.occupied.host_bytes;
+                if (capture->host_bytes > room &&
+                    instance_.program->release_redundant_host({}, request->sequence) && unit) {
+                    continue; // the released pages may have opened a run: prepare again
+                }
+                const auto victims =
+                    unit ? resources_.capture_host_victims(*instance_.program, capture->host_bytes,
+                                                           placeable, decision->reclaim)
+                         : resources_.host_victims(*instance_.program, capture->host_bytes,
+                                                   std::nullopt, {}, {}, admission,
+                                                   &decision->reclaim);
+                if (victims) {
                     resources_.commit_host_victims(*instance_.program, *victims, decision->reclaim);
                     if (!victims->empty()) { scheduler_.capacity_released(); }
                     if (const auto retry = instance_.program->prepare_capture(*request->sequence);
