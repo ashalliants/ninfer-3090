@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1212" width="960" height="1212" role="img" aria-label="Qwen4-35B-A3B decode on one RTX 3090. Ours: 223.6 tok/s with DFlash2 + MTP and 206.2 with MTP2 (five-prompt means, UD-Q4_K_XL, 315 W). Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on the same quant. Ours is faster than every llama.cpp figure and slower than the two DFlash2 reports on code.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1420" width="960" height="1420" role="img" aria-label="Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 241.5 tok/s with DFlash2 + MTP, 231.0 with MTP2 and 159.9 plain (five-prompt means, 315 W); on UD-Q4_K_XL: 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than every MTP and llama.cpp figure and slower than the two DFlash2 reports.">
   <title>Qwen4-35B-A3B on one RTX 3090: against other engines</title>
-  <desc>Qwen4-35B-A3B decode on one RTX 3090. Ours: 223.6 tok/s with DFlash2 + MTP and 206.2 with MTP2 (five-prompt means, UD-Q4_K_XL, 315 W). Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on the same quant. Ours is faster than every llama.cpp figure and slower than the two DFlash2 reports on code.</desc>
+  <desc>Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 241.5 tok/s with DFlash2 + MTP, 231.0 with MTP2 and 159.9 plain (five-prompt means, 315 W); on UD-Q4_K_XL: 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than every MTP and llama.cpp figure and slower than the two DFlash2 reports.</desc>
 
   <style>
     .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
@@ -20,110 +20,134 @@
     }
   </style>
   <defs><pattern id="hatch-rtx3090-qwen4-35b-a3b" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="hatchbg"/><line x1="0" y1="0" x2="0" y2="6" class="hatchln" stroke-width="2"/></pattern></defs>
-  <rect x="1" y="1" width="958" height="1210" rx="14" class="surface" stroke-width="1"/>
+  <rect x="1" y="1" width="958" height="1418" rx="14" class="surface" stroke-width="1"/>
   <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">Qwen4-35B-A3B on one RTX 3090: against other engines</text>
-  <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">ashalliants/ninfer-3090 through ninfer-serve with Unsloth&#x27;s UD-Q4_K_XL. Every other bar is a third-party report</text>
-  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">(hatched): another machine, another quant (mostly the smaller UD-IQ4_XS), another prompt and an unstated power</text>
-  <text x="32.0" y="110.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">limit, none re-run by us. Read the order, not the ratios.</text>
+  <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">ashalliants/ninfer-3090 through ninfer-serve, on Unsloth&#x27;s UD-IQ4_XS (the quant most reports use) and UD-Q4_K_XL</text>
+  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">(our published build). Every other bar is a third-party report (hatched): another machine, another prompt and an</text>
+  <text x="32.0" y="110.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">unstated power limit, none re-run by us. Read the order, not the ratios.</text>
   <text x="32.0" y="151.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Decode, one request, against other engines (tok/s)</text>
   <text x="32.0" y="171.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Ours are the mean of five prompts (code, story, a word problem, Chinese, French); each reported figure is one number, usually on code.</text>
-  <text x="32.0" y="186.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Ours on code: 220.3 with MTP2, 202.7 with DFlash2 + MTP.</text>
+  <text x="32.0" y="186.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Ours on code, UD-IQ4_XS: 228.4 with MTP2, 224.4 with DFlash2 + MTP, 161.3 plain.</text>
   <text x="32.0" y="225.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, DFlash2 + MTP</text>
-  <text x="196.8" y="225.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_XL, greedy, 600 tokens, 32K context</text>
-  <path class="ours" d="M32.0,231.0 h596.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-596.7 z"><title>Ours, DFlash2 + MTP UD-Q4_K_XL, greedy, 600 tokens, 32K context: 223.6</title></path>
-  <text x="638.7" y="242.5" class="t1" font-size="12" font-weight="600" text-anchor="start">223.6</text>
+  <text x="196.8" y="225.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, greedy, 600 tokens, 32K context</text>
+  <path class="ours" d="M32.0,231.0 h644.8 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-644.8 z"><title>Ours, DFlash2 + MTP UD-IQ4_XS, greedy, 600 tokens, 32K context: 241.5</title></path>
+  <text x="686.8" y="242.5" class="t1" font-size="12" font-weight="600" text-anchor="start">241.5</text>
   <text x="32.0" y="269.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, MTP2</text>
-  <text x="122.5" y="269.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">same prompts and sitting (210.8 on the model card&#x27;s earlier prompts)</text>
-  <path class="alt" d="M32.0,275.0 h550.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-550.0 z"><title>Ours, MTP2 same prompts and sitting (210.8 on the model card&#x27;s earlier prompts): 206.2</title></path>
-  <text x="592.0" y="286.5" class="t1" font-size="12" font-weight="600" text-anchor="start">206.2</text>
-  <text x="32.0" y="313.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">inference.rs, DFlash2</text>
-  <text x="192.2" y="313.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, 3 drafts, code, 128K context</text>
-  <path class="rep" d="M32.0,319.0 h708.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-708.0 z"><title>inference.rs, DFlash2 UD-IQ4_XS, 3 drafts, code, 128K context: 265</title></path>
-  <text x="750.0" y="330.5" class="t2" font-size="12" font-weight="400" text-anchor="start">265 reported</text>
-  <text x="32.0" y="357.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Strata, DFlash2</text>
-  <text x="148.8" y="357.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, int8 KV, 41K context (203 at 249K), Windows</text>
-  <path class="rep" d="M32.0,363.0 h691.8 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-691.8 z"><title>Strata, DFlash2 UD-IQ4_XS, int8 KV, 41K context (203 at 249K), Windows: 259</title></path>
-  <text x="733.8" y="374.5" class="t2" font-size="12" font-weight="400" text-anchor="start">259 reported</text>
-  <text x="32.0" y="401.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">FreeToken, MTP</text>
-  <text x="141.5" y="401.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, external Q8_0 MTP head, short code prompt</text>
-  <path class="rep" d="M32.0,407.0 h528.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-528.0 z"><title>FreeToken, MTP UD-IQ4_XS, external Q8_0 MTP head, short code prompt: 198</title></path>
-  <text x="570.0" y="418.5" class="t2" font-size="12" font-weight="400" text-anchor="start">198 reported</text>
-  <text x="32.0" y="445.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Strata</text>
-  <text x="83.5" y="445.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_M, greedy; context and drafts not stated</text>
-  <path class="rep" d="M32.0,451.0 h454.3 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-454.3 z"><title>Strata UD-Q4_K_M, greedy; context and drafts not stated: 170.6</title></path>
-  <text x="496.3" y="462.5" class="t2" font-size="12" font-weight="400" text-anchor="start">170.6 reported</text>
-  <text x="32.0" y="489.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp, patched MoE kernel, MTP K=2</text>
-  <text x="315.5" y="489.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, 4K context (stock K=1: 147.1)</text>
-  <path class="rep" d="M32.0,495.0 h422.1 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-422.1 z"><title>llama.cpp, patched MoE kernel, MTP K=2 UD-IQ4_XS, 4K context (stock K=1: 147.1): 158.6</title></path>
-  <text x="464.1" y="506.5" class="t2" font-size="12" font-weight="400" text-anchor="start">158.6 reported</text>
-  <text x="32.0" y="533.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp b12973, native MTP</text>
-  <text x="243.0" y="533.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, 57K context (109.6 without)</text>
-  <path class="rep" d="M32.0,539.0 h392.6 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-392.6 z"><title>llama.cpp b12973, native MTP UD-IQ4_XS, 57K context (109.6 without): 147.6</title></path>
-  <text x="434.6" y="550.5" class="t2" font-size="12" font-weight="400" text-anchor="start">147.6 reported</text>
-  <text x="32.0" y="577.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp b12969, stock</text>
-  <text x="206.8" y="577.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Q4_K_M, 64K context, benchmark run; drafts not stated</text>
-  <path class="rep" d="M32.0,583.0 h300.9 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-300.9 z"><title>llama.cpp b12969, stock Q4_K_M, 64K context, benchmark run; drafts not stated: 113.5</title></path>
-  <text x="342.9" y="594.5" class="t2" font-size="12" font-weight="400" text-anchor="start">113.5 reported</text>
-  <text x="32.0" y="621.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp b12973, MTP 2, tuned</text>
-  <text x="257.5" y="621.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_XL (our quant), 256K context, 14 GB expert cache</text>
-  <path class="rep" d="M32.0,627.0 h290.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-290.7 z"><title>llama.cpp b12973, MTP 2, tuned UD-Q4_K_XL (our quant), 256K context, 14 GB expert cache: 109.7</title></path>
-  <text x="332.7" y="638.5" class="t2" font-size="12" font-weight="400" text-anchor="start">109.7 reported</text>
-  <text x="32.0" y="671.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Ours: DFlash2 beside MTP against MTP2, per prompt (tok/s)</text>
-  <text x="32.0" y="691.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Greedy, 600 tokens, A B B A (two server starts per arm), the server&#x27;s own decode rate; output byte-identical. DFlash2 gives up 2-5% on</text>
-  <text x="32.0" y="706.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">code and the story.</text>
-  <path class="ours" d="M32.0,727.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, DFlash2 + MTP</title></path>
-  <text x="52.0" y="737.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, DFlash2 + MTP</text>
-  <path class="alt" d="M207.8,727.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, MTP2</title></path>
-  <text x="227.8" y="737.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, MTP2</text>
-  <line x1="152.0" y1="753.0" x2="152.0" y2="994.0" class="base" stroke-width="1"/>
-  <text x="152.0" y="1008.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">0</text>
-  <line x1="316.0" y1="753.0" x2="316.0" y2="994.0" class="grid" stroke-width="1"/>
-  <text x="316.0" y="1008.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">100</text>
-  <line x1="480.0" y1="753.0" x2="480.0" y2="994.0" class="grid" stroke-width="1"/>
-  <text x="480.0" y="1008.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">200</text>
-  <line x1="644.0" y1="753.0" x2="644.0" y2="994.0" class="grid" stroke-width="1"/>
-  <text x="644.0" y="1008.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">300</text>
-  <line x1="808.0" y1="753.0" x2="808.0" y2="994.0" class="grid" stroke-width="1"/>
-  <text x="808.0" y="1008.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">400</text>
-  <text x="142.0" y="775.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">code</text>
-  <path class="ours" d="M152.0,757.0 h328.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-328.4 z"><title>Ours, DFlash2 + MTP: code 202.7 tok/s</title></path>
-  <text x="489.4" y="767.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">202.7</text>
-  <path class="alt" d="M152.0,772.0 h334.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-334.8 z"><title>Ours, MTP2: code 206.6 tok/s</title></path>
-  <text x="495.8" y="782.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">206.6</text>
-  <text x="142.0" y="816.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">story</text>
-  <path class="ours" d="M152.0,798.0 h288.7 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-288.7 z"><title>Ours, DFlash2 + MTP: story 178.5 tok/s</title></path>
-  <text x="449.7" y="808.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">178.5</text>
-  <path class="alt" d="M152.0,813.0 h303.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-303.5 z"><title>Ours, MTP2: story 187.5 tok/s</title></path>
-  <text x="464.5" y="823.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">187.5</text>
-  <text x="142.0" y="857.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">word problem</text>
-  <path class="ours" d="M152.0,839.0 h509.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-509.2 z"><title>Ours, DFlash2 + MTP: word problem 312.9 tok/s</title></path>
-  <text x="670.2" y="849.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">312.9</text>
-  <path class="alt" d="M152.0,854.0 h380.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-380.3 z"><title>Ours, MTP2: word problem 234.3 tok/s</title></path>
-  <text x="541.3" y="864.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">234.3</text>
-  <text x="142.0" y="898.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">maths</text>
-  <path class="ours" d="M152.0,880.0 h441.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-441.6 z"><title>Ours, DFlash2 + MTP: maths 271.7 tok/s</title></path>
-  <text x="602.6" y="890.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">271.7</text>
-  <path class="alt" d="M152.0,895.0 h363.9 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-363.9 z"><title>Ours, MTP2: maths 224.3 tok/s</title></path>
-  <text x="524.9" y="905.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">224.3</text>
-  <text x="142.0" y="939.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Chinese</text>
-  <path class="ours" d="M152.0,921.0 h312.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-312.2 z"><title>Ours, DFlash2 + MTP: Chinese 192.8 tok/s</title></path>
-  <text x="473.2" y="931.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">192.8</text>
-  <path class="alt" d="M152.0,936.0 h312.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-312.5 z"><title>Ours, MTP2: Chinese 193 tok/s</title></path>
-  <text x="473.5" y="946.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">193</text>
-  <text x="142.0" y="980.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">French</text>
-  <path class="ours" d="M152.0,962.0 h375.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-375.2 z"><title>Ours, DFlash2 + MTP: French 231.2 tok/s</title></path>
-  <text x="536.2" y="972.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">231.2</text>
-  <path class="alt" d="M152.0,977.0 h339.7 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-339.7 z"><title>Ours, MTP2: French 209.6 tok/s</title></path>
-  <text x="500.7" y="987.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">209.6</text>
-  <text x="808.0" y="1024.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
-  <line x1="32" y1="1036.0" x2="928" y2="1036.0" class="grid" stroke-width="1"/>
-  <text x="32.0" y="1054.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Where we lose: Strata&#x27;s and inference.rs&#x27;s DFlash2 reports are above ours on code (259 and 265 against 202.7-220.3, about 0.8x), on</text>
-  <text x="32.0" y="1069.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">the smaller UD-IQ4_XS quant. We are above every llama.cpp figure (1.4-2.0x on the MTP ones) and above FreeToken&#x27;s MTP figure (1.13x).</text>
-  <text x="32.0" y="1087.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine&#x27;s 450 and seppia&#x27;s 598 (seppia&#x27;s is a</text>
-  <text x="32.0" y="1102.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose</text>
-  <text x="32.0" y="1117.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, &quot;Qwen4-35B-A3B against other engines&#x27;</text>
-  <text x="32.0" y="1132.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">reported RTX 3090 figures&quot;.</text>
-  <text x="32.0" y="1153.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8 · 315 W limit, throttle sampled through the run (power cap only) · 2026-12-06 · ours:</text>
-  <text x="32.0" y="1168.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">v0.24.0 (MTP2: #724/#725, 2026-12-05; DFlash2 + MTP A/B, 2026-12-06) · other engines&#x27; figures are third-party reported (hatched), not</text>
-  <text x="32.0" y="1183.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">run here; sources in docs/performance.md</text>
+  <text x="122.5" y="269.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, same prompts and sitting</text>
+  <path class="ours" d="M32.0,275.0 h616.6 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-616.6 z"><title>Ours, MTP2 UD-IQ4_XS, same prompts and sitting: 231</title></path>
+  <text x="658.6" y="286.5" class="t1" font-size="12" font-weight="600" text-anchor="start">231</text>
+  <text x="32.0" y="313.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, DFlash2 + MTP</text>
+  <text x="196.8" y="313.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_XL (our published build), v0.24.0</text>
+  <path class="alt" d="M32.0,319.0 h596.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-596.7 z"><title>Ours, DFlash2 + MTP UD-Q4_K_XL (our published build), v0.24.0: 223.6</title></path>
+  <text x="638.7" y="330.5" class="t1" font-size="12" font-weight="600" text-anchor="start">223.6</text>
+  <text x="32.0" y="357.0" class="t1" font-size="12.5" font-weight="600" text-anchor="start">Ours, MTP2</text>
+  <text x="122.5" y="357.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_XL, same prompts as above, v0.24.0</text>
+  <path class="alt" d="M32.0,363.0 h550.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-550.0 z"><title>Ours, MTP2 UD-Q4_K_XL, same prompts as above, v0.24.0: 206.2</title></path>
+  <text x="592.0" y="374.5" class="t1" font-size="12" font-weight="600" text-anchor="start">206.2</text>
+  <text x="32.0" y="401.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">inference.rs, DFlash2</text>
+  <text x="192.2" y="401.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, 3 drafts, code, 128K context</text>
+  <path class="rep" d="M32.0,407.0 h708.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-708.0 z"><title>inference.rs, DFlash2 UD-IQ4_XS, 3 drafts, code, 128K context: 265</title></path>
+  <text x="750.0" y="418.5" class="t2" font-size="12" font-weight="400" text-anchor="start">265 reported</text>
+  <text x="32.0" y="445.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Strata, DFlash2</text>
+  <text x="148.8" y="445.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, int8 KV, 41K context (203 at 249K), Windows</text>
+  <path class="rep" d="M32.0,451.0 h691.8 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-691.8 z"><title>Strata, DFlash2 UD-IQ4_XS, int8 KV, 41K context (203 at 249K), Windows: 259</title></path>
+  <text x="733.8" y="462.5" class="t2" font-size="12" font-weight="400" text-anchor="start">259 reported</text>
+  <text x="32.0" y="489.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">FreeToken, MTP</text>
+  <text x="141.5" y="489.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, external Q8_0 MTP head, short code prompt</text>
+  <path class="rep" d="M32.0,495.0 h528.0 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-528.0 z"><title>FreeToken, MTP UD-IQ4_XS, external Q8_0 MTP head, short code prompt: 198</title></path>
+  <text x="570.0" y="506.5" class="t2" font-size="12" font-weight="400" text-anchor="start">198 reported</text>
+  <text x="32.0" y="533.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Strata</text>
+  <text x="83.5" y="533.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_M, greedy; context and drafts not stated</text>
+  <path class="rep" d="M32.0,539.0 h454.3 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-454.3 z"><title>Strata UD-Q4_K_M, greedy; context and drafts not stated: 170.6</title></path>
+  <text x="496.3" y="550.5" class="t2" font-size="12" font-weight="400" text-anchor="start">170.6 reported</text>
+  <text x="32.0" y="577.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp, patched MoE kernel, MTP K=2</text>
+  <text x="315.5" y="577.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, 4K context (stock K=1: 147.1)</text>
+  <path class="rep" d="M32.0,583.0 h422.1 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-422.1 z"><title>llama.cpp, patched MoE kernel, MTP K=2 UD-IQ4_XS, 4K context (stock K=1: 147.1): 158.6</title></path>
+  <text x="464.1" y="594.5" class="t2" font-size="12" font-weight="400" text-anchor="start">158.6 reported</text>
+  <text x="32.0" y="621.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp b12973, native MTP</text>
+  <text x="243.0" y="621.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS, 57K context (109.6 without)</text>
+  <path class="rep" d="M32.0,627.0 h392.6 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-392.6 z"><title>llama.cpp b12973, native MTP UD-IQ4_XS, 57K context (109.6 without): 147.6</title></path>
+  <text x="434.6" y="638.5" class="t2" font-size="12" font-weight="400" text-anchor="start">147.6 reported</text>
+  <text x="32.0" y="665.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp b12969, stock</text>
+  <text x="206.8" y="665.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Q4_K_M, 64K context, benchmark run; drafts not stated</text>
+  <path class="rep" d="M32.0,671.0 h300.9 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-300.9 z"><title>llama.cpp b12969, stock Q4_K_M, 64K context, benchmark run; drafts not stated: 113.5</title></path>
+  <text x="342.9" y="682.5" class="t2" font-size="12" font-weight="400" text-anchor="start">113.5 reported</text>
+  <text x="32.0" y="709.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">llama.cpp b12973, MTP 2, tuned</text>
+  <text x="257.5" y="709.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">UD-Q4_K_XL (our quant), 256K context, 14 GB expert cache</text>
+  <path class="rep" d="M32.0,715.0 h290.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-290.7 z"><title>llama.cpp b12973, MTP 2, tuned UD-Q4_K_XL (our quant), 256K context, 14 GB expert cache: 109.7</title></path>
+  <text x="332.7" y="726.5" class="t2" font-size="12" font-weight="400" text-anchor="start">109.7 reported</text>
+  <text x="32.0" y="759.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Ours on UD-IQ4_XS: DFlash2 beside MTP, MTP2 and plain, per prompt (tok/s)</text>
+  <text x="32.0" y="779.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Greedy, 600 tokens, A B B A (two server starts per arm, the median of three runs per cell, the two passes averaged), the server&#x27;s own</text>
+  <text x="32.0" y="794.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">decode rate. DFlash2 + MTP gives up 2-10% to MTP2 on code, the story and Chinese.</text>
+  <path class="ours" d="M32.0,815.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, DFlash2 + MTP</title></path>
+  <text x="52.0" y="825.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, DFlash2 + MTP</text>
+  <path class="alt" d="M207.8,815.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, MTP2</title></path>
+  <text x="227.8" y="825.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, MTP2</text>
+  <path class="prev" d="M318.2,815.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, plain</title></path>
+  <text x="338.2" y="825.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, plain</text>
+  <line x1="152.0" y1="841.0" x2="152.0" y2="1172.0" class="base" stroke-width="1"/>
+  <text x="152.0" y="1186.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">0</text>
+  <line x1="316.0" y1="841.0" x2="316.0" y2="1172.0" class="grid" stroke-width="1"/>
+  <text x="316.0" y="1186.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">100</text>
+  <line x1="480.0" y1="841.0" x2="480.0" y2="1172.0" class="grid" stroke-width="1"/>
+  <text x="480.0" y="1186.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">200</text>
+  <line x1="644.0" y1="841.0" x2="644.0" y2="1172.0" class="grid" stroke-width="1"/>
+  <text x="644.0" y="1186.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">300</text>
+  <line x1="808.0" y1="841.0" x2="808.0" y2="1172.0" class="grid" stroke-width="1"/>
+  <text x="808.0" y="1186.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">400</text>
+  <text x="142.0" y="871.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">code</text>
+  <path class="ours" d="M152.0,845.0 h364.0 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-364.0 z"><title>Ours, DFlash2 + MTP: code 224.4 tok/s</title></path>
+  <text x="525.0" y="855.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">224.4</text>
+  <path class="alt" d="M152.0,860.0 h370.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-370.6 z"><title>Ours, MTP2: code 228.4 tok/s</title></path>
+  <text x="531.6" y="870.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">228.4</text>
+  <path class="prev" d="M152.0,875.0 h260.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-260.5 z"><title>Ours, plain: code 161.3 tok/s</title></path>
+  <text x="421.5" y="885.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">161.3</text>
+  <text x="142.0" y="927.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">story</text>
+  <path class="ours" d="M152.0,901.0 h299.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-299.6 z"><title>Ours, DFlash2 + MTP: story 185.1 tok/s</title></path>
+  <text x="460.6" y="911.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">185.1</text>
+  <path class="alt" d="M152.0,916.0 h333.7 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-333.7 z"><title>Ours, MTP2: story 205.9 tok/s</title></path>
+  <text x="494.7" y="926.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">205.9</text>
+  <path class="prev" d="M152.0,931.0 h259.7 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-259.7 z"><title>Ours, plain: story 160.8 tok/s</title></path>
+  <text x="420.7" y="941.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">160.8</text>
+  <text x="142.0" y="983.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">word problem</text>
+  <path class="ours" d="M152.0,957.0 h540.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-540.5 z"><title>Ours, DFlash2 + MTP: word problem 332 tok/s</title></path>
+  <text x="701.5" y="967.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">332</text>
+  <path class="alt" d="M152.0,972.0 h420.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-420.4 z"><title>Ours, MTP2: word problem 258.8 tok/s</title></path>
+  <text x="581.4" y="982.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">258.8</text>
+  <path class="prev" d="M152.0,987.0 h258.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-258.1 z"><title>Ours, plain: word problem 159.8 tok/s</title></path>
+  <text x="419.1" y="997.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">159.8</text>
+  <text x="142.0" y="1039.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">maths</text>
+  <path class="ours" d="M152.0,1013.0 h464.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-464.5 z"><title>Ours, DFlash2 + MTP: maths 285.7 tok/s</title></path>
+  <text x="625.5" y="1023.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">285.7</text>
+  <path class="alt" d="M152.0,1028.0 h418.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-418.5 z"><title>Ours, MTP2: maths 257.6 tok/s</title></path>
+  <text x="579.5" y="1038.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">257.6</text>
+  <path class="prev" d="M152.0,1043.0 h259.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-259.2 z"><title>Ours, plain: maths 160.5 tok/s</title></path>
+  <text x="420.2" y="1053.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">160.5</text>
+  <text x="142.0" y="1095.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Chinese</text>
+  <path class="ours" d="M152.0,1069.0 h325.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-325.6 z"><title>Ours, DFlash2 + MTP: Chinese 201 tok/s</title></path>
+  <text x="486.6" y="1079.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">201</text>
+  <path class="alt" d="M152.0,1084.0 h351.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-351.6 z"><title>Ours, MTP2: Chinese 216.8 tok/s</title></path>
+  <text x="512.6" y="1094.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">216.8</text>
+  <path class="prev" d="M152.0,1099.0 h256.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-256.6 z"><title>Ours, plain: Chinese 158.9 tok/s</title></path>
+  <text x="417.6" y="1109.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">158.9</text>
+  <text x="142.0" y="1151.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">French</text>
+  <path class="ours" d="M152.0,1125.0 h430.9 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-430.9 z"><title>Ours, DFlash2 + MTP: French 265.2 tok/s</title></path>
+  <text x="591.9" y="1135.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">265.2</text>
+  <path class="alt" d="M152.0,1140.0 h398.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-398.1 z"><title>Ours, MTP2: French 245.2 tok/s</title></path>
+  <text x="559.1" y="1150.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">245.2</text>
+  <path class="prev" d="M152.0,1155.0 h256.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-256.3 z"><title>Ours, plain: French 158.7 tok/s</title></path>
+  <text x="417.3" y="1165.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">158.7</text>
+  <text x="808.0" y="1202.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
+  <line x1="32" y1="1214.0" x2="928" y2="1214.0" class="grid" stroke-width="1"/>
+  <text x="32.0" y="1232.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Where we lose: inference.rs&#x27;s DFlash2 report on code (265 against our 224.4 with DFlash2 + MTP and 228.4 with MTP2 on the same</text>
+  <text x="32.0" y="1247.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS quant, 0.85-0.86x) and, narrowly, Strata&#x27;s 259 (our six-prompt mean with DFlash2 is 248.9, 0.96x; their prompt is not</text>
+  <text x="32.0" y="1262.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">stated). We are above every MTP and llama.cpp figure (1.15x FreeToken&#x27;s 198 on code, 1.46-1.57x llama.cpp&#x27;s MTP figures) and above</text>
+  <text x="32.0" y="1277.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">inference.rs&#x27;s plain 141 (161.3 on code).</text>
+  <text x="32.0" y="1295.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine&#x27;s 450 and seppia&#x27;s 598 (seppia&#x27;s is a</text>
+  <text x="32.0" y="1310.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose</text>
+  <text x="32.0" y="1325.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, &quot;Qwen4-35B-A3B against other engines&#x27;</text>
+  <text x="32.0" y="1340.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">reported RTX 3090 figures&quot;.</text>
+  <text x="32.0" y="1361.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8 · 315 W limit, throttle sampled through the run (power cap only) · 2026-12-06 · ours:</text>
+  <text x="32.0" y="1376.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">7cba05c, int8 mixers by default (UD-IQ4_XS, 2026-12-06); v0.24.0 (UD-Q4_K_XL: MTP2 #724/#725, DFlash2 + MTP A/B, 2026-12-06) · other</text>
+  <text x="32.0" y="1391.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">engines&#x27; figures are third-party reported (hatched), not run here; sources in docs/performance.md</text>
 </svg>

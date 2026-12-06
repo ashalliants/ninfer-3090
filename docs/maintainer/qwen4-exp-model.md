@@ -61,7 +61,9 @@ What differs from Flash-Next, and where:
   indexer, the drafter) take the generic BF16 route (`shapes/generic.cu`), which also serves
   `linear_columnwise` for any shape. The composed hyper-connection mixer serves H up to 6144. The
   fused BF16 mixer serves S = 4 with H = 2560 or 2048: at H = 2048 K1a takes 13 rows a CTA and K1b
-  26 features a CTA. The int8 mixer and the fused read stay H = 2560 only.
+  26 features a CTA. The int8 mixer and the fused read serve H = 2560 and 2048 (K1b's
+  features a CTA stay 32, one A8 group, so H = 2048 runs 64 CTAs); Qwen4-35B-A3B makes the int8 copies by
+  default on sm_80+ when the expert cache keeps 95% of the experts beside them (Program constructor).
 - **Formats.** The dense projections must be in a registered linear format: IQ4_XS, IQ3_S, Q4_K,
   Q5_K, Q6_K or Q8_0 (IQ4_NL and Q2_0 for the shared-expert down). There is no linear route for
   IQ2_*, IQ3_XXS or IQ1_M, so an "IQ2" or "IQ3_XXS" mix may use those types only for routed
@@ -176,7 +178,19 @@ which has one type throughout.
   `ninfer_offloaded_moe_cpu_test`). sm_70's FP16 tensor-core prefill kernels (`expert_hmma_sm70.cu`) do not take
   these pairs: a wide call of these layers runs the canonical narrow kernels instead. The RTX 3090 build reads a
   Q4_K down in place, like the other K-quants; its IQ3 and IQ4_XS downs are staged.
-- **Not measured.** No speed, quality or end-to-end serve has been run on any of these quants yet. Only their
+- **UD-IQ4_XS, measured on the RTX 3090** (2026-12-06, commit `7cba05c`). Converted from the real GGUF with no
+  converter change in 76 s on the CPU: a 20.9 GB model (863 objects) and an 11.7 GB n-gram volume, which differs from
+  UD-Q4_K_XL's only in its volume id (shard 2, the engram, is byte-identical between the two quants). Every routed
+  expert fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter), so it serves without reading experts from
+  host RAM. A B B A, two server starts per arm, median of three, 315 W, throttle sampled through the run (power cap
+  and idle only), five-prompt greedy means: **159.9 tok/s without drafts, 231.0 with MTP2, 241.5 with DFlash2 beside
+  MTP** (248.9 over six prompts with maths). On code: 161.3, 228.4 and 224.4. The int8 hyper-connection mixers, on
+  by default here because the expert cache keeps 95% of the experts beside them, account for +10% without drafts,
+  +11% with MTP2 and +5% with DFlash2 (`--no-hc-int8`: 145.0, 208.9, 229.6). Holding the n-gram volume in RAM with
+  `--ngram-ram-mib auto --ngram-flag-wait` added 1.8% with DFlash2 in another sitting. Against other engines:
+  [docs/performance.md](../performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
+  Not measured: quality (perplexity, KL divergence, tasks), prefill, long contexts.
+- **The rest not measured.** No speed, quality or end-to-end serve has been run on the other quants yet. Only their
   headers were checked: every one passes the converter's checks (tensor names, shapes and formats), and the
   synthetic GGUF tests convert each pair byte for byte.
 - **Still refused.** UD-IQ1_S (IQ1_S gate/up), UD-IQ1_M, UD-IQ2_XXS and UD-IQ2_XS (IQ2_XS or IQ2_S downs) have
