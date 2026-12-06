@@ -485,7 +485,7 @@ std::string serve_usage_text(const char* argv0) {
            "images when "
            "the model was converted with "
            "--mmproj (its vision tower stays in host memory and borrows expert-cache memory per image)\n"
-           "       --ngram-draft-tokens 15 adds n-gram copy drafting beside --spec dflash2: when the "
+           "       --ngram-draft-tokens 15 adds n-gram copy drafting beside --spec dflash2 or --spec mtp (mixed speculation, one lane): when the "
            "text being written already appeared in the request (a tool result, the prompt or the "
            "output so far), a round verifies up to 15 copied tokens instead of the draft model's "
            "proposal; verification licenses every token, so a wrong copy costs speed, never "

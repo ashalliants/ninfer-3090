@@ -107,9 +107,9 @@ inline void validate_ngram_cli_options(const SpeculativeOptions& options) {
             "--ngram-draft-tokens must be 0 (off) or 15; wider copy windows (31, 63) are not "
             "built yet");
     }
-    if (options.backend != SpeculativeBackend::DFlash2) {
+    if (options.backend != SpeculativeBackend::DFlash2 && options.backend != SpeculativeBackend::Mtp) {
         throw std::invalid_argument(
-            "--ngram-draft-tokens copies beside DFlash2 and requires --spec dflash2");
+            "--ngram-draft-tokens copies beside DFlash2 or MTP and requires --spec dflash2 or --spec mtp");
     }
 }
 

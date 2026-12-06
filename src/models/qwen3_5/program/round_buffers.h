@@ -382,6 +382,11 @@ struct MtpDecodeState {
     // tensor contiguous at k + 1 columns (k drafts, k - 1 AR steps, at least one) a row. The host
     // stages and reads such a round at those strides; nothing in the frame outlives its round.
     [[nodiscard]] MtpDecodeState narrowed(std::uint32_t k) const;
+    // The same, for a round that verifies `verify_drafts` drafts (verify_drafts + 1 columns) and
+    // proposes `proposal_drafts` for the next round: an n-gram copy round verifies the copy
+    // window and proposes the batch's MTP window. narrowed(k) is verification_view(k, k).
+    [[nodiscard]] MtpDecodeState verification_view(std::uint32_t verify_drafts,
+                                                   std::uint32_t proposal_drafts) const;
 };
 
 struct DFlashDecodeState {
