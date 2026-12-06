@@ -10,8 +10,8 @@
       "file": "v100-headline.svg",
       "title": "One Tesla V100 32 GB: faster than the next-best engine",
       "subtitle": "Speed of ashalliants/ninfer-3090 divided by the fastest other engine we could run or find for each model on the same card. Above 1.0x means ours is faster. Decode is the geometric mean over the prompts in each model's chart.",
-      "desc": "Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Inkling-2-Mini vs Strata's reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).",
-      "build": "35B-A3B #614/#618/#621, 27B d309f3d8, Flash-Next fdcac347 (#611), Inkling-2-Mini 2026-11-28 (DFlash2) and #596",
+      "desc": "Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Qwen4-35B-A3B vs llama.cpp's reported figure: 1.19x decode, prefill not compared. Inkling-2-Mini vs Strata's reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).",
+      "build": "35B-A3B #614/#618/#621, 27B d309f3d8, Flash-Next fdcac347 (#611), Inkling-2-Mini 2026-11-28 (DFlash2) and #596, Qwen4-35B-A3B #726 (2026-12-05)",
       "panels": [
         {"type": "ratio", "columns": ["Decode", "Prefill"], "max": 2.0,
          "rows": [
@@ -29,6 +29,10 @@
               {"ours": [89.2, 126.0, 83.6, 84.3, 120.0], "theirs": [86.8, 124.7, 83.3, 78.4, 119.8], "detail": "5 prompts; ahead on all five, by 0.2% to 8%"},
               {"none": "Not compared: Lapilli's Flash-Next prefill was not measured on this box"}]},
            {"section": "Third-party reported figures (hatched): different boxes and conditions"},
+           {"model": "Qwen4-35B-A3B", "versus": "vs llama.cpp, reported on llamaperf (the fastest single 32 GB V100 figure found)",
+            "cells": [
+              {"ours": [105.2, 163.2, 95.8, 108.5, 163.1], "theirs": [103.8, 103.8, 103.8, 103.8, 103.8], "reported": true, "detail": "ours: DFlash2 + MTP on Q8_0 (the heavier quant), five prompts at temperature 0.6, against one reported llama.cpp figure: UD-Q4_K_XL at 128K context, prompt not stated. Behind on Chinese (95.8)."},
+              {"none": "Not compared: no single 32 GB V100 prefill figure was reported for this model"}]},
            {"model": "Inkling-2-Mini", "versus": "vs Strata, reported on its model card (the fastest other figure found)",
             "cells": [
               {"ours": [129.0], "theirs": [70.5], "reported": true, "detail": "ours: the DFlash2 drafter (112.5 with DSpark), 12-chat average at 262,144 context, full Q8_K_XL (23.9 GB). Strata runs smaller packs (SQ-20 19.4 GB / SQ-10 10.5 GB); its decode figure doesn't say which"},
@@ -130,12 +134,22 @@
     {
       "file": "v100-qwen4-35b-a3b.svg",
       "title": "Qwen4-35B-A3B on one Tesla V100 32 GB",
-      "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, 200 W, no thermal throttling. No other engine has been measured with this model on this card yet, so each bar is set against our own earlier build or another mode.",
-      "desc": "Qwen4-35B-A3B on one Tesla V100: decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.",
+      "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, 200 W, no thermal throttling, set against every other single 32 GB V100 figure we found for this model. Those are third-party reported (hatched): other boxes, quants and prompts, not re-run by us. Grey bars are our own earlier builds or another model on our engine.",
+      "desc": "Qwen4-35B-A3B on one Tesla V100: decode against the other engines' reported single-card figures; decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.",
       "date": "2026-12-04 to 2026-12-06",
-      "footnote": "no other engine measured with this model on this card; grey bars are our own earlier builds or Qwen3.6-35B-A3B on our engine",
+      "footnote": "other engines' figures are third-party reported (hatched), not measured on this box; sources in docs/tesla-v100.md",
       "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), prefill #727/#728, batch labelling #727-#729 (2026-12-06)",
       "panels": [
+        {"type": "rows", "title": "Decode against other engines, one V100 32 GB (tok/s)", "note": "Ours on Q8_0, the heavier quant. Each reported figure is one number with the prompt not stated, so ours are shown on code and as the geometric mean of our five prompts.",
+         "rows": [
+           {"label": "Ours, DFlash2 + MTP, code", "detail": "Q8_0, temperature 0.6", "value": 163.2, "kind": "ours"},
+           {"label": "Ours, DFlash2 + MTP, five-prompt geometric mean", "detail": "story, code, Chinese, French, thinking (123.6-123.8)", "value": 123.8, "kind": "ours"},
+           {"label": "Ours, MTP2 alone, five-prompt geometric mean", "detail": "118.9-119.0", "value": 119.0, "kind": "alt"},
+           {"label": "llama.cpp (llamaperf report)", "detail": "UD-Q4_K_XL, 128K context; MTP use not stated", "value": 103.8, "kind": "reported"},
+           {"label": "llama.cpp (same report)", "detail": "Q6_K_XL, MTP 2, 16K context, short prompt", "value": 96.3, "kind": "reported"},
+           {"label": "Project Maya", "detail": "Q8_0, MTP drafter, 20K context, V100-SXM2", "value": 47.6, "kind": "reported"},
+           {"label": "Engine not stated (llamaperf report)", "detail": "UD-Q4_K_XL, experts in host RAM", "value": 34.0, "kind": "reported"}
+         ]},
         {"type": "grouped", "title": "Decode, one request (tok/s)", "note": "Q8_0 artifact at a 1,048,576-token envelope with --cpu-verify-misses, warm cache, temperature 0.6 (seed 7), 512 tokens. The best of A B B A runs. Greedy maths with DFlash2 + MTP: 253.6 tok/s.",
          "groups": ["story", "code", "Chinese", "French", "thinking"],
          "series": [
@@ -162,6 +176,7 @@
          ]}
       ],
       "notes": [
+        "Strata, the fastest other engine found for this model on a V100, has only 16 GB-card figures (103.5 code, 66.2 prose at 32K; 1,363-1,382 tok/s prefill to 260K). Two 32 GB cards are faster than our one (sfnx: 249 code, about 5,000 tok/s prefill). docs/tesla-v100.md lists them; only single 32 GB cards are charted.",
         "DFlash2 + MTP leads on code and thinking (+17% and +22% over MTP2) and gives up 4-8% on prose; the launcher drafts with it when the drafter is downloaded. The context runs to 1,048,576 tokens (needle found at 251K and 840K); 840K prefilled at 842 tok/s on an earlier build, not re-measured.",
         "With one request in flight Qwen4-35B-A3B labels slower than Qwen3.6-35B-A3B (5.38 against 5.85 requests/s); with 8 in flight and batched prefill it is faster (8.21 against 6.67)."
       ]
