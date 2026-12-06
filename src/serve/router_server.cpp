@@ -837,6 +837,10 @@ void RouterServer::route_status(const httplib::Request& req, httplib::Response& 
         write_error(req, res, 503, "model_not_loaded", "no model is loaded");
         return;
     }
+    // Each status request is resolved on its own against the model that last served, so two
+    // requests a client sends together can be answered by different models. Name the one that
+    // answered, so a client (the dashboard) can tell when its readings do not belong together.
+    res.set_header("X-Ninfer-Model", lease->model());
     relay(req, res, std::move(*lease), req.method, without_model_param(req.target), {});
 }
 

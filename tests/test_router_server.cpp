@@ -644,6 +644,11 @@ void status_routes() {
            "status routes read the model that served last, not the query's");
     expect(rig.up("b").last().target == "/props", "with the router's query parameter removed");
     expect(get(rig, "/metrics").json["served_by"] == "b", "/metrics too");
+    // Each status request is resolved on its own, so the answer names its model: the dashboard
+    // uses it to drop a /v1/load and /slots pair that came from different models.
+    expect(reply.headers.find("X-Ninfer-Model") != reply.headers.end() &&
+               reply.headers.find("X-Ninfer-Model")->second == "b",
+           "a status reply names the model that answered in X-Ninfer-Model");
     expect(rig.state("a") == ModelState::Unloaded, "and still nothing is woken");
 }
 

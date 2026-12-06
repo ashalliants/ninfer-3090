@@ -84,7 +84,8 @@ const storage = new Map();
 const clipboard = [];
 
 // Scripted server: handlers are keyed "METHOD /path" and may return a promise to hold an answer.
-const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => (typeof body === "string" ? body : JSON.stringify(body)) });
+const reply = (status, body, headers = {}) => ({ ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => headers[k] ?? null }, text: async () => (typeof body === "string" ? body : JSON.stringify(body)) });
 const fetchLog = [];
 const handlers = {};
 async function fetchMock(url, init = {}) {
@@ -95,7 +96,8 @@ async function fetchMock(url, init = {}) {
 }
 const count = (method, url) => fetchLog.filter((f) => f.method === method && f.url === url).length;
 
-const server = { model: "Alpha", slots: [], slotsStatus: 200 };
+// A router names the model that answered each status request in X-Ninfer-Model.
+const server = { model: "Alpha", slots: [], slotsStatus: 200, beforeSlots: null };
 const modelList = (rows) => ({
   object: "list",
   data: rows.map(([id, st]) => ({ id, object: "model", max_model_len: 4096, context_length: 4096,
@@ -106,9 +108,12 @@ const lane = (id, req, state = "decoding") => ({ id, state, request_id: req, pro
 const METRICS = "ninfer_decode_tokens_total 100\nninfer_prefill_tokens_total 100\nninfer_spec_decode_draft_window 0\n";
 function resetServer() {
   handlers["GET /metrics"] = () => reply(200, METRICS);
-  handlers["GET /v1/load"] = () => reply(200, { model: server.model, requests: { running: 0, waiting: 0, queue_total: 0 },
-    capacity: { max_concurrency: 2, kv_capacity_tokens: 1000 }, occupancy: { device_main_kv_tokens: 10 } });
-  handlers["GET /slots"] = () => (server.slotsStatus === 200 ? reply(200, server.slots) : reply(server.slotsStatus, { error: { message: "model is unloaded" } }));
+  handlers["GET /v1/load"] = () => { const model = server.model; return reply(200, { model, requests: { running: 0, waiting: 0, queue_total: 0 },
+    capacity: { max_concurrency: 2, kv_capacity_tokens: 1000 }, occupancy: { device_main_kv_tokens: 10 } }, { "X-Ninfer-Model": model }); };
+  handlers["GET /slots"] = () => {
+    if (server.beforeSlots) { const f = server.beforeSlots; server.beforeSlots = null; f(); }   // a request lands between the two reads
+    return server.slotsStatus === 200 ? reply(200, server.slots, { "X-Ninfer-Model": server.model }) : reply(server.slotsStatus, { error: { message: "model is unloaded" } });
+  };
   handlers["GET /v1/models"] = () => reply(200, modelList([["Alpha", "loaded"], ["Beta", "unloaded"]]));
 }
 resetServer();
@@ -347,6 +352,33 @@ test("timeline: a router switching models never merges two requests that share a
   await tickOnce();
   assert.equal(run("segments.length"), start + 2, "the same model's request 1 after a gap is a new segment");
   assert.equal(run("segments.at(-1).pre"), true, "its start is unknown, so its age carries the + mark");
+  server.slots = [];
+  await tickOnce();
+});
+
+test("timeline: /v1/load and /slots answered by different models are never tracked together", async () => {
+  await settle();
+  const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
+  server.model = "Alpha";
+  server.slots = [lane(0, 1)];
+  await tickOnce();
+  const before = run("segments.length");
+  const alpha = run("openSeg.get(0)");
+  // /v1/load is answered by Alpha, then the router moves to Beta before /slots, whose lane 0 is
+  // also on request 1: the pair is torn, and the poll must re-read the lanes (now all Beta's).
+  server.beforeSlots = () => { server.model = "Beta"; };
+  await tickOnce();  assert.equal(run("openSeg.get(0).model"), "Beta", "the lanes were re-read and filed under the model that answered them");
+  assert.notEqual(alpha.end, null);
+  assert.equal(run("segments.length"), before + 1);
+  assert.equal(run("segments.filter((s) => s.model === 'Alpha' && s.end === null).length"), 0);
+  // Still torn after the retry: nothing is tracked, and the open work is left as it was.
+  const beta = run("openSeg.get(0)");
+  const handler = handlers["GET /slots"];
+  handlers["GET /slots"] = () => reply(200, [lane(0, 7)], { "X-Ninfer-Model": "Gamma" });
+  await tickOnce();
+  assert.equal(run("openSeg.get(0)"), beta);
+  assert.equal(run("segments.length"), before + 1);
+  handlers["GET /slots"] = handler;
   server.slots = [];
   await tickOnce();
 });
