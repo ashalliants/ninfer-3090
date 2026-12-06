@@ -724,6 +724,9 @@ function tlHit(e) {
 
 // ---- Tiles ---------------------------------------------------------------------------------
 let lastPrefill = null;
+// Start the rate series over: the next reading has nothing to compare with, and the held prefill
+// figure (carried between prefill units) is dropped, so nothing from before is reported as now.
+function resetRates() { previous = null; lastPrefill = null; }
 function onMetrics(text, now) {
   const m = parseMetrics(text);
   let decode = null, prefill = null, accept = null;
@@ -1205,8 +1208,9 @@ const TILE_STATS = [
   { id: 'st-temp', field: 'temp', fmt: (v) => nf0.format(v) + ' °C', idle: 'No reading in this window', rel: false },
 ];
 
-function statsFor(field, activeOnly) {
-  const now = frozenAt !== null ? frozenAt : Date.now(), t0 = now - windowS * 1000;
+// since: an optional lower bound (ms), for the readings taken after a pin.
+function statsFor(field, activeOnly, since) {
+  const now = frozenAt !== null ? frozenAt : Date.now(), t0 = Math.max(now - windowS * 1000, since || 0);
   const vals = samples.filter((s) => s.t >= t0 && s.t <= now).map((s) => s[field])
     .filter((v) => v !== null && v !== undefined && isFinite(v) && (!activeOnly || v > 0)).sort((a, b) => a - b);
   if (vals.length === 0) return null;
@@ -1234,9 +1238,16 @@ function drawTileStats() {
     });
     const base = baseline && baseline.vals ? baseline.vals[t.field] : undefined;
     if (typeof base === 'number' && isFinite(base)) {
-      const diff = st.median - base;
+      // Compared on the readings taken since the pin, so older ones in the window don't blur it.
+      const post = statsFor(t.field, t.activeOnly, baseline.at);
       const line = document.createElement('span');
       line.className = 'delta';
+      if (!post) {
+        line.append('vs pinned (' + t.fmt(base) + '): waiting for new readings');
+        el.append(line);
+        continue;
+      }
+      const diff = post.median - base;
       const b = document.createElement('b');
       if (t.rel) b.textContent = base > 0 ? (diff >= 0 ? '+' : '−') + nf1.format(Math.abs(100 * diff / base)) + '%' : '-';
       else b.textContent = (diff >= 0 ? '+' : '−') + nf1.format(Math.abs(diff)) + ' °C';
@@ -1744,7 +1755,7 @@ async function tick() {
       // the tracked work left as it was. The next poll reads a consistent set.
       live = false;
       setStatus('warning', 'The router switched models while reading; the next poll will catch up');
-      previous = null;
+      resetRates();
       samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null });
       // Two models were seen in one poll, so whatever is open cannot be trusted to be the same
       // work when the next poll lands (the router may even be back on the first model, with the
@@ -1757,9 +1768,9 @@ async function tick() {
       // starts a new series (no rate across the boundary, which would read one model's counters
       // against another's, and could go negative or spike when switching back).
       const answered = metrics.model || currentModel();
-      if (metricsModel !== null && answered !== metricsModel) previous = null;
+      if (metricsModel !== null && answered !== metricsModel) resetRates();
       metricsModel = answered;
-      if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
+      if (metrics.status === 200) onMetrics(metrics.body, now); else { resetRates(); samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
       if (load.status === 200 && load.body) onLoad(load.body);
       if (slots.status === 200) onSlots(slots.body, false, slots.model || currentModel());
       else closeOpenWork(now);

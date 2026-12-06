@@ -453,6 +453,37 @@ test("metrics: a different answering model starts a new series, and a torn poll 
   await tickOnce();
 });
 
+test("a model boundary drops the held prefill figure, so the new model never reports the old one's", async () => {
+  await settle();
+  const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
+  const saved = { ...handlers };
+  const named = (model) => ({ "X-Ninfer-Model": model });
+  const m = (tokens, seconds, prefilling) => `ninfer_decode_tokens_total 1\nninfer_prefill_tokens_total ${tokens}\nninfer_prefill_seconds_total ${seconds}\nninfer_requests_prefilling ${prefilling}\nninfer_spec_decode_draft_window 0\n`;
+  const poll = (model, text) => {
+    handlers["GET /metrics"] = () => reply(200, text, named(model));
+    handlers["GET /v1/load"] = () => reply(200, { model, requests: { running: 0, waiting: 0, queue_total: 0 }, capacity: { max_concurrency: 2, kv_capacity_tokens: 1000 }, occupancy: { device_main_kv_tokens: 10 } }, named(model));
+    handlers["GET /slots"] = () => reply(200, [], named(model));
+  };
+  poll("Alpha", m(1000, 1, 1)); await tickOnce();
+  poll("Alpha", m(3000, 2, 1)); await tickOnce();
+  assert.equal(run("samples.at(-1).prefill"), 2000, "Alpha's prefill rate");
+  poll("Beta", m(10, 0.1, 1)); await tickOnce();   // the boundary: no rate
+  poll("Beta", m(10, 0.1, 1)); await tickOnce();   // prefill active, counters not stepped: hold, but not Alpha's figure
+  assert.notEqual(run("samples.at(-1).prefill"), 2000);
+  Object.assign(handlers, saved);
+  server.model = "Alpha"; server.slots = [];
+  await tickOnce();
+});
+
+test("after a pin, the comparison uses only the readings taken since the pin", async () => {
+  await settle();
+  const now = clock.now;
+  run(`samples = [{ t: ${now - 50000}, decode: 100, prefill: 0, accept: null, power: null, temp: null }, { t: ${now - 40000}, decode: 100, prefill: 0, accept: null, power: null, temp: null }, { t: ${now - 1000}, decode: 50, prefill: 0, accept: null, power: null, temp: null }]`);
+  assert.equal(run("statsFor('decode', true).median"), 100, "the whole window: the old readings dominate");
+  assert.equal(run(`statsFor('decode', true, ${now - 5000}).median`), 50, "since the pin: only the new reading");
+  assert.equal(run(`statsFor('decode', true, ${now + 1000})`), null, "nothing since the pin yet");
+});
+
 test("a model id the router percent-encodes in its header is decoded back", async () => {
   await settle();
   const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
