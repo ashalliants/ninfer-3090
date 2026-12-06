@@ -78,7 +78,12 @@ Models are not in the archives; `download-model` fetches them.
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+All three archives were built from the same commit with the CUDA 12.8 toolkit, and each archive's files match its inner `SHA256SUMS.txt` and its outer checksum file. Sizes: the Windows zip is about 1.2 GB, the Linux 3090 archive about 430 MB and the V100 archive about 350 MB.
+
+- **Windows zip, on an RTX 3090.** All three executables start with only the Windows folders on `PATH`. The default launcher (`.\run.bat qwen38-27b`) served one chat request ("Say hello in five words."): `/health` reported this version and the answer was "Hello there, how are you?". Only that one request was sent; no test suite was run on the archive.
+- **Linux 3090 archive, run under WSL on the same RTX 3090.** `./ninfer-serve --help` and `./run.sh --help` work from a fresh unpack, and the server holds `sm_86` code only. The default launcher served the same request and answered "Hello, how are you today" (the server lowered its context to about 163K tokens because the desktop was holding GPU memory). Its dynamic libraries are identical to v0.23.0's.
+- **Linux V100 archive: built and dependency-checked only. It was not served on a V100** (none was available). `./ninfer-serve --help` works, the server holds `sm_70` code only (no PTX), and its dynamic libraries are identical to v0.23.0's. Every V100 figure above is from the pull requests' measurements on a physical Tesla V100, not from this archive.
+- The launcher script checks (`scripts/check-linux-scripts.sh`) pass.
 
 Not run: the full test suite and the real-model tests (a release only builds `ninfer`, `ninfer-serve` and `ninfer_bench`; the pull requests list the tests each change ran).
 
