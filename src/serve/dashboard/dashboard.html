@@ -452,6 +452,7 @@ let samples = [];        // {t (ms since 1970), decode, prefill, accept, power, 
 let segments = [];       // requests seen on lanes: {lane, req, start, end|null, ph: [[state, from, to|null]], prompt, reused, gen, tps, pre}
 const openSeg = new Map();   // lane id -> the segment still running on it
 let previous = null;     // the last /metrics counters and when they were read
+let metricsModel = null; // the model that answered them (a router can change it between polls)
 let timer = null, busy = false;
 let lastSlots = [], lastLoad = null;
 let gpu = { temp: null, vramUsed: null, vramTotal: null };
@@ -1745,7 +1746,19 @@ async function tick() {
       setStatus('warning', 'The router switched models while reading; the next poll will catch up');
       previous = null;
       samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null });
+      // Two models were seen in one poll, so whatever is open cannot be trusted to be the same
+      // work when the next poll lands (the router may even be back on the first model, with the
+      // same lane and request numbers): end it all, and start the next model's series fresh.
+      closeOpenWork(now);
+      trackedModel = null;
+      metricsModel = null;
     } else {
+      // Counters belong to one model: a poll answered by a different model than the last one
+      // starts a new series (no rate across the boundary, which would read one model's counters
+      // against another's, and could go negative or spike when switching back).
+      const answered = metrics.model || currentModel();
+      if (metricsModel !== null && answered !== metricsModel) previous = null;
+      metricsModel = answered;
       if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
       if (load.status === 200 && load.body) onLoad(load.body);
       if (slots.status === 200) onSlots(slots.body, false, slots.model || currentModel());

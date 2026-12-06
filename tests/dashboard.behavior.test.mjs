@@ -371,12 +371,14 @@ test("timeline: /v1/load and /slots answered by different models are never track
   assert.notEqual(alpha.end, null);
   assert.equal(run("segments.length"), before + 1);
   assert.equal(run("segments.filter((s) => s.model === 'Alpha' && s.end === null).length"), 0);
-  // Still torn after the retry: nothing is tracked, and the open work is left as it was.
+  // Still torn after the retry: nothing new is tracked, and open work is ended (it could not be
+  // told apart from another model's request with the same lane and number later).
   const beta = run("openSeg.get(0)");
   const handler = handlers["GET /slots"];
   handlers["GET /slots"] = () => reply(200, [lane(0, 7)], { "X-Ninfer-Model": "Gamma" });
   await tickOnce();
-  assert.equal(run("openSeg.get(0)"), beta);
+  assert.notEqual(beta.end, null);
+  assert.equal(run("openSeg.size"), 0);
   assert.equal(run("segments.length"), before + 1);
   handlers["GET /slots"] = handler;
   server.slots = [];
@@ -408,6 +410,46 @@ test("a torn poll commits nothing, whichever of the three replies came from anot
   assert.notEqual(run("lastLoad"), loadBefore);
   Object.assign(handlers, saved);
   server.slots = [];
+  await tickOnce();
+});
+
+test("metrics: a different answering model starts a new series, and a torn poll closes open work (switch-back)", async () => {
+  await settle();
+  const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
+  const saved = { ...handlers };
+  const named = (model) => ({ "X-Ninfer-Model": model });
+  const counters = (n) => `ninfer_decode_tokens_total ${n}\nninfer_prefill_tokens_total 100\nninfer_spec_decode_draft_window 0\n`;
+  const load = (model) => () => reply(200, { model, requests: { running: 0, waiting: 0, queue_total: 0 }, capacity: { max_concurrency: 2, kv_capacity_tokens: 1000 }, occupancy: { device_main_kv_tokens: 10 } }, named(model));
+  const poll = (model, decoded, slots) => {
+    handlers["GET /metrics"] = () => reply(200, counters(decoded), named(model));
+    handlers["GET /v1/load"] = load(model);
+    handlers["GET /slots"] = () => reply(200, slots, named(model));
+  };
+  // Alpha at 1000 decoded tokens, then Beta (counters at 5): no rate may be made across the two.
+  poll("Alpha", 1000, []); await tickOnce();
+  poll("Alpha", 1100, []); await tickOnce();
+  assert.ok(run("samples.at(-1).decode") > 0, "a rate within one model is computed");
+  poll("Beta", 5, []); await tickOnce();
+  assert.equal(run("samples.at(-1).decode"), null, "no rate across the model boundary");
+  poll("Beta", 55, []); await tickOnce();
+  assert.ok(run("samples.at(-1).decode") > 0, "the new series produces rates again");
+
+  // Switch-back through a torn poll: Alpha's request 1 is open, the router answers A then B in one
+  // poll (torn), then A again with the same lane and request number: two requests, not one.
+  poll("Alpha", 2000, [lane(0, 1)]); await tickOnce();
+  const first = run("openSeg.get(0)");
+  const count = run("segments.length");
+  handlers["GET /metrics"] = () => reply(200, counters(2100), named("Alpha"));
+  handlers["GET /v1/load"] = load("Beta");
+  handlers["GET /slots"] = () => reply(200, [lane(0, 1)], named("Beta"));
+  await tickOnce();
+  assert.notEqual(first.end, null, "the torn poll ended the open segment");
+  assert.equal(run("openSeg.size"), 0);
+  poll("Alpha", 2200, [lane(0, 1)]); await tickOnce();
+  assert.equal(run("segments.length"), count + 1, "the request after the switch-back is a new segment");
+  assert.notEqual(run("openSeg.get(0)"), first);
+  Object.assign(handlers, saved);
+  server.slots = []; server.model = "Alpha";
   await tickOnce();
 });
 
