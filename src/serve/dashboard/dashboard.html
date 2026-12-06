@@ -452,7 +452,7 @@ let samples = [];        // {t (ms since 1970), decode, prefill, accept, power, 
 let segments = [];       // requests seen on lanes: {lane, req, start, end|null, ph: [[state, from, to|null]], prompt, reused, gen, tps, pre}
 const openSeg = new Map();   // lane id -> the segment still running on it
 let previous = null;     // the last /metrics counters and when they were read
-let timer = null, busy = false, pollCount = 0;
+let timer = null, busy = false;
 let lastSlots = [], lastLoad = null;
 let gpu = { temp: null, vramUsed: null, vramTotal: null };
 let selectedLane = null;
@@ -578,7 +578,27 @@ function loadHistory() {
 }
 
 // ---- Requests on lanes: timeline and recent list ------------------------------------------
-function trackSegments(slots, now, first) {
+// Lane numbers and request numbers belong to one running model: a router starts each model as its
+// own server with its own request counter, so "lane 0, request 1" can be two different requests
+// before and after a switch. Work is therefore tracked per model: when the model that answers
+// changes, every segment still open ends (and the lane ages restart) before the new model's lanes
+// are read. The same goes for a lane report that fails (a model unloading or restarting), see
+// closeOpenWork.
+let trackedModel = null;
+function closeOpenWork(now) {
+  for (const seg of openSeg.values()) endSeg(seg, now);
+  openSeg.clear();
+  laneSeen.clear();
+  slotsPolled = false;   // a request still running when lanes come back has an age this page cannot know
+}
+
+function trackSegments(slots, now, first, model) {
+  if (model !== trackedModel) {
+    // A restored open segment is kept only if it ran on the model now answering.
+    for (const [lane, seg] of openSeg) if (seg.model !== model) { endSeg(seg, now); openSeg.delete(lane); }
+    if (trackedModel !== null) laneSeen.clear();
+    trackedModel = model;
+  }
   const present = new Set();
   for (const s of slots) {
     present.add(s.id);
@@ -586,7 +606,7 @@ function trackSegments(slots, now, first) {
     if (s.state === 'idle') { if (seg) { endSeg(seg, now); openSeg.delete(s.id); } continue; }
     if (seg && seg.req !== s.request_id) { endSeg(seg, now); openSeg.delete(s.id); seg = null; }
     if (!seg) {
-      seg = { lane: s.id, req: s.request_id, start: now, end: null, ph: [], prompt: 0, reused: 0, gen: 0, tps: 0, pre: first };
+      seg = { lane: s.id, req: s.request_id, model, start: now, end: null, ph: [], prompt: 0, reused: 0, gen: 0, tps: 0, pre: first };
       segments.push(seg); openSeg.set(s.id, seg);
     }
     const last = seg.ph[seg.ph.length - 1];
@@ -781,12 +801,12 @@ function bar(td, fraction) {
 
 const LANE_COLUMNS = ['Lane', 'State', 'Request', 'Prompt', 'Generated', 'Context', 'Speed (tok/s)', 'Drafts accepted'];
 
-function trackLanes(slots) {
+function trackLanes(slots, model) {
   const now = Date.now();
   for (const sl of slots) {
     if (sl.state === 'idle') { laneSeen.delete(sl.id); continue; }
     const seen = laneSeen.get(sl.id);
-    if (!seen || seen.req !== sl.request_id) laneSeen.set(sl.id, { req: sl.request_id, t: now, pre: !slotsPolled });
+    if (!seen || seen.req !== sl.request_id || seen.model !== model) laneSeen.set(sl.id, { req: sl.request_id, model, t: now, pre: !slotsPolled });
   }
   slotsPolled = true;
 }
@@ -812,7 +832,7 @@ function onSlots(slots, again) {
   const body = $('lanes');
   body.replaceChildren();
   lastSlots = Array.isArray(slots) ? slots : [];
-  if (!again) { trackSegments(lastSlots, Date.now(), !slotsPolled); trackLanes(lastSlots); }
+  if (!again) { trackSegments(lastSlots, Date.now(), !slotsPolled, currentModel()); trackLanes(lastSlots, currentModel()); }
   if (!Array.isArray(slots) || slots.length === 0) {
     const row = body.insertRow();
     cell(row, 'No lanes reported.', 'muted').colSpan = 8;
@@ -1413,12 +1433,37 @@ function setNote(text, isError) {
   n.className = 'note' + (isError ? ' error' : '');
 }
 
+// One list request at a time. The poll and the buttons both ask for a refresh, and a slow older
+// answer must never land after a newer one and put the old state back. A refresh asked for while
+// one is in flight is not started alongside it: it is remembered, and runs when that one is done,
+// so it always reads the state after the action that asked for it.
+let modelsInFlight = false, modelsAgain = false, lastModelsAt = 0;
+const MODELS_EVERY_MS = 5000, MODELS_BUSY_EVERY_MS = 1000;
+
 async function refreshModels() {
-  const r = await get('/v1/models', true);
-  if (r.status === 200 && r.body && Array.isArray(r.body.data)) { models = r.body.data; modelsError = ''; }
-  else if (r.status === 401) modelsError = 'Enter the API key above to list the models.';
-  else if (r.status !== 0) modelsError = 'Could not list the models (' + errorText(r) + ').';
-  renderModels();
+  if (modelsInFlight) { modelsAgain = true; return; }
+  modelsInFlight = true;
+  try {
+    do {
+      modelsAgain = false;
+      lastModelsAt = Date.now();
+      const r = await get('/v1/models', true);
+      if (r.status === 200 && r.body && Array.isArray(r.body.data)) { models = r.body.data; modelsError = ''; }
+      else if (r.status === 401) modelsError = 'Enter the API key above to list the models.';
+      else if (r.status !== 0) modelsError = 'Could not list the models (' + errorText(r) + ').';
+      renderModels();
+    } while (modelsAgain);
+  } finally {
+    modelsInFlight = false;
+  }
+}
+
+// By elapsed time, not by counting polls: the poll runs every second in front and every five in the
+// background, and the list should be at most about five seconds old either way (one second while a
+// model is loading or unloading). The small margin keeps a poll that lands a few ms early from
+// waiting a whole extra round.
+function modelsDue(now) {
+  return now - lastModelsAt >= (modelsBusy ? MODELS_BUSY_EVERY_MS : MODELS_EVERY_MS) - 500;
 }
 
 async function modelAction(id, action, extra) {
@@ -1543,28 +1588,35 @@ function renderModels() {
   renderConnect();
 }
 
+// A value placed in a shell command, quoted so the shell reads it back exactly as written: inside
+// single quotes nothing is special, and a single quote itself is written as '\'' (close the quote,
+// an escaped quote, reopen). Model names and keys can hold any character, so every value that
+// reaches a shell or a config file goes through the quoting for that language, never a bare paste.
+const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
 // What each client wants, filled in with this server's address, the model and the key.
 function snippetFor(kind, base, id, m) {
   const origin = location.origin;
   const key = apiKey || 'YOUR_API_KEY';
   const ctx = m ? (m.context_length || m.max_model_len) : 0;
+  // JSON string syntax is also valid Python and YAML string syntax (double quotes, \" \\ \n \uXXXX).
   const q = JSON.stringify;
   if (kind === 'python') {
     return 'from openai import OpenAI\n\nclient = OpenAI(base_url=' + q(base) + ', api_key=' + q(key) + ')\n' +
       'reply = client.chat.completions.create(\n    model=' + q(id) + ',\n    messages=[{"role": "user", "content": "Hello"}],\n)\n' +
       'print(reply.choices[0].message.content)';
   }
-  if (kind === 'env') return 'export OPENAI_BASE_URL=' + base + '\nexport OPENAI_API_KEY=' + key + '\nexport OPENAI_MODEL=' + id;
+  if (kind === 'env') return 'export OPENAI_BASE_URL=' + shq(base) + '\nexport OPENAI_API_KEY=' + shq(key) + '\nexport OPENAI_MODEL=' + shq(id);
   if (kind === 'claude') {
     return '# Claude Code talks to the server\'s Anthropic-style /v1/messages endpoint.\n' +
-      'export ANTHROPIC_BASE_URL=' + origin + '\nexport ANTHROPIC_AUTH_TOKEN=' + key + '\nexport ANTHROPIC_MODEL=' + id + '\nclaude';
+      'export ANTHROPIC_BASE_URL=' + shq(origin) + '\nexport ANTHROPIC_AUTH_TOKEN=' + shq(key) + '\nexport ANTHROPIC_MODEL=' + shq(id) + '\nclaude';
   }
   if (kind === 'openwebui') {
     return 'In Open WebUI: Admin Settings > Connections > OpenAI API > add a connection.\n\nURL:  ' + base + '\nKey:  ' + key + '\n\n' +
       'Save, then pick "' + id + '" in the model list of a new chat.';
   }
   if (kind === 'continue') {
-    return '# ~/.continue/config.yaml\nmodels:\n  - name: ' + id + '\n    provider: openai\n    model: ' + id + '\n    apiBase: ' + base + '\n    apiKey: ' + key;
+    return '# ~/.continue/config.yaml\nmodels:\n  - name: ' + q(id) + '\n    provider: openai\n    model: ' + q(id) + '\n    apiBase: ' + q(base) + '\n    apiKey: ' + q(key);
   }
   if (kind === 'cursor') {
     return 'In Cursor: Settings > Models.\n\nOpenAI API Key:          ' + key + '\nOverride OpenAI Base URL: ' + base + '\nAdd a custom model named:  ' + id +
@@ -1575,17 +1627,23 @@ function snippetFor(kind, base, id, m) {
     if (ctx > 0) entry.contextWindow = ctx;
     const mods = m && m.architecture && Array.isArray(m.architecture.input_modalities) ? m.architecture.input_modalities : ['text'];
     entry.input = mods.filter((x) => x === 'text' || x === 'image');
-    return '// add under "providers" in ~/.pi/agent/models.json\n' +
-      JSON.stringify({ providers: { ninfer: { baseUrl: base, api: 'openai-completions', apiKey: key, models: [entry] } } }, null, 2);
+    // Plain JSON, so it parses as pasted; renderConnect says where it goes.
+    return JSON.stringify({ providers: { ninfer: { baseUrl: base, api: 'openai-completions', apiKey: key, models: [entry] } } }, null, 2);
   }
   if (kind === 'json') {
     const o = { base_url: base, api_key: key, model: id };
     if (ctx > 0) o.context_window = ctx;
     return JSON.stringify(o, null, 2);
   }
-  return 'curl ' + base + '/chat/completions \\\n  -H "Authorization: Bearer ' + key + '" \\\n  -H "Content-Type: application/json" \\\n' +
-    "  -d '" + JSON.stringify({ model: id, messages: [{ role: 'user', content: 'Hello' }] }) + "'";
+  return 'curl ' + shq(base + '/chat/completions') + ' \\\n  -H ' + shq('Authorization: Bearer ' + key) + ' \\\n  -H ' + shq('Content-Type: application/json') + ' \\\n' +
+    '  -d ' + shq(JSON.stringify({ model: id, messages: [{ role: 'user', content: 'Hello' }] }));
 }
+
+// Where a snippet goes, for the formats that are a file fragment rather than a whole command.
+const SNIPPET_HINTS = {
+  pi: 'Merge the "ninfer" entry into the "providers" object of ~/.pi/agent/models.json.',
+  continue: 'Add the entry under "models:" in your Continue config file.',
+};
 
 function renderConnect() {
   const base = location.origin + '/v1';
@@ -1596,22 +1654,32 @@ function renderConnect() {
   show('f-key', apiKey || 'YOUR_API_KEY');
   show('setup-sum', (id || 'no model') + (models.length > 1 ? ' + ' + (models.length - 1) + ' more' : '') + '  ·  ' + base);
   show('snippet', snippetFor($('snip-kind').value, base, id, m));
-  show('connect-hint', apiKey
+  const kind = $('snip-kind').value;
+  show('connect-hint', (SNIPPET_HINTS[kind] ? SNIPPET_HINTS[kind] + ' ' : '') + (apiKey
     ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget removes it.'
-    : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.');
+    : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.'));
 }
 
 // "Try it": one real request, so a new user sees the whole path work.
+// Only one at a time. Enter in the text field calls this too, and a disabled button does not stop
+// that, so the guard is a flag, not the button: holding Enter would otherwise start a real
+// generation per key repeat and the answers would race to overwrite one output.
+let testing = false;
 async function sendTest() {
+  if (testing) return;
   const id = $('f-model').textContent;
-  const out = $('test-out'), btn = $('test-send');
-  if (!id || id === '-') { out.className = 'test-out error'; out.textContent = 'No model to ask yet.'; return; }
-  btn.disabled = true;
+  if (!id || id === '-') { const o = $('test-out'); o.className = 'test-out error'; o.textContent = 'No model to ask yet.'; return; }
+  testing = true;
+  $('test-send').disabled = true;
+  try { await runTest(id); } finally { testing = false; $('test-send').disabled = false; }
+}
+
+async function runTest(id) {
+  const out = $('test-out');
   out.className = 'test-out';
   out.textContent = 'Asking ' + id + '… (a model that is not loaded yet is loaded first, which can take a while)';
   const t0 = Date.now();
   const r = await post('/v1/chat/completions', { model: id, messages: [{ role: 'user', content: $('test-text').value || 'Hello' }], max_tokens: 160, stream: false });
-  btn.disabled = false;
   out.replaceChildren();
   if (r.status === 0) { out.className = 'test-out error'; out.textContent = 'Could not reach the server.'; return; }
   if (r.status === 401) { out.className = 'test-out error'; out.textContent = 'The server needs its API key: type it at the top of the page and press Use key.'; return; }
@@ -1637,7 +1705,7 @@ async function tick() {
   busy = true;
   try {
     // Refresh the model list every few seconds, every second while a model is loading or unloading.
-    if (pollCount++ % (modelsBusy ? 1 : 5) === 0) refreshModels();
+    if (modelsDue(Date.now())) refreshModels();
     const [metrics, load, slots] = await Promise.all([get('/metrics', false), get('/v1/load', true), get('/slots', true)]);
     const now = Date.now();
     samples = samples.filter((s) => s.t >= now - HISTORY_S * 1000);
@@ -1656,7 +1724,7 @@ async function tick() {
     }
     if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
     if (load.status === 200 && load.body) onLoad(load.body);
-    if (slots.status === 200) onSlots(slots.body);
+    if (slots.status === 200) onSlots(slots.body); else closeOpenWork(now);
     // Tag this sample with the requests running at the time, for the chart tooltips.
     const lastSample = samples[samples.length - 1];
     if (lastSample && slots.status === 200) lastSample.reqs = busyLanes().map((l) => l.request_id);
@@ -1789,7 +1857,7 @@ $('test-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendT
     canvas.style.cursor = s ? 'pointer' : 'default';
     if (!s) { tip.style.display = 'none'; return; }
     const end = s.end === null ? Date.now() : s.end;
-    tip.textContent = 'Request #' + s.req + ' · lane ' + s.lane + ' · ' + fmtDuration(end - s.start) + (s.pre ? '+' : '') +
+    tip.textContent = 'Request #' + s.req + (s.model && models.length > 1 ? ' on ' + s.model : '') + ' · lane ' + s.lane + ' · ' + fmtDuration(end - s.start) + (s.pre ? '+' : '') +
       ' · prompt ' + nf0.format(s.prompt || 0) + (s.prompt > 0 ? ' (' + nf0.format(100 * s.reused / s.prompt) + '% reused)' : '') +
       ' · ' + nf0.format(s.gen || 0) + ' generated' + (s.end === null ? ' · running' : '');
     tip.style.display = 'block';

@@ -47,6 +47,20 @@ jobs:
       - name: Run docs/config-calculator.render.test.mjs
         run: node docs/config-calculator.render.test.mjs
 
+  dashboard:
+    name: Dashboard page behaviour
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      # Runs the page's own script in a vm sandbox with a scripted server: list refresh order and
+      # cadence, router button requests, snippet quoting (through real bash), the one-at-a-time
+      # test message and model-aware request tracking. No dependencies, no browser.
+      - name: Run tests/dashboard.behavior.test.mjs
+        run: node tests/dashboard.behavior.test.mjs
+
   linux-scripts:
     name: Linux launcher and downloader guard
     runs-on: ubuntu-latest
