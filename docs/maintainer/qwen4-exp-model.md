@@ -374,7 +374,9 @@ rounds of 8 columns per row, well past that cap, so it is not planned.
 
 `--ngram-draft-tokens 15` with `--spec dflash2 --draft-model DIR` (one lane; the launcher's default with the
 drafter, `NINFER_NGRAM=off` to drop it). The proposer is the 27B's (`qwen3_5/program/speculative/ngram_proposer.h`):
-each lane keeps an index of its prompt and committed output, built at its first round, and before DFlash2 or MTP
+the Frontend builds each request's index while preparing it (the prompt and the de-numbered runs of its tool
+results, so a `cat -n` Read result can be copied without its line numbers), the lane takes it at its first round
+and adds its committed output, and before DFlash2 or MTP
 drafts, a round looks for the history's last `--ngram-min-match` (12) tokens earlier in it. When they are there and
 the copy is longer than the drafter could offer, the round verifies the copy instead (`try_speculate`, `verify(...,
 copy = true)`): copy rounds count in `ngram_rounds/drafted/accepted` (the request log's `ngram` counters and the
@@ -400,6 +402,11 @@ script (+18%, +29%), code 194.1 -> 193.1 (one copy round of 7, all rejected), st
 263.4 -> 305.6 and 243.5 -> 298.9 (+16%, +23%), code and story unchanged. 97-99% of copied tokens are accepted, and
 every answer is byte-identical to the run without copies and (checked on the 4-bit build) to plain decoding. RTX
 3090: not measured.
+
+`ninfer_qwen4_exp_ngram_copy_test` (the engine test's `--ngram-exact`, MTP 2 beside copies) checks it on the real
+artifact: "return this file" from the user message and from a numbered tool result gives plain greedy ids, with
+491-493 of ~579 tokens copied, at most 7 a round, the window published as 7 and copy rounds kept out of the
+per-position acceptance. Without the Frontend's index the tool-result case copies 11 tokens, and the test fails.
 
 ### Batch labelling: lanes and batched prefill (Qwen4-35B-A3B UD-Q4_K_XL, Tesla V100)
 

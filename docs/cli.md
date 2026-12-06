@@ -400,7 +400,8 @@ little stayed within 1% of their speed without copies; see
 
 Qwen4-35B-A3B copies beside its DFlash2 drafter (`--spec dflash2 --draft-model DIR --ngram-draft-tokens 15`, one
 request at a time; the launcher turns it on with the drafter, `NINFER_NGRAM=off` turns it off). A copy round there
-verifies at most 7 copied tokens, an 8-column pass, so a longer copy takes several rounds. Every op's route up to 8
+verifies at most 7 copied tokens, an 8-column pass, so a longer copy takes several rounds. It copies from the
+prompt, the de-numbered tool results and the output so far, as above. Every op's route up to 8
 columns gives each column exactly the one-column decode's result, so greedy output with copies is the plain
 decode's, bit for bit. A 16-column pass would take other kernels and, in a test, changed one line of an answer. On a
 Tesla V100 (Q8_0, 200 W) returning an edited file decoded 18-29% faster, with code and prose unchanged; see

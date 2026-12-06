@@ -377,7 +377,10 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
                                                .media_preprocess_threads = options.media_preprocess_threads,
                                                .vision_max_merged_tokens = options.vision_max_merged_tokens,
                                                .steering_names           = graft_names(options.grafts),
-                                               .lora_names               = lora_names(options.loras)})),
+                                               .lora_names               = lora_names(options.loras),
+                                               // --ngram-draft-tokens: the copy index over each prompt and the
+                                               // de-numbered runs of its tool results, built while preparing.
+                                               .ngram_index = options.speculative.ngram_draft_tokens != 0})),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;

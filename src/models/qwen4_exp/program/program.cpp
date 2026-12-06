@@ -124,6 +124,10 @@ using Clock = std::chrono::steady_clock;
 
 struct BasePlanImpl {
     runtime::RequestPlanSummary summary;
+    // --ngram-draft-tokens: the Frontend's copy index over the prompt and its proposal-only sources (the de-numbered
+    // runs of its tool results), built on the preparing thread. The lane's first copy proposal takes it (a request
+    // bound again after that builds a prompt-only index instead).
+    mutable std::unique_ptr<qwen3_5::detail::NgramRequestIndex> ngram_index;
     qwen3_5::PreparedContextCache context_cache;
     ops::SamplingConfig sampling;
     std::shared_ptr<const std::vector<TokenId>> prompt;
@@ -1948,6 +1952,7 @@ public:
         }
         base->steering     = data.steering;
         base->lora         = data.lora;
+        if (options_.ngram_draft_tokens != 0) { base->ngram_index = std::move(data.ngram_index.index); }
         // Every record the lane captures carries its request's tag, not only a reusable prompt's.
         base->identity_tag = request_tag(data.steering, data.lora);
         if (data.external_prefix_tokens != 0) {
@@ -5606,9 +5611,14 @@ private:
         // longer than the drafter's proposal could be or fills the copy window (NgramProposer::finish_round).
         if (options_.ngram_draft_tokens != 0 && !constrained) {
             if (!L().ngram) {
-                const std::uint32_t capacity = std::max<std::uint32_t>(L().extent, L().prompt_tokens + 1U);
-                L().ngram.emplace(qwen3_5::detail::ngram_index_capacity(capacity), std::vector<TokenId>{});
-                L().ngram->index_prompt(std::span<const TokenId>(L().history.data(), L().prompt_tokens), 0, {});
+                if (L().base && L().base->ngram_index) {
+                    L().ngram.emplace(std::move(*L().base->ngram_index));
+                    L().base->ngram_index.reset();
+                } else {
+                    const std::uint32_t capacity = std::max<std::uint32_t>(L().extent, L().prompt_tokens + 1U);
+                    L().ngram.emplace(qwen3_5::detail::ngram_index_capacity(capacity), std::vector<TokenId>{});
+                    L().ngram->index_prompt(std::span<const TokenId>(L().history.data(), L().prompt_tokens), 0, {});
+                }
             }
             const auto copy_window = static_cast<std::uint32_t>(
                 std::min<std::int32_t>(room_limit, static_cast<std::int32_t>(copy_drafts(options_))));
@@ -5803,10 +5813,12 @@ private:
         stats.drafted_tokens += static_cast<std::uint64_t>(K);
         stats.accepted_tokens += static_cast<std::uint64_t>(A);
         stats.relaxed_kept += static_cast<std::uint64_t>(kept);
-        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.drafts)) {
-            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.drafts), 0);
+        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.neural_drafts)) {
+            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.neural_drafts), 0);
         }
-        for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
+        if (!copy) { // draft-model rounds only (SpeculativeStats::accepted_per_position)
+            for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
+        }
         if (copy) {
             ++stats.ngram_rounds;
             stats.ngram_drafted_tokens += static_cast<std::uint64_t>(K);
@@ -6196,8 +6208,8 @@ private:
         stats.drafted_tokens += static_cast<std::uint64_t>(K);
         stats.accepted_tokens += static_cast<std::uint64_t>(A);
         stats.relaxed_kept += static_cast<std::uint64_t>(kept);
-        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.drafts)) {
-            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.drafts), 0);
+        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.neural_drafts)) {
+            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.neural_drafts), 0);
         }
         for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
         for (std::int32_t j = 0; j < K; ++j) {
@@ -6531,6 +6543,7 @@ private:
         out.backend          = plan_.drafts > 0 ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
         out.enabled          = plan_.drafts > 0;
         out.draft_window     = static_cast<std::uint32_t>(plan_.neural_drafts);
+        out.ngram_draft_tokens = copy_drafts(options_); // the copy window a round verifies (0: off)
         return out;
     }
 
