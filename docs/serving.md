@@ -1240,8 +1240,9 @@ The router answers llama.cpp's model API itself:
 `GET /health` is 200 while the router runs. `GET /props`, `/metrics`, `/v1/load` and `/slots`
 answer for the model that last served, without waking or loading it (a 503 while it is unloaded).
 Each of these requests is resolved on its own, so two sent together can be answered by different
-models; every reply names the one that answered in an `X-Ninfer-Model` header, and the dashboard
-uses it to drop a `/v1/load` and `/slots` pair that do not match.
+models; every reply names the one that answered in an `X-Ninfer-Model` header (the id
+percent-encoded, since a file name can hold characters a header cannot), and the dashboard uses it
+to drop a poll whose `/metrics`, `/v1/load` and `/slots` replies do not all match.
 The router serves `GET /dashboard` itself, and the page reads those status endpoints.
 Everything else (chat completions, Responses, Messages and the rest) is forwarded to the model it
 names: each model runs the ordinary single-model server on a loopback port of its own, so every

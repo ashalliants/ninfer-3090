@@ -491,7 +491,10 @@ async function call(method, path, asJson, body) {
     if (asJson || !res.ok) { try { parsed = JSON.parse(text); } catch (e) { parsed = asJson ? null : text; } }
     // A router names the model that answered a status request in X-Ninfer-Model (a single server
     // sends none); each status request is resolved on its own, so two replies can differ.
-    const model = res.headers && res.headers.get ? res.headers.get('X-Ninfer-Model') : null;
+    // The id is percent-encoded (a model id may hold any character a file name can, and an HTTP
+    // header cannot), which is unambiguous because an id never contains a literal '%'.
+    let model = res.headers && res.headers.get ? res.headers.get('X-Ninfer-Model') : null;
+    if (model) { try { model = decodeURIComponent(model); } catch (e) { /* keep it as sent */ } }
     return { status: res.status, body: parsed, model };
   } catch (e) {
     return { status: 0, body: null };
@@ -1712,11 +1715,14 @@ async function tick() {
     let [metrics, load, slots] = await Promise.all([get('/metrics', false), get('/v1/load', true), get('/slots', true)]);
     // /v1/load and /slots are separate requests, and a router answers each for whichever model
     // served last, so a request landing between them can leave the two from different models.
-    // Lane and request numbers restart per model, so such a pair is never used: read both once
-    // more, and if they still disagree, skip the lanes this round (torn).
-    const differ = (a, b) => a.status === 200 && b.status === 200 && a.model && b.model && a.model !== b.model;
-    if (differ(load, slots)) [load, slots] = await Promise.all([get('/v1/load', true), get('/slots', true)]);
-    const torn = differ(load, slots);
+    // Lane and request numbers restart per model, so such a set is never used: read all three once
+    // more, and if they still disagree, commit none of them this round (torn).
+    const differ = () => {
+      const named = [metrics, load, slots].filter((r) => r.status === 200 && r.model).map((r) => r.model);
+      return named.some((m) => m !== named[0]);
+    };
+    if (differ()) [metrics, load, slots] = await Promise.all([get('/metrics', false), get('/v1/load', true), get('/slots', true)]);
+    const torn = differ();
     const now = Date.now();
     samples = samples.filter((s) => s.t >= now - HISTORY_S * 1000);
     const results = [metrics, load, slots];
@@ -1732,14 +1738,22 @@ async function tick() {
     } else {
       live = true;
     }
-    if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
-    if (load.status === 200 && load.body) onLoad(load.body);
-    if (torn) { /* keep what is tracked; the next poll reads a consistent pair */ }
-    else if (slots.status === 200) onSlots(slots.body, false, slots.model || currentModel());
-    else closeOpenWork(now);
+    if (torn) {
+      // Still from different models after a re-read: a gap in the charts, nothing committed, and
+      // the tracked work left as it was. The next poll reads a consistent set.
+      live = false;
+      setStatus('warning', 'The router switched models while reading; the next poll will catch up');
+      previous = null;
+      samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null });
+    } else {
+      if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
+      if (load.status === 200 && load.body) onLoad(load.body);
+      if (slots.status === 200) onSlots(slots.body, false, slots.model || currentModel());
+      else closeOpenWork(now);
+    }
     // Tag this sample with the requests running at the time, for the chart tooltips.
     const lastSample = samples[samples.length - 1];
-    if (lastSample && slots.status === 200) lastSample.reqs = busyLanes().map((l) => l.request_id);
+    if (lastSample && !torn && slots.status === 200) lastSample.reqs = busyLanes().map((l) => l.request_id);
     const issues = renderSummary();
     let kind = 'offline';
     if (live) {

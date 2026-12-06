@@ -383,6 +383,50 @@ test("timeline: /v1/load and /slots answered by different models are never track
   await tickOnce();
 });
 
+test("a torn poll commits nothing, whichever of the three replies came from another model", async () => {
+  await settle();
+  const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
+  const saved = { ...handlers };
+  server.model = "Alpha";
+  server.slots = [lane(0, 1)];
+  const named = (model) => ({ "X-Ninfer-Model": model });
+  // The metrics reply comes from Alpha, load and slots from Beta, on every read.
+  const slotsNow = [lane(0, 9)];
+  handlers["GET /metrics"] = () => reply(200, METRICS, named("Alpha"));
+  handlers["GET /v1/load"] = () => reply(200, { model: "Beta", requests: { running: 0, waiting: 0, queue_total: 0 }, capacity: { max_concurrency: 2, kv_capacity_tokens: 1000 }, occupancy: { device_main_kv_tokens: 10 } }, named("Beta"));
+  handlers["GET /slots"] = () => reply(200, slotsNow, named("Beta"));
+  const loadBefore = run("lastLoad"), slotsBefore = run("lastSlots"), segs = run("segments.length"), samplesBefore = run("samples.length");
+  await tickOnce();
+  assert.equal(run("lastLoad"), loadBefore, "a torn poll must not update the load state");
+  assert.equal(run("lastSlots"), slotsBefore);
+  assert.equal(run("segments.length"), segs);
+  assert.equal(run("samples.length"), samplesBefore + 1, "one empty sample marks the gap");
+  assert.match(dom("status").textContent, /switched models/);
+  // The same set agreeing is committed as usual.
+  handlers["GET /metrics"] = () => reply(200, METRICS, named("Beta"));
+  await tickOnce();
+  assert.notEqual(run("lastLoad"), loadBefore);
+  Object.assign(handlers, saved);
+  server.slots = [];
+  await tickOnce();
+});
+
+test("a model id the router percent-encodes in its header is decoded back", async () => {
+  await settle();
+  const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
+  const id = "café model\n";
+  const saved = { ...handlers };
+  const enc = encodeURIComponent(id);
+  server.model = id;
+  server.slots = [lane(0, 1)];
+  handlers["GET /slots"] = () => reply(200, server.slots, { "X-Ninfer-Model": enc });
+  await tickOnce();
+  assert.equal(run("openSeg.get(0).model"), id);
+  Object.assign(handlers, saved);
+  server.slots = [];
+  await tickOnce();
+});
+
 // ---- Run -------------------------------------------------------------------------------------
 let failed = 0;
 for (const t of tests) {
