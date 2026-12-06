@@ -53,7 +53,8 @@
 # with (profiles/qwen4-35b-a3b-tuned.json plus the block below): one request at a time, a 1,048,576-token
 # context in INT8 KV, RadixArk's DFlash2 drafter beside MTP when download-model.sh fetched it
 # (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR; up to 7 drafts, else MTP's 2;
-# NINFER_SPEC=mtp for MTP alone), MTP with up to 2 drafts without it (NINFER_DRAFT_TOKENS), staged drafts and CPU-computed
+# NINFER_SPEC=mtp for MTP alone; with DFlash2, n-gram copies of text the request already holds unless NINFER_NGRAM=off),
+# MTP with up to 2 drafts without it (NINFER_DRAFT_TOKENS), staged drafts and CPU-computed
 # verification misses, images (NINFER_VISION=off: text only), the reasoning-loop guard at conclude
 # (NINFER_REASONING_LOOP), a 4,096-token default thinking budget and sampling at temperature 1.0, top-p
 # 0.95, top-k 20 (NINFER_DEFAULT_THINKING_BUDGET, NINFER_TEMPERATURE, NINFER_TOP_P, NINFER_TOP_K). Its
@@ -704,6 +705,18 @@ case "$model_key/$profile" in
         else spec_label="MTP, up to $DRAFT_TOKENS drafts"; fi ;;
       none) spec_label='no speculation' ;;
       *) printf 'NINFER_SPEC must be dflash2, mtp or none for Qwen4-35B-A3B, got %s\n' "$SPEC" >&2; exit 2 ;;
+    esac
+    # N-gram copies beside DFlash2 (text the request already holds, 7 tokens a round): on with DFlash2 unless
+    # NINFER_NGRAM=off. V100, Q8_0: +18% and +29% on file edits, code and prose unchanged, output identical.
+    q4_ngram_default=off
+    [[ "$SPEC" == dflash2 ]] && q4_ngram_default=on
+    case "${NINFER_NGRAM:-$q4_ngram_default}" in
+      on)
+        [[ "$SPEC" == dflash2 ]] || { printf 'NINFER_NGRAM=on needs NINFER_SPEC=dflash2\n' >&2; exit 2; }
+        spec_args+=(--ngram-draft-tokens 15)
+        spec_label="$spec_label + n-gram copies" ;;
+      off) ;;
+      *) printf 'NINFER_NGRAM must be on or off, got %s\n' "$NINFER_NGRAM" >&2; exit 2 ;;
     esac
     # Handled above, so the passthrough loop below does not pass the switch a second time.
     unset NINFER_MTP_STAGED_DRAFTS

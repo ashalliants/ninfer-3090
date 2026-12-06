@@ -189,8 +189,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options, 
                 throw std::invalid_argument("--spec dflash2 --draft-model takes --draft-tokens in [1,7] (default " +
                                             std::to_string(kDSparkDefaultDraftTokens) + ")");
             }
-            if (options.ngram_draft_tokens != 0 || options.adaptive_draft_tokens != 0) {
-                throw std::invalid_argument("--spec dflash2 --draft-model takes no n-gram or adaptive draft windows");
+            // N-gram copies are the model's to accept: Qwen4-35B-A3B drafts them beside its DFlash2 drafter, Inkling-2
+            // refuses them (engine.cpp).
+            if (options.adaptive_draft_tokens != 0) {
+                throw std::invalid_argument("--spec dflash2 --draft-model takes no adaptive draft window");
             }
             return;
         }

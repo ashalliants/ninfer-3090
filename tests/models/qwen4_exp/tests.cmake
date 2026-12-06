@@ -147,6 +147,13 @@ ninfer_add_test_variant(ninfer_qwen4_exp_mtp_constrained_test
   ninfer_qwen4_exp_engine_real_test --mtp-constrained)
 set_tests_properties(ninfer_qwen4_exp_mtp_constrained_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# GPU, real artifact with the MTP drafter (skips otherwise): ngram_exact, the engine test's --ngram-exact mode.
+# "Return this file" with --ngram-draft-tokens 15 beside MTP, from the prompt and from a numbered tool result
+# (the Frontend's de-numbered source): greedy ids equal plain greedy, copies accepted, at most 7 a round.
+ninfer_add_test_variant(ninfer_qwen4_exp_ngram_copy_test
+  ninfer_qwen4_exp_engine_real_test --ngram-exact)
+set_tests_properties(ninfer_qwen4_exp_ngram_copy_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # GPU, real artifact (skips otherwise): partial_ram_residency_matches_full, the engine test's
 # --partial-ram-exact mode. Greedy ids with --partial-ram-residency (RAM slots for the experts the
 # VRAM cache does not hold, write-backs before a frame is reused) on a small expert cache equal those

@@ -492,9 +492,11 @@ void test_verification(Harness& h, DeviceContext& device, const q4::NgramVolume*
         const auto got_residual = download<std::uint16_t>(h.residuals.data, Wr * W);
         bool logits_equal = true, residual_equal = true;
         for (std::int32_t j = 0; j < W; ++j) {
-            logits_equal = logits_equal && std::memcmp(got_logits.data() + V * j, seq_logits[j].data(), V * 4) == 0;
-            residual_equal =
-                residual_equal && std::memcmp(got_residual.data() + Wr * j, seq_residual[j].data(), Wr * 2) == 0;
+            const bool l = std::memcmp(got_logits.data() + V * j, seq_logits[j].data(), V * 4) == 0;
+            const bool r = std::memcmp(got_residual.data() + Wr * j, seq_residual[j].data(), Wr * 2) == 0;
+            if (!l || !r) { std::printf("  W=%d column %d differs:%s%s\n", W, j, l ? "" : " logits", r ? "" : " residual"); }
+            logits_equal   = logits_equal && l;
+            residual_equal = residual_equal && r;
         }
         expect(logits_equal, "W=" + std::to_string(W) + ": every column's logits equal the one-column decode's");
         expect(residual_equal, "W=" + std::to_string(W) + ": every column's final residual equals the decode's");

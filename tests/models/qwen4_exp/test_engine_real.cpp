@@ -38,6 +38,11 @@
 // drafts per round (--mtp-fixed: always K; --mtp-joint-acceptance: Basalt's joint-acceptance window
 // over K drafts; the two are refused together); each job also prints its acceptance.
 //
+// N-gram copy exactness mode (ngram_exact below): "return this file" from the prompt and from a numbered tool
+// result, with MTP 2 and --ngram-draft-tokens 15, gives plain greedy ids, with copies accepted, at most 7 a round.
+//
+//   ninfer_qwen4_exp_engine_real_test --ngram-exact [--max-context N] [--generate N]
+//
 // MTP exactness mode: greedy output with MTP speculation must equal plain greedy output. One plain
 // Engine decodes every job, then one MTP Engine per depth K; the ids must be identical.
 //
@@ -713,6 +718,132 @@ int mtp_exact(const std::string& artifact, const std::vector<std::string>& args)
         }
     }
     std::printf(ok ? "qwen4_exp mtp exactness passed\n" : "FAIL: qwen4_exp mtp exactness\n");
+    return ok ? 0 : 1;
+}
+
+// N-gram copy exactness (--ngram-exact, --ngram-draft-tokens beside MTP): "return this file exactly", with the file
+// in the user message and, separately, only as a `cat -n` numbered tool result (so only the Frontend's de-numbered
+// proposal source can match across lines). Each request's greedy ids with copies equal plain greedy ids; copies
+// were accepted (in the tool-result case at least a third of the output, which the prompt-only index cannot reach);
+// no copy round verified more than 7; the published copy window is 7; and copy rounds stay out of the draft
+// model's per-position acceptance.
+std::string ngram_source_file() {
+    std::ostringstream out;
+    out << "#include \"pump/controller.h\"\n\n#include <algorithm>\n#include <cstdint>\n\nnamespace plant::pump {\n\n";
+    const char* names[] = {"inlet", "outlet", "bypass", "drain", "relief", "intake", "filter", "return"};
+    for (int i = 0; i < 8; ++i) {
+        out << "// Reads the " << names[i] << " sensor and clamps it to its rated range.\n"
+            << "double read_" << names[i] << "_pressure(const Controller& controller) {\n"
+            << "    const double raw = controller.sensor(" << i * 3 + 1 << ").sample();\n"
+            << "    return std::clamp(raw * " << 0.25 * (i + 1) << ", " << 10 * i << ".0, " << 400 + 35 * i << ".0);\n"
+            << "}\n\n";
+    }
+    out << "} // namespace plant::pump\n";
+    return out.str();
+}
+
+std::string ngram_numbered(const std::string& text) {
+    std::ostringstream out;
+    std::istringstream in(text);
+    std::string line;
+    int number = 0;
+    while (std::getline(in, line)) {
+        const std::string label = std::to_string(++number);
+        out << std::string(6 - label.size(), ' ') << label << '\t' << line << '\n';
+    }
+    return out.str();
+}
+
+int ngram_exact(const std::string& artifact, const std::vector<std::string>& args) {
+    std::uint32_t max_context = 8192, tokens = 1024;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--max-context" && i + 1 < args.size()) {
+            max_context = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else if (args[i] == "--generate" && i + 1 < args.size()) {
+            tokens = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else {
+            throw std::invalid_argument("unknown option " + args[i] + " in --ngram-exact mode");
+        }
+    }
+    const auto text = [](ChatRole role, std::string body) {
+        ChatMessage m;
+        m.role = role;
+        m.parts.push_back(MessagePart{.kind = MessagePartKind::Text, .text = std::move(body), .media = {}});
+        return m;
+    };
+    const std::string ask = "Return the file exactly as it is: no commentary, no code fences and no line numbers.";
+    std::vector<std::pair<std::string, PromptInput>> prompts(2);
+    prompts[0].first = "inline file";
+    prompts[0].second.messages.push_back(
+        text(ChatRole::User, "Here is src/pump/pressure.cpp:\n\n" + ngram_source_file() + "\n" + ask));
+    prompts[1].first = "numbered tool result";
+    prompts[1].second.messages.push_back(text(ChatRole::User, "Read src/pump/pressure.cpp. " + ask));
+    prompts[1].second.messages.push_back(text(ChatRole::Tool, ngram_numbered(ngram_source_file())));
+    for (auto& p : prompts) { p.second.options.enable_thinking = false; }
+    RequestOptions request;
+    request.execution.requested_output_tokens = tokens;
+    request.execution.allow_prefix_reuse      = false;
+    request.execution.sampling.temperature    = 0.0F;
+    const auto run = [&](bool copies) {
+        EngineOptions options                = base_options(artifact, max_context);
+        options.flash_next.save_expert_state = false;
+        if (copies) {
+            options.speculative.backend            = SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens       = 2;
+            options.speculative.ngram_draft_tokens = 15;
+        }
+        Engine engine(options);
+        std::vector<GenerationResult> out;
+        for (const auto& p : prompts) { out.push_back(engine.generate(engine.prepare(p.second), request)); }
+        return out;
+    };
+    bool ok = true;
+    // A direct EngineOptions caller gets the CLI's --ngram-min-match range (refused before the model loads).
+    for (const std::uint32_t bad : {3U, 65U}) {
+        EngineOptions options                  = base_options(artifact, max_context);
+        options.speculative.backend            = SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens       = 2;
+        options.speculative.ngram_draft_tokens = 15;
+        options.speculative.ngram_min_match    = bad;
+        bool refused = false;
+        try {
+            Engine engine(options);
+        } catch (const std::invalid_argument& e) {
+            refused = std::string(e.what()).find("ngram-min-match") != std::string::npos;
+        }
+        if (!refused) { std::printf("FAIL: an Engine accepted --ngram-min-match %u\n", bad); }
+        ok = refused && ok;
+    }
+    const double ram_before = available_ram_gib();
+    const auto plain = run(false);
+    wait_for_ram(ram_before);
+    const auto copied = run(true);
+    for (std::size_t j = 0; j < prompts.size(); ++j) {
+        const std::string label = "ngram " + prompts[j].first;
+        const SpeculativeStats& s = copied[j].speculative;
+        print_speculation(label.c_str(), s);
+        std::printf("%s: %zu tokens; %llu copy rounds, %llu of %llu copied tokens accepted; window %u\n", label.c_str(),
+                    copied[j].generated_token_ids.size(), static_cast<unsigned long long>(s.ngram_rounds),
+                    static_cast<unsigned long long>(s.ngram_accepted_tokens),
+                    static_cast<unsigned long long>(s.ngram_drafted_tokens), s.ngram_draft_tokens);
+        ok = same(label.c_str(), plain[j].generated_token_ids, copied[j].generated_token_ids) && ok;
+        const auto check = [&](bool condition, const char* what) {
+            if (!condition) { std::printf("FAIL: %s: %s\n", label.c_str(), what); }
+            ok = condition && ok;
+        };
+        check(s.ngram_rounds > 0 && s.ngram_accepted_tokens > 0, "no copy was accepted");
+        check(s.ngram_drafted_tokens <= 7 * s.ngram_rounds, "a copy round verified more than 7 copied tokens");
+        check(s.ngram_draft_tokens == 7, "the published copy window is not 7");
+        const std::uint64_t per_position =
+            std::accumulate(s.accepted_per_position.begin(), s.accepted_per_position.end(), std::uint64_t{0});
+        check(per_position == s.accepted_tokens - s.ngram_accepted_tokens,
+              "copy rounds leaked into the draft model's per-position acceptance");
+        if (j == 1) {
+            check(3 * s.ngram_accepted_tokens >= copied[j].generated_token_ids.size(),
+                  "under a third of the output was copied: the de-numbered tool source was not indexed");
+        }
+    }
+    std::printf(ok ? "qwen4_exp n-gram copy exactness passed\n" : "FAIL: qwen4_exp n-gram copy exactness\n");
     return ok ? 0 : 1;
 }
 
@@ -1520,6 +1651,9 @@ int main(int argc, char** argv) {
         }
         if (!args.empty() && args.front() == "--mtp-exact") {
             return mtp_exact(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
+        if (!args.empty() && args.front() == "--ngram-exact") {
+            return ngram_exact(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (!args.empty() && args.front() == "--hot-embedding-exact") {
             return hot_embedding_matches_plain(artifact, std::vector<std::string>(args.begin() + 1, args.end()));

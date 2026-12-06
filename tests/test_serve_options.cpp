@@ -1086,6 +1086,15 @@ int main() {
         failures += check(q4.flash_next.mtp_joint_acceptance && q4.flash_next.mtp_staged_drafts && q4.flash_next.gdn_async_commit &&
                               q4.flash_next.cpu_verify_misses && q4.flash_next.ngram_prefetch && q4.speculative.draft_tokens == 7,
                           "--spec dflash2 --draft-model refused or dropped MTP's verification options");
+        // Qwen4-35B-A3B copies n-gram matches beside its DFlash2 drafter; --draft-model still takes no adaptive window.
+        const ninfer::EngineOptions q4_copies = make_engine_options(parse(
+            {"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-model", "/drafter", "--draft-tokens", "7", "--ngram-draft-tokens", "15"}));
+        failures += check(q4_copies.speculative.ngram_draft_tokens == 15,
+                          "--spec dflash2 --draft-model refused or dropped --ngram-draft-tokens");
+        failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-model", "/drafter", "--draft-tokens", "7",
+                                         "--adaptive-draft-tokens", "3"},
+                                        "adaptive"),
+                          "--spec dflash2 --draft-model accepted an adaptive draft window");
         failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "4", "--mtp-joint-acceptance"},
                                         "--spec mtp"),
                           "Qwen's --spec dflash2 without --draft-model accepted --mtp-joint-acceptance");
