@@ -18,6 +18,11 @@
 //
 //   ninfer_qwen4_exp_lanes_real_test --exact [--mtp K] [--generate N] [--cache] [--max-context N]
 //
+// With --concurrency above 2 the pairs run rounds of fewer rows than the Engine has lanes. On a model
+// with PLE (Qwen4-35B-A3B) that is the case where the rows verify flattens only the round's rows of
+// its lane-sized PLE records: --exact --mtp 2 --concurrency 4 failed at layer 1 with a view element
+// count mismatch before that was fixed (2026-12-06).
+//
 // Bench mode (--bench): one Engine with --concurrency C lanes; JOBS (token files, or LENGTH for a
 // synthetic prompt of that many tokens) are submitted at once, at most C in flight at a time. Reports
 // each request's prefill and decode speed and the makespan.
