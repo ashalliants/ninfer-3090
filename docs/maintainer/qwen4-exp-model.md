@@ -308,13 +308,14 @@ test (`--exact --mtp 3`) passes on the Flash-Next artifact. So one lane stays th
 whose experts do not all fit in VRAM.
 
 On the UD-Q4_K_XL build (every expert in VRAM; 2026-12-06, V100, 200 W, 400-token answers, greedy,
-thinking off, `--max-concurrency 8 --spec mtp --draft-tokens 2` with the batch flags, A B B A) the
-rows verify gains nothing either: 1 / 2 / 4 / 8 requests at once give 123.4-123.7 / 134.8-135.0 /
-196.2-198.4 / 235.6-236.9 tok/s in total with and without `--mtp-rows-verify`. At 2 requests both rows
-speculate (51-84% of drafts accepted) and the total is unchanged; at 3 or more a round of B rows at
-W columns must fit `kMaxForwardRows` (8), so with 2 drafts no more than 2 rows batch and the rest decode
-plain. Until 2026-12-06 a rows round with fewer rows than the Engine has lanes failed on this model
-(PLE records sized per lane, viewed as the round's columns; Flash-Next has no PLE); it now passes
+thinking off, `--max-concurrency 8 --spec mtp --draft-tokens 2` with the batch flags) the rows verify
+helps a little at two requests and not at all above. Two requests kept in flight (16 requests, one A/B
+pair): 135.6 -> 142.0 tok/s in total, mean request 5.90 -> 5.63 s (74% of 4,787 drafts accepted). A burst
+of 1 / 2 / 4 / 8 requests (A B B A) gave 123.4-123.7 / 134.8-135.0 / 196.2-198.4 / 235.6-236.9 tok/s with
+and without it: at two, the slowest request (51% accepted) set the burst's end. At 3 or more a round of
+B rows at W columns must fit `kMaxForwardRows` (8), so with 2 drafts no more than 2 rows batch and the
+rest decode plain. Until 2026-12-06 a rows round with fewer rows than the Engine has lanes failed on this
+model (PLE records sized per lane, viewed as the round's columns; Flash-Next has no PLE); it now passes
 `ninfer_qwen4_exp_lanes_real_test --exact --mtp 2 --concurrency 4`. DFlash2 across lanes would need
 rounds of 8 columns per row, well past that cap, so it is not planned.
 
