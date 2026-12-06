@@ -1094,8 +1094,8 @@ throttling:
 |---|---:|
 | **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **7.79-8.21** |
 | 8 in flight, batched, n-gram table on disk (2 runs: cold, then in the page cache) | 6.17, 8.00 |
-| 8 in flight, no batching (2 runs) | 4.64-4.70 |
-| 1 in flight, the same flags (2 runs) | 5.03 |
+| 8 in flight, no batching (2 runs) | 4.82-4.85 |
+| 1 in flight, the same flags (2 runs) | 5.37-5.38 |
 | Qwen3.6-35B-A3B, the same job, 8 in flight (1 in flight) | 6.67 (5.85) |
 
 Four changes give the gain. First, batched prefill (`--prefill-batch-tokens`): several prompts
@@ -1104,16 +1104,22 @@ sm_70 expert kernels for prefill-width calls: warp kernels that decode the K-qua
 into tensor-core fragments with no block barriers (expert time per 340-token request 79 -> 62 ms).
 Third, the dense projections' cuBLAS GEMMs run in slices of up to 4,096 tokens instead of 512. Fourth,
 the n-gram table held in RAM (`--ngram-ram-mib auto`, 10.9 GiB). A finish also no longer waits for its
-context-cache endpoint to be written to RAM, which had cost about 21 ms per request. Labels from
+context-cache endpoint to be written to RAM, which had cost about 21 ms per request. On 2026-12-06 the
+hyper-connection mix got its own sm_70 kernels for prefill widths (each operand converted to FP16 once,
+four launches instead of the norm, two Linear calls, the gates and the collapse): one request at a time
+went from 5.02-5.04 to 5.37-5.38 requests/s in the same session, and 8 in flight without batching from
+4.64-4.70 to 4.82-4.85. The batched 8-in-flight rows did not move (7.97-8.25 without it, 7.96-8.27 with
+it), so the 2026-12-05 figures stand. `NINFER_SM70_HC_MIX=0` returns to the composed route. Labels from
 batched and unbatched runs agree to rounding, not bit for bit (see
 [serving.md](serving.md#execution-behavior)); one request at a time, repeated runs and server starts
 give the same labels. With one request in flight the build is still slower than Qwen3.6-35B-A3B
-(5.03 against 5.85); with 8 it is faster (7.79-8.21 against 6.67). The Q8_0 build was not measured on
+(5.37-5.38 against 5.85); with 8 it is faster (7.79-8.21 against 6.67). The Q8_0 build was not measured on
 this job.
 
-The same server (one request in flight) prefills a unique 9.1K-token prompt in **3.09-3.10 s**, about
-**2,930 tok/s** (request time with 8 tokens out, three prompts of 9,092-9,136 tokens). With the WMMA
-expert kernels and 512-token GEMM slices it took 3.87-3.92 s.
+The same server (one request in flight) prefills a unique 9.1K-token prompt in **3.06-3.07 s**, about
+**2,960-2,970 tok/s** (request time with 8 tokens out, three prompts of 9,092-9,136 tokens; 3.09-3.10 s
+with the composed hyper-connection mix, the same session). With the WMMA expert kernels and 512-token
+GEMM slices it took 3.87-3.92 s.
 
 RTX 3090: NOT RUN.
 

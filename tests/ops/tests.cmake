@@ -140,6 +140,17 @@ ninfer_add_op_test(ninfer_linear_rows_test
 ninfer_add_op_test(ninfer_hyper_connection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hyper_connection.cpp"
   LIBRARIES ninfer_linear_test_support)
+# sm_70: the same cases with NINFER_SM70_TENSOR_CORES=1, where the BF16 mix calls of more than 16 columns take the
+# FP16 tensor-core mixer (hyper_connection_mix_sm70.cu), and again with that mixer off (NINFER_SM70_HC_MIX=0: the
+# composed route on the tensor cores). Separate processes: both switches are read once.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  add_test(NAME ninfer_hyper_connection_tensor_cores_test COMMAND ninfer_tests ninfer_hyper_connection_test)
+  set_tests_properties(ninfer_hyper_connection_tensor_cores_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_hyper_connection_tensor_cores_composed_test COMMAND ninfer_tests ninfer_hyper_connection_test)
+  set_tests_properties(ninfer_hyper_connection_tensor_cores_composed_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1;NINFER_SM70_HC_MIX=0" SKIP_RETURN_CODE 77)
+endif()
 # DeepSeek-V4's hyper-connections (Sinkhorn-mixed streams) against FP64 oracles of the formulas.
 ninfer_add_op_test(ninfer_hc_sinkhorn_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hc_sinkhorn.cpp"

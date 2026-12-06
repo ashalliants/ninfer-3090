@@ -64,13 +64,15 @@ context. Run through `ninfer-serve` at 200 W with no thermal throttling:
 |---|---:|
 | **8 in flight**, `--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto` (3 runs) | **7.79-8.21** |
 | 8 in flight, batched, n-gram table on disk (2 runs: cold, then in the page cache) | 6.17, 8.00 |
-| 8 in flight, no batching (2 runs) | 4.64-4.70 |
-| 1 in flight, the same flags (2 runs) | 5.03 |
+| 8 in flight, no batching (2 runs) | 4.82-4.85 |
+| 1 in flight, the same flags (2 runs) | 5.37-5.38 |
 | Qwen3.6-35B-A3B, the same job, 8 in flight (1 in flight) | 6.67 (5.85) |
 
 Batched prefill, the sm_70 expert kernels (barrier-free warp kernels for the K-quant records) and the
-n-gram table in RAM make up the gain. A finish also no longer waits for its context-cache endpoint to
-be written to RAM. The same server prefills a 9.1K-token prompt in 3.09-3.10 s (about 2,930 tok/s,
+n-gram table in RAM make up the gain. The 1-in-flight and no-batching rows were re-measured on 2026-12-06
+with the sm_70 hyper-connection mix (5.02-5.04 and the 9.1K prompt in 3.09-3.10 s without it, the same
+session); the 8-in-flight rows did not move (7.97-8.25 without it, 7.96-8.27 with it). A finish also no longer waits for its context-cache endpoint to
+be written to RAM. The same server prefills a 9.1K-token prompt in 3.06-3.07 s (about 2,960-2,970 tok/s,
 request time with 8 tokens out). Details are in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX
 3090 NOT RUN.
 

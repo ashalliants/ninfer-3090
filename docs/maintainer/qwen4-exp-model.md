@@ -311,8 +311,8 @@ whose experts do not all fit in VRAM.
 
 On the UD-Q4_K_XL build every expert is resident in VRAM. This makes it the build for many short
 requests at once. On a labelling job of 160 requests, 8 in flight, it runs **7.79-8.21 requests/s**:
-4.64-4.70 without batching, and Qwen3.6-35B-A3B runs 6.67 on the same card. One request at a time it
-runs 5.03 (Qwen3.6: 5.85). The table and the conditions
+4.82-4.85 without batching, and Qwen3.6-35B-A3B runs 6.67 on the same card. One request at a time it
+runs 5.37-5.38 (Qwen3.6: 5.85). The table and the conditions
 are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
 
 - **Lanes up to 8.** Each lane has its own state slot. A rows round decodes every decoding lane in one
@@ -361,6 +361,21 @@ are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
   has. A 9.1K-token prompt went 3.37 -> 3.09 s on the UD-Q4_K_XL build at 4,096-token calls. The
   Q8_0 build at the router's 1,024-token calls showed no measurable change: 9.1K tokens took 8.7-9.6 s
   with either slice (ABBA, four runs each; its prefill is bound by streaming experts from RAM).
+- **sm_70 hyper-connection mix for prefill widths** (`hyper_connection_mix_sm70.cu`, calls of more
+  than 16 columns with `NINFER_SM70_TENSOR_CORES=1`; `NINFER_SM70_HC_MIX=0` turns it off). The
+  composed route ran the norm, two Linear calls (each converting its BF16 weight and activations to
+  FP16 and finishing an FP32 result in separate kernels), the gates and the collapse: about 29 ms of a
+  340-token labelling request, 82 calls. Four launches replace it, each operand converted to FP16 once.
+  `stats` writes the normed streams Rn, `W_down` and `W_up` as FP16, each column or row under its own
+  power of two: some of the checkpoint's `W_up` rows reach about 1e36, past FP16's range. `down` is a
+  split-K WMMA GEMM into FP32 partials; `gates` sums them in a fixed order and writes m as scaled FP16
+  and the injection gates; `up` multiplies 16 features of all four streams at once and collapses them
+  in its epilogue. Rn, z, m and u round to BF16 as the composed route rounds them, so its criterion
+  holds (worst 0.62 of the bound at T=513). Per request about 29 -> 21 ms; one request at a time
+  5.02-5.04 -> 5.37-5.38 requests/s, a 9.1K-token prompt 3.09-3.10 -> 3.06-3.07 s, and batched 8 in
+  flight unchanged. `ninfer_hyper_connection_test` adds `W_up` rows scaled by 2^100: where BF16
+  rounding of m can move such a row's u by more than 1 across zero, sigmoid(u) is not determined by
+  the inputs, and only finiteness is checked there.
 - **Endpoint captures written in the background.** At a finish, the lane's 63 MiB state image is
   copied into a VRAM staging buffer, one per lane (`ProgramDevicePlan::endpoint_staging`). The copy
   engine writes it to the pinned Host tier on a low-priority stream, and nothing waits for it. Before,

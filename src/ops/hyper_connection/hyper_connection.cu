@@ -251,6 +251,13 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
                              partials.data, stream);
         return;
     }
+    if (detail::hc_mix_sm70_supported(down, up, norm_weight.data, hidden, streams, rank, T)) {
+        const DeviceSpan scratch =
+            workspace.alloc_bytes(detail::hc_mix_sm70_workspace_bytes(down.n, streams, rank, T, hidden));
+        detail::hc_mix_sm70(residual, norm_weight, down, up, streams, rank, eps, x, inject,
+                            scratch.data, stream);
+        return;
+    }
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
     Tensor z = workspace.alloc(DType::BF16, {down.n, T});
@@ -271,6 +278,8 @@ std::size_t hyper_connection_mix_workspace_capacity_bytes(const Weight& down, co
     require(valid_dense_linear_policy(policy),
             "mix requires a valid LinearPolicy (not AllowA8GgmlDecodeMma, which is for GGML weights)");
     std::size_t bytes = composed_bytes(down, up, policy, rank, max_tokens);
+    // The sm_70 tensor-core route's bytes grow with T: its widest call bounds every narrower one.
+    bytes = std::max(bytes, detail::hc_mix_sm70_workspace_bytes(down.n, streams, rank, max_tokens, up.n / streams));
     for (std::int32_t T = 1; T <= std::min(max_tokens, detail::kHcMixFusedMaxColumns); ++T) {
         bytes = std::max(bytes, detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
     }

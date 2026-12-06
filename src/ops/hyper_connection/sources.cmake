@@ -3,6 +3,7 @@
 # 8d73a39. hc_sinkhorn.cu is DeepSeek-V4's Sinkhorn-mixed hyper-connections (not Flash-Next's form).
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/hyper_connection.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_mix_fused.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_mix_sm70.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_mix_int8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hc_fused_read.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hc_sinkhorn.cu")
