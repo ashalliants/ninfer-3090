@@ -215,6 +215,11 @@ button.chip { cursor: pointer; } button.chip:hover { color: var(--text); border-
 .copy.done { color: var(--good); border-color: var(--good); }
 .field { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
 .field label { color: var(--text-2); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+.field[hidden] { display: none; }
+.field select { min-width: 0; }
+.field .field-note { grid-column: 2 / 4; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.field .field-note code { font-size: 11px; padding: 0 3px; background: none; }
+.chip.variant { border-style: dashed; }
 .field code { font: 13px var(--mono); padding: 5px 8px; background: var(--raised); border-radius: 2px; overflow-wrap: anywhere; }
 .dot.picked { background: var(--accent); }
 .snippet-tabs { margin: 14px 0 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -332,6 +337,10 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
     <h2>Connect a client</h2>
     <div class="field"><label>Base URL</label><code id="f-base"></code><button type="button" class="copy" data-copy="f-base">Copy</button></div>
     <div class="field"><label>Model</label><code id="f-model"></code><button type="button" class="copy" data-copy="f-model">Copy</button></div>
+    <div class="field" id="lora-row"><label for="f-lora">LoRA</label><select id="f-lora" aria-describedby="lora-note"></select><span></span>
+      <span class="field-note" id="lora-note">Optional adapter that changes how the model behaves, sent as the <code>lora</code> field.</span></div>
+    <div class="field" id="graft-row" hidden><label for="f-graft">Graft</label><select id="f-graft" aria-describedby="graft-note"></select><span></span>
+      <span class="field-note" id="graft-note">Optional steering vector or prompt graft, sent as the <code>graft</code> field.</span></div>
     <div class="field"><label>API key</label><code id="f-key"></code><button type="button" class="copy" data-copy="f-key">Copy</button></div>
     <div class="snippet-tabs">
       <select id="snip-kind" aria-label="Snippet format">
@@ -448,6 +457,9 @@ let apiKey = store.get(KEY_STORE) || '';
 // The setup panel starts open to guide a new server's first client, and closes by itself once the
 // server has served anything. A click on its bar or on the model name is remembered and then wins.
 let setupPref = store.get(SETUP_STORE);   // 'open', 'closed' or null (not chosen yet)
+// Using the panel (a test message, a model or LoRA picked) keeps it open for this visit: the first
+// request would otherwise close it under the user's hands.
+let setupInUse = false;
 let samples = [];        // {t (ms since 1970), decode, prefill, accept, power, temp, reqs}; null where unknown
 let segments = [];       // requests seen on lanes: {lane, req, start, end|null, ph: [[state, from, to|null]], prompt, reused, gen, tps, pre}
 const openSeg = new Map();   // lane id -> the segment still running on it
@@ -750,7 +762,7 @@ function onMetrics(text, now) {
   previous = { t: now, m };
   servedAny = m.get('ninfer_decode_tokens_total') > 0 || m.get('ninfer_prefill_tokens_total') > 0;
   if (setupPref === 'open' || setupPref === 'closed') $('setup').open = setupPref === 'open';
-  else $('setup').open = !servedAny;
+  else if (!setupInUse) $('setup').open = !servedAny;
   const power = m.has('ninfer_gpu_power_watts') ? m.get('ninfer_gpu_power_watts') : null;
   const tempNow = m.has('ninfer_gpu_temperature_celsius') ? m.get('ninfer_gpu_temperature_celsius') : null;
   samples.push({ t: now, decode, prefill, accept, power, temp: tempNow });
@@ -1441,6 +1453,9 @@ const toggleSetup = () => setSetupOpen(!$('setup').open);
 // /v1/models lists the served model (one entry), or in router mode every model with its state and
 // aliases. Everything is written as text; the snippets are plain text in a <pre>.
 let models = [], modelsError = '', pickedModel = null, modelsBusy = false;
+// The LoRA and graft picked for the client details, the snippets and the test message. A name, ''
+// for none, or null for the server's default (the model's --default-lora / --default-graft).
+let pickedLora = null, pickedGraft = null;
 let armedUnload = null;   // {id, until}: the Unload button was clicked once and awaits a second click
 const ACTION_PATHS = { load: '/models/load', unload: '/models/unload', sleep: '/models/sleep' };
 
@@ -1549,6 +1564,79 @@ function actionButtons(m) {
   return box;
 }
 
+// The LoRA adapters and grafts a router model was started with, read from its command line in
+// /v1/models (--lora NAME=PATH, --graft NAME=PATH, --default-lora NAME, --default-graft NAME). A
+// request picks one of each by name. A single-model server does not list its arguments, so its
+// model shows none here.
+function variantsOf(m) {
+  const out = { lora: [], graft: [], defaultLora: '', defaultGraft: '' };
+  const args = m && m.status && Array.isArray(m.status.args) ? m.status.args.map(String) : [];
+  for (let i = 0; i + 1 < args.length; i++) {
+    const flag = args[i], value = args[i + 1];
+    if (flag === '--lora' || flag === '--graft') {
+      const name = value.split('=')[0], list = out[flag.slice(2)];
+      if (name && !list.includes(name)) list.push(name);
+    } else if (flag === '--default-lora') out.defaultLora = value;
+    else if (flag === '--default-graft') out.defaultGraft = value;
+  }
+  return out;
+}
+
+// The fields a request adds to pick the chosen LoRA and graft. Nothing when the choice is the
+// server's default, so the snippets stay as short as they can be.
+function variantFields(m) {
+  const v = variantsOf(m), extra = {};
+  if (pickedLora !== null && pickedLora !== v.defaultLora && (pickedLora === '' || v.lora.includes(pickedLora))) extra.lora = pickedLora;
+  if (pickedGraft !== null && pickedGraft !== v.defaultGraft && (pickedGraft === '' || v.graft.includes(pickedGraft))) extra.graft = pickedGraft;
+  return extra;
+}
+
+function pickModel(id, lora, graft) {
+  if (id !== pickedModel) { pickedLora = null; pickedGraft = null; }
+  pickedModel = id;
+  if (lora !== undefined) pickedLora = lora;
+  if (graft !== undefined) pickedGraft = graft;
+  setupInUse = true;
+  renderModels();
+}
+
+// One <select> per kind, rebuilt only when its options change, so a poll never closes it under the
+// pointer or loses the keyboard focus. The LoRA row always shows, so users learn adapters exist:
+// on a model without any it is disabled and its note says how to add one. The graft row shows only
+// when the model has grafts.
+const VARIANT_NOTES = {
+  lora: ['Optional adapter that changes how the model behaves, sent as the ', 'lora', ' field.'],
+  loraNone: ['This model has no LoRA adapters yet. Start it with ', '--lora NAME=PATH', ' (a PEFT adapter folder) to offer one here.'],
+  graft: ['Optional steering vector or prompt graft, sent as the ', 'graft', ' field.'],
+};
+function setNoteText(id, parts) {
+  const code = document.createElement('code');
+  code.textContent = parts[1];
+  $(id).replaceChildren(document.createTextNode(parts[0]), code, document.createTextNode(parts[2]));
+}
+function fillVariantSelect(kind, names, defaultName, picked) {
+  const sel = $('f-' + kind);
+  const none = names.length === 0;
+  $(kind + '-row').hidden = none && kind !== 'lora';
+  sel.disabled = none;
+  setNoteText(kind + '-note', VARIANT_NOTES[none && kind === 'lora' ? 'loraNone' : kind]);
+  const options = [['', none ? 'None available for this model' : defaultName ? 'None (the model without it)' : 'None (the stock model)']]
+    .concat(names.map((n) => [n, n + (n === defaultName ? ' (server default)' : '')]));
+  // A default that combines names (--default-graft persona+uncensored) is no single option: it gets
+  // its own, so the picker shows it and the user can go back to it after picking another.
+  if (defaultName && !names.includes(defaultName)) options.splice(1, 0, [defaultName, defaultName.split('+').join(' + ') + ' (server default)']);
+  const key = JSON.stringify(options);
+  if (sel.dataset.options !== key) {
+    sel.replaceChildren(...options.map(([value, label]) => {
+      const o = document.createElement('option');
+      o.value = value; o.textContent = label;
+      return o;
+    }));
+    sel.dataset.options = key;
+  }
+  sel.value = picked === null ? defaultName : picked;
+}
+
 function renderModels() {
   const box = $('models');
   box.replaceChildren();
@@ -1582,7 +1670,7 @@ function renderModels() {
       const use = document.createElement('button');
       use.type = 'button'; use.className = 'copy'; use.textContent = m.id === pickedModel ? 'Selected' : 'Use below';
       use.disabled = m.id === pickedModel;
-      use.addEventListener('click', () => { pickedModel = m.id; renderModels(); });
+      use.addEventListener('click', () => pickModel(m.id));
       side.appendChild(use);
     }
     row.append(dot, id, side);
@@ -1600,6 +1688,17 @@ function renderModels() {
       c.addEventListener('click', () => copyText(String(a), c, 'copied'));
       meta.appendChild(c);
     }
+    const v = variantsOf(m);
+    for (const [kind, names] of [['lora', v.lora], ['graft', v.graft]]) {
+      for (const n of names) {
+        const c = document.createElement('button');
+        c.type = 'button'; c.className = 'chip variant';
+        c.textContent = (kind === 'lora' ? 'LoRA: ' : 'graft: ') + n;
+        c.title = 'Use ' + m.id + ' with the ' + n + (kind === 'lora' ? ' LoRA' : ' graft') + ' in the client details and the test message';
+        c.addEventListener('click', () => (kind === 'lora' ? pickModel(m.id, n) : pickModel(m.id, undefined, n)));
+        meta.appendChild(c);
+      }
+    }
     row.appendChild(meta);
     box.appendChild(row);
   }
@@ -1613,7 +1712,9 @@ function renderModels() {
 const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
 // What each client wants, filled in with this server's address, the model and the key.
-function snippetFor(kind, base, id, m) {
+function snippetFor(kind, base, id, m, extra) {
+  extra = extra || {};
+  const hasExtra = Object.keys(extra).length > 0;
   const origin = location.origin;
   const key = apiKey || 'YOUR_API_KEY';
   const ctx = m ? (m.context_length || m.max_model_len) : 0;
@@ -1621,7 +1722,8 @@ function snippetFor(kind, base, id, m) {
   const q = JSON.stringify;
   if (kind === 'python') {
     return 'from openai import OpenAI\n\nclient = OpenAI(base_url=' + q(base) + ', api_key=' + q(key) + ')\n' +
-      'reply = client.chat.completions.create(\n    model=' + q(id) + ',\n    messages=[{"role": "user", "content": "Hello"}],\n)\n' +
+      'reply = client.chat.completions.create(\n    model=' + q(id) + ',\n    messages=[{"role": "user", "content": "Hello"}],\n' +
+      (hasExtra ? '    extra_body=' + JSON.stringify(extra) + ',\n' : '') + ')\n' +
       'print(reply.choices[0].message.content)';
   }
   if (kind === 'env') return 'export OPENAI_BASE_URL=' + shq(base) + '\nexport OPENAI_API_KEY=' + shq(key) + '\nexport OPENAI_MODEL=' + shq(id);
@@ -1634,7 +1736,8 @@ function snippetFor(kind, base, id, m) {
       'Save, then pick "' + id + '" in the model list of a new chat.';
   }
   if (kind === 'continue') {
-    return '# ~/.continue/config.yaml\nmodels:\n  - name: ' + q(id) + '\n    provider: openai\n    model: ' + q(id) + '\n    apiBase: ' + q(base) + '\n    apiKey: ' + q(key);
+    return '# ~/.continue/config.yaml\nmodels:\n  - name: ' + q(id) + '\n    provider: openai\n    model: ' + q(id) + '\n    apiBase: ' + q(base) + '\n    apiKey: ' + q(key) +
+      (hasExtra ? '\n    requestOptions:\n      extraBodyProperties:' + Object.entries(extra).map(([k, v]) => '\n        ' + k + ': ' + q(v)).join('') : '');
   }
   if (kind === 'cursor') {
     return 'In Cursor: Settings > Models.\n\nOpenAI API Key:          ' + key + '\nOverride OpenAI Base URL: ' + base + '\nAdd a custom model named:  ' + id +
@@ -1651,10 +1754,11 @@ function snippetFor(kind, base, id, m) {
   if (kind === 'json') {
     const o = { base_url: base, api_key: key, model: id };
     if (ctx > 0) o.context_window = ctx;
+    if (hasExtra) o.extra_body = extra;
     return JSON.stringify(o, null, 2);
   }
   return 'curl ' + shq(base + '/chat/completions') + ' \\\n  -H ' + shq('Authorization: Bearer ' + key) + ' \\\n  -H ' + shq('Content-Type: application/json') + ' \\\n' +
-    '  -d ' + shq(JSON.stringify({ model: id, messages: [{ role: 'user', content: 'Hello' }] }));
+    '  -d ' + shq(JSON.stringify(Object.assign({ model: id }, extra, { messages: [{ role: 'user', content: 'Hello' }] })));
 }
 
 // Where a snippet goes, for the formats that are a file fragment rather than a whole command.
@@ -1663,17 +1767,29 @@ const SNIPPET_HINTS = {
   continue: 'Add the entry under "models:" in your Continue config file.',
 };
 
+// Snippets that cannot carry a per-request field: the client sends only what it knows.
+const NO_EXTRA_FIELDS = { env: 'The OpenAI environment variables', claude: 'Claude Code', openwebui: 'This Open WebUI setup',
+  cursor: 'Cursor', pi: 'This Pi entry' };
+
 function renderConnect() {
   const base = location.origin + '/v1';
   const m = models.find((x) => x.id === pickedModel);
   const id = m ? m.id : currentModel();
+  const v = variantsOf(m);
+  fillVariantSelect('lora', v.lora, v.defaultLora, pickedLora);
+  fillVariantSelect('graft', v.graft, v.defaultGraft, pickedGraft);
+  const extra = variantFields(m);
+  const extraText = Object.entries(extra).map(([k, x]) => '"' + k + '": ' + JSON.stringify(x)).join(', ');
   show('f-base', base);
   show('f-model', id || '-');
   show('f-key', apiKey || 'YOUR_API_KEY');
   show('setup-sum', (id || 'no model') + (models.length > 1 ? ' + ' + (models.length - 1) + ' more' : '') + '  ·  ' + base);
-  show('snippet', snippetFor($('snip-kind').value, base, id, m));
+  show('snippet', snippetFor($('snip-kind').value, base, id, m, extra));
   const kind = $('snip-kind').value;
-  show('connect-hint', (SNIPPET_HINTS[kind] ? SNIPPET_HINTS[kind] + ' ' : '') + (apiKey
+  const extraHint = extraText && NO_EXTRA_FIELDS[kind]
+    ? NO_EXTRA_FIELDS[kind] + ' cannot add ' + extraText + ' to its requests, so it gets the model without that choice. Use the curl, Python, Continue or JSON snippet for it. '
+    : '';
+  show('connect-hint', extraHint + (SNIPPET_HINTS[kind] ? SNIPPET_HINTS[kind] + ' ' : '') + (apiKey
     ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget removes it.'
     : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.'));
 }
@@ -1685,6 +1801,7 @@ function renderConnect() {
 let testing = false;
 async function sendTest() {
   if (testing) return;
+  setupInUse = true;
   const id = $('f-model').textContent;
   if (!id || id === '-') { const o = $('test-out'); o.className = 'test-out error'; o.textContent = 'No model to ask yet.'; return; }
   testing = true;
@@ -1694,10 +1811,12 @@ async function sendTest() {
 
 async function runTest(id) {
   const out = $('test-out');
+  const extra = variantFields(models.find((x) => x.id === id));
+  const asked = id + (extra.lora ? ' with the ' + extra.lora + ' LoRA' : '') + (extra.graft ? (extra.lora ? ' and' : ' with') + ' the ' + extra.graft + ' graft' : '');
   out.className = 'test-out';
-  out.textContent = 'Asking ' + id + '… (a model that is not loaded yet is loaded first, which can take a while)';
+  out.textContent = 'Asking ' + asked + '… (a model that is not loaded yet is loaded first, which can take a while)';
   const t0 = Date.now();
-  const r = await post('/v1/chat/completions', { model: id, messages: [{ role: 'user', content: $('test-text').value || 'Hello' }], max_tokens: 160, stream: false });
+  const r = await post('/v1/chat/completions', Object.assign({ model: id }, extra, { messages: [{ role: 'user', content: $('test-text').value || 'Hello' }], max_tokens: 160, stream: false }));
   out.replaceChildren();
   if (r.status === 0) { out.className = 'test-out error'; out.textContent = 'Could not reach the server.'; return; }
   if (r.status === 401) { out.className = 'test-out error'; out.textContent = 'The server needs its API key: type it at the top of the page and press Use key.'; return; }
@@ -1896,6 +2015,8 @@ for (const b of document.querySelectorAll('button.copy[data-copy]')) {
 }
 $('copy-snippet').addEventListener('click', (e) => copyText($('snippet').textContent, e.currentTarget));
 $('snip-kind').addEventListener('change', renderConnect);
+$('f-lora').addEventListener('change', () => { pickedLora = $('f-lora').value; setupInUse = true; renderConnect(); });
+$('f-graft').addEventListener('change', () => { pickedGraft = $('f-graft').value; setupInUse = true; renderConnect(); });
 $('test-send').addEventListener('click', sendTest);
 $('test-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendTest(); });
 
