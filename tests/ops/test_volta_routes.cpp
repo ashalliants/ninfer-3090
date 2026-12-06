@@ -63,6 +63,11 @@ int main() {
     // (decode, verify, draft widths) on dp4a, not the emulated s8 mma.
     expect(t2_a8_admits(ninfer::ops::LinearPolicy::AllowPrefillCublas), "t2 decode -> integer route");
     expect(t2_a8_small_t_dp4a(), "t2 small-T band -> dp4a");
+    // Verify widths 2..16 quantise the FP16 plane of the tensor-core kernel; T = 1 stays on dp4a.
+    expect(!t2_a8_small_t_hmma(1), "t2 T=1 -> dp4a only");
+    expect(t2_a8_small_t_hmma(2) && t2_a8_small_t_hmma(4) && t2_a8_small_t_hmma(16),
+           "t2 T=2..16 -> tensor-core verify kernel");
+    expect(!t2_a8_small_t_hmma(17), "t2 T=17 -> dp4a only");
 #endif
 
     // FA2 INT8 prompt plan. Eight warps need 100,352 B (INT8 values) or 84,992 B (packed values).
