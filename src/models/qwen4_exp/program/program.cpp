@@ -761,6 +761,9 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     if (o.ngram_draft_tokens != 0 && (o.mtp_draft_tokens == 0 || o.max_concurrency != 1)) {
         throw std::invalid_argument(M + ": n-gram copy drafts (--ngram-draft-tokens) need MTP drafts and one lane");
     }
+    if (o.ngram_draft_tokens != 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64)) {
+        throw std::invalid_argument(M + ": --ngram-min-match must be in [4,64]");
+    }
     if (o.mtp_joint_acceptance && o.mtp_fixed_drafts) {
         throw std::invalid_argument(M + ": --mtp-joint-acceptance chooses how many drafts each round "
                                     "verifies and --mtp-fixed always verifies --draft-tokens: use one of them");

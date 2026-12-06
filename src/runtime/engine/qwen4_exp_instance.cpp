@@ -168,6 +168,9 @@ void validate(const EngineOptions& options) {
         refuse("drafts n-gram copies beside DFlash2 for one request at a time: use --spec dflash2 with "
                "--max-concurrency 1, or remove --ngram-draft-tokens");
     }
+    if (spec.ngram_draft_tokens != 0 && (spec.ngram_min_match < 4 || spec.ngram_min_match > 64)) {
+        refuse("takes --ngram-min-match in [4,64] (the CLI's range)");
+    }
     if (spec.adaptive_draft_tokens != 0) {
         refuse("has no adaptive draft window: remove --adaptive-draft-tokens");
     }

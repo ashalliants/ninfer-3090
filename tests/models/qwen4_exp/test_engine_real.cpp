@@ -797,11 +797,27 @@ int ngram_exact(const std::string& artifact, const std::vector<std::string>& arg
         for (const auto& p : prompts) { out.push_back(engine.generate(engine.prepare(p.second), request)); }
         return out;
     };
+    bool ok = true;
+    // A direct EngineOptions caller gets the CLI's --ngram-min-match range (refused before the model loads).
+    for (const std::uint32_t bad : {3U, 65U}) {
+        EngineOptions options                  = base_options(artifact, max_context);
+        options.speculative.backend            = SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens       = 2;
+        options.speculative.ngram_draft_tokens = 15;
+        options.speculative.ngram_min_match    = bad;
+        bool refused = false;
+        try {
+            Engine engine(options);
+        } catch (const std::invalid_argument& e) {
+            refused = std::string(e.what()).find("ngram-min-match") != std::string::npos;
+        }
+        if (!refused) { std::printf("FAIL: an Engine accepted --ngram-min-match %u\n", bad); }
+        ok = refused && ok;
+    }
     const double ram_before = available_ram_gib();
     const auto plain = run(false);
     wait_for_ram(ram_before);
     const auto copied = run(true);
-    bool ok = true;
     for (std::size_t j = 0; j < prompts.size(); ++j) {
         const std::string label = "ngram " + prompts[j].first;
         const SpeculativeStats& s = copied[j].speculative;
