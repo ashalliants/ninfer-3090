@@ -6,7 +6,16 @@
 # `ninfer_tests <name> [args...]`. STANDALONE keeps a test in its own executable, for a test whose
 # link options would leak into every other program (symbol wrapping) or that a script invokes as
 # an executable path.
+#
+# NINFER_STANDALONE_TESTS (a list of test names) builds those tests as their own executables too,
+# so `ninja <name>` links one test instead of the whole bundle, which carries every test's copy of
+# the kernel image. CTest runs them the same way. For iterating on one test:
+#   cmake -B build-v100 -DNINFER_STANDALONE_TESTS="ninfer_evictable_kv_pool_test;ninfer_hyper_connection_test"
+#   ninja -C build-v100 ninfer_evictable_kv_pool_test
 include(${PROJECT_SOURCE_DIR}/cmake/NinferBundles.cmake)
+
+set(NINFER_STANDALONE_TESTS "" CACHE STRING
+  "Tests to build as their own executables instead of in the ninfer_tests bundle (semicolon list)")
 
 function(ninfer_test_includes target)
   ninfer_internal_includes(${target})
@@ -28,7 +37,7 @@ function(ninfer_add_test name)
     add_test(NAME ${name} COMMAND ${name} ${arg_TEST_ARGS})
     return()
   endif()
-  if(arg_STANDALONE)
+  if(arg_STANDALONE OR name IN_LIST NINFER_STANDALONE_TESTS)
     add_executable(${name} ${arg_SOURCES})
     target_link_libraries(${name} PRIVATE ${arg_LIBRARIES})
     set(command ${name})
@@ -46,6 +55,17 @@ function(ninfer_add_test name)
   # permanently and stops being read. The executable still accepts any other configuration when run
   # by hand.
   add_test(NAME ${name} COMMAND ${command} ${arg_TEST_ARGS})
+endfunction()
+
+# The command that runs test program `name`, bundled or standalone, for add_test(COMMAND ...).
+function(ninfer_test_command out name)
+  get_target_property(type ${name} TYPE)
+  if(type STREQUAL "EXECUTABLE")
+    set(${out} ${name} PARENT_SCOPE)
+  else()
+    ninfer_bundle_command(command ninfer_tests ${name})
+    set(${out} ${command} PARENT_SCOPE)
+  endif()
 endfunction()
 
 # Apply these to the translation unit containing the oracle, including shared

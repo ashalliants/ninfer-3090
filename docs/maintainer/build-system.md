@@ -20,6 +20,7 @@ The default configuration is Release. Ninja links and archives share the single-
 | `NINFER_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
 | `NINFER_COMPILER_CACHE` | ON | route C, C++ and CUDA compilation through ccache when it is installed; see [compiler cache](#compiler-cache) |
 | `NINFER_HOST_ONLY` | OFF | configure without a CUDA compiler and build only the host-only tests; see [host-only builds](#host-only-builds) |
+| `NINFER_STANDALONE_TESTS` | empty | tests (a semicolon list of names) built as their own executables instead of in the `ninfer_tests` bundle, so one test can be built and run without linking the bundle |
 
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg belongs

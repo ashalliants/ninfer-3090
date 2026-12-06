@@ -44,10 +44,17 @@ tests in minutes.
   cmake --build build-host --parallel 8
   ctest --test-dir build-host --output-on-failure
   ```
-- **Kernel or model changes:** build the named targets you will run, such as `ninfer-serve`,
-  `ninfer_bench` or one test executable (`ninja -C <tree> ninfer_<area>_test`). Never build `all` or
-  `ninfer_tests` for these. Build the aggregate only when the change touches code that everything
-  links (`src/core`, `include/ninfer/types.h`, shared op routing, CMake), or for a release.
+- **Kernel or model changes:** build the named targets you will run, such as `ninfer-serve` or
+  `ninfer_bench`. Never build `all` or `ninfer_tests` for these. Tests are bundled into
+  `ninfer_tests`, so `ninja ninfer_<area>_test` alone only compiles its objects. To build and run
+  one test by itself, list it in `NINFER_STANDALONE_TESTS` when configuring:
+  ```
+  cmake -B <tree> -DNINFER_STANDALONE_TESTS="ninfer_<area>_test;ninfer_<other>_test"
+  ninja -C <tree> ninfer_<area>_test
+  ctest --test-dir <tree> -R ninfer_<area>_test
+  ```
+  A listed test links only its own libraries, not the whole bundle. Build the aggregate only when
+  the change touches code that everything links (`src/core`, `include/ninfer/types.h`, shared op routing, CMake), or for a release.
 - **Put the build tree inside your worktree**, as `<worktree>/build-<name>`. ccache shares entries
   between worktrees only when the build tree sits at the same place relative to the sources
   (`cmake/CompilerCache.cmake`). A tree elsewhere, such as `/model-data/scratch/...`, misses every
