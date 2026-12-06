@@ -543,6 +543,7 @@ void ModelRegistry::sleep(std::string_view model, bool hold, bool wait) {
 ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
     return ModelStatusSnapshot{.id         = slot.definition.id,
                                .aliases    = slot.definition.aliases,
+                               .alias_fields = slot.definition.alias_fields,
                                .state      = slot.state,
                                .arguments  = slot.definition.arguments,
                                .max_context = slot.effective_context != 0 ? slot.effective_context

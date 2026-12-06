@@ -192,6 +192,7 @@ struct Rig {
         std::vector<std::string> aliases = {};
         bool suspendable                 = true;
         std::vector<std::string> arguments = {};
+        std::map<std::string, AliasFields> alias_fields = {};
         // This model's --response-store-max-records; 0 takes the rig's `store_records`.
         std::size_t store_records = 0;
     };
@@ -216,6 +217,7 @@ struct Rig {
             definition.id        = spec.id;
             definition.aliases   = spec.aliases;
             definition.arguments = spec.arguments;
+            definition.alias_fields = spec.alias_fields;
             definition.options.response_store_max_records =
                 spec.store_records != 0 ? spec.store_records : store_records;
             definitions.push_back(std::move(definition));
@@ -462,6 +464,40 @@ void selector_precedence() {
     reply = post(rig, "/v1/messages", R"({"model":"nope"})");
     expect(reply.status == 404 && reply.json.value("type", "") == "error",
            "an unknown model on an Anthropic path uses its envelope");
+}
+
+// An alias given alias-lora / alias-graft adds the field to a request that names it, unless the
+// request sets the field itself; the model's id and its other aliases add nothing.
+void alias_fields_are_added() {
+    Rig rig({{.id           = "a",
+              .aliases      = {"alpha", "a-heretic", "a-both"},
+              .alias_fields = {{"a-heretic", {.lora = "heretic"}},
+                               {"a-both", {.lora = "heretic", .graft = "uncensored"}}}}});
+    const std::string path = "/v1/chat/completions";
+    Reply reply = post(rig, path, R"({"model":"a-heretic","temperature":0.70})");
+    expect(reply.status == 200, "an alias with a LoRA routes");
+    expect(rig.up("a").last().body == R"({"lora":"heretic","model":"a","temperature":0.70})",
+           "the LoRA is added and the rest of the body keeps its text");
+    (void)post(rig, path, R"({"model":"a-both"})");
+    Json sent = upstream_body(rig, "a");
+    expect(sent["lora"] == "heretic" && sent["graft"] == "uncensored", "both fields are added");
+    (void)post(rig, path, R"({"model":"a-heretic","lora":""})");
+    expect(upstream_body(rig, "a")["lora"] == "", "a client's own lora (even \"\") wins");
+    (void)post(rig, path, R"({"model":"a-heretic","lora":"other"})");
+    expect(upstream_body(rig, "a")["lora"] == "other", "a client's named lora wins");
+    for (const char* plain : {"a", "alpha"}) {
+        (void)post(rig, path, std::string(R"({"model":")") + plain + R"("})");
+        sent = upstream_body(rig, "a");
+        expect(!sent.contains("lora") && !sent.contains("graft"),
+               std::string("'") + plain + "' adds no field");
+    }
+    (void)post(rig, path + "?model=a-heretic", R"({"stream":false})");
+    expect(upstream_body(rig, "a")["lora"] == "heretic", "an alias given in the query adds it too");
+    const Reply listed = get(rig, "/v1/models");
+    const Json& entry  = listed.json["data"][0];
+    expect(entry["alias_fields"]["a-heretic"] == Json{{"lora", "heretic"}} &&
+               entry["alias_fields"]["a-both"] == Json{{"lora", "heretic"}, {"graft", "uncensored"}},
+           "/v1/models says what each such alias adds");
 }
 
 void models_listing() {
@@ -1439,6 +1475,7 @@ int main() {
         api_key_handling();
         cors_headers();
         selector_precedence();
+        alias_fields_are_added();
         models_listing();
         lifecycle_endpoints();
         residency_suspend_resume();

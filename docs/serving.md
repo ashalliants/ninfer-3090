@@ -1178,6 +1178,21 @@ max-context = 8192
 `[*]` holds defaults for every model; any other section is a model (`model` or `artifact` is its
 path, `alias` a comma-separated list, `load-on-startup` a boolean, every other key a serve option
 without its leading dashes). A section named after a model found in `--models-dir` needs no path.
+`alias-lora = ALIAS=NAME` (and `alias-graft = ALIAS=NAME`, both repeatable) adds `ALIAS` to the
+model and makes it stand for that LoRA or graft: the router adds `"lora": "NAME"` (`"graft"`) to a
+request that names `ALIAS` and does not set the field itself, so a client that can only choose a
+model name (Claude Code, Cursor, Open WebUI) still gets the adapter. A request that sets the field,
+`""` included, keeps its own choice. `NAME` must be loaded by that section (`lora = NAME=PATH`,
+`graft = NAME=PATH`; an `alias-graft` may join two with `+`), or the router refuses to start.
+`GET /v1/models` lists each such alias under the model's `alias_fields`:
+
+```ini
+[Qwen4-35B-A3B]
+model = /models/qwen4_35b_a3b.ninfer
+lora = heretic=/models/loras/qwen4-35b-heretic
+alias-lora = qwen4-heretic=heretic
+```
+
 The command line (a `--config` file included) wins over a preset where they repeat an option.
 Comments sit on lines of their own (`;` or `#` first). The router's own options (`models-max`, `models-autoload`, `sleep-idle-seconds`,
 `unload-idle-seconds`) are command-line only, as are the options the router overrides for every

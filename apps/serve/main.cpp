@@ -189,7 +189,8 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
                                                .aliases         = model.aliases,
                                                .options         = std::move(model_options),
                                                .arguments       = model.arguments,
-                                               .load_on_startup = model.load_on_startup});
+                                               .load_on_startup = model.load_on_startup,
+                                               .alias_fields    = model.alias_fields});
         }
         // Files and stores the models would share by accident are refused before any Engine starts.
         ninfer::serve::check_model_state_paths(definitions);

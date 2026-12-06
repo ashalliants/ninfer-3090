@@ -41,6 +41,12 @@ namespace ninfer::serve {
 [[nodiscard]] std::optional<std::string> with_model_selector(std::string_view body,
                                                              std::string_view model);
 
+// `body` (a JSON object) with its top-level string member `key` set to `value`, added when absent,
+// in the same byte-preserving way. nullopt when `body` is not a JSON object.
+[[nodiscard]] std::optional<std::string> with_string_member(std::string_view body,
+                                                            std::string_view key,
+                                                            std::string_view value);
+
 // Whether a Content-Type header value names a JSON media type (the token is case-insensitive).
 [[nodiscard]] bool is_json_content_type(std::string_view content_type);
 
