@@ -47,6 +47,8 @@ and video. The RTX 3090 has not been run with it.
   code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
   Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story. Over the five prompts, DFlash2 + MTP
   averages 1.19x the fastest single-card figure reported for this model on a V100 32 GB (llama.cpp, 103.8 tok/s).
+  When the answer repeats text the request holds, such as returning an edited file, n-gram copies take it to
+  **345.6 tok/s** (greedy).
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
   tokens. Prefill runs at 1,269-1,342 tok/s at 285K tokens (842 tok/s at 840K, measured on an earlier build).
 - **Images and video at no cost to text.** The vision tower stays in host RAM and borrows a few hundred
@@ -126,7 +128,7 @@ The download also fetches RadixArk's DFlash2 drafter
 ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 754 MiB, pinned
 at `cb9d9b21`) from its own repository into `qwen4-35b-a3b-dflash2/` beside the model
 (`NINFER_DFLASH2=off` skips it). With it there, the launcher passes `--spec dflash2 --draft-model
-<that folder> --draft-tokens 7 --cpu-verify-misses --vision --max-context 1048576 --kv-dtype int8` and
+<that folder> --draft-tokens 7 --ngram-draft-tokens 15 --cpu-verify-misses --vision --max-context 1048576 --kv-dtype int8` and
 the n-gram volume, with the rest of the measured settings; without it, `--spec mtp --draft-tokens 2`
 (`NINFER_SPEC=mtp` chooses MTP alone either way). DFlash2 drafts beside MTP: a round takes its drafts
 while their joint probability stays at least 0.5, and MTP's otherwise, so the output is the same as
@@ -152,6 +154,11 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
 
 - **Greedy** (DFlash2 against MTP2, byte-identical answers): code 187.2 against 148.9 tok/s, maths 253.6
   against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0.
+- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter; `NINFER_NGRAM=off` drops them): when the
+  text being written already appears in the request, a round verifies up to 7 copied tokens instead of the
+  drafter's guess. Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s
+  against 293.2 (+18%), a shell script 308.9 against 239.5 (+29%); code 193.1 against 194.1 and story 111.0
+  against 110.9. Answers byte-identical with and without copies.
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 

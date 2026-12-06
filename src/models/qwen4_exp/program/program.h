@@ -499,6 +499,14 @@ struct ProgramOptions {
     // bound: 7 to verify DFlash2's whole block) and one lane.
     std::shared_ptr<const dflash2::Release> dflash2;
     float dflash2_min_p = 0.5F;
+    // --ngram-draft-tokens N (0 off): n-gram copy drafting. Before each round the lane's history (its prompt, then
+    // its committed output) is searched for its last ngram_min_match or more tokens; when they occurred before, the
+    // round verifies the tokens that followed there, at most min(N, 7) (an 8-column verification, which is exact:
+    // greedy output stays plain greedy output), instead of the drafter's proposal. A request whose copies keep
+    // missing asks for a longer match (NgramCopyBackoff). Requires MTP (mtp_draft_tokens) and one lane; the
+    // verification is planned for max(mtp_draft_tokens, min(N, 7)) drafts, while MTP and DFlash2 keep their own.
+    std::uint32_t ngram_draft_tokens = 0;
+    std::uint32_t ngram_min_match    = 12;
     // FlashNextOptions::ngram_prefetch: each MTP round reads the anchor column's n-gram rows into
     // the volume's host cache while the draft graph runs, so verification finds them cached. Only
     // the host work moves; the rows, the drafts and the output are unchanged.

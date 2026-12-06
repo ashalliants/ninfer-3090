@@ -370,6 +370,37 @@ model (PLE records sized per lane, viewed as the round's columns; Flash-Next has
 `ninfer_qwen4_exp_lanes_real_test --exact --mtp 2 --concurrency 4`. DFlash2 across lanes would need
 rounds of 8 columns per row, well past that cap, so it is not planned.
 
+### N-gram copies beside DFlash2 (Qwen4-35B-A3B)
+
+`--ngram-draft-tokens 15` with `--spec dflash2 --draft-model DIR` (one lane; the launcher's default with the
+drafter, `NINFER_NGRAM=off` to drop it). The proposer is the 27B's (`qwen3_5/program/speculative/ngram_proposer.h`):
+each lane keeps an index of its prompt and committed output, built at its first round, and before DFlash2 or MTP
+drafts, a round looks for the history's last `--ngram-min-match` (12) tokens earlier in it. When they are there and
+the copy is longer than the drafter could offer, the round verifies the copy instead (`try_speculate`, `verify(...,
+copy = true)`): copy rounds count in `ngram_rounds/drafted/accepted` (the request log's `ngram` counters and the
+`mtp:` diagnostic) and move the copy backoff, not MTP's per-position acceptance. A constrained row never copies.
+
+A copy round verifies at most `kMaxCopyDrafts` = 7 tokens (8 columns), so `--ngram-draft-tokens 15` copies 7 a
+round here: DFlash2's own verification width. The reason is exactness. Up
+to 8 columns every op's route computes each column exactly as the one-column decode does
+(`ninfer_qwen4_exp_mtp_real_test`), so greedy output with copies is the plain decode's, bit for bit. A first version
+verified 15 copied tokens in one 16-column round. Two things went wrong:
+- It was slow. The Q8_0 projections switch from the GGML decode kernels to the MMQ GEMM above 8 columns, and on
+  the V100 that took 31 of a 54 ms round (an 8-column round is 24 ms). Running them as two 8-column decode
+  passes brought the round to 40 ms and the edits to 352-356 tok/s on the 4-bit build.
+- It was not exact. Widening the exactness test to 9, 12 and 16 columns failed from the first column on: the
+  attention, the GDN and attention input projections and the convolution plans all branch at 8 columns too. One
+  edit's answer changed by a line wrap against plain greedy.
+
+Making every one of those routes column-exact up to 16 would let a copy round take 15 tokens; it is not done.
+
+Measured 2026-12-06 on the V100 (200 W, no throttling, greedy, A B B A, warm runs; `tesla-v100.md` has the table):
+Q8_0, the router's flags, 293.2 -> 345.6 tok/s returning an edited Python file and 239.5 -> 308.9 an edited shell
+script (+18%, +29%), code 194.1 -> 193.1 (one copy round of 7, all rejected), story 110.9 -> 111.0. UD-Q4_K_XL:
+263.4 -> 305.6 and 243.5 -> 298.9 (+16%, +23%), code and story unchanged. 97-99% of copied tokens are accepted, and
+every answer is byte-identical to the run without copies and (checked on the 4-bit build) to plain decoding. RTX
+3090: not measured.
+
 ### Batch labelling: lanes and batched prefill (Qwen4-35B-A3B UD-Q4_K_XL, Tesla V100)
 
 On the UD-Q4_K_XL build every expert is resident in VRAM. This makes it the build for many short

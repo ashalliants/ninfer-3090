@@ -602,6 +602,11 @@ mkdir -p -- "$tmp/q4-df2" && touch "$tmp/q4-df2/model.safetensors"
 recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)"
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
   "--spec dflash2 --draft-model $tmp/q4-df2 --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses"
+expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter copies n-grams' "$recorded" '--ngram-draft-tokens 15'
+refuse_flag 'Qwen4-35B-A3B NINFER_NGRAM=off' \
+  "$(record q4_ngram_off NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_NGRAM=off -- qwen4-35b-a3b)" --ngram-draft-tokens
+refuse_flag 'Qwen4-35B-A3B MTP alone' "$(record q4_mtp_ngram NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" \
+  --ngram-draft-tokens
 expect_flags 'Qwen4-35B-A3B NINFER_SPEC=mtp beside the drafter' \
   "$(record q4_mtp_over NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" '--spec mtp --draft-tokens 2'
 expect_flags 'Qwen4-35B-A3B NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on' \

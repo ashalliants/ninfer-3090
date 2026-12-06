@@ -164,8 +164,9 @@ void validate(const EngineOptions& options) {
     if (dflash2 && options.max_concurrency != 1) {
         refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for two lanes)");
     }
-    if (spec.ngram_draft_tokens != 0) {
-        refuse("has no context-lookup drafts: remove --ngram-draft-tokens");
+    if (spec.ngram_draft_tokens != 0 && (!uses_mtp || options.max_concurrency != 1)) {
+        refuse("drafts n-gram copies beside DFlash2 for one request at a time: use --spec dflash2 with "
+               "--max-concurrency 1, or remove --ngram-draft-tokens");
     }
     if (spec.adaptive_draft_tokens != 0) {
         refuse("has no adaptive draft window: remove --adaptive-draft-tokens");
@@ -439,6 +440,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.expert_cache_bytes = next.expert_cache_bytes;
     program_options.kv_base_tokens  = next.kv_base_tokens;
     program_options.mtp_draft_tokens = mtp ? options.speculative.draft_tokens : 0;
+    program_options.ngram_draft_tokens = mtp ? options.speculative.ngram_draft_tokens : 0;
+    program_options.ngram_min_match    = options.speculative.ngram_min_match;
     program_options.mtp_width_cost   = next.mtp_width_cost;
     program_options.mtp_fixed_drafts = next.mtp_fixed_drafts;
     program_options.mtp_constrained  = mtp && next.mtp_constrained.value_or(true);
