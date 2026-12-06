@@ -11,6 +11,11 @@ ninfer_add_test(ninfer_qwen4_exp_ngram_hash_test
 
 # Host only, header only: the draft-length policies (the EMA rule the Program uses and Basalt's
 # joint-acceptance rule with its adaptive threshold and the window --mtp-joint-acceptance verifies).
+# Host only, header only: the expert record formats the loader accepts for an MTP drafter bank.
+ninfer_add_test(ninfer_qwen4_exp_drafter_formats_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_drafter_formats.cpp"
+  LIBRARIES ninfer_artifact)
+
 ninfer_add_test(ninfer_qwen4_exp_draft_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_policy.cpp"
   LIBRARIES ninfer_core)

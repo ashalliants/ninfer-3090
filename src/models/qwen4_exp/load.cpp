@@ -6,6 +6,7 @@
 // pinned after the banks in Qwen3.5's overlay groups); no expert scales, proposal head or SSD tier;
 // the frontend resources are the Qwen3.5 frontend's.
 
+#include "models/qwen4_exp/drafter_formats.h"
 #include "models/qwen4_exp/model.h"
 
 #include "artifact/binder.h"
@@ -574,14 +575,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     std::optional<ExpertBank> mtp_bank;
     if (p.mtp && p.mtp->moe) {
         mtp_bank = expert_bank(bound.at(p.mtp->moe->experts.index), p.config, /*device=*/true);
-        // Strata's drafter (Flash-Next) has Q2_0 records; Qwen4-35B-A3B's NextN drafter keeps its GGUF's Q8_0, or
-        // one K-quant throughout: Q4_K (Unsloth's UD-IQ2_S to UD-Q3_K_XL), Q5_K (UD-IQ4_XS to UD-Q4_K_XL) or Q6_K
-        // (UD-Q5_K_S to UD-Q5_K_XL).
-        const bool q4a3b = p.config.hidden_size == 2048;
-        const QType f    = mtp_bank->format;
-        const bool kept  = f == QType::GGML_REC_Q8_0_Q8_0 || f == QType::GGML_REC_Q4_K_Q4_K ||
-                          f == QType::GGML_REC_Q5_K_Q5_K || f == QType::GGML_REC_Q6_K_Q6_K;
-        if (f != QType::GGML_REC_Q2_0_Q2_0 && !(kept && q4a3b)) {
+        if (!drafter_expert_format_supported(mtp_bank->format, p.config.hidden_size)) {
             throw ArtifactError("mtp: the drafter's experts must be ggml_rec_q2_0_q2_0 records (or "
                                 "ggml_rec_q8_0_q8_0, ggml_rec_q4_k_q4_k, ggml_rec_q5_k_q5_k or ggml_rec_q6_k_q6_k at "
                                 "hidden 2048)");
