@@ -267,7 +267,8 @@ public:
     [[nodiscard]] std::vector<FreeExtent> free_extents() const;
 
     // Removes a wholly free run from circulation so its device memory can be lent elsewhere, and
-    // puts it back. The caller owns the memory only between these two calls.
+    // puts it back. The caller owns the memory only between these two calls, and may unmap it: while
+    // any page is lent, Host transfers copy plane by plane so no copy's span crosses a lent page.
     void lend_pages(std::int32_t begin, std::uint32_t count);
     void return_pages(std::int32_t begin, std::uint32_t count);
     [[nodiscard]] std::uint32_t

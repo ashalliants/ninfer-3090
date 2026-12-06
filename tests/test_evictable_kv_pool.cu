@@ -5,6 +5,8 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/evictable_kv_pool.h"
+#include "core/host_context_arena.h"
+#include "core/host_kv_arena.h"
 #include "core/kv_loan.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
@@ -304,6 +306,70 @@ int main() {
             failures += expect(against_reservation.granules.empty(),
                                "a loan may not eat into an unmaterialized reservation");
             pending.reset();
+        }
+
+        // A Host copy while a loan is out (#722). Two page-major planes of one shape form one
+        // transfer group, and a short run used to be copied with one 2D copy per page whose rows are
+        // the page in each plane: its span covers plane 0's tail, which the lease unmaps, and the
+        // driver refuses the copy (cudaErrorInvalidValue) though no row touches a lent page.
+        {
+            const auto page_stride = static_cast<std::int32_t>(granule / 8 / 64 / 2);
+            ninfer::KVPageGeometry geometry{
+                .planes = {{ninfer::DType::I8, page_stride, 2, 256},
+                           {ninfer::DType::I8, page_stride, 2, 256}},
+            };
+            ninfer::LayoutBuilder builder;
+            const ninfer::DeviceKVPagePoolLayout layout = ninfer::plan_device_kv_page_pool(
+                builder, {.page_group_count = 512, .geometry = geometry});
+            const std::size_t needed = builder.finish(256, "lent copy fixture");
+            ninfer::EvictableKVPool fixture(device, ninfer::EvictableKVPool::Config{
+                                                        .arena_bytes           = needed,
+                                                        .lendable_prefix_bytes = needed,
+                                                        .window_capacity_bytes = 4 * granule,
+                                                    });
+            ninfer::DeviceKVPagePool pages(fixture.arena(), layout);
+            fill(fixture.arena().data, std::byte{0x5a}, fixture.arena().bytes);
+            // The memset must land before the lease unmaps part of what it writes.
+            failures += expect(cudaDeviceSynchronize() == cudaSuccess, "the lent-copy fixture is filled");
+
+            std::vector<ninfer::DeviceKVPageLease> live;
+            live.reserve(1);
+            std::optional<ninfer::DeviceKVPageReservation> reservation = pages.reserve(1);
+            pages.materialize(*reservation, 1, live);
+            const ninfer::DeviceKVPageHandle handle = live.front().handle();
+
+            ninfer::KVLoanPlan plan = ninfer::plan_kv_loan(fixture, pages, 2 * granule);
+            failures += expect(!plan.granules.empty(), "the lent-copy fixture funds a loan");
+            for (const ninfer::KVPageRun& run : plan.runs) { pages.lend_pages(run.begin, run.count); }
+            {
+                ninfer::EvictableKVPool::Transaction lease =
+                    fixture.lease(std::span<const std::size_t>(plan.granules), device.stream);
+
+                const ninfer::HostKVPageLayout host_layout = ninfer::plan_host_kv_page_layout(geometry);
+                const ninfer::HostKVPageLayout layouts[]   = {host_layout};
+                ninfer::HostContextArena host_backing(host_layout.page_stride, host_layout.page_stride);
+                ninfer::HostKVArena host_arena(host_backing,
+                                               std::span<const ninfer::HostKVPageLayout>(layouts));
+                std::optional<ninfer::HostKVAllocation> host = host_arena.allocate(host_layout, 1);
+                failures += expect(host.has_value(), "the lent-copy Host page is allocated");
+                ninfer::HostKVAllocationView view = host_arena.writable_view(*host);
+                std::memset(view.data(), 0, host_layout.page_stride);
+                const ninfer::DeviceKVPageHandle handles[] = {handle};
+                (void)pages.copy_to_host(std::span<const ninfer::DeviceKVPageHandle>(handles), view,
+                                         device.stream);
+                failures += expect(cudaStreamSynchronize(device.stream) == cudaSuccess,
+                                   "the copy under a loan completes");
+                bool copied = true;
+                for (const auto& plane : host_layout.planes) {
+                    const auto* bytes = reinterpret_cast<const unsigned char*>(view.data()) + plane.offset;
+                    for (std::size_t i = 0; i < plane.page_payload_bytes; ++i) {
+                        if (bytes[i] != 0x5a) { copied = false; }
+                    }
+                }
+                failures += expect(copied, "a page copied to the Host under a loan holds its bytes");
+                lease.close();
+            }
+            for (const ninfer::KVPageRun& run : plan.runs) { pages.return_pages(run.begin, run.count); }
         }
 
         // The same loan over a pool whose planes span two ranks (--devices): only rank 0's planes are
