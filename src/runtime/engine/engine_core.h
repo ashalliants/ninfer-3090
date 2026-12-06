@@ -1954,9 +1954,13 @@ private:
                 }
                 const auto room = unit ? placeable
                                        : usage.capacity.host_bytes - usage.occupied.host_bytes;
-                if (capture->host_bytes > room &&
-                    instance_.program->release_redundant_host({}, request->sequence) && unit) {
-                    continue; // the released pages may have opened a run: prepare again
+                if (capture->host_bytes > room) {
+                    // Pages only other lanes' mirrors hold go first, whatever the destination.
+                    const bool released =
+                        instance_.program->release_redundant_host({}, request->sequence) != 0;
+                    // An image's room is a run, which the released pages may have opened: prepare
+                    // again rather than search on the stale placeable count.
+                    if (released && unit) { continue; }
                 }
                 const auto victims =
                     unit ? resources_.capture_host_victims(*instance_.program, capture->host_bytes,
