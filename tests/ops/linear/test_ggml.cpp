@@ -312,9 +312,10 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     }
     const auto expected = oracle(w, xq, n, k, kMaxTokens, add ? &residual : nullptr);
     const auto emulated = emulate(format, blocks, n, k, xq, add ? &residual : nullptr);
-    // NINFER_SM70_TENSOR_CORES=1 (sm_70): the wide calls take the FP16 tensor-core route, which
-    // skips the Q8_1 cast, so they are held to the oracle over the BF16 activations instead (same
-    // criterion), and both routes' relative L2 against it is reported.
+    // NINFER_SM70_TENSOR_CORES=1 (sm_70): the calls sm70_tensor_core_admits takes the FP16 tensor-core
+    // route, which skips the Q8_1 cast, so they are held to the oracle over the BF16 activations instead
+    // (same criterion), and both routes' relative L2 against it is reported. Weights above
+    // kSm70TensorCoreMaxWeight keep the A8 route at every width, and its oracle.
     const bool tensor_cores = ops::detail::sm70_tensor_cores_enabled();
     const auto exact = tensor_cores ? oracle_bf16(w, x_bits, n, k, kMaxTokens, add ? &residual : nullptr)
                                     : std::vector<double>{};
@@ -375,7 +376,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         }
         std::vector<double> got(got_bits.size());
         for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_bits[i]);
-        if (tensor_cores && t >= ops::detail::kSm70TensorCoreMinTokens) {
+        if (tensor_cores && ops::detail::sm70_tensor_core_admits(n, k, t)) {
             const std::span<const double> ref(exact.data(), got.size());
             failures += test::verify_reduction(label + " T=" + std::to_string(t) + " (tensor cores)", got, ref,
                                                kGgmlQ81Criterion);
@@ -631,7 +632,7 @@ int cast_probe() {
     int failures = 0;
     for (const std::int32_t t : {1, 3, 8, 9, 65}) {
         // The sm_70 tensor-core route casts nothing (run_problem holds it to the BF16 oracle).
-        if (ops::detail::sm70_tensor_cores_enabled() && t >= ops::detail::kSm70TensorCoreMinTokens) continue;
+        if (ops::detail::sm70_tensor_core_admits(n, k, t)) continue;
         const std::size_t capacity =
             ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, n, k, LinearPolicy::AllowA8, t, t);
         DeviceArena workspace(std::max<std::size_t>(capacity, 256));
