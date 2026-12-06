@@ -902,7 +902,7 @@ def test_ple_free_model_takes_no_ngram_volume(tmp_path):
 @pytest.mark.parametrize(
     "name, kind",
     [("blk.0.ffn_gate.weight", fixture.IQ2_XS), ("blk.0.ffn_down.weight", fixture.IQ3_XXS),
-     ("token_embd.weight", fixture.IQ4_NL), ("output.weight", fixture.IQ3_S)],
+     ("token_embd.weight", fixture.IQ2_XS), ("output.weight", fixture.IQ3_S)],
 )
 def test_formats_without_an_engine_route_are_refused(tmp_path, name, kind):
     """A dense projection, head or embedding in a format the engine cannot run fails at conversion."""
@@ -950,3 +950,24 @@ def test_merged_shared_input_tensors_split_back_exactly(tmp_path):
             p1, p2 = m1.parameters[f"text/layers/0/{name}"], m2.parameters[f"text/layers/0/{name}"]
             assert p1.shape == p2.shape and p1.direct_format == p2.direct_format
             assert torch.equal(p1.source.values(), p2.source.values()), name
+
+
+# synthetic0x's Heretic Q8_0 GGUF stores blk.1.ple_conv1d.weight as BF16 (#720). The engine binds the
+# FP32-direct tensors as FP32 and refuses a BF16 object, so the converter widens them, exactly.
+_FP32_DIRECT_AS_BF16 = {
+    "blk.1.ple_conv1d.weight": (fixture.BF16, (4, fixture.HC * fixture.H)),
+    "blk.1.ple_norm_conv.weight": (fixture.BF16, (fixture.HC * fixture.H,)),
+}
+
+
+def test_bf16_fp32_direct_tensors_are_widened(tmp_path):
+    extra = tuple((name, kind, ne) for name, (kind, ne) in _FP32_DIRECT_AS_BF16.items())
+    path = fixture.write(tmp_path / "bf16conv.gguf", drop=tuple(_FP32_DIRECT_AS_BF16), extra=extra)
+    out = tmp_path / "bf16conv.ninfer"
+    with GgufModel(path) as gguf:
+        report = _convert(gguf, out)
+        summary = verify(out, gguf, volume=str(out) + ".ngram")
+    assert summary["widened_bf16"] == 2
+    formats = {item["parameters"][0]: item["format"] for item in report["methods"]}
+    assert formats["text/layers/1/ple/convolution"] == "fp32"
+    assert formats["text/layers/1/ple/conv_norm"] == "fp32"

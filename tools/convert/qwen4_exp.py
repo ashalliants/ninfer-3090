@@ -476,6 +476,21 @@ TRANSPOSED = {"ssm_conv1d.weight"}
 # them as BF16, which is kept byte for byte. Unsloth's store some as F32 (narrowed only when every value is
 # a BF16 word, else refused) and the hyper-connection mixers and the PLE projections as Q8_0
 # (decoded exactly to FP32, then rounded once to BF16: the only rounding this converter makes).
+# Direct tensors the engine binds as FP32 (src/models/qwen4_exp/load.cpp: b.direct(..., QType::FP32)).
+# A GGUF may store them as BF16 (synthetic0x's Heretic Q8_0 stores ple_conv1d so, #720); every BF16
+# value is exact in FP32, so they are widened rather than stored as BF16, which the loader refuses.
+FP32_DIRECT = frozenset(
+    {
+        "hc_attn_norm.weight",
+        "hc_ffn_norm.weight",
+        "ssm_a",
+        "ssm_dt.bias",
+        "ple_norm_key.weight",
+        "ple_norm_query.weight",
+        "ple_norm_conv.weight",
+        "ple_conv1d.weight",
+    }
+)
 BF16_PARAMETERS = frozenset(
     {
         "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
@@ -1122,6 +1137,7 @@ def build_model(
     banks: dict[str, dict[str, TensorMapping]] = {}
     rounded_bf16: dict[str, int] = {}  # source type -> values rounded to BF16 (BF16_PARAMETERS)
     rounded_tensors = 0
+    widened_bf16 = 0  # FP32_DIRECT tensors the GGUF stores as BF16
     for item in mappings:
         if item.parameter is None or (subset is not None and not subset.keeps(gguf, item.gguf)):
             continue
@@ -1153,6 +1169,10 @@ def build_model(
                 rounded_bf16[tensor.type.name] = rounded_bf16.get(tensor.type.name, 0) + n_rounded
                 rounded_tensors += 1
             source, direct_format = array_source(narrowed, item.gguf), "bf16"
+        elif layer_suffix(item.gguf) in FP32_DIRECT and tensor.type.name == "BF16":
+            values = source.values().reshape(source.shape).to(torch.float32)
+            source, direct_format = array_source(values, item.gguf), "fp32"
+            widened_bf16 += 1
         elif transposed:
             raise GgufError(f"{item.gguf}: a transposed tensor must be narrowed")
         model.add(
@@ -1164,6 +1184,9 @@ def build_model(
                 direct_format=direct_format,
             )
         )
+    if widened_bf16:
+        print(f"widened to FP32 (the model reads these tensors as FP32; exact): {widened_bf16} BF16 tensors",
+              flush=True)
     if rounded_bf16:
         detail = ", ".join(f"{name}: {n:,} values" for name, n in sorted(rounded_bf16.items()))
         print(f"rounded to BF16 (the model reads these tensors as BF16): {rounded_tensors} tensors ({detail})",
