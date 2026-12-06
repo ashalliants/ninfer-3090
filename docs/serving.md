@@ -397,7 +397,7 @@ and the JSON record carries `vision_overlay`, including `exclusive_windows` and 
 | `GET /v1/load` | serving capacity, current load, and monotonic token counters (see [Load](#load)) |
 | `GET /slots` | each execution lane's state and progress, in llama.cpp's array shape (see [Slots](#slots)) |
 | `GET /metrics` | Prometheus counters, gauges and latency histograms, plus llama.cpp-compatible series (see [Metrics](#metrics)) |
-| `GET /dashboard` | a live dashboard page for a browser, drawn from `/metrics`, `/v1/load` and `/slots` (see [Dashboard](#dashboard)) |
+| `GET /dashboard` | a live dashboard page for a browser, drawn from `/metrics`, `/v1/load`, `/slots` and `/v1/models`, with copyable model names and client settings (see [Dashboard](#dashboard)) |
 | `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`/`context_window`/`context_length`) and input modalities (see [Model discovery](#model-discovery)) |
 | `GET /v1/models/{id}` | lookup of the same model object by its alias |
 | `GET /props` | read-only llama.cpp-style server properties (see [Model discovery](#model-discovery)) |
@@ -653,27 +653,81 @@ speculative-decoding fields:
 
 Open `http://127.0.0.1:8080/dashboard` (your `--host` and `--port`) in a browser for a live view of
 the server. It is one page built into `ninfer-serve`, with nothing fetched from elsewhere, so it
-works offline. Once a second while its tab is visible (it stops polling when the tab is hidden) it
-reads `/metrics`, `/v1/load` and `/slots` from the same server and shows:
+works offline. Once a second while its tab is in front (every five seconds in the background, so the
+tab title and alerts keep working) it reads `/metrics`, `/v1/load`, `/slots` and `/v1/models` from the
+same server and shows:
 
-- the current decode and prefill tokens/s, and charts of both over the last two minutes, from
+- the current decode and prefill tokens/s, each with a small trend line in its tile, from
   `ninfer_decode_tokens_total` and `ninfer_prefill_tokens_total` (prefix-cache hits excluded).
   Under the Decode, Prefill, Draft acceptance, GPU power and GPU temperature tiles a line gives the
-  median, mean and max over the chart window (2 or 15 minutes, the toggle above the charts). Decode
-  and prefill count only the seconds that read above 0, so a quiet server does not drag them down;
-- draft acceptance: a chart of each second's accepted / drafted tokens, and the figure since startup
-  (`off` without a draft source);
+  median, mean and max over the chart window (2 minutes, 15 minutes or 1 hour, the toggle above the
+  charts). Decode and prefill count only the seconds that read above 0, so a quiet server does not
+  drag them down;
+- draft acceptance: the figure since startup (`off` without a draft source) and a chart of each
+  second's accepted / drafted tokens;
 - running and waiting requests, and the share of the Main KV pool in use (retained prefixes
   included, as in `/v1/load`'s `occupancy`);
 - GPU power (with a chart), utilization, VRAM in use by every process on the card, and core
   temperature, from the `ninfer_gpu_*` gauges (`-` when NVML gives no reading);
+- a **Models & client setup** bar under the tiles. It starts open on a server that has not served a
+  request yet, to show a first client how to connect, and folds to a single line (the model and base
+  URL) once the server has served anything. Click the bar, or the model name at the top left, to
+  open or close it; the browser remembers that choice for this address and it then wins over the
+  automatic rule. It holds:
+  - **Models on this server**, from `GET /v1/models` (re-read every five seconds): each model's
+    name, context length, input modalities and, in router mode, its state (`loaded`, `loading`,
+    `sleeping`, `unloaded`) and aliases. Click a name or alias to copy it. In router mode each row
+    also has **Load**, **Sleep**, **Wake** and **Unload** buttons that call `POST /models/load`,
+    `/models/sleep` and `/models/unload`; Unload asks for a second click to confirm. These buttons
+    change which model holds the GPU, so they need the API key like any other write;
+  - **Connect a client**: the base URL (`<this address>/v1`), model name and API key, each with a
+    Copy button, and a ready-to-paste snippet for the model picked in the list. The formats are
+    curl, the OpenAI Python library, environment variables, Claude Code (the Anthropic-style
+    `/v1/messages` endpoint), Open WebUI, Continue, Cursor, a Pi `models.json` entry and a generic
+    JSON config. The key shown is the one saved in this browser (the one you gave the page with
+    **Use key**), or the placeholder `YOUR_API_KEY` when none is saved, so treat a copied snippet
+    like a password;
+  - **Try it**: **Send test message** sends one short `POST /v1/chat/completions` to the picked model
+    and shows the reply with the tokens and time it took, so a first client can see the whole path
+    work. It runs a real request, loading the model first if a router has it unloaded;
 - one row per lane from `/slots`: its state, request, prompt progress with the reused prefix,
   generated tokens, context use against `--max-context`, tokens/s and accepted drafts; and below
-  them the requests waiting for a lane, from `/v1/load`'s `requests.queue`.
+  them the requests waiting for a lane, from `/v1/load`'s `requests.queue`. On a server that has not
+  served anything the lanes panel says so and points to the setup bar;
+- **Charts** (decode, prefill, draft acceptance, GPU power) over the chosen window, and **Activity**:
+  a timeline with a row per lane and a bar per request (purple while it reads the prompt, teal while
+  it writes the reply; hover for the numbers, click to open the lane), and the last ten finished
+  requests with their prompt size, share reused, tokens generated, time taken and tokens/s. The page
+  works these out from its own polls, so a request that starts and ends between two polls (under a
+  second) can be missed, and a request already running when the page opened shows its time with a
+  `+`. Both panels fold, and the browser remembers whether they were folded.
 
-The history lives in the page, so a reload starts the charts empty. Rates are differences between
-two polls of the counters, and the counters advance at prefill steps and decode rounds, so a second
-can read high or low next to its neighbours.
+Tools above the charts and in the header:
+
+- **Pin baseline** remembers the current medians; the tiles then show how later ones compare
+  (`vs pinned (180): +12%`), which suits an A/B run. **Clear baseline** stops comparing. The
+  baseline notes which model it was pinned on;
+- **Copy status** copies a plain-text summary (model, decode, prefill, draft acceptance, power,
+  temperature, VRAM, requests, context memory) for a note or a bug report. **Download history**
+  saves the samples the page holds as a CSV file;
+- **Pause charts** freezes the charts and timeline so you can look closely;
+- **Theme** switches between automatic, light and dark; **Dense** shrinks type and spacing;
+  **Display mode** shows big numbers only, in full screen where the browser allows it, with the cursor
+  hiding after three seconds (press `Esc` or **Exit display mode** to leave);
+- **Alerts** is off until you turn it on; the browser then asks once for permission and shows a
+  desktop notification when a problem appears (a long wait for a lane, a hot GPU, memory nearly
+  full) while the tab is in the background. The same problem does not repeat until it has cleared;
+- the tab title shows the current state (`214 tok/s · NInfer`, `Idle · NInfer`, a warning sign when
+  something needs attention) and the tab icon is a coloured dot to match;
+- keyboard shortcuts, when you are not typing in a field: `m` models & setup, `p` pause, `r` change
+  range, `c` copy status, `f` display mode, `t` theme, `d` dense.
+
+The page keeps up to an hour of its readings and the recent requests in the browser's local storage
+for this address (a few hundred KB), so a reload or a reopened tab still shows what happened;
+a gap is drawn for any time the page was not polling. Rates are differences between two polls of
+the counters, and the counters advance at prefill steps and decode rounds, so a second can read high
+or low next to its neighbours. An hour of samples at the one-second rate is about 3,600 points per
+chart.
 
 **The key.** The page itself is served without `--api-key`, since it holds no data, but everything
 it polls needs the key. If the server has one, the page says so: type the key into the field at the

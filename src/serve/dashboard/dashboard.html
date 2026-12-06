@@ -4,31 +4,44 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NInfer dashboard</title>
-<link rel="icon" href="data:,">
+<link rel="icon" id="favicon" href="data:,">
 <!--
   ninfer-serve's local dashboard (GET /dashboard). One file, embedded in the binary at build time:
-  no external fetches, no libraries. It polls /metrics, /v1/load and /slots on its own origin once
-  a second while the tab is visible and keeps two minutes of history in memory. Server data is
-  written as text nodes and canvas drawing only, never as markup (the page's CSP allows its inline
-  script on that basis; tests/test_dashboard_page.cpp checks it).
+  no external fetches, no libraries. It polls /metrics, /v1/load, /slots and /v1/models on its own
+  origin (once a second in front, every five seconds in the background) and keeps an hour of
+  history, saved in the browser's local storage so a reload does not lose it. It can also POST to
+  /v1/chat/completions (the test message) and, under a router, /models/load, /models/unload and
+  /models/sleep. Server data is written as text nodes and canvas drawing only, never as markup (the
+  page's CSP allows its inline script on that basis; tests/test_dashboard_page.cpp checks it).
 -->
 <style>
 :root {
   color-scheme: light;
-  --bg: #f4f4f2; --surface: #fcfcfb; --border: #e2e1dc;
-  --text: #0b0b0b; --text-2: #52514e; --muted: #7a7974;
-  --grid: #e8e7e3; --series: #2a78d6; --series-fill: rgba(42, 120, 214, 0.12);
-  --track: #ecebe7;
-  --good: #0ca30c; --warning: #fab219; --critical: #d03b3b;
+  --bg: #f6f7f8; --surface: #ffffff; --border: #dfe2e6; --raised: #eef0f2;
+  --text: #0d1117; --text-2: #4b535d; --muted: #7b848f;
+  --grid: #e9ebee; --series: #0b8f9c; --series-fill: rgba(11, 143, 156, 0.12);
+  --track: #e6e9ec; --accent: #0b8f9c;
+  --good: #14a44d; --warning: #d98e04; --critical: #d03b3b; --prefill: #7c5cd6;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
+/* Dark follows the system unless the theme button forced light; the button can also force dark. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --bg: #111110; --surface: #1a1a19; --border: #2e2e2b;
-    --text: #f0efec; --text-2: #c3c2b7; --muted: #8f8e86;
-    --grid: #2a2a27; --series: #3987e5; --series-fill: rgba(57, 135, 229, 0.18);
-    --track: #2e2e2b;
+    --bg: #0a0c0f; --surface: #11151a; --border: #232a32; --raised: #1a2027;
+    --text: #e8edf2; --text-2: #aab3bd; --muted: #6f7a86;
+    --grid: #1c2229; --series: #2fd0de; --series-fill: rgba(47, 208, 222, 0.14);
+    --track: #232a32; --accent: #2fd0de;
+    --good: #3ddc84; --warning: #f5b83d; --critical: #ff6b6b; --prefill: #a78bfa;
   }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0a0c0f; --surface: #11151a; --border: #232a32; --raised: #1a2027;
+  --text: #e8edf2; --text-2: #aab3bd; --muted: #6f7a86;
+  --grid: #1c2229; --series: #2fd0de; --series-fill: rgba(47, 208, 222, 0.14);
+  --track: #232a32; --accent: #2fd0de;
+  --good: #3ddc84; --warning: #f5b83d; --critical: #ff6b6b; --prefill: #a78bfa;
 }
 * { box-sizing: border-box; }
 body {
@@ -36,47 +49,62 @@ body {
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 16px; }
-h1 { font-size: 18px; margin: 0; font-weight: 600; }
-h1 span { color: var(--text-2); font-weight: 400; }
-h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; color: var(--text-2); }
-.status { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
-.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
-.dot.good { background: var(--good); } .dot.warning { background: var(--warning); }
+h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+h1::before { content: ''; width: 12px; height: 12px; background: var(--accent); clip-path: polygon(0 0, 100% 0, 100% 60%, 60% 100%, 0 100%); }
+/* The model name doubles as the button that opens the models & client setup panel. */
+h1 .model-btn { font: 500 12px var(--mono); color: var(--text-2); padding: 2px 8px; background: transparent; border: 1px solid var(--border); border-radius: 2px; cursor: pointer; }
+h1 .model-btn::after { content: '\25BE'; margin-left: 6px; font-size: 10px; color: var(--muted); }
+h1 .model-btn[aria-expanded="true"]::after { content: '\25B4'; }
+h1 .model-btn:hover { color: var(--text); border-color: var(--accent); }
+h1 .model-btn:empty { display: none; }
+h2 { font-size: 11px; font-weight: 600; margin: 0 0 10px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.08em; }
+.status { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.good { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
+.dot.warning { background: var(--warning); }
 .dot.critical { background: var(--critical); }
 .key { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .key input { width: 220px; }
 input, button {
   font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border);
-  border-radius: 6px; padding: 4px 8px;
+  border-radius: 3px; padding: 4px 9px;
 }
 button { cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--muted); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (max-width: 640px) { .key { margin-left: 0; width: 100%; } .key input { flex: 1; width: auto; min-width: 0; } }
 .key.needed input { border-color: var(--critical); }
-.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; margin-bottom: 12px;
+  background: var(--border); border: 1px solid var(--border); border-radius: 3px; overflow: visible; }
 @media (max-width: 640px) { .tiles { grid-template-columns: repeat(2, 1fr); } body { padding: 12px; } }
-.tile, .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
-.tile { padding: 10px 12px; }
-.tile .label { color: var(--text-2); font-size: 12px; }
-.tile .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile, .panel { background: var(--surface); }
+.panel { border: 1px solid var(--border); border-radius: 3px; }
+/* A tile is label / value + unit on one line / min-median-max line: three short rows, not five. */
+.tile { padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; align-content: flex-start; min-width: 0; }
+.tile .label { flex: 0 0 100%; color: var(--text-2); font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .value { font: 600 21px/1.25 var(--mono); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
 .tile .sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tile .stat { flex: 0 0 100%; }
 .lanes-panel { margin-bottom: 16px; }
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
-.panel { padding: 12px; position: relative; }
+.charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; margin-bottom: 16px; background: var(--border); border: 1px solid var(--border); border-radius: 3px; }
+@media (max-width: 760px) { .charts { grid-template-columns: 1fr; } }
+.charts .panel { border: 0; border-radius: 0; }
+.panel { padding: 14px; position: relative; }
 .panel canvas { width: 100%; height: 160px; display: block; }
-.tile .stat { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
-.tile .stat .when { display: block; color: var(--muted); font-size: 11px; }
+.tile .stat { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); font-size: 11px; line-height: 1.35; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.tile .stat .when { display: inline; color: var(--muted); font-size: 11px; margin-right: 6px; }
 .tile .stat b { color: var(--text); font-weight: 600; }
 .tip {
   position: absolute; pointer-events: none; background: var(--surface); color: var(--text);
-  border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px; font-size: 12px;
+  border: 1px solid var(--border); border-radius: 3px; padding: 2px 6px; font: 12px var(--mono);
   white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
 }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-th { color: var(--text-2); font-weight: 600; font-size: 12px; }
+th { color: var(--text-2); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
 td.num, th.num { text-align: right; }
-.bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 3px; min-width: 80px; }
-.bar div { height: 100%; background: var(--series); border-radius: 3px; }
+.bar { height: 4px; border-radius: 1px; background: var(--track); overflow: hidden; margin-top: 3px; min-width: 80px; }
+.bar div { height: 100%; background: var(--series); }
 .muted { color: var(--muted); }
 .reuse { font-weight: 600; }
 .nw { white-space: nowrap; }
@@ -86,7 +114,7 @@ td.num, th.num { text-align: right; }
   .wide { overflow-x: visible; }
   .lanes-table, .lanes-table tbody, .lanes-table tr, .lanes-table td { display: block; width: 100%; }
   .lanes-table thead { display: none; }
-  .lanes-table tr { border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; margin-bottom: 8px; }
+  .lanes-table tr { border: 1px solid var(--border); border-radius: 3px; padding: 4px 10px; margin-bottom: 8px; }
   .lanes-table td, .lanes-table td.num {
     display: grid; grid-template-columns: 110px 1fr; gap: 0 8px; align-items: center;
     text-align: left; border-bottom: 0; padding: 4px 0;
@@ -123,7 +151,7 @@ td.num, th.num { text-align: right; }
 .queue { margin-top: 10px; color: var(--text-2); }
 .queue .hot { color: var(--critical); font-weight: 600; }
 .tile .value.good { color: var(--good); } .tile .value.warning { color: var(--warning); } .tile .value.critical { color: var(--critical); }
-.attention { margin-bottom: 16px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border);
+.attention { margin-bottom: 16px; padding: 10px 14px; border-radius: 3px; border: 1px solid var(--border);
   border-left: 4px solid var(--warning); background: var(--surface); }
 .attention.critical { border-left-color: var(--critical); }
 .attention h2 { margin: 0 0 4px; color: var(--text); }
@@ -134,8 +162,8 @@ td.num, th.num { text-align: right; }
 .toolbar { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--text-2); }
 .seg { display: inline-flex; }
 .seg button { border-radius: 0; }
-.seg button:first-child { border-radius: 6px 0 0 6px; } .seg button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
-button[aria-pressed="true"] { background: var(--series); color: #fff; border-color: var(--series); }
+.seg button:first-child { border-radius: 3px 0 0 3px; } .seg button:last-child { border-radius: 0 3px 3px 0; margin-left: -1px; }
+button[aria-pressed="true"] { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
 .lane-row { cursor: pointer; }
 .lane-row:hover td, .lane-row.selected td { background: var(--track); }
 .lane-row:focus-visible { outline: 2px solid var(--series); outline-offset: -2px; }
@@ -153,12 +181,124 @@ button[aria-pressed="true"] { background: var(--series); color: #fff; border-col
     border-radius: 12px 12px 0 0; }
 }
 .wide { overflow-x: auto; }
+
+/* Models and the client connection details. */
+/* Collapsed it is one thin line under the tiles; open on a server that has not served a request yet. */
+details.setup { margin-bottom: 12px; border: 1px solid var(--border); border-radius: 3px; background: var(--surface); }
+details.setup > summary { display: flex; align-items: baseline; gap: 12px; padding: 7px 12px; cursor: pointer; list-style: none; user-select: none; }
+details.setup > summary::-webkit-details-marker { display: none; }
+details.setup > summary::before { content: '\25B8'; color: var(--muted); font-size: 11px; width: 10px; flex: none; }
+details.setup[open] > summary::before { content: '\25BE'; }
+details.setup > summary:hover { background: var(--raised); }
+details.setup > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sum-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-2); white-space: nowrap; }
+.sum-detail { font: 12px var(--mono); color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sum-action { margin-left: auto; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+details.setup:not([open]) .sum-action::after { content: 'Show'; }
+details.setup[open] .sum-action::after { content: 'Hide'; }
+.models-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1px;
+  background: var(--border); border-top: 1px solid var(--border); }
+@media (max-width: 900px) { .models-grid { grid-template-columns: minmax(0, 1fr); } }
+.models-grid .panel { min-width: 0; }
+.models-grid .panel { border: 0; border-radius: 0; }
+.model-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
+  padding: 10px 0; border-top: 1px solid var(--border); }
+.model-row:first-of-type { border-top: 0; padding-top: 0; }
+.model-id { font: 600 14px var(--mono); overflow-wrap: anywhere; }
+.model-meta { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--text-2); font-size: 12px; }
+.chip { font: 11px var(--mono); padding: 1px 6px; border: 1px solid var(--border); border-radius: 2px; color: var(--text-2); background: transparent; }
+button.chip { cursor: pointer; } button.chip:hover { color: var(--text); border-color: var(--accent); }
+.chip.state-loaded, .chip.state-resident { color: var(--good); border-color: currentColor; }
+.chip.state-loading { color: var(--warning); border-color: currentColor; }
+.chip.state-failed { color: var(--critical); border-color: currentColor; }
+.copy { font-size: 12px; padding: 2px 8px; }
+.copy.done { color: var(--good); border-color: var(--good); }
+.field { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.field label { color: var(--text-2); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+.field code { font: 13px var(--mono); padding: 5px 8px; background: var(--raised); border-radius: 2px; overflow-wrap: anywhere; }
+.dot.picked { background: var(--accent); }
+.snippet-tabs { margin: 14px 0 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+pre.snippet { margin: 0; padding: 10px 12px; background: var(--raised); border-radius: 2px; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 12px/1.5 var(--mono); max-height: 220px; }
+.hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 4px 8px; }
+
+/* Header tools: theme, density, display mode, alerts. */
+.tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tools button { font-size: 12px; padding: 3px 8px; }
+.key { margin-left: 0; }
+@media (max-width: 640px) { .tools { margin-left: 0; width: 100%; } }
+
+/* A trend line in the corner of a tile. */
+.spark { flex: 1 1 60px; max-width: 120px; height: 22px; margin-left: auto; align-self: center; }
+@media (max-width: 640px) { .spark { display: none; } }
+.tile .stat .delta { display: block; }
+.toolbar { flex-wrap: wrap; justify-content: flex-end; }
+
+/* Activity (timeline and recent requests) and charts fold like the setup bar. */
+details.setup { margin-bottom: 12px; }
+.box-body { padding: 12px 14px 14px; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+#c-timeline { width: 100%; display: block; }
+.timeline-wrap { position: relative; }
+.recent-wrap { margin-top: 14px; }
+.recent td, .recent th { font-size: 12px; padding: 4px 6px; }
+details.setup > .charts { border: 0; border-top: 1px solid var(--border); border-radius: 0; margin-bottom: 0; }
+
+/* Models: actions, notes, the test message. */
+.model-actions { display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.copy.danger { color: var(--critical); border-color: var(--critical); }
+.note { font-size: 12px; color: var(--text-2); margin-top: 8px; }
+.note.error { color: var(--critical); }
+.testbox { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.test-row { display: flex; gap: 8px; }
+.test-row input { flex: 1; min-width: 0; }
+button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+button.primary:disabled { opacity: 0.6; cursor: default; }
+.test-out { margin-top: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.test-out.error { color: var(--critical); }
+.test-out blockquote { margin: 0; padding: 6px 10px; border-left: 3px solid var(--accent); background: var(--raised); white-space: pre-wrap; }
+.test-out .meta { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
+.idle-hint { padding: 8px 10px; margin-bottom: 10px; border: 1px dashed var(--border); border-radius: 3px; color: var(--text-2); }
+footer.keys { margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.9; }
+@media (max-width: 640px), (pointer: coarse) { footer.keys { display: none; } }
+footer.keys kbd { font: 11px var(--mono); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 3px; padding: 0 5px; color: var(--text-2); margin-right: 3px; }
+
+/* Dense: smaller type and gaps, for a small window or a lot of lanes. */
+body.compact { padding: 10px 12px 20px; font-size: 13px; }
+body.compact .tile { padding: 5px 10px; }
+body.compact .tile .value { font-size: 18px; }
+body.compact .tile .stat .when { display: none; }
+body.compact .panel, body.compact .box-body { padding: 10px; }
+body.compact .panel canvas { height: 110px; }
+body.compact td, body.compact th { padding: 3px 6px; }
+body.compact header { margin-bottom: 10px; }
+
+/* Display mode: big numbers for a spare monitor. */
+body.display { padding: 24px 28px; }
+body.display .tools, body.display .key, body.display #setup, body.display .toolbar, body.display .idle-hint,
+body.display footer.keys, body.display .recent-wrap, body.display .lanes-panel { display: none; }
+body.display .tile .value { font-size: 40px; }
+body.display .tile .label { font-size: 12px; }
+body.display .tile .sub { font-size: 14px; }
+body.display .tile .stat { font-size: 13px; }
+body.display .panel canvas { height: 220px; }
+body.display.cursor-idle { cursor: none; }
+#exit-display { display: none; position: fixed; top: 12px; right: 12px; z-index: 30; }
+body.display:not(.cursor-idle) #exit-display { display: block; }
 </style>
 </head>
 <body>
 <header>
-  <h1>NInfer <span id="model"></span></h1>
+  <h1>NInfer <button type="button" class="model-btn" id="model" aria-controls="setup" aria-expanded="true" title="Show models and client setup"></button></h1>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Starting</span></div>
+  <div class="tools" role="group" aria-label="Page options">
+    <button type="button" id="btn-theme" title="Switch between automatic, light and dark colours (t)">Theme: auto</button>
+    <button type="button" id="btn-density" title="Smaller type and spacing (d)" aria-pressed="false">Dense</button>
+    <button type="button" id="btn-display" title="Big numbers for a spare monitor (f)">Display mode</button>
+    <button type="button" id="btn-alerts" title="Get a desktop notification when something needs attention while this tab is in the background" aria-pressed="false">Alerts: off</button>
+  </div>
   <div class="key" id="keybox">
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>
@@ -169,18 +309,61 @@ button[aria-pressed="true"] { background: var(--series); color: #fff; border-col
 <section class="attention" id="attention" hidden aria-live="polite"></section>
 
 <section class="tiles" aria-label="Current values">
-  <div class="tile"><div class="label">Decode</div><div class="value" id="t-decode">-</div><div class="sub">tokens/s</div><div class="stat" id="st-decode"></div></div>
-  <div class="tile"><div class="label">Prefill<span class="info" tabindex="0" role="img" aria-label="About Prefill" data-tip="How fast the server reads incoming prompts, in tokens per second.">?</span></div><div class="value" id="t-prefill">-</div><div class="sub">tokens/s</div><div class="stat" id="st-prefill"></div></div>
-  <div class="tile"><div class="label">Draft acceptance<span class="info" tabindex="0" role="img" aria-label="About Draft acceptance" data-tip="The server guesses several tokens ahead and checks them. A higher share accepted means faster replies.">?</span></div><div class="value" id="t-accept">-</div><div class="sub" id="t-accept-sub">since start</div><div class="stat" id="st-accept"></div></div>
+  <div class="tile"><div class="label">Decode</div><div class="value" id="t-decode">-</div><div class="sub">tokens/s</div><canvas class="spark" id="sp-decode" aria-hidden="true"></canvas><div class="stat" id="st-decode"></div></div>
+  <div class="tile"><div class="label">Prefill<span class="info" tabindex="0" role="img" aria-label="About Prefill" data-tip="How fast the server reads incoming prompts, in tokens per second.">?</span></div><div class="value" id="t-prefill">-</div><div class="sub">tokens/s</div><canvas class="spark" id="sp-prefill" aria-hidden="true"></canvas><div class="stat" id="st-prefill"></div></div>
+  <div class="tile"><div class="label">Draft acceptance<span class="info" tabindex="0" role="img" aria-label="About Draft acceptance" data-tip="The server guesses several tokens ahead and checks them. A higher share accepted means faster replies.">?</span></div><div class="value" id="t-accept">-</div><div class="sub" id="t-accept-sub">since start</div><canvas class="spark" id="sp-accept" aria-hidden="true"></canvas><div class="stat" id="st-accept"></div></div>
   <div class="tile"><div class="label">Requests<span class="info" tabindex="0" role="img" aria-label="About Requests" data-tip="Running is being answered now. Waiting is queued until a lane is free.">?</span></div><div class="value" id="t-requests">-</div><div class="sub" id="t-requests-sub">running / waiting</div></div>
   <div class="tile"><div class="label">Conversation memory<span class="info" tabindex="0" role="img" aria-label="About conversation memory" data-tip="Also called the KV cache. The memory that holds conversations so they need not be re-read. It includes older prompts kept for reuse. Red means it is nearly full.">?</span></div><div class="value" id="t-kv">-</div><div class="sub" id="t-kv-sub">incl. retained prefixes</div></div>
-  <div class="tile"><div class="label">GPU power</div><div class="value" id="t-power">-</div><div class="sub" id="t-util">utilization</div><div class="stat" id="st-power"></div></div>
+  <div class="tile"><div class="label">GPU power</div><div class="value" id="t-power">-</div><div class="sub" id="t-util">utilization</div><canvas class="spark" id="sp-power" aria-hidden="true"></canvas><div class="stat" id="st-power"></div></div>
   <div class="tile"><div class="label">VRAM</div><div class="value" id="t-vram">-</div><div class="sub" id="t-vram-sub">all processes</div></div>
-  <div class="tile"><div class="label">GPU temperature</div><div class="value" id="t-temp">-</div><div class="sub">core</div><div class="stat" id="st-temp"></div></div>
+  <div class="tile"><div class="label">GPU temperature</div><div class="value" id="t-temp">-</div><div class="sub">core</div><canvas class="spark" id="sp-temp" aria-hidden="true"></canvas><div class="stat" id="st-temp"></div></div>
 </section>
+
+<details class="setup" id="setup" open>
+<summary><span class="sum-title">Models &amp; client setup</span><span class="sum-detail" id="setup-sum"></span><span class="sum-action"></span></summary>
+<section class="models-grid" aria-label="Models and client setup">
+  <div class="panel">
+    <h2>Models on this server</h2>
+    <div id="models"><div class="muted">Loading the model list&hellip;</div></div>
+    <div class="note" id="models-note" aria-live="polite" hidden></div>
+    <p class="hint" id="models-hint">Click a name or alias to copy it. Clients send it as <code>model</code>.</p>
+  </div>
+  <div class="panel">
+    <h2>Connect a client</h2>
+    <div class="field"><label>Base URL</label><code id="f-base"></code><button type="button" class="copy" data-copy="f-base">Copy</button></div>
+    <div class="field"><label>Model</label><code id="f-model"></code><button type="button" class="copy" data-copy="f-model">Copy</button></div>
+    <div class="field"><label>API key</label><code id="f-key"></code><button type="button" class="copy" data-copy="f-key">Copy</button></div>
+    <div class="snippet-tabs">
+      <select id="snip-kind" aria-label="Snippet format">
+        <option value="curl">curl</option>
+        <option value="python">Python (OpenAI library)</option>
+        <option value="env">Environment variables (OpenAI)</option>
+        <option value="claude">Claude Code</option>
+        <option value="openwebui">Open WebUI</option>
+        <option value="continue">Continue</option>
+        <option value="cursor">Cursor</option>
+        <option value="pi">Pi (models.json)</option>
+        <option value="json">Generic JSON</option>
+      </select>
+      <button type="button" class="copy" id="copy-snippet">Copy</button>
+    </div>
+    <pre class="snippet" id="snippet" tabindex="0"></pre>
+    <p class="hint" id="connect-hint"></p>
+    <div class="testbox">
+      <h2>Try it</h2>
+      <div class="test-row">
+        <input id="test-text" value="Say hello in one short sentence." aria-label="Test message">
+        <button type="button" id="test-send" class="primary">Send test message</button>
+      </div>
+      <div class="test-out" id="test-out" aria-live="polite"></div>
+    </div>
+  </div>
+</section>
+</details>
 
 <section class="panel lanes-panel">
   <h2>Lanes</h2>
+  <div class="idle-hint" id="idle-hint" hidden>Waiting for the first request. Copy a snippet from <button type="button" class="linklike" id="open-setup">Models &amp; client setup</button>, or send a test message from there to see this page light up.</div>
   <div class="wide">
     <table class="lanes-table">
       <thead><tr>
@@ -197,16 +380,43 @@ button[aria-pressed="true"] { background: var(--series); color: #fff; border-col
   <span class="seg" role="group" aria-label="Chart time range">
     <button type="button" id="range-2m" aria-pressed="true">2 min</button>
     <button type="button" id="range-15m" aria-pressed="false">15 min</button>
+    <button type="button" id="range-1h" aria-pressed="false">1 hour</button>
   </span>
-  <button type="button" id="pause-charts" aria-pressed="false">Pause charts</button>
+  <button type="button" id="pause-charts" aria-pressed="false" title="Freeze the charts and timeline so you can look closely (p)">Pause charts</button>
+  <button type="button" id="pin-baseline" title="Remember the current figures, then see how later ones compare on the tiles">Pin baseline</button>
+  <button type="button" id="copy-status" title="Copy a plain-text summary to paste into a note or bug report (c)">Copy status</button>
+  <button type="button" id="download-csv" title="Download the history this page holds as a spreadsheet file">Download history</button>
 </div>
 
+<details class="setup" id="charts-box" open>
+<summary><span class="sum-title">Charts</span><span class="sum-detail" id="charts-sum"></span><span class="sum-action"></span></summary>
 <section class="charts">
   <div class="panel"><h2>Decode tokens/s</h2><canvas id="c-decode" role="img" aria-label="Decode tokens per second"></canvas><div class="tip"></div></div>
   <div class="panel"><h2>Prefill tokens/s</h2><canvas id="c-prefill" role="img" aria-label="Prefill tokens per second"></canvas><div class="tip"></div></div>
   <div class="panel"><h2>Draft acceptance %</h2><canvas id="c-accept" role="img" aria-label="Draft acceptance percent"></canvas><div class="tip"></div></div>
   <div class="panel"><h2>GPU power W</h2><canvas id="c-power" role="img" aria-label="GPU power in watts"></canvas><div class="tip"></div></div>
 </section>
+</details>
+
+<details class="setup" id="activity" open>
+<summary><span class="sum-title">Activity</span><span class="sum-detail">which request ran on which lane, and the latest finished ones</span><span class="sum-action"></span></summary>
+<div class="box-body">
+  <div class="legend"><span><i style="background: var(--prefill)"></i>Reading the prompt (prefill)</span><span><i style="background: var(--series)"></i>Writing the reply (decoding)</span><span>Click a bar for the lane's details</span></div>
+  <div class="timeline-wrap"><canvas id="c-timeline" role="img" aria-label="Timeline of requests on each lane"></canvas><div class="tip" id="tl-tip"></div></div>
+  <div class="recent-wrap">
+    <h2>Recent requests</h2>
+    <div class="wide">
+      <table class="recent">
+        <thead><tr><th>Finished</th><th>Request</th><th>Lane</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Generated</th><th class="num">Took</th><th class="num">tok/s</th></tr></thead>
+        <tbody id="recent"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+</details>
+
+<footer class="keys"><b>Keys:</b> <kbd>m</kbd>models &amp; setup <kbd>p</kbd>pause <kbd>r</kbd>range <kbd>c</kbd>copy status <kbd>f</kbd>display mode <kbd>t</kbd>theme <kbd>d</kbd>dense</footer>
+<button type="button" id="exit-display">Exit display mode</button>
 
 <aside class="drawer" id="drawer" hidden aria-label="Lane details">
   <div class="drawer-head"><h2 id="d-title">Lane</h2><button type="button" id="d-close">Close</button></div>
@@ -215,24 +425,42 @@ button[aria-pressed="true"] { background: var(--series); color: #fff; border-col
 
 <script>
 'use strict';
-const HISTORY_S = 900, POLL_MS = 1000, KEY_STORE = 'ninfer-dashboard-key';
-let windowS = 120;       // how much of the history the charts show: 120 or 900 seconds
+const HISTORY_S = 3600, FG_MS = 1000, BG_MS = 5000, GAP_MS = 15000;
+const KEY_STORE = 'ninfer-dashboard-key', SETUP_STORE = 'ninfer-dashboard-setup', HIST_STORE = 'ninfer-dashboard-history';
+const BASE_STORE = 'ninfer-dashboard-baseline', THEME_STORE = 'ninfer-dashboard-theme', DENSE_STORE = 'ninfer-dashboard-dense';
+const ALERT_STORE = 'ninfer-dashboard-alerts', BOX_STORE = 'ninfer-dashboard-box-';
+let windowS = 120;       // how much of the history the charts show: 120, 900 or 3600 seconds
 let frozenAt = null;     // chart time while charts are paused, else null
 const $ = (id) => document.getElementById(id);
 const nf1 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const nf0 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 
-let apiKey = '';
-try { apiKey = localStorage.getItem(KEY_STORE) || ''; } catch (e) { /* storage disabled */ }
-let samples = [];        // {t (ms), decode, prefill, accept, power}; null where unknown
+// localStorage can be off (private windows, locked-down browsers): everything then still works,
+// it is just not remembered.
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* storage disabled or full */ } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) { /* storage disabled */ } },
+};
+
+let apiKey = store.get(KEY_STORE) || '';
+// The setup panel starts open to guide a new server's first client, and closes by itself once the
+// server has served anything. A click on its bar or on the model name is remembered and then wins.
+let setupPref = store.get(SETUP_STORE);   // 'open', 'closed' or null (not chosen yet)
+let samples = [];        // {t (ms since 1970), decode, prefill, accept, power, temp, reqs}; null where unknown
+let segments = [];       // requests seen on lanes: {lane, req, start, end|null, ph: [[state, from, to|null]], prompt, reused, gen, tps, pre}
+const openSeg = new Map();   // lane id -> the segment still running on it
 let previous = null;     // the last /metrics counters and when they were read
-let timer = null, busy = false;
+let timer = null, busy = false, pollCount = 0;
 let lastSlots = [], lastLoad = null;
 let gpu = { temp: null, vramUsed: null, vramTotal: null };
 let selectedLane = null;
 const laneSeen = new Map();   // lane id -> { req, t, pre }: when this page first saw the request
 let slotsPolled = false;
+let servedAny = false;   // the server has processed at least one token since it started
+let baseline = null;     // {at, model, vals: {decode, prefill, accept, power, temp}} pinned by the user
+let lastSave = 0;
 
 const charts = [
   { id: 'c-decode', field: 'decode', unit: 'tok/s' },
@@ -253,18 +481,21 @@ function parseMetrics(text) {
   return out;
 }
 
-async function get(path, asJson) {
+async function call(method, path, asJson, body) {
   const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
   try {
-    const res = await fetch(path, { headers, cache: 'no-store', credentials: 'omit' });
+    const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', credentials: 'omit' });
     const text = await res.text();
-    let body = text;
-    if (asJson || !res.ok) { try { body = JSON.parse(text); } catch (e) { body = asJson ? null : text; } }
-    return { status: res.status, body };
+    let parsed = text;
+    if (asJson || !res.ok) { try { parsed = JSON.parse(text); } catch (e) { parsed = asJson ? null : text; } }
+    return { status: res.status, body: parsed };
   } catch (e) {
     return { status: 0, body: null };
   }
 }
+const get = (path, asJson) => call('GET', path, asJson);
+const post = (path, body) => call('POST', path, true, body);
 
 function setStatus(kind, text) {
   $('dot').className = 'dot ' + kind;
@@ -285,6 +516,7 @@ function rate(cur, prev, name, dt) {
 function show(id, text) { $(id).textContent = text; }
 const orDash = (v, fmt) => (v === null || v === undefined || !isFinite(v) ? '-' : fmt(v));
 const gib = (b) => nf1.format(b / 1073741824) + ' GiB';
+const currentModel = () => (lastLoad && lastLoad.model ? String(lastLoad.model) : '');
 
 function fmtDuration(ms) {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -293,6 +525,7 @@ function fmtDuration(ms) {
   return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min';
 }
 const fmtAgo = (ms) => (ms >= 120000 ? nf0.format(ms / 60000) + ' min' : nf0.format(ms / 1000) + ' s') + ' ago';
+const rangeName = () => (windowS === 3600 ? '1 hour' : windowS === 900 ? '15 min' : '2 min');
 
 // Tile value colours: only warnings and problems are coloured, so a calm page stays calm.
 function level(id, lvl) { $(id).className = 'value' + (lvl ? ' ' + lvl : ''); }
@@ -301,10 +534,168 @@ const levelOf = (v, warn, crit) => (v >= crit ? 'critical' : v >= warn ? 'warnin
 function writeHash() {
   const parts = [];
   if (windowS === 900) parts.push('range=15m');
+  if (windowS === 3600) parts.push('range=1h');
   if (selectedLane !== null) parts.push('lane=' + selectedLane);
   try { history.replaceState(null, '', parts.length ? '#' + parts.join('&') : location.pathname + location.search); } catch (e) { /* ignore */ }
 }
 
+// ---- History kept across reloads ----------------------------------------------------------
+// The samples and requests are saved in this browser (a few hundred KB at most) so a reload or a
+// reopened tab shows what already happened. Times are the wall clock, which survives a reload.
+const r1 = (v) => (v === null || v === undefined || !isFinite(v) ? null : Math.round(v * 10) / 10);
+
+function saveHistory() {
+  lastSave = Date.now();
+  const cut = lastSave - HISTORY_S * 1000;
+  store.set(HIST_STORE, JSON.stringify({
+    v: 1, at: lastSave,
+    s: samples.filter((x) => x.t >= cut).map((x) => [x.t, r1(x.decode), r1(x.prefill), r1(x.accept), r1(x.power), r1(x.temp), x.reqs && x.reqs.length ? x.reqs : 0]),
+    g: segments.filter((x) => x.end === null || x.end >= cut).slice(-300),
+  }));
+}
+
+function closePhase(seg, t) {
+  const p = seg.ph[seg.ph.length - 1];
+  if (p && p[2] === null) p[2] = t;
+}
+function endSeg(seg, t) { seg.end = t; closePhase(seg, t); }
+
+function loadHistory() {
+  let h = null;
+  try { h = JSON.parse(store.get(HIST_STORE) || 'null'); } catch (e) { h = null; }
+  if (!h || h.v !== 1 || !Array.isArray(h.s) || !Array.isArray(h.g)) return;
+  const now = Date.now(), cut = now - HISTORY_S * 1000;
+  const num = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
+  samples = h.s.filter((a) => Array.isArray(a) && typeof a[0] === 'number' && a[0] >= cut && a[0] <= now)
+    .map((a) => ({ t: a[0], decode: num(a[1]), prefill: num(a[2]), accept: num(a[3]), power: num(a[4]), temp: num(a[5]), reqs: Array.isArray(a[6]) ? a[6] : undefined }));
+  const quick = typeof h.at === 'number' && now - h.at < 30000;   // only a reload: carry on where it left off
+  segments = h.g.filter((s) => s && typeof s.lane === 'number' && typeof s.start === 'number' && Array.isArray(s.ph) &&
+    (s.end === null || (typeof s.end === 'number' && s.end >= cut)));
+  for (const s of segments) {
+    if (s.end !== null) continue;
+    if (quick) openSeg.set(s.lane, s); else endSeg(s, typeof h.at === 'number' ? h.at : now);
+  }
+}
+
+// ---- Requests on lanes: timeline and recent list ------------------------------------------
+function trackSegments(slots, now, first) {
+  const present = new Set();
+  for (const s of slots) {
+    present.add(s.id);
+    let seg = openSeg.get(s.id);
+    if (s.state === 'idle') { if (seg) { endSeg(seg, now); openSeg.delete(s.id); } continue; }
+    if (seg && seg.req !== s.request_id) { endSeg(seg, now); openSeg.delete(s.id); seg = null; }
+    if (!seg) {
+      seg = { lane: s.id, req: s.request_id, start: now, end: null, ph: [], prompt: 0, reused: 0, gen: 0, tps: 0, pre: first };
+      segments.push(seg); openSeg.set(s.id, seg);
+    }
+    const last = seg.ph[seg.ph.length - 1];
+    if (!last || last[0] !== s.state) { if (last) last[2] = now; seg.ph.push([s.state, now, null]); }
+    seg.prompt = s.prompt_tokens || 0; seg.reused = s.reused || 0; seg.gen = s.generated || 0;
+    if (s.tokens_per_second > 0) seg.tps = s.tokens_per_second;
+  }
+  for (const [lane, seg] of openSeg) if (!present.has(lane)) { endSeg(seg, now); openSeg.delete(lane); }
+  const cut = now - HISTORY_S * 1000;
+  if (segments.length > 400 || (segments.length && segments[0].end !== null && segments[0].end < cut)) {
+    segments = segments.filter((x) => x.end === null || x.end >= cut).slice(-400);
+  }
+}
+
+function renderRecent() {
+  const body = $('recent');
+  body.replaceChildren();
+  const done = segments.filter((s) => s.end !== null).slice(-10).reverse();
+  if (done.length === 0) {
+    const c = cell(body.insertRow(), 'Finished requests appear here. A request that starts and ends between two polls (under a second) can be missed.', 'muted');
+    c.colSpan = 8;
+    return;
+  }
+  const now = Date.now();
+  for (const s of done) {
+    const row = body.insertRow();
+    cell(row, fmtAgo(now - s.end), 'nw');
+    cell(row, '#' + s.req);
+    cell(row, String(s.lane));
+    cell(row, nf0.format(s.prompt || 0), 'num');
+    cell(row, s.prompt > 0 ? nf0.format(100 * s.reused / s.prompt) + '%' : '-', 'num');
+    cell(row, nf0.format(s.gen || 0), 'num');
+    cell(row, fmtDuration(s.end - s.start) + (s.pre ? '+' : ''), 'num nw');
+    // Tokens over the time spent decoding; the lane's own reading if no decode phase was seen.
+    const dec = s.ph.filter((p) => p[0] === 'decoding' && p[2] !== null).reduce((a, p) => a + (p[2] - p[1]), 0);
+    const tps = dec > 0 && s.gen > 0 ? 1000 * s.gen / dec : s.tps;
+    cell(row, tps > 0 ? nf1.format(tps) : '-', 'num');
+  }
+}
+
+let tlHits = [];
+function drawTimeline() {
+  const canvas = $('c-timeline');
+  const w = canvas.clientWidth;
+  if (!w) return;   // the panel is folded away
+  const css = getComputedStyle(document.documentElement);
+  const color = (name) => css.getPropertyValue(name).trim();
+  const lanes = Math.max(lastSlots.length, 1, ...segments.map((s) => s.lane + 1));
+  const rowH = 18, gap = 4, top = 2, axis = 18, left = 44, right = 8;
+  const h = top + lanes * (rowH + gap) + axis;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.height = h + 'px';
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const now = frozenAt !== null ? frozenAt : Date.now(), t0 = now - windowS * 1000, pw = w - left - right;
+  const x = (t) => left + pw * (t - t0) / (windowS * 1000);
+  g.font = '11px system-ui, sans-serif';
+  tlHits = [];
+  for (let i = 0; i < lanes; i++) {
+    const y = top + i * (rowH + gap);
+    g.fillStyle = color('--grid');
+    g.fillRect(left, y, pw, rowH);
+    g.fillStyle = color('--muted');
+    g.textAlign = 'right'; g.textBaseline = 'middle';
+    g.fillText('Lane ' + i, left - 6, y + rowH / 2);
+  }
+  for (const s of segments) {
+    const end = s.end === null ? now : s.end;
+    if (end < t0 || s.start > now) continue;
+    const y = top + s.lane * (rowH + gap);
+    const phases = s.ph.length ? s.ph : [['decoding', s.start, end]];
+    for (const p of phases) {
+      const a = Math.max(p[1], t0), b = Math.min(p[2] === null ? end : p[2], now);
+      if (b <= a) continue;
+      g.fillStyle = color(p[0] === 'prefill' ? '--prefill' : '--series');
+      g.fillRect(x(a), y, Math.max(1, x(b) - x(a)), rowH);
+    }
+    const x0 = x(Math.max(s.start, t0)), x1 = x(Math.min(end, now));
+    if (x1 - x0 > 34) {
+      g.fillStyle = color('--bg'); g.textAlign = 'left'; g.textBaseline = 'middle';
+      g.fillText('#' + s.req, x0 + 4, y + rowH / 2 + 0.5);
+    }
+    tlHits.push({ x0, x1: Math.max(x1, x0 + 2), y, h: rowH, seg: s });
+  }
+  g.fillStyle = color('--muted'); g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+  const axisY = top + lanes * (rowH + gap) + 12;
+  for (const s of tickSeconds()) {
+    g.fillText(s === 0 ? (frozenAt !== null ? 'paused' : 'now') : '-' + (s >= 120 ? s / 60 + 'm' : s + 's'), Math.min(Math.max(x(now - s * 1000), left + 12), left + pw - 12), axisY);
+  }
+  if (!segments.length) {
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = '13px system-ui, sans-serif';
+    g.fillText('No requests seen yet in this window', left + pw / 2, top + (lanes * (rowH + gap)) / 2);
+  }
+}
+
+function tlHit(e) {
+  const x = e.offsetX, y = e.offsetY;
+  for (let i = tlHits.length - 1; i >= 0; i--) {
+    const b = tlHits[i];
+    if (x >= b.x0 && x <= b.x1 && y >= b.y && y <= b.y + b.h) return b.seg;
+  }
+  return null;
+}
+
+// ---- Tiles ---------------------------------------------------------------------------------
 let lastPrefill = null;
 function onMetrics(text, now) {
   const m = parseMetrics(text);
@@ -327,6 +718,9 @@ function onMetrics(text, now) {
     if (drafted > 0 && accepted !== null) accept = 100 * accepted / drafted;
   }
   previous = { t: now, m };
+  servedAny = m.get('ninfer_decode_tokens_total') > 0 || m.get('ninfer_prefill_tokens_total') > 0;
+  if (setupPref === 'open' || setupPref === 'closed') $('setup').open = setupPref === 'open';
+  else $('setup').open = !servedAny;
   const power = m.has('ninfer_gpu_power_watts') ? m.get('ninfer_gpu_power_watts') : null;
   const tempNow = m.has('ninfer_gpu_temperature_celsius') ? m.get('ninfer_gpu_temperature_celsius') : null;
   samples.push({ t: now, decode, prefill, accept, power, temp: tempNow });
@@ -349,7 +743,7 @@ function onMetrics(text, now) {
   show('t-vram', orDash(used, gib));
   show('t-vram-sub', total ? 'of ' + gib(total) + ', all processes' : 'all processes');
   const temp = m.get('ninfer_gpu_temperature_celsius');
-  show('t-temp', orDash(temp, (v) => nf0.format(v) + ' \u00b0C'));
+  show('t-temp', orDash(temp, (v) => nf0.format(v) + ' °C'));
   gpu = { temp: temp === undefined ? null : temp, vramUsed: used === undefined ? null : used, vramTotal: total || null };
   level('t-temp', gpu.temp === null ? '' : levelOf(gpu.temp, 80, 85));
   level('t-vram', gpu.vramTotal && gpu.vramUsed !== null ? levelOf(gpu.vramUsed / gpu.vramTotal, 0.9, 0.95) : '');
@@ -388,7 +782,7 @@ function bar(td, fraction) {
 const LANE_COLUMNS = ['Lane', 'State', 'Request', 'Prompt', 'Generated', 'Context', 'Speed (tok/s)', 'Drafts accepted'];
 
 function trackLanes(slots) {
-  const now = performance.now();
+  const now = Date.now();
   for (const sl of slots) {
     if (sl.state === 'idle') { laneSeen.delete(sl.id); continue; }
     const seen = laneSeen.get(sl.id);
@@ -401,21 +795,24 @@ function trackLanes(slots) {
 // the page opened, whose true age is unknown.
 function laneAge(id) {
   const seen = laneSeen.get(id);
-  return seen ? fmtDuration(performance.now() - seen.t) + (seen.pre ? '+' : '') : '';
+  return seen ? fmtDuration(Date.now() - seen.t) + (seen.pre ? '+' : '') : '';
 }
 
 function selectLane(id) {
   selectedLane = selectedLane === id ? null : id;
   writeHash();
-  onSlots(lastSlots);
+  onSlots(lastSlots, true);
   renderDrawer();
 }
 
-function onSlots(slots) {
+function closeDrawer() { selectedLane = null; writeHash(); onSlots(lastSlots, true); renderDrawer(); }
+
+// again: a redraw of the same data (a lane was selected), not a new reading.
+function onSlots(slots, again) {
   const body = $('lanes');
   body.replaceChildren();
   lastSlots = Array.isArray(slots) ? slots : [];
-  trackLanes(lastSlots);
+  if (!again) { trackSegments(lastSlots, Date.now(), !slotsPolled); trackLanes(lastSlots); }
   if (!Array.isArray(slots) || slots.length === 0) {
     const row = body.insertRow();
     cell(row, 'No lanes reported.', 'muted').colSpan = 8;
@@ -532,7 +929,7 @@ function findIssues() {
       add('warning', 'Conversation memory is almost full (' + nf0.format(100 * occ.device_main_kv_tokens / cap.kv_capacity_tokens) + '%); older cached prompts will be dropped.');
     }
   }
-  if (gpu.temp !== null && gpu.temp >= 80) add(gpu.temp >= 85 ? 'critical' : 'warning', 'The GPU is hot (' + nf0.format(gpu.temp) + ' \u00b0C).');
+  if (gpu.temp !== null && gpu.temp >= 80) add(gpu.temp >= 85 ? 'critical' : 'warning', 'The GPU is hot (' + nf0.format(gpu.temp) + ' °C).');
   if (gpu.vramTotal && gpu.vramUsed / gpu.vramTotal >= 0.95) add('critical', 'GPU memory is almost full (' + nf0.format(100 * gpu.vramUsed / gpu.vramTotal) + '%).');
   issues.sort((x, y) => (x.lvl === y.lvl ? 0 : x.lvl === 'critical' ? -1 : 1));
   return issues;
@@ -553,7 +950,7 @@ function renderAttention(issues) {
     if (it.lane !== undefined) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'linklike'; b.textContent = it.text; b.title = 'Show this lane';
-      b.addEventListener('click', () => { selectedLane = it.lane; writeHash(); onSlots(lastSlots); renderDrawer(); });
+      b.addEventListener('click', () => { selectedLane = it.lane; writeHash(); onSlots(lastSlots, true); renderDrawer(); });
       li.appendChild(b);
     } else li.textContent = it.text;
     ul.appendChild(li);
@@ -566,7 +963,7 @@ function healthSummary(issues) {
   const lanes = lastSlots.length, busy = busyLanes().length;
   const waiting = lastLoad && lastLoad.requests ? lastLoad.requests.queue_total || 0 : 0;
   const head = issues.length === 0 ? 'Healthy' : 'Needs attention';
-  return head + ' \u00b7 ' + (lanes ? busy + ' of ' + lanes + ' lanes busy' : 'no lanes reported') + ', ' +
+  return head + ' · ' + (lanes ? busy + ' of ' + lanes + ' lanes busy' : 'no lanes reported') + ', ' +
     (waiting > 0 ? waiting + ' waiting' : 'nothing waiting');
 }
 
@@ -615,9 +1012,11 @@ function renderSummary() {
   const issues = findIssues();
   renderAttention(issues);
   renderDrawer();
+  $('idle-hint').hidden = servedAny || busyLanes().length > 0;
   return issues;
 }
 
+// ---- Charts and sparklines -----------------------------------------------------------------
 // A round axis maximum: 1, 2 or 5 times a power of ten.
 function niceMax(v) {
   if (!(v > 0)) return 1;
@@ -626,12 +1025,33 @@ function niceMax(v) {
   return 10 * p;
 }
 
+// Seconds-ago positions of the time labels under the charts and the timeline.
+const tickSeconds = () => (windowS === 3600 ? [3600, 2700, 1800, 900, 0] : windowS === 900 ? [900, 720, 540, 360, 180, 0] : [120, 90, 60, 30, 0]);
+const tickLabel = (s) => (s >= 120 ? '-' + (s / 60) + 'm' : '-' + s + 's');
+
+// Runs of consecutive samples with a value, broken where a value is unknown or the page was not
+// polling for a while (a closed tab, a throttled background tab).
+function runsOf(field, t0, now, x, y) {
+  const runs = [];
+  let run = [], lastT = null;
+  for (const s of samples) {
+    const v = s[field];
+    if (v === null || v === undefined || !isFinite(v) || s.t < t0 || s.t > now) { if (run.length) runs.push(run); run = []; lastT = null; continue; }
+    if (lastT !== null && s.t - lastT > GAP_MS) { if (run.length) runs.push(run); run = []; }
+    run.push([x(s.t), y(v)]);
+    lastT = s.t;
+  }
+  if (run.length) runs.push(run);
+  return runs;
+}
+
 function draw(chart) {
   const canvas = $(chart.id);
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;   // the charts are folded away
   const css = getComputedStyle(document.documentElement);
   const color = (name) => css.getPropertyValue(name).trim();
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth, h = canvas.clientHeight;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
   }
@@ -640,8 +1060,8 @@ function draw(chart) {
   g.clearRect(0, 0, w, h);
   const left = 44, right = 8, top = 6, bottom = 18;
   const pw = w - left - right, ph = h - top - bottom;
-  const now = frozenAt !== null ? frozenAt : performance.now(), t0 = now - windowS * 1000;
-  const values = samples.filter((s) => s.t >= t0 && s.t <= now).map((s) => s[chart.field]).filter((v) => v !== null && isFinite(v));
+  const now = frozenAt !== null ? frozenAt : Date.now(), t0 = now - windowS * 1000;
+  const values = samples.filter((s) => s.t >= t0 && s.t <= now).map((s) => s[chart.field]).filter((v) => v !== null && v !== undefined && isFinite(v));
   const max = chart.max || niceMax(Math.max(0, ...values) * 1.1);
   const x = (t) => left + pw * (t - t0) / (windowS * 1000);
   const y = (v) => top + ph * (1 - Math.min(v, max) / max);
@@ -657,14 +1077,14 @@ function draw(chart) {
     g.fillText(nf2.format(v), left - 6, yy);
   }
   g.textAlign = 'center'; g.textBaseline = 'alphabetic';
-  for (const s of (windowS === 900 ? [900, 720, 540, 360, 180, 0] : [120, 90, 60, 30, 0])) {
-    g.fillText(s === 0 ? (frozenAt !== null ? 'paused' : 'now') : s >= 120 ? '-' + (s / 60) + 'm' : '-' + s + 's', Math.min(Math.max(x(now - s * 1000), left + 12), left + pw - 12), h - 4);
+  for (const s of tickSeconds()) {
+    g.fillText(s === 0 ? (frozenAt !== null ? 'paused' : 'now') : tickLabel(s), Math.min(Math.max(x(now - s * 1000), left + 12), left + pw - 12), h - 4);
   }
 
   if (values.length === 0) {
     g.textAlign = 'center'; g.textBaseline = 'middle';
     g.font = '13px system-ui, sans-serif';
-    const label = chart.empty || 'Waiting for data\u2026', lw = g.measureText(label).width + 16;
+    const label = chart.empty || 'Waiting for data…', lw = g.measureText(label).width + 16;
     // A surface-coloured plate so the message does not sit on a gridline.
     g.fillStyle = color('--surface');
     g.fillRect(left + pw / 2 - lw / 2, top + ph / 2 - 11, lw, 22);
@@ -672,17 +1092,8 @@ function draw(chart) {
     g.fillText(label, left + pw / 2, top + ph / 2);
   }
 
-  // The line, broken where a value is unknown (no previous sample, polling paused).
-  const runs = [];
-  let run = [];
-  for (const s of samples) {
-    const v = s[chart.field];
-    if (v === null || !isFinite(v) || s.t < t0 || s.t > now) { if (run.length) runs.push(run); run = []; continue; }
-    run.push([x(s.t), y(v)]);
-  }
-  if (run.length) runs.push(run);
   g.lineJoin = 'round'; g.lineCap = 'round';
-  for (const r of runs) {
+  for (const r of runsOf(chart.field, t0, now, x, y)) {
     g.beginPath();
     r.forEach(([px, py], i) => (i ? g.lineTo(px, py) : g.moveTo(px, py)));
     g.lineTo(r[r.length - 1][0], top + ph); g.lineTo(r[0][0], top + ph); g.closePath();
@@ -695,7 +1106,7 @@ function draw(chart) {
 
   const last = samples.length ? samples[samples.length - 1][chart.field] : null;
   canvas.setAttribute('aria-label', canvas.parentNode.querySelector('h2').textContent +
-    ', last ' + (windowS === 900 ? '15 minutes' : 'two minutes') + '; now ' + orDash(last, nf1.format));
+    ', last ' + rangeName() + '; now ' + orDash(last, nf1.format));
 
   // Hover: a crosshair at the nearest sample and its value.
   const tip = canvas.parentNode.querySelector('.tip');
@@ -703,7 +1114,7 @@ function draw(chart) {
   let best = null;
   for (const s of samples) {
     const v = s[chart.field];
-    if (v === null || !isFinite(v) || s.t < t0 || s.t > now) continue;
+    if (v === null || v === undefined || !isFinite(v) || s.t < t0 || s.t > now) continue;
     if (!best || Math.abs(x(s.t) - chart.hoverX) < Math.abs(x(best.t) - chart.hoverX)) best = s;
   }
   if (!best) { tip.style.display = 'none'; return; }
@@ -715,7 +1126,7 @@ function draw(chart) {
   g.strokeStyle = color('--surface'); g.lineWidth = 2; g.stroke();
   let tipText = nf1.format(best[chart.field]) + ' ' + chart.unit + ', ' + fmtAgo(now - best.t);
   if (best.reqs && best.reqs.length) {
-    tipText += ' \u00b7 request' + (best.reqs.length > 1 ? 's ' : ' ') + best.reqs.slice(0, 3).map((r) => '#' + r).join(', ') +
+    tipText += ' · request' + (best.reqs.length > 1 ? 's ' : ' ') + best.reqs.slice(0, 3).map((r) => '#' + r).join(', ') +
       (best.reqs.length > 3 ? ' +' + (best.reqs.length - 3) : '');
   }
   tip.textContent = tipText;
@@ -725,57 +1136,516 @@ function draw(chart) {
   tip.style.top = (canvas.offsetTop + Math.max(0, by - 28)) + 'px';
 }
 
-// Median, mean and max of each tile's readings over the chart window (2 or 15 minutes). Decode and
-// prefill read 0 whenever nothing is running, which would drag every figure down, so those two
-// count only the seconds with a reading above 0; the others have no such idle value.
-const TILE_STATS = [
-  { id: 'st-decode', field: 'decode', fmt: (v) => nf1.format(v), activeOnly: true, idle: 'No decoding in this window' },
-  { id: 'st-prefill', field: 'prefill', fmt: (v) => nf0.format(v), activeOnly: true, idle: 'No prefill in this window' },
-  { id: 'st-accept', field: 'accept', fmt: (v) => nf1.format(v) + '%', idle: 'No drafts in this window' },
-  { id: 'st-power', field: 'power', fmt: (v) => nf0.format(v) + ' W', idle: 'No reading in this window' },
-  { id: 'st-temp', field: 'temp', fmt: (v) => nf0.format(v) + ' °C', idle: 'No reading in this window' },
-];
-function drawTileStats() {
-  const now = frozenAt !== null ? frozenAt : performance.now(), t0 = now - windowS * 1000;
-  const span = windowS === 900 ? '15 min' : '2 min';
-  for (const t of TILE_STATS) {
-    const el = $(t.id);
-    const vals = samples.filter((s) => s.t >= t0 && s.t <= now).map((s) => s[t.field])
-      .filter((v) => v !== null && v !== undefined && isFinite(v) && (!t.activeOnly || v > 0)).sort((a, b) => a - b);
-    el.textContent = '';
-    if (vals.length === 0) { el.textContent = t.idle; continue; }
-    const mid = vals.length >> 1;
-    const median = vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
-    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
-    const when = document.createElement('span');
-    when.className = 'when';
-    when.textContent = 'last ' + span + (t.activeOnly ? ', while running' : '');
-    el.append(when);
-    [['median', median], ['mean', mean], ['max', vals[vals.length - 1]]].forEach(([label, v], i) => {
-      const b = document.createElement('b'); b.textContent = t.fmt(v);
-      el.append((i ? ' · ' : '') + label + ' ', b);
-    });
+// The small trend line in the corner of a tile: the same window as the charts, no axes.
+const SPARKS = [['sp-decode', 'decode'], ['sp-prefill', 'prefill'], ['sp-accept', 'accept'], ['sp-power', 'power'], ['sp-temp', 'temp']];
+function drawSparks() {
+  const css = getComputedStyle(document.documentElement);
+  const now = frozenAt !== null ? frozenAt : Date.now(), t0 = now - windowS * 1000;
+  for (const [id, field] of SPARKS) {
+    const c = $(id);
+    const w = c.clientWidth, h = c.clientHeight;
+    if (!w || !h) continue;
+    const dpr = window.devicePixelRatio || 1;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    const g = c.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const vals = samples.filter((s) => s.t >= t0 && s.t <= now && s[field] !== null && s[field] !== undefined && isFinite(s[field])).map((s) => s[field]);
+    if (vals.length < 2) continue;
+    const hi = Math.max(...vals), lo = field === 'temp' ? Math.min(...vals) - 2 : 0;
+    const span = hi - lo > 0 ? hi - lo : 1;
+    const x = (t) => 2 + (w - 4) * (t - t0) / (windowS * 1000);
+    const y = (v) => 2 + (h - 4) * (1 - (v - lo) / span);
+    g.strokeStyle = css.getPropertyValue('--series').trim();
+    g.lineWidth = 1.5; g.lineJoin = 'round';
+    for (const r of runsOf(field, t0, now, x, y)) {
+      g.beginPath();
+      r.forEach(([px, py], i) => (i ? g.lineTo(px, py) : g.moveTo(px, py)));
+      g.stroke();
+    }
   }
 }
 
-function drawAll() { for (const c of charts) draw(c); drawTileStats(); }
+// ---- Tile statistics and the pinned baseline -----------------------------------------------
+// Median, mean and max of each tile's readings over the chart window. Decode and prefill read 0
+// whenever nothing is running, which would drag every figure down, so those two count only the
+// seconds with a reading above 0; the others have no such idle value.
+const TILE_STATS = [
+  { id: 'st-decode', field: 'decode', fmt: (v) => nf1.format(v), activeOnly: true, idle: 'No decoding in this window', rel: true },
+  { id: 'st-prefill', field: 'prefill', fmt: (v) => nf0.format(v), activeOnly: true, idle: 'No prefill in this window', rel: true },
+  { id: 'st-accept', field: 'accept', fmt: (v) => nf1.format(v) + '%', idle: 'No drafts in this window', rel: true },
+  { id: 'st-power', field: 'power', fmt: (v) => nf0.format(v) + ' W', idle: 'No reading in this window', rel: true },
+  { id: 'st-temp', field: 'temp', fmt: (v) => nf0.format(v) + ' °C', idle: 'No reading in this window', rel: false },
+];
 
+function statsFor(field, activeOnly) {
+  const now = frozenAt !== null ? frozenAt : Date.now(), t0 = now - windowS * 1000;
+  const vals = samples.filter((s) => s.t >= t0 && s.t <= now).map((s) => s[field])
+    .filter((v) => v !== null && v !== undefined && isFinite(v) && (!activeOnly || v > 0)).sort((a, b) => a - b);
+  if (vals.length === 0) return null;
+  const mid = vals.length >> 1;
+  return {
+    median: vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2,
+    mean: vals.reduce((a, b) => a + b, 0) / vals.length,
+    max: vals[vals.length - 1],
+  };
+}
+
+function drawTileStats() {
+  for (const t of TILE_STATS) {
+    const el = $(t.id);
+    const st = statsFor(t.field, t.activeOnly);
+    el.textContent = '';
+    if (!st) { el.textContent = t.idle; continue; }
+    const when = document.createElement('span');
+    when.className = 'when';
+    when.textContent = 'last ' + rangeName() + (t.activeOnly ? ', while running' : '');
+    el.append(when);
+    [['median', st.median], ['mean', st.mean], ['max', st.max]].forEach(([label, v], i) => {
+      const b = document.createElement('b'); b.textContent = t.fmt(v);
+      el.append((i ? ' · ' : '') + label + ' ', b);
+    });
+    const base = baseline && baseline.vals ? baseline.vals[t.field] : undefined;
+    if (typeof base === 'number' && isFinite(base)) {
+      const diff = st.median - base;
+      const line = document.createElement('span');
+      line.className = 'delta';
+      const b = document.createElement('b');
+      if (t.rel) b.textContent = base > 0 ? (diff >= 0 ? '+' : '−') + nf1.format(Math.abs(100 * diff / base)) + '%' : '-';
+      else b.textContent = (diff >= 0 ? '+' : '−') + nf1.format(Math.abs(diff)) + ' °C';
+      line.append('vs pinned (' + t.fmt(base) + '): ', b);
+      if (baseline.model && currentModel() && baseline.model !== currentModel()) line.append(' · pinned on ' + baseline.model);
+      el.append(line);
+    }
+  }
+}
+
+function renderBaselineButton() {
+  const b = $('pin-baseline');
+  b.textContent = baseline ? 'Clear baseline' : 'Pin baseline';
+  b.title = baseline
+    ? 'Pinned at ' + new Date(baseline.at).toLocaleTimeString() + (baseline.model ? ' on ' + baseline.model : '') + '. Click to stop comparing.'
+    : 'Remember the current figures, then see how later ones compare on the tiles';
+}
+
+function pinBaseline() {
+  if (baseline) { baseline = null; store.del(BASE_STORE); renderBaselineButton(); drawTileStats(); return; }
+  const vals = {};
+  let any = false;
+  for (const t of TILE_STATS) {
+    const st = statsFor(t.field, t.activeOnly);
+    if (st) { vals[t.field] = st.median; any = true; }
+  }
+  if (!any) { flashButton($('pin-baseline'), 'Nothing to pin yet'); return; }
+  baseline = { at: Date.now(), model: currentModel(), vals };
+  store.set(BASE_STORE, JSON.stringify(baseline));
+  renderBaselineButton();
+  drawTileStats();
+}
+
+// Briefly show a message on a button, then put its own text back.
+function flashButton(button, text, ok) {
+  const before = button.dataset.label || button.textContent;
+  button.dataset.label = before;
+  button.textContent = text;
+  button.classList.toggle('done', !!ok);
+  clearTimeout(button.flash);
+  button.flash = setTimeout(() => { button.textContent = button.dataset.label; button.classList.remove('done'); }, 1400);
+}
+
+// ---- Copy status and download history ------------------------------------------------------
+function statusText() {
+  const line = (name, field, fmt, activeOnly) => {
+    const st = statsFor(field, activeOnly);
+    return name + ': ' + (st ? fmt(st.median) + ' median, ' + fmt(st.mean) + ' mean, ' + fmt(st.max) + ' max' : 'no reading');
+  };
+  const lines = [
+    'NInfer ' + (currentModel() || '(no model)') + ' at ' + location.host + ', ' + new Date().toLocaleString(),
+    'Last ' + rangeName() + ' (decode and prefill count only the seconds above 0)',
+    line('Decode', 'decode', (v) => nf1.format(v) + ' tok/s', true),
+    line('Prefill', 'prefill', (v) => nf0.format(v) + ' tok/s', true),
+    line('Draft acceptance', 'accept', (v) => nf1.format(v) + '%', false),
+    line('GPU power', 'power', (v) => nf0.format(v) + ' W', false),
+    line('GPU temperature', 'temp', (v) => nf0.format(v) + ' °C', false),
+    'GPU utilization: ' + $('t-util').textContent,
+    'VRAM: ' + $('t-vram').textContent + ' ' + $('t-vram-sub').textContent,
+    'Requests: ' + $('t-requests').textContent + ' (' + $('t-requests-sub').textContent + ')',
+    'Conversation memory: ' + $('t-kv').textContent + ' (' + $('t-kv-sub').textContent + ')',
+  ];
+  if (baseline && baseline.vals) {
+    const bits = TILE_STATS.filter((t) => typeof baseline.vals[t.field] === 'number').map((t) => t.field + ' ' + t.fmt(baseline.vals[t.field]));
+    lines.push('Pinned baseline (' + new Date(baseline.at).toLocaleTimeString() + (baseline.model ? ', ' + baseline.model : '') + '), medians: ' + bits.join(', '));
+  }
+  return lines.join('\n');
+}
+
+function downloadHistory() {
+  const rows = ['time,decode_tokens_per_s,prefill_tokens_per_s,draft_acceptance_percent,gpu_power_w,gpu_temp_c'];
+  const cellv = (v) => (v === null || v === undefined || !isFinite(v) ? '' : String(v));
+  for (const s of samples) {
+    if ([s.decode, s.prefill, s.accept, s.power, s.temp].every((v) => v === null || v === undefined)) continue;
+    rows.push([new Date(s.t).toISOString(), cellv(s.decode), cellv(s.prefill), cellv(s.accept), cellv(s.power), cellv(s.temp)].join(','));
+  }
+  if (rows.length === 1) { flashButton($('download-csv'), 'No history yet'); return; }
+  const url = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/csv' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'ninfer-history-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// ---- Tab title, tab icon and desktop alerts ------------------------------------------------
+let chromeKey = '';
+function updateChrome(kind, decode) {
+  const busyNow = decode !== null && decode !== undefined && decode > 0;
+  const text = kind === 'offline' ? 'Offline' : busyNow ? nf0.format(decode) + ' tok/s' : 'Idle';
+  document.title = (kind === 'warning' || kind === 'critical' ? '⚠ ' : '') + text + ' · NInfer';
+  const key = kind + (busyNow ? '+' : '') + (document.documentElement.dataset.theme || '');
+  if (key === chromeKey) return;
+  chromeKey = key;
+  const c = document.createElement('canvas');
+  c.width = 32; c.height = 32;
+  const g = c.getContext('2d');
+  const css = getComputedStyle(document.documentElement);
+  const col = { good: '--good', warning: '--warning', critical: '--critical' }[kind] || '--muted';
+  g.fillStyle = css.getPropertyValue(col).trim() || '#888';
+  g.beginPath(); g.arc(16, 16, 13, 0, 2 * Math.PI); g.fill();
+  if (busyNow) { g.strokeStyle = '#ffffff'; g.lineWidth = 3; g.beginPath(); g.arc(16, 16, 6, 0, 2 * Math.PI); g.stroke(); }
+  $('favicon').href = c.toDataURL('image/png');
+}
+
+let alertsOn = store.get(ALERT_STORE) === 'on' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+const activeIssues = new Set();
+// A desktop notification for a problem that has just appeared, only while this tab is in the
+// background (with the tab in front the banner already says it). The same problem does not repeat
+// until it has gone away and come back.
+function notifyIssues(issues) {
+  const keys = new Set();
+  for (const it of issues) {
+    const key = it.lvl + ':' + it.text.replace(/[0-9.,]+/g, '#');
+    keys.add(key);
+    if (alertsOn && document.hidden && !activeIssues.has(key)) {
+      try { new Notification(it.lvl === 'critical' ? 'NInfer needs attention' : 'NInfer heads up', { body: it.text, tag: key }); } catch (e) { /* not allowed here */ }
+    }
+  }
+  activeIssues.clear();
+  for (const k of keys) activeIssues.add(k);
+}
+
+function renderAlertsButton() {
+  const b = $('btn-alerts');
+  const blocked = typeof Notification !== 'undefined' && Notification.permission === 'denied';
+  b.textContent = blocked ? 'Alerts: blocked' : alertsOn ? 'Alerts: on' : 'Alerts: off';
+  b.setAttribute('aria-pressed', String(alertsOn));
+  if (blocked) b.title = 'Notifications are blocked for this site in the browser settings';
+}
+
+async function toggleAlerts() {
+  if (typeof Notification === 'undefined') { flashButton($('btn-alerts'), 'Not supported here'); return; }
+  if (alertsOn) { alertsOn = false; store.set(ALERT_STORE, 'off'); renderAlertsButton(); return; }
+  let p = Notification.permission;
+  if (p === 'default') { try { p = await Notification.requestPermission(); } catch (e) { p = 'denied'; } }
+  if (p === 'granted') { alertsOn = true; store.set(ALERT_STORE, 'on'); }
+  renderAlertsButton();
+}
+
+// ---- Page options: theme, density, display mode, folding -----------------------------------
+const THEMES = ['auto', 'light', 'dark'];
+let theme = THEMES.includes(store.get(THEME_STORE)) ? store.get(THEME_STORE) : 'auto';
+function applyTheme() {
+  if (theme === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme;
+  $('btn-theme').textContent = 'Theme: ' + theme;
+}
+function cycleTheme() {
+  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+  store.set(THEME_STORE, theme);
+  applyTheme();
+  drawAll();
+}
+
+let dense = store.get(DENSE_STORE) === 'on';
+function applyDensity() {
+  document.body.classList.toggle('compact', dense);
+  $('btn-density').setAttribute('aria-pressed', String(dense));
+  $('btn-density').textContent = dense ? 'Dense: on' : 'Dense';
+}
+function toggleDense() { dense = !dense; store.set(DENSE_STORE, dense ? 'on' : 'off'); applyDensity(); drawAll(); }
+
+let display = false, cursorTimer = null;
+function wakeCursor() {
+  document.body.classList.remove('cursor-idle');
+  clearTimeout(cursorTimer);
+  if (display) cursorTimer = setTimeout(() => document.body.classList.add('cursor-idle'), 3000);
+}
+function setDisplay(on) {
+  display = on;
+  document.body.classList.toggle('display', on);
+  try {
+    if (on && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+    if (!on && document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+  } catch (e) { /* fullscreen not allowed: display mode still works in the window */ }
+  wakeCursor();
+  drawAll();
+}
+
+function setSetupOpen(open) {
+  $('setup').open = open;
+  setupPref = open ? 'open' : 'closed';
+  store.set(SETUP_STORE, setupPref);
+  if (open) $('setup').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+const toggleSetup = () => setSetupOpen(!$('setup').open);
+
+// ---- Models and client setup ---------------------------------------------------------------
+// /v1/models lists the served model (one entry), or in router mode every model with its state and
+// aliases. Everything is written as text; the snippets are plain text in a <pre>.
+let models = [], modelsError = '', pickedModel = null, modelsBusy = false;
+let armedUnload = null;   // {id, until}: the Unload button was clicked once and awaits a second click
+const ACTION_PATHS = { load: '/models/load', unload: '/models/unload', sleep: '/models/sleep' };
+
+function setNote(text, isError) {
+  const n = $('models-note');
+  n.hidden = !text;
+  n.textContent = text || '';
+  n.className = 'note' + (isError ? ' error' : '');
+}
+
+async function refreshModels() {
+  const r = await get('/v1/models', true);
+  if (r.status === 200 && r.body && Array.isArray(r.body.data)) { models = r.body.data; modelsError = ''; }
+  else if (r.status === 401) modelsError = 'Enter the API key above to list the models.';
+  else if (r.status !== 0) modelsError = 'Could not list the models (' + errorText(r) + ').';
+  renderModels();
+}
+
+async function modelAction(id, action, extra) {
+  const verb = { load: 'Loading', unload: 'Unloading', sleep: 'Putting to sleep' }[action];
+  setNote(verb + ' ' + id + '… this can take a while for a big model.');
+  const r = await post(ACTION_PATHS[action], Object.assign({ model: id }, extra || {}));
+  if (r.status >= 200 && r.status < 300) setNote(''); else setNote(r.status === 0 ? 'Could not reach the server.' : errorText(r), true);
+  refreshModels();
+}
+
+async function copyText(text, button, doneText) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { /* not a secure context: fall back */ }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+  }
+  if (button) flashButton(button, ok ? (doneText || 'Copied') : 'Copy failed', ok);
+  return ok;
+}
+
+function chip(text, cls) {
+  const c = document.createElement('span');
+  c.className = 'chip' + (cls ? ' ' + cls : '');
+  c.textContent = text;
+  return c;
+}
+
+function stateOf(m) {
+  const st = m.status && m.status.value;
+  if (!st) return null;
+  return m.status.failed ? { text: 'failed', cls: 'state-failed' }
+    : { text: st, cls: st === 'loaded' ? 'state-loaded' : st === 'loading' || st === 'unloading' ? 'state-loading' : '' };
+}
+
+// Load, wake, sleep and unload: only a router has them (its models carry a status).
+function actionButtons(m) {
+  const st = m.status && m.status.value;
+  if (!st) return null;
+  const box = document.createElement('span');
+  box.className = 'model-actions';
+  const add = (label, fn, cls) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'copy' + (cls ? ' ' + cls : ''); b.textContent = label;
+    b.addEventListener('click', fn);
+    box.appendChild(b);
+    return b;
+  };
+  if (st === 'loading' || st === 'unloading') { add(st === 'loading' ? 'Loading…' : 'Unloading…', () => {}).disabled = true; return box; }
+  if (st === 'unloaded' || m.status.failed) add(m.status.failed ? 'Retry load' : 'Load', () => modelAction(m.id, 'load'));
+  if (st === 'sleeping') add('Wake', () => modelAction(m.id, 'load'));
+  if (st === 'loaded') add('Sleep', () => modelAction(m.id, 'sleep', { hold: false }));
+  if (st === 'loaded' || st === 'sleeping') {
+    const armed = armedUnload && armedUnload.id === m.id && Date.now() < armedUnload.until;
+    add(armed ? 'Confirm unload' : 'Unload', () => {
+      if (armed) { armedUnload = null; modelAction(m.id, 'unload'); return; }
+      armedUnload = { id: m.id, until: Date.now() + 4000 };
+      renderModels();
+      setTimeout(renderModels, 4100);
+    }, armed ? 'danger' : '');
+  }
+  return box;
+}
+
+function renderModels() {
+  const box = $('models');
+  box.replaceChildren();
+  modelsBusy = models.some((m) => m.status && (m.status.value === 'loading' || m.status.value === 'unloading'));
+  if (models.length === 0) {
+    const d = document.createElement('div');
+    d.className = 'muted';
+    d.textContent = modelsError || 'No models reported.';
+    box.appendChild(d);
+    renderConnect();
+    return;
+  }
+  if (!models.some((m) => m.id === pickedModel)) {
+    const served = lastLoad && lastLoad.model;
+    pickedModel = (models.find((m) => m.id === served) || models[0]).id;
+  }
+  for (const m of models) {
+    const row = document.createElement('div');
+    row.className = 'model-row';
+    const dot = document.createElement('span');
+    dot.className = 'dot' + (m.id === pickedModel ? ' picked' : '');
+    const id = document.createElement('button');
+    id.type = 'button'; id.className = 'linklike model-id'; id.textContent = m.id;
+    id.title = 'Copy the model name';
+    id.addEventListener('click', () => copyText(m.id, id, 'copied'));
+    const side = document.createElement('span');
+    side.className = 'model-actions';
+    const acts = actionButtons(m);
+    if (acts) side.appendChild(acts);
+    if (models.length > 1) {
+      const use = document.createElement('button');
+      use.type = 'button'; use.className = 'copy'; use.textContent = m.id === pickedModel ? 'Selected' : 'Use below';
+      use.disabled = m.id === pickedModel;
+      use.addEventListener('click', () => { pickedModel = m.id; renderModels(); });
+      side.appendChild(use);
+    }
+    row.append(dot, id, side);
+    const meta = document.createElement('div');
+    meta.className = 'model-meta';
+    const st = stateOf(m);
+    if (st) meta.appendChild(chip(st.text, st.cls));
+    const ctx = m.context_length || m.max_model_len;
+    if (ctx > 0) meta.appendChild(chip(nf0.format(ctx) + ' tokens'));
+    const mods = m.architecture && Array.isArray(m.architecture.input_modalities) ? m.architecture.input_modalities : [];
+    for (const x of mods) meta.appendChild(chip(String(x)));
+    for (const a of (Array.isArray(m.aliases) ? m.aliases : [])) {
+      const c = document.createElement('button');
+      c.type = 'button'; c.className = 'chip'; c.textContent = String(a); c.title = 'Alias: click to copy';
+      c.addEventListener('click', () => copyText(String(a), c, 'copied'));
+      meta.appendChild(c);
+    }
+    row.appendChild(meta);
+    box.appendChild(row);
+  }
+  renderConnect();
+}
+
+// What each client wants, filled in with this server's address, the model and the key.
+function snippetFor(kind, base, id, m) {
+  const origin = location.origin;
+  const key = apiKey || 'YOUR_API_KEY';
+  const ctx = m ? (m.context_length || m.max_model_len) : 0;
+  const q = JSON.stringify;
+  if (kind === 'python') {
+    return 'from openai import OpenAI\n\nclient = OpenAI(base_url=' + q(base) + ', api_key=' + q(key) + ')\n' +
+      'reply = client.chat.completions.create(\n    model=' + q(id) + ',\n    messages=[{"role": "user", "content": "Hello"}],\n)\n' +
+      'print(reply.choices[0].message.content)';
+  }
+  if (kind === 'env') return 'export OPENAI_BASE_URL=' + base + '\nexport OPENAI_API_KEY=' + key + '\nexport OPENAI_MODEL=' + id;
+  if (kind === 'claude') {
+    return '# Claude Code talks to the server\'s Anthropic-style /v1/messages endpoint.\n' +
+      'export ANTHROPIC_BASE_URL=' + origin + '\nexport ANTHROPIC_AUTH_TOKEN=' + key + '\nexport ANTHROPIC_MODEL=' + id + '\nclaude';
+  }
+  if (kind === 'openwebui') {
+    return 'In Open WebUI: Admin Settings > Connections > OpenAI API > add a connection.\n\nURL:  ' + base + '\nKey:  ' + key + '\n\n' +
+      'Save, then pick "' + id + '" in the model list of a new chat.';
+  }
+  if (kind === 'continue') {
+    return '# ~/.continue/config.yaml\nmodels:\n  - name: ' + id + '\n    provider: openai\n    model: ' + id + '\n    apiBase: ' + base + '\n    apiKey: ' + key;
+  }
+  if (kind === 'cursor') {
+    return 'In Cursor: Settings > Models.\n\nOpenAI API Key:          ' + key + '\nOverride OpenAI Base URL: ' + base + '\nAdd a custom model named:  ' + id +
+      '\n\nCursor sends requests from its own servers, so this address must be reachable from the internet, not just from this machine.';
+  }
+  if (kind === 'pi') {
+    const entry = { id, name: id };
+    if (ctx > 0) entry.contextWindow = ctx;
+    const mods = m && m.architecture && Array.isArray(m.architecture.input_modalities) ? m.architecture.input_modalities : ['text'];
+    entry.input = mods.filter((x) => x === 'text' || x === 'image');
+    return '// add under "providers" in ~/.pi/agent/models.json\n' +
+      JSON.stringify({ providers: { ninfer: { baseUrl: base, api: 'openai-completions', apiKey: key, models: [entry] } } }, null, 2);
+  }
+  if (kind === 'json') {
+    const o = { base_url: base, api_key: key, model: id };
+    if (ctx > 0) o.context_window = ctx;
+    return JSON.stringify(o, null, 2);
+  }
+  return 'curl ' + base + '/chat/completions \\\n  -H "Authorization: Bearer ' + key + '" \\\n  -H "Content-Type: application/json" \\\n' +
+    "  -d '" + JSON.stringify({ model: id, messages: [{ role: 'user', content: 'Hello' }] }) + "'";
+}
+
+function renderConnect() {
+  const base = location.origin + '/v1';
+  const m = models.find((x) => x.id === pickedModel);
+  const id = m ? m.id : currentModel();
+  show('f-base', base);
+  show('f-model', id || '-');
+  show('f-key', apiKey || 'YOUR_API_KEY');
+  show('setup-sum', (id || 'no model') + (models.length > 1 ? ' + ' + (models.length - 1) + ' more' : '') + '  ·  ' + base);
+  show('snippet', snippetFor($('snip-kind').value, base, id, m));
+  show('connect-hint', apiKey
+    ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget removes it.'
+    : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.');
+}
+
+// "Try it": one real request, so a new user sees the whole path work.
+async function sendTest() {
+  const id = $('f-model').textContent;
+  const out = $('test-out'), btn = $('test-send');
+  if (!id || id === '-') { out.className = 'test-out error'; out.textContent = 'No model to ask yet.'; return; }
+  btn.disabled = true;
+  out.className = 'test-out';
+  out.textContent = 'Asking ' + id + '… (a model that is not loaded yet is loaded first, which can take a while)';
+  const t0 = Date.now();
+  const r = await post('/v1/chat/completions', { model: id, messages: [{ role: 'user', content: $('test-text').value || 'Hello' }], max_tokens: 160, stream: false });
+  btn.disabled = false;
+  out.replaceChildren();
+  if (r.status === 0) { out.className = 'test-out error'; out.textContent = 'Could not reach the server.'; return; }
+  if (r.status === 401) { out.className = 'test-out error'; out.textContent = 'The server needs its API key: type it at the top of the page and press Use key.'; return; }
+  const choice = r.body && r.body.choices && r.body.choices[0];
+  if (r.status !== 200 || !choice) { out.className = 'test-out error'; out.textContent = errorText(r); return; }
+  const msg = choice.message || {};
+  const reply = (msg.content || '').trim();
+  const secs = (Date.now() - t0) / 1000;
+  const tokens = r.body.usage && r.body.usage.completion_tokens;
+  const quote = document.createElement('blockquote');
+  quote.textContent = reply || (msg.reasoning_content ? '(The model spent its short reply budget thinking.)' : '(Empty reply.)');
+  const meta = document.createElement('span');
+  meta.className = 'meta';
+  meta.textContent = (tokens ? nf0.format(tokens) + ' tokens in ' : 'Took ') + nf1.format(secs) + ' s' +
+    (tokens && secs > 0 ? ' (' + nf1.format(tokens / secs) + ' tok/s including reading the prompt)' : '') +
+    (choice.finish_reason ? ' · ended: ' + choice.finish_reason : '');
+  out.append(quote, meta);
+}
+
+// ---- Polling -------------------------------------------------------------------------------
 async function tick() {
   if (busy) return;
   busy = true;
   try {
+    // Refresh the model list every few seconds, every second while a model is loading or unloading.
+    if (pollCount++ % (modelsBusy ? 1 : 5) === 0) refreshModels();
     const [metrics, load, slots] = await Promise.all([get('/metrics', false), get('/v1/load', true), get('/slots', true)]);
-    const now = performance.now();
+    const now = Date.now();
     samples = samples.filter((s) => s.t >= now - HISTORY_S * 1000);
     const results = [metrics, load, slots];
     const failed = results.find((r) => r.status !== 200);
     $('keybox').classList.toggle('needed', results.some((r) => r.status === 401));
-    // A poll still in flight when the tab was hidden must not overwrite "Paused".
-    const paused = timer === null && document.hidden;
     let live = false;
-    if (paused) {
-      // stop() has said why the page is not updating.
-    } else if (results.some((r) => r.status === 0)) {
+    if (results.some((r) => r.status === 0)) {
       setStatus('critical', 'Cannot reach the server');
     } else if (results.some((r) => r.status === 401)) {
       setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key');
@@ -784,36 +1654,55 @@ async function tick() {
     } else {
       live = true;
     }
-    if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null }); }
+    if (metrics.status === 200) onMetrics(metrics.body, now); else { previous = null; samples.push({ t: now, decode: null, prefill: null, accept: null, power: null, temp: null }); }
     if (load.status === 200 && load.body) onLoad(load.body);
     if (slots.status === 200) onSlots(slots.body);
     // Tag this sample with the requests running at the time, for the chart tooltips.
     const lastSample = samples[samples.length - 1];
     if (lastSample && slots.status === 200) lastSample.reqs = busyLanes().map((l) => l.request_id);
     const issues = renderSummary();
-    if (live) setStatus(issues.some((i) => i.lvl === 'critical') ? 'critical' : issues.length ? 'warning' : 'good', healthSummary(issues));
+    let kind = 'offline';
+    if (live) {
+      kind = issues.some((i) => i.lvl === 'critical') ? 'critical' : issues.length ? 'warning' : 'good';
+      setStatus(kind, healthSummary(issues));
+    }
+    notifyIssues(live ? issues : []);
+    updateChrome(kind, lastSample ? lastSample.decode : null);
+    if (now - lastSave > 10000) saveHistory();
     drawAll();
   } finally {
     busy = false;
   }
 }
 
-function start() {
-  if (timer !== null) return;
-  // Counters across a hidden stretch would average it in; start the rates afresh.
-  previous = null;
-  samples.push({ t: performance.now(), decode: null, prefill: null, accept: null, power: null });
-  tick();
-  timer = setInterval(tick, POLL_MS);
+function drawAll() {
+  if (document.hidden) return;
+  if ($('charts-box').open) for (const c of charts) draw(c);
+  show('charts-sum', 'last ' + rangeName());
+  drawSparks();
+  drawTimeline();
+  drawTileStats();
+  renderRecent();
 }
 
-function stop() {
+// Once a second in front, every five seconds in the background, so the tab title and alerts keep
+// working without a hidden tab doing much. (Browsers may slow a long-hidden tab further.)
+function schedule() {
   if (timer !== null) clearInterval(timer);
-  timer = null;
-  setStatus('', 'Paused while the tab is hidden');
+  timer = setInterval(tick, document.hidden ? BG_MS : FG_MS);
 }
 
-document.addEventListener('visibilitychange', () => (document.hidden ? stop() : start()));
+function start() {
+  samples.push({ t: Date.now(), decode: null, prefill: null, accept: null, power: null, temp: null });   // a gap marks the time the page was closed
+  tick();
+  schedule();
+}
+
+document.addEventListener('visibilitychange', () => {
+  schedule();
+  if (document.hidden) saveHistory(); else tick();
+});
+window.addEventListener('pagehide', saveHistory);
 window.addEventListener('resize', drawAll);
 for (const chart of charts) {
   const canvas = $(chart.id);
@@ -821,11 +1710,13 @@ for (const chart of charts) {
   canvas.addEventListener('mouseleave', () => { chart.hoverX = undefined; draw(chart); });
 }
 
+// ---- Wiring --------------------------------------------------------------------------------
 function useKey() {
   apiKey = $('key').value.trim();
   $('key').value = '';
-  try { if (apiKey) localStorage.setItem(KEY_STORE, apiKey); else localStorage.removeItem(KEY_STORE); } catch (e) { /* storage disabled */ }
+  if (apiKey) store.set(KEY_STORE, apiKey); else store.del(KEY_STORE);
   $('key').placeholder = apiKey ? 'Key saved in this browser' : 'API key (if the server has one)';
+  renderConnect();
   tick();
 }
 $('use-key').addEventListener('click', useKey);
@@ -837,20 +1728,86 @@ function setRange(seconds) {
   windowS = seconds;
   $('range-2m').setAttribute('aria-pressed', String(seconds === 120));
   $('range-15m').setAttribute('aria-pressed', String(seconds === 900));
+  $('range-1h').setAttribute('aria-pressed', String(seconds === 3600));
   writeHash();
   drawAll();
 }
+const cycleRange = () => setRange(windowS === 120 ? 900 : windowS === 900 ? 3600 : 120);
 $('range-2m').addEventListener('click', () => setRange(120));
 $('range-15m').addEventListener('click', () => setRange(900));
-$('pause-charts').addEventListener('click', () => {
-  frozenAt = frozenAt === null ? performance.now() : null;
+$('range-1h').addEventListener('click', () => setRange(3600));
+
+function togglePause() {
+  frozenAt = frozenAt === null ? Date.now() : null;
   $('pause-charts').setAttribute('aria-pressed', String(frozenAt !== null));
   $('pause-charts').textContent = frozenAt !== null ? 'Resume charts' : 'Pause charts';
   drawAll();
+}
+$('pause-charts').addEventListener('click', togglePause);
+$('pin-baseline').addEventListener('click', pinBaseline);
+async function copyStatus() { await copyText(statusText(), $('copy-status'), 'Copied'); }
+$('copy-status').addEventListener('click', copyStatus);
+$('download-csv').addEventListener('click', downloadHistory);
+
+$('d-close').addEventListener('click', closeDrawer);
+$('btn-theme').addEventListener('click', cycleTheme);
+$('btn-density').addEventListener('click', toggleDense);
+$('btn-display').addEventListener('click', () => setDisplay(!display));
+$('exit-display').addEventListener('click', () => setDisplay(false));
+$('btn-alerts').addEventListener('click', toggleAlerts);
+document.addEventListener('mousemove', () => { if (display) wakeCursor(); });
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && display) setDisplay(false); });
+
+// The model name in the header and the bar both open or close the setup panel; the choice is kept.
+$('model').addEventListener('click', toggleSetup);
+$('setup').querySelector('summary').addEventListener('click', () => {
+  // The browser flips the panel on a click; read the result next turn and remember it.
+  setTimeout(() => { setupPref = $('setup').open ? 'open' : 'closed'; store.set(SETUP_STORE, setupPref); }, 0);
 });
-$('d-close').addEventListener('click', () => { selectedLane = null; writeHash(); onSlots(lastSlots); renderDrawer(); });
+$('setup').addEventListener('toggle', () => $('model').setAttribute('aria-expanded', String($('setup').open)));
+$('open-setup').addEventListener('click', () => { setSetupOpen(true); $('test-text').focus(); });
+// Activity and charts fold the same way and remember it.
+for (const id of ['activity', 'charts-box']) {
+  const d = $(id);
+  if (store.get(BOX_STORE + id) === 'closed') d.open = false;
+  d.addEventListener('toggle', () => { store.set(BOX_STORE + id, d.open ? 'open' : 'closed'); drawAll(); });
+}
+
+for (const b of document.querySelectorAll('button.copy[data-copy]')) {
+  b.addEventListener('click', () => copyText($(b.dataset.copy).textContent, b));
+}
+$('copy-snippet').addEventListener('click', (e) => copyText($('snippet').textContent, e.currentTarget));
+$('snip-kind').addEventListener('change', renderConnect);
+$('test-send').addEventListener('click', sendTest);
+$('test-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendTest(); });
+
+// Timeline: hover for a request's details, click to open its lane.
+{
+  const tip = $('tl-tip'), canvas = $('c-timeline');
+  canvas.addEventListener('mousemove', (e) => {
+    const s = tlHit(e);
+    canvas.style.cursor = s ? 'pointer' : 'default';
+    if (!s) { tip.style.display = 'none'; return; }
+    const end = s.end === null ? Date.now() : s.end;
+    tip.textContent = 'Request #' + s.req + ' · lane ' + s.lane + ' · ' + fmtDuration(end - s.start) + (s.pre ? '+' : '') +
+      ' · prompt ' + nf0.format(s.prompt || 0) + (s.prompt > 0 ? ' (' + nf0.format(100 * s.reused / s.prompt) + '% reused)' : '') +
+      ' · ' + nf0.format(s.gen || 0) + ' generated' + (s.end === null ? ' · running' : '');
+    tip.style.display = 'block';
+    tip.style.left = Math.max(0, Math.min(e.offsetX + 10, canvas.clientWidth - tip.offsetWidth)) + 'px';
+    tip.style.top = Math.max(0, e.offsetY - 30) + 'px';
+  });
+  canvas.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  canvas.addEventListener('click', (e) => { const s = tlHit(e); if (s) selectLane(s.lane); });
+}
+
+// Keyboard shortcuts (not while typing in a field).
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && selectedLane !== null) { selectedLane = null; writeHash(); onSlots(lastSlots); renderDrawer(); }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = e.target && e.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.key === 'Escape') { if (display) setDisplay(false); else if (selectedLane !== null) closeDrawer(); return; }
+  const action = { m: toggleSetup, p: togglePause, r: cycleRange, f: () => setDisplay(!display), t: cycleTheme, d: toggleDense, c: copyStatus }[e.key];
+  if (action) { e.preventDefault(); action(); }
 });
 
 // The address keeps the chart range and the open lane, so a reload or a shared link looks the same.
@@ -861,17 +1818,27 @@ document.addEventListener('keydown', (e) => {
   // (writeHash below rebuilds the address without it).
   if (q.get('key')) {
     apiKey = q.get('key');
-    try { localStorage.setItem(KEY_STORE, apiKey); } catch (e) { /* storage disabled */ }
+    store.set(KEY_STORE, apiKey);
     $('key').placeholder = 'Key saved in this browser';
   }
   // Read both values before setRange, whose writeHash would otherwise drop the lane.
   const lane = Number(q.get('lane'));
   if (q.has('lane') && Number.isInteger(lane) && lane >= 0) selectedLane = lane;
   if (q.get('range') === '15m') setRange(900);
+  if (q.get('range') === '1h') setRange(3600);
   if (q.has('key')) writeHash();
 }
 
-if (!document.hidden) start(); else stop();
+try {
+  const b = JSON.parse(store.get(BASE_STORE) || 'null');
+  if (b && typeof b.at === 'number' && b.vals && typeof b.vals === 'object') baseline = b;
+} catch (e) { baseline = null; }
+renderBaselineButton();
+applyTheme();
+applyDensity();
+renderAlertsButton();
+loadHistory();
+start();
 drawAll();
 </script>
 </body>
