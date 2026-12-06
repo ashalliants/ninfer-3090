@@ -877,7 +877,8 @@ struct FlashNextOptions {
     // per call; calls of more than 16 columns keep the BF16 weights, bit for bit. CHANGES THE
     // NUMERICS (the weights are rounded); the BF16 weights stay loaded, so it costs about 0.68 GB
     // of VRAM (fewer expert frames). Off: BF16, except for Qwen4-35B-A3B (hidden size 2048, routed
-    // experts) on sm_80 and newer, where it and hc_fused_read are on unless no_hc_int8.
+    // experts) on sm_80 and newer, where it and hc_fused_read are on unless no_hc_int8 whenever the
+    // expert cache still holds 95% of the experts beside the copies (the Program checks at startup).
     bool hc_int8 = false;
     // Keep the BF16 mixers where the model turns hc_int8 and hc_fused_read on by default
     // (--no-hc-int8; Qwen4-35B-A3B). Refused beside hc_int8 or hc_fused_read.

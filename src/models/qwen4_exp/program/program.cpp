@@ -1196,6 +1196,28 @@ public:
         allocated += plan_.bytes.cpu_misses;
         if (plan_.bytes.ngram_flag_wait != 0) { start_ngram_flag(); }
         allocated += plan_.bytes.ngram_flag_wait;
+        if (plan_.bytes.hc_int8_bytes != 0 && options_.hc_int8_auto && options_.expert_cache && c_.moe) {
+            // The default int8 mixers (ProgramOptions::hc_int8_auto) are made only when the expert cache still
+            // holds at least 95% of the experts beside them: the frames they cost are then the coldest experts'.
+            // RTX 3090: UD-IQ4_XS with DFlash2 keeps 9,974 of 10,239 frames and gains 5%; UD-Q4_K_XL, at about
+            // 73%, loses 165 frames to them and gains nothing measurable.
+            VramDemand demand;
+            demand.headroom    = options_.vram_headroom;
+            demand.elastic     = options_.vram_monitor && !options_.partial_ram_residency;
+            demand.graphs      = plan_.bytes.graph_bound;
+            demand.fixed       = plan_.bytes.fixed_bytes() - allocated; // the int8 copies among them
+            demand.frame_bytes = plan_.frame_stride;
+            demand.max_frames  = plan_.bytes.max_frames;
+            const VramSizing room = size_expert_frames(vram_->query(), demand);
+            if (static_cast<std::uint64_t>(room.frames) * 100 < static_cast<std::uint64_t>(plan_.bytes.max_frames) * 95) {
+                diagnostic("int8 hyper-connection mixers off: with them the expert cache would hold " +
+                           std::to_string(room.frames) + " of " + std::to_string(plan_.bytes.max_frames) +
+                           " frames, under 95% (--hc-int8 makes them anyway)");
+                plan_.bytes.hc_int8_bytes = 0;
+                options_.hc_int8          = false;
+                options_.hc_fused_read    = false;
+            }
+        }
         if (plan_.bytes.hc_int8_bytes != 0) {
             // --hc-int8: the int8 copies of every mixer the forward runs, made from the BF16 weights
             // (which stay loaded); the forward's mixers read them.
