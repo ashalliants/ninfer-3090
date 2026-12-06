@@ -324,6 +324,76 @@ test("test message: holding Enter sends one request, and the next send works aft
   assert.equal(dom("test-send").disabled, false, "a failed request still frees the button");
 });
 
+test("model rows: an alias that stands for a variant is folded into its chip, and name-only clients get the alias", async () => {
+  await settle();
+  const list = modelList([["Alpha", "loaded"]]);
+  list.data[0].aliases = ["al", "al-heretic", "al-both"];
+  list.data[0].alias_fields = { "al-heretic": { lora: "heretic" }, "al-both": { lora: "heretic", graft: "uncensored" } };
+  list.data[0].status.args = ["--lora", "heretic=/l", "--lora", "pi=/p", "--graft", "uncensored=/v"];
+  handlers["GET /v1/models"] = () => reply(200, list);
+  try {
+    await ctx.refreshModels();
+    await settle();
+    const all = [];
+    const walk = (el) => { all.push(el); for (const c of el.children || []) if (c && typeof c === "object") walk(c); };
+    walk(dom("models"));
+    const texts = all.map((el) => String(el.textContent));
+    assert.ok(texts.includes("al"), "a plain alias is listed");
+    assert.ok(!texts.includes("al-heretic"), "an alias with fields is not also listed as a plain alias");
+    const chips = all.filter((el) => String(el.className).includes("variant")).map((el) => el.textContent);
+    assert.deepEqual(chips, ["LoRA heretic · al-heretic", "LoRA heretic + graft uncensored · al-both", "LoRA pi", "graft uncensored"],
+      "one chip per variant: the heretic LoRA is not shown twice");
+    all.find((el) => el.textContent === "LoRA heretic · al-heretic").click();
+    assert.equal(dom("f-lora").value, "heretic", "a variant chip picks it below");
+    run("$('snip-kind').value = 'claude'; renderConnect()");
+    assert.match(dom("snippet").textContent, /ANTHROPIC_MODEL='al-heretic'/, "a name-only client is given the alias");
+    assert.match(dom("connect-hint").textContent, /Uses the model name al-heretic/);
+    run("$('snip-kind').value = 'curl'; renderConnect()");
+    assert.match(dom("snippet").textContent, /"model":"Alpha","lora":"heretic"/, "curl still names the model and the field");
+  } finally {
+    resetServer();
+    run("pickedLora = null; pickedGraft = null; setupInUse = false; $('snip-kind').value = 'curl'");
+  }
+});
+
+test("variant chips: combined grafts, server defaults and switching chips all give the request the chip names", async () => {
+  await settle();
+  const list = modelList([["Alpha", "loaded"]]);
+  list.data[0].aliases = ["a-combo", "a-full", "a-pi"];
+  list.data[0].alias_fields = { "a-combo": { graft: "persona+uncensored" }, "a-full": { lora: "heretic", graft: "uncensored" }, "a-pi": { lora: "pi" } };
+  list.data[0].status.args = ["--lora", "heretic=/h", "--lora", "pi=/p", "--graft", "persona=/q", "--graft", "uncensored=/v", "--default-graft", "uncensored"];
+  handlers["GET /v1/models"] = () => reply(200, list);
+  try {
+    await ctx.refreshModels();
+    await settle();
+    const all = [];
+    const walk = (el) => { all.push(el); for (const c of el.children || []) if (c && typeof c === "object") walk(c); };
+    walk(dom("models"));
+    const chip = (alias) => all.find((el) => String(el.className).includes("variant") && String(el.textContent).includes("· " + alias));
+    const fields = () => ({ ...ctx.variantFields(list.data[0]) });
+
+    // A combined graft an alias stands for is kept: picker option, request field.
+    chip("a-combo").click();
+    assert.equal(dom("f-graft").value, "persona+uncensored");
+    assert.ok(JSON.parse(dom("f-graft").dataset.options).some(([v]) => v === "persona+uncensored"), "the picker offers it");
+    assert.deepEqual(fields(), { graft: "persona+uncensored" });
+    assert.match(dom("snippet").textContent, /"graft":"persona\+uncensored"/);
+
+    // Switching to a LoRA-only chip clears the graft back to the server's default.
+    chip("a-pi").click();
+    assert.deepEqual(fields(), { lora: "pi" }, "no graft left over from the previous chip");
+
+    // An alias naming a field equal to the server default still serves name-only clients.
+    chip("a-full").click();
+    assert.deepEqual(fields(), { lora: "heretic" }, "the default graft is not repeated in the request");
+    run("$('snip-kind').value = 'claude'; renderConnect()");
+    assert.match(dom("snippet").textContent, /ANTHROPIC_MODEL='a-full'/, "matched on the fields after defaults");
+  } finally {
+    resetServer();
+    run("pickedLora = null; pickedGraft = null; setupInUse = false; $('snip-kind').value = 'curl'");
+  }
+});
+
 test("LoRA and graft: read from the router's arguments, sent by the test message and the snippets", async () => {
   await settle();
   const withVariants = modelList([["Alpha", "loaded"], ["Beta", "unloaded"]]);

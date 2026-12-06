@@ -206,6 +206,12 @@ details.setup[open] .sum-action::after { content: 'Hide'; }
 .model-row:first-of-type { border-top: 0; padding-top: 0; }
 .model-id { font: 600 14px var(--mono); overflow-wrap: anywhere; }
 .model-meta { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--text-2); font-size: 12px; }
+.model-line { grid-column: 2 / 4; display: grid; grid-template-columns: 74px minmax(0, 1fr); align-items: baseline; color: var(--text-2); font-size: 12px; }
+.model-line-label { color: var(--muted); font-size: 11px; }
+.model-line .chips { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.model-line .chips .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.model-line > span { min-width: 0; }
+.model-line .alias { font: 12px var(--mono); }
 .chip { font: 11px var(--mono); padding: 1px 6px; border: 1px solid var(--border); border-radius: 2px; color: var(--text-2); background: transparent; }
 button.chip { cursor: pointer; } button.chip:hover { color: var(--text); border-color: var(--accent); }
 .chip.state-loaded, .chip.state-resident { color: var(--good); border-color: currentColor; }
@@ -1587,8 +1593,71 @@ function variantsOf(m) {
 function variantFields(m) {
   const v = variantsOf(m), extra = {};
   if (pickedLora !== null && pickedLora !== v.defaultLora && (pickedLora === '' || v.lora.includes(pickedLora))) extra.lora = pickedLora;
-  if (pickedGraft !== null && pickedGraft !== v.defaultGraft && (pickedGraft === '' || v.graft.includes(pickedGraft))) extra.graft = pickedGraft;
+  if (pickedGraft !== null && pickedGraft !== v.defaultGraft && (pickedGraft === '' || graftLoaded(v, pickedGraft))) extra.graft = pickedGraft;
   return extra;
+}
+
+// A graft selection may join loaded grafts with '+' (an alias's "persona+uncensored"), as the
+// router accepts; every part must be one the model loads.
+function graftLoaded(v, selection) {
+  const parts = String(selection).split('+');
+  return parts.every((p) => p !== '' && v.graft.includes(p));
+}
+
+// The LoRA and graft a request ends up with, after the server's defaults fill what it leaves out
+// ('' for none). Aliases and picks are compared on this, so a field that equals a default still
+// matches an alias that names it, or leaves it out.
+function effectiveFields(v, lora, graft) {
+  return JSON.stringify({ lora: (lora === null || lora === undefined ? v.defaultLora : lora) || '',
+    graft: (graft === null || graft === undefined ? v.defaultGraft : graft) || '' });
+}
+
+// What a model can be asked for, one entry each, for its row: every alias that stands for a
+// LoRA and/or graft (alias_fields from the router), then each LoRA and graft no single-field
+// alias already covers. {label, alias, lora, graft, isDefault}; lora/graft undefined = unchanged.
+function variantChoices(m) {
+  const v = variantsOf(m), out = [];
+  const fields = m && m.alias_fields && typeof m.alias_fields === 'object' ? m.alias_fields : {};
+  const aliases = Array.isArray(m && m.aliases) ? m.aliases.map(String) : [];
+  const covered = { lora: new Set(), graft: new Set() };
+  for (const a of aliases) {
+    const f = fields[a];
+    if (!f || typeof f !== 'object' || (!f.lora && !f.graft)) continue;
+    const label = [f.lora ? 'LoRA ' + f.lora : '', f.graft ? 'graft ' + f.graft.split('+').join(' + ') : ''].filter(Boolean).join(' + ');
+    out.push({ label, alias: a, lora: f.lora || undefined, graft: f.graft || undefined, isDefault: false });
+    if (f.lora && !f.graft) covered.lora.add(f.lora);
+    if (f.graft && !f.lora) covered.graft.add(f.graft);
+  }
+  for (const n of v.lora) if (!covered.lora.has(n)) out.push({ label: 'LoRA ' + n, alias: '', lora: n, graft: undefined, isDefault: n === v.defaultLora });
+  for (const n of v.graft) if (!covered.graft.has(n)) out.push({ label: 'graft ' + n, alias: '', lora: undefined, graft: n, isDefault: n === v.defaultGraft });
+  return out;
+}
+
+// The alias that asks for exactly `extra` (the fields a request would add), for clients that
+// can only choose a model name; '' when there is none.
+// The alias that gives a request the same LoRA and graft as the current pick (defaults filled in
+// on both sides: an alias leaves a field it does not set to the server's default), for clients
+// that can only choose a model name; '' when there is none.
+function aliasForFields(m) {
+  const v = variantsOf(m);
+  const fields = m && m.alias_fields && typeof m.alias_fields === 'object' ? m.alias_fields : {};
+  const want = effectiveFields(v, pickedLora, pickedGraft);
+  for (const a of Array.isArray(m && m.aliases) ? m.aliases.map(String) : []) {
+    const f = fields[a];
+    if (f && typeof f === 'object' && effectiveFields(v, f.lora || null, f.graft || null) === want) return a;
+  }
+  return '';
+}
+
+// The combined graft selections the picker offers besides single names: the server default and
+// any an alias stands for.
+function graftCombos(m) {
+  const v = variantsOf(m), out = [];
+  const fields = m && m.alias_fields && typeof m.alias_fields === 'object' ? m.alias_fields : {};
+  for (const f of Object.values(fields)) {
+    if (f && typeof f === 'object' && f.graft && !v.graft.includes(f.graft) && graftLoaded(v, f.graft) && !out.includes(f.graft)) out.push(f.graft);
+  }
+  return out;
 }
 
 function pickModel(id, lora, graft) {
@@ -1614,7 +1683,7 @@ function setNoteText(id, parts) {
   code.textContent = parts[1];
   $(id).replaceChildren(document.createTextNode(parts[0]), code, document.createTextNode(parts[2]));
 }
-function fillVariantSelect(kind, names, defaultName, picked) {
+function fillVariantSelect(kind, names, defaultName, picked, combos) {
   const sel = $('f-' + kind);
   const none = names.length === 0;
   $(kind + '-row').hidden = none && kind !== 'lora';
@@ -1625,6 +1694,9 @@ function fillVariantSelect(kind, names, defaultName, picked) {
   // A default that combines names (--default-graft persona+uncensored) is no single option: it gets
   // its own, so the picker shows it and the user can go back to it after picking another.
   if (defaultName && !names.includes(defaultName)) options.splice(1, 0, [defaultName, defaultName.split('+').join(' + ') + ' (server default)']);
+  // Combined selections an alias stands for ("persona+uncensored"), so picking that alias's chip
+  // shows it here and it can be picked again.
+  for (const c of combos || []) if (c !== defaultName) options.push([c, c.split('+').join(' + ')]);
   const key = JSON.stringify(options);
   if (sel.dataset.options !== key) {
     sel.replaceChildren(...options.map(([value, label]) => {
@@ -1674,32 +1746,59 @@ function renderModels() {
       side.appendChild(use);
     }
     row.append(dot, id, side);
+    // Three short lines under the name, each only when it has something: what the model is, the
+    // other names it answers to, and its variants. Plain text where nothing is clickable, so a
+    // model with many aliases and adapters stays a few lines rather than a wall of chips.
     const meta = document.createElement('div');
     meta.className = 'model-meta';
     const st = stateOf(m);
     if (st) meta.appendChild(chip(st.text, st.cls));
     const ctx = m.context_length || m.max_model_len;
-    if (ctx > 0) meta.appendChild(chip(nf0.format(ctx) + ' tokens'));
-    const mods = m.architecture && Array.isArray(m.architecture.input_modalities) ? m.architecture.input_modalities : [];
-    for (const x of mods) meta.appendChild(chip(String(x)));
-    for (const a of (Array.isArray(m.aliases) ? m.aliases : [])) {
-      const c = document.createElement('button');
-      c.type = 'button'; c.className = 'chip'; c.textContent = String(a); c.title = 'Alias: click to copy';
-      c.addEventListener('click', () => copyText(String(a), c, 'copied'));
-      meta.appendChild(c);
+    const mods = m.architecture && Array.isArray(m.architecture.input_modalities) ? m.architecture.input_modalities.map(String) : [];
+    const facts = document.createElement('span');
+    facts.textContent = [ctx > 0 ? nf0.format(ctx) + ' tokens' : '', mods.join(', ')].filter(Boolean).join(' · ');
+    meta.appendChild(facts);
+    row.appendChild(meta);
+
+    const variants = variantChoices(m);
+    const plain = (Array.isArray(m.aliases) ? m.aliases.map(String) : []).filter((a) => !variants.some((x) => x.alias === a));
+    if (plain.length) {
+      const line = document.createElement('div');
+      line.className = 'model-line';
+      const label = document.createElement('span');
+      label.className = 'model-line-label'; label.textContent = 'Also called';
+      const names = document.createElement('span');
+      line.append(label, names);
+      plain.forEach((a, i) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'linklike alias'; b.textContent = a; b.title = 'Another name for ' + m.id + ': click to copy';
+        b.addEventListener('click', () => copyText(a, b, 'copied'));
+        names.appendChild(b);
+        if (i < plain.length - 1) names.appendChild(document.createTextNode(', '));
+      });
+      row.appendChild(line);
     }
-    const v = variantsOf(m);
-    for (const [kind, names] of [['lora', v.lora], ['graft', v.graft]]) {
-      for (const n of names) {
+    if (variants.length) {
+      const line = document.createElement('div');
+      line.className = 'model-line';
+      const label = document.createElement('span');
+      label.className = 'model-line-label'; label.textContent = 'Variants';
+      const chips = document.createElement('span');
+      chips.className = 'chips';
+      line.append(label, chips);
+      for (const x of variants) {
         const c = document.createElement('button');
         c.type = 'button'; c.className = 'chip variant';
-        c.textContent = (kind === 'lora' ? 'LoRA: ' : 'graft: ') + n;
-        c.title = 'Use ' + m.id + ' with the ' + n + (kind === 'lora' ? ' LoRA' : ' graft') + ' in the client details and the test message';
-        c.addEventListener('click', () => (kind === 'lora' ? pickModel(m.id, n) : pickModel(m.id, undefined, n)));
-        meta.appendChild(c);
+        c.textContent = x.label + (x.alias ? ' · ' + x.alias : '') + (x.isDefault ? ' (default)' : '');
+        c.title = 'Use ' + m.id + ' with ' + x.label + ' below' +
+          (x.alias ? '. Clients that only take a model name get it by naming the model ' + x.alias : '');
+        // A chip sets both: what it does not carry goes back to the server's default (null), as a
+        // request naming its alias would get, so no field from an earlier pick is left behind.
+        c.addEventListener('click', () => pickModel(m.id, x.lora || null, x.graft || null));
+        chips.appendChild(c);
       }
+      row.appendChild(line);
     }
-    row.appendChild(meta);
     box.appendChild(row);
   }
   renderConnect();
@@ -1777,18 +1876,20 @@ function renderConnect() {
   const id = m ? m.id : currentModel();
   const v = variantsOf(m);
   fillVariantSelect('lora', v.lora, v.defaultLora, pickedLora);
-  fillVariantSelect('graft', v.graft, v.defaultGraft, pickedGraft);
+  fillVariantSelect('graft', v.graft, v.defaultGraft, pickedGraft, graftCombos(m));
   const extra = variantFields(m);
   const extraText = Object.entries(extra).map(([k, x]) => '"' + k + '": ' + JSON.stringify(x)).join(', ');
   show('f-base', base);
   show('f-model', id || '-');
   show('f-key', apiKey || 'YOUR_API_KEY');
   show('setup-sum', (id || 'no model') + (models.length > 1 ? ' + ' + (models.length - 1) + ' more' : '') + '  ·  ' + base);
-  show('snippet', snippetFor($('snip-kind').value, base, id, m, extra));
   const kind = $('snip-kind').value;
-  const extraHint = extraText && NO_EXTRA_FIELDS[kind]
-    ? NO_EXTRA_FIELDS[kind] + ' cannot add ' + extraText + ' to its requests, so it gets the model without that choice. Use the curl, Python, Continue or JSON snippet for it. '
-    : '';
+  // A client that cannot send the fields gets the alias that stands for them, when there is one.
+  const alias = extraText && NO_EXTRA_FIELDS[kind] ? aliasForFields(m) : '';
+  show('snippet', alias ? snippetFor(kind, base, alias, m, {}) : snippetFor(kind, base, id, m, extra));
+  const extraHint = !extraText || !NO_EXTRA_FIELDS[kind] ? ''
+    : alias ? 'Uses the model name ' + alias + ', which the server turns into ' + extraText + ' for clients that cannot send it. '
+    : NO_EXTRA_FIELDS[kind] + ' cannot add ' + extraText + ' to its requests, so it gets the model without that choice. Use the curl, Python, Continue or JSON snippet for it. ';
   show('connect-hint', extraHint + (SNIPPET_HINTS[kind] ? SNIPPET_HINTS[kind] + ' ' : '') + (apiKey
     ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget removes it.'
     : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.'));

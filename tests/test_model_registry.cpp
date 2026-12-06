@@ -741,6 +741,50 @@ model-suspend = false
         expect(valued.size() == 1 && valued[0].arguments == valued_arguments,
                "on/off values of value-taking options are passed through, not read as booleans");
     }
+    {
+        // alias-lora / alias-graft add the alias and say what it stands for.
+        const auto with_alias = build_catalog(
+            std::nullopt,
+            parse_preset_file("[a]\nmodel=/x.ninfer\nalias = plain\nlora = heretic=/l\n"
+                              "graft = uncensored=/v.gguf\ngraft = persona=/p\n"
+                              "alias-lora = a-heretic=heretic\nalias-lora = a-both=heretic\n"
+                              "alias-graft = a-both=persona+uncensored\n"),
+            {});
+        const CatalogModel& a = with_alias[0];
+        expect(a.aliases == std::vector<std::string>({"plain", "a-heretic", "a-both"}),
+               "alias-lora / alias-graft add their alias once");
+        expect(a.alias_fields.size() == 2 && a.alias_fields.at("a-heretic").lora == "heretic" &&
+                   !a.alias_fields.at("a-heretic").graft &&
+                   a.alias_fields.at("a-both").graft == "persona+uncensored",
+               "each alias records its fields");
+        const auto refused = [](const std::string& text, const std::string& needle) {
+            try {
+                (void)build_catalog(std::nullopt, parse_preset_file(text), {});
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find(needle) != std::string::npos;
+            }
+            return false;
+        };
+        expect(refused("[a]\nmodel=/x.ninfer\nalias-lora = h=heretic\n", "does not load"),
+               "an alias-lora naming a LoRA the model does not load is refused");
+        expect(refused("[a]\nmodel=/x.ninfer\ngraft = u=/v\nalias-graft = h=u+missing\n",
+                       "does not load"),
+               "every part of a combined alias-graft must be loaded");
+        for (const char* selection : {"u+", "+u", "u++u"}) {
+            expect(refused(std::string("[a]\nmodel=/x.ninfer\ngraft = u=/v\nalias-graft = h=") +
+                               selection + "\n",
+                           "empty part"),
+                   std::string("an alias-graft with an empty part is refused: ") + selection);
+        }
+        expect(refused("[a]\nmodel=/x.ninfer\nalias-lora = heretic\n", "ALIAS=NAME"),
+               "alias-lora needs ALIAS=NAME");
+        expect(refused("[*]\nalias-lora = h=x\n[a]\nmodel=/x.ninfer\n", "own section"),
+               "alias-lora is per model");
+        expect(refused("[a]\nmodel=/x.ninfer\nlora = x=/l\nalias-lora = h=x\n"
+                       "[b]\nmodel=/y.ninfer\nalias = h\n",
+                       "used twice"),
+               "an alias-lora alias cannot also name another model");
+    }
     bool router_key = false;
     try {
         (void)build_catalog(std::nullopt,

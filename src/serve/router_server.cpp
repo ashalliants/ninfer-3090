@@ -95,6 +95,17 @@ Json model_entry(const ModelStatusSnapshot& status) {
         ModelDescription{.id = status.id, .max_model_len = status.max_context, .vision = status.vision, .video = status.video},
         unix_time_now()));
     entry["aliases"] = status.aliases;
+    // What each alias given alias-lora / alias-graft adds to a request that names it.
+    if (!status.alias_fields.empty()) {
+        Json fields = Json::object();
+        for (const auto& [alias, wanted] : status.alias_fields) {
+            Json one = Json::object();
+            if (wanted.lora) { one["lora"] = *wanted.lora; }
+            if (wanted.graft) { one["graft"] = *wanted.graft; }
+            fields[alias] = std::move(one);
+        }
+        entry["alias_fields"] = std::move(fields);
+    }
     entry["status"]  = std::move(state);
     return entry;
 }
@@ -228,6 +239,11 @@ struct Relay {
 } // namespace
 
 std::optional<std::string> with_model_selector(std::string_view body, std::string_view model) {
+    return with_string_member(body, "model", model);
+}
+
+std::optional<std::string> with_string_member(std::string_view body, std::string_view key,
+                                              std::string_view value) {
     const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
     std::size_t open = 0;
     while (open < body.size() && blank(body[open])) { ++open; }
@@ -236,19 +252,19 @@ std::optional<std::string> with_model_selector(std::string_view body, std::strin
     while (after_open < body.size() && blank(body[after_open])) { ++after_open; }
     const bool empty_object = after_open < body.size() && body[after_open] == '}';
 
-    // One pass over the text, tracking nesting, to find the top-level "model" member's value.
+    // One pass over the text, tracking nesting, to find the top-level `key` member's value.
     // Strings are skipped escape-aware; a key with an escape is decoded to compare exactly.
     std::size_t depth       = 0;
     char previous           = 0; // the last significant character, to tell keys from values
-    bool model_key          = false;
+    bool member_key          = false;
     std::size_t value_begin = std::string_view::npos;
     std::size_t value_end   = std::string_view::npos;
     std::size_t last_end    = open;
     for (std::size_t i = open; i < body.size(); ++i) {
         const char c = body[i];
         if (blank(c)) { continue; }
-        // A value begins. Only the last "model" member counts, as with a parsed object.
-        if (depth == 1 && previous == ':' && model_key) {
+        // A value begins. Only the last `key` member counts, as with a parsed object.
+        if (depth == 1 && previous == ':' && member_key) {
             value_begin = i;
             value_end   = std::string_view::npos;
         }
@@ -259,9 +275,9 @@ std::optional<std::string> with_model_selector(std::string_view body, std::strin
             if (depth == 1 && (previous == '{' || previous == ',')) {
                 const std::string_view raw = body.substr(i, end - i + 1);
                 try {
-                    model_key = raw.find('\\') == std::string_view::npos
-                                    ? raw == "\"model\""
-                                    : Json::parse(raw).get<std::string>() == "model";
+                    member_key = raw.find('\\') == std::string_view::npos
+                                    ? raw.substr(1, raw.size() - 2) == key
+                                    : Json::parse(raw).get<std::string>() == key;
                 } catch (const std::exception&) { return std::nullopt; }
             }
             i        = end;
@@ -273,31 +289,31 @@ std::optional<std::string> with_model_selector(std::string_view body, std::strin
             ++depth;
         } else if (c == '}' || c == ']') {
             if (depth == 0) { return std::nullopt; }
-            if (depth == 1 && model_key && value_begin != std::string_view::npos &&
+            if (depth == 1 && member_key && value_begin != std::string_view::npos &&
                 value_end == std::string_view::npos) {
                 value_end = last_end;
             }
             --depth;
             if (depth == 0) { break; }
         } else if (c == ',' && depth == 1) {
-            if (model_key && value_begin != std::string_view::npos &&
+            if (member_key && value_begin != std::string_view::npos &&
                 value_end == std::string_view::npos) {
                 value_end = last_end;
             }
-            model_key = false;
+            member_key = false;
         }
         previous = c;
         last_end = i + 1;
     }
     if (depth != 0) { return std::nullopt; }
 
-    const std::string quoted = Json(std::string(model)).dump();
+    const std::string quoted = Json(std::string(value)).dump();
     std::string out;
     out.reserve(body.size() + quoted.size() + 12);
     if (value_begin != std::string_view::npos && value_end != std::string_view::npos) {
         out.append(body.substr(0, value_begin)).append(quoted).append(body.substr(value_end));
     } else {
-        out.append(body.substr(0, open + 1)).append("\"model\":").append(quoted);
+        out.append(body.substr(0, open + 1)).append(Json(std::string(key)).dump()).append(":").append(quoted);
         if (!empty_object) { out.push_back(','); }
         out.append(body.substr(open + 1));
     }
@@ -817,6 +833,20 @@ void RouterServer::route(const httplib::Request& req, httplib::Response& res) {
             // Only the selector's text changes, so the model reads every number as sent.
             if (auto rewritten = with_model_selector(req.body, lease.model())) {
                 payload = std::move(*rewritten);
+            }
+        }
+    }
+    // An alias given alias-lora / alias-graft stands for that LoRA or graft: a request naming it
+    // gets the field unless it sets the field itself (any value, "" included, is the client's
+    // choice). Clients that cannot send extra fields pick a variant by model name alone.
+    if (body && body->is_object() && !name.empty()) {
+        if (const auto wanted = registry_.alias_fields(name)) {
+            for (const auto& [field, value] :
+                 {std::pair{"lora", wanted->lora}, std::pair{"graft", wanted->graft}}) {
+                if (!value || body->contains(field)) { continue; }
+                if (auto added = with_string_member(payload, field, *value)) {
+                    payload = std::move(*added);
+                }
             }
         }
     }
