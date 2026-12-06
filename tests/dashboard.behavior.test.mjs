@@ -377,6 +377,34 @@ test("LoRA and graft: read from the router's arguments, sent by the test message
   }
 });
 
+test("graft: a combined server default is offered, shown and restorable", async () => {
+  await settle();
+  const list = modelList([["Alpha", "loaded"]]);
+  list.data[0].status.args = ["--graft", "persona=/m/p.bin", "--graft", "uncensored=/m/v.gguf", "--default-graft", "persona+uncensored"];
+  handlers["GET /v1/models"] = () => reply(200, list);
+  try {
+    await ctx.refreshModels();
+    await settle();
+    ctx.pickModel("Alpha");
+    const values = () => dom("f-graft").children.map((o) => o.value);
+    assert.deepEqual(values(), ["", "persona+uncensored", "persona", "uncensored"]);
+    assert.equal(dom("f-graft").value, "persona+uncensored", "the combined default is shown, not None");
+    assert.deepEqual(Object.keys(ctx.variantFields(list.data[0])), [], "the default adds no field");
+    dom("f-graft").value = "persona";
+    dom("f-graft").dispatch("change");
+    assert.deepEqual({ ...ctx.variantFields(list.data[0]) }, { graft: "persona" });
+    dom("f-graft").value = "persona+uncensored";
+    dom("f-graft").dispatch("change");
+    assert.deepEqual(Object.keys(ctx.variantFields(list.data[0])), [], "going back to the default adds no field");
+    dom("f-graft").value = "";
+    dom("f-graft").dispatch("change");
+    assert.deepEqual({ ...ctx.variantFields(list.data[0]) }, { graft: "" }, "None opts out of the default");
+  } finally {
+    resetServer();
+    run("pickedLora = null; pickedGraft = null; setupInUse = false");
+  }
+});
+
 test("setup panel: the first request closes it by itself, unless the user is using it", async () => {
   await settle();
   storage.delete("ninfer-dashboard-setup");

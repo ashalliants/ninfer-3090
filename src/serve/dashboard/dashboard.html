@@ -1622,6 +1622,9 @@ function fillVariantSelect(kind, names, defaultName, picked) {
   setNoteText(kind + '-note', VARIANT_NOTES[none && kind === 'lora' ? 'loraNone' : kind]);
   const options = [['', none ? 'None available for this model' : defaultName ? 'None (the model without it)' : 'None (the stock model)']]
     .concat(names.map((n) => [n, n + (n === defaultName ? ' (server default)' : '')]));
+  // A default that combines names (--default-graft persona+uncensored) is no single option: it gets
+  // its own, so the picker shows it and the user can go back to it after picking another.
+  if (defaultName && !names.includes(defaultName)) options.splice(1, 0, [defaultName, defaultName.split('+').join(' + ') + ' (server default)']);
   const key = JSON.stringify(options);
   if (sel.dataset.options !== key) {
     sel.replaceChildren(...options.map(([value, label]) => {
