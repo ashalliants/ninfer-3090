@@ -324,11 +324,12 @@ test("test message: holding Enter sends one request, and the next send works aft
   assert.equal(dom("test-send").disabled, false, "a failed request still frees the button");
 });
 
-test("an alias that stands for a LoRA or graft says so on its chip, and still copies the bare alias", async () => {
+test("model rows: an alias that stands for a variant is folded into its chip, and name-only clients get the alias", async () => {
   await settle();
   const list = modelList([["Alpha", "loaded"]]);
-  list.data[0].aliases = ["al", "al-heretic"];
-  list.data[0].alias_fields = { "al-heretic": { lora: "heretic", graft: "uncensored" } };
+  list.data[0].aliases = ["al", "al-heretic", "al-both"];
+  list.data[0].alias_fields = { "al-heretic": { lora: "heretic" }, "al-both": { lora: "heretic", graft: "uncensored" } };
+  list.data[0].status.args = ["--lora", "heretic=/l", "--lora", "pi=/p", "--graft", "uncensored=/v"];
   handlers["GET /v1/models"] = () => reply(200, list);
   try {
     await ctx.refreshModels();
@@ -336,15 +337,22 @@ test("an alias that stands for a LoRA or graft says so on its chip, and still co
     const all = [];
     const walk = (el) => { all.push(el); for (const c of el.children || []) if (c && typeof c === "object") walk(c); };
     walk(dom("models"));
-    const chip = all.find((el) => String(el.textContent).startsWith("al-heretic"));
-    assert.ok(chip, "the alias has a chip");
-    assert.equal(chip.textContent, "al-heretic = LoRA heretic + graft uncensored");
-    assert.ok(all.some((el) => el.textContent === "al"), "a plain alias is shown as it is");
-    chip.click();
-    await settle();
-    assert.equal(clipboard.at(-1), "al-heretic", "the copied text is the alias alone");
+    const texts = all.map((el) => String(el.textContent));
+    assert.ok(texts.includes("al"), "a plain alias is listed");
+    assert.ok(!texts.includes("al-heretic"), "an alias with fields is not also listed as a plain alias");
+    const chips = all.filter((el) => String(el.className).includes("variant")).map((el) => el.textContent);
+    assert.deepEqual(chips, ["LoRA heretic · al-heretic", "LoRA heretic + graft uncensored · al-both", "LoRA pi", "graft uncensored"],
+      "one chip per variant: the heretic LoRA is not shown twice");
+    all.find((el) => el.textContent === "LoRA heretic · al-heretic").click();
+    assert.equal(dom("f-lora").value, "heretic", "a variant chip picks it below");
+    run("$('snip-kind').value = 'claude'; renderConnect()");
+    assert.match(dom("snippet").textContent, /ANTHROPIC_MODEL='al-heretic'/, "a name-only client is given the alias");
+    assert.match(dom("connect-hint").textContent, /Uses the model name al-heretic/);
+    run("$('snip-kind').value = 'curl'; renderConnect()");
+    assert.match(dom("snippet").textContent, /"model":"Alpha","lora":"heretic"/, "curl still names the model and the field");
   } finally {
     resetServer();
+    run("pickedLora = null; pickedGraft = null; setupInUse = false; $('snip-kind').value = 'curl'");
   }
 });
 

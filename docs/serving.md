@@ -677,9 +677,12 @@ same server and shows:
   open for the rest of the visit, so the test message's own request does not fold it away. It holds:
   - **Models on this server**, from `GET /v1/models` (re-read every five seconds): each model's
     name, context length, input modalities and, in router mode, its state (`loaded`, `loading`,
-    `sleeping`, `unloaded`), aliases, and the LoRA adapters and grafts it was started with
-    (`--lora`, `--graft`; a single-model server does not list them). Click a name or alias to copy
-    it; click a LoRA or graft to pick that model with it below. In router mode each row
+    `sleeping`, `unloaded`), its other names (**Also called**) and its **Variants**: the LoRA
+    adapters and grafts it was started with (`--lora`, `--graft`; a single-model server does not
+    list them). An alias that stands for a variant (`alias-lora`, `alias-graft`) is shown on that
+    variant's chip rather than as a plain alias, so nothing appears twice. Click a name or alias to
+    copy it; click a variant to pick that model with it below. A snippet for a client that cannot
+    send `lora` or `graft` uses the variant's alias as the model name when there is one. In router mode each row
     also has **Load**, **Sleep**, **Wake** and **Unload** buttons that call `POST /models/load`,
     `/models/sleep` and `/models/unload`; Unload asks for a second click to confirm. These buttons
     change which model holds the GPU, so they need the API key like any other write;
