@@ -770,6 +770,12 @@ model-suspend = false
         expect(refused("[a]\nmodel=/x.ninfer\ngraft = u=/v\nalias-graft = h=u+missing\n",
                        "does not load"),
                "every part of a combined alias-graft must be loaded");
+        for (const char* selection : {"u+", "+u", "u++u"}) {
+            expect(refused(std::string("[a]\nmodel=/x.ninfer\ngraft = u=/v\nalias-graft = h=") +
+                               selection + "\n",
+                           "empty part"),
+                   std::string("an alias-graft with an empty part is refused: ") + selection);
+        }
         expect(refused("[a]\nmodel=/x.ninfer\nalias-lora = heretic\n", "ALIAS=NAME"),
                "alias-lora needs ALIAS=NAME");
         expect(refused("[*]\nalias-lora = h=x\n[a]\nmodel=/x.ninfer\n", "own section"),

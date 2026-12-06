@@ -1682,9 +1682,18 @@ function renderModels() {
     if (ctx > 0) meta.appendChild(chip(nf0.format(ctx) + ' tokens'));
     const mods = m.architecture && Array.isArray(m.architecture.input_modalities) ? m.architecture.input_modalities : [];
     for (const x of mods) meta.appendChild(chip(String(x)));
+    // An alias given alias-lora / alias-graft names what it adds, so the user can tell
+    // "qwen4-heretic" from a plain alias and copy it for a client that only takes a model name.
+    const aliasFields = m.alias_fields && typeof m.alias_fields === 'object' ? m.alias_fields : {};
     for (const a of (Array.isArray(m.aliases) ? m.aliases : [])) {
+      const adds = aliasFields[a] && typeof aliasFields[a] === 'object' ? aliasFields[a] : null;
+      const parts = adds ? [adds.lora ? 'LoRA ' + adds.lora : '', adds.graft ? 'graft ' + adds.graft : ''].filter(Boolean) : [];
       const c = document.createElement('button');
-      c.type = 'button'; c.className = 'chip'; c.textContent = String(a); c.title = 'Alias: click to copy';
+      c.type = 'button'; c.className = 'chip' + (parts.length ? ' variant' : '');
+      c.textContent = String(a) + (parts.length ? ' = ' + parts.join(' + ') : '');
+      c.title = parts.length
+        ? 'Alias: a request naming it gets the ' + parts.join(' and ') + ', for clients that only take a model name. Click to copy'
+        : 'Alias: click to copy';
       c.addEventListener('click', () => copyText(String(a), c, 'copied'));
       meta.appendChild(c);
     }

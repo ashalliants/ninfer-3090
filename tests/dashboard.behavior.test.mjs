@@ -324,6 +324,30 @@ test("test message: holding Enter sends one request, and the next send works aft
   assert.equal(dom("test-send").disabled, false, "a failed request still frees the button");
 });
 
+test("an alias that stands for a LoRA or graft says so on its chip, and still copies the bare alias", async () => {
+  await settle();
+  const list = modelList([["Alpha", "loaded"]]);
+  list.data[0].aliases = ["al", "al-heretic"];
+  list.data[0].alias_fields = { "al-heretic": { lora: "heretic", graft: "uncensored" } };
+  handlers["GET /v1/models"] = () => reply(200, list);
+  try {
+    await ctx.refreshModels();
+    await settle();
+    const all = [];
+    const walk = (el) => { all.push(el); for (const c of el.children || []) if (c && typeof c === "object") walk(c); };
+    walk(dom("models"));
+    const chip = all.find((el) => String(el.textContent).startsWith("al-heretic"));
+    assert.ok(chip, "the alias has a chip");
+    assert.equal(chip.textContent, "al-heretic = LoRA heretic + graft uncensored");
+    assert.ok(all.some((el) => el.textContent === "al"), "a plain alias is shown as it is");
+    chip.click();
+    await settle();
+    assert.equal(clipboard.at(-1), "al-heretic", "the copied text is the alias alone");
+  } finally {
+    resetServer();
+  }
+});
+
 test("LoRA and graft: read from the router's arguments, sent by the test message and the snippets", async () => {
   await settle();
   const withVariants = modelList([["Alpha", "loaded"], ["Beta", "unloaded"]]);

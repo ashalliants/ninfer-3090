@@ -314,14 +314,25 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
                                             " (add lora = " + *fields.lora + "=PATH)");
             }
             if (fields.graft) {
-                // A graft selection may join a prompt graft and a vector with '+'.
-                std::stringstream parts(*fields.graft);
-                for (std::string part; std::getline(parts, part, '+');) {
+                // A graft selection may join a prompt graft and a vector with '+'. Every part
+                // counts, empty ones included ("u+", "+u", "u++v"): a request would refuse them.
+                const std::string& selection = *fields.graft;
+                for (std::size_t begin = 0;;) {
+                    const std::size_t plus = selection.find('+', begin);
+                    const std::string part =
+                        selection.substr(begin, plus == std::string::npos ? plus : plus - begin);
+                    if (part.empty()) {
+                        throw std::invalid_argument("preset [" + model.id + "]: alias-graft " +
+                                                    alias + "=" + selection +
+                                                    " has an empty part around '+'");
+                    }
                     if (grafts.count(part) == 0) {
                         throw std::invalid_argument(
                             "preset [" + model.id + "]: alias-graft " + alias + "=" + *fields.graft +
                             " names a graft the model does not load (add graft = " + part + "=PATH)");
                     }
+                    if (plus == std::string::npos) { break; }
+                    begin = plus + 1;
                 }
             }
         }
