@@ -4,6 +4,8 @@
 // Modified for NInfer-3090: one column's MoE routing (moe_route's device code), moved out of
 // moe_layer.cu unchanged so hc_fused_read's routing kernel runs the same code. Private to the Ops.
 
+#include "ops/common/warp.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -119,12 +121,12 @@ __device__ __forceinline__ void route_column_redux(const float* __restrict__ col
     }
 #pragma unroll 1
     for (int k = 0; k < top_k; ++k) {
-        const unsigned top = __reduce_max_sync(0xFFFFFFFFU, best_key);
+        const unsigned top = masked_reduce_max(0xFFFFFFFFU, best_key);
         float value        = negative_infinity();
         int id             = 0x7FFFFFFF;
         if (top != 0U) { // else no candidate: the shuffle form's (-inf, 0x7FFFFFFF)
             const int mine = best_key == top ? lane + 32 * best_index : 0x7FFFFFFF;
-            id             = static_cast<int>(__reduce_min_sync(0xFFFFFFFFU, static_cast<unsigned>(mine)));
+            id             = static_cast<int>(masked_reduce_min(0xFFFFFFFFU, static_cast<unsigned>(mine)));
             value          = __shfl_sync(0xFFFFFFFFU, best_value, id & 31);
             if (lane == (id & 31)) { // the winner: its pick becomes -inf, then its best again
 #pragma unroll
