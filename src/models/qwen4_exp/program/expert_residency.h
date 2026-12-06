@@ -166,8 +166,10 @@ public:
     // that follow, and decode promotes the experts it routes into the free frames instead (the
     // Program turns it off on a slow link).
     void set_refill_on_return(bool refill) noexcept { refill_on_return_ = refill; }
-    // Fills every free frame with the highest-score experts that are not resident, on the copy
-    // stream behind `compute` (give_back's refill without a lease). Returns the number of loads.
+    // Fills every free frame with experts that are not resident, on the copy stream behind
+    // `compute`: those with uses highest score first (give_back's refill without a lease), then the
+    // never-used ones in key order, so a card that holds every expert holds them all after it.
+    // Returns the number of loads.
     std::uint32_t fill_free(cudaStream_t compute);
     [[nodiscard]] std::uint32_t lent_frames() const noexcept;
 
@@ -205,8 +207,9 @@ private:
     // Issues commands_' promotion copies on the copy stream, after the table update on `compute`.
     void issue_loads(cudaStream_t compute);
     // Loads non-resident experts into the free frames: those of `first`, then the others with
-    // uses, each group highest LFRU score first. Returns the number loaded.
-    std::uint32_t refill(cudaStream_t compute, std::span<const std::uint32_t> first);
+    // uses, each group highest LFRU score first, then (`unused_too`) the rest in key order.
+    // Returns the number loaded.
+    std::uint32_t refill(cudaStream_t compute, std::span<const std::uint32_t> first, bool unused_too = false);
     void issue_loads(cudaStream_t compute, const std::vector<expert_cache::CacheController::Command>& commands);
     // Partial RAM residency: applies a round's evictions (a RAM copy leaves at once, a VRAM-only
     // expert starts its write-back), publishes landed write-backs (their frames return to the

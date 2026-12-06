@@ -496,7 +496,7 @@ std::uint32_t ExpertResidency::give_back(FrameLease& lease, cudaStream_t compute
 
 std::uint32_t ExpertResidency::fill_free(cudaStream_t compute) {
     commands_.clear();
-    return refill(compute, {});
+    return refill(compute, {}, /*unused_too=*/true);
 }
 
 std::uint32_t ExpertResidency::settle_return(cudaStream_t compute, std::size_t displaced_from, bool refill) {
@@ -520,7 +520,7 @@ std::uint32_t ExpertResidency::settle_return(cudaStream_t compute, std::size_t d
     return loaded;
 }
 
-std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std::uint32_t> first) {
+std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std::uint32_t> first, bool unused_too) {
     // `first` that is not resident, then the best other experts that are not resident, each by LFRU
     // score, best first (ties to the lower key), into the free frames: without it free frames would
     // fill only at the decode promotion rate. The best land first.
@@ -548,7 +548,20 @@ std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std:
         }
         take = std::min(room, ranked.size());
         order(ranked, take);
-        for (std::size_t i = 0; i < take; ++i) { keys.push_back(ranked[i].second); }
+        for (std::size_t i = 0; i < take; ++i) {
+            keys.push_back(ranked[i].second);
+            chosen[ranked[i].second] = 1;
+        }
+        room -= take;
+        // Then, if asked, the experts no use has scored yet, in key order. On a fresh start (no
+        // saved state) nothing has a use, so without this the frames stayed empty and the first
+        // prompts streamed every expert over the link even when the card holds them all.
+        for (std::uint32_t key = 0; unused_too && room != 0 && key < policy.num_keys(); ++key) {
+            if (!chosen[key] && !policy.resident(key)) {
+                keys.push_back(key);
+                --room;
+            }
+        }
     }
     const std::uint32_t loaded = keys.empty() ? 0 : controller_->seed(keys, {}, commands_);
     issue_loads(compute); // with any load commands_ already held (a give-back's queued experts)
