@@ -29,11 +29,11 @@ are their own, from other machines; sources and conditions:
 [![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against the best published figures, per workload](docs/assets/rtx3090-qwen38-27b.svg)](docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26)
 
 **Also first class on a 32 GB Tesla V100**, where it is faster than the next-best engine we could run
-or find on the same card for every model with a comparison: 1.34x llama.cpp's decode on Qwen3.6-35B-A3B,
+or find on the same card for every model it serves: 1.34x llama.cpp's decode on Qwen3.6-35B-A3B,
 1.21x Lapilli's on Qwen3.8-27B (1.38x prefill), 1.02x Lapilli's on Flash-Next, and 1.83x the
-fastest reported Inkling-2-Mini decode (Strata's). Qwen4-35B-A3B has no other engine's V100 figure
-yet; [its chart](docs/assets/v100-qwen4-35b-a3b.svg) shows 163 tok/s on code with DFlash2 + MTP, up
-from 98 on its first serving build. Per-model charts, the losses and every source:
+fastest reported Inkling-2-Mini decode (Strata's). On Qwen4-35B-A3B it decodes 1.19x the fastest
+reported single-card figure (llama.cpp's 103.8 tok/s), with 163 tok/s on code; two V100s running
+another engine are still faster ([its chart](docs/assets/v100-qwen4-35b-a3b.svg)). Per-model charts, the losses and every source:
 [Tesla V100 comparison](docs/tesla-v100.md#comparison-charts).
 
 [![Tesla V100 32 GB: ashalliants/ninfer-3090's speed-up over the next-best engine on the same card, per model, for decode and prefill](docs/assets/v100-headline.svg)](docs/tesla-v100.md#comparison-charts)

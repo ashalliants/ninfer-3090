@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 732" width="960" height="732" role="img" aria-label="Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Inkling-2-Mini vs Strata&#x27;s reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 858" width="960" height="858" role="img" aria-label="Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Qwen4-35B-A3B vs llama.cpp&#x27;s reported figure: 1.19x decode, prefill not compared. Inkling-2-Mini vs Strata&#x27;s reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).">
   <title>One Tesla V100 32 GB: faster than the next-best engine</title>
-  <desc>Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Inkling-2-Mini vs Strata&#x27;s reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).</desc>
+  <desc>Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Qwen4-35B-A3B vs llama.cpp&#x27;s reported figure: 1.19x decode, prefill not compared. Inkling-2-Mini vs Strata&#x27;s reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).</desc>
 
   <style>
     .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
@@ -20,7 +20,7 @@
     }
   </style>
   <defs><pattern id="hatch-v100-headline" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="hatchbg"/><line x1="0" y1="0" x2="0" y2="6" class="hatchln" stroke-width="2"/></pattern></defs>
-  <rect x="1" y="1" width="958" height="730" rx="14" class="surface" stroke-width="1"/>
+  <rect x="1" y="1" width="958" height="856" rx="14" class="surface" stroke-width="1"/>
   <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">One Tesla V100 32 GB: faster than the next-best engine</text>
   <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">Speed of ashalliants/ninfer-3090 divided by the fastest other engine we could run or find for each model on the</text>
   <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">same card. Above 1.0x means ours is faster. Decode is the geometric mean over the prompts in each model&#x27;s chart.</text>
@@ -69,27 +69,42 @@
   <text x="629.0" y="408.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">was not measured on this box</text>
   <text x="32.0" y="475.0" class="t3" font-size="11.5" font-weight="600" text-anchor="start">Third-party reported figures (hatched): different boxes and conditions</text>
   <line x1="32" y1="483.0" x2="928" y2="483.0" class="grid" stroke-width="1"/>
-  <text x="32.0" y="510.0" class="t1" font-size="15" font-weight="700" text-anchor="start">Inkling-2-Mini</text>
-  <text x="32.0" y="529.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">vs Strata, reported on its model card</text>
-  <text x="32.0" y="544.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">(the fastest other figure found)</text>
-  <path class="rep" d="M302.0,499.0 h205.5 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-205.5 z"><title>Inkling-2-Mini, Decode: 1.83x</title></path>
+  <text x="32.0" y="510.0" class="t1" font-size="15" font-weight="700" text-anchor="start">Qwen4-35B-A3B</text>
+  <text x="32.0" y="529.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">vs llama.cpp, reported on llamaperf</text>
+  <text x="32.0" y="544.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">(the fastest single 32 GB V100 figure</text>
+  <text x="32.0" y="559.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">found)</text>
+  <path class="rep" d="M302.0,499.0 h132.6 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-132.6 z"><title>Qwen4-35B-A3B, Decode: 1.19x</title></path>
   <line x1="416.5" y1="494.0" x2="416.5" y2="522.0" class="ref" stroke-width="1.5"/>
-  <text x="518.5" y="514.0" class="t1" font-size="17" font-weight="700" text-anchor="start">1.83x</text>
-  <text x="302.0" y="535.0" class="t3" font-size="11" font-weight="400" text-anchor="start">ours: the DFlash2 drafter (112.5 with DSpark),</text>
-  <text x="302.0" y="549.0" class="t3" font-size="11" font-weight="400" text-anchor="start">12-chat average at 262,144 context, full</text>
-  <text x="302.0" y="563.0" class="t3" font-size="11" font-weight="400" text-anchor="start">Q8_K_XL (23.9 GB). Strata runs smaller packs</text>
-  <text x="302.0" y="577.0" class="t3" font-size="11" font-weight="400" text-anchor="start">(SQ-20 19.4 GB / SQ-10 10.5 GB); its decode</text>
-  <text x="302.0" y="591.0" class="t3" font-size="11" font-weight="400" text-anchor="start">figure doesn&#x27;t say which</text>
-  <path class="rep" d="M629.0,499.0 h132.5 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-132.5 z"><title>Inkling-2-Mini, Prefill: 1.19x</title></path>
-  <line x1="743.5" y1="494.0" x2="743.5" y2="522.0" class="ref" stroke-width="1.5"/>
-  <text x="772.5" y="514.0" class="t1" font-size="17" font-weight="700" text-anchor="start">1.19x</text>
-  <text x="629.0" y="535.0" class="t3" font-size="11" font-weight="400" text-anchor="start">ours: 8K prompt with --prefill-chunk 8192. At</text>
-  <text x="629.0" y="549.0" class="t3" font-size="11" font-weight="400" text-anchor="start">the default chunk 2048 (2,170) it is 0.95x:</text>
-  <text x="629.0" y="563.0" class="t3" font-size="11" font-weight="400" text-anchor="start">Strata&#x27;s reported prefill is higher</text>
-  <line x1="32" y1="619.0" x2="928" y2="619.0" class="grid" stroke-width="1"/>
-  <text x="32.0" y="637.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Per-model charts, prompts, quants and the pinned sources for every competitor figure: docs/tesla-v100.md, &quot;Methodology and sources&quot;.</text>
-  <text x="32.0" y="652.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Competitor versions: llama.cpp 36d818e16 with ggml-org Q4_K_M and its MTP / DFlash Q8_0 sidecars; Lapilli f9b7dd09.</text>
-  <text x="32.0" y="673.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One Tesla V100-PCIE-32GB on a PCIe Gen3 x4 eGPU link, 59 GiB host RAM · 200 W limit · 2026-11-25 · ours: 35B-A3B #614/#618/#621, 27B</text>
-  <text x="32.0" y="688.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">d309f3d8, Flash-Next fdcac347 (#611), Inkling-2-Mini 2026-11-28 (DFlash2) and #596 · competitors measured on this box unless marked</text>
-  <text x="32.0" y="703.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">“reported”</text>
+  <text x="445.6" y="514.0" class="t1" font-size="17" font-weight="700" text-anchor="start">1.19x</text>
+  <text x="302.0" y="535.0" class="t3" font-size="11" font-weight="400" text-anchor="start">ours: DFlash2 + MTP on Q8_0 (the heavier</text>
+  <text x="302.0" y="549.0" class="t3" font-size="11" font-weight="400" text-anchor="start">quant), five prompts at temperature 0.6,</text>
+  <text x="302.0" y="563.0" class="t3" font-size="11" font-weight="400" text-anchor="start">against one reported llama.cpp figure:</text>
+  <text x="302.0" y="577.0" class="t3" font-size="11" font-weight="400" text-anchor="start">UD-Q4_K_XL at 128K context, prompt not stated.</text>
+  <text x="302.0" y="591.0" class="t3" font-size="11" font-weight="400" text-anchor="start">Behind on Chinese (95.8). (range 0.92-1.57x)</text>
+  <text x="629.0" y="512.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Not compared: no single 32 GB V100 prefill</text>
+  <text x="629.0" y="527.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">figure was reported for this model</text>
+  <line x1="32" y1="609.0" x2="928" y2="609.0" class="grid" stroke-width="1"/>
+  <text x="32.0" y="636.0" class="t1" font-size="15" font-weight="700" text-anchor="start">Inkling-2-Mini</text>
+  <text x="32.0" y="655.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">vs Strata, reported on its model card</text>
+  <text x="32.0" y="670.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">(the fastest other figure found)</text>
+  <path class="rep" d="M302.0,625.0 h205.5 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-205.5 z"><title>Inkling-2-Mini, Decode: 1.83x</title></path>
+  <line x1="416.5" y1="620.0" x2="416.5" y2="648.0" class="ref" stroke-width="1.5"/>
+  <text x="518.5" y="640.0" class="t1" font-size="17" font-weight="700" text-anchor="start">1.83x</text>
+  <text x="302.0" y="661.0" class="t3" font-size="11" font-weight="400" text-anchor="start">ours: the DFlash2 drafter (112.5 with DSpark),</text>
+  <text x="302.0" y="675.0" class="t3" font-size="11" font-weight="400" text-anchor="start">12-chat average at 262,144 context, full</text>
+  <text x="302.0" y="689.0" class="t3" font-size="11" font-weight="400" text-anchor="start">Q8_K_XL (23.9 GB). Strata runs smaller packs</text>
+  <text x="302.0" y="703.0" class="t3" font-size="11" font-weight="400" text-anchor="start">(SQ-20 19.4 GB / SQ-10 10.5 GB); its decode</text>
+  <text x="302.0" y="717.0" class="t3" font-size="11" font-weight="400" text-anchor="start">figure doesn&#x27;t say which</text>
+  <path class="rep" d="M629.0,625.0 h132.5 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-132.5 z"><title>Inkling-2-Mini, Prefill: 1.19x</title></path>
+  <line x1="743.5" y1="620.0" x2="743.5" y2="648.0" class="ref" stroke-width="1.5"/>
+  <text x="772.5" y="640.0" class="t1" font-size="17" font-weight="700" text-anchor="start">1.19x</text>
+  <text x="629.0" y="661.0" class="t3" font-size="11" font-weight="400" text-anchor="start">ours: 8K prompt with --prefill-chunk 8192. At</text>
+  <text x="629.0" y="675.0" class="t3" font-size="11" font-weight="400" text-anchor="start">the default chunk 2048 (2,170) it is 0.95x:</text>
+  <text x="629.0" y="689.0" class="t3" font-size="11" font-weight="400" text-anchor="start">Strata&#x27;s reported prefill is higher</text>
+  <line x1="32" y1="745.0" x2="928" y2="745.0" class="grid" stroke-width="1"/>
+  <text x="32.0" y="763.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Per-model charts, prompts, quants and the pinned sources for every competitor figure: docs/tesla-v100.md, &quot;Methodology and sources&quot;.</text>
+  <text x="32.0" y="778.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Competitor versions: llama.cpp 36d818e16 with ggml-org Q4_K_M and its MTP / DFlash Q8_0 sidecars; Lapilli f9b7dd09.</text>
+  <text x="32.0" y="799.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One Tesla V100-PCIE-32GB on a PCIe Gen3 x4 eGPU link, 59 GiB host RAM · 200 W limit · 2026-11-25 · ours: 35B-A3B #614/#618/#621, 27B</text>
+  <text x="32.0" y="814.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">d309f3d8, Flash-Next fdcac347 (#611), Inkling-2-Mini 2026-11-28 (DFlash2) and #596, Qwen4-35B-A3B #726 (2026-12-05) · competitors</text>
+  <text x="32.0" y="829.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">measured on this box unless marked “reported”</text>
 </svg>
