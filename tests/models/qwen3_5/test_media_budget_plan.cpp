@@ -177,6 +177,19 @@ void test_no_droppable_items_only_shrink() {
             "unshrinkable, undroppable items changed");
 }
 
+// A video after the last image: the shrink event must not take the newest image's detail while older
+// ones can give it (review on #756: budget 100, {120, 10, 10, 80} with the 80 a video).
+void test_video_after_the_newest_image_keeps_it_sharp() {
+    const std::vector<std::uint64_t> full{120, 10, 10, 80};
+    const std::vector<std::uint64_t> floor{1, 1, 1, 80};
+    const auto plan = plan_vision_shrinks(full, floor, 100);
+    require(!plan.shrunk[2], "the newest image was shrunk although a video came after it");
+    require(plan.total <= 100, "the request does not fit");
+    const auto before = plan_vision_shrinks(std::vector<std::uint64_t>{120, 10, 10},
+                                            std::vector<std::uint64_t>{1, 1, 1}, 100);
+    require(!before.shrunk[2], "the newest image was shrunk with room to spare");
+}
+
 } // namespace
 
 int main() {
@@ -187,6 +200,7 @@ int main() {
         test_newest_shrinks_only_when_nothing_else_is_left();
         test_drops_keep_earlier_decisions();
         test_no_droppable_items_only_shrink();
+        test_video_after_the_newest_image_keeps_it_sharp();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

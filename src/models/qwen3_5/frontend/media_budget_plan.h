@@ -75,18 +75,26 @@ inline VisionShrinkPlan plan_vision_shrinks(std::span<const std::uint64_t> full,
         plan.shrunk[i]  = false;
     };
     // Items before `oldest` are shrunk or cannot shrink, items before `oldest_kept` are dropped or
-    // cannot be: both passes only move forward.
-    std::size_t oldest = 0, oldest_kept = 0;
+    // cannot be: both passes only move forward. `sharp` is the newest item that can shrink (the newest
+    // image): the passes stop before it, so a video after the last image does not cost that image
+    // its detail. The items between it and the newest cannot shrink, so the passes lose nothing.
+    std::size_t oldest = 0, oldest_kept = 0, sharp = 0;
     for (std::size_t newest = 0; newest < full.size(); ++newest) {
+        if (floor[newest] < full[newest] || newest == 0) { sharp = newest; }
         plan.total += plan.tokens[newest];
         if (plan.total <= budget) { continue; }
-        // A shrink event: oldest first down to the low water, the newest item kept sharp.
-        for (; oldest < newest && plan.total > low_water; ++oldest) { shrink(oldest); }
+        // A shrink event: oldest first down to the low water, the newest image kept sharp.
+        for (; oldest < sharp && plan.total > low_water; ++oldest) { shrink(oldest); }
         if (plan.total <= budget) { continue; }
         // Still over with every older item shrunk: a drop event, oldest first down to the low water.
-        for (; oldest_kept < newest && plan.total > low_water; ++oldest_kept) { drop(oldest_kept); }
-        if (plan.total > budget) { shrink(newest); }
-        if (plan.total > budget) { drop(newest); }
+        for (; oldest_kept < sharp && plan.total > low_water; ++oldest_kept) { drop(oldest_kept); }
+        // Nothing older is left: the newest image and item themselves.
+        for (const std::size_t i : {sharp, newest}) {
+            if (plan.total > budget) { shrink(i); }
+        }
+        for (const std::size_t i : {sharp, newest}) {
+            if (plan.total > budget) { drop(i); }
+        }
     }
     return plan;
 }

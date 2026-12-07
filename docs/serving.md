@@ -2054,7 +2054,11 @@ next oldest full-size images down to 60% again, about once per 40% of the budget
 the turns since the last one. Replacing images with notes follows the same rule: once every older
 image is at the ceiling, an over-budget turn replaces the oldest ones down to 60% in one go, rather
 than one more on each later turn (in a 2,000-screenshot replay, 7 turns lost the prefix further back
-than 50 images). `count_tokens` does not know the context, so for such a
+than 50 images). Two other things move the decisions: the budget itself, which is the 32,768-token
+cap until the prompt's text nears the context limit and then shrinks with each turn (so close to a
+full context a text-only turn can shrink or drop an earlier image as well), and a change to an earlier
+message or image, which breaks the prefix there in any case. The newest image stays sharp unless
+nothing older can give way, even when a video follows it. `count_tokens` does not know the context, so for such a
 request it is an upper bound on the prepared prompt. Videos are never shrunk this way, and are only
 measured for the plan once the images alone are over budget. Image sizes are remembered by content
 digest, so a repeated screenshot is not probed again on later turns.
