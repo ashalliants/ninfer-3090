@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -120,6 +122,61 @@ void test_newest_shrinks_only_when_nothing_else_is_left() {
     require(!video.shrunk[0] && video.total == 40'000, "an unshrinkable item changed");
 }
 
+// Past the point where shrinking is enough (about 600 screenshots at 54 tokens), images become
+// text notes. On master the drop step took the oldest images down to exactly the budget, so every
+// later image turn replaced one more earlier image with a note and broke the prefix again. Drops
+// now follow the same replay: an append changes an earlier item only on an event.
+void test_drops_keep_earlier_decisions() {
+    constexpr std::uint64_t kNote = 12;
+    std::vector<std::uint64_t> full;
+    std::vector<std::uint64_t> floor;
+    std::vector<char> images;
+    VisionShrinkPlan previous;
+    std::size_t far_events = 0, dropped_at_end = 0;
+    const auto plan_with_drops = [&] {
+        std::vector<bool> flags(images.begin(), images.end());
+        const auto array = std::make_unique<bool[]>(flags.size());
+        for (std::size_t i = 0; i < flags.size(); ++i) { array[i] = flags[i]; }
+        return plan_vision_shrinks(full, floor, kBudget,
+                                   std::span<const bool>(array.get(), flags.size()), kNote);
+    };
+    for (std::size_t n = 1; n <= 2'000; ++n) {
+        full.push_back(kShot);
+        floor.push_back(kShrunk);
+        images.push_back(1);
+        const auto plan = plan_with_drops();
+        require(plan.total <= kBudget, "a request that can fit by dropping is over budget");
+        require(!plan.dropped.back() && !plan.shrunk.back(), "the newest image was not kept sharp");
+        if (n > 1) {
+            const int changed = first_change(previous, plan);
+            if (changed >= 0) {
+                // A change within the last few turns re-prefills only those turns.
+                if (n - 1 - static_cast<std::size_t>(changed) > 50) { ++far_events; }
+                require(previous.total + kShot > kBudget,
+                        "an append that fits the budget changed an earlier image (turn " +
+                            std::to_string(n) + ", image " + std::to_string(changed) + ")");
+            }
+            for (std::size_t i = 0; i + 1 < n; ++i) {
+                require(!previous.dropped[i] || plan.dropped[i], "a dropped image came back");
+            }
+        }
+        previous = plan;
+    }
+    for (const bool d : previous.dropped) { dropped_at_end += d ? 1 : 0; }
+    require(dropped_at_end > 0, "2,000 screenshots never reached the drop step");
+    // Shrink events reach back about 10 images (the images since the last event), so they cost a
+    // few turns of prefill. Only drop events reach far back: 7 in 2,000 turns (master reached back
+    // to the oldest sharp, then the oldest kept, image on every turn past the budget).
+    require(far_events <= 10, "too many events reaching far back: " + std::to_string(far_events));
+}
+
+// A request with no droppable items keeps the old behaviour: shrinks only, overflow reported.
+void test_no_droppable_items_only_shrink() {
+    const auto plan = plan_for({40'000, 40'000}, {40'000, 40'000});
+    require(!plan.dropped[0] && !plan.dropped[1] && plan.total == 80'000,
+            "unshrinkable, undroppable items changed");
+}
+
 } // namespace
 
 int main() {
@@ -128,6 +185,8 @@ int main() {
         test_append_keeps_earlier_decisions();
         test_decisions_depend_only_on_the_prefix();
         test_newest_shrinks_only_when_nothing_else_is_left();
+        test_drops_keep_earlier_decisions();
+        test_no_droppable_items_only_shrink();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

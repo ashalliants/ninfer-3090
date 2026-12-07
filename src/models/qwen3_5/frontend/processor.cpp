@@ -23,6 +23,8 @@
 #include <string_view>
 #include <utility>
 #include <unordered_map>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -569,30 +571,27 @@ MediaPlan plan_media_budget(std::span<ChatPart* const> parts, const ProcessorOpt
         total += current[i];
     }
 
-    const VisionShrinkPlan shrinks = plan_vision_shrinks(current, floor, budget_tokens);
-    current                        = shrinks.tokens;
-    total                          = shrinks.total;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (!shrinks.shrunk[i]) { continue; }
-        plan.image_max_pixels[i] = options.degraded_image_max_pixels;
-        ++plan.degraded;
-    }
     // A note costs tokens too, measured with the real tokenizer; an image already that small is
     // not worth replacing. If the text and the notes alone exceed the context, the final context
     // check reports context_length_exceeded, which is the right answer for that request.
     const std::uint64_t note_tokens =
-        total > budget_tokens ? tokenizer.encode(kOmittedImageNote).size() + kOmittedNoteSlackTokens
-                              : 0;
-    for (std::size_t i = 0; i < parts.size() && total > budget_tokens; ++i) {
-        if (parts[i]->kind != ChatPartKind::Image || current[i] <= note_tokens) { continue; }
-        total -= current[i] - note_tokens;
-        current[i]      = note_tokens;
-        plan.dropped[i] = true;
-        if (plan.image_max_pixels[i] != 0) {
-            plan.image_max_pixels[i] = 0;
-            --plan.degraded;
+        tokenizer.encode(kOmittedImageNote).size() + kOmittedNoteSlackTokens;
+    // Images may become notes; videos may not (std::vector<bool> has no span, hence the array).
+    const auto droppable = std::make_unique<bool[]>(parts.size());
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        droppable[i] = parts[i]->kind == ChatPartKind::Image;
+    }
+    const VisionShrinkPlan shrinks =
+        plan_vision_shrinks(current, floor, budget_tokens,
+                            std::span<const bool>(droppable.get(), parts.size()), note_tokens);
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (shrinks.dropped[i]) {
+            plan.dropped[i] = true;
+            ++plan.omitted;
+        } else if (shrinks.shrunk[i]) {
+            plan.image_max_pixels[i] = options.degraded_image_max_pixels;
+            ++plan.degraded;
         }
-        ++plan.omitted;
     }
     return plan;
 }

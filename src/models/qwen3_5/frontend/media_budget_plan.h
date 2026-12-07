@@ -35,36 +35,58 @@ inline constexpr std::uint64_t kVisionLowWaterDenominator = 5;
 
 struct VisionShrinkPlan {
     std::vector<bool> shrunk;          // parallel to the items
+    std::vector<bool> dropped;         // replaced by a text note of `note_tokens` tokens
     std::vector<std::uint64_t> tokens; // each item's tokens after the plan
-    std::uint64_t total = 0;           // their sum; may still exceed the budget (then items drop)
+    std::uint64_t total = 0;           // their sum; may still exceed the budget (unshrinkable items)
 };
 
 // `full` is each item's vision tokens at its normal size, `floor` its tokens shrunk (equal to
-// `full` for an item that cannot shrink: a video, or an image already that small).
+// `full` for an item that cannot shrink: a video, or an image already that small). `droppable`
+// marks the items that may be replaced by a text note costing `note_tokens` when even shrunk
+// items do not fit (images; empty means none may be). Dropping follows the same replay as
+// shrinking: once every older item is shrunk, a drop event replaces the oldest images with notes
+// down to the low water, so appending an image does not drop one more earlier image every turn.
 inline VisionShrinkPlan plan_vision_shrinks(std::span<const std::uint64_t> full,
                                             std::span<const std::uint64_t> floor,
-                                            std::uint64_t budget) {
-    if (full.size() != floor.size()) {
-        throw std::invalid_argument("vision shrink plan: sizes and floors differ in length");
+                                            std::uint64_t budget,
+                                            std::span<const bool> droppable = {},
+                                            std::uint64_t note_tokens       = 0) {
+    if (full.size() != floor.size() || (!droppable.empty() && droppable.size() != full.size())) {
+        throw std::invalid_argument("vision shrink plan: sizes, floors and droppable differ in length");
     }
     VisionShrinkPlan plan;
     plan.shrunk.assign(full.size(), false);
+    plan.dropped.assign(full.size(), false);
     plan.tokens.assign(full.begin(), full.end());
     const std::uint64_t low_water = budget / kVisionLowWaterDenominator * kVisionLowWaterNumerator;
     const auto shrink             = [&](std::size_t i) {
-        if (plan.shrunk[i] || floor[i] >= plan.tokens[i]) { return; }
+        if (plan.shrunk[i] || plan.dropped[i] || floor[i] >= plan.tokens[i]) { return; }
         plan.total -= plan.tokens[i] - floor[i];
         plan.tokens[i] = floor[i];
         plan.shrunk[i] = true;
     };
-    // Items before `oldest` are shrunk or cannot shrink: the low-water pass only moves forward.
-    std::size_t oldest = 0;
+    const auto drop = [&](std::size_t i) {
+        if (droppable.empty() || !droppable[i] || plan.dropped[i] || plan.tokens[i] <= note_tokens) {
+            return;
+        }
+        plan.total -= plan.tokens[i] - note_tokens;
+        plan.tokens[i]  = note_tokens;
+        plan.dropped[i] = true;
+        plan.shrunk[i]  = false;
+    };
+    // Items before `oldest` are shrunk or cannot shrink, items before `oldest_kept` are dropped or
+    // cannot be: both passes only move forward.
+    std::size_t oldest = 0, oldest_kept = 0;
     for (std::size_t newest = 0; newest < full.size(); ++newest) {
         plan.total += plan.tokens[newest];
         if (plan.total <= budget) { continue; }
         // A shrink event: oldest first down to the low water, the newest item kept sharp.
         for (; oldest < newest && plan.total > low_water; ++oldest) { shrink(oldest); }
+        if (plan.total <= budget) { continue; }
+        // Still over with every older item shrunk: a drop event, oldest first down to the low water.
+        for (; oldest_kept < newest && plan.total > low_water; ++oldest_kept) { drop(oldest_kept); }
         if (plan.total > budget) { shrink(newest); }
+        if (plan.total > budget) { drop(newest); }
     }
     return plan;
 }

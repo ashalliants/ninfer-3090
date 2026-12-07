@@ -2050,7 +2050,11 @@ decisions replay the images in order, as if each had arrived in its own turn, so
 appends one image keeps every earlier decision and the prompt prefix stays reusable. The prefix is
 lost only on a turn whose new image takes the images back over the budget: that turn shrinks the
 next oldest full-size images down to 60% again, about once per 40% of the budget of new images
-(roughly every ten full-size screenshots), not on every image turn. `count_tokens` does not know the context, so for such a
+(roughly every ten full-size screenshots), not on every image turn, and such a turn re-prefills only
+the turns since the last one. Replacing images with notes follows the same rule: once every older
+image is at the ceiling, an over-budget turn replaces the oldest ones down to 60% in one go, rather
+than one more on each later turn (in a 2,000-screenshot replay, 7 turns lost the prefix further back
+than 50 images). `count_tokens` does not know the context, so for such a
 request it is an upper bound on the prepared prompt. Videos are never shrunk this way, and are only
 measured for the plan once the images alone are over budget. Image sizes are remembered by content
 digest, so a repeated screenshot is not probed again on later turns.
