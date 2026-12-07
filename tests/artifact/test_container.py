@@ -85,6 +85,10 @@ def test_single_file_known_header_payload_and_refs(tmp_path):
         assert reader.read_range(reader.payload_bytes, 0) == b""
         with pytest.raises(ArtifactError, match="exceeds payload"):
             reader.read_range(reader.payload_bytes, 1)
+        # segments() validates its arguments like iter_range: no zero or negative chunk, no negative range.
+        for offset, length, chunk in ((0, 8, 0), (0, 8, -4), (-1, 8, None), (0, -1, None)):
+            with pytest.raises(ArtifactError, match="expected integer"):
+                list(reader.segments(offset, length, chunk_bytes=chunk))
 
 
 def test_shards_use_recorded_names_and_open_only_when_needed(tmp_path):

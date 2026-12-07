@@ -191,9 +191,9 @@ case "${1:-}" in
     artifact='qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer'
     owner='WarlaxZ'
     repo='Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090'
-    revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
+    revision='32968213d0d64711b23333074e4a13ed751fc937'
     expected_size=25322546944
-    expected_sha256='59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9'
+    expected_sha256='a7ad858b55596addfc21f12e8d565c92be6500a73c68331a9588f1636f2ab219'
     ngram_name='qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram'
     ngram_revision='0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b'
     ngram_size=11703123968
@@ -212,9 +212,9 @@ case "${1:-}" in
     artifact='qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer'
     owner='WarlaxZ'
     repo='Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090'
-    revision='c4a9e5e06fd93c8802c24879b4460f4a8704fa71'
+    revision='e5aed9bde549e1bcf980d2ac4f7ca9fefc703494'
     expected_size=20906075904
-    expected_sha256='3e6590c2ee8340f291d251e0f3a35300076c85cbac11d30bb9fe2ac7c545cb32'
+    expected_sha256='a9fa65b62cffeaf3f5e69f2436adb21767e49ca0530e4cbcb95d9c482e0d237e'
     ngram_name='qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer.ngram'
     ngram_revision='c4a9e5e06fd93c8802c24879b4460f4a8704fa71'
     ngram_size=11703123968
@@ -235,11 +235,11 @@ case "${1:-}" in
     artifact='qwen4_35b_a3b_q8_0_vision.ninfer'
     owner='WarlaxZ'
     repo='Qwen4-35B-A3B-NInfer-V100'
-    revision='f741ec51ec0d7c872243e5daee677dedbb08ab59'
+    revision='ba1040f43473854ca29ca16da799b73b05ca73fe'
     expected_size=32000000000
     expected_sha256='dbbadbb297eaca01ef66692ce2518e6fed0fa9e3ad4176a6fc1cf8d46e328df9'
     part_sizes=(7476022016)
-    part_sha256s=('770e38072f505452c8a4f5f66933ef9060e5be3bbf85be0c31edc9bce8b0ba86')
+    part_sha256s=('e21a1e768b56452b95f377ee7cc16d51e1049e6a5000aaa53a8530efb68fc5b6')
     ngram_name='qwen4_35b_a3b_q8_0.ngram'
     ngram_revision="$revision"
     ngram_size=21845827584

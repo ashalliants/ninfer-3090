@@ -457,6 +457,26 @@ python -m tools.convert.add_mmproj out/qwen4_35b_a3b_q8_0.ninfer mmproj-BF16.ggu
   out/qwen4_35b_a3b_q8_0_vision.ninfer
 ```
 
+When only the MTP drafter changes upstream (Qwen re-published Qwen4-35B-A3B's MTP weights on 2026-12-07, and
+Unsloth's GGUFs changed only in their NextN block, `blk.40.*`), `tools.convert.graft_mtp` rewrites just the
+drafter's objects of an artifact you already have, in place: 0.6-0.9 GB instead of streaming the whole GGUF again
+and writing a second 25-40 GB copy. The drafter is converted by the same recipe code, so the bytes are the ones a
+fresh conversion writes; the directory, every other byte, the artifact id and the n-gram volume stay as they were.
+It refuses when anything other than the drafter's values would change (objects, shapes, formats, bindings, the text
+config), and saves the old bytes to `--backup` first (`--restore BACKUP` puts them back). Stop any server that has
+the artifact open first; the tool refuses while one does.
+
+```bash
+R=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve
+python -m tools.convert.graft_mtp out/qwen4_35b_a3b_q8_0_vision.ninfer \
+  --model $R/main/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --base-model $R/85a51187d937d87d799be9a10fa30732ee31432c/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --backup mtp-backup/
+```
+
+`--base-model` (optional) first checks that the artifact's drafter is exactly that source's conversion. An
+expert requant made by `tools.convert.requant_experts` keeps its base's drafter, so it takes the same command.
+
 The same recipe takes the other Qwen4 models of this architecture: a dense one (the 27B, whose GGUF
 has `feed_forward_length` and `ffn_{gate,up,down}` tensors instead of experts) and models with no PLE
 layer (no `ple.*` metadata; the converter then writes no n-gram volume and refuses `--ngram-*`).

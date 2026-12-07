@@ -590,14 +590,14 @@ expect_options 'Qwen4-35B-A3B default' "$recorded" --host 127.0.0.1 --port 8080 
   --kv-dtype int8 --prefill-chunk 1024 --max-pending-requests 16 --pending-timeout-ms 600000 \
   --shared-expert-stream --gdn-head-map --moe-precast-input \
   --max-concurrency 1 --max-context 1048576 --kv-capacity 1048576 \
-  --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses \
+  --spec mtp --draft-tokens 3 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses \
   --vision --ngram-volume "$tmp/qwen4_35b_a3b_q8_0.ngram" --reasoning-loop conclude \
   --default-thinking-budget 4096 --temperature 1.0 --top-p 0.95 --top-k 20
 for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --vision-residency --fit-context --min-p; do
   refuse_flag 'Qwen4-35B-A3B default' "$recorded" "$flag"
 done
 # With RadixArk's DFlash2 drafter downloaded (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR),
-# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher stays on MTP2.
+# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher drafts with MTP alone, 3 drafts.
 mkdir -p -- "$tmp/q4-df2" && touch "$tmp/q4-df2/model.safetensors"
 recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)"
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
@@ -608,7 +608,7 @@ refuse_flag 'Qwen4-35B-A3B NINFER_NGRAM=off' \
 refuse_flag 'Qwen4-35B-A3B MTP alone' "$(record q4_mtp_ngram NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" \
   --ngram-draft-tokens
 expect_flags 'Qwen4-35B-A3B NINFER_SPEC=mtp beside the drafter' \
-  "$(record q4_mtp_over NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" '--spec mtp --draft-tokens 2'
+  "$(record q4_mtp_over NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" '--spec mtp --draft-tokens 3'
 expect_flags 'Qwen4-35B-A3B NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on' \
   "$(record q4_unlocked NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on -- qwen4-35b-a3b)" '--allow-unlocked-host-memory'
 recorded="$(record q4_none NINFER_SPEC=none NINFER_MTP_STAGED_DRAFTS=on -- qwen4-35b-a3b)"
@@ -616,10 +616,10 @@ for flag in --spec --draft-tokens --mtp-joint-acceptance --gdn-async-commit --mt
   refuse_flag 'Qwen4-35B-A3B NINFER_SPEC=none' "$recorded" "$flag"
 done
 touch "$tmp/volume.ngram"
-recorded="$(record q4_overrides NINFER_VISION=off NINFER_DRAFT_TOKENS=3 NINFER_CPU_VERIFY_MISSES=off \
+recorded="$(record q4_overrides NINFER_VISION=off NINFER_DRAFT_TOKENS=2 NINFER_CPU_VERIFY_MISSES=off \
   NINFER_MTP_STAGED_DRAFTS=off NINFER_REASONING_LOOP=off NINFER_TEMPERATURE=0.7 NINFER_TOP_K=40 \
   NINFER_CONTEXT=262144 NINFER_NGRAM_VOLUME="$tmp/volume.ngram" -- qwen4-35b-a3b)"
-expect_flags 'Qwen4-35B-A3B overrides' "$recorded" '--draft-tokens 3' '--temperature 0.7' '--top-k 40' \
+expect_flags 'Qwen4-35B-A3B overrides' "$recorded" '--draft-tokens 2' '--temperature 0.7' '--top-k 40' \
   '--max-context 262144 --kv-capacity 262144' "--ngram-volume $tmp/volume.ngram"
 for flag in --vision --cpu-verify-misses --mtp-staged-drafts --reasoning-loop; do
   refuse_flag 'Qwen4-35B-A3B overrides' "$recorded" "$flag"
@@ -1407,7 +1407,7 @@ run_v100_q4() {
 run_v100_q4 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B did not start'
 [[ "$(cat -- "$tmp/v100.who")" == 1 ]] || v100_fail 'Qwen4-35B-A3B did not turn on NINFER_SM70_TENSOR_CORES'
 grep -qF -- 'qwen4-35b-a3b-tuned.json' "$tmp/v100.args" || v100_fail 'Qwen4-35B-A3B did not use its profile'
-for want in '--spec mtp --draft-tokens 2' '--cpu-verify-misses' '--mtp-staged-drafts' '--vision' \
+for want in '--spec mtp --draft-tokens 3' '--cpu-verify-misses' '--mtp-staged-drafts' '--vision' \
             "--ngram-volume $tmp/qwen4_35b_a3b_q8_0.ngram" '--max-context 1048576' '--max-concurrency 1' \
             "--context-store $v100_home/.cache/ninfer/context-store/qwen4-35b-a3b"; do
   v100_has "$want" || v100_fail "Qwen4-35B-A3B did not pass $want"

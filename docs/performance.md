@@ -17,6 +17,17 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B with Qwen's updated MTP weights (2026-12-07)
+
+Qwen re-published the MTP drafter; `tools.convert.graft_mtp` writes it into a converted artifact in place. Greedy,
+six prompts, router flags at a 65,536-token envelope, 200 W, no thermal throttling, A B B A between the drafters,
+identical answers: on the Q8_0 build MTP3 alone 132.0 -> **148.4** tok/s geometric mean (+12.4%) and MTP2 132.6 ->
+139.9; on the Q5_K/Q6_K-expert requant MTP3 142.7 -> **166.0** (+16.3%) and MTP2 142.8 -> 154.3. The later draft
+positions improved most (MTP3, Q8_0: 0.782 / 0.617 / 0.457 -> 0.720 / 0.676 / 0.613), so the launcher's MTP-alone
+default is now 3 drafts. DFlash2 + MTP is unchanged (157.2 -> 156.4, 189.1 -> 190.7). The published files (V100 Q8_0,
+RTX 3090 UD-Q4_K_XL and UD-IQ4_XS) carry the new drafter since 2026-12-07; re-download to update an older copy. Details in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT
+RE-MEASURED (its UD-Q4_K_XL and UD-IQ4_XS figures use the earlier drafter).
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B Q8_0 linears at verify widths on the tensor cores (2026-12-07)
 
 The Q8_0 projections run on `mma.m8n8k4` from 5 columns (7 at K = 4096) to 16 instead of the dp4a GEMV, bit for
@@ -80,7 +91,7 @@ turn prefilled the previous reply again (9.18 s against 1.56 s). Details in
 The model's first figures, served through `ninfer-serve` at 200 W, 2026-12-04, with no thermal
 throttling. Each figure is the mean of warm runs of 512 tokens at temperature 0.6, with MTP2 or MTP3 and
 `--cpu-verify-misses`. MTP2 and MTP3 come from an A B B A run: MTP2 is the better default by 0.25%
-on the geometric mean.
+on the geometric mean (with the earlier MTP weights; with Qwen's 2026-12-07 weights MTP3 is the default, see above).
 
 | | story | code | Chinese | French | thinking |
 |---|---:|---:|---:|---:|---:|
@@ -799,7 +810,7 @@ cap and idle only, never thermal.
   `513d029c...b813120c`; shard 2 is byte-identical to UD-Q4_K_XL's) with `python -m tools.convert
   --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu --model <shard 1> --out <model>.ninfer
   --ngram-out <model>.ninfer.ngram`: a 20.9 GB model and an 11.7 GB n-gram volume. Every routed expert
-  fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter). Published as [WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/tree/c4a9e5e06fd93c8802c24879b4460f4a8704fa71); `download-model qwen4-35b-a3b-iq4-xs` fetches it.
+  fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter). Published as [WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/tree/e5aed9bde549e1bcf980d2ac4f7ca9fefc703494); `download-model qwen4-35b-a3b-iq4-xs` fetches it.
 - **UD-Q4_K_XL** (v0.24.0, 2026-12-06): the published artifact (25.3 GB plus an 11.7 GB n-gram volume);
   conditions in the [model card](../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp).
 - **Holding the n-gram volume in RAM** (`--ngram-ram-mib auto --ngram-flag-wait`, all experts in VRAM so

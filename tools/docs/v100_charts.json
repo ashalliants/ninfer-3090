@@ -138,7 +138,7 @@
       "desc": "Qwen4-35B-A3B on one Tesla V100: decode against the other engines' reported single-card figures; decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.",
       "date": "2026-12-04 to 2026-12-07",
       "footnote": "other engines' figures are third-party reported (hatched), not measured on this box; sources in docs/tesla-v100.md",
-      "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), prefill #727/#728, batch labelling #727-#729 (2026-12-06)",
+      "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), MTP drafter update 2026-12-07 (2f78b3f5c), prefill #727/#728, batch labelling #727-#729 (2026-12-06)",
       "panels": [
         {"type": "rows", "title": "Decode against other engines, one V100 32 GB (tok/s)", "note": "Ours on Q8_0, the heavier quant. Each reported figure is one number with the prompt not stated, so ours are shown on code and as the geometric mean of our five prompts.",
          "rows": [
@@ -156,6 +156,13 @@
            {"name": "Ours, DFlash2 + MTP (launcher default)", "kind": "ours", "values": [105.2, 163.2, 95.8, 108.5, 163.1]},
            {"name": "Ours, MTP2 alone", "kind": "alt", "values": [110.0, 139.7, 103.9, 112.0, 133.8]},
            {"name": "First serving build (MTP3, 2026-12-04)", "kind": "prev", "values": [84, 98, 79, 86, 103]}
+         ]},
+        {"type": "grouped", "title": "Qwen's updated MTP drafter (2026-12-07), greedy (tok/s)", "note": "Q8_0 artifact, router flags at a 65,536-token envelope, six prompts, A B B A between the two drafters swapped in place (the better run of each), byte-identical answers. The published files carry the new drafter since 2026-12-07 (grafted with tools.convert.graft_mtp); re-download to update an older copy. DFlash2 + MTP: 157.2 before, 156.4 after.",
+         "groups": ["code", "prose", "Chinese", "French", "maths", "file edit"],
+         "series": [
+           {"name": "Ours, MTP3, new drafter (launcher default without DFlash2)", "kind": "ours", "values": [160.4, 141.8, 121.3, 125.5, 173.2, 180.9]},
+           {"name": "Ours, MTP2, new drafter", "kind": "alt", "values": [148.5, 136.8, 117.8, 127.3, 156.6, 157.5]},
+           {"name": "Ours, MTP2, earlier drafter", "kind": "prev", "values": [138.7, 130.6, 118.9, 126.0, 143.0, 141.5]}
          ]},
         {"type": "rows", "title": "Prefill (tok/s)", "note": "A fresh prompt each time. The Q8_0 build streams about 20% of its experts from host RAM over a PCIe Gen3 x4 link; the 4-bit UD-Q4_K_XL build fits them all in VRAM.",
          "rows": [

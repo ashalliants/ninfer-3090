@@ -1089,13 +1089,18 @@ def build_model(
     resource_overrides: Mapping[str, str | Path] | None = None,
     mtp: GgufModel | None = None,
     vision: GgufModel | None = None,
+    drafter_only: bool = False,
 ) -> Model:
     """The logical model of a qwen4exp GGUF; bind its n-gram volume before converting it.
 
     *mtp* is the MTP drafter's GGUF (Strata's ``mtp-q2_0.gguf``); it adds the ``mtp`` component
     (:func:`add_mtp`). *vision* is the vision tower's ``mmproj`` GGUF; it adds the ``vision``
-    component (:func:`add_vision`).
+    component (:func:`add_vision`). *drafter_only* keeps, of the text model's parameters, only the
+    output head the drafter shares (no text tensor is read): the ``mtp`` component exactly as a full
+    conversion builds it, for :mod:`tools.convert.graft_mtp`.
     """
+    if drafter_only and (subset is not None or vision is not None):
+        raise ValueError("a drafter-only model takes no subset and no vision tower")
     split_merged_tensors(gguf)
     if mtp is not None:
         split_merged_tensors(mtp)
@@ -1140,6 +1145,8 @@ def build_model(
     widened_bf16 = 0  # FP32_DIRECT tensors the GGUF stores as BF16
     for item in mappings:
         if item.parameter is None or (subset is not None and not subset.keeps(gguf, item.gguf)):
+            continue
+        if drafter_only and item.parameter != "text/output_head":
             continue
         if item.part is not None:
             banks.setdefault(item.parameter, {})[item.part] = item
@@ -1218,6 +1225,8 @@ def build_model(
         add_mtp(model, mtp)
     elif nextn_layers(gguf.metadata) and subset is None:
         add_nextn_mtp(model, gguf)
+    elif drafter_only:
+        raise GgufError("this GGUF has no NextN drafter block and no MTP GGUF was given")
     if vision is not None:
         if subset is not None:
             raise ValueError("a development subset takes no vision tower")

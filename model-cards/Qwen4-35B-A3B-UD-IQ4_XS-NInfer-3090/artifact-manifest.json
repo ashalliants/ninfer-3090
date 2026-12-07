@@ -4,7 +4,7 @@
   "artifact": {
     "filename": "qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer",
     "bytes": 20906075904,
-    "sha256": "3e6590c2ee8340f291d251e0f3a35300076c85cbac11d30bb9fe2ac7c545cb32",
+    "sha256": "a9fa65b62cffeaf3f5e69f2436adb21767e49ca0530e4cbcb95d9c482e0d237e",
     "parts": [],
     "container_version": 3,
     "artifact_id": "b5488024212e41089b95943e7a0db7c1",
@@ -45,6 +45,19 @@
           "filename": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
           "bytes": 11520258240,
           "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ]
+    },
+    "mtp_update": {
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+      "date": "2026-12-07",
+      "note": "Qwen's 2026-12-07 MTP update (Unsloth commit 'Official Qwen4 MTP update', changes only blk.40, the NextN block). The drafter (component mtp) was converted from this revision and written in place with tools.convert.graft_mtp (--base-model at the base revision verified the replaced drafter); every other byte, the artifact id and the n-gram volume are unchanged.",
+      "files": [
+        {
+          "filename": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "bytes": 20516282464,
+          "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
         }
       ]
     }

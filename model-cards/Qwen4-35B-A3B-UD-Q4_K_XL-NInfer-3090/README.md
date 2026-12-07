@@ -72,11 +72,19 @@ Every value is stored as the source holds it, with the two exceptions below.
 
 | File | Bytes | SHA-256 | Read |
 |---|---:|---|---|
-| `qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer` (the model) | 25,322,546,944 | `59b6b8ec71b1c5ec7dca1e2575069793d70421d025309a86f294cf52ffcdd2b9` | once, at load |
+| `qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer` (the model) | 25,322,546,944 | `a7ad858b55596addfc21f12e8d565c92be6500a73c68331a9588f1636f2ab219` | once, at load |
 | `qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram` (n-gram volume) | 11,703,123,968 | `6164d00324488b456590710910dea3cf4a9b379140406fe50b0fd6b4a44b1102` | on every prompt |
 
 The model is one artifact (id `e2e55da7f1c646778a979357ef69e6ba`, components `text` and `mtp`, 863 objects).
 `artifact-manifest.json` lists the same files and the sources.
+
+**Updated 2026-12-07 with Qwen's new MTP drafter.** Qwen re-published Qwen4-35B-A3B's MTP (drafter) weights on
+2026-12-07, and Unsloth's GGUFs changed only in their NextN block (`blk.40.*`). The drafter in the model file is
+now that update, converted from Unsloth's revision `400b9113d44de8dfb8541a690aebbeaf8f597d3b` and written in place
+with NInfer's `tools.convert.graft_mtp`; the rest of the file, the artifact id and the n-gram volume are as
+before. If you downloaded before 2026-12-07, update by downloading the model file again
+(`scripts/download-model.sh qwen4-35b-a3b-q4-k-xl` finds that the old file no longer matches and fetches the new one, 25.3 GB;
+the n-gram volume is kept). The earlier files stay at revision `0c189f42c57f8e98d11dc801a76a3f6fd58b4e3b`.
 
 ```bash
 sha256sum --check SHA256SUMS
@@ -96,6 +104,10 @@ sha256sum --check SHA256SUMS
 - **Disk:** 37.0 GB: the model and the n-gram volume (keep the volume on an SSD).
 
 ## Measurements
+
+**MTP weights:** these figures were measured with the files' original MTP drafter. Since 2026-12-07 the files
+carry Qwen's updated drafter (see [Files](#files)); on a Tesla V100 it makes MTP3 alone 12-16% faster (greedy).
+The RTX 3090 is NOT RE-MEASURED with the new drafter.
 
 One RTX 3090 (315 W power limit), WSL2 Ubuntu, one request at a time, 32,768-token context, INT8 KV,
 `--partial-ram-residency`, the n-gram volume from this repository, greedy decoding with thinking on,
@@ -199,7 +211,8 @@ expert frames and gained nothing in an A/B). That line is expected; nothing to c
 | Field | Value |
 |---|---|
 | Base model | `Qwen/Qwen4-35B-A3B` (Apache-2.0) |
-| Text weights and drafter | `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187d937d87d799be9a10fa30732ee31432c`: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (24,719,106,144 bytes, `c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8`) and `...-00002-of-00002.gguf` (11,520,258,240 bytes, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`) |
+| Text weights (and the original drafter) | `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187d937d87d799be9a10fa30732ee31432c`: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (24,719,106,144 bytes, `c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8`) and `...-00002-of-00002.gguf` (11,520,258,240 bytes, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`) |
+| MTP drafter (2026-12-07 update) | `unsloth/Qwen4-35B-A3B-GGUF` @ `400b9113d44de8dfb8541a690aebbeaf8f597d3b`: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (24,719,106,144 bytes, `df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6`), grafted with `python -m tools.convert.graft_mtp` (`--base-model` at the revision above checked that the replaced drafter was its conversion) |
 | Recipe | `qwen4_exp_gguf` |
 | Converter | `python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer --ngram-out qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer.ngram` |
 
