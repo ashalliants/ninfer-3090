@@ -137,10 +137,20 @@ struct SelectorWeights {
     WeightId hidden_projection, predecessor_codebook, successor_codebook;
 };
 
+// The DSpine code bridge (docs/maintainer/dflash.md): per-layer read and write projections, the
+// message gate shared by the layers, the token codebook, and the two vocabulary tables the serial
+// proposal walk reads. All BF16 and bound direct: the bridge's rounding is part of the head.
+struct DSpineWeights {
+    std::vector<WeightId> read, write; // per layer: read [C,H], write [H,R]
+    WeightId gate, predecessor_gate, prev, gate_bias;
+    WeightId codebook, tg, tsv;
+};
+
 struct DraftWeights {
     WeightId feature_projection, context_norm, final_norm;
     std::vector<DraftBlockWeights> layers;
     std::optional<SelectorWeights> selector;
+    std::optional<DSpineWeights> dspine;
     WeightId token_embedding, output_head;
     WeightUseId output_head_use;
 };

@@ -40,8 +40,8 @@ struct ContextKVMaterializeExecutionEnvelope {
  * W=1..16,B=1..8 and single-request prefill B=1,W=1..2048. W is the physical context width,
  * independent of the draft width and the device-selected committed prefix. Each of the five layer
  * views contains independent RowSplit Q8_G32_FP16 key/value weights [1024,5120], a BF16 key norm
- * weight [128], and a capacity-2048 D128/H8 cyclic cache with BF16 K and V. All five caches
- * share padded capacity and lane capacity.
+ * weight [128], and a capacity-2048 (DFlash2) or capacity-8192 (DSpine) D128/H8 cyclic cache with
+ * BF16 K and V. All five caches share padded capacity and lane capacity.
  *
  * For every layer l, row b, and i in [0,counts[b]), the complete operation is
  *
@@ -54,7 +54,7 @@ struct ContextKVMaterializeExecutionEnvelope {
  *   k[j+64]  = n[j+64] * cos(angle(j)) + n[j]    * sin(angle(j))
  *
  * K and V are both stored as BF16 (round-to-nearest-even) from represented BF16 v_raw at
- * absolute position positions[i,b] modulo 2048 in lane state_slots[b]. Columns i>=counts[b] have no state effect.
+ * absolute position positions[i,b] modulo the cache capacity in lane state_slots[b]. Columns i>=counts[b] have no state effect.
  * Existing cache values outside the addressed rows and all read-only inputs are unchanged. The Op
  * emits no raw K/V and owns no logical frontier, commit, rollback, request identity, or persistent
  * allocation.
