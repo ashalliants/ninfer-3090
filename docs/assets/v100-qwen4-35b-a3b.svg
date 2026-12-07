@@ -113,8 +113,8 @@
   <text x="808.0" y="926.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
   <text x="32.0" y="948.0" class="t1" font-size="15" font-weight="600" text-anchor="start">Qwen&#x27;s updated MTP drafter (2026-12-07), greedy (tok/s)</text>
   <text x="32.0" y="968.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">Q8_0 artifact, router flags at a 65,536-token envelope, six prompts, A B B A between the two drafters swapped in place (the better run</text>
-  <text x="32.0" y="983.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">of each), byte-identical answers. The new drafter is grafted with tools.convert.graft_mtp; the published files still carry the earlier</text>
-  <text x="32.0" y="998.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">one. DFlash2 + MTP: 157.2 before, 156.4 after.</text>
+  <text x="32.0" y="983.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">of each), byte-identical answers. The published files carry the new drafter since 2026-12-07 (grafted with tools.convert.graft_mtp);</text>
+  <text x="32.0" y="998.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">re-download to update an older copy. DFlash2 + MTP: 157.2 before, 156.4 after.</text>
   <path class="ours" d="M32.0,1019.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, MTP3, new drafter (launcher default without DFlash2)</title></path>
   <text x="52.0" y="1029.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, MTP3, new drafter (launcher default without DFlash2)</text>
   <path class="alt" d="M490.5,1019.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, MTP2, new drafter</title></path>

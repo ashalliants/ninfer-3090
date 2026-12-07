@@ -99,10 +99,19 @@ Cline and other tools can point at your own GPU.
 | File | Bytes | SHA-256 | Read |
 |---|---:|---|---|
 | `qwen4_35b_a3b_q8_0_vision.ninfer` (the model, with MTP and vision) | 32,000,000,000 | `dbbadbb297eaca01ef66692ce2518e6fed0fa9e3ad4176a6fc1cf8d46e328df9` | once, at load |
-| `qwen4_35b_a3b_q8_0_vision.ninfer.part-0001` (its continuation) | 7,476,022,016 | `770e38072f505452c8a4f5f66933ef9060e5be3bbf85be0c31edc9bce8b0ba86` | once, at load |
+| `qwen4_35b_a3b_q8_0_vision.ninfer.part-0001` (its continuation) | 7,476,022,016 | `e21a1e768b56452b95f377ee7cc16d51e1049e6a5000aaa53a8530efb68fc5b6` | once, at load |
 | `qwen4_35b_a3b_q8_0.ngram` (the n-gram volume) | 21,845,827,584 | `5909bab3535d295ae392c6122a0e225afe3dce608db67c3725df9c8a7cdfb6b3` | on every prompt: keep it on NVMe |
 
 Artifact id `c9674fc1d0ad40b898339739fa419530`, components `text`, `mtp` and `vision`, 1,198 objects.
+
+**Updated 2026-12-07 with Qwen's new MTP drafter.** Qwen re-published Qwen4-35B-A3B's MTP (drafter) weights on
+2026-12-07, and Unsloth's GGUFs changed only in their NextN block (`blk.40.*`). The drafter in these files is now
+that update, converted from Unsloth's revision `400b9113d44de8dfb8541a690aebbeaf8f597d3b` and written in place
+with NInfer's `tools.convert.graft_mtp`. Only `.part-0001` changed (its SHA-256 above); the main file, the
+n-gram volume and the artifact id are as before. If you downloaded before 2026-12-07, update by downloading
+again: `scripts/download-model.sh qwen4-35b-a3b` finds that the old `.part-0001` no longer matches and fetches
+the new one (7.5 GB), keeping the other files. The earlier files stay at revision
+`f741ec51ec0d7c872243e5daee677dedbb08ab59`.
 
 Sources (Unsloth's `unsloth/Qwen4-35B-A3B-GGUF`, revision `85a51187d937d87d799be9a10fa30732ee31432c`):
 
@@ -111,6 +120,7 @@ Sources (Unsloth's `unsloth/Qwen4-35B-A3B-GGUF`, revision `85a51187d937d87d799be
 | `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` | 38,232,743,776 | `f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8` |
 | `Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
 | `mmproj-BF16.gguf` | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
+| MTP drafter (2026-12-07 update): `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` @ `400b9113d44de8dfb8541a690aebbeaf8f597d3b` | 38,232,743,776 | `6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04` |
 
 ## Running it
 
@@ -129,7 +139,7 @@ The download also fetches RadixArk's DFlash2 drafter
 at `cb9d9b21`) from its own repository into `qwen4-35b-a3b-dflash2/` beside the model
 (`NINFER_DFLASH2=off` skips it). With it there, the launcher passes `--spec dflash2 --draft-model
 <that folder> --draft-tokens 7 --ngram-draft-tokens 15 --cpu-verify-misses --vision --max-context 1048576 --kv-dtype int8` and
-the n-gram volume, with the rest of the measured settings; without it, `--spec mtp --draft-tokens 2`
+the n-gram volume, with the rest of the measured settings; without it, `--spec mtp --draft-tokens 3`
 (`NINFER_SPEC=mtp` chooses MTP alone either way). DFlash2 drafts beside MTP: a round takes its drafts
 while their joint probability stays at least 0.5, and MTP's otherwise, so the output is the same as
 MTP's. About 80% of the
@@ -156,9 +166,10 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
   against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0.
 - **Qwen's updated MTP weights** (2026-12-07, greedy, six prompts, A B B A, byte-identical answers): grafted
   into this build in place with NInfer's `tools.convert.graft_mtp`, MTP3 alone averages **148.4 tok/s** against
-  132.0 with this repository's current drafter (+12.4%; code 160, maths 172-173), MTP2 139.9 against 132.6, and
-  DFlash2 + MTP 156.4 against 157.2 (unchanged). The files here still carry the earlier drafter until they are
-  republished; the launcher's MTP-alone default is now 3 drafts.
+  132.0 with the earlier drafter (+12.4%; code 160, maths 172-173), MTP2 139.9 against 132.6, and DFlash2 + MTP
+  156.4 against 157.2 (unchanged). The files here carry the new drafter since 2026-12-07 (see
+  [Files](#files)); the launcher's MTP-alone default is now 3 drafts. The other figures on this card were measured
+  with the earlier drafter.
 - **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter; `NINFER_NGRAM=off` drops them): when the
   text being written already appears in the request, a round verifies up to 7 copied tokens instead of the
   drafter's guess. Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s

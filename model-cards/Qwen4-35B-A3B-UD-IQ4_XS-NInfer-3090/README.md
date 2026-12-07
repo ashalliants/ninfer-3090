@@ -64,11 +64,19 @@ Every value is stored as the source holds it, with the one exception below.
 
 | File | Bytes | SHA-256 | Read |
 |---|---:|---|---|
-| `qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer` (the model) | 20,906,075,904 | `3e6590c2ee8340f291d251e0f3a35300076c85cbac11d30bb9fe2ac7c545cb32` | once, at load |
+| `qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer` (the model) | 20,906,075,904 | `a9fa65b62cffeaf3f5e69f2436adb21767e49ca0530e4cbcb95d9c482e0d237e` | once, at load |
 | `qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer.ngram` (n-gram volume) | 11,703,123,968 | `49ed1369d7c8222e6718e1fad046d42a81b4a5e7e3f2a62947bacee9184fb017` | on every prompt |
 
 The model is one artifact (id `b5488024212e41089b95943e7a0db7c1`, components `text` and `mtp`, 863 objects).
 `artifact-manifest.json` lists the same files and the sources.
+
+**Updated 2026-12-07 with Qwen's new MTP drafter.** Qwen re-published Qwen4-35B-A3B's MTP (drafter) weights on
+2026-12-07, and Unsloth's GGUFs changed only in their NextN block (`blk.40.*`). The drafter in the model file is
+now that update, converted from Unsloth's revision `400b9113d44de8dfb8541a690aebbeaf8f597d3b` and written in place
+with NInfer's `tools.convert.graft_mtp`; the rest of the file, the artifact id and the n-gram volume are as
+before. If you downloaded before 2026-12-07, update by downloading the model file again
+(`scripts/download-model.sh qwen4-35b-a3b-iq4-xs` finds that the old file no longer matches and fetches the new one, 20.9 GB;
+the n-gram volume is kept). The earlier files stay at revision `c4a9e5e06fd93c8802c24879b4460f4a8704fa71`.
 
 ```bash
 sha256sum --check SHA256SUMS
@@ -88,10 +96,9 @@ sha256sum --check SHA256SUMS
 
 ## Measurements
 
-**MTP weights:** these figures use the files' original MTP drafter. Qwen re-published Qwen4-35B-A3B's MTP
-weights on 2026-12-07; on a Tesla V100 the new drafter makes MTP3 alone 12-16% faster (greedy), and
-`tools.convert.graft_mtp` in NInfer writes it into a converted artifact in place. This repository's files have
-not been updated yet, and the RTX 3090 is NOT RE-MEASURED with the new drafter.
+**MTP weights:** these figures were measured with the files' original MTP drafter. Since 2026-12-07 the files
+carry Qwen's updated drafter (see [Files](#files)); on a Tesla V100 it makes MTP3 alone 12-16% faster (greedy).
+The RTX 3090 is NOT RE-MEASURED with the new drafter.
 
 One RTX 3090 (315 W power limit), WSL2 Ubuntu, one request at a time, 32,768-token context, INT8 KV,
 `--partial-ram-residency`, the n-gram volume from this repository, greedy decoding with thinking on, 600
@@ -141,7 +148,8 @@ revision and checks each one's size and SHA-256; that key is in the first releas
 | Field | Value |
 |---|---|
 | Base model | `Qwen/Qwen4-35B-A3B` (Apache-2.0) |
-| Text weights and drafter | `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187d937d87d799be9a10fa30732ee31432c`: `UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (20,516,282,464 bytes, `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c`) and `...-00002-of-00002.gguf` (11,520,258,240 bytes, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`, byte-identical to the UD-Q4_K_XL build's second shard) |
+| Text weights (and the original drafter) | `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187d937d87d799be9a10fa30732ee31432c`: `UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (20,516,282,464 bytes, `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c`) and `...-00002-of-00002.gguf` (11,520,258,240 bytes, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`, byte-identical to the UD-Q4_K_XL build's second shard) |
+| MTP drafter (2026-12-07 update) | `unsloth/Qwen4-35B-A3B-GGUF` @ `400b9113d44de8dfb8541a690aebbeaf8f597d3b`: `UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (20,516,282,464 bytes, `9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832`), grafted with `python -m tools.convert.graft_mtp` (`--base-model` at the revision above checked that the replaced drafter was its conversion) |
 | Recipe | `qwen4_exp_gguf` |
 | Converter | `python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer --ngram-out qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer.ngram` |
 

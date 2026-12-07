@@ -55,7 +55,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | | Qwen4-35B-A3B (Q8_0) |
 |---|---:|
 | **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
-| **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache. With Qwen's 2026-12-07 MTP weights ([grafted](#qwen4-35b-a3b); not yet in the published files), greedy: MTP3 alone **148.4** six-prompt geometric mean (160 code, 172-173 maths) against 132.6 for MTP2 with the earlier weights; DFlash2 + MTP unchanged |
+| **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache. With Qwen's 2026-12-07 MTP weights ([grafted](#qwen4-35b-a3b); in the published files since 2026-12-07), greedy: MTP3 alone **148.4** six-prompt geometric mean (160 code, 172-173 maths) against 132.6 for MTP2 with the earlier weights; DFlash2 + MTP unchanged |
 | **Prefill**, long prompts | **1,269-1,342 tok/s** at 285K tokens; 842 tok/s at 840K (before the tensor-core expert kernels, not re-measured) |
 
 ## Comparison charts
@@ -1059,8 +1059,8 @@ with the image.
 
 **Qwen's updated MTP weights** (2026-12-07). Qwen re-published Qwen4-35B-A3B's MTP drafter, and Unsloth's GGUFs
 changed only in its NextN block. `tools.convert.graft_mtp` writes the new drafter into a converted artifact in
-place ([weight-conversion.md](weight-conversion.md)); the published files (revision `f741ec5`) still carry the
-earlier drafter. Greedy, 200 W, no thermal throttling (every throttle sample 0, at most 54 C), through
+place ([weight-conversion.md](weight-conversion.md)); the published files carry the
+new drafter since 2026-12-07 (revision `ba1040f`; the earlier drafter stays at `f741ec5`). Greedy, 200 W, no thermal throttling (every throttle sample 0, at most 54 C), through
 `ninfer-serve` with the router's flags at a 65,536-token envelope, six prompts (code, prose, Chinese, French, a
 word problem, returning a 140-line Python file with one rename), A B B A between the two drafters swapped in
 place, answers byte-identical in every run:

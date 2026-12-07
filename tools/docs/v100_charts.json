@@ -157,7 +157,7 @@
            {"name": "Ours, MTP2 alone", "kind": "alt", "values": [110.0, 139.7, 103.9, 112.0, 133.8]},
            {"name": "First serving build (MTP3, 2026-12-04)", "kind": "prev", "values": [84, 98, 79, 86, 103]}
          ]},
-        {"type": "grouped", "title": "Qwen's updated MTP drafter (2026-12-07), greedy (tok/s)", "note": "Q8_0 artifact, router flags at a 65,536-token envelope, six prompts, A B B A between the two drafters swapped in place (the better run of each), byte-identical answers. The new drafter is grafted with tools.convert.graft_mtp; the published files still carry the earlier one. DFlash2 + MTP: 157.2 before, 156.4 after.",
+        {"type": "grouped", "title": "Qwen's updated MTP drafter (2026-12-07), greedy (tok/s)", "note": "Q8_0 artifact, router flags at a 65,536-token envelope, six prompts, A B B A between the two drafters swapped in place (the better run of each), byte-identical answers. The published files carry the new drafter since 2026-12-07 (grafted with tools.convert.graft_mtp); re-download to update an older copy. DFlash2 + MTP: 157.2 before, 156.4 after.",
          "groups": ["code", "prose", "Chinese", "French", "maths", "file edit"],
          "series": [
            {"name": "Ours, MTP3, new drafter (launcher default without DFlash2)", "kind": "ours", "values": [160.4, 141.8, 121.3, 125.5, 173.2, 180.9]},

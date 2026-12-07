@@ -291,9 +291,9 @@ unchanged within noise (-0.5% and +0.8%).
 MTP4 with the new drafter, against MTP3 in 3 4 4 3 order the same session: Q8_0 151.4-152.2 against 147.9
 (+2.6%; code 168.2-169.2 against 159.3, edit 190.1-192.2 against 179.3, French 124.4-124.6 against 125.1), the
 requant 169.7-170.3 against 165.8-166.4 (+2.4%); acceptance by position 0.714 / 0.680 / 0.614 /
-0.571. MTP4 with the old drafter was not measured, and the published artifact still carries the old drafter
-until it is republished, so the default stays 3 for now; 4 is the better choice for a grafted or republished
-artifact (`NINFER_DRAFT_TOKENS=4`).
+0.571. MTP4 with the old drafter was not measured. The published artifacts carry the new drafter since 2026-12-07
+(V100 Q8_0 revision `ba1040f`), so `NINFER_DRAFT_TOKENS=4` is the better choice with them (+2.4-2.6% above); the
+launcher's default is still 3, a separate decision.
 
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
