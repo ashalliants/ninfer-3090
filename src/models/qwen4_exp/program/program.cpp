@@ -92,6 +92,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -1487,7 +1488,9 @@ public:
         }
         } // residency_
         // A model without a PLE layer reads no rows: a one-byte stand-in (a pinned buffer is never empty).
-        ngram_next_ = PinnedHostBuffer(std::max<std::size_t>(1, plan_.io.bytes - plan_.io.ngram));
+        for (auto& slot : ngram_next_) {
+            slot.rows = PinnedHostBuffer(std::max<std::size_t>(1, plan_.io.bytes - plan_.io.ngram));
+        }
         forward_ = std::make_unique<execution::Forward>(
             parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts), std::move(drafter),
             forward_options());
@@ -1521,6 +1524,9 @@ public:
     }
 
     ~ProgramImpl() noexcept {
+        try {
+            join_rows_prefetch();
+        } catch (...) {}
         settle_gdn_fold(); // the synchronization below then covers the fold in flight
         try {
             device_.synchronize();
@@ -1924,7 +1930,12 @@ public:
     }
 
     // The n-gram volume's counters (zero without a PLE layer).
-    NgramVolume::Counters ngram_counters() const noexcept { return volume_ ? volume_->counters() : NgramVolume::Counters{}; }
+    NgramVolume::Counters ngram_counters() const noexcept {
+        try {
+            join_rows_prefetch();
+        } catch (...) {} // the read's error reaches the call that needs its rows
+        return volume_ ? volume_->counters() : NgramVolume::Counters{};
+    }
 
     // A call's n-gram rows, [row bytes, heads, columns] U8; empty without a PLE layer (the forward
     // reads none).
@@ -2349,13 +2360,25 @@ public:
             const bool last = width == remaining;
             out.processed_prompt_tokens = static_cast<std::uint32_t>(width);
             out.complete                = last;
-            run_call(begin, width, wide);
-            if (dflash2_) { dflash2_->commit(L().history, begin, width, width); }
-            if (!last) {
-                // The next call's n-gram rows, read from the volume while the device runs this one.
+            if (!last && volume_) {
+                // The next call's n-gram rows, read on a worker thread while the device runs this one: from
+                // now if this call's rows were prefetched, else once read_rows has read them.
                 const std::int32_t next = begin + width;
-                prefetch_rows(next, call_span(next, wide));
+                const std::int32_t span = call_span(next, wide);
+                if (const NextRows* own = prefetched(begin, width)) {
+                    start_rows_prefetch(next, span, own);
+                } else {
+                    rows_deferred_ = {next, span};
+                }
             }
+            try {
+                run_call(begin, width, wide);
+            } catch (...) {
+                rows_deferred_.begin = -1;
+                throw;
+            }
+            rows_deferred_.begin = -1; // a call that read no rows starts nothing
+            if (dflash2_) { dflash2_->commit(L().history, begin, width, width); }
             const bool owns_lease = lease_.valid() && lease_owner_ == cur_;
             L().state_tokens += static_cast<std::uint32_t>(width);
             skip_passed_captures();
@@ -3496,7 +3519,10 @@ private:
             } catch (...) {}
         }
         call_vision_ = nullptr;
-        if (next_lane_ == cur_) { next_begin_ = -1; }
+        join_rows_prefetch();
+        for (auto& slot : ngram_next_) {
+            if (slot.lane == cur_) { slot.begin = -1; }
+        }
         unpin_binding();
         drop_lane_cache();
         reset_lane();
@@ -4209,12 +4235,20 @@ private:
         ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
         const std::size_t row_bytes = c_.ple->table.row_bytes;
         const std::size_t rows      = static_cast<std::size_t>(width) * hash_->heads() * row_bytes;
-        if (next_begin_ == begin && next_width_ == width && next_lane_ == cur_) {
-            std::memcpy(host + io.ngram, ngram_next_.data(), rows);
-            next_begin_ = -1;
+        if (NextRows* slot = prefetched(begin, width)) {
+            if (slot == pending_slot_) { join_rows_prefetch(); } // this call's own read, still in flight
+            std::memcpy(host + io.ngram, slot->rows.data(), rows);
+            slot->begin = -1;
         } else {
             // Another lane's prefetched call stays for that lane's next call.
-            volume_->read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+            volume_read(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+        }
+        if (rows_deferred_.begin >= 0) {
+            // A call whose rows were not prefetched (a prompt's first) starts the next call's read
+            // once its own is done: the volume reads one call at a time.
+            const Deferred next  = rows_deferred_;
+            rows_deferred_.begin = -1;
+            start_rows_prefetch(next.begin, next.width);
         }
         return rows;
     }
@@ -4233,21 +4267,59 @@ private:
                               ngram_window_, std::span<std::uint32_t>(row_ids_).subspan(b * heads, heads));
         }
         const std::size_t row_bytes = c_.ple->table.row_bytes;
-        volume_->read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
+        volume_read(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
         return row_ids_.size() * row_bytes;
     }
 
-    // Reads the n-gram rows of positions [begin, begin + width) into ngram_next_ (the next call's
-    // stage takes them from there).
-    void prefetch_rows(std::int32_t begin, std::int32_t width) {
+    // A prefill call's n-gram rows read ahead (ngram_next_), and a read to start later (rows_deferred_).
+    struct NextRows {
+        PinnedHostBuffer rows{1};
+        std::int32_t begin = -1, width = 0;
+        std::uint32_t lane = 0; // the lane whose call the rows are for
+    };
+    struct Deferred {
+        std::int32_t begin = -1, width = 0;
+    };
+
+    // The prefetched rows of the current lane's call [begin, begin + width), if any.
+    NextRows* prefetched(std::int32_t begin, std::int32_t width) noexcept {
+        for (auto& slot : ngram_next_) {
+            if (slot.begin == begin && slot.width == width && slot.lane == cur_) { return &slot; }
+        }
+        return nullptr;
+    }
+
+    // Every read of the volume goes through here or the prefetch job: the volume reads one call at a time.
+    void volume_read(std::span<const std::uint32_t> rows, std::span<std::byte> out) {
+        join_rows_prefetch();
+        volume_->read_rows(rows, out);
+    }
+
+    // Waits for the prefetch job, if one is in flight; rethrows its error.
+    void join_rows_prefetch() const {
+        if (!rows_job_.valid()) { return; }
+        pending_slot_ = nullptr;
+        rows_job_.get();
+    }
+
+    // Starts reading the n-gram rows of the current lane's call [begin, begin + width) on a worker thread, into the
+    // slot the current call's rows are not in, so the read overlaps this whole call on the device instead of only
+    // what is left of it after its launches (a 1,024-token call reads ~7,600 4 KiB blocks, 160-250 ms on the V100
+    // host's drive, which outlasted the queued work and left the device idle ~110 ms a call). The row ids are
+    // hashed here, so the job reads only the volume. `keep` is the slot holding the current call's rows, if any.
+    void start_rows_prefetch(std::int32_t begin, std::int32_t width, const NextRows* keep = nullptr) {
         if (!volume_) { return; } // no PLE layer: nothing to read ahead
-        row_ids_.resize(static_cast<std::size_t>(width) * hash_->heads());
-        ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, row_ids_);
-        volume_->read_rows(row_ids_, std::span<std::byte>(static_cast<std::byte*>(ngram_next_.data()),
-                                                          row_ids_.size() * c_.ple->table.row_bytes));
-        next_begin_ = begin;
-        next_width_ = width;
-        next_lane_  = cur_;
+        join_rows_prefetch();
+        NextRows& slot = keep == &ngram_next_[0] ? ngram_next_[1] : ngram_next_[0];
+        prefetch_ids_.resize(static_cast<std::size_t>(width) * hash_->heads());
+        ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, prefetch_ids_);
+        slot.begin    = begin;
+        slot.width    = width;
+        slot.lane     = cur_;
+        pending_slot_ = &slot;
+        const std::span<std::byte> out(static_cast<std::byte*>(slot.rows.data()),
+                                       prefetch_ids_.size() * c_.ple->table.row_bytes);
+        rows_job_ = std::async(std::launch::async, [this, out] { volume_->read_rows(prefetch_ids_, out); });
     }
 
     // --ngram-prefetch: reads the n-gram rows of the lane's anchor column (the token at the state
@@ -4259,7 +4331,7 @@ private:
         const std::vector<std::uint32_t> rows =
             ngram_window_rows(*hash_, L().history, {}, static_cast<std::int64_t>(L().state_tokens), 1);
         prefetch_sink_.resize(rows.size() * c_.ple->table.row_bytes);
-        volume_->read_rows(rows, prefetch_sink_);
+        volume_read(rows, prefetch_sink_);
     }
 
     // The width of a prefill call. A half-width first call (to start the GPU after fewer n-gram
@@ -6137,9 +6209,7 @@ private:
             }
             L().history.resize(history);
         }
-        if (volume_) {
-            volume_->read_rows(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes));
-        }
+        if (volume_) { volume_read(row_ids_, std::span<std::byte>(host + io.ngram, row_ids_.size() * row_bytes)); }
         upload_pinned(io_device_.p, io_host_.data(), io.ngram + row_ids_.size() * row_bytes, device_.stream);
     }
 
@@ -7209,10 +7279,13 @@ private:
     bool lease_work_reported_       = false;
     std::uint64_t leases_ = 0, refilled_ = 0;
     std::uint32_t last_lease_ = 0;
-    // The next prefill call's n-gram rows, read while the device runs the current one.
-    PinnedHostBuffer ngram_next_{1};
-    std::int32_t next_begin_ = -1, next_width_ = 0;
-    std::uint32_t next_lane_ = 0; // the lane whose call the prefetched rows are for
+    // The next prefill call's n-gram rows, read on a worker thread while the device runs the current call. Two
+    // slots: the current call's rows (read during the previous call) and the next call's (being read).
+    std::array<NextRows, 2> ngram_next_{};
+    mutable std::future<void> rows_job_;      // the read in flight, if any
+    mutable NextRows* pending_slot_ = nullptr; // the slot it writes
+    std::vector<std::uint32_t> prefetch_ids_; // its row ids (only the job reads them while it runs)
+    Deferred rows_deferred_; // the next call's read, started once read_rows has this call's rows
     // Wide prefill's lease belongs to one lane (the one whose prompt it is sized for).
     std::uint32_t lease_owner_ = 0;
     // The CUDA graphs of a lane: each captures the addresses of its lane's state and KV, so every
