@@ -408,6 +408,18 @@ artifact: "return this file" from the user message and from a numbered tool resu
 491-493 of ~579 tokens copied, at most 7 a round, the window published as 7 and copy rounds kept out of the
 per-position acceptance. Without the Frontend's index the tool-result case copies 11 tokens, and the test fails.
 
+### Fresh start fills the expert cache (Tesla V100, 2026-12-07)
+
+On a slow link (under half of x16 Gen3, such as the V100's x4 eGPU) the startup fills every free
+expert frame in the background (`expert_cache::select_refill_keys`): experts the saved state has seen
+first, most-used first, then the rest. With no saved state, a Q5_K/Q6_K-expert requant whose 10,239
+frames hold every routed expert took **TTFT 12.6 s at a 100% expert hit rate** on the first
+16,780-token prompt, against 1 min 58 s at 7.2% before (200 W, router flags, fresh start). Warm starts
+are unchanged. The published Q8_0 build (about 80% of experts resident) was not re-measured, and the
+RTX 3090 was not run: its x16 link does not take this path. Details in
+[tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b) and [performance.md](../performance.md).
+No model card or chart quotes this figure, so none changed.
+
 ### Batch labelling: lanes and batched prefill (Qwen4-35B-A3B UD-Q4_K_XL, Tesla V100)
 
 On the UD-Q4_K_XL build every expert is resident in VRAM. This makes it the build for many short
