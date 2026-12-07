@@ -287,8 +287,12 @@ Measured, no gain:
   the device waits for the rows before their upload: 0.01 ms a call (at most 0.02) with
   `--ngram-ram-mib auto`, at chunk 4096 and 1024, because the front's 3-28 ms of device work outlasts a
   read from RAM. With the table on the drive it waits 245 ms a call (48-409), and the prototype cut that
-  to 137 ms in one run (not repeated, output not compared). No router entry batches with the table on the
-  drive, so it was not merged. Revisit only for a batched setup that reads the table from the drive. To
+  to 137 ms in one run (not repeated, output not compared). It was not merged because no router entry
+  batches with its table on the drive: the batch entry (UD-Q4_K_XL) holds the whole table in RAM. That
+  holds only while the table fits beside the weights. On the Q8_0 build, whose experts take most of the
+  RAM ledger, `auto` holds only about 36% of the table, and the Q5_K/Q6_K build about 84%, so most or some
+  rows come from the drive. Revisit before batching either of those (or any build whose table does not
+  fit in RAM): re-measure the wait as below, then A/B the prototype with identical batches. To
   find the wait in nsys, look for `upload_pinned_kernel`: the rows go up through a kernel that reads
   mapped pinned memory, not through a memcpy;
 - 4 drafts instead of 3, which measured the same. 2 drafts edge 3 by 0.25% on the geometric mean
