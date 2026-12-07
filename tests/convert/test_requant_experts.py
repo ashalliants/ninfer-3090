@@ -144,7 +144,7 @@ def test_importance_maps_names_and_per_expert_rows(tmp_path):
 
 @needs_ggml
 @pytest.mark.parametrize("measure_only", [False, True])
-def test_imatrix_weights_the_encode_unless_measure_only(tmp_path, measure_only):
+def test_imatrix_weights_the_encode_unless_measure_only(tmp_path, monkeypatch, measure_only):
     ggml = Ggml(GGML_BASE)
     records, _ = _q8_bank(ggml, np.random.default_rng(3))
     base = tmp_path / "base.ninfer"
@@ -154,11 +154,27 @@ def test_imatrix_weights_the_encode_unless_measure_only(tmp_path, measure_only):
 
     sums = np.abs(np.random.default_rng(4).standard_normal((EXPERTS, HIDDEN))).astype("<f4") + 0.01
     write_gguf(path, [], [("blk.0.ffn_gate_exps.weight.in_sum2", 0, (HIDDEN, EXPERTS), sums.tobytes())])
-    lines = []
+    lines, encodes = [], []
+    real_quantize = Ggml.quantize
+
+    def spy(self, format, values, importance):
+        encodes.append((format, importance))
+        return real_quantize(self, format, values, importance)
+
+    monkeypatch.setattr(Ggml, "quantize", spy)
     requant_experts(base, None, gate_up="ggml_q5_k", down="ggml_q6_k", mtp="keep", ggml_base=GGML_BASE,
                     imatrix=path, threads=1, sample=2, measure_only=measure_only, progress=lines.append)
     assert "imatrix: 1 weights" in lines[0]
-    assert any("relative RMS error" in line for line in lines)
+    assert any("relative RMS error" in line and "importance-weighted" in line for line in lines)
+    # Only the gate matrix has an imatrix entry: its encode receives the per-expert vector, unless
+    # measure_only; the up and down encodes (no entry) are never weighted.
+    gate = [imp for fmt, imp in encodes if fmt == "ggml_q5_k" and imp is not None]
+    if measure_only:
+        assert gate == []
+    else:
+        assert len(gate) == 2  # the two sampled experts
+        assert all(np.allclose(imp, sums[e]) for e, imp in enumerate(gate))
+    assert all(imp is None for fmt, imp in encodes if fmt == "ggml_q6_k")
 
 
 def test_sample_must_be_positive(tmp_path):
