@@ -75,12 +75,14 @@ inline VisionShrinkPlan plan_vision_shrinks(std::span<const std::uint64_t> full,
         plan.shrunk[i]  = false;
     };
     // Items before `oldest` are shrunk or cannot shrink, items before `oldest_kept` are dropped or
-    // cannot be: both passes only move forward. `sharp` is the newest item that can shrink (the newest
-    // image): the passes stop before it, so a video after the last image does not cost that image
-    // its detail. The items between it and the newest cannot shrink, so the passes lose nothing.
+    // cannot be: both passes only move forward. `sharp` is the newest item that can shrink or be dropped
+    // (the newest image): the passes stop before it, so a video after the last image does not cost that image
+    // its detail. The items between it and the newest can neither shrink nor drop, so the passes lose
+    // nothing.
     std::size_t oldest = 0, oldest_kept = 0, sharp = 0;
     for (std::size_t newest = 0; newest < full.size(); ++newest) {
-        if (floor[newest] < full[newest] || newest == 0) { sharp = newest; }
+        const bool image = floor[newest] < full[newest] || (!droppable.empty() && droppable[newest]);
+        if (image || newest == 0) { sharp = newest; }
         plan.total += plan.tokens[newest];
         if (plan.total <= budget) { continue; }
         // A shrink event: oldest first down to the low water, the newest image kept sharp.

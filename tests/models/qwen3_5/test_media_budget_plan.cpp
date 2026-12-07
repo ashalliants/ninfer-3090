@@ -190,6 +190,16 @@ void test_video_after_the_newest_image_keeps_it_sharp() {
     require(!before.shrunk[2], "the newest image was shrunk with room to spare");
 }
 
+// Images already at their floor can still be dropped (review on #756): six 20-token images that
+// cannot shrink, budget 100, a 12-token note. Every older image must be open to the drop pass.
+void test_images_at_their_floor_still_drop() {
+    const std::vector<std::uint64_t> full(6, 20);
+    const bool droppable[6] = {true, true, true, true, true, true};
+    const auto plan = plan_vision_shrinks(full, full, 100, std::span<const bool>(droppable, 6), 12);
+    require(plan.total <= 100, "images at their floor were not dropped: total " + std::to_string(plan.total));
+    require(!plan.dropped[5], "the newest image was dropped while older ones could be");
+}
+
 } // namespace
 
 int main() {
@@ -201,6 +211,7 @@ int main() {
         test_drops_keep_earlier_decisions();
         test_no_droppable_items_only_shrink();
         test_video_after_the_newest_image_keeps_it_sharp();
+        test_images_at_their_floor_still_drop();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
