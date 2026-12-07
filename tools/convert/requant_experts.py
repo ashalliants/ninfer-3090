@@ -288,6 +288,8 @@ def _base_spec(obj, formats: dict[str, str]):
 def requant_experts(base_path: Path, output: Path | None, *, gate_up: str, down: str, mtp: str,
                     ggml_base: str | Path, imatrix: str | Path | None = None, threads: int | None = None,
                     sample: int | None = None, measure_only: bool = False, progress=print) -> None:
+    if sample is not None and sample <= 0:
+        raise ValueError(f"--sample must be at least 1, got {sample}")
     ggml = Ggml(ggml_base)
     importance = Importance.read(imatrix) if imatrix else None
     if importance is not None:
@@ -310,7 +312,7 @@ def requant_experts(base_path: Path, output: Path | None, *, gate_up: str, down:
                                      weighted=not measure_only):
                     pass
                 parts = ", ".join(f"{name} {error.summary()}" for name, error in total.items())
-                progress(f"{bank.binding} {bank.source.name} -> {bank.target.name} ({sample} experts): {parts}")
+                progress(f"{bank.binding} {bank.source.name} -> {bank.target.name} ({min(sample, bank.shape[0])} experts): {parts}")
             return
         if output is None:
             raise ValueError("an output path is required unless --sample is given")

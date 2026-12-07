@@ -113,3 +113,56 @@ def test_sample_writes_nothing(tmp_path):
                     threads=1, sample=2, progress=lines.append)
     assert len(lines) == 1 and "relative RMS error" in lines[0]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["base.ninfer"]
+
+
+def _imatrix(path: Path) -> Path:
+    from tests.convert.gguf_writer import write_gguf
+
+    sums = np.arange(1, 3 * 8 + 1, dtype="<f4").reshape(3, 8)  # 3 experts, 8 channels
+    counts = np.array([2, 0, 4], dtype="<f4")  # expert 1 was never routed to
+    return write_gguf(path, [], [
+        ("blk.0.ffn_gate_exps.weight.in_sum2", 0, (8, 3), sums.tobytes()),
+        ("blk.0.ffn_gate_exps.weight.counts", 0, (3,), counts.tobytes()),
+        ("blk.0.ffn_down_exps.weight.in_sum2", 0, (4, 3), np.ones((3, 4), "<f4").tobytes()),
+    ]), sums, counts
+
+
+def test_importance_maps_names_and_per_expert_rows(tmp_path):
+    from tools.convert.requant_experts import Importance
+
+    path, sums, counts = _imatrix(tmp_path / "im.gguf")
+    importance = Importance.read(path)
+    assert np.allclose(importance.expert(0, "gate", 0, 8), sums[0] / 2)
+    assert np.allclose(importance.expert(0, "gate", 2, 8), sums[2] / 4)
+    assert importance.expert(0, "gate", 1, 8) is None  # never seen: unweighted
+    assert importance.expert(0, "up", 0, 8) is None  # no up entry in this matrix
+    assert importance.expert(1, "gate", 0, 8) is None  # no such block
+    assert importance.expert(0, "down", 1, 4) is not None  # counts missing: treated as 1
+    with pytest.raises(ArtifactError, match="channels"):
+        importance.expert(0, "gate", 0, 16)
+
+
+@needs_ggml
+@pytest.mark.parametrize("measure_only", [False, True])
+def test_imatrix_weights_the_encode_unless_measure_only(tmp_path, measure_only):
+    ggml = Ggml(GGML_BASE)
+    records, _ = _q8_bank(ggml, np.random.default_rng(3))
+    base = tmp_path / "base.ninfer"
+    _write_base(base, records, records, b"x")
+    path = tmp_path / "im.gguf"
+    from tests.convert.gguf_writer import write_gguf
+
+    sums = np.abs(np.random.default_rng(4).standard_normal((EXPERTS, HIDDEN))).astype("<f4") + 0.01
+    write_gguf(path, [], [("blk.0.ffn_gate_exps.weight.in_sum2", 0, (HIDDEN, EXPERTS), sums.tobytes())])
+    lines = []
+    requant_experts(base, None, gate_up="ggml_q5_k", down="ggml_q6_k", mtp="keep", ggml_base=GGML_BASE,
+                    imatrix=path, threads=1, sample=2, measure_only=measure_only, progress=lines.append)
+    assert "imatrix: 1 weights" in lines[0]
+    assert any("relative RMS error" in line for line in lines)
+
+
+def test_sample_must_be_positive(tmp_path):
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="--sample"):
+            requant_experts(tmp_path / "x", None, gate_up="ggml_q5_k", down="ggml_q6_k", mtp="keep",
+                            ggml_base="unused", sample=bad)
