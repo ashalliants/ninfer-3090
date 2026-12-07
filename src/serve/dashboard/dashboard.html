@@ -321,7 +321,7 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
 
 <section class="tiles" aria-label="Current values">
   <div class="tile"><div class="label">Decode</div><div class="value" id="t-decode">-</div><div class="sub">tokens/s</div><canvas class="spark" id="sp-decode" aria-hidden="true"></canvas><div class="stat" id="st-decode"></div></div>
-  <div class="tile"><div class="label">Prefill<span class="info" tabindex="0" role="img" aria-label="About Prefill" data-tip="How fast the server reads incoming prompts, in tokens per second.">?</span></div><div class="value" id="t-prefill">-</div><div class="sub">tokens/s</div><canvas class="spark" id="sp-prefill" aria-hidden="true"></canvas><div class="stat" id="st-prefill"></div></div>
+  <div class="tile"><div class="label">Prefill<span class="info" tabindex="0" role="img" aria-label="About Prefill" data-tip="How fast the server reads incoming prompts, in tokens per second, averaged over the last 10 seconds of prompt reading. A long prompt is read in pieces of different sizes that run at different speeds, so a single piece can be much faster or slower than this.">?</span></div><div class="value" id="t-prefill">-</div><div class="sub">tokens/s</div><canvas class="spark" id="sp-prefill" aria-hidden="true"></canvas><div class="stat" id="st-prefill"></div></div>
   <div class="tile"><div class="label">Draft acceptance<span class="info" tabindex="0" role="img" aria-label="About Draft acceptance" data-tip="The server guesses several tokens ahead and checks them. A higher share accepted means faster replies.">?</span></div><div class="value" id="t-accept">-</div><div class="sub" id="t-accept-sub">since start</div><canvas class="spark" id="sp-accept" aria-hidden="true"></canvas><div class="stat" id="st-accept"></div></div>
   <div class="tile"><div class="label">Requests<span class="info" tabindex="0" role="img" aria-label="About Requests" data-tip="Running is being answered now. Waiting is queued until a lane is free.">?</span></div><div class="value" id="t-requests">-</div><div class="sub" id="t-requests-sub">running / waiting</div></div>
   <div class="tile"><div class="label">Conversation memory<span class="info" tabindex="0" role="img" aria-label="About conversation memory" data-tip="Also called the KV cache. The memory that holds conversations so they need not be re-read. It includes older prompts kept for reuse. Red means it is nearly full.">?</span></div><div class="value" id="t-kv">-</div><div class="sub" id="t-kv-sub">incl. retained prefixes</div></div>
@@ -744,22 +744,45 @@ function tlHit(e) {
 let lastPrefill = null;
 // Start the rate series over: the next reading has nothing to compare with, and the held prefill
 // figure (carried between prefill units) is dropped, so nothing from before is reported as now.
-function resetRates() { previous = null; lastPrefill = null; }
+function resetRates() { previous = null; lastPrefill = null; prefillMarks = []; }
+
+// Prefill counters ({tok, sec}) at each poll where a unit landed, since prefill last went idle; the
+// first mark is the poll before the first unit, so a run always has a starting point.
+const PREFILL_WINDOW_S = 10;
+let prefillMarks = [];
+// Tokens over prefill seconds from the newest mark at least PREFILL_WINDOW_S prefill seconds back
+// (or from the start of this run of prefill, when it is shorter than that) to the latest mark.
+function windowPrefill() {
+  const last = prefillMarks[prefillMarks.length - 1];
+  for (let i = prefillMarks.length - 2; i > 0; i--) {
+    if (last.sec - prefillMarks[i].sec >= PREFILL_WINDOW_S) { prefillMarks = prefillMarks.slice(i); break; }
+  }
+  const first = prefillMarks[0];
+  return last.sec > first.sec ? (last.tok - first.tok) / (last.sec - first.sec) : null;
+}
 function onMetrics(text, now) {
   const m = parseMetrics(text);
   let decode = null, prefill = null, accept = null;
   if (previous) {
     const dt = (now - previous.t) / 1000;
     decode = rate(m, previous.m, 'ninfer_decode_tokens_total', dt);
-    // The counters advance once per prefill unit (a chunk of thousands of tokens), so a plain
-    // tokens/dt reads 0 between units and spikes when one lands. Tokens over the prefill time
-    // spent is the real throughput; between units, hold it while a prefill is still running.
+    // The counters advance once per prefill unit, and units differ a lot: a long prompt with images
+    // or many messages runs as calls of 100 to 8,192 tokens, each at its own speed (300 to 2,800
+    // tok/s measured on one V100 prompt). One poll's tokens over its seconds is one unit's speed,
+    // which jumps about. Tokens over the prefill time spent across the last PREFILL_WINDOW_S
+    // seconds of prefill is the throughput people read; between units, hold it while a prefill
+    // is still running.
     const ptok = rate(m, previous.m, 'ninfer_prefill_tokens_total', 1);
     const psec = rate(m, previous.m, 'ninfer_prefill_seconds_total', 1);
     // psec can advance for partial progress before ptok does, so test ptok first.
-    if (ptok !== null && psec !== null && ptok > 0 && psec > 0) prefill = ptok / psec;
-    else if (ptok === 0 && m.get('ninfer_requests_prefilling') > 0) prefill = lastPrefill;
-    else if (ptok !== null) prefill = 0;
+    if (ptok !== null && psec !== null && ptok > 0 && psec > 0) {
+      const mark = (x) => ({ tok: x.get('ninfer_prefill_tokens_total'), sec: x.get('ninfer_prefill_seconds_total') });
+      if (!prefillMarks.length) prefillMarks.push(mark(previous.m));
+      prefillMarks.push(mark(m));
+      prefill = windowPrefill();
+    } else if (ptok === 0 && m.get('ninfer_requests_prefilling') > 0) prefill = lastPrefill;
+    else if (ptok !== null) { prefill = 0; prefillMarks = []; }
+    else prefillMarks = [];   // a counter went back (a restart): nothing before it compares
     lastPrefill = prefill;
     const drafted = rate(m, previous.m, 'ninfer_spec_decode_draft_tokens_total', dt);
     const accepted = rate(m, previous.m, 'ninfer_spec_decode_accepted_tokens_total', dt);
