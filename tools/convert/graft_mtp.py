@@ -19,6 +19,15 @@ the artifact's drafter is not that source's conversion, or when another process 
 writing it saves the drafter's current bytes and a manifest to ``--backup``; ``--restore BACKUP`` writes them
 back. ``--dry-run`` converts and compares only (an artifact that already holds the update reports so).
 
+Stop every server of the artifact first: the write is in place, so a reader would see a mix of old and new
+drafter bytes while it runs (a few seconds). The open-file check is a scan of ``/proc``, and a process can open
+the artifact after the scan, so the scan runs again after the write and read-back and fails loudly (exit 2,
+the artifact itself written and verified) if anything opened it meanwhile: restart that process. An exclusive
+``flock`` on every artifact file, held through the write and read-back, keeps a second graft or restore out;
+``ninfer-serve`` does not take that lock, so it does not keep a server out. ``--force`` skips the open-file
+checks and is unsafe while anything reads the artifact. An atomic swap would need a second copy of the
+artifact (25-60 GB), which is what this tool exists to avoid.
+
 The converted objects are staged in a file (in the backup directory, or the system temporary directory for a
 dry run) rather than in memory, so the tool needs about as much free disk as the drafter (0.6-1 GB for
 Qwen4-35B-A3B) and little RAM.
@@ -27,6 +36,7 @@ Qwen4-35B-A3B) and little RAM.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -36,6 +46,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # Windows: no flock
+    fcntl = None
 
 from tools.artifact.file_io import IO_CHUNK_BYTES, datasync, discard_cached_pages, pread, pwrite
 from tools.artifact.framing import PAYLOAD_ALIGNMENT
@@ -274,6 +289,27 @@ def _open_elsewhere(paths: list[Path]) -> list[int]:
     return sorted(found)
 
 
+@contextlib.contextmanager
+def _exclusive(paths: list[Path]) -> Iterator[None]:
+    """Holds an exclusive ``flock`` on every file of the artifact: a second graft or restore is refused, not
+    interleaved. Advisory only (the server does not take it); a no-op where ``fcntl`` is missing."""
+    if fcntl is None:
+        yield
+        return
+    fds = []
+    try:
+        for path in paths:
+            fds.append(os.open(path, os.O_RDONLY))
+            try:
+                fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise GraftError(f"{path} is locked by another graft or restore; wait for it to finish") from None
+        yield
+    finally:
+        for fd in fds:
+            os.close(fd)  # closing releases the lock
+
+
 def _framing_digest(artifact: Artifact) -> str:
     """A digest of every file's header and the directory: what a patch must leave untouched."""
     digest = hashlib.sha256()
@@ -341,17 +377,23 @@ def _patch(artifact: Artifact, objects: dict[str, TensorObject], source: Callabl
     """Write *source*'s bytes over *objects*; checks that the framing and the neighbouring bytes did not change
     and that every object reads back with its expected digest."""
     files = [artifact.file_path(i) for i in range(len(artifact.directory.files))]
-    holders = _open_elsewhere(files)
-    if holders and not force:
-        raise GraftError(f"processes {holders} have the artifact open; stop them first (or pass --force)")
-    framing, around = _framing_digest(artifact), _neighbours(artifact, objects.values())
-    _write_objects(artifact, objects, source)
-    if _framing_digest(artifact) != framing or _neighbours(artifact, objects.values()) != around:
-        raise GraftError("bytes outside the drafter objects changed; restore the backup")
-    if _current(artifact, objects) != digests:
-        raise GraftError("an object reads back differently from what was written; restore the backup")
+    with _exclusive(files):
+        holders = _open_elsewhere(files)
+        if holders and not force:
+            raise GraftError(f"processes {holders} have the artifact open; stop them first (or pass --force)")
+        framing, around = _framing_digest(artifact), _neighbours(artifact, objects.values())
+        _write_objects(artifact, objects, source)
+        if _framing_digest(artifact) != framing or _neighbours(artifact, objects.values()) != around:
+            raise GraftError("bytes outside the drafter objects changed; restore the backup")
+        if _current(artifact, objects) != digests:
+            raise GraftError("an object reads back differently from what was written; restore the backup")
+        # The first scan cannot see a process that opened the artifact after it; this one can (module docstring).
+        late = sorted(set(_open_elsewhere(files)) - set(holders))
     progress(f"wrote {len(objects)} objects ({sum(o.bytes for o in objects.values()) / 2**20:.1f} MiB); "
              "read back exactly; directory, headers and neighbouring bytes unchanged")
+    if late and not force:
+        raise GraftError(f"processes {late} opened the artifact while it was being written and may hold a mix of old "
+                         "and new drafter bytes; the artifact itself is written and verified: restart them")
 
 
 def _save_backup(backup: Path, artifact: Artifact, objects: dict[str, TensorObject], current: dict[str, str],
@@ -470,7 +512,7 @@ def main(argv=None) -> int:
     parser.add_argument("--backup", type=Path, help="directory to save the current drafter bytes to (required to write)")
     parser.add_argument("--restore", type=Path, metavar="BACKUP", help="write a backup's bytes back instead")
     parser.add_argument("--dry-run", action="store_true", help="convert and compare only; write nothing")
-    parser.add_argument("--force", action="store_true", help="write although another process has the artifact open")
+    parser.add_argument("--force", action="store_true", help="write although another process has the artifact open (unsafe while anything reads it)")
     args = parser.parse_args(argv)
     try:
         if args.restore is not None:

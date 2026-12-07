@@ -161,7 +161,7 @@ flag set:
 | `qwen36-35b-a3b-tuned-mtp.json`, `qwen36-35b-a3b-tuned-none.json` | Qwen3.6-35B-A3B `tuned`, one per `NINFER_SPEC` |
 | `qwen38-27b-int8.json`, `qwen38-27b-c8.json` | the reference profiles: every flag |
 | `qwen38-flash-next-tuned.json` | Qwen3.8-Flash-Next: INT8 KV, the prefill chunk, the request queue and the tuned speed options. Not `--mtp-joint-acceptance` and `--gdn-async-commit`: the server refuses those without `--spec mtp`, so the launchers add them with it |
-| `qwen4-35b-a3b-tuned.json` | Qwen4-35B-A3B (Tesla V100, `run.sh` and `run-v100.sh`): INT8 KV, the prefill chunk, the request queue and the speed options the router measured (`--shared-expert-stream`, `--gdn-head-map`, `--moe-precast-input`). None of Flash-Next's H = 2560-only options. MTP2, `--cpu-verify-misses`, `--vision`, 1M context and the n-gram volume come from the launchers |
+| `qwen4-35b-a3b-tuned.json` | Qwen4-35B-A3B (Tesla V100, `run.sh` and `run-v100.sh`): INT8 KV, the prefill chunk, the request queue and the speed options the router measured (`--shared-expert-stream`, `--gdn-head-map`, `--moe-precast-input`). None of Flash-Next's H = 2560-only options. The drafting (`--spec mtp --draft-tokens 3`, or `--spec dflash2` with 7 when the DFlash2 drafter is downloaded), `--cpu-verify-misses`, `--vision`, 1M context and the n-gram volume come from the launchers |
 
 The launchers keep what differs between the platforms or is decided at start, and pass it after
 `--config`, where the command line wins over the file: the context, KV pool and lanes of the

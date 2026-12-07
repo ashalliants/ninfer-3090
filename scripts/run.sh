@@ -52,7 +52,7 @@
 # QWEN4-35B-A3B: the same engine path as Flash-Next (qwen4exp), with the flags the V100 router serves it
 # with (profiles/qwen4-35b-a3b-tuned.json plus the block below): one request at a time, a 1,048,576-token
 # context in INT8 KV, RadixArk's DFlash2 drafter beside MTP when download-model.sh fetched it
-# (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR; up to 7 drafts, else MTP's 2;
+# (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR; up to 7 drafts, else 2 of MTP's, fixed in the engine;
 # NINFER_SPEC=mtp for MTP alone; with DFlash2, n-gram copies of text the request already holds unless NINFER_NGRAM=off),
 # MTP with up to 3 drafts without it (NINFER_DRAFT_TOKENS; 3 since Qwen's 2026-12-07 MTP weights), staged drafts and CPU-computed
 # verification misses, images (NINFER_VISION=off: text only), the reasoning-loop guard at conclude
@@ -669,7 +669,7 @@ case "$model_key/$profile" in
            "$NINFER_CONCURRENCY" >&2; exit 2 ;;
     esac
     # DFlash2 (RadixArk's drafter, which download-model.sh fetches into qwen4-35b-a3b-dflash2/ beside the
-    # model) drafts beside MTP when its folder is there: up to 7 drafts a round, MTP's 2 whenever DFlash2
+    # model) drafts beside MTP when its folder is there: up to 7 drafts a round, 2 of MTP's (fixed in the engine) whenever DFlash2
     # is not confident. Without the folder, MTP alone. NINFER_SPEC=mtp|dflash2|none chooses explicitly.
     q4_dflash2="${NINFER_DFLASH2_DIR:-$(dirname -- "$MODEL")/qwen4-35b-a3b-dflash2}"
     if [[ -f "$q4_dflash2/model.safetensors" ]]; then SPEC="${NINFER_SPEC:-dflash2}"; else SPEC="${NINFER_SPEC:-mtp}"; fi

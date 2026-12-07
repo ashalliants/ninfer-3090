@@ -597,7 +597,7 @@ for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --vision-residency
   refuse_flag 'Qwen4-35B-A3B default' "$recorded" "$flag"
 done
 # With RadixArk's DFlash2 drafter downloaded (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR),
-# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher stays on MTP2.
+# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher drafts with MTP alone, 3 drafts.
 mkdir -p -- "$tmp/q4-df2" && touch "$tmp/q4-df2/model.safetensors"
 recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)"
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
