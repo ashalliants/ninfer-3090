@@ -2436,13 +2436,13 @@ int test_small_context_keeps_an_image_that_fits() {
 
 // A request holds all of its prepared patches until the Program has them, so its images must fit
 // the live capacity together. One that does not is refused at once (media_budget_exceeded), not
-// left waiting on memory it holds itself; the minimum capacity is one largest item.
+// left waiting on memory it holds itself.
 int test_media_past_the_live_capacity_is_refused() {
+    constexpr std::size_t kTokenBytes = 12 * 1024; // prepared patches per Vision token
     ninfer::models::qwen3_5::FrontendOptions options;
     options.vision_enabled   = true;
     options.max_context      = 32'768;
-    options.media_live_bytes = static_cast<std::size_t>(
-        ninfer::models::qwen3_5::minimum_media_live_bytes(options.max_context));
+    options.media_live_bytes = 16'384 * kTokenBytes; // 192 MiB
     const Frontend frontend  = make_frontend(resources(), options);
     // 1024x1024 is 1,024 tokens, 12 MiB of patches: twenty are 240 MiB, past 192 MiB.
     int failures = check(throws_request_kind(ninfer::RequestErrorKind::MediaBudgetExceeded,
@@ -2454,17 +2454,37 @@ int test_media_past_the_live_capacity_is_refused() {
     const auto prepared = frontend.prepare(block_images_input(15, 0, 1024, 1024));
     failures += check(FrontendFactory::inspect(prepared).vision_items.size() == 15,
                       "media within the live capacity was refused");
+    return failures;
+}
+
+// The least live capacity is one item at the configured size: --vision-max-merged lowers it with
+// the pixel ceilings, so a small live budget beside a small per-item bound is accepted.
+int test_live_capacity_minimum_follows_the_item_bound() {
+    constexpr std::size_t kTokenBytes = 12 * 1024;
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled           = true;
+    options.max_context              = 32'768;
+    options.vision_max_merged_tokens = 256;
+    options.media_live_bytes         = 256 * kTokenBytes; // 3 MiB, against 192 MiB at 16,384
+    const Frontend frontend          = make_frontend(resources(), options);
+    // 512x512 is 256 tokens, the bound: one fits, two (6 MiB) are refused at once.
+    const auto prepared = frontend.prepare(block_images_input(1));
+    const auto& data    = FrontendFactory::inspect(prepared);
+    int failures        = check(data.vision_items.size() == 1 && data.prepare.vision_tokens == 256,
+                                "an item at the configured bound was refused by a live capacity "
+                                "that holds it");
+    failures += check(throws_request_kind(ninfer::RequestErrorKind::MediaBudgetExceeded,
+                                          [&] { (void)frontend.prepare(block_images_input(2)); }),
+                      "two items past the small live capacity were not refused");
 
     ninfer::models::qwen3_5::FrontendOptions small = options;
     small.media_live_bytes -= 1;
     failures += check(throws_invalid_argument([&] { (void)make_frontend(resources(), small); }),
-                      "a live capacity below one largest item was accepted");
-    small.max_context      = 1'048'576; // the per-item ceiling, not the context, sets the minimum
-    small.media_live_bytes = static_cast<std::size_t>(
-        ninfer::models::qwen3_5::minimum_media_live_bytes(small.max_context));
-    failures += check(small.media_live_bytes ==
-                          ninfer::models::qwen3_5::kMaximumVisionItemTokens * 12 * 1024,
-                      "the minimum live capacity at a 1M context is not one largest item");
+                      "a live capacity below one item at the configured bound was accepted");
+    small.max_context      = 128; // a context smaller than the bound lowers it further
+    small.media_live_bytes = 128 * kTokenBytes;
+    failures += check(!throws_invalid_argument([&] { (void)make_frontend(resources(), small); }),
+                      "a live capacity of one context-sized item was refused");
     return failures;
 }
 
@@ -4268,6 +4288,7 @@ int main() {
     failures += test_images_past_the_context_are_refused();
     failures += test_small_context_keeps_an_image_that_fits();
     failures += test_media_past_the_live_capacity_is_refused();
+    failures += test_live_capacity_minimum_follows_the_item_bound();
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);

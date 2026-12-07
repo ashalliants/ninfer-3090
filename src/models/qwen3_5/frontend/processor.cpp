@@ -524,13 +524,17 @@ struct MediaDemand {
 MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptions& options,
                           const media::decode::Policy& policy, MediaPreprocessCache& cache,
                           PartDigests& digests) {
+    // A video's grid is only known once it is scanned, so it is counted at the most any item can
+    // take (the per-item enforcement holds every item to that, and the context to its own).
     const std::uint64_t video_bytes =
         std::min(kMaximumVisionItemRawPatches, options.max_raw_patches) * kPatchFeatures *
         sizeof(std::uint16_t);
     MediaDemand demand;
+    std::size_t videos = 0;
     for (const ChatPart* part : parts) {
         if (part->kind != ChatPartKind::Image) {
             demand.patch_bytes += video_bytes;
+            ++videos;
             continue;
         }
         const auto [width, height] = probe_image_extent(*part, cache, policy, digests);
@@ -538,6 +542,17 @@ MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptio
         demand.image_tokens += tokens;
         demand.patch_bytes += tokens * kPreparedPatchBytesPerVisionToken;
         ++demand.images;
+    }
+    // When that worst case would not fit the live capacity (a small --media-live-mib beside a small
+    // per-item bound), scan the videos for their real grids instead of refusing the request.
+    if (videos != 0 && demand.patch_bytes > cache.live_capacity_bytes()) {
+        demand.patch_bytes -= videos * video_bytes;
+        for (const ChatPart* part : parts) {
+            if (part->kind == ChatPartKind::Image) { continue; }
+            demand.patch_bytes += item_vision_tokens(inspect_video_item(part->media.bytes, options,
+                                                                        policy)) *
+                                  kPreparedPatchBytesPerVisionToken;
+        }
     }
     return demand;
 }
@@ -1027,6 +1042,14 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
     const std::size_t count = encode_rendered_chat(tokenizer_, rendered).input_ids.size();
     check_preparation_control(control, "tokenization");
     return count;
+}
+
+std::uint64_t nominal_item_vision_tokens(const ProcessorOptions& options) {
+    const std::uint64_t pixels_per_token = static_cast<std::uint64_t>(kFactor) * kFactor;
+    const std::uint64_t image = (options.image_max_pixels + pixels_per_token - 1) / pixels_per_token;
+    const std::uint64_t video = (options.video_max_pixels + pixels_per_token * kTemporal - 1) /
+                                (pixels_per_token * kTemporal);
+    return std::min({kMaximumVisionItemTokens, options.max_vision_tokens, std::max(image, video)});
 }
 
 void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens) {

@@ -32,16 +32,6 @@ inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
 
-// The largest one media item can be under a context of `max_context` tokens.
-[[nodiscard]] constexpr std::uint64_t vision_item_token_capacity(std::uint64_t max_context) noexcept {
-    return max_context < kMaximumVisionItemTokens ? max_context : kMaximumVisionItemTokens;
-}
-
-// The least --media-live-mib can be: one largest item's prepared patches.
-[[nodiscard]] constexpr std::uint64_t minimum_media_live_bytes(std::uint64_t max_context) noexcept {
-    return vision_item_token_capacity(max_context) * kPreparedPatchBytesPerVisionToken;
-}
-
 struct PreparedMediaPayload {
     // Exact row-major BF16 input consumed by the Vision patch projection.
     std::unique_ptr<std::uint16_t[]> patches;

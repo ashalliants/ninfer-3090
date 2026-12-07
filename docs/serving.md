@@ -2055,8 +2055,11 @@ screenshot is not probed again on later turns.
 `--media-live-mib` together (2,048 MiB by default: about 170,000 image tokens, or 150 such
 screenshots, in one prompt). A request whose media needs more is refused at once with HTTP 400
 `media_budget_exceeded`, naming what it needs; raise `--media-live-mib` for longer screenshot
-sessions, at 12 MiB of RAM per 1,000 image tokens. The live budget must hold at least one largest
-item (16,384 tokens, 192 MiB; less at a context shorter than that). Preparing requests reserve
+sessions, at 12 MiB of RAM per 1,000 image tokens. The live budget must hold at least one item at
+the configured size: the model's pixel ceilings as lowered by `--vision-max-merged`, at most 16,384
+tokens (192 MiB) and at most the context, so `--vision-max-merged 256` with `--media-live-mib 3` is
+accepted. A video is counted at the largest an item may be until it is scanned; when that would
+not fit the live budget, the request's videos are scanned first for their real size. Preparing requests reserve
 their payloads' bytes from it before they decode anything, so two requests can never each hold part
 of what the other is waiting for. Images inside the cached prefix are still decoded (or taken from
 the media cache) on every turn, though only the new ones go through the Vision tower.
@@ -3213,7 +3216,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--dspark-adaptive on\|off` | Inkling-2 `--spec dspark`: each round drafts 1 to `--draft-tokens`, the count the request's recent acceptance and the measured round costs favour; `off` drafts `--draft-tokens` every round. Only speed changes, never the output | `on` |
 | `--dspark-window auto\|N` | Inkling-2 `--spec dspark` only (refused otherwise, `auto` included): the drafter's global layer attends over the last N context positions (`0`: the whole context; else at least the drafter's sliding window). Only the drafts change, never the output. `auto` keeps the whole context when it fits beside `--max-context` and falls back to 32768, then 16384 | `auto` |
 | `--vision-residency resident\|overlay` | `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from free KV pages, or from the evict-ranked text weight tail when those fall short, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management. Inkling-2: the tower stays pinned and is copied into the text workspace for each image (about 0.2 s an image; it saves memory only at a prefill chunk of 512 or more), see [the Inkling-2 notes](maintainer/inkling2-model.md#context-with-dspark-and-vision) | `resident` |
-| `--vision-max-merged N` | merged-token budget of one media item, `[64, 16384]`; larger images and video frame pairs are downscaled at preprocessing instead of being rejected, and the overlay window is sized for it | 16384 |
+| `--vision-max-merged N` | merged-token budget of one media item, `[64, 16384]`; larger images and video frame pairs are downscaled at preprocessing instead of being rejected, and the overlay window is sized for it. It bounds one item only: a prompt's items together may take the whole context. The least `--media-live-mib` may be is one item at this size (12 KiB per token) | 16384 |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--numeric-tripwire [--numeric-tripwire-limit F\|inf]` | debugging aid for the quality trades: a few small probes in every decode round look for NaN, infinity and values beyond the limit (default `65504`, the FP16 maximum; `inf` reports only NaN and infinity) and log the first sighting as one `WARN` line, without stopping generation or failing a request. Single device, Qwen3.5 family. See [numeric tripwire](maintainer/quality-trade-experiments.md#numeric-tripwire----numeric-tripwire) | off, and then free |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -3401,8 +3404,8 @@ other work advanced during Replay without relying on periodic scheduler gauges. 
 only with request logging and add no per-token records.
 
 For `server_start.memory`, `workspace.capacity_bytes` is the only physical workspace allocation.
-When Vision is enabled, `vision_workspace` reports the aggregate prompt and maximum-item token
-bounds plus encode peak and handoff layout/usage within that same allocation; these bytes must not
+When Vision is enabled, `vision_workspace` reports the aggregate prompt token bound (the context:
+a prompt's media has no cap of its own) and the maximum-item token bound, plus encode peak and handoff layout/usage within that same allocation; these bytes must not
 be added to `workspace.capacity_bytes`. The field is `null` when Vision is disabled.
 
 `request_done.engine_timing` separates FIFO `queue_wait_seconds`, blocking
@@ -3648,7 +3651,7 @@ the cycles that held the prefill back. Off by default.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Each media request reserves its prepared payloads' bytes (at least one
-largest item's) from `--media-live-mib` before it decodes anything, and a request that needs more
+item's at the configured size) from `--media-live-mib` before it decodes anything, and a request that needs more
 than the whole limit is refused with `media_budget_exceeded`. Waiting media requests retain the same
 cancellation and timeout deadline. Model output is bounded by the same finite request count and
 each request's effective output-token limit; output callbacks and network serialization run

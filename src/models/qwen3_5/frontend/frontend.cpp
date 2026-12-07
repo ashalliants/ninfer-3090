@@ -714,13 +714,16 @@ public:
         processor.max_raw_patches   = std::uint64_t{options.max_context} * kRawPatchesPerVisionToken;
         if (vision_enabled) {
             // Items are prepared and encoded one at a time, so the live capacity must hold one
-            // largest item; a prompt whose items together need more than it holds is refused.
-            const std::uint64_t minimum_live = minimum_media_live_bytes(options.max_context);
+            // item at the configured pixel ceilings (--vision-max-merged lowers them); a prompt
+            // whose items together need more than it holds is refused.
+            const std::uint64_t minimum_live =
+                fi::nominal_item_vision_tokens(processor) * kPreparedPatchBytesPerVisionToken;
             if (minimum_live > options.media_live_bytes) {
                 throw std::invalid_argument(
-                    "media live-byte capacity (--media-live-mib) cannot hold one largest Vision "
-                    "item: it needs at least " +
-                    std::to_string((minimum_live + (1U << 20) - 1) >> 20) + " MiB at this context");
+                    "media live-byte capacity (--media-live-mib) cannot hold one Vision item at "
+                    "the configured size: it needs at least " +
+                    std::to_string((minimum_live + (1U << 20) - 1) >> 20) +
+                    " MiB (lower --vision-max-merged or raise --media-live-mib)");
             }
             media_cache = std::make_shared<fi::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,

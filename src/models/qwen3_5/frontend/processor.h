@@ -101,6 +101,12 @@ struct ProcessorOptions {
     int video_max_frames                   = 768;
 };
 
+// Vision tokens of one media item at the configured pixel ceilings (the artifact's, lowered by
+// --vision-max-merged), at most kMaximumVisionItemTokens and the context. What one item normally
+// takes: the least the live capacity must hold. Resize rounding can take an unusual item a little
+// past it; such an item is measured, and refused only if the request then does not fit.
+[[nodiscard]] std::uint64_t nominal_item_vision_tokens(const ProcessorOptions& options);
+
 // Clamps the smart-resize pixel ceilings so one image, or one two-frame video group, never
 // exceeds merged_tokens after resizing; oversized media downscales instead of being rejected.
 void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens);
