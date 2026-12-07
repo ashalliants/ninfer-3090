@@ -155,6 +155,13 @@ struct SavedState {
     std::vector<std::uint32_t> ranked;
 };
 
+// Which experts to load into `room` free frames: `first` that is not resident, then the best other
+// used experts that are not resident, each group by LFRU score best first (ties to the lower key);
+// with `unused_too`, then experts no use has scored yet, in key order. Never repeats a key or
+// names a resident one.
+std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::size_t room,
+                                              std::span<const std::uint32_t> first, bool unused_too);
+
 // ---------------------------------------------------------------------------- frames
 
 // Frames of the device pool. A frame whose expert was evicted is reusable only once every round

@@ -496,7 +496,7 @@ std::uint32_t ExpertResidency::give_back(FrameLease& lease, cudaStream_t compute
 
 std::uint32_t ExpertResidency::fill_free(cudaStream_t compute) {
     commands_.clear();
-    return refill(compute, {});
+    return refill(compute, {}, /*unused_too=*/true);
 }
 
 std::uint32_t ExpertResidency::settle_return(cudaStream_t compute, std::size_t displaced_from, bool refill) {
@@ -520,36 +520,11 @@ std::uint32_t ExpertResidency::settle_return(cudaStream_t compute, std::size_t d
     return loaded;
 }
 
-std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std::uint32_t> first) {
+std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std::uint32_t> first, bool unused_too) {
     // `first` that is not resident, then the best other experts that are not resident, each by LFRU
     // score, best first (ties to the lower key), into the free frames: without it free frames would
     // fill only at the decode promotion rate. The best land first.
-    const auto& policy = controller_->policy();
-    const auto order   = [&](std::vector<std::pair<double, std::uint32_t>>& ranked, std::size_t take) {
-        std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(take), ranked.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-    };
-    std::size_t room = controller_->free_frames();
-    std::vector<std::uint32_t> keys;
-    std::vector<std::pair<double, std::uint32_t>> ranked;
-    for (const std::uint32_t key : first) {
-        if (key < policy.num_keys() && !policy.resident(key)) { ranked.emplace_back(policy.score(key), key); }
-    }
-    std::size_t take = std::min(room, ranked.size());
-    order(ranked, take);
-    for (std::size_t i = 0; i < take; ++i) { keys.push_back(ranked[i].second); }
-    room -= take;
-    if (room != 0) {
-        std::vector<std::uint8_t> chosen(policy.num_keys(), 0);
-        for (const std::uint32_t key : keys) { chosen[key] = 1; }
-        ranked.clear();
-        for (std::uint32_t key = 0; key < policy.num_keys(); ++key) {
-            if (!chosen[key] && !policy.resident(key) && policy.count(key) > 0) { ranked.emplace_back(policy.score(key), key); }
-        }
-        take = std::min(room, ranked.size());
-        order(ranked, take);
-        for (std::size_t i = 0; i < take; ++i) { keys.push_back(ranked[i].second); }
-    }
+    const auto keys = expert_cache::select_refill_keys(controller_->policy(), controller_->free_frames(), first, unused_too);
     const std::uint32_t loaded = keys.empty() ? 0 : controller_->seed(keys, {}, commands_);
     issue_loads(compute); // with any load commands_ already held (a give-back's queued experts)
     return loaded;

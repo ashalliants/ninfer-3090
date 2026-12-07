@@ -17,6 +17,15 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B fresh start fills the expert cache (2026-12-07)
+
+On a slow link (the V100's x4 eGPU), the startup fills every free expert frame in the background,
+including experts no saved state has seen. With no saved state, the first 16,780-token prompt took
+**12.6 s** to the first token at a 100% expert hit rate, against 1 min 58 s at 7.2% before (a
+Q5_K/Q6_K-expert requant whose frames hold every expert, router flags, 200 W). Warm starts are
+unchanged; the published Q8_0 build was not re-measured. Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an x16 link does not take this path).
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (2026-12-04)
 
 The model's first figures, served through `ninfer-serve` at 200 W, 2026-12-04, with no thermal

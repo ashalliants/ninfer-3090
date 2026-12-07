@@ -346,6 +346,12 @@ beside it, which takes over from the next start. A default of another model, ano
 or a damaged one is skipped with a line in the log. `--no-expert-state` starts empty and does not
 read the default. No default ships with any model yet, so nothing changes until one is present.
 
+On a slow PCIe link (under half of x16 Gen3, such as a V100 eGPU) the startup then fills every
+frame still free in the background: experts the state has seen first, most-used first, then the
+others. A card whose frames hold every expert (Qwen4-35B-A3B with Q5_K/Q6_K experts on a 32 GB V100)
+then has them all resident before the first long prompt, even with no state. Before, a fresh start
+left those frames empty and the first prompts streamed experts over the link.
+
 To make one for a release, run a representative session so the saved state fills, stop the server,
 and rewrite the saved state with the artifact's identity (the tool is built with the apps, in
 `build/tools/`):
