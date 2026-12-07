@@ -89,6 +89,7 @@ if /i "%~1"=="qwen36-35b-a3b" goto :model_qwen36_35b_a3b
 if /i "%~1"=="qwen38-flash-next" goto :model_qwen38_flash_next
 if /i "%~1"=="qwen38-flash-next-iq3" goto :model_qwen38_flash_next_iq3
 if /i "%~1"=="qwen4-35b-a3b-q4-k-xl" goto :model_qwen4_35b_a3b_q4_k_xl
+if /i "%~1"=="qwen4-35b-a3b-iq4-xs" goto :model_qwen4_35b_a3b_iq4_xs
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
 if /i "%~1"=="-h" goto :usage_help
@@ -108,11 +109,13 @@ echo   7 = Inkling-2-Mini                  inkling2-mini
 echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, slower; preview)
 echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Linux only; needs 64 GB of RAM)
 echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
+echo   A = Qwen4-35B-A3B UD-IQ4_XS        qwen4-35b-a3b-iq4-xs   (RTX 3090, needs 32 GB of RAM; smaller and faster)
 echo.
-choice /c 1234567890 /n /m "Choose 1-9 or 0: "
+choice /c 1234567890A /n /m "Choose 1-9, 0 or A: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 11 goto :model_qwen4_35b_a3b_iq4_xs
 if errorlevel 10 goto :model_qwen4_35b_a3b_q4_k_xl
 if errorlevel 9 goto :model_qwen4_35b_a3b
 if errorlevel 8 goto :model_qwen38_27b_qad
@@ -144,6 +147,7 @@ echo   qwen36-35b-a3b
 echo   qwen38-flash-next (preview)
 echo   qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)
 echo   qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)
+echo   qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)
 echo   inkling2-mini
 echo   qwen4-35b-a3b (Tesla V100, Linux)
 exit /b 0
@@ -278,6 +282,28 @@ set "EXPECTED_SHA256=2167c0c0ff2ebb5d9dcf7ea5c8289ce13239bdc5104aac053af79a3b8cf
 set "LABEL=the Inkling-2-Mini model for the RTX 3090 (22.3 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_INKLING2_ARTIFACT"
 set "DFLASH2=1"
+goto :model_selected
+
+rem Unsloth's UD-IQ4_XS build of Qwen4-35B-A3B (Apache-2.0), with the model's own MTP drafter and no vision
+rem tower. Smaller than UD-Q4_K_XL, so every routed expert fits in the 3090's VRAM. Its own n-gram volume
+rem (the model is bound to it) is in the same repository; both files are pinned to the revision that holds them.
+:model_qwen4_35b_a3b_iq4_xs
+set "ARTIFACT=qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090"
+set "REVISION=c4a9e5e06fd93c8802c24879b4460f4a8704fa71"
+set "EXPECTED_SIZE=20906075904"
+set "EXPECTED_SHA256=3e6590c2ee8340f291d251e0f3a35300076c85cbac11d30bb9fe2ac7c545cb32"
+set "NGRAM_NAME=qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer.ngram"
+set "NGRAM_REVISION=c4a9e5e06fd93c8802c24879b4460f4a8704fa71"
+set "NGRAM_SIZE=11703123968"
+set "NGRAM_SHA256=49ed1369d7c8222e6718e1fad046d42a81b4a5e7e3f2a62947bacee9184fb017"
+set "NGRAM_GIB=10.9"
+set "NGRAM_FREE=11"
+set "NGRAM_TITLE=Qwen4-35B-A3B"
+set "MODEL_KEY=qwen4-35b-a3b-iq4-xs"
+set "LABEL=the Qwen4-35B-A3B UD-IQ4_XS model (19.5 GiB)"
+set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
 rem Qwen4-35B-A3B from Unsloth's Q8_0 GGUF with the MTP drafter and the vision tower. Its volume is not
@@ -557,6 +583,7 @@ echo N-gram volume ready: !NGRAM_PATH!
 echo.
 if /i "%MODEL_KEY%"=="qwen4-35b-a3b" goto :ngram_summary_v100
 if /i "%MODEL_KEY%"=="qwen4-35b-a3b-q4-k-xl" goto :ngram_summary_serve
+if /i "%MODEL_KEY%"=="qwen4-35b-a3b-iq4-xs" goto :ngram_summary_serve_iq4
 echo Start it with:
 if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo   set "NINFER_NGRAM_VOLUME=!NGRAM_PATH!"
 if defined NINFER_MODEL_DIR echo   set "NINFER_MODEL_DIR=!MODEL_DIR_FULL!"
@@ -567,6 +594,13 @@ rem The UD-Q4_K_XL build has no run.bat key yet: the ninfer-serve line from its 
 :ngram_summary_serve
 echo Start it with ninfer-serve ^(the flags from its model card's "Run it" section^):
 echo   ninfer-serve "!MODEL!" --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4
+if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo with --ngram-volume "!NGRAM_PATH!" added ^(the volume is not beside the model^).
+echo.
+exit /b 0
+rem The UD-IQ4_XS build has no run.bat key yet either: the ninfer-serve line from its model card.
+:ngram_summary_serve_iq4
+echo Start it with ninfer-serve ^(the flags from its model card's "Run it" section^):
+echo   ninfer-serve "!MODEL!" --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --prefill-cpu-share 0.4
 if /i not "!NGRAM_DIR!"=="!MODEL_DIR_FULL!" echo with --ngram-volume "!NGRAM_PATH!" added ^(the volume is not beside the model^).
 echo.
 exit /b 0
