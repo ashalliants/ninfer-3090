@@ -309,6 +309,14 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                               } catch (const std::invalid_argument&) { return std::nullopt; }
                           });
     };
+    // Waits for a probe on this thread, polling the request's checkpoint so a cancellation or
+    // deadline that arrives mid-wait throws here (raising `abandon` as the frame unwinds) instead
+    // of blocking until the probe has rendered the whole conversation.
+    const auto await_probe = [&](std::future<Probe>& probe) {
+        while (probe.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready)
+            check_preparation_control(control, "chat template");
+        return probe.get();
+    };
     if (new_turn && input_bytes >= options.parallel_probe_bytes) {
         Json history                     = context;
         history["add_generation_prompt"] = false;
@@ -364,7 +372,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (const auto it = prefix_cache.find(count); it != prefix_cache.end()) return it->second;
         std::optional<std::size_t> boundary;
         if (count == messages.size() && history_probe.valid()) {
-            const Probe rendered = history_probe.get();
+            const Probe rendered = await_probe(history_probe);
             check_preparation_control(control, "chat template");
             if (rendered && same_prefix(output, *rendered, rendered->text.size()))
                 boundary = rendered->text.size();
@@ -472,7 +480,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     bool retain_open_turn = context.value("preserve_thinking", false);
     if (first_tail_assistant && layout.messages[*first_tail_assistant].closed &&
         next_turn_probe.valid()) {
-        const Probe next_turn = next_turn_probe.get();
+        const Probe next_turn = await_probe(next_turn_probe);
         check_preparation_control(control, "chat template");
         const auto history_bytes = generation_begin.value_or(output.text.size());
         retain_open_turn         = next_turn && same_prefix(*next_turn, output, history_bytes);
