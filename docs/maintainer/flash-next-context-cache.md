@@ -114,7 +114,7 @@ while a colder conversation holds the tier. That turn prefilled 135K tokens (abo
 turns in a row.
 
 Gates: `ninfer_qwen4_exp_endpoint_room_test` (the fold and the victim choice, host only) and
-`ninfer_qwen4_exp_endpoint_room_real_test` (a 20-turn chat through the frontend on a 384 MiB Host
+`ninfer_qwen4_exp_endpoint_room_real_test` (a 40-turn chat through the frontend on a 512 MiB Host
 tier: no endpoint skipped, and at least one kept by releasing superseded points; real artifact).
 
 ## Host tier

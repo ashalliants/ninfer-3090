@@ -154,7 +154,7 @@
 //
 //   ninfer_qwen4_exp_engine_real_test --resident [--mtp K] [--host-mib N] [--generate N] [--max-context N]
 //
-// Endpoint room mode (endpoint_room_check below): a 20-turn chat through the frontend (preserve
+// Endpoint room mode (endpoint_room_check below): a 40-turn chat through the frontend (preserve
 // thinking, a private anchor at the prompt's end, as the router sends), each turn the previous
 // messages plus the reply and a new user message, on a small Host tier. No turn may skip its
 // endpoint, and the tier must have filled (some endpoint displaced its conversation's superseded
@@ -1766,8 +1766,8 @@ int resident_matches_restore(const std::string& artifact, const std::vector<std:
 // chat like this skipped their endpoint for lack of Host room, and the next turn prefilled ~1,650
 // tokens again from the prompt's checkpoint.
 int endpoint_room_check(const std::string& artifact, const std::vector<std::string>& args) {
-    std::uint32_t turns = 20, tokens = 48, mtp = 0, max_context = 32'768;
-    std::uint64_t host = 384ULL << 20U;
+    std::uint32_t turns = 40, tokens = 48, mtp = 0, max_context = 32'768;
+    std::uint64_t host = 512ULL << 20U; // the cache's minimum: below it the cache turns itself off
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto value = [&] {
             if (i + 1 >= args.size()) { throw std::invalid_argument(args[i] + " needs a value"); }
@@ -1840,7 +1840,7 @@ int endpoint_room_check(const std::string& artifact, const std::vector<std::stri
         ok = false;
     }
     if (released == 0) {
-        std::printf("FAIL: the Host tier never filled, so the check proved nothing: lower --host-mib or raise --turns\n");
+        std::printf("FAIL: the Host tier never filled, so the check proved nothing: raise --turns (--host-mib below 512 turns the cache off)\n");
         ok = false;
     }
     std::printf(ok ? "qwen4_exp endpoint room checks passed\n" : "FAIL: qwen4_exp endpoint room checks\n");

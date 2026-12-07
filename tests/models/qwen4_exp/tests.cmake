@@ -164,7 +164,7 @@ ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_mtp_test
 set_tests_properties(ninfer_qwen4_exp_resident_resume_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips otherwise): endpoint_room_check, the engine test's --endpoint-room mode. A
-# 20-turn chat through the frontend on a 384 MiB Host tier never skips its endpoint, and the tier fills.
+# 40-turn chat through the frontend on a 512 MiB (the minimum) Host tier never skips its endpoint, and the tier fills.
 ninfer_add_test_variant(ninfer_qwen4_exp_endpoint_room_real_test
   ninfer_qwen4_exp_engine_real_test --endpoint-room)
 set_tests_properties(ninfer_qwen4_exp_endpoint_room_real_test PROPERTIES SKIP_RETURN_CODE 77)
