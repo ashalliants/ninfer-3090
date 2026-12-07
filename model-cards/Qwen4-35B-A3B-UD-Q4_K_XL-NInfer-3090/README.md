@@ -32,10 +32,10 @@ Safetensors distribution or GGUF file, and it needs this fork's executables.
 
 **Against what others report for this model on one RTX 3090:** this build averages 223.6 tok/s with
 DFlash2 beside MTP (206.2 with MTP alone). On Unsloth's smaller UD-IQ4_XS, the quant most other reports use
-(converted with the same recipe, not published here), the fork averages 241.5 with DFlash2 beside MTP,
-231.0 with MTP2 and 159.9 without drafts. That is above every MTP and llama.cpp figure (FreeToken's 198 on
-code, llama.cpp's 147.6-158.6) and inference.rs's 141 without drafts, level with Strata's DFlash2 259
-(248.9 over six prompts, 0.96x), and **below inference.rs's DFlash2 265 on code** (224.4, 0.85x). Their
+(converted with the same recipe, not published here), the fork's build after v0.24.0 averages 269.3 with
+DFlash2 beside MTP, 248.6 with MTP2 and 171.4 without drafts. That is above every MTP and llama.cpp figure
+(FreeToken's 198 on code, llama.cpp's 147.6-158.6), inference.rs's 141 without drafts and Strata's DFlash2
+259 (276.6 over six prompts, 1.07x), and **below inference.rs's DFlash2 265 on code** (244.8, 0.92x). Their
 figures are their own, from other machines and prompts, not re-run here; every source and condition is in the
 [comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
 
@@ -187,8 +187,9 @@ ninfer-serve qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer \
 ```
 
 `scripts/download-model.sh qwen4-35b-a3b-q4-k-xl` in the fork fetches both files at a pinned revision and
-checks each one's size and SHA-256. The Flash-Next flag `--moe-gate-up-registers` is refused by this model
-(its experts have another shape): leave it out. From the build after v0.24.0 the server prints `int8 hyper-connection mixers off:
+checks each one's size and SHA-256. `--moe-gate-up-registers` is refused by v0.24.0 for this model; the build after
+v0.24.0 accepts it (bit for bit the same output) but it measured neutral on this file (0 to +1%), so it is
+left out here. From the build after v0.24.0 the server prints `int8 hyper-connection mixers off:
 ...` at startup with this file on a 24 GB card: it makes int8 copies of the mixers by default only when the
 expert cache still holds 95% of the experts beside them, and here it holds about 73% (the copies would cost
 expert frames and gained nothing in an A/B). That line is expected; nothing to change.

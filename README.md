@@ -28,12 +28,12 @@ are their own, from other machines; sources and conditions:
 
 [![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against the best published figures, per workload](docs/assets/rtx3090-qwen38-27b.svg)](docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26)
 
-**Qwen4-35B-A3B on the same card leads with MTP and without drafts, not yet with DFlash2.** On Unsloth's UD-IQ4_XS, the
-quant most other reports use, it averages 241.5 tok/s with DFlash2 beside MTP, 231.0 with MTP2 and 159.9
-without drafts (five prompts, 315 W): above every MTP and llama.cpp figure reported for one 3090
-(1.15x FreeToken's 198 on code, 1.46-1.57x llama.cpp's MTP figures) and inference.rs's 141 without drafts,
-level with Strata's DFlash2 259 (0.96x over six prompts), and below inference.rs's DFlash2 265 on code
-(224.4 with DFlash2, 228.4 with MTP2: 0.85-0.86x). Our published UD-Q4_K_XL build averages 223.6. Their
+**Qwen4-35B-A3B on the same card leads with MTP, without drafts and on average with DFlash2, not yet on code.** On
+Unsloth's UD-IQ4_XS, the quant most other reports use, it averages 269.3 tok/s with DFlash2 beside MTP, 248.6
+with MTP2 and 171.4 without drafts (five prompts, 315 W): above every MTP and llama.cpp figure reported for one
+3090 (1.24x FreeToken's 198 on code, 1.57-1.68x llama.cpp's MTP figures), inference.rs's 141 without drafts and
+Strata's DFlash2 259 (1.07x over six prompts), and below inference.rs's DFlash2 265 on code (244.8 with
+DFlash2, 246.1 with MTP2: 0.92-0.93x). Our published UD-Q4_K_XL build averages 223.6 (v0.24.0). Their
 figures are their own; sources and conditions:
 [RTX 3090 comparison](docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06),
 [chart](docs/assets/rtx3090-qwen4-35b-a3b.svg).
