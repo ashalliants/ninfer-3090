@@ -76,7 +76,6 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_qwen3_5_lossy_flow_test
   ninfer_qwen3_5_lossy_scout_plan_test
   ninfer_qwen3_5_lossy_selection_test
-  ninfer_qwen3_5_media_budget_plan_test
   ninfer_qwen3_5_ngram_proposer_test
   ninfer_qwen3_5_overlay_staging_test
   ninfer_qwen3_5_prefill_state_cuts_test

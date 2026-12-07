@@ -823,6 +823,33 @@ frame, `gelu_tanh` MLP), the merger's LayerNorm per patch, the 2 x 2 merge and `
 An image's merged embeddings replace the token embeddings of its `<|image_pad|>` positions before
 the stream expansion; the image positions keep their placeholder ids for the PLE n-gram hash.
 
+**How many images a prompt may hold.** As many as its context: the shared Qwen3.5 frontend has no
+aggregate Vision cap (it had 32,768 merged tokens until 2026-12-07) and never shrinks or drops an
+image to make a prompt fit; a prompt past `--max-context` gets `context_length_exceeded`, and the
+client compacts. Shrinking old screenshots changed the prompt at the first shrunk image, so an
+agent session past the cap re-prefilled about 228K of 241K tokens (4 minutes) on the turn that
+crossed it. What still scales with a prompt's images:
+
+- **Host RAM, 12 KiB per image token** (4 raw patches x 1,536 BF16 features): the frontend holds
+  every item's prepared patches until the Program takes them, cache hits included, even though the
+  Program encodes only the items after its resumed checkpoint. The whole prompt's patches must fit
+  `--media-live-mib` (2 GiB: about 170K image tokens, or 150 desktop screenshots of 1,120 tokens);
+  past it the request is refused with `media_budget_exceeded` before anything is decoded. The RAM
+  ledger counts `min(--media-live-mib, max_context x 12 KiB x lanes)`, which at a 1M context is the
+  whole live budget (it counted 384 MiB per lane under the old cap).
+- **VRAM, 4-5 KiB per encoded image token** (BF16 at the text hidden width: 2,048 for
+  Qwen4-35B-A3B, 2,560 for Flash-Next): the
+  encode's handoff holds the merged embeddings of every item the lane encodes, lent from expert
+  frames with the 273 MiB window (which is per item, sized for the largest) and returned once the
+  prefill has consumed them. A cache hit encodes only the new images (one screenshot: 4.4 MiB); a
+  full miss of 100 screenshots lends about 440 MiB. Admission refuses a prompt whose window plus
+  handoff, for all its images, exceeds three quarters of the expert frames. Nothing in VRAM is sized
+  from the context or reserved for images at startup; the Qwen3.5 Program (27B) encodes item by
+  item into a workspace handoff sized for the largest item.
+
+Only the new images need decoding on a cache hit; deferring the others' preparation until the
+Program knows its resume point would bound the RAM by what is encoded, and is not done yet.
+
 ## Logical parameters
 
 Parameters mirror the GGUF tensors (`tools/convert/qwen4_exp.py`), so most hold the GGUF bytes

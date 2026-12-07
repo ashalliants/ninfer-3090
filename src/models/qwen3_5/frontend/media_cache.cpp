@@ -90,37 +90,48 @@ struct MediaCacheFlight {
     bool done         = false;
 };
 
+// Preparing requests reserve the prepared-patch bytes they will hold at once, out of the live
+// capacity, before they build any. Their reservations never sum past it, so requests that each
+// wait for live bytes can never wait on one another: no request holds part of its payloads while
+// another holds the rest.
 struct MediaPreparationGate {
-    explicit MediaPreparationGate(std::size_t maximum_) : maximum(maximum_) {}
+    MediaPreparationGate(std::size_t capacity_, std::size_t floor_)
+        : capacity(capacity_), floor(floor_) {}
 
     std::mutex mutex;
     std::condition_variable changed;
-    const std::size_t maximum;
-    std::size_t active = 0;
+    const std::size_t capacity; // the live capacity
+    const std::size_t floor;    // what even a request of small items reserves
+    std::size_t active = 0;     // reserved bytes
 };
 
-MediaPreparationPermit::MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate) noexcept
-    : gate_(std::move(gate)) {}
+MediaPreparationPermit::MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate,
+                                               std::size_t bytes) noexcept
+    : gate_(std::move(gate)), bytes_(bytes) {}
 
 void MediaPreparationPermit::release() noexcept {
     if (!gate_) { return; }
     {
         std::lock_guard lock(gate_->mutex);
-        if (gate_->active == 0) { std::terminate(); }
-        --gate_->active;
+        if (gate_->active < bytes_) { std::terminate(); }
+        gate_->active -= bytes_;
     }
-    gate_->changed.notify_one();
+    gate_->changed.notify_all();
     gate_.reset();
+    bytes_ = 0;
 }
 
 MediaPreparationPermit::~MediaPreparationPermit() { release(); }
 
-MediaPreparationPermit::MediaPreparationPermit(MediaPreparationPermit&&) noexcept = default;
+
+MediaPreparationPermit::MediaPreparationPermit(MediaPreparationPermit&& other) noexcept
+    : gate_(std::move(other.gate_)), bytes_(std::exchange(other.bytes_, 0)) {}
 
 MediaPreparationPermit& MediaPreparationPermit::operator=(MediaPreparationPermit&& other) noexcept {
     if (this == &other) { return *this; }
     release();
-    gate_ = std::move(other.gate_);
+    gate_  = std::move(other.gate_);
+    bytes_ = std::exchange(other.bytes_, 0);
     return *this;
 }
 
@@ -178,9 +189,8 @@ struct MediaPreprocessCache::Impl {
         : threads(resolve_threads(requested_threads)),
           state(std::make_shared<State>(capacity_bytes, live_capacity_bytes)),
           request_gate(std::make_shared<MediaPreparationGate>(
-              maximum_request_bytes == 0
-                  ? 1
-                  : std::max<std::size_t>(1, live_capacity_bytes / maximum_request_bytes))),
+              live_capacity_bytes,
+              maximum_request_bytes == 0 ? live_capacity_bytes : maximum_request_bytes)),
           workers(std::make_shared<HostWorkerPool>(threads,
                                                    std::max<std::size_t>(64, threads * 8ULL))) {
         if (live_capacity_bytes == 0) {
@@ -191,7 +201,7 @@ struct MediaPreprocessCache::Impl {
         }
         if (maximum_request_bytes > live_capacity_bytes) {
             throw std::invalid_argument(
-                "maximum request media payload exceeds media live-byte capacity");
+                "the largest media item's payload exceeds media live-byte capacity");
         }
     }
 
@@ -280,17 +290,26 @@ MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationCo
     return impl_->allocate_payload(elements, control);
 }
 
-MediaPreparationPermit
-MediaPreprocessCache::acquire_request(const PreparationControl& control) const {
+MediaPreparationPermit MediaPreprocessCache::acquire_request(const PreparationControl& control,
+                                                             std::size_t bytes) const {
+    MediaPreparationGate& gate = *impl_->request_gate;
+    if (bytes > gate.capacity) {
+        throw std::invalid_argument("a media preparation reservation exceeds the live capacity");
+    }
+    const std::size_t reserve = std::max(bytes, gate.floor);
     for (;;) {
         check_preparation_control(control);
-        std::unique_lock lock(impl_->request_gate->mutex);
-        if (impl_->request_gate->active < impl_->request_gate->maximum) {
-            ++impl_->request_gate->active;
-            return MediaPreparationPermit(impl_->request_gate);
+        std::unique_lock lock(gate.mutex);
+        if (gate.active <= gate.capacity - reserve) {
+            gate.active += reserve;
+            return MediaPreparationPermit(impl_->request_gate, reserve);
         }
-        impl_->request_gate->changed.wait_for(lock, std::chrono::milliseconds(10));
+        gate.changed.wait_for(lock, std::chrono::milliseconds(10));
     }
+}
+
+std::size_t MediaPreprocessCache::live_capacity_bytes() const noexcept {
+    return impl_->request_gate->capacity;
 }
 
 PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& key,

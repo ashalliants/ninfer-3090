@@ -418,6 +418,16 @@ bool throws_processor_budget(Callable&& callable) {
 }
 
 template <class Callable>
+bool throws_request_kind(ninfer::RequestErrorKind kind, Callable&& callable) {
+    try {
+        callable();
+    } catch (const ninfer::RequestError& error) {
+        return error.kind() == kind;
+    }
+    return false;
+}
+
+template <class Callable>
 bool throws_context_length(Callable&& callable) {
     try {
         callable();
@@ -2307,14 +2317,15 @@ int test_media_admission_uses_aggregate_resources(const Frontend& frontend) {
     return failures;
 }
 
-ninfer::PromptInput block_images_input(std::size_t count, std::size_t first = 0) {
+ninfer::PromptInput block_images_input(std::size_t count, std::size_t first = 0, int width = 512,
+                                       int height = 512) {
     ninfer::ChatMessage message;
     message.role = ninfer::ChatRole::User;
     for (std::size_t index = first; index < first + count; ++index) {
         ninfer::MessagePart image;
         image.kind              = ninfer::MessagePartKind::Media;
         image.media.kind        = ninfer::MediaKind::Image;
-        image.media.bytes       = block_ppm(512, 512, static_cast<std::uint8_t>(10 + index * 20));
+        image.media.bytes = block_ppm(width, height, static_cast<std::uint8_t>(10 + index * 20));
         image.media.media_type  = "image/x-portable-pixmap";
         image.media.source_name = "block-" + std::to_string(index) + ".ppm";
         message.parts.push_back(std::move(image));
@@ -2324,97 +2335,90 @@ ninfer::PromptInput block_images_input(std::size_t count, std::size_t first = 0)
     return input;
 }
 
-int test_over_budget_images_shrink_oldest_first() {
-    // 512x512 is 1024 patches (256 merged tokens); the shrunk form is 16x16 patches (64 tokens).
-    // 12 of them are 3072 tokens, over the budget of 4096 less text and headroom.
+// A screenshot-heavy agent session: 1120x1024 is 70x64 patches, 1,120 merged tokens, about what one
+// desktop screenshot costs. Sixty of them (67,200 tokens) are past the 32,768-token aggregate cap
+// this frontend once had, but well inside a 131,072-token context, so every one goes in at full
+// detail, and a turn that appends a screenshot leaves every earlier token where it was: the
+// context cache's prefix stays reusable.
+int test_screenshot_session_keeps_full_detail_within_context() {
+    constexpr std::size_t kScreenshots      = 60;
+    constexpr std::uint64_t kTokensPerImage = 1120;
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled    = true;
+    options.max_context       = 131'072;
+    options.media_cache_bytes = 0; // one prepared prompt alive at a time keeps the test's RAM small
+    const Frontend frontend   = make_frontend(resources(), options);
+
+    struct Turn {
+        std::vector<ninfer::models::qwen3_5::VisionItem> items;
+        std::vector<ninfer::TokenId> tokens;
+        std::uint64_t vision_tokens = 0;
+    };
+    const auto turn = [&](std::size_t count) {
+        const auto prepared = frontend.prepare(block_images_input(count, 0, 1120, 1024));
+        const auto& data    = FrontendFactory::inspect(prepared);
+        return Turn{data.vision_items, data.token_ids, data.prepare.vision_tokens};
+    };
+    const Turn before = turn(kScreenshots - 1);
+    const Turn after  = turn(kScreenshots);
+
+    int failures = check(after.items.size() == kScreenshots &&
+                             after.vision_tokens == kScreenshots * kTokensPerImage,
+                         "a screenshot session within the context lost image detail");
+    bool full = true;
+    for (const auto& item : after.items) {
+        full = full && item.grid.height * item.grid.width == 70 * 64;
+    }
+    failures += check(full, "a screenshot within the context was shrunk");
+    bool prefix_stable = before.items.size() + 1 == after.items.size() &&
+                         before.tokens.size() < after.tokens.size();
+    for (std::size_t index = 0; prefix_stable && index < before.items.size(); ++index) {
+        prefix_stable = before.items[index].content_digest == after.items[index].content_digest &&
+                        before.items[index].grid.height == after.items[index].grid.height &&
+                        before.items[index].grid.width == after.items[index].grid.width &&
+                        before.items[index].token_spans.front().begin ==
+                            after.items[index].token_spans.front().begin;
+    }
+    // Every token up to the end of the earlier turn's last image is unchanged.
+    const std::size_t last_image_end = before.items.back().token_spans.back().begin +
+                                       before.items.back().token_spans.back().count;
+    for (std::size_t index = 0; prefix_stable && index < last_image_end; ++index) {
+        prefix_stable = before.tokens[index] == after.tokens[index];
+    }
+    failures += check(prefix_stable, "appending a screenshot changed the earlier prompt");
+    failures += check(frontend.count_tokens(block_images_input(kScreenshots, 0, 1120, 1024)) ==
+                          after.tokens.size(),
+                      "token count of a screenshot session differs from the prepared prompt");
+    return failures;
+}
+
+// Past the context the prompt is refused like a text prompt past it (context_length_exceeded),
+// before any image is decoded; nothing is shrunk or dropped to make it fit. The client compacts.
+int test_images_past_the_context_are_refused() {
     ninfer::models::qwen3_5::FrontendOptions options;
     options.vision_enabled  = true;
     options.max_context     = 4096;
     const Frontend frontend = make_frontend(resources(), options);
-
-    const auto prepared = frontend.prepare(block_images_input(12));
-    const auto& items   = FrontendFactory::inspect(prepared).vision_items;
-    const auto patches  = [](const auto& list, std::size_t index) {
-        return index < list.size() ? list[index].grid.height * list[index].grid.width : 0;
-    };
-    int failures = check(items.size() == 12, "over-budget images were dropped instead of shrunk");
-    std::size_t shrunk = 0;
-    while (shrunk < items.size() && patches(items, shrunk) == 16 * 16) { ++shrunk; }
-    failures += check(shrunk >= 5 && shrunk < 12, "unexpected number of shrunk images");
-    for (std::size_t index = shrunk; index < items.size(); ++index) {
-        failures += check(patches(items, index) == 32 * 32,
-                          "an image after the shrunk prefix is not full size");
+    // 512x512 is 256 merged tokens: twenty are 5,120, past 4,096.
+    int failures = check(throws_context_length([&] { (void)frontend.prepare(block_images_input(20)); }),
+                         "images past the context were not refused with context_length_exceeded");
+    const ninfer::MediaCacheSummary summary = frontend.media_cache_summary();
+    failures += check(summary.misses == 0 && summary.live_bytes == 0,
+                      "a prompt refused for its context decoded its images first");
+    // Fifteen (3,840 tokens) fit beside their text, at full detail.
+    const auto prepared = frontend.prepare(block_images_input(15));
+    const auto& data    = FrontendFactory::inspect(prepared);
+    bool full           = data.vision_items.size() == 15;
+    for (const auto& item : data.vision_items) {
+        full = full && item.grid.height * item.grid.width == 32 * 32;
     }
-    failures += check(FrontendFactory::inspect(prepared).token_ids.size() <= options.max_context,
-                      "shrunk prompt does not fit max_context");
-
-    // Appending an image that fits the room the shrink event left keeps every earlier decision,
-    // including the image that was newest, so the whole earlier prompt stays reusable (deciding
-    // from the whole request shrank one more earlier image on every such turn).
-    const auto longer = frontend.prepare(block_images_input(13));
-    const auto& next  = FrontendFactory::inspect(longer).vision_items;
-    bool stable       = next.size() == 13;
-    for (std::size_t index = 0; stable && index < items.size(); ++index) {
-        stable = patches(next, index) == patches(items, index) &&
-                 next[index].content_digest == items[index].content_digest &&
-                 next[index].token_spans.front().begin == items[index].token_spans.front().begin;
-    }
-    failures += check(stable, "appending one image changed an earlier shrink decision");
-
-    // An agent session appending a screenshot per turn: past the first shrink event, only a turn
-    // that takes the images back over the budget changes an earlier image (here 12..17 grow into
-    // the room the event at 12 left, and 18 is the next event). Every other turn's prefix is
-    // reusable; deciding from the whole request changed an earlier image on all six turns.
-    std::size_t changed_turns = 0;
-    for (std::size_t n = 13; n <= 18; ++n) {
-        const auto before = frontend.prepare(block_images_input(n - 1));
-        const auto after  = frontend.prepare(block_images_input(n));
-        const auto& was   = FrontendFactory::inspect(before).vision_items;
-        const auto& is    = FrontendFactory::inspect(after).vision_items;
-        bool same         = was.size() + 1 == is.size();
-        for (std::size_t index = 0; same && index < was.size(); ++index) {
-            same = patches(was, index) == patches(is, index);
-        }
-        changed_turns += same ? 0 : 1;
-    }
-    failures += check(changed_turns <= 1, "image turns that fit the budget changed earlier images");
-    failures += check(patches(next, 11) == 32 * 32 && patches(next, 12) == 32 * 32,
-                      "appending an image shrank the previously newest image");
-
-    // The same bytes alone are under budget: the cache must not hand back the shrunk payload.
-    const auto alone = frontend.prepare(block_images_input(1));
-    const auto& solo = FrontendFactory::inspect(alone).vision_items;
-    failures += check(solo.size() == 1 && patches(solo, 0) == 32 * 32,
-                      "a shrunk payload was reused for the same image under budget");
-
-    // Counting is an upper bound: it does not know the context and only applies the vision cap.
-    failures += check(frontend.count_tokens(block_images_input(12)) >=
-                          FrontendFactory::inspect(prepared).token_ids.size(),
-                      "token count of an over-budget request is below the prepared prompt");
+    failures += check(full && data.token_ids.size() <= options.max_context,
+                      "images that fit the context were not prepared at full detail");
     return failures;
 }
 
-int test_over_budget_images_drop_when_shrinking_is_not_enough() {
-    ninfer::models::qwen3_5::FrontendOptions options;
-    options.vision_enabled  = true;
-    options.max_context     = 1500;
-    const Frontend frontend = make_frontend(resources(), options);
-    // Twenty images shrunk to 64 tokens each (1,280) still exceed the budget: 1,500 less the text
-    // and 750 tokens of headroom (half the context).
-    const auto prepared     = frontend.prepare(block_images_input(20));
-    const auto& data        = FrontendFactory::inspect(prepared);
-    // Omitting every image is a valid outcome here: the fixture tokenizer spends one token per
-    // byte of the omission note, so a note can cost nearly as much as a shrunk image.
-    int failures            = check(data.vision_items.size() < 20,
-                                    "images were not dropped when even shrunk they exceed the budget");
-    failures += check(data.token_ids.size() <= options.max_context,
-                      "prompt with dropped images does not fit max_context");
-    return failures;
-}
-
+// A small context still takes an image that fits beside its text: no reply headroom is held back.
 int test_small_context_keeps_an_image_that_fits() {
-    // 512x512 is 256 merged tokens. At max_context 1024 the reply headroom is half the context, so
-    // the image fits beside its text; a fixed 1,024-token headroom left no budget and dropped it.
     ninfer::models::qwen3_5::FrontendOptions options;
     options.vision_enabled  = true;
     options.max_context     = 1024;
@@ -2424,9 +2428,43 @@ int test_small_context_keeps_an_image_that_fits() {
     int failures = check(data.vision_items.size() == 1 &&
                              data.vision_items[0].grid.height * data.vision_items[0].grid.width ==
                                  32 * 32,
-                         "a small context dropped or shrank an image that fits");
+                         "a small context shrank an image that fits");
     failures += check(data.token_ids.size() <= options.max_context,
                       "the small-context image prompt does not fit max_context");
+    return failures;
+}
+
+// A request holds all of its prepared patches until the Program has them, so its images must fit
+// the live capacity together. One that does not is refused at once (media_budget_exceeded), not
+// left waiting on memory it holds itself; the minimum capacity is one largest item.
+int test_media_past_the_live_capacity_is_refused() {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled   = true;
+    options.max_context      = 32'768;
+    options.media_live_bytes = static_cast<std::size_t>(
+        ninfer::models::qwen3_5::minimum_media_live_bytes(options.max_context));
+    const Frontend frontend  = make_frontend(resources(), options);
+    // 1024x1024 is 1,024 tokens, 12 MiB of patches: twenty are 240 MiB, past 192 MiB.
+    int failures = check(throws_request_kind(ninfer::RequestErrorKind::MediaBudgetExceeded,
+                                             [&] {
+                                                 (void)frontend.prepare(
+                                                     block_images_input(20, 0, 1024, 1024));
+                                             }),
+                         "media past the live capacity was not refused with media_budget_exceeded");
+    const auto prepared = frontend.prepare(block_images_input(15, 0, 1024, 1024));
+    failures += check(FrontendFactory::inspect(prepared).vision_items.size() == 15,
+                      "media within the live capacity was refused");
+
+    ninfer::models::qwen3_5::FrontendOptions small = options;
+    small.media_live_bytes -= 1;
+    failures += check(throws_invalid_argument([&] { (void)make_frontend(resources(), small); }),
+                      "a live capacity below one largest item was accepted");
+    small.max_context      = 1'048'576; // the per-item ceiling, not the context, sets the minimum
+    small.media_live_bytes = static_cast<std::size_t>(
+        ninfer::models::qwen3_5::minimum_media_live_bytes(small.max_context));
+    failures += check(small.media_live_bytes ==
+                          ninfer::models::qwen3_5::kMaximumVisionItemTokens * 12 * 1024,
+                      "the minimum live capacity at a 1M context is not one largest item");
     return failures;
 }
 
@@ -4226,9 +4264,10 @@ int main() {
     failures += test_input_recovery_requires_proven_closing();
     failures += test_automatic_message_boundary_fallback();
     failures += test_media_admission_uses_aggregate_resources(frontend);
-    failures += test_over_budget_images_shrink_oldest_first();
-    failures += test_over_budget_images_drop_when_shrinking_is_not_enough();
+    failures += test_screenshot_session_keeps_full_detail_within_context();
+    failures += test_images_past_the_context_are_refused();
     failures += test_small_context_keeps_an_image_that_fits();
+    failures += test_media_past_the_live_capacity_is_refused();
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);

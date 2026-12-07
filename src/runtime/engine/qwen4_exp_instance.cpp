@@ -650,11 +650,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     demand.pageable     = (config.ple ? models::qwen4_exp::NgramVolume::cache_bytes(config.ple->table) : 0) +
                       cpu_misses_pageable;
     // Decoded media: the frontend's cache up to its budget, and in flight at most one prompt's patches
-    // (one prompt per lane; a prompt's vision tokens are bounded by the context).
+    // per lane, bounded by the live capacity (--media-live-mib). A prompt's images may fill its whole
+    // context (12 KiB of patches per image token), so at a long context the live capacity is the bound.
     if (vision) {
         const std::uint64_t prompt_patches =
-            std::min<std::uint64_t>(options.max_context, models::qwen3_5::kMaximumPromptVisionTokens) *
-            models::qwen3_5::kRawPatchesPerVisionToken * models::qwen3_5::kPreparedVisionPatchFeatures * 2;
+            std::uint64_t{options.max_context} * models::qwen3_5::kPreparedPatchBytesPerVisionToken;
         demand.pageable += options.media_cache_bytes + std::min<std::uint64_t>(options.media_live_bytes, prompt_patches * options.max_concurrency);
     }
     demand.load_staging = kLoadStagingBytes;

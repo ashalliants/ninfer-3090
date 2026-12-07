@@ -2032,36 +2032,34 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
-media-token expansion, the result must fit Engine `--max-context`. The current Vision runtime also
-has a 32,768 merged-token envelope (131,072 raw patches); the effective Vision limit is therefore
-`min(--max-context, 32768)`. There is no fixed image/video item-count limit: item count is admitted
-through aggregate source-byte, decoded-pixel, raw-patch, Vision-token, and live-memory budgets.
+media-token expansion, the result must fit Engine `--max-context`. Images and videos have no
+separate cap of their own: a prompt's media may take whatever the context leaves after its text,
+and one item may take at most 16,384 merged tokens (larger media is downscaled to fit, as before).
+There is no fixed image/video item-count limit: item count is admitted through the context, the
+aggregate source bytes, the decoded-pixel limits and the live-memory budget below.
 
-A request whose images together exceed the Vision budget is not rejected. The budget is
-`min(--max-context, 32768)` merged tokens, less the prompt's text tokens and 1,024 tokens of
-headroom (half the context when that is smaller, so a 1,024-token context still takes an image). Agent loops re-send every earlier screenshot each turn, so this is the usual way to hit
-it. The server shrinks the **oldest** images first, to a ceiling of 64 merged tokens (about
-256x256), and keeps the newest image at full size unless nothing else is left to shrink. It stops
-at 60% of the budget so the next few turns have room to grow. If every image at that ceiling still
-does not fit, the oldest are replaced by the text `[image omitted: too many images for the
-context]`; the note's token cost is measured and charged against the budget, and if the text and
-the notes alone still exceed the context the request fails with `context_length_exceeded`. The
-decisions replay the images in order, as if each had arrived in its own turn, so a request that
-appends one image keeps every earlier decision and the prompt prefix stays reusable. The prefix is
-lost only on a turn whose new image takes the images back over the budget: that turn shrinks the
-next oldest full-size images down to 60% again, about once per 40% of the budget of new images
-(roughly every ten full-size screenshots), not on every image turn, and such a turn re-prefills only
-the turns since the last one. Replacing images with notes follows the same rule: once every older
-image is at the ceiling, an over-budget turn replaces the oldest ones down to 60% in one go, rather
-than one more on each later turn (in a 2,000-screenshot replay, 7 turns lost the prefix further back
-than 50 images). Two other things move the decisions: the budget itself, which is the 32,768-token
-cap until the prompt's text nears the context limit and then shrinks with each turn (so close to a
-full context a text-only turn can shrink or drop an earlier image as well), and a change to an earlier
-message or image, which breaks the prefix there in any case. The newest image stays sharp unless
-nothing older can give way, even when a video follows it. `count_tokens` does not know the context, so for such a
-request it is an upper bound on the prepared prompt. Videos are never shrunk this way, and are only
-measured for the plan once the images alone are over budget. Image sizes are remembered by content
-digest, so a repeated screenshot is not probed again on later turns.
+**Images within the context go in at full detail, and a prompt past the context is refused.** The
+server never shrinks or drops an image to make a prompt fit. Agent loops re-send every earlier
+screenshot each turn; changing one of them would change the prompt from that image on, and the next
+turn would re-prefill everything after it (minutes at a long context). So a long screenshot session
+keeps every earlier image exactly as it was, and each turn reuses the whole cached prefix. When the
+text and images together exceed `--max-context`, the request fails with HTTP 400
+`context_length_exceeded`, the same as a text prompt that is too long, and the message gives the
+images' and the text's token counts. The client then compacts the conversation (summarise earlier
+turns, or drop old screenshots itself). The check uses the images' sizes before any is decoded, so
+a refused request costs no decoding. Image sizes are remembered by content digest, so a repeated
+screenshot is not probed again on later turns.
+
+**Memory.** A request holds all of its images' prepared patches (12 KiB per image token: a
+1,120-token desktop screenshot is about 13 MiB) until the model has them, and they must fit
+`--media-live-mib` together (2,048 MiB by default: about 170,000 image tokens, or 150 such
+screenshots, in one prompt). A request whose media needs more is refused at once with HTTP 400
+`media_budget_exceeded`, naming what it needs; raise `--media-live-mib` for longer screenshot
+sessions, at 12 MiB of RAM per 1,000 image tokens. The live budget must hold at least one largest
+item (16,384 tokens, 192 MiB; less at a context shorter than that). Preparing requests reserve
+their payloads' bytes from it before they decode anything, so two requests can never each hold part
+of what the other is waiting for. Images inside the cached prefix are still decoded (or taken from
+the media cache) on every turn, though only the new ones go through the Vision tower.
 `oversized_image: "error"` still rejects an image that needs the normal resize.
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
@@ -2071,8 +2069,8 @@ in later requests reuses the exact immutable BF16 patch input; concurrent identi
 single-flight build. `--media-cache-mib` bounds LRU-retained payloads, while
 `--media-live-mib` bounds every cache-, request-, or runtime-referenced payload. Cache eviction does
 not invalidate a request reference, and live bytes are returned only when the final reference is
-released. A request-level preparation gate derived from the live limit prevents concurrent partial
-builds from deadlocking the memory account.
+released. Each preparing request first reserves its payloads' bytes from the live limit, so
+concurrent partial builds cannot deadlock the memory account.
 
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
 the prepared token count and configured context ceiling. A media preprocessing resource rejection
@@ -3181,7 +3179,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--media-cache-mib N` | LRU-retained prepared BF16 media payloads; `0` disables retention | `1024` |
-| `--media-live-mib N` | all live prepared BF16 media payloads | `2048` |
+| `--media-live-mib N` | all live prepared BF16 media payloads; one request's images must fit it together (12 MiB per 1,000 image tokens: 2,048 MiB is about 150 desktop screenshots in one prompt). Raise it for longer screenshot-heavy agent sessions | `2048` |
 | `--media-preprocess-threads N` | bounded media preprocessing workers; `0` selects at most 16 from host concurrency | `0` |
 | `--request-log-jsonl FILE` | append full-precision server/request records | disabled |
 | `--request-log-lossy-detail` | add `kept_runs` (the kept offsets) to `request_done.lossy_prefill`; experimental, for the lossy sweep | off |
@@ -3649,8 +3647,9 @@ after 4,096 deferred turns in a row a step runs regardless. `ninfer_deferred_pre
 the cycles that held the prefill back. Off by default.
 
 Input memory is bounded by the outstanding-request count and the per-request
-`--max-request-mib` limit. Media preparation uses a shared permit pool sized from `--media-live-mib`
-and the maximum supported prepared-payload size per request. Waiting media requests retain the same
+`--max-request-mib` limit. Each media request reserves its prepared payloads' bytes (at least one
+largest item's) from `--media-live-mib` before it decodes anything, and a request that needs more
+than the whole limit is refused with `media_budget_exceeded`. Waiting media requests retain the same
 cancellation and timeout deadline. Model output is bounded by the same finite request count and
 each request's effective output-token limit; output callbacks and network serialization run
 outside the GPU executor and do not delay formation of the next batch.
