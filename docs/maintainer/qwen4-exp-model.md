@@ -279,6 +279,18 @@ real-text prompts of 24.7K and 99K tokens prefill in 15.9 s and 61.4 s against 1
 host's drive, less with `--ngram-ram-mib`.
 
 Measured, no gain:
+- reading a batched prefill call's own n-gram rows on the worker thread while its front runs
+  (`advance_prefill_batch`, prototype `db545b517` on branch `ar/qwen4-batch-rows-prefetch`: one read
+  for every member, started before `run_front`). The next-call prefetch above does not apply to batches,
+  because their members are almost always on their last call. nsys on the V100 (2026-12-07, UD-Q4_K_XL,
+  the router's batch flags, bursts of 8 x 250, 8 x 1,000 and 4 x 500 tokens, experts warm) shows how long
+  the device waits for the rows before their upload: 0.01 ms a call (at most 0.02) with
+  `--ngram-ram-mib auto`, at chunk 4096 and 1024, because the front's 3-28 ms of device work outlasts a
+  read from RAM. With the table on the drive it waits 245 ms a call (48-409), and the prototype cut that
+  to 137 ms in one run (not repeated, output not compared). No router entry batches with the table on the
+  drive, so it was not merged. Revisit only for a batched setup that reads the table from the drive. To
+  find the wait in nsys, look for `upload_pinned_kernel`: the rows go up through a kernel that reads
+  mapped pinned memory, not through a memcpy;
 - 4 drafts instead of 3, which measured the same. 2 drafts edge 3 by 0.25% on the geometric mean
   in an A B B A run: faster on prose and code, slower on thinking. The router serves 2;
 - streaming (evict-first) expert loads;
