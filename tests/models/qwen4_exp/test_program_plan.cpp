@@ -282,22 +282,17 @@ void dense_and_ple_free_plans() {
         check(plan_passes_host_checks(cpu, routed, strides),
               "the 35B-A3B shape keeps --cpu-verify-misses and --prefill-cpu-share");
     }
-    // The register gate/up variant and the int8 / fused-read mixers are built for Flash-Next's
-    // [E, 2560, 640] experts and hidden 2560 only.
-    const auto routed_refuses = [&](const char* flag, auto set) {
-        q4::ProgramOptions bad = o;
-        set(bad);
-        check(plan_refuses(bad, routed, flag, strides), std::string("the 35B-A3B shape refuses ") + flag);
-    };
-    routed_refuses("--moe-gate-up-registers", [](q4::ProgramOptions& x) {
-        x.moe_precast_input     = true;
-        x.moe_gate_up_registers = true;
-    });
-    routed_refuses("--hc-int8", [](q4::ProgramOptions& x) { x.hc_int8 = true; });
-    routed_refuses("--hc-fused-read", [](q4::ProgramOptions& x) {
-        x.hc_int8       = true;
-        x.hc_fused_read = true;
-    });
+    // The register gate/up variant and the int8 / fused-read mixers serve the 35B-A3B's [256, 2048, 512] experts
+    // and hidden 2048 too.
+    {
+        q4::ProgramOptions registers    = kept;
+        registers.moe_gate_up_registers = true;
+        check(plan_passes_host_checks(registers, routed, strides), "the 35B-A3B shape keeps --moe-gate-up-registers");
+        q4::ProgramOptions mixers = kept;
+        mixers.hc_int8            = true;
+        mixers.hc_fused_read      = true;
+        check(plan_passes_host_checks(mixers, routed, strides), "the 35B-A3B shape keeps --hc-int8 --hc-fused-read");
+    }
     {
         q4::ProgramOptions bad = o;
         bad.hc_int8            = true;

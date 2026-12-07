@@ -254,7 +254,7 @@ Bank make_bank(QType format, std::mt19937& rng) {
 // moe_experts_narrow: BF16 outputs [k * T][H].
 std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Routed& r, const DeviceBuffer& x_dev,
                                int columns, bool narrow, const ops::MoeCpuChannel* cpu = nullptr,
-                               bool separate_wait = false, bool caller_cast = false) {
+                               bool separate_wait = false, bool caller_cast = false, bool registers = false) {
     const int max_jobs = std::min(kExperts, kTopK * columns);
     std::vector<std::int32_t> frames(kExperts, -1);
     for (int e = 0; e < kExperts; ++e) {
@@ -264,9 +264,11 @@ std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Route
     d_frames.copy_from_host(frames.data(), frames.size() * 4);
     std::unique_ptr<DeviceBuffer> staging;
     if (p.staging_slots > 0) { staging = std::make_unique<DeviceBuffer>(bank.stride * p.staging_slots); }
+    // registers: the register gate/up kernel, which reads the precast planes (or the caller's cast).
+    const bool precast = registers ? !caller_cast : p.precast;
     const std::size_t bytes =
-        narrow ? ops::moe_experts_narrow_workspace_bytes(kShape, max_jobs, kTopK * columns, columns, p.precast)
-               : ops::moe_experts_workspace_bytes(max_jobs, kTopK * columns, columns, p.precast);
+        narrow ? ops::moe_experts_narrow_workspace_bytes(kShape, max_jobs, kTopK * columns, columns, precast)
+               : ops::moe_experts_workspace_bytes(max_jobs, kTopK * columns, columns, precast);
     DeviceBuffer workspace(bytes);
     cuda_ok(cudaMemset(workspace.p, 0xA5, workspace.bytes), "poison the workspace");
     DeviceBuffer outputs(static_cast<std::size_t>(kTopK) * columns * kH * 2);
@@ -280,7 +282,8 @@ std::vector<std::uint16_t> run(const Bank& bank, const Placement& p, const Route
     source.staging_base     = staging ? static_cast<std::uint8_t*>(staging->p) : nullptr;
     source.staging_slots    = p.staging_slots;
     source.zero_copy_misses = p.zero_copy_misses;
-    source.precast_input    = p.precast;
+    source.precast_input    = precast;
+    if (registers) { source.gate_up_variant = ops::GateUpVariant::Registers; }
     if (cpu != nullptr) { source.cpu = *cpu; }
     // caller_cast: x's A8 cast made here, as hc_fused_read writes it beside x (codes [T][H], FP32 scales [T][H / 32]).
     std::unique_ptr<DeviceBuffer> codes, scales;
@@ -367,14 +370,33 @@ void test_format(QType format, std::mt19937& rng) {
         DeviceBuffer x_dev(x.size() * 2);
         x_dev.copy_from_host(x.data(), x.size() * 2);
         std::vector<std::vector<std::uint16_t>> results;
-        for (const Placement& p : kPlacements) { results.push_back(run(bank, p, r, x_dev, columns, false)); }
+        std::vector<std::string> names;
+        for (const Placement& p : kPlacements) {
+            results.push_back(run(bank, p, r, x_dev, columns, false));
+            names.emplace_back(p.name);
+        }
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, true));
+        names.emplace_back("moe_experts_narrow staged-4");
         results.push_back(run(bank, kPlacements[2], r, x_dev, columns, false, &channel));
+        names.emplace_back("staged-4 + CPU misses");
         results.push_back(run(bank, kPlacements[1], r, x_dev, columns, true, &channel, /*separate_wait=*/true));
+        names.emplace_back("zero-copy + CPU misses, separate wait");
+        const std::size_t cpu_end = results.size(); // the CPU-served runs end here
         // The caller's cast (the fused read's widths: at most 16 columns), staged with zero-copy misses.
         const bool cast_run = columns <= 16;
         if (cast_run) {
             results.push_back(run(bank, kPlacements[3], r, x_dev, columns, false, nullptr, false, /*caller_cast=*/true));
+            names.emplace_back("staged-8-zero-copy-2 with the caller's A8 cast");
+        }
+        // The register gate/up kernel: through moe_experts and the narrow route on the precast planes, and on the
+        // caller's cast.
+        results.push_back(run(bank, kPlacements[4], r, x_dev, columns, false, nullptr, false, false, /*registers=*/true));
+        names.emplace_back("registers, mixed-staged-3-precast");
+        results.push_back(run(bank, kPlacements[2], r, x_dev, columns, true, nullptr, false, false, /*registers=*/true));
+        names.emplace_back("moe_experts_narrow registers, staged-4 precast");
+        if (cast_run) {
+            results.push_back(run(bank, kPlacements[3], r, x_dev, columns, false, nullptr, false, true, /*registers=*/true));
+            names.emplace_back("registers with the caller's A8 cast");
         }
         check(service.failure().empty(), "the CPU miss service failed: " + service.failure());
         // On sm_70 a call this wide runs the FP16 tensor-core kernels unless the CPU serves misses: the placements
@@ -388,15 +410,9 @@ void test_format(QType format, std::mt19937& rng) {
         const bool cpu_canonical = columns <= static_cast<int>(cpu_options.max_columns);
         const bool split         = tensor && cpu_canonical;
         for (std::size_t i = 1; i < results.size(); ++i) {
-            const bool cast         = cast_run && i == results.size() - 1;
-            const std::size_t ref   = split && i >= cpu && !cast ? cpu : 0;
+            const std::size_t ref  = split && i >= cpu && i < cpu_end ? cpu : 0;
             if (i == ref) { continue; }
-            const std::size_t extra = i - std::size(kPlacements);
-            const std::string name  = i < std::size(kPlacements) ? kPlacements[i].name
-                                      : extra == 0              ? "moe_experts_narrow staged-4"
-                                      : extra == 1              ? "staged-4 + CPU misses"
-                                      : extra == 2              ? "zero-copy + CPU misses, separate wait"
-                                                                : "staged-8-zero-copy-2 with the caller's A8 cast";
+            const std::string& name = names[i];
             check(results[i] == results[ref], std::string(format_name(format)) + ": " + name + " differs from " +
                                                   (ref == 0 ? kPlacements[0].name : "staged-4 + CPU misses") +
                                                   " at T=" + std::to_string(columns));
@@ -499,8 +515,7 @@ void test_refusals(std::mt19937& rng) {
 
     ops::MoeExpertSource registers = source;
     registers.gate_up_variant      = ops::GateUpVariant::Registers;
-    registers.precast_input        = true;
-    check(refuses([&] { call(registers); }), "the register gate/up variant is refused at [2048, 512]");
+    check(refuses([&] { call(registers); }), "the register gate/up variant is refused without the precast input");
     ops::MoeExpertSource cpu = source;
     om::MissRequest request{};
     alignas(16) std::uint16_t cpu_x[8]{};
