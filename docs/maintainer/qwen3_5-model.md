@@ -458,9 +458,14 @@ Attention segments separate media/frame grids. The merger normalizes, groups 2×
 width 4608, and computes `fc2(GELU_exact(fc1(merged) + bias)) + bias`, producing Text-width columns.
 Those columns replace matching placeholder embeddings. Vision has no autoregressive state.
 
-Frontend admission uses aggregate media bytes, pixels, patch/token budgets and Engine context
-capacity. The aggregate limit is 131,072 raw patches / 32,768 merged tokens; a single tower item
-uses at most 16,384 merged tokens, additionally bounded by context. Program executes items
+Frontend admission uses aggregate media bytes, per-item pixel limits, the live-memory budget and
+Engine context capacity. A prompt's media has no aggregate token cap of its own (the 32,768-token
+cap was removed on 2026-12-07): it may take whatever the context leaves after the text, at full
+detail, and a prompt past the context is refused with `context_length_exceeded` rather than having
+images shrunk or dropped, so a cached prefix never changes under a screenshot session. All of a
+prompt's prepared patches (12 KiB per token) must fit `--media-live-mib` together, or the request
+gets `media_budget_exceeded`. A single tower item uses at most 16,384 merged tokens (or
+`--vision-max-merged`), additionally bounded by context. Program executes items
 sequentially and reuses their output handoff after scattering the previous item.
 
 The prepared prompt stores axis-major `[3,T]` positions in temporal, height, width order:

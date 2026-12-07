@@ -61,10 +61,6 @@ struct VisionItem {
 
 struct PreprocessStats {
     std::size_t media_items              = 0;
-    // Images shrunk to fit the vision budget, and images replaced by a text note when even that
-    // did not fit. Both stay zero unless the request was over budget.
-    std::size_t degraded_media_items     = 0;
-    std::size_t dropped_media_items      = 0;
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
     std::uint64_t vision_tokens          = 0;
@@ -86,9 +82,6 @@ struct PreprocessStats {
 struct ProcessorOptions {
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
-    // Ceiling for the oldest images of a request that is over its vision budget: 64 merged tokens,
-    // about 256x256.
-    std::uint64_t degraded_image_max_pixels = 64ULL * 32ULL * 32ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
     std::uint64_t video_max_pixels = 4ULL * 1024ULL * 1024ULL;
     // Encoded bytes are aggregate per prompt. Decode limits are per item; the fixed worker pool
@@ -98,12 +91,21 @@ struct ProcessorOptions {
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
-    std::uint64_t max_raw_patches          = kMaximumPromptVisionRawPatches;
-    std::uint64_t max_vision_tokens        = kMaximumPromptVisionTokens;
+    // A prompt's media is bounded by its context, not by a cap of its own: the Frontend sets these
+    // from max_context. The defaults leave a Processor built without one unbounded.
+    std::uint64_t max_raw_patches   = std::uint64_t{std::numeric_limits<std::uint32_t>::max()} *
+                                    kRawPatchesPerVisionToken;
+    std::uint64_t max_vision_tokens = std::numeric_limits<std::uint32_t>::max();
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;
 };
+
+// Vision tokens of one media item at the configured pixel ceilings (the artifact's, lowered by
+// --vision-max-merged), at most kMaximumVisionItemTokens and the context. What one item normally
+// takes: the least the live capacity must hold. Resize rounding can take an unusual item a little
+// past it; such an item is measured, and refused only if the request then does not fit.
+[[nodiscard]] std::uint64_t nominal_item_vision_tokens(const ProcessorOptions& options);
 
 // Clamps the smart-resize pixel ceilings so one image, or one two-frame video group, never
 // exceeds merged_tokens after resizing; oversized media downscales instead of being rejected.

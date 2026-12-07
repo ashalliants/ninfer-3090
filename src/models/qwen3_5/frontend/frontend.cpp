@@ -709,16 +709,21 @@ public:
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
-        const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
-        processor.max_vision_tokens = vision_tokens;
-        processor.max_raw_patches   = vision_tokens * kRawPatchesPerVisionToken;
+        // A prompt's media may take its whole context; past it the prompt is refused, never shrunk.
+        processor.max_vision_tokens = options.max_context;
+        processor.max_raw_patches   = std::uint64_t{options.max_context} * kRawPatchesPerVisionToken;
         if (vision_enabled) {
+            // Items are prepared and encoded one at a time, so the live capacity must hold one
+            // item at the configured pixel ceilings (--vision-max-merged lowers them); a prompt
+            // whose items together need more than it holds is refused.
             const std::uint64_t minimum_live =
-                processor.max_raw_patches * kPreparedVisionPatchFeatures * sizeof(std::uint16_t);
+                fi::nominal_item_vision_tokens(processor) * kPreparedPatchBytesPerVisionToken;
             if (minimum_live > options.media_live_bytes) {
                 throw std::invalid_argument(
-                    "media live-byte capacity cannot hold the maximum supported Vision prompt");
+                    "media live-byte capacity (--media-live-mib) cannot hold one Vision item at "
+                    "the configured size: it needs at least " +
+                    std::to_string((minimum_live + (1U << 20) - 1) >> 20) +
+                    " MiB (lower --vision-max-merged or raise --media-live-mib)");
             }
             media_cache = std::make_shared<fi::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
@@ -944,8 +949,6 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
         .tokenize_seconds              = stats.tokenize_seconds,
         .media_items                   = stats.media_items,
         .media_bytes                   = stats.media_bytes,
-        .degraded_media_items          = stats.degraded_media_items,
-        .dropped_media_items           = stats.dropped_media_items,
         .raw_patches                   = stats.raw_patches,
         .vision_tokens                 = stats.vision_tokens,
         .patch_bytes                   = stats.patch_bytes,
@@ -1096,8 +1099,6 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
-        result.prepare.degraded_media_items     = processed.stats.degraded_media_items;
-        result.prepare.dropped_media_items      = processed.stats.dropped_media_items;
         result.prepare.raw_patches              = processed.stats.raw_patches;
         result.prepare.vision_tokens            = processed.stats.vision_tokens;
         result.prepare.attention_pairs          = processed.stats.attention_pairs;

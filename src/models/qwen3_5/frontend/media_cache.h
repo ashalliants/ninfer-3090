@@ -44,9 +44,10 @@ public:
     void reset() noexcept { release(); }
 
 private:
-    explicit MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate) noexcept;
+    MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate, std::size_t bytes) noexcept;
     void release() noexcept;
     std::shared_ptr<MediaPreparationGate> gate_;
+    std::size_t bytes_ = 0;
 
     friend class MediaPreprocessCache;
 };
@@ -93,6 +94,8 @@ class MediaPreprocessCache {
 public:
     using Builder = std::function<PreparedMedia()>;
 
+    // `maximum_request_bytes` is one largest media item's payload: the least a preparing request
+    // reserves (0: a request reserves the whole live capacity, one at a time).
     MediaPreprocessCache(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
                          std::uint32_t preprocess_threads  = 0,
                          std::size_t maximum_request_bytes = 0);
@@ -104,7 +107,12 @@ public:
     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control);
 
-    [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control) const;
+    // Waits until `bytes` of prepared patches (at least one largest item's) can be reserved out of
+    // the live capacity, and holds them until the permit is released. A request reserves what all
+    // of its items' payloads take together, since it holds them all until the Program has them.
+    [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control,
+                                                         std::size_t bytes = 0) const;
+    [[nodiscard]] std::size_t live_capacity_bytes() const noexcept;
 
     [[nodiscard]] PendingMedia begin_prepare(const MediaCacheKey& key,
                                              const PreparationControl& control, Builder builder);

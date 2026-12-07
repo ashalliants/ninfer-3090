@@ -20,11 +20,14 @@ struct ToolCallOutputContract;
 
 inline constexpr std::size_t kPreparedVisionPatchFeatures = 3ULL * 2ULL * 16ULL * 16ULL;
 inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
-// Aggregate prompt capacity and one-item execution capacity are intentionally distinct. Multiple
-// media items are retained by one prepared prompt but pass through the Vision tower sequentially.
-inline constexpr std::uint64_t kMaximumPromptVisionTokens = 32'768;
-inline constexpr std::uint64_t kMaximumPromptVisionRawPatches =
-    kMaximumPromptVisionTokens * kRawPatchesPerVisionToken;
+// Host bytes of one Vision token's prepared BF16 patches (12 KiB): what a prompt's decoded media
+// holds in RAM until the Program has encoded it.
+inline constexpr std::uint64_t kPreparedPatchBytesPerVisionToken =
+    kRawPatchesPerVisionToken * kPreparedVisionPatchFeatures * sizeof(std::uint16_t);
+// A prompt's media has no aggregate cap of its own: images and videos take whatever the context
+// leaves after the text, at full detail, and a prompt past the context is refused
+// (context_length_exceeded) rather than shrunk, so a cached prefix never changes under a session.
+// Only one item has an execution capacity: items pass through the Vision tower one at a time.
 inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
@@ -138,9 +141,6 @@ struct PrepareStats {
     double tokenize_seconds              = 0.0;
     std::size_t media_items              = 0;
     std::size_t media_bytes              = 0;
-    // Images shrunk, or replaced by a text note, to fit the Vision budget. Logged only.
-    std::size_t degraded_media_items     = 0;
-    std::size_t dropped_media_items      = 0;
     std::uint64_t raw_patches            = 0;
     std::uint64_t vision_tokens          = 0;
     std::uint64_t attention_pairs        = 0; // Informational; not enforced against any budget.
