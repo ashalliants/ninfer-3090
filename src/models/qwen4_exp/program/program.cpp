@@ -2579,13 +2579,27 @@ public:
             forward_->set_prefill_cpu_all(false);
             cpu_error_word_.skip();
             const std::uint32_t split = forward_->rows_layer();
-            forward_->run_front(b, split);
-            // Every member's n-gram rows at its columns, read while the front runs, then one upload.
-            std::size_t row_bytes = 0;
-            for (std::size_t k = 0; k < n; ++k) {
+            // Every member's n-gram rows at its columns, read on a worker thread while the front (and the
+            // launches queued behind it) run, then one upload. Rows a member's lane prefetched earlier are
+            // copied from its slot instead, so a batch holding any reads synchronously, as before.
+            bool overlap = static_cast<bool>(volume_);
+            for (std::size_t k = 0; overlap && k < n; ++k) {
                 const Member& m = members[order[k]];
                 select_lane(m.lane);
-                row_bytes += read_rows(m.begin, m.width, batch_segments_[k].column);
+                if (prefetched(m.begin, m.width) != nullptr) { overlap = false; }
+            }
+            if (overlap) { start_batch_rows_read(members, order, n, total); }
+            forward_->run_front(b, split);
+            std::size_t row_bytes = 0;
+            if (overlap) {
+                join_rows_prefetch();
+                row_bytes = static_cast<std::size_t>(total) * hash_->heads() * c_.ple->table.row_bytes;
+            } else {
+                for (std::size_t k = 0; k < n; ++k) {
+                    const Member& m = members[order[k]];
+                    select_lane(m.lane);
+                    row_bytes += read_rows(m.begin, m.width, batch_segments_[k].column);
+                }
             }
             upload_pinned(device + io.ngram, host + io.ngram, row_bytes, device_.stream);
             Tensor logits32(logits32_.data, DType::FP32, {vocab_, static_cast<std::int32_t>(n)});
@@ -4254,6 +4268,27 @@ private:
             start_rows_prefetch(next.begin, next.width);
         }
         return rows;
+    }
+
+    // Hashes every member of a batched prefill call and starts one worker-thread read of all their rows into the
+    // pinned block, member k at its segment's column (the members are contiguous from column 0). join_rows_prefetch
+    // waits for it and rethrows a failure; the block is uploaded only after that, so partial rows are never used.
+    template <typename Members, typename Order>
+    void start_batch_rows_read(const Members& members, const Order& order, std::size_t n, std::int32_t total) {
+        join_rows_prefetch();
+        const std::size_t heads = hash_->heads(), row_bytes = c_.ple->table.row_bytes;
+        prefetch_ids_.resize(static_cast<std::size_t>(total) * heads);
+        for (std::size_t k = 0; k < n; ++k) {
+            const auto& m = members[order[k]];
+            ngram_window_rows(*hash_, lanes_[m.lane].history, {}, m.begin, m.width, ngram_window_,
+                              std::span<std::uint32_t>(prefetch_ids_)
+                                  .subspan(static_cast<std::size_t>(batch_segments_[k].column) * heads,
+                                           static_cast<std::size_t>(m.width) * heads));
+        }
+        const std::span<std::byte> out(static_cast<std::byte*>(io_host_.data()) + plan_.io.ngram,
+                                       prefetch_ids_.size() * row_bytes);
+        pending_slot_ = nullptr; // no slot: the job writes the call's own block
+        rows_job_     = std::async(std::launch::async, [this, out] { volume_->read_rows(prefetch_ids_, out); });
     }
 
     // The n-gram rows of one decode column per row (the lane's token at its state position) into
