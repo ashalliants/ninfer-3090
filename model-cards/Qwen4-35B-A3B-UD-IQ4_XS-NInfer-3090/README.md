@@ -128,8 +128,8 @@ ninfer-serve qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer \
 The speeds above come from the fork's build after v0.24.0, which turns on by default the int8
 hyper-connection mixers and the register gate/up kernel for this model (both measured to help it; `--no-hc-int8`
 turns the first off). **v0.24.0 itself reads this file but was not measured on it**, and is expected to be slower.
-The fork's `scripts/download-model.sh` fetches both files at a pinned revision and checks each one's size and
-SHA-256 once a release with this model's key is out.
+In the fork, `scripts/download-model.sh qwen4-35b-a3b-iq4-xs` (`.bat` on Windows) fetches both files at a pinned
+revision and checks each one's size and SHA-256; that key is in the first release after v0.24.0.
 
 ## Provenance
 

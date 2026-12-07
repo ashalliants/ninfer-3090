@@ -75,7 +75,7 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)\n' \
     "${0##*/}" >&2
 }
 
@@ -202,6 +202,27 @@ case "${1:-}" in
     ngram_title='Qwen4-35B-A3B'
     serve_hint='ulimit -l unlimited && ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --moe-precast-input --prefill-cpu-share 0.4'
     label='the Qwen4-35B-A3B UD-Q4_K_XL model (23.6 GiB)'
+    tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
+    ;;
+  # Unsloth's UD-IQ4_XS build of Qwen4-35B-A3B (Apache-2.0), with the model's own MTP drafter and no vision
+  # tower. Smaller than UD-Q4_K_XL (20.9 GB), so every routed expert fits in the 3090's VRAM, and faster on it.
+  # It has its own n-gram volume (the model is bound to it), in the same repository; both files are pinned
+  # to the revision that holds them.
+  qwen4-35b-a3b-iq4-xs)
+    artifact='qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer'
+    owner='WarlaxZ'
+    repo='Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090'
+    revision='c4a9e5e06fd93c8802c24879b4460f4a8704fa71'
+    expected_size=20906075904
+    expected_sha256='3e6590c2ee8340f291d251e0f3a35300076c85cbac11d30bb9fe2ac7c545cb32'
+    ngram_name='qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer.ngram'
+    ngram_revision='c4a9e5e06fd93c8802c24879b4460f4a8704fa71'
+    ngram_size=11703123968
+    ngram_sha256='49ed1369d7c8222e6718e1fad046d42a81b4a5e7e3f2a62947bacee9184fb017'
+    ngram_gib='10.9'
+    ngram_title='Qwen4-35B-A3B'
+    serve_hint='ulimit -l unlimited && ninfer-serve <model> --partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024 --spec mtp --draft-tokens 2 --mtp-joint-acceptance --gdn-async-commit --shared-expert-stream --gdn-head-map --prefill-cpu-share 0.4'
+    label='the Qwen4-35B-A3B UD-IQ4_XS model (19.5 GiB)'
     tests_variable='NINFER_TEST_QWEN4EXP_ARTIFACT'
     ;;
   # Qwen4-35B-A3B (qwen4exp, the Flash-Next engine path) from Unsloth's Q8_0 GGUF, with the MTP drafter

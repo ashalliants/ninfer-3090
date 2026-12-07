@@ -991,7 +991,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1
