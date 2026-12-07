@@ -55,7 +55,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | | Qwen4-35B-A3B (Q8_0) |
 |---|---:|
 | **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
-| **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache |
+| **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache. With Qwen's 2026-12-07 MTP weights ([grafted](#qwen4-35b-a3b); not yet in the published files), greedy: MTP3 alone **148.4** six-prompt geometric mean (160 code, 172-173 maths) against 132.6 for MTP2 with the earlier weights; DFlash2 + MTP unchanged |
 | **Prefill**, long prompts | **1,269-1,342 tok/s** at 285K tokens; 842 tok/s at 840K (before the tensor-core expert kernels, not re-measured) |
 
 ## Comparison charts
@@ -1056,6 +1056,31 @@ pinned host RAM. Each prompt with images borrows expert-cache frames only while 
 320 x 240 image (80 tokens) took 279 ms with 197 MiB lent, a 1280 x 640 one (800 tokens) 285 ms with
 258 MiB lent. Nearly all of that is streaming the 852 MiB tower over the x4 link, so it hardly grows
 with the image.
+
+**Qwen's updated MTP weights** (2026-12-07). Qwen re-published Qwen4-35B-A3B's MTP drafter, and Unsloth's GGUFs
+changed only in its NextN block. `tools.convert.graft_mtp` writes the new drafter into a converted artifact in
+place ([weight-conversion.md](weight-conversion.md)); the published files (revision `f741ec5`) still carry the
+earlier drafter. Greedy, 200 W, no thermal throttling (every throttle sample 0, at most 54 C), through
+`ninfer-serve` with the router's flags at a 65,536-token envelope, six prompts (code, prose, Chinese, French, a
+word problem, returning a 140-line Python file with one rename), A B B A between the two drafters swapped in
+place, answers byte-identical in every run:
+
+| Geometric mean, tok/s | earlier drafter | **2026-12-07 drafter** |
+|---|---:|---:|
+| Q8_0 (published build), MTP2 | 132.6 | 139.9 (+5.5%) |
+| Q8_0, MTP3 | 132.0 | **148.4** (+12.4%; code 160, maths 172-173, the edit 179-181) |
+| Q8_0, MTP4 | not measured | 151.4-152.2 (147.9 for MTP3 in the same sitting) |
+| Q8_0, DFlash2 + MTP + n-gram copies (the launcher's default with the drafter) | 157.2 | 156.4 |
+| Q5_K/Q6_K-expert requant (the router's), MTP2 | 142.8 | 154.3 (+8.1%) |
+| Q5_K/Q6_K-expert requant, MTP3 | 142.7 | **166.0** (+16.3%) |
+| Q5_K/Q6_K-expert requant, MTP4 | not measured | 169.7-170.3 (165.8-166.4 for MTP3) |
+| Q5_K/Q6_K-expert requant, DFlash2 + MTP + copies | 189.1 | 190.7 |
+
+The later drafts are what improved: acceptance at the second and third draft position (given the earlier ones
+were accepted) rose from 0.617 and 0.457 to 0.676 and 0.613 on the Q8_0 build with MTP3. So the launcher's
+MTP-alone default is now 3 drafts (`NINFER_DRAFT_TOKENS=2` restores two; with the earlier drafter 3 measured
+level with 2). DFlash2 beside MTP is unchanged within noise: MTP drafts only the rounds DFlash2 is unsure of, at
+most 2. Per-prompt figures are in the [maintainer doc](maintainer/qwen4-exp-model.md#updated-mtp-weights-qwen-2026-12-07).
 
 **A fresh start fills the expert cache** (2026-12-07). On the x4 link, a start with no saved expert
 state used to leave the free frames empty, so the first prompts streamed experts over the link. The

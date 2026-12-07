@@ -226,6 +226,75 @@ Q8_0); a fresh 16.8K-token prompt TTFT 12.5 s against 15.5 s; a follow-up of +1.
 decode after that prompt 106-113 tok/s against 97, and 169 against 162 tok/s on code. Quality is not measured:
 `ninfer-perplexity` does not score this model yet, so there is no KLD against Q8_0.
 
+### Updated MTP weights (Qwen, 2026-12-07)
+
+Qwen re-published Qwen4-35B-A3B's MTP weights (`Qwen/Qwen4-35B-A3B` commit `e45bb95`, "Update MTP weights
+(1207)": shards 31-33 of 33). Unsloth re-published every GGUF (`unsloth/Qwen4-35B-A3B-GGUF` `400b911`; the
+previous release is `85a5118`). Compared over range requests, for Q8_0 and UD-Q4_K_XL: the metadata and the
+tensor tables (name, type, shape, offset) are identical, shard 2 is byte-identical (its LFS hash), and of shard 1
+all 30 `blk.40.*` tensors changed (the NextN block: every norm, projection, mixer, the router, the shared expert
+and the expert banks) while every other tensor sampled at its start, middle and end (881) is unchanged.
+
+`tools.convert.graft_mtp` rewrites an artifact's 29 drafter objects in place
+([weight-conversion.md](../weight-conversion.md)). It converts the drafter with `build_model(drafter_only=True)`
+and the `qwen4_exp_gguf` recipe, maps the conversion's objects to the artifact's through the bindings, and refuses
+any difference in objects, shapes, formats, layouts, bindings, uses, the text config or the `mtp` component. It
+stages the objects on disk (little RAM), saves the old bytes and a manifest of SHA-256s, writes, and reads back:
+the drafter must match, and the directory, every file header and 1 MiB of non-drafter bytes either side of each
+run of drafter objects must be unchanged. The artifact id stays, so the expert-state file still applies.
+Checked on the V100 box: each artifact's drafter was byte for byte the old GGUF's conversion (`--base-model`);
+the Q5_K/Q6_K-expert requant's drafter is the Q8_0 build's (`requant_experts --mtp keep`); and after the graft a
+conversion through the full `build_model` (every text parameter built, not `drafter_only`) produced the same 29
+objects as the grafted Q8_0 artifact. Greedy answers stayed byte-identical in every run below, as they must: a
+draft never changes the output.
+
+On the Tesla V100 (200 W, no thermal throttling: every sample's throttle reasons were 0, at most 53 C) through
+`ninfer-serve` (`2f78b3f5c`) with the router's flags at a 65,536-token envelope (INT8 KV, `--prefill-chunk
+4096`, `--cpu-verify-misses`, staged drafts, `NINFER_SM70_TENSOR_CORES=1`), greedy, six prompts (code, prose,
+Chinese, French, a word problem and returning a 140-line Python file with one rename; 512 tokens, the edit
+1,200), the warm run of each, A B B A between the old and the new drafter swapped in place:
+
+Q5_K/Q6_K-expert build (the router's), tok/s:
+
+| | code | prose | Chinese | French | maths | edit | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MTP2, old drafter | 157.4-157.5 | 140.4-140.5 | 132.3 | 120.5 | 150.9 | 159.6 | 142.8 |
+| MTP2, new drafter | 171.6-172.0 | 151.6 | 132.1-132.2 | 129.9 | 171.8 | 175.9 | **154.3** (+8.1%) |
+| MTP3, old drafter | 162.2 | 138.5 | 131.2 | 120.4 | 150.3 | 158.6 | 142.7 |
+| **MTP3, new drafter** | **193.6-194.4** | **156.7-156.8** | **135.6-135.7** | **130.0** | **191.4-191.5** | **201.3-205.9** | **166.0** (+16.3%) |
+| DFlash2 + MTP + copies, old | 238.4-238.5 | 159.4 | 132.0-132.2 | 124.4-124.6 | 219.0-219.1 | 334.3-334.5 | 189.1 |
+| DFlash2 + MTP + copies, new | 238.9-239.1 | 161.7-161.9 | 130.4 | 128.7 | 221.6-221.9 | 334.3 | 190.7 (+0.8%) |
+
+Acceptance at each draft position given the earlier ones were accepted (the server's `mtp:` line), pooled over
+the five prompts other than the edit: MTP2 0.770 / 0.642 with the old drafter, 0.761 / **0.715** with the new;
+MTP3 0.761 / 0.637 / 0.494 against 0.730 / **0.696 / 0.671**. The new drafter's later drafts hold up, so a third
+draft now pays (with the old one MTP3 was no faster than MTP2). With DFlash2 beside it, MTP drafts only the rounds
+DFlash2 is unsure of, at most 2, so the router's DFlash2 setup gains little.
+
+Q8_0 build (the published one), the same conditions, tok/s:
+
+| | code | prose | Chinese | French | maths | edit | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MTP2, old drafter | 138.1-138.7 | 130.1-130.6 | 118.3-118.9 | 125.9-126.0 | 142.7-143.0 | 141.4-141.5 | 132.6 |
+| MTP2, new drafter | 148.4-148.5 | 136.8 | 117.7-117.8 | 127.2-127.3 | 156.6 | 157.4-157.5 | **139.9** (+5.5%) |
+| MTP3, old drafter | 137.1 | 128.9-129.8 | 116.4-117.8 | 124.6-124.9 | 144.8-145.0 | 140.5-141.4 | 132.0 |
+| **MTP3, new drafter** | **159.7-160.4** | **141.4-141.8** | **120.6-121.3** | 125.2-125.5 | **172.0-173.2** | **179.4-180.9** | **148.4** (+12.4%) |
+| DFlash2 + MTP + copies, old | 169.0-169.6 | 138.6-138.8 | 114.8-114.9 | 123.1-123.3 | 180.1-180.6 | 251.7-251.9 | 157.2 |
+| DFlash2 + MTP + copies, new | 168.9-169.1 | 137.5-137.7 | 113.3-113.4 | 120.0-120.1 | 181.9-182.2 | 252.4-256.5 | 156.4 (-0.5%) |
+
+Acceptance by position: MTP2 0.789 / 0.620 old, 0.736 / 0.702 new; MTP3 0.782 / 0.617 / 0.457 old,
+0.720 / 0.676 / 0.613 new. With the new drafter MTP3 is 6.1% faster than MTP2 on the Q8_0 build and 7.6% on
+the requant (with the old one it was 0.5% slower and level), so the launcher's MTP-alone default is now 3
+drafts (`NINFER_DRAFT_TOKENS=2` restores two). DFlash2 + MTP, the launcher's default with the drafter, is
+unchanged within noise (-0.5% and +0.8%).
+
+MTP4 with the new drafter, against MTP3 in 3 4 4 3 order the same session: Q8_0 151.4-152.2 against 147.9
+(+2.6%; code 168.2-169.2 against 159.3, edit 190.1-192.2 against 179.3, French 124.4-124.6 against 125.1), the
+requant 169.7-170.3 against 165.8-166.4 (+2.4%); acceptance by position 0.714 / 0.680 / 0.614 /
+0.571. MTP4 with the old drafter was not measured, and the published artifact still carries the old drafter
+until it is republished, so the default stays 3 for now; 4 is the better choice for a grafted or republished
+artifact (`NINFER_DRAFT_TOKENS=4`).
+
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
 The converter reads the GGUF straight from Hugging Face with HTTP range requests

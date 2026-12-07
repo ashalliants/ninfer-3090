@@ -54,7 +54,7 @@
 # context in INT8 KV, RadixArk's DFlash2 drafter beside MTP when download-model.sh fetched it
 # (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR; up to 7 drafts, else MTP's 2;
 # NINFER_SPEC=mtp for MTP alone; with DFlash2, n-gram copies of text the request already holds unless NINFER_NGRAM=off),
-# MTP with up to 2 drafts without it (NINFER_DRAFT_TOKENS), staged drafts and CPU-computed
+# MTP with up to 3 drafts without it (NINFER_DRAFT_TOKENS; 3 since Qwen's 2026-12-07 MTP weights), staged drafts and CPU-computed
 # verification misses, images (NINFER_VISION=off: text only), the reasoning-loop guard at conclude
 # (NINFER_REASONING_LOOP), a 4,096-token default thinking budget and sampling at temperature 1.0, top-p
 # 0.95, top-k 20 (NINFER_DEFAULT_THINKING_BUDGET, NINFER_TEMPERATURE, NINFER_TOP_P, NINFER_TOP_K). Its
@@ -656,7 +656,7 @@ case "$model_key/$profile" in
 
   qwen4-35b-a3b/tuned)
     # The V100 router's flags for this model (measured there, ~119 tok/s geomean at 200 W with MTP2, 125.5 with
-    # DFlash2 beside it; never run on
+    # DFlash2 beside it, sampled; MTP3 with Qwen's 2026-12-07 MTP weights 148.4 greedy; never run on
     # an RTX 3090): the file holds INT8 KV, the prefill chunk, the request queue and the expert-path
     # switches (no --hc-int8, --hc-fused-read or --moe-gate-up-registers: those are Flash-Next's). Like
     # Flash-Next it skips the tuned block below: no overlay vision, no sampling guard, no context fit,
@@ -678,7 +678,9 @@ case "$model_key/$profile" in
       printf 'Download it with the model (./download-model.sh qwen4-35b-a3b), or point NINFER_DFLASH2_DIR at your copy.\n' >&2
       exit 2
     fi
-    if [[ "$SPEC" == dflash2 ]]; then DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-7}"; else DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-2}"; fi
+    # MTP alone drafts 3: with Qwen's 2026-12-07 MTP weights MTP3 is 6-8% faster than MTP2 on the V100 (greedy
+    # geomean 148.4 against 139.9 on the Q8_0 build), and with the earlier weights it was level (132.0 against 132.6).
+    if [[ "$SPEC" == dflash2 ]]; then DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-7}"; else DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-3}"; fi
     spec_args=()
     case "$SPEC" in
       # Every MTP-only option rides with --spec mtp (or dflash2, whose rounds are MTP's), since the server

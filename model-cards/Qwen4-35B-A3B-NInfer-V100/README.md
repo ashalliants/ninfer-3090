@@ -154,6 +154,11 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
 
 - **Greedy** (DFlash2 against MTP2, byte-identical answers): code 187.2 against 148.9 tok/s, maths 253.6
   against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0.
+- **Qwen's updated MTP weights** (2026-12-07, greedy, six prompts, A B B A, byte-identical answers): grafted
+  into this build in place with NInfer's `tools.convert.graft_mtp`, MTP3 alone averages **148.4 tok/s** against
+  132.0 with this repository's current drafter (+12.4%; code 160, maths 172-173), MTP2 139.9 against 132.6, and
+  DFlash2 + MTP 156.4 against 157.2 (unchanged). The files here still carry the earlier drafter until they are
+  republished; the launcher's MTP-alone default is now 3 drafts.
 - **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter; `NINFER_NGRAM=off` drops them): when the
   text being written already appears in the request, a round verifies up to 7 copied tokens instead of the
   drafter's guess. Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s

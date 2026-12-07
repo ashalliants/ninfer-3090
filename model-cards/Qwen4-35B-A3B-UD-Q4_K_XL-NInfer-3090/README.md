@@ -97,6 +97,11 @@ sha256sum --check SHA256SUMS
 
 ## Measurements
 
+**MTP weights:** these figures use the files' original MTP drafter. Qwen re-published Qwen4-35B-A3B's MTP
+weights on 2026-12-07; on a Tesla V100 the new drafter makes MTP3 alone 12-16% faster (greedy), and
+`tools.convert.graft_mtp` in NInfer writes it into a converted artifact in place. This repository's files have
+not been updated yet, and the RTX 3090 is NOT RE-MEASURED with the new drafter.
+
 One RTX 3090 (315 W power limit), WSL2 Ubuntu, one request at a time, 32,768-token context, INT8 KV,
 `--partial-ram-residency`, the n-gram volume from this repository, greedy decoding with thinking on,
 600 generated tokens, a short prompt. Speeds are the server's own `predicted_per_second`; each cell

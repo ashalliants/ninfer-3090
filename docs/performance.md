@@ -17,6 +17,17 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B with Qwen's updated MTP weights (2026-12-07)
+
+Qwen re-published the MTP drafter; `tools.convert.graft_mtp` writes it into a converted artifact in place. Greedy,
+six prompts, router flags at a 65,536-token envelope, 200 W, no thermal throttling, A B B A between the drafters,
+identical answers: on the Q8_0 build MTP3 alone 132.0 -> **148.4** tok/s geometric mean (+12.4%) and MTP2 132.6 ->
+139.9; on the Q5_K/Q6_K-expert requant MTP3 142.7 -> **166.0** (+16.3%) and MTP2 142.8 -> 154.3. The later draft
+positions improved most (MTP3, Q8_0: 0.782 / 0.617 / 0.457 -> 0.720 / 0.676 / 0.613), so the launcher's MTP-alone
+default is now 3 drafts. DFlash2 + MTP is unchanged (157.2 -> 156.4, 189.1 -> 190.7). The published V100 files
+still carry the earlier drafter. Details in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT
+RE-MEASURED (its UD-Q4_K_XL and UD-IQ4_XS figures use the earlier drafter).
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B Q8_0 linears at verify widths on the tensor cores (2026-12-07)
 
 The Q8_0 projections run on `mma.m8n8k4` from 5 columns (7 at K = 4096) to 16 instead of the dp4a GEMV, bit for
