@@ -819,6 +819,42 @@ void test_writeback_before_reuse() {
     check(lend_refused, "lending a frame whose expert lives only in VRAM is refused");
 }
 
+void test_select_refill_keys() {
+    // 8 keys; 1 and 6 resident; key 3 used 5 times, key 4 used once, the rest never.
+    LfruPolicy policy(8, 4);
+    const std::vector<std::uint32_t> resident{1, 6};
+    const std::vector<std::uint32_t> counts{0, 1, 0, 5, 1, 0, 1, 0};
+    policy.seed(resident, counts);
+    const auto none = std::span<const std::uint32_t>{};
+    const auto has_dup = [](const std::vector<std::uint32_t>& v) { return std::set<std::uint32_t>(v.begin(), v.end()).size() != v.size(); };
+
+    // Fresh start: nothing used, nothing resident; unused keys fill in key order.
+    LfruPolicy fresh(8, 8);
+    check(select_refill_keys(fresh, 3, none, true) == std::vector<std::uint32_t>({0, 1, 2}), "fresh start fills by key order");
+    check(select_refill_keys(fresh, 3, none, false).empty(), "fresh start without unused_too stays empty");
+    check(select_refill_keys(fresh, 20, none, true).size() == 8, "room above the key count fills each key once");
+    check(select_refill_keys(fresh, 0, none, true).empty(), "no room selects nothing");
+
+    // Mixed: used keys first by score (3 then 4), residents never chosen, then unused by key.
+    const auto mixed = select_refill_keys(policy, 5, none, true);
+    check(mixed == std::vector<std::uint32_t>({3, 4, 0, 2, 5}), "used by score, then unused in key order");
+    check(!has_dup(mixed), "mixed selection has no duplicates");
+    check(select_refill_keys(policy, 5, none, false) == std::vector<std::uint32_t>({3, 4}), "used only without unused_too");
+
+    // Limited room keeps LFRU order for used keys.
+    check(select_refill_keys(policy, 1, none, true) == std::vector<std::uint32_t>({3}), "limited room takes the best used key");
+
+    // `first` leads, is deduplicated, and skips residents and out-of-range keys.
+    const std::vector<std::uint32_t> first{7, 7, 1, 99, 2};
+    const auto led = select_refill_keys(policy, 5, first, true);
+    check(!has_dup(led), "first with duplicates yields no duplicates");
+    check(led.size() == 5 && (led[0] == 2 || led[0] == 7) && (led[1] == 2 || led[1] == 7), "first keys lead");
+    check(std::find(led.begin(), led.end(), 1) == led.end() && std::find(led.begin(), led.end(), 6) == led.end(), "residents are never chosen");
+    // `first` that does not fit in the room is not lost to the later passes as a duplicate.
+    const auto tight = select_refill_keys(policy, 1, first, true);
+    check(tight.size() == 1 && (tight[0] == 2 || tight[0] == 7), "tight room takes first before used keys");
+}
+
 int main() {
     test_writeback_before_reuse();
     test_residency_entries();
@@ -835,6 +871,7 @@ int main() {
     test_landing();
     test_state_file();
     test_default_state();
+    test_select_refill_keys();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

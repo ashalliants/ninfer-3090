@@ -668,4 +668,48 @@ void CacheController::give_back(std::uint32_t first, std::uint32_t count, std::v
     drain_queue(out);
 }
 
+std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::size_t room,
+                                              std::span<const std::uint32_t> first, bool unused_too) {
+    const auto order = [&](std::vector<std::pair<double, std::uint32_t>>& ranked, std::size_t take) {
+        std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(take), ranked.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    };
+    std::vector<std::uint32_t> keys;
+    std::vector<std::pair<double, std::uint32_t>> ranked;
+    std::vector<std::uint8_t> chosen(policy.num_keys(), 0);
+    for (const std::uint32_t key : first) {
+        if (key < policy.num_keys() && !policy.resident(key) && !chosen[key]) {
+            chosen[key] = 1;
+            ranked.emplace_back(policy.score(key), key);
+        }
+    }
+    std::size_t take = std::min(room, ranked.size());
+    order(ranked, take);
+    for (std::size_t i = 0; i < take; ++i) { keys.push_back(ranked[i].second); }
+    room -= take;
+    // Keys of `first` that did not fit stay unchosen for the passes below.
+    std::fill(chosen.begin(), chosen.end(), std::uint8_t{0});
+    for (const std::uint32_t key : keys) { chosen[key] = 1; }
+    if (room != 0) {
+        ranked.clear();
+        for (std::uint32_t key = 0; key < policy.num_keys(); ++key) {
+            if (!chosen[key] && !policy.resident(key) && policy.count(key) > 0) { ranked.emplace_back(policy.score(key), key); }
+        }
+        take = std::min(room, ranked.size());
+        order(ranked, take);
+        for (std::size_t i = 0; i < take; ++i) {
+            keys.push_back(ranked[i].second);
+            chosen[ranked[i].second] = 1;
+        }
+        room -= take;
+        for (std::uint32_t key = 0; unused_too && room != 0 && key < policy.num_keys(); ++key) {
+            if (!chosen[key] && !policy.resident(key)) {
+                keys.push_back(key);
+                --room;
+            }
+        }
+    }
+    return keys;
+}
+
 } // namespace ninfer::models::qwen4_exp::expert_cache
