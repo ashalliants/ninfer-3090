@@ -112,13 +112,18 @@ Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pix
         static_cast<std::uint64_t>(padded_frames),
         checked_mul(static_cast<std::uint64_t>(h), static_cast<std::uint64_t>(w), "video area"),
         "video pixels");
+    // Both rescales count the padded frames, as the volume test above does: an odd last frame is
+    // duplicated into a full temporal group, so its patches are paid for. Counting the raw frames
+    // (as the Hugging Face processor does) let an odd-frame video's padded volume pass max_pixels,
+    // up to twice it for a single frame, so one item could take twice --vision-max-merged.
     if (volume > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(frames) * height * width / max_pixels);
+        const double beta =
+            std::sqrt(static_cast<double>(padded_frames) * height * width / max_pixels);
         h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
         w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
     } else if (volume < min_pixels) {
         const double beta = std::sqrt(static_cast<double>(min_pixels) /
-                                      (static_cast<double>(frames) * height * width));
+                                      (static_cast<double>(padded_frames) * height * width));
         h                 = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
         w                 = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
     }

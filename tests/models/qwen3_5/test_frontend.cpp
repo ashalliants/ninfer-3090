@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -2488,6 +2489,53 @@ int test_live_capacity_minimum_follows_the_item_bound() {
     return failures;
 }
 
+// An odd frame count is padded to a full temporal group (the last frame duplicated), so the resize
+// must budget the padded frames: a one-frame 1024x1024 "video" at --vision-max-merged 256 is one
+// group of 256 tokens, and its patches fit a live budget of exactly one item at that bound.
+// Counting the raw frame (as Hugging Face does) gave it 22x22 = 484 tokens, past the bound.
+int test_odd_frame_video_stays_within_the_item_bound() {
+    constexpr std::size_t kTokenBytes = 12 * 1024;
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled           = true;
+    options.max_context              = 32'768;
+    options.vision_max_merged_tokens = 256;
+    options.media_live_bytes         = 256 * kTokenBytes;
+    const Frontend frontend          = make_frontend(resources(), options);
+    const auto input                 = [] {
+        ninfer::MessagePart video;
+        video.kind              = ninfer::MessagePartKind::Media;
+        video.media.kind        = ninfer::MediaKind::Video;
+        video.media.bytes       = block_ppm(1024, 1024, 90);
+        video.media.media_type  = "image/x-portable-pixmap";
+        video.media.source_name = "odd-frame.ppm";
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        message.parts.push_back(std::move(video));
+        ninfer::PromptInput prompt;
+        prompt.messages.push_back(std::move(message));
+        return prompt;
+    };
+    int failures = 0;
+    try {
+        const std::uint32_t counted = frontend.count_tokens(input());
+        const auto prepared         = frontend.prepare(input());
+        const auto& data            = FrontendFactory::inspect(prepared);
+        const bool one              = data.vision_items.size() == 1 && data.media_payloads.size() == 1;
+        failures += check(one && data.vision_items[0].grid.temporal == 1 &&
+                              data.prepare.vision_tokens <= 256,
+                          "an odd-frame video took more than the per-item bound");
+        failures += check(one && data.media_payloads[0]->patch_elements * sizeof(std::uint16_t) <=
+                                     options.media_live_bytes,
+                          "an odd-frame video's patches exceed the live budget reserved for it");
+        failures += check(data.token_ids.size() == counted,
+                          "odd-frame video token counting and preparation diverged");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "odd-frame video refused: %s\n", error.what());
+        failures += check(false, "an odd-frame video at the item bound was refused");
+    }
+    return failures;
+}
+
 int test_multimodal_prompt_over_removed_32k_cap(const Frontend& frontend) {
     const std::string long_text(40'000, 'x');
     const ninfer::MediaCacheSummary before_count = frontend.media_cache_summary();
@@ -4289,6 +4337,7 @@ int main() {
     failures += test_small_context_keeps_an_image_that_fits();
     failures += test_media_past_the_live_capacity_is_refused();
     failures += test_live_capacity_minimum_follows_the_item_bound();
+    failures += test_odd_frame_video_stays_within_the_item_bound();
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);
