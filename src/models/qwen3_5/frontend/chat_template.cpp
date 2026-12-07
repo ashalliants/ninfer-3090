@@ -5,8 +5,14 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <atomic>
+#include <future>
 #include <map>
+#include <memory>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::frontend {
 namespace {
@@ -263,6 +269,92 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
+    // A new assistant turn needs two more renders of the whole conversation besides the prompt:
+    // the history alone (where the generation prompt starts) and the history followed by an empty
+    // user turn (whether the open turn survives into the next request). Each costs as much as the
+    // prompt (about 15 ms for a 300 KiB agentic chat), and neither depends on the prompt's output,
+    // so a long conversation renders them on two more threads while this one renders the prompt.
+    // They do not call the request's cancellation checkpoint (it may not be callable off this
+    // thread); this thread checks it, and stops the probes if it throws. Short chats (below
+    // ChatRenderOptions::parallel_probe_bytes, where a render takes a few milliseconds) render
+    // them in turn, as before.
+    const bool new_turn = !continuation && options.add_generation_prompt;
+    std::size_t input_bytes = 0;
+    for (const auto& message : messages) {
+        input_bytes += message.reasoning_content.size();
+        for (const auto& part : message.parts) input_bytes += part.text.size();
+    }
+    using Probe = std::optional<text::TemplateOutput>;
+    std::future<Probe> history_probe;
+    std::future<Probe> next_turn_probe;
+    // The request's own checkpoint may not be callable off this thread, so the probes poll this
+    // flag instead. It is raised when this frame unwinds (cancellation, deadline or any other
+    // throw), before the futures' destructors join the probes, so abandoned probes stop early
+    // rather than rendering the whole conversation. It is declared after the futures so it
+    // is destroyed first; on the normal path both probes were already consumed or are unused.
+    const auto abandon = std::make_shared<std::atomic<bool>>(false);
+    struct AbandonOnExit {
+        std::atomic<bool>& flag;
+        ~AbandonOnExit() { flag.store(true, std::memory_order_relaxed); }
+    } abandon_on_exit{*abandon};
+    // Process-wide cap on probe threads, so a burst of long requests cannot oversubscribe the CPU.
+    // When the cap is reached the probe is simply not started and renders serially below.
+    static std::atomic<int> probe_threads{0};
+    const int probe_cap = static_cast<int>(std::max(2u, std::thread::hardware_concurrency() / 2));
+    struct ProbeSlot {
+        explicit ProbeSlot(std::atomic<int>& n) : count(&n) {}
+        ProbeSlot(ProbeSlot&& o) noexcept : count(std::exchange(o.count, nullptr)) {}
+        ~ProbeSlot() {
+            if (count) count->fetch_sub(1, std::memory_order_relaxed);
+        }
+        std::atomic<int>* count;
+    };
+    const auto try_acquire_probe_slot = [&]() -> std::optional<ProbeSlot> {
+        if (probe_threads.fetch_add(1, std::memory_order_relaxed) >= probe_cap) {
+            probe_threads.fetch_sub(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+        return ProbeSlot{probe_threads};
+    };
+    const auto launch_probe = [&](Json probe, std::span<const text::TemplateInputRegion> probe_regions,
+                                  ProbeSlot slot) {
+        auto probe_execution       = execution;
+        probe_execution.checkpoint = [abandon] {
+            if (abandon->load(std::memory_order_relaxed))
+                throw std::runtime_error("chat template probe abandoned");
+        };
+        probe_execution.regions    = probe_regions;
+        return std::async(std::launch::async,
+                          [this, probe = std::move(probe), probe_execution, slot = std::move(slot)]() mutable -> Probe {
+                              try {
+                                  return compiled_.render(probe, probe_execution);
+                              } catch (const std::invalid_argument&) { return std::nullopt; }
+                          });
+    };
+    // Waits for a probe on this thread, polling the request's checkpoint so a cancellation or
+    // deadline that arrives mid-wait throws here (raising `abandon` as the frame unwinds) instead
+    // of blocking until the probe has rendered the whole conversation.
+    const auto await_probe = [&](std::future<Probe>& probe) {
+        while (probe.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready)
+            check_preparation_control(control, "chat template");
+        return probe.get();
+    };
+    if (new_turn && input_bytes >= options.parallel_probe_bytes) {
+        Json history                     = context;
+        history["add_generation_prompt"] = false;
+        Json next_turn                   = history;
+        next_turn["messages"].push_back({{"role", "user"}, {"content", ""}});
+        try {
+            if (auto slot = try_acquire_probe_slot())
+                history_probe = launch_probe(std::move(history), regions, std::move(*slot));
+            if (auto slot = try_acquire_probe_slot())
+                next_turn_probe = launch_probe(std::move(next_turn), {}, std::move(*slot));
+        } catch (const std::system_error&) {
+            // No thread to start: whichever probe has none renders in turn below.
+        }
+    }
+    // The probes read this frame's regions and control variables; if anything below throws, the
+    // futures' destructors (std::async's) still join them before those go.
     auto output = compiled_.render(context, execution);
     auto layout = inspect_prompt_layout(output, media);
     std::string continuation_content;
@@ -303,6 +395,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (count > messages.size()) return std::nullopt;
         if (const auto it = prefix_cache.find(count); it != prefix_cache.end()) return it->second;
         std::optional<std::size_t> boundary;
+        if (count == messages.size() && history_probe.valid()) {
+            const Probe rendered = await_probe(history_probe);
+            check_preparation_control(control, "chat template");
+            if (rendered && same_prefix(output, *rendered, rendered->text.size()))
+                boundary = rendered->text.size();
+            prefix_cache.emplace(count, boundary);
+            result.message_boundaries[count] = boundary;
+            return boundary;
+        }
         Json probe = context;
         probe["messages"].erase(probe["messages"].begin() + static_cast<std::ptrdiff_t>(count),
                                 probe["messages"].end());
@@ -401,7 +502,13 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     // templates whose defaults or aliases differ from the typed request hint. This only chooses
     // the checkpoint to retain: subsequent requests still require exact token/state identity.
     bool retain_open_turn = context.value("preserve_thinking", false);
-    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
+    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed &&
+        next_turn_probe.valid()) {
+        const Probe next_turn = await_probe(next_turn_probe);
+        check_preparation_control(control, "chat template");
+        const auto history_bytes = generation_begin.value_or(output.text.size());
+        retain_open_turn         = next_turn && same_prefix(*next_turn, output, history_bytes);
+    } else if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
         Json probe = context;
         probe["messages"].push_back({{"role", "user"}, {"content", ""}});
         probe["add_generation_prompt"] = false;

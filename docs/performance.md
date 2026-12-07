@@ -26,6 +26,20 @@ Q5_K/Q6_K-expert requant whose frames hold every expert, router flags, 200 W). W
 unchanged; the published Q8_0 build was not re-measured. Details in
 [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an x16 link does not take this path).
 
+## Qwen3.5-family frontend: preparing a long chat turn (2026-12-07, CPU side)
+
+Each turn of a long agentic chat re-sends the whole conversation, and preparing it redid the same
+work every time. Ordinary-text runs of 256 bytes or more now keep their token ids (64 MiB, least
+recently used out), a long conversation's two proof renders of the chat template run beside the
+prompt's render, each image is hashed once per request, and a large n-gram copy index reuses the
+previous request's storage. Same output as before. `ninfer_qwen3_5_frontend_prepare_bench`, a
+synthetic 112K-token, 118-message coding-agent chat with 16 screenshots and Qwen4-35B-A3B's frontend
+resources, on the V100 host's Ryzen 7 8845HS: `Frontend::prepare` **38-45 ms against 87-137 ms**
+(tokenization 2-4 ms against 23-37), and building the n-gram index at 1,048,576 context 8 ms against
+19-33. On a 144K-token text-only chat through `ninfer-serve` (Tesla V100, 200 W) the follow-ups'
+TTFT moved by less than the log's 0.1 s resolution (1.3-1.5 s both ways, A B B A); the saving is
+larger with images, which that run did not include.
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (2026-12-04)
 
 The model's first figures, served through `ninfer-serve` at 200 W, 2026-12-04, with no thermal

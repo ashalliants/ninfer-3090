@@ -472,6 +472,39 @@ void test_partner_balance() {
 
 } // namespace
 
+// A large index's storage is recycled when it is destroyed: the next index of the same size must
+// behave exactly as a freshly allocated one, with nothing of the previous request left in it.
+void test_recycled_storage() {
+    constexpr std::size_t tokens  = std::size_t{1} << 16;
+    constexpr std::size_t buckets = NgramProposer::kRecycledBuckets;
+    std::mt19937 random(7);
+    std::uniform_int_distribution<Token> pick(0, 50);
+    std::vector<Token> first(20000), second(20000);
+    for (auto& token : first) token = pick(random);
+    for (auto& token : second) token = 100 + pick(random); // disjoint from the first
+    {
+        NgramProposer previous(tokens, buckets);
+        previous.ingest(first);
+        require(!previous.propose(std::span<const Token>(first).subspan(500, 16), 15, 0).tokens.empty(),
+                "the previous index proposes from its own text");
+        NgramProposer moved(std::move(previous)); // a moved-from index gives nothing back
+    }
+    NgramProposer recycled(tokens, buckets); // takes the spare
+    NgramProposer fresh(tokens, buckets);    // the slot is empty again: a new allocation
+    recycled.ingest(second);
+    fresh.ingest(second);
+    for (std::size_t at = 16; at + 16 < first.size(); at += 997) {
+        require(recycled.propose(std::span<const Token>(first).subspan(at - 16, 16), 15, 0).tokens.empty(),
+                "a recycled index proposed from the previous request's text");
+    }
+    for (std::size_t at = 16; at + 16 < second.size(); at += 331) {
+        const auto tail = std::span<const Token>(second).subspan(at - 16, 16);
+        const auto a = recycled.propose(tail, 15, 0), b = fresh.propose(tail, 15, 0);
+        require(a.tokens == b.tokens && a.matched == b.matched,
+                "a recycled index proposes differently from a fresh one");
+    }
+}
+
 int main() {
     try {
         test_proposer();
@@ -480,6 +513,7 @@ int main() {
         test_copy_backoff();
         test_partner_balance();
         test_numbered_sources();
+        test_recycled_storage();
         std::cout << "ngram proposer tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

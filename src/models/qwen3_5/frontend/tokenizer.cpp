@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1067,7 +1069,8 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpeMergeTable& merge_rules,
                           const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                          BpeScratch& scratch, const std::unordered_map<std::string, int>* whole_words) {
+                          BpeScratch& scratch, const std::unordered_map<std::string, int>* whole_words,
+                          OrdinaryRunCache* run_cache) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -1077,12 +1080,36 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
         return true;
     }
 
-    const std::string normalized = normalize_text(pipeline, text);
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
             const std::size_t local = boundary.offset - text_offset;
             return local != 0 && local != text.size();
         });
+    const auto set_edge_boundaries = [&] {
+        const std::size_t token_end = encoded.input_ids.size();
+        for (const IndexedByteBoundary boundary : boundaries) {
+            const std::size_t frontier = boundary.offset == text_offset ? token_base : token_end;
+            encoded.boundaries[boundary.index] =
+                TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
+        }
+    };
+    // A long run with no marker inside: its ids are the cached ones, cut where the encoder would
+    // stop (it returns false once the ids reach max_tokens, even on the run's last id).
+    const bool cacheable = run_cache != nullptr && !has_internal_boundary &&
+                           text.size() >= OrdinaryRunCache::kMinimumBytes;
+    if (cacheable) {
+        if (const auto cached = run_cache->find(text)) {
+            auto& ids = encoded.input_ids;
+            if (ids.size() == max_tokens) { return false; }
+            const std::size_t take = std::min(cached->size(), max_tokens - ids.size());
+            ids.insert(ids.end(), cached->begin(), cached->begin() + static_cast<std::ptrdiff_t>(take));
+            if (ids.size() == max_tokens) { return false; }
+            set_edge_boundaries();
+            return true;
+        }
+    }
+
+    const std::string normalized = normalize_text(pipeline, text);
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
@@ -1094,11 +1121,10 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
     }
     const std::size_t token_end = encoded.input_ids.size();
     if (!has_internal_boundary) {
-        for (const IndexedByteBoundary boundary : boundaries) {
-            const std::size_t frontier = boundary.offset == text_offset ? token_base : token_end;
-            encoded.boundaries[boundary.index] =
-                TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
+        if (cacheable) {
+            run_cache->insert(text, std::span<const int>(encoded.input_ids).subspan(token_base));
         }
+        set_edge_boundaries();
         return true;
     }
 
@@ -1162,6 +1188,65 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
 }
 
 } // namespace
+
+struct OrdinaryRunCache::Impl {
+    struct Entry {
+        std::string text;
+        std::shared_ptr<const std::vector<int>> ids;
+        std::size_t bytes = 0;
+    };
+    std::size_t capacity_bytes = 0;
+    mutable std::mutex mutex;
+    // Most recently used first; the index's views point into the entries' own text.
+    std::list<Entry> entries;
+    std::unordered_map<std::string_view, std::list<Entry>::iterator> index;
+    Stats stats;
+};
+
+OrdinaryRunCache::OrdinaryRunCache(std::size_t capacity_bytes) : impl_(std::make_unique<Impl>()) {
+    impl_->capacity_bytes       = capacity_bytes;
+    impl_->stats.capacity_bytes = capacity_bytes;
+}
+
+OrdinaryRunCache::~OrdinaryRunCache() = default;
+
+std::shared_ptr<const std::vector<int>> OrdinaryRunCache::find(std::string_view text) {
+    const std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->index.find(text);
+    if (found == impl_->index.end()) {
+        ++impl_->stats.misses;
+        return nullptr;
+    }
+    ++impl_->stats.hits;
+    impl_->entries.splice(impl_->entries.begin(), impl_->entries, found->second);
+    return found->second->ids;
+}
+
+void OrdinaryRunCache::insert(std::string_view text, std::span<const int> ids) {
+    // The text, the ids and the bookkeeping (list node, index slot, control block).
+    const std::size_t bytes = text.size() + ids.size() * sizeof(int) + 128;
+    if (bytes > impl_->capacity_bytes) { return; }
+    auto built = std::make_shared<const std::vector<int>>(ids.begin(), ids.end());
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->index.contains(text)) { return; } // another thread encoded it too
+    while (!impl_->entries.empty() && impl_->stats.bytes + bytes > impl_->capacity_bytes) {
+        const Impl::Entry& last = impl_->entries.back();
+        impl_->stats.bytes -= last.bytes;
+        impl_->index.erase(std::string_view(last.text));
+        impl_->entries.pop_back();
+        ++impl_->stats.evictions;
+    }
+    impl_->entries.push_front(Impl::Entry{.text = std::string(text), .ids = std::move(built), .bytes = bytes});
+    impl_->index.emplace(std::string_view(impl_->entries.front().text), impl_->entries.begin());
+    impl_->stats.bytes += bytes;
+}
+
+OrdinaryRunCache::Stats OrdinaryRunCache::stats() const {
+    const std::lock_guard lock(impl_->mutex);
+    Stats out   = impl_->stats;
+    out.entries = impl_->entries.size();
+    return out;
+}
 
 std::vector<std::size_t> pre_tokenize_ends(Pipeline pipeline, std::string_view text) {
     std::vector<std::size_t> ends;
@@ -1271,7 +1356,8 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  bpe_merge_rules_, byte_token_ids_, options.max_tokens, scratch,
                                  pipeline_ == Pipeline::Inkling2 || pipeline_ == Pipeline::Qwen4
                                      ? &vocab_token_to_id_
-                                     : nullptr);
+                                     : nullptr,
+                                 run_cache_.get());
         boundary_cursor = request_end;
         return complete;
     };

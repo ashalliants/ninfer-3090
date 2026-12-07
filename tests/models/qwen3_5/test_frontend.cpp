@@ -13,6 +13,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <limits>
+#include <tuple>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -747,6 +749,82 @@ int test_repeated_special_tokens_scan_linearly() {
                  "repeated special-token scan changed tokenization semantics");
 }
 
+// The ordinary-run cache: a cached run encodes to exactly the encoder's ids, including where a
+// token budget cuts it and where a requested boundary falls inside it; the cache stays bounded.
+int test_ordinary_run_cache() {
+    const std::string tokenizer_json = nlohmann::json{
+        {"model",
+         {{"type", "BPE"},
+          {"vocab",
+           {{"a", 0}, {"aa", 1}, {"aaa", 2}, {"b", 3}, {"c", 4}, {"bc", 5}, {"abc", 6}, {"Ċ", 7}}},
+          {"merges",
+           nlohmann::json::array(
+               {nlohmann::json::array({"a", "a"}), nlohmann::json::array({"aa", "a"}),
+                nlohmann::json::array({"b", "c"}), nlohmann::json::array({"a", "bc"})})}}},
+        {"added_tokens", nlohmann::json::array({added(8, "<sep>", true)})}}.dump();
+    const std::string tokenizer_config_json =
+        nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump();
+    const fi::TokenizerResources source{.tokenizer_json         = tokenizer_json,
+                                        .tokenizer_config_json  = tokenizer_config_json,
+                                        .generation_config_json = R"({"eos_token_id":0})"};
+    // Runs well over the cache's minimum, of different shapes, between added tokens.
+    std::string long_run, other_run;
+    for (int i = 0; i < 300; ++i) long_run += (i % 7 == 0) ? "abc" : (i % 3 == 0 ? "aaaa" : "bc");
+    for (int i = 0; i < 200; ++i) other_run += (i % 5 == 0) ? "aaabc" : "a";
+    const std::string text = long_run + "<sep>" + other_run + "<sep>" + long_run;
+
+    const fi::Tokenizer warm(source);
+    const std::vector<int> first  = warm.encode(text);
+    const auto after_first        = warm.run_cache_stats();
+    const std::vector<int> second = warm.encode(text);
+    const auto after_second       = warm.run_cache_stats();
+    int failures = check(after_first.entries == 2 && after_first.hits == 1 &&
+                             after_second.hits == after_first.hits + 3 && second == first,
+                         "a repeated run was not served from the run cache unchanged");
+    const fi::Tokenizer cold(source);
+    failures += check(cold.encode(text) == first, "a cached encode differs from a fresh tokenizer's");
+
+    // Every budget, from inside the first run to past the end, cuts the cached ids where the
+    // encoder cuts its own.
+    bool budgets_match = true;
+    for (std::size_t limit = 1; limit <= first.size() + 1; ++limit) {
+        const fi::Tokenizer fresh(source);
+        if (warm.encode(text, fi::EncodeOptions{.max_tokens = limit}) !=
+            fresh.encode(text, fi::EncodeOptions{.max_tokens = limit})) {
+            budgets_match = false;
+            break;
+        }
+    }
+    failures += check(budgets_match, "a token budget cut cached ids differently from the encoder");
+
+    // A boundary inside a cached run, at its edges, and inside the next run.
+    const std::vector<std::size_t> marks{0, 17, long_run.size(), long_run.size() + 5 + 9, text.size()};
+    const auto with_marks  = warm.encode_with_boundaries(text, marks);
+    const auto fresh_marks = fi::Tokenizer(source).encode_with_boundaries(text, marks);
+    bool marks_match = with_marks.input_ids == fresh_marks.input_ids &&
+                       with_marks.boundaries.size() == fresh_marks.boundaries.size();
+    for (std::size_t i = 0; marks_match && i < marks.size(); ++i) {
+        marks_match = with_marks.boundaries[i].exact_frontier == fresh_marks.boundaries[i].exact_frontier &&
+                      with_marks.boundaries[i].stable_frontier == fresh_marks.boundaries[i].stable_frontier;
+    }
+    failures += check(marks_match, "boundaries over cached runs differ from a fresh encode's");
+
+    // Bounded: least recently used out, an oversize run never kept.
+    fi::OrdinaryRunCache cache(4000); // two entries fit (each 1,000 bytes of text, 400 of ids, 128 of bookkeeping)
+    const std::vector<int> ids(100, 1);
+    const std::string a(1000, 'a'), b(1000, 'b'), c(1000, 'c');
+    cache.insert(a, ids);
+    cache.insert(b, ids);
+    (void)cache.find(a); // b is now the oldest
+    cache.insert(c, ids);
+    cache.insert(std::string(4000, 'd'), ids);
+    const auto stats = cache.stats();
+    failures += check(cache.find(a) != nullptr && cache.find(b) == nullptr && cache.find(c) != nullptr &&
+                          stats.evictions == 1 && stats.entries == 2 && stats.bytes <= 4000,
+                      "the run cache is not bounded least-recently-used");
+    return failures;
+}
+
 int test_bounded_tokenizer_prefix() {
     const fi::Tokenizer& tokenizer = fixture_tokenizer();
     const std::string text =
@@ -967,6 +1045,72 @@ int test_assistant_continuation() {
                   std::none_of(encoded.input_ids.begin(), encoded.input_ids.end(),
                                [](int id) { return id == 248068 || id == 248056; }),
               "assistant continuation reinterpreted literal controls");
+    return failures;
+}
+
+// A long conversation renders its two proof renders on other threads beside the prompt's: every
+// output (text, spans, message and cache boundaries, the rewrite checkpoint) must be the one the
+// same chat gets when they render in turn, on both templates, thinking preserved or not, with an
+// open tool turn and with a closed assistant turn last.
+int test_parallel_proof_renders() {
+    std::string listing;
+    for (int line = 1; line <= 400; ++line) {
+        listing += std::to_string(line) + "\tconst auto value_" + std::to_string(line) + " = compute(" +
+                   std::to_string(line * 7) + ");\n";
+    }
+    std::vector<fi::ChatMessage> chat{chat_message(ninfer::ChatRole::System, "You are a coding agent."),
+                                      chat_message(ninfer::ChatRole::User, "Read the files.")};
+    for (int round = 0; round < 6; ++round) {
+        fi::ChatMessage call = chat_message(ninfer::ChatRole::Assistant, "");
+        call.reasoning_content = "I should read file " + std::to_string(round) + ".";
+        call.tool_calls.push_back({.id             = "call_" + std::to_string(round),
+                                   .name           = "read",
+                                   .arguments_json = R"({"path":"f)" + std::to_string(round) + R"(.cpp"})"});
+        chat.push_back(std::move(call));
+        fi::ChatMessage result = chat_message(ninfer::ChatRole::Tool, listing);
+        result.tool_call_id    = "call_" + std::to_string(round);
+        chat.push_back(std::move(result));
+    }
+    std::vector<fi::ChatMessage> closed = chat;
+    fi::ChatMessage answer               = chat_message(ninfer::ChatRole::Assistant, "Done.");
+    answer.reasoning_content             = "All files read.";
+    closed.push_back(std::move(answer));
+    closed.push_back(chat_message(ninfer::ChatRole::User, "Thanks, now summarise."));
+
+    const auto same = [](const fi::RenderedChat& a, const fi::RenderedChat& b) {
+        const auto checkpoint = [](const std::optional<fi::RewriteCheckpointByteSpec>& c) {
+            return c ? std::tuple(static_cast<int>(c->kind), c->offset, c->recovery_offset)
+                     : std::tuple(-1, std::size_t{0}, std::size_t{0});
+        };
+        bool spans = a.literal_spans.size() == b.literal_spans.size();
+        for (std::size_t i = 0; spans && i < a.literal_spans.size(); ++i) {
+            spans = a.literal_spans[i].begin == b.literal_spans[i].begin &&
+                    a.literal_spans[i].end == b.literal_spans[i].end;
+        }
+        return a.text == b.text && spans && a.message_boundaries == b.message_boundaries &&
+               a.cache_boundaries == b.cache_boundaries &&
+               a.rewrite_execution_boundaries == b.rewrite_execution_boundaries &&
+               checkpoint(a.rewrite_checkpoint) == checkpoint(b.rewrite_checkpoint) &&
+               a.starts_in_reasoning == b.starts_in_reasoning;
+    };
+    int failures = 0;
+    const fi::CompiledChatTemplate effort = fi::CompiledChatTemplate::resolve(reasoning_effort_template_source());
+    for (const fi::CompiledChatTemplate* compiled : {&thinking_toggle_template(), &effort}) {
+        for (const auto* messages : {&chat, &closed}) {
+            for (const bool preserve : {false, true}) {
+                fi::ChatRenderOptions serial;
+                serial.preserve_thinking = preserve;
+                serial.tool_jsons        = {R"({"type":"function","function":{"name":"read","parameters":{"type":"object"}}})"};
+                serial.parallel_probe_bytes = std::numeric_limits<std::size_t>::max();
+                fi::ChatRenderOptions parallel = serial;
+                parallel.parallel_probe_bytes  = 0;
+                const auto a = compiled->render(*messages, serial);
+                const auto b = compiled->render(*messages, parallel);
+                failures += check(a.rewrite_checkpoint.has_value() && same(a, b),
+                                  "parallel proof renders changed the rendered chat");
+            }
+        }
+    }
     return failures;
 }
 
@@ -4035,10 +4179,12 @@ int main() {
     failures += test_rendered_special_tokens();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
+    failures += test_ordinary_run_cache();
     failures += test_context_capacity_guard();
     failures += test_selected_template_instruction_prefix();
     failures += test_assistant_continuation();
     failures += test_rewrite_checkpoint_trace();
+    failures += test_parallel_proof_renders();
     failures += test_adjacent_tool_message_boundary();
     failures += test_ngram_sources_from_tool_results();
     failures += test_literal_cache_boundary();
