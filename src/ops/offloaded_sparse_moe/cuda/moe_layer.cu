@@ -461,7 +461,7 @@ __global__ void __launch_bounds__(kRouteDispatchThreads)
     }
     if (valid) {
         atomicAdd(&count[id], 1);
-        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { repeated = 1; }
+        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { atomicExch(&repeated, 1); }
     }
     __syncthreads();
     const int c = count[i];

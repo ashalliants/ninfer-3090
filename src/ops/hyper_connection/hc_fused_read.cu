@@ -134,7 +134,7 @@ __device__ void dispatch_ordered(const std::int32_t* ids, int entries, int top_k
     }
     if (valid) {
         atomicAdd(&count[id], 1);
-        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { repeated = 1; }
+        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { atomicExch(&repeated, 1); }
     }
     __syncthreads();
     // Experts 2i and 2i + 1: an inclusive scan of the thread's count and used-expert sums.
