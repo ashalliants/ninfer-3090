@@ -11,6 +11,8 @@
 #include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::frontend {
 namespace {
@@ -295,7 +297,27 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         std::atomic<bool>& flag;
         ~AbandonOnExit() { flag.store(true, std::memory_order_relaxed); }
     } abandon_on_exit{*abandon};
-    const auto launch_probe = [&](Json probe, std::span<const text::TemplateInputRegion> probe_regions) {
+    // Process-wide cap on probe threads, so a burst of long requests cannot oversubscribe the CPU.
+    // When the cap is reached the probe is simply not started and renders serially below.
+    static std::atomic<int> probe_threads{0};
+    const int probe_cap = static_cast<int>(std::max(2u, std::thread::hardware_concurrency() / 2));
+    struct ProbeSlot {
+        explicit ProbeSlot(std::atomic<int>& n) : count(&n) {}
+        ProbeSlot(ProbeSlot&& o) noexcept : count(std::exchange(o.count, nullptr)) {}
+        ~ProbeSlot() {
+            if (count) count->fetch_sub(1, std::memory_order_relaxed);
+        }
+        std::atomic<int>* count;
+    };
+    const auto try_acquire_probe_slot = [&]() -> std::optional<ProbeSlot> {
+        if (probe_threads.fetch_add(1, std::memory_order_relaxed) >= probe_cap) {
+            probe_threads.fetch_sub(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+        return ProbeSlot{probe_threads};
+    };
+    const auto launch_probe = [&](Json probe, std::span<const text::TemplateInputRegion> probe_regions,
+                                  ProbeSlot slot) {
         auto probe_execution       = execution;
         probe_execution.checkpoint = [abandon] {
             if (abandon->load(std::memory_order_relaxed))
@@ -303,7 +325,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         };
         probe_execution.regions    = probe_regions;
         return std::async(std::launch::async,
-                          [this, probe = std::move(probe), probe_execution]() -> Probe {
+                          [this, probe = std::move(probe), probe_execution, slot = std::move(slot)]() mutable -> Probe {
                               try {
                                   return compiled_.render(probe, probe_execution);
                               } catch (const std::invalid_argument&) { return std::nullopt; }
@@ -323,8 +345,10 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         Json next_turn                   = history;
         next_turn["messages"].push_back({{"role", "user"}, {"content", ""}});
         try {
-            history_probe   = launch_probe(std::move(history), regions);
-            next_turn_probe = launch_probe(std::move(next_turn), {});
+            if (auto slot = try_acquire_probe_slot())
+                history_probe = launch_probe(std::move(history), regions, std::move(*slot));
+            if (auto slot = try_acquire_probe_slot())
+                next_turn_probe = launch_probe(std::move(next_turn), {}, std::move(*slot));
         } catch (const std::system_error&) {
             // No thread to start: whichever probe has none renders in turn below.
         }
