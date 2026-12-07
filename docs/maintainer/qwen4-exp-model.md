@@ -199,8 +199,14 @@ gate/up + Q6_K down records (2.20 MiB an expert, 22.0 GiB) all fit beside the Q8
 vision and a long context, and sm_70's prefill warp kernels read both formats. Requantizing Q8_0 values costs little:
 on layers 13 and 20 the result is 3.6% (gate) and 1.8% (down) relative RMS from the Q8_0 weights, against 3.8% and
 1.9% for Unsloth's own UD-Q5_K_XL experts of the same layers (quantized from BF16) measured the same way. The
-imatrix lowers the importance-weighted error by 3-11% a layer. No speed or quality (KLD, perplexity) has been
-measured on such a build yet.
+imatrix lowers the importance-weighted error by 3-11% a layer.
+
+Measured on such a build (`qwen4_35b_a3b_q5k_q6k_vision.ninfer`, the router's Qwen4-35B-A3B since 2026-12-07)
+against the Q8_0 vision artifact, Tesla V100 at 200 W, router flags (DFlash2 + n-gram copies, 1,048,576 context,
+INT8 KV, vision), A B B A, no thermal throttling: all 10,239 expert frames resident (100% hits, against 83-92% for
+Q8_0); a fresh 16.8K-token prompt TTFT 12.5 s against 15.5 s; a follow-up of +1.2K tokens 1.4 s against 3.7 s;
+decode after that prompt 106-113 tok/s against 97, and 169 against 162 tok/s on code. Quality is not measured:
+`ninfer-perplexity` does not score this model yet, so there is no KLD against Q8_0.
 
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
