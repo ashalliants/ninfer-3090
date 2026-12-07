@@ -104,6 +104,7 @@
 #include <string>
 #include <unordered_map>
 #include <system_error>
+#include <utility>
 
 namespace ninfer::models::qwen4_exp {
 
@@ -3519,7 +3520,9 @@ private:
             } catch (...) {}
         }
         call_vision_ = nullptr;
-        join_rows_prefetch();
+        try {
+            join_rows_prefetch();
+        } catch (...) {} // the lane is being released: its rows are dropped below, and this is noexcept
         for (auto& slot : ngram_next_) {
             if (slot.lane == cur_) { slot.begin = -1; }
         }
@@ -4298,8 +4301,13 @@ private:
     // Waits for the prefetch job, if one is in flight; rethrows its error.
     void join_rows_prefetch() const {
         if (!rows_job_.valid()) { return; }
-        pending_slot_ = nullptr;
-        rows_job_.get();
+        NextRows* const slot = std::exchange(pending_slot_, nullptr);
+        try {
+            rows_job_.get();
+        } catch (...) {
+            if (slot) { slot->begin = -1; } // a failed read leaves partial rows: never consumable
+            throw;
+        }
     }
 
     // Starts reading the n-gram rows of the current lane's call [begin, begin + width) on a worker thread, into the
@@ -4310,7 +4318,13 @@ private:
     void start_rows_prefetch(std::int32_t begin, std::int32_t width, const NextRows* keep = nullptr) {
         if (!volume_) { return; } // no PLE layer: nothing to read ahead
         join_rows_prefetch();
-        NextRows& slot = keep == &ngram_next_[0] ? ngram_next_[1] : ngram_next_[0];
+        // A slot that is free, or holds this lane's own stale rows; never another lane's prefetched call.
+        NextRows* free_slot = nullptr;
+        for (auto& candidate : ngram_next_) {
+            if (&candidate != keep && (candidate.begin < 0 || candidate.lane == cur_)) { free_slot = &candidate; break; }
+        }
+        if (!free_slot) { return; } // both held by other lanes: this call reads its rows when it runs
+        NextRows& slot = *free_slot;
         prefetch_ids_.resize(static_cast<std::size_t>(width) * hash_->heads());
         ngram_window_rows(*hash_, L().history, {}, begin, width, ngram_window_, prefetch_ids_);
         slot.begin    = begin;
