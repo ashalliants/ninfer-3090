@@ -145,8 +145,9 @@ std::size_t linear_pair_workspace_capacity_bytes(const Weight& first_weight,
                                                  std::int32_t min_tokens, std::int32_t max_tokens) {
     if (ggml_pair(first_weight, second_weight)) {
         require_ggml_pair(first_weight, second_weight);
-        if (min_tokens <= 0 || max_tokens < min_tokens || max_tokens > detail::kGgmlDecodeMaxTokens) {
-            throw std::invalid_argument("linear_pair: GGML weights take 1 to 8 columns");
+        if (min_tokens <= 0 || max_tokens < min_tokens ||
+            max_tokens > detail::ggml_pair_max_tokens(first_weight, second_weight)) {
+            throw std::invalid_argument("linear_pair: GGML weights take 1 to 8 columns (16 for Q8_0 on sm_70)");
         }
         return 0;
     }
@@ -157,6 +158,12 @@ std::size_t linear_pair_workspace_capacity_bytes(const Weight& first_weight,
     require_weight(first_weight, first_weight.k, "first weight");
     require_weight(second_weight, first_weight.k, "second weight");
     return 0;
+}
+
+std::int32_t linear_pair_ggml_max_tokens(const Weight& first_weight, const Weight& second_weight) noexcept {
+    return linear_pair_ggml_supported(first_weight, second_weight)
+               ? detail::ggml_pair_max_tokens(first_weight, second_weight)
+               : 0;
 }
 
 bool linear_pair_ggml_supported(const Weight& first_weight, const Weight& second_weight) noexcept {

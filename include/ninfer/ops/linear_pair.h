@@ -18,6 +18,10 @@ namespace ninfer::ops {
 // False for any non-GGML weight.
 [[nodiscard]] bool linear_pair_ggml_supported(const Weight& first_weight, const Weight& second_weight) noexcept;
 
+// The widest T linear_pair takes for this GGML pair: 16 on sm_70 builds for Q8_0 pairs at K 2048 or 4096
+// (the tensor-core route; a 16-byte-aligned input), else 8; 0 when linear_pair_ggml_supported is false.
+[[nodiscard]] std::int32_t linear_pair_ggml_max_tokens(const Weight& first_weight, const Weight& second_weight) noexcept;
+
 /**
  * Computes two projections of one input:
  *
@@ -33,7 +37,8 @@ namespace ninfer::ops {
  *     gate/up and attention key/value), or a [10240,2560] first and a [6144,2560] second (its
  *     GDN qkv and z), each in GGML_IQ4_XS, GGML_IQ3_S, GGML_Q6_K, GGML_Q5_K or GGML_Q4_K, or in
  *     GGML_Q8_0 at the shapes where linear.h registers it ([640,2560], and the [10240,2560] and
- *     [6144,2560] GDN pair; not [512,2560]) (the two may differ), for 1 <= T <= 8. They take linear()'s Q8_1 (A8) profile, the only one GGML
+ *     [6144,2560] GDN pair; not [512,2560]) (the two may differ), for 1 <= T <= 8, and Qwen4-35B-A3B's
+ *     Q8_0 pairs at K 2048, for 1 <= T <= linear_pair_ggml_max_tokens (16 on sm_70 builds). They take linear()'s Q8_1 (A8) profile, the only one GGML
  *     formats register, and every output equals linear()'s bit for bit.
  * Numeric semantics are those of linear(). Inputs, outputs, and weight planes must be mutually
  * non-overlapping. The Op requires no caller-owned transient storage and has no persistent state
