@@ -2548,6 +2548,29 @@ int test_media_at_the_context_edge() {
     return failures;
 }
 
+// A video whose own tokens take the prompt past the context is a context overflow, reported as
+// context_length_exceeded, whichever check finds it: the pre-decode check only knows a lower bound
+// for an unscanned video, so here the aggregate claim during preparation does.
+int test_video_past_the_context_is_a_context_overflow() {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled  = true;
+    options.max_context     = 512;
+    const Frontend frontend = make_frontend(resources(), options);
+    ninfer::MessagePart video;
+    video.kind              = ninfer::MessagePartKind::Media;
+    video.media.kind        = ninfer::MediaKind::Video;
+    video.media.bytes       = block_ppm(1024, 1024, 70); // one 1,024-token group, past 512
+    video.media.media_type  = "image/x-portable-pixmap";
+    video.media.source_name = "long-video.ppm";
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(std::move(video));
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    return check(throws_context_length([&] { (void)frontend.prepare(std::move(input)); }),
+                 "a video past the context was not refused with context_length_exceeded");
+}
+
 int test_odd_frame_video_stays_within_the_item_bound() {
     constexpr std::size_t kTokenBytes = 12 * 1024;
     ninfer::models::qwen3_5::FrontendOptions options;
@@ -4393,6 +4416,7 @@ int main() {
     failures += test_media_past_the_live_capacity_is_refused();
     failures += test_live_capacity_minimum_follows_the_item_bound();
     failures += test_odd_frame_video_stays_within_the_item_bound();
+    failures += test_video_past_the_context_is_a_context_overflow();
     failures += test_media_at_the_context_edge();
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);

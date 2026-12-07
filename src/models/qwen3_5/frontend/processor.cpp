@@ -424,8 +424,11 @@ void validate_media_item_count(std::span<ChatPart* const> parts, const Processor
     const std::uint64_t maximum_items_from_extents =
         std::min(options.max_raw_patches / kMinimumRawPatchesPerItem, options.max_vision_tokens);
     if (std::cmp_greater(parts.size(), maximum_items_from_extents)) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "minimum Vision grids exceed processor extent budget");
+        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
+                             "prepared prompt exceeds Engine max_context " +
+                                 std::to_string(options.max_vision_tokens) + ": its " +
+                                 std::to_string(parts.size()) +
+                                 " media items need at least one Vision token each");
     }
 }
 
@@ -768,14 +771,17 @@ void enforce_media_item_resource_limits(const PreprocessStats& stats) {
     }
 }
 
+// The aggregate media limits are the context (the Frontend sets them from max_context), so going
+// past them is a context overflow, reported like one: context_length_exceeded, not a media budget.
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options) {
-    if (stats.raw_patches > options.max_raw_patches) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision raw patches exceed processor budget");
-    }
-    if (stats.vision_tokens > options.max_vision_tokens) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision tokens exceed processor budget");
+    if (stats.raw_patches > options.max_raw_patches ||
+        stats.vision_tokens > options.max_vision_tokens) {
+        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
+                             "prepared prompt exceeds Engine max_context " +
+                                 std::to_string(options.max_vision_tokens) + ": its media takes " +
+                                 std::to_string(stats.vision_tokens) +
+                                 " Vision tokens. Media is never shrunk or dropped to fit; "
+                                 "compact the conversation or send less media");
     }
 }
 
