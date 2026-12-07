@@ -82,6 +82,13 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
     const auto* xb    = static_cast<const __nv_bfloat16*>(x.data);
     auto* ob          = static_cast<__nv_bfloat16*>(out.data);
     const std::int32_t t = x.ne[1];
+    if constexpr (F == QType::GGML_Q8_0) {
+        // sm_70: the tensor-core route at verify widths, with the decode GEMV's bits (ggml_q8_hmma.cuh).
+        if (!(decode_mma && t <= kGgmlDecodeMaxTokens) &&
+            ggml_q8_hmma_launch(codes, xb, ob, w.n, w.k, t, residual, stream)) {
+            return;
+        }
+    }
     if (t <= kGgmlDecodeMaxTokens) {
         if (decode_mma) {
             // The ring stages each row's chunks from the 16-byte unit holding their first byte, so the
@@ -189,6 +196,13 @@ void ggml_pair_dispatch(const Tensor& x, const Weight& first, const Weight& seco
     const std::int32_t t = x.ne[1];
     if (first.k != second.k || !ggml_pair_registered(first.qtype, second.qtype, first.n, second.n, first.k)) {
         throw std::invalid_argument("linear_pair: unsupported GGML format pair or shape");
+    }
+    if (first.qtype == QType::GGML_Q8_0 && second.qtype == QType::GGML_Q8_0 &&
+        ggml_q8_hmma_pair_launch(static_cast<const std::uint8_t*>(first.qdata),
+                                 static_cast<const std::uint8_t*>(second.qdata),
+                                 static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(first_out.data),
+                                 static_cast<__nv_bfloat16*>(second_out.data), first.n, second.n, first.k, t, stream)) {
+        return; // sm_70's tensor-core route (ggml_q8_hmma.cuh), the decode GEMV's bits
     }
     if (t < 1 || t > kGgmlDecodeMaxTokens) {
         throw std::invalid_argument("linear_pair: GGML weights take 1 to 8 columns");

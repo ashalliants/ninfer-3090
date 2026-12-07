@@ -25,6 +25,10 @@
 // AllowA8 bit for bit (the Forward runs two linears instead under --ggml-decode-mma). The policy's
 // admission: GGML formats only, and a 16-byte aligned weight for the route.
 //
+// sm_70's tensor-core route of the Q8_0 linears (ggml_q8_hmma.cuh, K = 2048 and 4096, from 5 or 7
+// columns to 16): within the FP64 criterion like every route, and column for column the one-column
+// call's bits at every width 1..16 (the column-identity check below runs to 16 where it covers K).
+//
 // linear_pair over GGML weights (its decode route, T = 1..8): every ordered pair of IQ4_XS, IQ3_S,
 // Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and bit for
 // bit against linear() on its own weight; and its admission.
@@ -421,7 +425,10 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
             cuda_check(cudaDeviceSynchronize(), "linear (column identity)");
             return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
         };
-        const std::int32_t columns = ops::detail::kGgmlDecodeMaxTokens;
+        // Q8_0 where sm_70's tensor-core route covers K (ggml_q8_hmma.cuh): every width up to 16.
+        const std::int32_t columns = format == QType::GGML_Q8_0 && ops::detail::ggml_q8_hmma_covers(k)
+                                         ? ops::detail::kGgmlQ8HmmaMaxTokens
+                                         : ops::detail::kGgmlDecodeMaxTokens;
         std::vector<std::vector<std::uint16_t>> single;
         for (std::int32_t c = 0; c < columns; ++c) single.push_back(one_column(c, 1));
         for (std::int32_t t = 2; t <= columns; ++t) {
