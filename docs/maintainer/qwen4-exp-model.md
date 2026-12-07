@@ -201,6 +201,31 @@ which has one type throughout.
   no expert route. UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL store the PLE table (`per_layer_token_embd`) as Q5_1, which
   the reader does not take. UD-Q8_K_XL has BF16 shared experts and drafter experts.
 
+### Requantizing the experts of a converted artifact
+
+`python -m tools.convert.requant_experts BASE OUT --gate-up q5_k --down q6_k [--mtp keep|q6_k] [--imatrix FILE]
+--ggml-base libggml-base.so` writes a copy of a qwen4exp artifact whose routed-expert banks are re-encoded to another
+registered record (`ggml_rec_q5_k_q6_k` here); every other object, binding and component is copied byte for byte, so
+the dense weights stay Q8_0, the vision tower stays, and the base's n-gram volume still applies. Each record is
+decoded to FP32 and encoded by llama.cpp's own `ggml_quantize_chunk` (from its ggml-base library, CPU only),
+weighted per expert by a llama.cpp importance matrix if given (Unsloth publishes one for Qwen4-35B-A3B,
+`imatrix_unsloth.gguf_file`, 389 MB; it has no entry for the NextN drafter, which is then encoded unweighted).
+`--sample N` encodes N experts a bank and prints the relative error, writing nothing.
+
+The use is Qwen4-35B-A3B on a 32 GB Tesla V100: the Q8_0 experts (32.7 GiB) cannot all be resident, while Q5_K
+gate/up + Q6_K down records (2.20 MiB an expert, 22.0 GiB) all fit beside the Q8_0 dense weights, both drafters,
+vision and a long context, and sm_70's prefill warp kernels read both formats. Requantizing Q8_0 values costs little:
+on layers 13 and 20 the result is 3.6% (gate) and 1.8% (down) relative RMS from the Q8_0 weights, against 3.8% and
+1.9% for Unsloth's own UD-Q5_K_XL experts of the same layers (quantized from BF16) measured the same way. The
+imatrix lowers the importance-weighted error by 3-11% a layer.
+
+Measured on such a build (`qwen4_35b_a3b_q5k_q6k_vision.ninfer`, the router's Qwen4-35B-A3B since 2026-12-07)
+against the Q8_0 vision artifact, Tesla V100 at 200 W, router flags (DFlash2 + n-gram copies, 1,048,576 context,
+INT8 KV, vision), A B B A, no thermal throttling: all 10,239 expert frames resident (100% hits, against 83-92% for
+Q8_0); a fresh 16.8K-token prompt TTFT 12.5 s against 15.5 s; a follow-up of +1.2K tokens 1.4 s against 3.7 s;
+decode after that prompt 106-113 tok/s against 97, and 169 against 162 tok/s on code. Quality is not measured:
+`ninfer-perplexity` does not score this model yet, so there is no KLD against Q8_0.
+
 ### Qwen4-35B-A3B from Unsloth's Q8_0 GGUF
 
 The converter reads the GGUF straight from Hugging Face with HTTP range requests
