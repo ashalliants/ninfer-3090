@@ -1231,6 +1231,12 @@ public:
             demand.fixed       = plan_.bytes.fixed_bytes() - allocated; // the int8 copies among them
             demand.frame_bytes = plan_.frame_stride;
             demand.max_frames  = plan_.bytes.max_frames;
+            if (options_.expert_cache_bytes) {
+                // --expert-cache-mib caps the cache the same way the allocation below does, so a cap under 95%
+                // leaves the copies off.
+                demand.max_frames = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(*options_.expert_cache_bytes / plan_.frame_stride, demand.max_frames));
+            }
             const VramSizing room = size_expert_frames(vram_->query(), demand);
             if (static_cast<std::uint64_t>(room.frames) * 100 < static_cast<std::uint64_t>(plan_.bytes.max_frames) * 95) {
                 diagnostic("int8 hyper-connection mixers off: with them the expert cache would hold " +

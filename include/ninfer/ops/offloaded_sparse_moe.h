@@ -174,9 +174,10 @@ struct MoeShape {
 };
 inline constexpr MoeShape kDsv4Shape{5120, 2304}; // DeepSeek-V4.1-Flash
 // Qwen4-35B-A3B (qwen4exp): Qwen's record formats (IQ2_S, IQ2_XXS, IQ1_M, Q2_0, IQ2_XS, IQ3_XXS, IQ3_S or IQ4_XS
-// gate/up; Q2_0 or IQ4_NL down) at hidden 2048 and intermediate 512. moe_experts_narrow serves it, and so does
-// moe_experts for a call with x.ne[0] == 2048 (it hands the call over): the narrow kernels at every width, staged
-// gate/up only, no CPU-served misses and no caller's A8 input.
+// gate/up; Q2_0 or IQ4_NL down) and Unsloth's other mixes (the IQ3 / IQ4_XS / K-quant record pairs listed above) at
+// hidden 2048 and intermediate 512. moe_experts_narrow serves it, and so does moe_experts for a call with
+// x.ne[0] == 2048 (it hands the call over): the narrow kernels at every width, staged gate/up or the register gate/up
+// (GateUpKernel::Registers, with the precast input or the caller's A8 input), and no CPU-served misses.
 inline constexpr MoeShape kQwen4A3bShape{2048, 512};
 
 /// record_geometry for a bank of this shape. Unlike record_geometry(format), which keeps to the Qwen3.8 formats

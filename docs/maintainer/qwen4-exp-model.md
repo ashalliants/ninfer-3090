@@ -179,7 +179,8 @@ which has one type throughout.
   `ninfer_offloaded_moe_cpu_test`). sm_70's FP16 tensor-core prefill kernels (`expert_hmma_sm70.cu`) do not take
   these pairs: a wide call of these layers runs the canonical narrow kernels instead. The RTX 3090 build reads a
   Q4_K down in place, like the other K-quants; its IQ3 and IQ4_XS downs are staged.
-- **UD-IQ4_XS, measured on the RTX 3090** (2026-12-06, commit `7cba05c`). Converted from the real GGUF with no
+- **UD-IQ4_XS, measured on the RTX 3090** (2026-12-07, commit `11546b67`; first measured 2026-12-06 at
+  `7cba05c`, figures below). Converted from the real GGUF with no
   converter change in 76 s on the CPU: a 20.9 GB model (863 objects) and an 11.7 GB n-gram volume, which differs from
   UD-Q4_K_XL's only in its volume id (shard 2, the engram, is byte-identical between the two quants). Every routed
   expert fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter), so it serves without reading experts from
@@ -597,7 +598,8 @@ figures are in the section above.
   - The RTX 3090 has not run any of this. The changed kernels compile for sm_86.
   - The generic BF16 route is untuned: its column GEMV re-reads the weight per column, which costs
     at MTP widths.
-  - The int8 hyper-connection mixer and the wide MoE route are still H = 2560 only.
+  - The wide MoE route is still H = 2560 only. (The int8 hyper-connection mixer and the fused read serve
+    H = 2048 too since 2026-12-06.)
   - The `llama-quantize` recipes above are untested.
   - The 27B has no real checkpoint run.
   - No quality measurements (KLD, perplexity) exist for the 35B-A3B.

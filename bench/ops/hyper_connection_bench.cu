@@ -19,6 +19,7 @@
 #include "ninfer/ops/projection_fp32.h"
 #include "ninfer_bench_common.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -243,9 +244,11 @@ int main(int argc, char** argv) {
     std::vector<int> tokens = {1, 2, 4, 8, 16, 17, 64};
     int chain               = 8;
     bool fused_read         = false;
+    bool tokens_given       = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) {
-            tokens = parse_tokens(argv[++i]);
+            tokens       = parse_tokens(argv[++i]);
+            tokens_given = true;
         } else if (!std::strcmp(argv[i], "--chain") && i + 1 < argc) {
             chain = std::atoi(argv[++i]);
         } else if (!std::strcmp(argv[i], "--shape") && i + 1 < argc && !std::strcmp(argv[i + 1], "qwen4")) {
@@ -256,13 +259,24 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--fused-read")) {
             fused_read = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--tokens T[,T...]] [--chain N] [--shape qwen4]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--tokens T[,T...]] [--chain N] [--shape qwen4] [--int8] [--fused-read]\n",
+                         argv[0]);
             return 2;
         }
     }
     if (chain < 1 || chain > 64) {
         std::fprintf(stderr, "--chain must be in [1, 64]\n");
         return 2;
+    }
+    if (kInt8 || fused_read) {
+        // The int8 mixer and the fused read take at most kHcInt8MaxColumns columns (wider calls run on the BF16
+        // weights): the default list drops its wider widths, and an explicit one is refused.
+        const auto wide = [](int t) { return t > ops::kHcInt8MaxColumns; };
+        if (tokens_given && std::any_of(tokens.begin(), tokens.end(), wide)) {
+            std::fprintf(stderr, "--int8 and --fused-read take --tokens of at most %d\n", ops::kHcInt8MaxColumns);
+            return 2;
+        }
+        tokens.erase(std::remove_if(tokens.begin(), tokens.end(), wide), tokens.end());
     }
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
