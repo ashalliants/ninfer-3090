@@ -68,14 +68,15 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceA
     ops::linear(x, p.weight, out, linear_policy(p, ggml_decode_mma), work, s);
 }
 
-// Two projections of one input: one linear_pair launch for decode-width calls over GGML weights
+// Two projections of one input: one linear_pair launch for decode- and verify-width calls over GGML weights
+// (up to linear_pair_ggml_max_tokens: 8, or 16 for Q8_0 pairs on sm_70)
 // (the same outputs as two linears, bit for bit) when the pair's shape and formats are registered
 // (Qwen3.8-Flash-Next's, and Qwen4-35B-A3B's Q8_0 pairs) and both policies admit A8 (the only GGML profile;
 // linear() rejects A16Only for them, so the pair must not bypass that), else two linears. Under
 // ForwardOptions::ggml_decode_mma always two linears: linear_pair is the dp4a route's.
 void project_pair(const Tensor& x, const LinearParameters& a, const LinearParameters& b, Tensor& out_a, Tensor& out_b,
                   WorkspaceArena& work, cudaStream_t s, bool ggml_decode_mma) {
-    if (!ggml_decode_mma && x.ne[1] <= 8 && ops::linear_pair_ggml_supported(a.weight, b.weight) &&
+    if (!ggml_decode_mma && x.ne[1] <= ops::linear_pair_ggml_max_tokens(a.weight, b.weight) &&
         ops::allows_a8(a.policy) && ops::allows_a8(b.policy)) {
         ops::linear_pair(x, a.weight, b.weight, out_a, out_b, s);
         return;

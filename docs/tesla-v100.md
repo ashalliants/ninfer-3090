@@ -1153,6 +1153,28 @@ Copy rounds of 15 tokens (16 columns) were faster still on the 4-bit build (352-
 Q8_0 projections ran as two 8-column passes instead of the MMQ GEMM), but above 8 columns several ops take routes
 that are not column-exact, and one edit's answer changed by a line wrap; so a copy is verified 7 tokens a round.
 
+**Q8_0 linears at verify widths on the tensor cores** (2026-12-07). From 5 columns (7 at K = 4096) to 16, the
+Q8_0 attention, GDN and output projections run on `mma.m8n8k4` instead of the dp4a GEMV, with the GEMV's bits
+in every column (`ggml_q8_hmma.cuh`; `NINFER_GGML_Q8_HMMA=0` turns it off). Alone, the 8192 x 2048 projection
+takes 36.3 us at 8 columns against 42.7-47.7 and 45.3 us at 16 (one pass, where 16 columns used to need two).
+Through `ninfer-serve` on the Q5_K/Q6_K-expert build with the router's flags (DFlash2 7 + n-gram copies,
+`NINFER_SM70_TENSOR_CORES=1`), greedy, 512 tokens (1,200 for the edit), 200 W, no thermal throttling, A B B A,
+byte-identical answers in every arm:
+
+| tok/s, greedy | code | prose | Chinese | French | maths | edit a Python file |
+|---|---:|---:|---:|---:|---:|---:|
+| **tensor-core route** | **238.4-238.5** | **159.4** | **132.1** | **124.5-124.6** | **219.0-219.1** | **334.2-334.4** |
+| dp4a GEMV | 234.8-235.0 | 158.6-158.7 | 131.8-131.9 | 124.3 | 215.9-216.0 | 326.3-326.4 |
+
+On the Q8_0 artifact (experts served from RAM, same flags and prompts, A B B A, identical answers) the route
+measured within the run-to-run spread: code 168.0-169.2 -> 169.3-169.4, maths 178.3-179.7 -> 180.0-180.2, the edit
+247.4-251.4 -> 251.5, prose 138.1-139.0 -> 138.6-138.7, Chinese and French unchanged. The published Q8_0 figures
+above are left as they were.
+
++0.2% to +2.4% on the Q5_K/Q6_K build: the Q8_0 projections are about a fifth of a verify round. The larger gain is that they are now
+exact to 16 columns, one of the routes a 15-token copy round needs (below and `docs/maintainer/qwen4-exp-model.md`).
+The tables above were measured before it and not re-run.
+
 **Batch labelling on the UD-Q4_K_XL build** (`download-model.sh qwen4-35b-a3b-q4-k-xl`, 2026-12-05).
 The 4-bit build's experts all fit in the V100's VRAM, so it serves many short requests at once. The job
 is a shared 190-token instruction, a unique 150-word item and a one-word label, greedy, thinking off,

@@ -1094,6 +1094,12 @@ written in native `m8n8k4` fragments instead: the prefill GEMMs and Q4 linears a
 attention (`*_volta_flash.cu`), the wide QSA attention (`qsa/attention_wide_hmma.cu`) and the
 27B's small-T decode and verify attention (`causal_cache/small_t_i8_hmma.cuh`, "Decode").
 
+The GGML Q8_0 linears at verify widths (`linear/ggml/ggml_q8_hmma.cuh`, K = 2048 and 4096, T = 5 or 7 to 16) are
+another: Q8_0 and Q8_1 codes are exact in binary16 and a 32-value block's MMA sum is an integer below 2^24, so
+each block sum equals dp4a's and the kernel keeps the dp4a GEMV's bits by repeating its order (each of the
+GEMV's per-row lanes is a chain of block FMAs, summed by its xor butterfly). The weight chunks are loaded
+coalesced into shared memory first: one row per lane straight from global memory ran at 220 GB/s.
+
 ## Compile-time facts (CUDA 12.8.1, `-arch=sm_70`)
 
 - CUDA 12.8 is the newest toolkit that compiles for Volta (13.0 dropped it); nvcc warns that

@@ -40,7 +40,12 @@ void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool re
                           WorkspaceArena* workspace, cudaStream_t stream);
 
 // linear_pair over GGML weights: validates both weights, the registered pair problem and
-// 1 <= T <= kGgmlDecodeMaxTokens, then runs first_out = W1 x and second_out = W2 x in one launch.
+// 1 <= T <= ggml_pair_max_tokens, then runs first_out = W1 x and second_out = W2 x in one launch.
+// The widest T ggml_pair_dispatch takes for this pair: 16 where sm_70's Q8_0 tensor-core route covers
+// it (both Q8_0, K 2048 or 4096, rows a multiple of 16, 16-byte-aligned weights; ggml_q8_hmma.cuh),
+// else the dp4a route's 8. The input must also be 16-byte aligned for T above 8.
+[[nodiscard]] std::int32_t ggml_pair_max_tokens(const Weight& first, const Weight& second) noexcept;
+
 void ggml_pair_dispatch(const Tensor& x, const Weight& first, const Weight& second, Tensor& first_out,
                         Tensor& second_out, cudaStream_t stream);
 

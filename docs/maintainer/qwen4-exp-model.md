@@ -500,7 +500,11 @@ verified 15 copied tokens in one 16-column round. Two things went wrong:
   attention, the GDN and attention input projections and the convolution plans all branch at 8 columns too. One
   edit's answer changed by a line wrap against plain greedy.
 
-Making every one of those routes column-exact up to 16 would let a copy round take 15 tokens; it is not done.
+Making every one of those routes column-exact up to 16 would let a copy round take 15 tokens. The Q8_0
+projections are (2026-12-07): on sm_70 they run on `mma.m8n8k4` from 5 columns (7 at K = 4096) to 16 with the
+one-column GEMV's bits (`ggml_q8_hmma.cuh`; `ninfer_linear_ggml_test` checks every width to 16 against the columns
+alone), so they no longer fall to the MMQ GEMM above 8. The attention, the GDN and the convolution plans still
+branch at 8, so a copy round still verifies 7 tokens.
 
 Measured 2026-12-06 on the V100 (200 W, no throttling, greedy, A B B A, warm runs; `tesla-v100.md` has the table):
 Q8_0, the router's flags, 293.2 -> 345.6 tok/s returning an edited Python file and 239.5 -> 308.9 an edited shell

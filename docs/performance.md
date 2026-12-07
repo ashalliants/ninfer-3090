@@ -17,6 +17,16 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B Q8_0 linears at verify widths on the tensor cores (2026-12-07)
+
+The Q8_0 projections run on `mma.m8n8k4` from 5 columns (7 at K = 4096) to 16 instead of the dp4a GEMV, bit for
+bit the GEMV in every column (`src/ops/linear/ggml/ggml_q8_hmma.cuh`). 8192 x 2048 alone: 36.3 us at 8 columns
+against 42.7-47.7, 45.3 us at 16 in one pass. Serve level (Q5_K/Q6_K-expert build, router flags, greedy, A B B A,
+identical answers): code 234.8-235.0 -> 238.4-238.5 tok/s, maths 215.9-216.0 -> 219.0-219.1, a Python file edit
+326.3-326.4 -> 334.2-334.4, prose and the other languages +0.2-0.5%. On the Q8_0 artifact, whose experts are served from RAM, the change is within the
+run-to-run spread (code 168.0-169.2 -> 169.3-169.4). Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (sm_70 only; the 3090 has int8 MMA).
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B prefill reads its n-gram rows through the whole call (2026-12-07)
 
 The next prefill call's n-gram rows (thousands of random 4 KiB reads from the volume) are now read on a

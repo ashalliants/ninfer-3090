@@ -50,6 +50,20 @@ void ggml_mmvq_pair_launch(QType first, QType second, const std::uint8_t* w1, co
                            const __nv_bfloat16* x, __nv_bfloat16* out1, __nv_bfloat16* out2, std::int32_t n1,
                            std::int32_t n2, std::int32_t k, std::int32_t t, cudaStream_t stream);
 
+// The sm_70 tensor-core route of the Q8_0 linears (ggml_q8_hmma.cuh): mma.sync.m8n8k4 over the
+// GEMV's Q8_1 cast, with the one-column GEMV's bits in every column. Returns false, launching
+// nothing, unless the build is sm_70, NINFER_GGML_Q8_HMMA is not 0, K is 2048 or 4096,
+// ggml_q8_hmma_min_tokens(k) <= t <= kGgmlQ8HmmaMaxTokens, N is a multiple of 16 and w and x are
+// 16-byte aligned. Needs no workspace. The pair form is linear_pair's (no residual).
+std::int32_t ggml_q8_hmma_min_tokens(std::int32_t k);
+// Whether the route runs for Q8_0 at this K in this build (its widths: min_tokens(k)..kGgmlQ8HmmaMaxTokens).
+bool ggml_q8_hmma_covers(std::int32_t k);
+bool ggml_q8_hmma_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
+                         std::int32_t k, std::int32_t t, bool residual, cudaStream_t stream);
+bool ggml_q8_hmma_pair_launch(const std::uint8_t* w1, const std::uint8_t* w2, const __nv_bfloat16* x,
+                              __nv_bfloat16* out1, __nv_bfloat16* out2, std::int32_t n1, std::int32_t n2,
+                              std::int32_t k, std::int32_t t, cudaStream_t stream);
+
 // Wide route: int8 tensor-core GEMM over the Q8_1 activation in (xq, xd), written by
 // ggml_quantize_q8_1_launch. Requires n % 128 == 0 and k % 128 == 0.
 template <QType F>
