@@ -1089,6 +1089,25 @@ against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter 
 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. Details in the
 [maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
 
+**N-gram copies beside DFlash2** (`--ngram-draft-tokens 15`, the launcher's default with the drafter; 2026-12-06).
+When the answer repeats text the request already holds, a round verifies up to 7 copied tokens instead of the
+drafter's proposal. Greedy, 200 W, no thermal throttling (sampled every 5 s), A B B A, the warm run of two, 764-1,200
+tokens; the two edit prompts return a ~1,000-token source file with one change. Answers are byte-identical with and
+without copies on every prompt.
+
+| tok/s, greedy | edit a Python file | edit a shell script | code | story |
+|---|---:|---:|---:|---:|
+| **Q8_0, DFlash2 + copies** | **345.5-345.7** | **308.5-309.2** | 193.0-193.1 | 110.9-111.0 |
+| Q8_0, DFlash2 | 293.1-293.2 | 239.5 | 193.9-194.2 | 110.9-111.0 |
+| **UD-Q4_K_XL, DFlash2 + copies** | **305.5-305.7** | **298.8-298.9** | 193.1-193.2 | 104.5-104.7 |
+| UD-Q4_K_XL, DFlash2 | 263.3-263.5 | 243.4-243.6 | 193.2-193.3 | 104.6-104.7 |
+
++18% and +29% on the Q8_0 build (the router's: 1,048,576-token context, CPU miss service), +16% and +23% on the
+4-bit one (262,144). 97-99% of copied tokens are accepted. Code and prose copy almost nothing and stay within 0.5%.
+Copy rounds of 15 tokens (16 columns) were faster still on the 4-bit build (352-356 tok/s on both edits once the
+Q8_0 projections ran as two 8-column passes instead of the MMQ GEMM), but above 8 columns several ops take routes
+that are not column-exact, and one edit's answer changed by a line wrap; so a copy is verified 7 tokens a round.
+
 **Batch labelling on the UD-Q4_K_XL build** (`download-model.sh qwen4-35b-a3b-q4-k-xl`, 2026-12-05).
 The 4-bit build's experts all fit in the V100's VRAM, so it serves many short requests at once. The job
 is a shared 190-token instruction, a unique 150-word item and a one-word label, greedy, thinking off,

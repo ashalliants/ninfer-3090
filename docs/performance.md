@@ -47,6 +47,12 @@ launcher's default when it is downloaded), A B B A against MTP2, the same condit
 Geometric mean 123.8 against 119.0 (+4.0%); over 8 sampling seeds 121.8 against 117.4 (+3.7%). Greedy maths: 253.6
 against 155.0 tok/s, with byte-identical answers.
 
+**N-gram copies beside DFlash2** (`--ngram-draft-tokens 15`, the launcher's default with the drafter; 2026-12-06,
+greedy, A B B A, the router's flags): returning a ~1,000-token file with one edit decodes **345.6 tok/s** against
+293.2 (+18%) for a Python file and 308.9 against 239.5 (+29%) for a shell script, with byte-identical answers;
+code (193.1 against 194.1) and story (111.0 against 110.9) copy almost nothing. A copy round verifies up to 7 tokens
+so greedy output stays the plain decode's; see [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b).
+
 Context reaches 1,048,576 tokens. Prefill runs at **1,269-1,342 tok/s** at 285K tokens with the FP16 tensor-core expert kernels (1,151-1,183 with them off, the same session, A B B A); 842 tok/s at 840K was measured before them and not re-measured.
 Conditions, flags and what was tried without gain are in
 [docs/tesla-v100.md](tesla-v100.md#qwen4-35b-a3b) and

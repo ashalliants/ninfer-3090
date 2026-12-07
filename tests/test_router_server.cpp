@@ -192,6 +192,7 @@ struct Rig {
         std::vector<std::string> aliases = {};
         bool suspendable                 = true;
         std::vector<std::string> arguments = {};
+        std::map<std::string, AliasFields> alias_fields = {};
         // This model's --response-store-max-records; 0 takes the rig's `store_records`.
         std::size_t store_records = 0;
     };
@@ -216,6 +217,7 @@ struct Rig {
             definition.id        = spec.id;
             definition.aliases   = spec.aliases;
             definition.arguments = spec.arguments;
+            definition.alias_fields = spec.alias_fields;
             definition.options.response_store_max_records =
                 spec.store_records != 0 ? spec.store_records : store_records;
             definitions.push_back(std::move(definition));
@@ -464,6 +466,40 @@ void selector_precedence() {
            "an unknown model on an Anthropic path uses its envelope");
 }
 
+// An alias given alias-lora / alias-graft adds the field to a request that names it, unless the
+// request sets the field itself; the model's id and its other aliases add nothing.
+void alias_fields_are_added() {
+    Rig rig({{.id           = "a",
+              .aliases      = {"alpha", "a-heretic", "a-both"},
+              .alias_fields = {{"a-heretic", {.lora = "heretic"}},
+                               {"a-both", {.lora = "heretic", .graft = "uncensored"}}}}});
+    const std::string path = "/v1/chat/completions";
+    Reply reply = post(rig, path, R"({"model":"a-heretic","temperature":0.70})");
+    expect(reply.status == 200, "an alias with a LoRA routes");
+    expect(rig.up("a").last().body == R"({"lora":"heretic","model":"a","temperature":0.70})",
+           "the LoRA is added and the rest of the body keeps its text");
+    (void)post(rig, path, R"({"model":"a-both"})");
+    Json sent = upstream_body(rig, "a");
+    expect(sent["lora"] == "heretic" && sent["graft"] == "uncensored", "both fields are added");
+    (void)post(rig, path, R"({"model":"a-heretic","lora":""})");
+    expect(upstream_body(rig, "a")["lora"] == "", "a client's own lora (even \"\") wins");
+    (void)post(rig, path, R"({"model":"a-heretic","lora":"other"})");
+    expect(upstream_body(rig, "a")["lora"] == "other", "a client's named lora wins");
+    for (const char* plain : {"a", "alpha"}) {
+        (void)post(rig, path, std::string(R"({"model":")") + plain + R"("})");
+        sent = upstream_body(rig, "a");
+        expect(!sent.contains("lora") && !sent.contains("graft"),
+               std::string("'") + plain + "' adds no field");
+    }
+    (void)post(rig, path + "?model=a-heretic", R"({"stream":false})");
+    expect(upstream_body(rig, "a")["lora"] == "heretic", "an alias given in the query adds it too");
+    const Reply listed = get(rig, "/v1/models");
+    const Json& entry  = listed.json["data"][0];
+    expect(entry["alias_fields"]["a-heretic"] == Json{{"lora", "heretic"}} &&
+               entry["alias_fields"]["a-both"] == Json{{"lora", "heretic"}, {"graft", "uncensored"}},
+           "/v1/models says what each such alias adds");
+}
+
 void models_listing() {
     Rig rig({{.id = "a", .aliases = {"alpha"}, .arguments = {"--api-key", "hunter2", "--ctx", "8"}},
              {.id = "b", .arguments = {"--api-key=hunter3"}}});
@@ -644,7 +680,30 @@ void status_routes() {
            "status routes read the model that served last, not the query's");
     expect(rig.up("b").last().target == "/props", "with the router's query parameter removed");
     expect(get(rig, "/metrics").json["served_by"] == "b", "/metrics too");
+    // Each status request is resolved on its own, so the answer names its model: the dashboard
+    // uses it to drop a /v1/load and /slots pair that came from different models.
+    expect(reply.headers.find("X-Ninfer-Model") != reply.headers.end() &&
+               reply.headers.find("X-Ninfer-Model")->second == "b",
+           "a status reply names the model that answered in X-Ninfer-Model");
     expect(rig.state("a") == ModelState::Unloaded, "and still nothing is woken");
+}
+
+// The id in X-Ninfer-Model is percent-encoded: a models-directory file name may hold characters an
+// HTTP header cannot (the server drops the whole header for those), and the dashboard relies on
+// the header to tell two models' readings apart.
+void status_header_encodes_ids() {
+    const std::string odd = std::string("caf\xC3\xA9 x\x01y");
+    Rig rig({{.id = odd}, {.id = "plain-1.2_x"}});
+    expect(post(rig, "/v1/chat/completions", Json{{"model", odd}}.dump()).status == 200, "serve the odd id");
+    Reply reply = get(rig, "/v1/load");
+    const auto it = reply.headers.find("X-Ninfer-Model");
+    expect(reply.status == 200 && it != reply.headers.end(), "the status reply carries the header");
+    expect(it != reply.headers.end() && it->second == "caf%C3%A9%20x%01y",
+           "spaces, control bytes and non-ASCII are written as %XX");
+    expect(post(rig, "/v1/chat/completions", R"({"model":"plain-1.2_x"})").status == 200, "serve the plain id");
+    reply = get(rig, "/slots");
+    const auto plain = reply.headers.find("X-Ninfer-Model");
+    expect(plain != reply.headers.end() && plain->second == "plain-1.2_x", "a plain id is sent as is");
 }
 
 void headers_and_methods() {
@@ -1416,11 +1475,13 @@ int main() {
         api_key_handling();
         cors_headers();
         selector_precedence();
+        alias_fields_are_added();
         models_listing();
         lifecycle_endpoints();
         residency_suspend_resume();
         suspend_refusals();
         status_routes();
+        status_header_encodes_ids();
         headers_and_methods();
         streamed_relay();
         client_disconnects();

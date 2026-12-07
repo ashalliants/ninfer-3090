@@ -28,6 +28,7 @@
 
 #include "models/qwen4_exp/program/program.h"
 #include "models/qwen4_exp/program/dflash2_drafter.h"
+#include "models/qwen3_5/program/speculative/ngram_proposer.h"
 
 #include "artifact/reader.h"
 
@@ -111,12 +112,22 @@ namespace ninfer::models::qwen4_exp {
 // code and chat (-2 to -11%) than it won on prose (+2 to +6%).
 constexpr std::int32_t kDFlash2MtpDrafts = 2;
 constexpr std::int32_t kDFlash2MaxRest   = 8;
+// --ngram-draft-tokens: the most tokens one copy round verifies. A verification of up to 8 columns gives each column the
+// one-column decode's bits (every op's T <= 8 route is column-exact; ninfer_qwen4_exp_mtp_real_test), so greedy output
+// with copies equals plain greedy output. Wider rounds would take other kernels (the GEMM routes above 8 columns) and
+// could flip a near tie, so a longer copy is verified 7 tokens a round.
+constexpr std::uint32_t kMaxCopyDrafts = 7;
+inline std::uint32_t copy_drafts(const ProgramOptions& o) noexcept { return std::min(o.ngram_draft_tokens, kMaxCopyDrafts); }
 namespace detail {
 
 using Clock = std::chrono::steady_clock;
 
 struct BasePlanImpl {
     runtime::RequestPlanSummary summary;
+    // --ngram-draft-tokens: the Frontend's copy index over the prompt and its proposal-only sources (the de-numbered
+    // runs of its tool results), built on the preparing thread. The lane's first copy proposal takes it (a request
+    // bound again after that builds a prompt-only index instead).
+    mutable std::unique_ptr<qwen3_5::detail::NgramRequestIndex> ngram_index;
     qwen3_5::PreparedContextCache context_cache;
     ops::SamplingConfig sampling;
     std::shared_ptr<const std::vector<TokenId>> prompt;
@@ -610,6 +621,8 @@ struct SpecLayout {
 
 struct Layout {
     std::int32_t chunk = 0, wide_chunk = 0, columns = 0, token_domain = 0;
+    // The most drafts MTP or DFlash2 verify a round (mtp_draft_tokens); `drafts` also covers n-gram copies.
+    std::int32_t neural_drafts = 0;
     // The most columns one round routes through Forward::moe() -- `columns` under the plain and
     // single-row MTP paths, but a genuine --mtp-rows-verify round routes B * W, same bound as
     // io_columns below. ExpertResidency sizes its route log from this (table_bytes and the runtime
@@ -745,6 +758,12 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     if (o.mtp_draft_tokens > 7) {
         throw std::invalid_argument(M + " verifies at most 7 MTP drafts per round: use --draft-tokens 1..7");
     }
+    if (o.ngram_draft_tokens != 0 && (o.mtp_draft_tokens == 0 || o.max_concurrency != 1)) {
+        throw std::invalid_argument(M + ": n-gram copy drafts (--ngram-draft-tokens) need MTP drafts and one lane");
+    }
+    if (o.ngram_draft_tokens != 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64)) {
+        throw std::invalid_argument(M + ": --ngram-min-match must be in [4,64]");
+    }
     if (o.mtp_joint_acceptance && o.mtp_fixed_drafts) {
         throw std::invalid_argument(M + ": --mtp-joint-acceptance chooses how many drafts each round "
                                     "verifies and --mtp-fixed always verifies --draft-tokens: use one of them");
@@ -799,7 +818,8 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     }
     refuse_absent_parts(o, c);
     Layout d;
-    d.drafts       = static_cast<std::int32_t>(o.mtp_draft_tokens);
+    d.neural_drafts = static_cast<std::int32_t>(o.mtp_draft_tokens);
+    d.drafts        = std::max(d.neural_drafts, static_cast<std::int32_t>(copy_drafts(o)));
     d.max_width    = 1 + d.drafts;
     d.chunk        = static_cast<std::int32_t>(std::min(o.prefill_chunk, o.max_context));
     // The wide route is a fixed kWideChunk columns whatever --prefill-chunk is; the IO and residency
@@ -1017,6 +1037,10 @@ public:
         std::array<std::uint64_t, 8> mtp_offered{}, mtp_taken{};
         std::uint64_t dflash2_rounds = 0; // verification rounds whose drafts were DFlash2's (--spec dflash2)
         std::int32_t dflash2_backoff = 0, dflash2_rest = 0; // rounds DFlash2 rests after one that kept no draft
+        // --ngram-draft-tokens: the lane's copy index (built at its first proposal, from the history's prompt, then
+        // caught up with each committed token) and how long a match its next copy needs.
+        std::optional<qwen3_5::detail::NgramRequestIndex> ngram;
+        qwen3_5::detail::NgramCopyBackoff ngram_backoff;
         // --mtp-joint-acceptance: the request's threshold, and the probabilities of the drafts the
         // pending verification offers (joint_offered of them; observed at its commit).
         JointAcceptanceThreshold joint_threshold;
@@ -1953,6 +1977,7 @@ public:
         }
         base->steering     = data.steering;
         base->lora         = data.lora;
+        if (options_.ngram_draft_tokens != 0) { base->ngram_index = std::move(data.ngram_index.index); }
         // Every record the lane captures carries its request's tag, not only a reusable prompt's.
         base->identity_tag = request_tag(data.steering, data.lora);
         if (data.external_prefix_tokens != 0) {
@@ -5603,9 +5628,36 @@ private:
         // lies within the request's reserved extent.
         const std::int64_t room = std::min<std::int64_t>(static_cast<std::int64_t>(budget.generated_tokens_remaining) - 1,
                                                          static_cast<std::int64_t>(L().extent) - L().state_tokens - 1);
-        const std::int32_t limit = static_cast<std::int32_t>(std::clamp<std::int64_t>(room, 0, plan_.drafts));
+        const std::int32_t room_limit = static_cast<std::int32_t>(std::clamp<std::int64_t>(room, 0, plan_.drafts));
+        const std::int32_t limit      = std::min(room_limit, plan_.neural_drafts);
         if (limit <= 0) { return std::nullopt; }
         const bool constrained = masks != nullptr && masks->constrained(0);
+        // --ngram-draft-tokens: a copy of what followed the history's tail where it occurred before, when it is
+        // longer than the drafter's proposal could be or fills the copy window (NgramProposer::finish_round).
+        if (options_.ngram_draft_tokens != 0 && !constrained) {
+            if (!L().ngram) {
+                if (L().base && L().base->ngram_index) {
+                    L().ngram.emplace(std::move(*L().base->ngram_index));
+                    L().base->ngram_index.reset();
+                } else {
+                    const std::uint32_t capacity = std::max<std::uint32_t>(L().extent, L().prompt_tokens + 1U);
+                    L().ngram.emplace(qwen3_5::detail::ngram_index_capacity(capacity), std::vector<TokenId>{});
+                    L().ngram->index_prompt(std::span<const TokenId>(L().history.data(), L().prompt_tokens), 0, {});
+                }
+            }
+            const auto copy_window = static_cast<std::uint32_t>(
+                std::min<std::int32_t>(room_limit, static_cast<std::int32_t>(copy_drafts(options_))));
+            const auto neural = static_cast<std::uint32_t>(dflash2_ ? std::min(limit, dflash2_->max_drafts()) : limit);
+            if (copy_window > 0) {
+                ngram_copy_ = L().ngram->propose_for_round(L().history, copy_window, neural,
+                                                           L().ngram_backoff.required_match(options_.ngram_min_match));
+                if (!ngram_copy_.tokens.empty()) {
+                    mtp_write_pending(); // the MTP drafter's cells stay current for its own rounds (catch-up at commit)
+                    L().joint_offered = 0;
+                    return verify(row, std::span<const TokenId>(ngram_copy_.tokens), start, nullptr, true);
+                }
+            }
+        }
         // --spec dflash2: its drafts while the selector is confident in them; none kept falls back to MTP.
         // --spec dflash2: its drafts while their joint probability (the selector's, multiplied along the block) stays
         // at least --draft-min-p; a round that keeps none drafts with MTP. Its draft costs about 2.4 ms on a V100,
@@ -5655,8 +5707,10 @@ private:
     // One verification round (Infernix verify): the anchor and the drafts as W consecutive
     // columns, one forward that leaves the recurrent state in place, then acceptance on the device.
     // A constrained row (`masks`, with --mtp-constrained) accepts under one grammar mask per column.
+    // copy: the drafts are an n-gram copy (--ngram-draft-tokens): they count as copy statistics and move the copy
+    // backoff, not the MTP drafter's per-position acceptance.
     PendingBatch verify(SequenceHandle row, std::span<const TokenId> drafts, Clock::time_point start,
-                        runtime::TokenMaskProvider* masks) {
+                        runtime::TokenMaskProvider* masks, bool copy = false) {
         const cudaStream_t s  = device_.stream;
         const std::int32_t K  = static_cast<std::int32_t>(drafts.size()), W = K + 1;
         const std::int32_t S  = static_cast<std::int32_t>(L().state_tokens);
@@ -5784,17 +5838,26 @@ private:
         stats.drafted_tokens += static_cast<std::uint64_t>(K);
         stats.accepted_tokens += static_cast<std::uint64_t>(A);
         stats.relaxed_kept += static_cast<std::uint64_t>(kept);
-        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.drafts)) {
-            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.drafts), 0);
+        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.neural_drafts)) {
+            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.neural_drafts), 0);
         }
-        for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
-        for (std::int32_t j = 0; j < K; ++j) {
-            ++L().mtp_offered[static_cast<std::size_t>(j)];
-            if (j < A) { ++L().mtp_taken[static_cast<std::size_t>(j)]; }
+        if (!copy) { // draft-model rounds only (SpeculativeStats::accepted_per_position)
+            for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
         }
-        for (std::int32_t j = 0; j < K && j <= A; ++j) {
-            double& a = L().mtp_accept[static_cast<std::size_t>(j)];
-            a         = (1.0 - kAcceptanceWeight) * a + kAcceptanceWeight * (j < A ? 1.0 : 0.0);
+        if (copy) {
+            ++stats.ngram_rounds;
+            stats.ngram_drafted_tokens += static_cast<std::uint64_t>(K);
+            stats.ngram_accepted_tokens += static_cast<std::uint64_t>(A);
+            L().ngram_backoff.record(static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(A));
+        } else {
+            for (std::int32_t j = 0; j < K; ++j) {
+                ++L().mtp_offered[static_cast<std::size_t>(j)];
+                if (j < A) { ++L().mtp_taken[static_cast<std::size_t>(j)]; }
+            }
+            for (std::int32_t j = 0; j < K && j <= A; ++j) {
+                double& a = L().mtp_accept[static_cast<std::size_t>(j)];
+                a         = (1.0 - kAcceptanceWeight) * a + kAcceptanceWeight * (j < A ? 1.0 : 0.0);
+            }
         }
         ++verify_rounds_[static_cast<std::size_t>(W)];
         pending_count_ = LC;
@@ -6170,8 +6233,8 @@ private:
         stats.drafted_tokens += static_cast<std::uint64_t>(K);
         stats.accepted_tokens += static_cast<std::uint64_t>(A);
         stats.relaxed_kept += static_cast<std::uint64_t>(kept);
-        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.drafts)) {
-            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.drafts), 0);
+        if (stats.accepted_per_position.size() < static_cast<std::size_t>(plan_.neural_drafts)) {
+            stats.accepted_per_position.resize(static_cast<std::size_t>(plan_.neural_drafts), 0);
         }
         for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
         for (std::int32_t j = 0; j < K; ++j) {
@@ -6203,7 +6266,7 @@ private:
             }
             const std::int64_t room = std::min<std::int64_t>(static_cast<std::int64_t>(budget.generated_tokens_remaining) - 1,
                                                               static_cast<std::int64_t>(L().extent) - L().state_tokens - 1);
-            const std::int32_t limit = static_cast<std::int32_t>(std::clamp<std::int64_t>(room, 0, plan_.drafts));
+            const std::int32_t limit = static_cast<std::int32_t>(std::clamp<std::int64_t>(room, 0, plan_.neural_drafts));
             if (limit <= 0) { return std::nullopt; }
             limits[static_cast<std::size_t>(b)] = limit;
         }
@@ -6504,14 +6567,16 @@ private:
         SpeculativeStats out = L().speculative;
         out.backend          = plan_.drafts > 0 ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
         out.enabled          = plan_.drafts > 0;
-        out.draft_window     = static_cast<std::uint32_t>(plan_.drafts);
+        out.draft_window     = static_cast<std::uint32_t>(plan_.neural_drafts);
+        out.ngram_draft_tokens = copy_drafts(options_); // the copy window a round verifies (0: off)
         return out;
     }
 
     CommitRowResult::SpeculativeCounters speculative_counters() const {
         if (plan_.drafts == 0) { return {}; }
         const auto& s = L().speculative;
-        return {s.rounds, s.drafted_tokens, s.accepted_tokens, s.fallback_steps, 0, 0, 0, s.relaxed_kept};
+        return {s.rounds,       s.drafted_tokens,       s.accepted_tokens,       s.fallback_steps,
+                s.ngram_rounds, s.ngram_drafted_tokens, s.ngram_accepted_tokens, s.relaxed_kept};
     }
 
     // ---------------------------------------------------------------- expert cache
@@ -6939,11 +7004,15 @@ private:
                                                        : 0.0);
                     per += item;
                 }
-                char line[400];
+                char line[480];
                 std::snprintf(line, sizeof(line),
-                              "mtp: %llu verification rounds (%llu DFlash2), %llu plain; %llu drafted, %llu accepted "
+                              "mtp: %llu verification rounds (%llu DFlash2, %llu n-gram copies, %llu of %llu copied tokens "
+                              "accepted), %llu plain; %llu drafted, %llu accepted "
                               "(%.1f%%); %.2f tokens per verification round; draft position 1.. offered:accepted [%s]",
                               static_cast<unsigned long long>(sp.rounds), static_cast<unsigned long long>(L().dflash2_rounds),
+                              static_cast<unsigned long long>(sp.ngram_rounds),
+                              static_cast<unsigned long long>(sp.ngram_accepted_tokens),
+                              static_cast<unsigned long long>(sp.ngram_drafted_tokens),
                               static_cast<unsigned long long>(sp.fallback_steps),
                               static_cast<unsigned long long>(sp.drafted_tokens),
                               static_cast<unsigned long long>(sp.accepted_tokens),
@@ -7120,6 +7189,7 @@ private:
     DeviceBuffer dflash2_reserve_;            // the drafter's VRAM, held from the plan's check until it is built
     std::unique_ptr<DFlash2Drafter> dflash2_; // --spec dflash2; after forward_, which it writes taps through
     std::vector<TokenId> dflash2_drafts_;     // the round's DFlash2 drafts (verify reads them as a span)
+    qwen3_5::detail::NgramMatch ngram_copy_;  // the round's n-gram copy (verify reads its tokens as a span)
     std::vector<float> dflash2_probs_;
     // Wide prefill: the frames lent for the prompt (workspace, stream tables, ring), the arena over
     // their workspace part, and the stream.
@@ -7207,7 +7277,7 @@ private:
     std::size_t rows_pending_stride_ = 0;
     std::array<std::int32_t, kMaximumLanes> rows_pending_count_{};
     bool plain_round_           = false;
-    std::array<std::uint64_t, 9> verify_rounds_{};
+    std::array<std::uint64_t, 17> verify_rounds_{};
 
     // The lanes and the one the single-lane helpers act on (select_lane).
     std::array<Lane, kMaximumLanes> lanes_;
@@ -7344,6 +7414,11 @@ Program::Program(const execution::Parameters& parameters, DeviceContext& device,
 
 Program::~Program() noexcept = default;
 
+// The most drafts one verification round holds: MTP's or DFlash2's, or a wider n-gram copy (--ngram-draft-tokens).
+std::uint32_t verify_drafts(const ProgramOptions& options) {
+    return options.mtp_draft_tokens == 0 ? 0U : std::max(options.mtp_draft_tokens, copy_drafts(options));
+}
+
 std::uint32_t shared_expert_columns(const ProgramOptions& options) {
     // Matches plan_layout's own `widest` (program.cpp, the d.work sizing above): under
     // --mtp-rows-verify a genuine batched round calls moe() -- and so Forward::moe()'s
@@ -7352,7 +7427,7 @@ std::uint32_t shared_expert_columns(const ProgramOptions& options) {
     // wasn't, so a valid batched round could allocate shared-expert scratch from an insufficient
     // arena (codepulse, PR #451).
     return std::max({std::min(options.prefill_chunk, options.max_context), options.max_concurrency,
-                     1U + options.mtp_draft_tokens,
+                     1U + verify_drafts(options),
                      options.mtp_rows_verify ? static_cast<std::uint32_t>(execution::kMaxForwardRows) : 0U});
 }
 
@@ -7508,7 +7583,7 @@ CpuMissPlan plan_cpu_misses(const ProgramOptions& options) {
         // alone silently ran every CPU miss of a batched round on the GPU instead (codepulse, PR
         // #451). try_speculate_rows() already caps B * W at kMaxForwardRows, so that bound applies
         // whichever is smaller.
-        const int single_row_columns = static_cast<int>(1 + options.mtp_draft_tokens);
+        const int single_row_columns = static_cast<int>(1 + verify_drafts(options));
         p.verify_columns = options.mtp_rows_verify
                                 ? std::min(static_cast<int>(options.max_concurrency) * single_row_columns,
                                            execution::kMaxForwardRows)
@@ -7577,7 +7652,7 @@ GdnReplayRecordSpec gdn_records_spec(const TextConfig& c, std::int32_t width, bo
 std::uint64_t plan_gdn_record_bytes(const ProgramOptions& options, const TextConfig& config) {
     if (options.mtp_draft_tokens == 0) { return 0; }
     LayoutBuilder builder;
-    const auto width = static_cast<std::int32_t>(1 + options.mtp_draft_tokens);
+    const auto width = static_cast<std::int32_t>(1 + verify_drafts(options));
     return detail::align(plan_gdn_replay_records(builder, gdn_records_spec(config, width, options.gdn_head_map)).payload_bytes());
 }
 

@@ -14,6 +14,7 @@
 // for it loads it again.
 
 #include "serve/generation_service.h"
+#include "serve/model_catalog.h"
 #include "serve/unload_memory.h"
 
 #include <algorithm>
@@ -49,11 +50,14 @@ struct ModelDefinition {
     // The serve arguments the model was configured with, reported by GET /models.
     std::vector<std::string> arguments;
     bool load_on_startup = false;
+    // Alias -> the request fields it stands for (a preset's alias-lora / alias-graft).
+    std::map<std::string, AliasFields> alias_fields;
 };
 
 struct ModelStatusSnapshot {
     std::string id;
     std::vector<std::string> aliases;
+    std::map<std::string, AliasFields> alias_fields;
     ModelState state = ModelState::Unloaded;
     std::vector<std::string> arguments;
     // What discovery advertises, known before the model loads.
@@ -245,6 +249,17 @@ public:
         if (!index) { return std::nullopt; }
         return std::max<std::size_t>(models_[*index].definition.options.response_store_max_records,
                                      1);
+    }
+
+    // The request fields `name` stands for when it is an alias given alias-lora / alias-graft;
+    // nullopt for an id, a plain alias or an unknown name. Definitions never change after
+    // construction, so no lock is needed.
+    [[nodiscard]] std::optional<AliasFields> alias_fields(std::string_view name) const {
+        for (const Slot& slot : models_) {
+            const auto found = slot.definition.alias_fields.find(std::string(name));
+            if (found != slot.definition.alias_fields.end()) { return found->second; }
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] bool router() const noexcept { return router_; }

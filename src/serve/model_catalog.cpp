@@ -49,8 +49,9 @@ std::vector<std::string> split_aliases(const std::string& value) {
 
 // Keys a preset uses that are not serve options.
 bool catalog_key(const std::string& key) {
-    return key == "model" || key == "artifact" || key == "alias" || key == "load-on-startup" ||
-           key == "stop-timeout" || key == "version";
+    return key == "model" || key == "artifact" || key == "alias" || key == "alias-lora" ||
+           key == "alias-graft" || key == "load-on-startup" || key == "stop-timeout" ||
+           key == "version";
 }
 
 // Options the router itself owns. The registry applies them to every model alike, so a preset
@@ -101,6 +102,24 @@ void append_option(std::vector<std::string>& arguments, const std::string& key,
         arguments.push_back(flag);
         arguments.push_back(value);
     }
+}
+
+// The names a model's arguments load with `flag` (--lora NAME=PATH, --graft NAME=PATH).
+std::set<std::string> loaded_names(const std::vector<std::string>& arguments, const std::string& flag) {
+    std::set<std::string> out;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        std::string value;
+        if (arguments[i] == flag && i + 1 < arguments.size()) {
+            value = arguments[i + 1];
+        } else if (arguments[i].rfind(flag + "=", 0) == 0) {
+            value = arguments[i].substr(flag.size() + 1);
+        } else {
+            continue;
+        }
+        const auto equals = value.find('=');
+        if (equals != std::string::npos && equals > 0) { out.insert(value.substr(0, equals)); }
+    }
+    return out;
 }
 
 bool parse_bool(const std::string& section, const std::string& key, const std::string& value) {
@@ -202,6 +221,10 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
         for (const auto& section : preset->sections) {
             if (section.name != "*") { continue; }
             for (const auto& [key, value] : section.entries) {
+                if (key == "alias-lora" || key == "alias-graft") {
+                    throw std::invalid_argument("preset [*]: '" + key +
+                                                "' belongs in a model's own section");
+                }
                 if (catalog_key(key)) { continue; }
                 check_key(section.name, key);
                 global_entries.emplace_back(key, value);
@@ -221,6 +244,28 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
                 } else if (key == "alias") {
                     const auto aliases = split_aliases(value);
                     model->aliases.insert(model->aliases.end(), aliases.begin(), aliases.end());
+                } else if (key == "alias-lora" || key == "alias-graft") {
+                    const auto equals = value.find('=');
+                    const std::string alias =
+                        equals == std::string::npos ? std::string() : trim(value.substr(0, equals));
+                    const std::string name =
+                        equals == std::string::npos ? std::string() : trim(value.substr(equals + 1));
+                    if (alias.empty() || name.empty()) {
+                        throw std::invalid_argument("preset [" + section.name + "]: " + key +
+                                                    " must be ALIAS=NAME");
+                    }
+                    AliasFields& fields = model->alias_fields[alias];
+                    std::optional<std::string>& slot =
+                        key == "alias-lora" ? fields.lora : fields.graft;
+                    if (slot) {
+                        throw std::invalid_argument("preset [" + section.name + "]: " + key +
+                                                    " sets '" + alias + "' twice");
+                    }
+                    slot = name;
+                    if (std::find(model->aliases.begin(), model->aliases.end(), alias) ==
+                        model->aliases.end()) {
+                        model->aliases.push_back(alias);
+                    }
                 } else if (key == "load-on-startup") {
                     model->load_on_startup = parse_bool(section.name, key, value);
                 } else if (!catalog_key(key)) {
@@ -258,6 +303,39 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
         for (const auto& [key, value] : own) { append_option(arguments, key, value); }
         arguments.insert(arguments.end(), command_line.begin(), command_line.end());
         model.arguments = std::move(arguments);
+        // An alias that names a LoRA or graft the model does not load would fail every request
+        // that uses it, so it is refused here, before anything starts.
+        const std::set<std::string> loras  = loaded_names(model.arguments, "--lora");
+        const std::set<std::string> grafts = loaded_names(model.arguments, "--graft");
+        for (const auto& [alias, fields] : model.alias_fields) {
+            if (fields.lora && loras.count(*fields.lora) == 0) {
+                throw std::invalid_argument("preset [" + model.id + "]: alias-lora " + alias + "=" +
+                                            *fields.lora + " names a LoRA the model does not load"
+                                            " (add lora = " + *fields.lora + "=PATH)");
+            }
+            if (fields.graft) {
+                // A graft selection may join a prompt graft and a vector with '+'. Every part
+                // counts, empty ones included ("u+", "+u", "u++v"): a request would refuse them.
+                const std::string& selection = *fields.graft;
+                for (std::size_t begin = 0;;) {
+                    const std::size_t plus = selection.find('+', begin);
+                    const std::string part =
+                        selection.substr(begin, plus == std::string::npos ? plus : plus - begin);
+                    if (part.empty()) {
+                        throw std::invalid_argument("preset [" + model.id + "]: alias-graft " +
+                                                    alias + "=" + selection +
+                                                    " has an empty part around '+'");
+                    }
+                    if (grafts.count(part) == 0) {
+                        throw std::invalid_argument(
+                            "preset [" + model.id + "]: alias-graft " + alias + "=" + *fields.graft +
+                            " names a graft the model does not load (add graft = " + part + "=PATH)");
+                    }
+                    if (plus == std::string::npos) { break; }
+                    begin = plus + 1;
+                }
+            }
+        }
     }
     if (models.empty()) {
         throw std::invalid_argument(

@@ -7,11 +7,20 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace ninfer::serve {
+
+// What a request that names an alias asks for besides the model (alias-lora, alias-graft in a
+// preset): the router adds each field to a request that does not set it, so a client that cannot
+// send extra fields picks a LoRA or graft by its model name alone.
+struct AliasFields {
+    std::optional<std::string> lora;
+    std::optional<std::string> graft;
+};
 
 struct CatalogModel {
     // Public id: the preset section name, or the artifact's stem (or its directory's name) in a
@@ -22,10 +31,15 @@ struct CatalogModel {
     // Serve options for this model, without the program name and artifact path.
     std::vector<std::string> arguments;
     bool load_on_startup = false;
+    // Alias -> the fields a request naming it gets; each alias is also in `aliases`.
+    std::map<std::string, AliasFields> alias_fields;
 };
 
 // `[*]` holds defaults for every model. Any other section is a model: `model` (or `artifact`) is
 // its artifact path, `alias` a comma-separated list of further ids, `load-on-startup` a boolean;
+// `alias-lora = ALIAS=NAME` (and `alias-graft = ALIAS=NAME`, repeatable) adds ALIAS and makes a
+// request naming it use that LoRA (graft) of the model unless the request picks one itself; NAME
+// must be one the section loads with `lora = NAME=PATH` (`graft = NAME=PATH`);
 // every other key is a serve option without its leading dashes (`kv-capacity = 65536`), a boolean
 // key a flag (`model-suspend = true`; `false` leaves it out). A section whose name matches a model
 // found in the models directory configures that model and needs no path. Comments start with ';' or
