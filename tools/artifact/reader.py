@@ -147,11 +147,7 @@ class Artifact:
             )
         if 0 not in self._fds:
             raise ArtifactError("artifact is closed")
-        while offset < end:
-            index = bisect_right(self._prefixes, offset) - 1
-            count = min(end - offset, self._prefixes[index + 1] - offset, chunk_bytes)
-            file_offset = self.payload_offset if index == 0 else PAYLOAD_ALIGNMENT
-            file_offset += offset - self._prefixes[index]
+        for index, file_offset, count in self.segments(offset, length, chunk_bytes=chunk_bytes):
             fd = self._file(index)
             data = pread(fd, count, file_offset)
             if len(data) != count:
@@ -161,6 +157,28 @@ class Artifact:
             discard_cached_pages(fd, file_offset, count)
             yield data
             offset += count
+
+    def segments(
+        self, offset: int, length: int, *, chunk_bytes: int | None = None
+    ) -> Iterator[tuple[int, int, int]]:
+        """``(file index, file offset, count)`` pieces of a logical payload range, in order."""
+        end = integer(offset + length, "range end")
+        if end > self.payload_bytes:
+            raise ArtifactError(
+                f"range [{offset},{end}) exceeds payload {self.payload_bytes}"
+            )
+        while offset < end:
+            index = bisect_right(self._prefixes, offset) - 1
+            count = min(end - offset, self._prefixes[index + 1] - offset)
+            if chunk_bytes is not None:
+                count = min(count, chunk_bytes)
+            file_offset = self.payload_offset if index == 0 else PAYLOAD_ALIGNMENT
+            yield index, file_offset + offset - self._prefixes[index], count
+            offset += count
+
+    def file_path(self, index: int) -> Path:
+        """The path of the entry (0) or of continuation file *index*."""
+        return self.path if index == 0 else self.path.parent / self.directory.files[index].path
 
     def read_range(self, offset: int, length: int) -> bytes:
         return b"".join(self.iter_range(offset, length))
