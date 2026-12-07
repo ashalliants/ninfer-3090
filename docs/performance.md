@@ -741,7 +741,7 @@ cap and idle only, never thermal.
   `513d029c...b813120c`; shard 2 is byte-identical to UD-Q4_K_XL's) with `python -m tools.convert
   --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cpu --model <shard 1> --out <model>.ninfer
   --ngram-out <model>.ninfer.ngram`: a 20.9 GB model and an 11.7 GB n-gram volume. Every routed expert
-  fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter). Not published as a download yet.
+  fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter). Published as [WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/tree/c4a9e5e06fd93c8802c24879b4460f4a8704fa71) (the download script has no key for it yet).
 - **UD-Q4_K_XL** (v0.24.0, 2026-12-06): the published artifact (25.3 GB plus an 11.7 GB n-gram volume);
   conditions in the [model card](../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp).
 - **Holding the n-gram volume in RAM** (`--ngram-ram-mib auto --ngram-flag-wait`, all experts in VRAM so

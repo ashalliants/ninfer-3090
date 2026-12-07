@@ -32,7 +32,7 @@ Safetensors distribution or GGUF file, and it needs this fork's executables.
 
 **Against what others report for this model on one RTX 3090:** this build averages 223.6 tok/s with
 DFlash2 beside MTP (206.2 with MTP alone). On Unsloth's smaller UD-IQ4_XS, the quant most other reports use
-(converted with the same recipe, not published here), the fork's build after v0.24.0 averages 269.3 with
+(converted with the same recipe and [published separately](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090)), the fork's build after v0.24.0 averages 269.3 with
 DFlash2 beside MTP, 248.6 with MTP2 and 171.4 without drafts. That is above every MTP and llama.cpp figure
 (FreeToken's 198 on code, llama.cpp's 147.6-158.6), inference.rs's 141 without drafts and Strata's DFlash2
 259 (276.6 over six prompts, 1.07x), and **below inference.rs's DFlash2 265 on code** (244.8, 0.92x). Their

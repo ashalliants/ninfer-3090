@@ -1,0 +1,60 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 2,
+  "artifact": {
+    "filename": "qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer",
+    "bytes": 20906075904,
+    "sha256": "3e6590c2ee8340f291d251e0f3a35300076c85cbac11d30bb9fe2ac7c545cb32",
+    "parts": [],
+    "container_version": 3,
+    "artifact_id": "b5488024212e41089b95943e7a0db7c1",
+    "architecture": "Qwen4ExpForCausalLM",
+    "components": [
+      "text",
+      "mtp"
+    ]
+  },
+  "ngram_volume": {
+    "filename": "qwen4-35b-a3b-ud-iq4_xs-mtp.ninfer.ngram",
+    "bytes": 11703123968,
+    "sha256": "49ed1369d7c8222e6718e1fad046d42a81b4a5e7e3f2a62947bacee9184fb017",
+    "format": "NINFERNG",
+    "row_format": "ggml_iq4_nl",
+    "rows": 160003584,
+    "row_bytes": 72,
+    "rows_per_block": 56,
+    "block_bytes": 4096,
+    "blocks": 2857207,
+    "volume_id": "03ca6e9d11fa2cfb0016198b32a073bc"
+  },
+  "source": {
+    "base_model": {
+      "repo_id": "Qwen/Qwen4-35B-A3B",
+      "license": "apache-2.0"
+    },
+    "base": {
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "files": [
+        {
+          "filename": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "bytes": 20516282464,
+          "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+        },
+        {
+          "filename": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ]
+    }
+  },
+  "inventory": {
+    "objects": 863,
+    "record_formats_by_layer_count": {
+      "ggml_rec_iq4_xs_q4_k": 40,
+      "ggml_rec_q5_k_q5_k": 1
+    },
+    "note": "the last record format is the MTP drafter's expert bank; the other 40 are the text layers'"
+  }
+}
