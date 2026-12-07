@@ -2493,6 +2493,61 @@ int test_live_capacity_minimum_follows_the_item_bound() {
 // must budget the padded frames: a one-frame 1024x1024 "video" at --vision-max-merged 256 is one
 // group of 256 tokens, and its patches fit a live budget of exactly one item at that bound.
 // Counting the raw frame (as Hugging Face does) gave it 22x22 = 484 tokens, past the bound.
+// Text, images and videos at the very edge of the context: a prompt whose prepared size equals
+// the context is accepted and one token less of context refuses it with context_length_exceeded.
+// The admission check before decoding counts every image and video placeholder alike (each is
+// replaced by its expansion), so it never refuses a prompt that fits, whatever the media mix.
+int test_media_at_the_context_edge() {
+    const auto input = [](std::size_t images, std::size_t videos) {
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        message.parts.push_back(ninfer::MessagePart{.kind  = ninfer::MessagePartKind::Text,
+                                                    .text  = std::string(300, 'x'),
+                                                    .media = {}});
+        for (std::size_t index = 0; index < images + videos; ++index) {
+            ninfer::MessagePart part;
+            part.kind              = ninfer::MessagePartKind::Media;
+            const bool image       = index < images;
+            part.media.kind        = image ? ninfer::MediaKind::Image : ninfer::MediaKind::Video;
+            part.media.bytes       = image ? block_ppm(512, 512, static_cast<std::uint8_t>(40 + index))
+                                           : gradient_ppm();
+            part.media.media_type  = "image/x-portable-pixmap";
+            part.media.source_name = "edge-" + std::to_string(index) + ".ppm";
+            message.parts.push_back(std::move(part));
+        }
+        ninfer::PromptInput prompt;
+        prompt.messages.push_back(std::move(message));
+        return prompt;
+    };
+    const auto frontend_with = [](std::uint32_t context) {
+        ninfer::models::qwen3_5::FrontendOptions options;
+        options.vision_enabled = true;
+        options.max_context    = context;
+        return make_frontend(resources(), options);
+    };
+    int failures = 0;
+    for (const auto [images, videos] : {std::pair<std::size_t, std::size_t>{0, 3}, {2, 2}, {3, 0}}) {
+        const Frontend wide        = frontend_with(32'768);
+        const std::size_t exact    = FrontendFactory::inspect(wide.prepare(input(images, videos)))
+                                         .token_ids.size();
+        const std::string mix      = std::to_string(images) + " image(s) and " +
+                                     std::to_string(videos) + " video(s)";
+        const Frontend edge        = frontend_with(static_cast<std::uint32_t>(exact));
+        bool fits = false;
+        try {
+            fits = FrontendFactory::inspect(edge.prepare(input(images, videos))).token_ids.size() ==
+                   exact;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s at the context edge refused: %s\n", mix.c_str(), error.what());
+        }
+        failures += check(fits, "a prompt that exactly fits the context was refused");
+        const Frontend short_by_one = frontend_with(static_cast<std::uint32_t>(exact - 1));
+        failures += check(throws_context_length([&] { (void)short_by_one.prepare(input(images, videos)); }),
+                          "a prompt one token past the context was not refused");
+    }
+    return failures;
+}
+
 int test_odd_frame_video_stays_within_the_item_bound() {
     constexpr std::size_t kTokenBytes = 12 * 1024;
     ninfer::models::qwen3_5::FrontendOptions options;
@@ -4338,6 +4393,7 @@ int main() {
     failures += test_media_past_the_live_capacity_is_refused();
     failures += test_live_capacity_minimum_follows_the_item_bound();
     failures += test_odd_frame_video_stays_within_the_item_bound();
+    failures += test_media_at_the_context_edge();
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);

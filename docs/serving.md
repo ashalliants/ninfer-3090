@@ -2046,8 +2046,10 @@ keeps every earlier image exactly as it was, and each turn reuses the whole cach
 text and images together exceed `--max-context`, the request fails with HTTP 400
 `context_length_exceeded`, the same as a text prompt that is too long, and the message gives the
 images' and the text's token counts. The client then compacts the conversation (summarise earlier
-turns, or drop old screenshots itself). The check uses the images' sizes before any is decoded, so
-a refused request costs no decoding. Image sizes are remembered by content digest, so a repeated
+turns, or drop old screenshots itself). Videos follow the same rule. The check runs before anything
+is decoded, from the images' sizes, so a prompt the images already push past the context costs no
+decoding; a video's size is known once it is scanned, so a prompt that only its videos push past
+the context is refused when they have been prepared. Image sizes are remembered by content digest, so a repeated
 screenshot is not probed again on later turns.
 
 **Memory.** A request holds all of its images' prepared patches (12 KiB per image token: a

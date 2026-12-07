@@ -518,28 +518,37 @@ std::pair<int, int> probe_image_extent(const ChatPart& part, MediaPreprocessCach
 
 // What a request's media will cost before any of it is decoded: the images' Vision tokens (from
 // their extents, remembered across turns) and the prepared-patch bytes the request holds at once.
-// Videos are not scanned here (that is the expensive part of preparing one); each is counted at
-// the largest an item can be, and the final context check counts their real tokens.
+// Images and videos differ in one way only: a video's grid is known once it is scanned, the
+// expensive part of preparing one, so it is not scanned here unless it has to be. Until then its
+// tokens are a lower bound (one each: it expands to at least one token) for the context check,
+// which must never refuse a prompt that fits, and its bytes an upper bound (the most an item can
+// take) for the live reservation, which must cover what is built. The final context check after
+// preparation counts every item exactly.
 struct MediaDemand {
-    std::uint64_t image_tokens = 0;
-    std::size_t images         = 0;
-    std::uint64_t patch_bytes  = 0;
+    std::size_t images          = 0;
+    std::size_t videos          = 0;
+    std::uint64_t image_tokens  = 0;
+    std::uint64_t video_tokens  = 0; // exact when scanned, else a lower bound
+    bool videos_scanned         = false;
+    std::uint64_t patch_bytes   = 0;
+
+    [[nodiscard]] std::size_t placeholders() const noexcept { return images + videos; }
 };
 
 MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptions& options,
                           const media::decode::Policy& policy, MediaPreprocessCache& cache,
                           PartDigests& digests) {
-    // A video's grid is only known once it is scanned, so it is counted at the most any item can
-    // take (the per-item enforcement holds every item to that, and the context to its own).
-    const std::uint64_t video_bytes =
+    // The most any item can take: the per-item enforcement holds every item to 16,384 tokens and
+    // the request's aggregate claim to its context, before any payload is allocated.
+    const std::uint64_t largest_item_bytes =
         std::min(kMaximumVisionItemRawPatches, options.max_raw_patches) * kPatchFeatures *
         sizeof(std::uint16_t);
     MediaDemand demand;
-    std::size_t videos = 0;
     for (const ChatPart* part : parts) {
         if (part->kind != ChatPartKind::Image) {
-            demand.patch_bytes += video_bytes;
-            ++videos;
+            demand.patch_bytes += largest_item_bytes;
+            demand.video_tokens += 1;
+            ++demand.videos;
             continue;
         }
         const auto [width, height] = probe_image_extent(*part, cache, policy, digests);
@@ -550,38 +559,48 @@ MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptio
     }
     // When that worst case would not fit the live capacity (a small --media-live-mib beside a small
     // per-item bound), scan the videos for their real grids instead of refusing the request.
-    if (videos != 0 && demand.patch_bytes > cache.live_capacity_bytes()) {
-        demand.patch_bytes -= videos * video_bytes;
+    if (demand.videos != 0 && demand.patch_bytes > cache.live_capacity_bytes()) {
+        demand.patch_bytes -= demand.videos * largest_item_bytes;
+        demand.video_tokens = 0;
         for (const ChatPart* part : parts) {
             if (part->kind == ChatPartKind::Image) { continue; }
-            demand.patch_bytes += item_vision_tokens(inspect_video_item(part->media.bytes, options,
-                                                                        policy)) *
-                                  kPreparedPatchBytesPerVisionToken;
+            const std::uint64_t tokens =
+                item_vision_tokens(inspect_video_item(part->media.bytes, options, policy));
+            demand.video_tokens += tokens;
+            demand.patch_bytes += tokens * kPreparedPatchBytesPerVisionToken;
         }
+        demand.videos_scanned = true;
     }
     return demand;
 }
 
 std::string mib_text(std::uint64_t bytes) { return std::to_string((bytes + (1U << 20) - 1) >> 20); }
 
-// Images within the context go in at full detail: nothing is shrunk or dropped to make a prompt
+// Media within the context goes in at full detail: nothing is shrunk or dropped to make a prompt
 // fit, because changing an earlier image changes the prompt from that image on and the next turn
-// re-prefills everything after it. A prompt whose images and text exceed the context is refused
+// re-prefills everything after it. A prompt whose media and text exceed the context is refused
 // like a text prompt that does, and the client compacts the conversation. `text_tokens` counts one
-// placeholder token per image, which the image's own tokens replace.
+// placeholder token for every image and video, which the item's own expansion replaces; the
+// expansion is never shorter than the item's Vision tokens, so this is a lower bound on the
+// prepared prompt and refuses only prompts that cannot fit.
 void check_media_fits_context(const MediaDemand& demand, std::size_t prompt_context,
                               std::size_t text_tokens) {
     if (prompt_context == std::numeric_limits<std::size_t>::max()) { return; }
-    const std::uint64_t text = text_tokens > demand.images ? text_tokens - demand.images : 0;
-    if (text + demand.image_tokens > prompt_context) {
-        throw ProcessorError(
-            ProcessorErrorKind::ContextLengthExceeded,
-            "prepared prompt exceeds Engine max_context " + std::to_string(prompt_context) +
-                ": its " + std::to_string(demand.images) + " image(s) take " +
-                std::to_string(demand.image_tokens) + " tokens beside " + std::to_string(text) +
-                " tokens of text. Images are never shrunk or dropped to fit; compact the "
-                "conversation or send fewer images");
+    const std::uint64_t placeholders = demand.placeholders();
+    const std::uint64_t text = text_tokens > placeholders ? text_tokens - placeholders : 0;
+    if (text + demand.image_tokens + demand.video_tokens <= prompt_context) { return; }
+    std::string media = std::to_string(demand.images) + " image(s) take " +
+                        std::to_string(demand.image_tokens) + " tokens";
+    if (demand.videos != 0) {
+        media += " and its " + std::to_string(demand.videos) + " video(s) " +
+                 (demand.videos_scanned ? "" : "at least ") + std::to_string(demand.video_tokens);
     }
+    throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
+                         "prepared prompt exceeds Engine max_context " +
+                             std::to_string(prompt_context) + ": its " + media + " beside " +
+                             std::to_string(text) +
+                             " tokens of text. Images and videos are never shrunk or dropped to "
+                             "fit; compact the conversation or send less media");
 }
 
 // All of a request's prepared payloads are held at once, so they must fit the live capacity
@@ -590,10 +609,10 @@ void check_media_fits_live(const MediaDemand& demand, const MediaPreprocessCache
     if (demand.patch_bytes <= cache.live_capacity_bytes()) { return; }
     throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                          "the request's media needs " + mib_text(demand.patch_bytes) +
-                             " MiB of prepared patches at once (12 KiB per image token), more "
+                             " MiB of prepared patches at once (12 KiB per Vision token), more "
                              "than the server's media live capacity of " +
                              mib_text(cache.live_capacity_bytes()) +
-                             " MiB (--media-live-mib): send fewer images, or raise "
+                             " MiB (--media-live-mib): send less media, or raise "
                              "--media-live-mib");
 }
 
