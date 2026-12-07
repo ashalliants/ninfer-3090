@@ -373,14 +373,17 @@ def _write_objects(artifact: Artifact, objects: dict[str, TensorObject],
 
 
 def _patch(artifact: Artifact, objects: dict[str, TensorObject], source: Callable[[str], Iterable[bytes]],
-           digests: dict[str, str], *, force: bool, progress) -> None:
+           digests: dict[str, str], *, force: bool, progress, before_write: Callable[[], None] | None = None) -> None:
     """Write *source*'s bytes over *objects*; checks that the framing and the neighbouring bytes did not change
-    and that every object reads back with its expected digest."""
+    and that every object reads back with its expected digest. *before_write* (the graft's backup) runs only once
+    the lock is held and no other process has the artifact open, so a refused write leaves nothing behind."""
     files = [artifact.file_path(i) for i in range(len(artifact.directory.files))]
     with _exclusive(files):
         holders = _open_elsewhere(files)
         if holders and not force:
             raise GraftError(f"processes {holders} have the artifact open; stop them first (or pass --force)")
+        if before_write is not None:
+            before_write()
         framing, around = _framing_digest(artifact), _neighbours(artifact, objects.values())
         _write_objects(artifact, objects, source)
         if _framing_digest(artifact) != framing or _neighbours(artifact, objects.values()) != around:
@@ -465,11 +468,13 @@ def graft(path: Path, model, *, mtp_gguf=None, base_model=None, base_mtp_gguf=No
             progress("the artifact's drafter is exactly the base source's conversion")
         if dry_run:
             return "dry run"
-        _save_backup(backup, artifact, objects, current, new,
-                     {"model": str(model), "mtp_gguf": str(mtp_gguf) if mtp_gguf else None,
-                      "base_model": str(base_model) if base_model else None})
-        progress(f"saved the current drafter to {backup}")
-        _patch(artifact, objects, new.chunks, new.digests, force=force, progress=progress)
+        def save_backup() -> None:
+            _save_backup(backup, artifact, objects, current, new,
+                         {"model": str(model), "mtp_gguf": str(mtp_gguf) if mtp_gguf else None,
+                          "base_model": str(base_model) if base_model else None})
+            progress(f"saved the current drafter to {backup}")
+
+        _patch(artifact, objects, new.chunks, new.digests, force=force, progress=progress, before_write=save_backup)
         return "grafted"
 
 

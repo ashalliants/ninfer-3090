@@ -162,6 +162,10 @@ class Artifact:
         self, offset: int, length: int, *, chunk_bytes: int | None = None
     ) -> Iterator[tuple[int, int, int]]:
         """``(file index, file offset, count)`` pieces of a logical payload range, in order."""
+        integer(offset, "range offset")
+        integer(length, "range length")
+        if chunk_bytes is not None:
+            integer(chunk_bytes, "read chunk bytes", positive=True)
         end = integer(offset + length, "range end")
         if end > self.payload_bytes:
             raise ArtifactError(

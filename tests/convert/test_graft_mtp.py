@@ -236,6 +236,9 @@ def test_a_second_writer_is_locked_out_and_a_late_opener_is_reported(tmp_path, s
         with pytest.raises(GraftError, match="locked by another graft or restore"):
             graft(artifact, text, mtp_gguf=new, backup=tmp_path / "b", progress=quiet)
     assert _payload(artifact) == original
+    # The refused write left no backup behind, so the same --backup works on retry.
+    assert not (tmp_path / "b" / graft_mtp.BACKUP_PAYLOAD).exists()
+    assert not (tmp_path / "b" / graft_mtp.BACKUP_MANIFEST).exists()
 
     # A process that opens the artifact after the first open-file scan is caught by the second one.
     scans = iter([[], [424242]])
