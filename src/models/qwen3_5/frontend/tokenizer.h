@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -140,6 +141,42 @@ enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4 };
 // text.size()); the encoder runs BPE inside each piece. NFC is NOT applied first. Public for tests.
 [[nodiscard]] std::vector<std::size_t> pre_tokenize_ends(Pipeline pipeline, std::string_view text);
 
+// Token ids of long ordinary-text runs (the text between two added tokens), by their exact bytes,
+// least recently used first out. A multi-turn chat re-sends every earlier message, and a request
+// with media tokenizes its prompt twice (the vision budget's count, then the final encode), so
+// nearly every run of a long agentic prompt was already encoded. The ids are a pure function of the
+// bytes for one tokenizer, so a hit is the encoder's output exactly. Thread-safe; bounded by
+// `capacity_bytes` of text plus ids.
+class OrdinaryRunCache {
+public:
+    // Runs shorter than this are encoded every time: cheap to encode, and many distinct ones.
+    static constexpr std::size_t kMinimumBytes = 256;
+
+    struct Stats {
+        std::uint64_t hits        = 0;
+        std::uint64_t misses      = 0;
+        std::uint64_t evictions   = 0;
+        std::size_t entries       = 0;
+        std::size_t bytes         = 0;
+        std::size_t capacity_bytes = 0;
+    };
+
+    explicit OrdinaryRunCache(std::size_t capacity_bytes);
+    ~OrdinaryRunCache();
+    OrdinaryRunCache(const OrdinaryRunCache&)            = delete;
+    OrdinaryRunCache& operator=(const OrdinaryRunCache&) = delete;
+
+    // The run's ids, or null (counted as a miss) when it is not cached.
+    [[nodiscard]] std::shared_ptr<const std::vector<int>> find(std::string_view text);
+    // A run larger than the whole capacity is not kept.
+    void insert(std::string_view text, std::span<const int> ids);
+    [[nodiscard]] Stats stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources);
@@ -170,8 +207,15 @@ public:
     [[nodiscard]] std::vector<int> added_token_ids() const;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
     [[nodiscard]] Pipeline pipeline() const noexcept { return pipeline_; }
+    // The ordinary-run cache every encode consults (shared by copies of this tokenizer).
+    [[nodiscard]] OrdinaryRunCache::Stats run_cache_stats() const { return run_cache_->stats(); }
+
+    // The run cache's default bound: about ten 1M-token prompts' worth of distinct text.
+    static constexpr std::size_t kDefaultRunCacheBytes = 64ULL << 20;
 
 private:
+    std::shared_ptr<OrdinaryRunCache> run_cache_ =
+        std::make_shared<OrdinaryRunCache>(kDefaultRunCacheBytes);
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;

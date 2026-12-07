@@ -797,6 +797,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.context_cache_bytes = cache_fit.bytes;
     program_options.context_nvme_bytes  = nvme_bytes;
     program_options.context_nvme_path   = nvme_path;
+    program_options.resident_resume     = next.resident_resume;
     report(ledger.summary());
     report(ledger.describe());
     if (!ledger.fits) { throw std::runtime_error(models::qwen4_exp::model_label(config) + " cannot start: " + ledger.summary()); }

@@ -29,6 +29,42 @@ in 61.4 s against 65.4-66.2 (1.62k tok/s); the Q5_K/Q6_K-expert build 24.7K in 1
 2.83-2.90k tok/s from 9.5K to 34.5K and 2.60k at 99K. Details in
 [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B fresh start fills the expert cache (2026-12-07)
+
+On a slow link (the V100's x4 eGPU), the startup fills every free expert frame in the background,
+including experts no saved state has seen. With no saved state, the first 16,780-token prompt took
+**12.6 s** to the first token at a 100% expert hit rate, against 1 min 58 s at 7.2% before (a
+Q5_K/Q6_K-expert requant whose frames hold every expert, router flags, 200 W). Warm starts are
+unchanged; the published Q8_0 build was not re-measured. Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an x16 link does not take this path).
+
+## Qwen3.5-family frontend: preparing a long chat turn (2026-12-07, CPU side)
+
+Each turn of a long agentic chat re-sends the whole conversation, and preparing it redid the same
+work every time. Ordinary-text runs of 256 bytes or more now keep their token ids (64 MiB, least
+recently used out), a long conversation's two proof renders of the chat template run beside the
+prompt's render, each image is hashed once per request, and a large n-gram copy index reuses the
+previous request's storage. Same output as before. `ninfer_qwen3_5_frontend_prepare_bench`, a
+synthetic 112K-token, 118-message coding-agent chat with 16 screenshots and Qwen4-35B-A3B's frontend
+resources, on the V100 host's Ryzen 7 8845HS: `Frontend::prepare` **38-45 ms against 87-137 ms**
+(tokenization 2-4 ms against 23-37), and building the n-gram index at 1,048,576 context 8 ms against
+19-33. On a 144K-token text-only chat through `ninfer-serve` (Tesla V100, 200 W) the follow-ups'
+TTFT moved by less than the log's 0.1 s resolution (1.3-1.5 s both ways, A B B A); the saving is
+larger with images, which that run did not include.
+
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B follow-up turns without a restore (2026-12-07)
+
+With one lane, a finished request's state stays on the GPU and the conversation's next turn continues
+from it, instead of restoring its checkpoint from the host RAM tier over the x4 link. On a
+144,278-token agentic chat, six follow-ups (560-840 new tokens each, 99.5-99.6% cached) reached the
+first token in **0.79-0.98 s**, against 1.3-1.5 s with the restore (552-565 ms of it), A B B A, identical
+replies, 200 W, no throttling; the router's Q5_K/Q6_K-expert build with its flags. Any other request
+in between, or two lanes, restores as before. The same change keeps a conversation's endpoint when the
+Host tier is full, releasing that conversation's own superseded checkpoints to make room: before it, 64
+of 151 turns of a router agent loop (110-170K tokens, 4 GiB tier) dropped their endpoint, and each next
+turn prefilled the previous reply again (9.18 s against 1.56 s). Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (2026-12-04)
 
 The model's first figures, served through `ninfer-serve` at 200 W, 2026-12-04, with no thermal

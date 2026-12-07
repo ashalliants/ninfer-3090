@@ -909,6 +909,13 @@ struct FlashNextOptions {
     // free space at startup.
     std::uint64_t context_nvme_bytes = 0;
     std::filesystem::path context_nvme_dir;
+    // Resident resume (on by default; --no-resident-resume turns it off): with one lane, a finished
+    // request's state stays on the GPU, and the conversation's next turn, which the context cache
+    // resumes from that request's endpoint checkpoint, continues from it without copying the
+    // checkpoint back from the Host tier (about 430 ms at 112K tokens over a PCIe x4 link). Anything
+    // else that binds the lane, or takes its KV pages, falls back to the restore. The same output,
+    // bit for bit; no memory (the pages go back to the pool as before).
+    bool resident_resume = true;
 };
 
 // Where a suspended model's retained device state waits in host memory.

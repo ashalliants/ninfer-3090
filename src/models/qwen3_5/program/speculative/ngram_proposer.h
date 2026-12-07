@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -47,13 +48,44 @@ public:
 
     explicit NgramProposer(std::size_t token_capacity = std::size_t{1} << 20,
                            std::size_t bucket_count   = std::size_t{1} << 19)
-        : tokens_(power_of_two(token_capacity) && token_capacity >= 64 ? token_capacity : 0, -1),
-          buckets_(power_of_two(bucket_count) ? bucket_count : 0),
-          token_mask_(token_capacity - 1U) {
-        if (tokens_.empty() || buckets_.empty()) {
+        : token_mask_(token_capacity - 1U) {
+        if (!power_of_two(token_capacity) || token_capacity < 64 || !power_of_two(bucket_count)) {
             throw std::invalid_argument("invalid ngram corpus capacity");
         }
+        take_storage(token_capacity, bucket_count);
     }
+
+    // A large index's storage goes back to a one-slot spare when the index is destroyed, and the
+    // next index of the same size reuses it: a request's index at a 1M-token context is 36 MiB,
+    // and allocating it fresh (every page faulted in and zeroed) took about 14 ms of each long
+    // request's preparation, against a few for clearing pages already resident.
+    ~NgramProposer() { give_back_storage(); }
+    NgramProposer(const NgramProposer&)            = default;
+    NgramProposer& operator=(const NgramProposer&) = default;
+    NgramProposer(NgramProposer&& other) noexcept
+        : tokens_(std::move(other.tokens_)), boundaries_(std::move(other.boundaries_)),
+          buckets_(std::move(other.buckets_)), token_mask_(other.token_mask_), end_(other.end_),
+          segment_start_(other.segment_start_) {
+        other.tokens_.clear();
+        other.buckets_.clear();
+    }
+    NgramProposer& operator=(NgramProposer&& other) noexcept {
+        if (this != &other) {
+            give_back_storage();
+            tokens_        = std::move(other.tokens_);
+            boundaries_    = std::move(other.boundaries_);
+            buckets_       = std::move(other.buckets_);
+            token_mask_    = other.token_mask_;
+            end_           = other.end_;
+            segment_start_ = other.segment_start_;
+            other.tokens_.clear();
+            other.buckets_.clear();
+        }
+        return *this;
+    }
+
+    // Indexes this large (in buckets) or larger recycle their storage; smaller ones are cheap.
+    static constexpr std::size_t kRecycledBuckets = std::size_t{1} << 16;
 
     void boundary() { append(-1); }
 
@@ -199,6 +231,47 @@ private:
     std::uint64_t token_mask_    = 0;
     std::uint64_t end_           = 0;
     std::uint64_t segment_start_ = 0;
+
+    struct Spare {
+        std::mutex mutex;
+        std::vector<Token> tokens;
+        std::vector<Bucket> buckets;
+    };
+    static Spare& spare() {
+        static Spare instance;
+        return instance;
+    }
+
+    void take_storage(std::size_t token_capacity, std::size_t bucket_count) {
+        if (bucket_count >= kRecycledBuckets) {
+            Spare& slot = spare();
+            const std::lock_guard lock(slot.mutex);
+            if (slot.tokens.size() == token_capacity && slot.buckets.size() == bucket_count) {
+                tokens_  = std::move(slot.tokens);
+                buckets_ = std::move(slot.buckets);
+                slot.tokens.clear();
+                slot.buckets.clear();
+            }
+        }
+        if (tokens_.empty()) {
+            tokens_.assign(token_capacity, -1);
+            buckets_.assign(bucket_count, Bucket{});
+            return;
+        }
+        std::fill(tokens_.begin(), tokens_.end(), Token{-1});
+        std::fill(buckets_.begin(), buckets_.end(), Bucket{});
+    }
+
+    void give_back_storage() noexcept {
+        if (buckets_.size() < kRecycledBuckets) { return; }
+        Spare& slot = spare();
+        const std::lock_guard lock(slot.mutex);
+        if (!slot.buckets.empty()) { return; } // one spare is kept; this one is freed
+        slot.tokens  = std::move(tokens_);
+        slot.buckets = std::move(buckets_);
+        tokens_.clear();
+        buckets_.clear();
+    }
 
     [[nodiscard]] static bool power_of_two(std::size_t value) {
         return value != 0 && (value & (value - 1)) == 0;

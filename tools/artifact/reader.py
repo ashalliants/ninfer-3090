@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import os
+import threading
 from pathlib import Path
 from typing import Iterator
 
@@ -30,6 +31,7 @@ class Artifact:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._fds: dict[int, int] = {}
+        self._open_lock = threading.Lock()  # worker threads open continuation files lazily
         self._validated: set[str] = set()
         try:
             fd = open_read(self.path)
@@ -96,6 +98,12 @@ class Artifact:
             raise ArtifactError("artifact is closed")
         if index in self._fds:
             return self._fds[index]
+        with self._open_lock:
+            if index in self._fds:
+                return self._fds[index]
+            return self._open_continuation(index)
+
+    def _open_continuation(self, index: int) -> int:
         file = self.directory.files[index]
         path = self.path.parent / file.path
         fd = open_read(path)

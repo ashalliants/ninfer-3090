@@ -632,6 +632,12 @@ public:
         commit_release(program, handles, cursor);
     }
 
+    // Whether erase(handle, rights) may release it: the catalog references it, it is not a pinned
+    // shared prefix, and no waiting request holds it beyond `rights`.
+    [[nodiscard]] bool erasable(Handle handle, ReclaimRights rights = {}) const {
+        return references(handle) && !pinned(handle) && may_revoke({&handle, 1}, rights);
+    }
+
     bool erase(Program& program, Handle handle, ReclaimRights rights = {}) {
         if (!references(handle) || pinned(handle)) { return false; }
         if (!may_revoke({&handle, 1}, rights)) { return false; }

@@ -126,6 +126,7 @@ inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
     note(next.gdn_async_commit || next.hc_int8 || next.hc_fused_read || next.no_hc_int8 || next.ggml_decode_mma,
          "--gdn-async-commit, --hc-int8, --hc-fused-read, --no-hc-int8, --ggml-decode-mma");
     note(next.context_nvme_bytes != 0 || !next.context_nvme_dir.empty(), "--context-nvme-mib, --context-nvme-dir");
+    note(!next.resident_resume, "--no-resident-resume");
     if (!ignored.empty()) {
         std::string list;
         for (const std::string& flag : ignored) { list += (list.empty() ? "" : ", ") + flag; }

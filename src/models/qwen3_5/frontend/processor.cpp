@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -513,10 +514,25 @@ std::uint64_t item_vision_tokens(const VisionItem& item) {
 // Width and height of an image, remembered by content digest so a repeated image is not probed
 // (decoded) again. Two requests that miss at the same moment may both probe: the result is the
 // same, and the probes run under the preparation gate, so the duplicate work stays bounded.
+// Each media part's SHA-256, computed once per request: the budget plan's extent probe and the
+// preparation cache key both need it, and hashing every screenshot of a long chat twice a turn
+// was measurable. Keyed by the part, whose bytes do not change while the request is prepared.
+class PartDigests {
+public:
+    const Sha256Digest& of(const ChatPart& part, const std::function<void()>& checkpoint) {
+        const auto found = digests_.find(&part);
+        if (found != digests_.end()) { return found->second; }
+        return digests_.emplace(&part, sha256(part.media.bytes, checkpoint)).first->second;
+    }
+
+private:
+    std::unordered_map<const ChatPart*, Sha256Digest> digests_;
+};
+
 std::pair<int, int> probe_image_extent(const ChatPart& part, MediaPreprocessCache& cache,
-                                       const media::decode::Policy& policy) {
-    const auto digest = sha256(part.media.bytes, policy.checkpoint ? policy.checkpoint
-                                                                   : std::function<void()>{});
+                                       const media::decode::Policy& policy, PartDigests& digests) {
+    const auto& digest = digests.of(part, policy.checkpoint ? policy.checkpoint
+                                                            : std::function<void()>{});
     if (const auto known = cache.image_extent(digest)) { return *known; }
     const media::decode::ImageInfo info = media::decode::inspect_image(part.media.bytes, policy);
     cache.remember_image_extent(digest, info.width, info.height);
@@ -525,7 +541,8 @@ std::pair<int, int> probe_image_extent(const ChatPart& part, MediaPreprocessCach
 
 MediaPlan plan_media_budget(std::span<ChatPart* const> parts, const ProcessorOptions& options,
                             const media::decode::Policy& policy, std::uint64_t budget_tokens,
-                            const Tokenizer& tokenizer, MediaPreprocessCache& cache) {
+                            const Tokenizer& tokenizer, MediaPreprocessCache& cache,
+                            PartDigests& digests) {
     MediaPlan plan;
     plan.image_max_pixels.assign(parts.size(), 0);
     plan.dropped.assign(parts.size(), false);
@@ -538,7 +555,7 @@ MediaPlan plan_media_budget(std::span<ChatPart* const> parts, const ProcessorOpt
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const ChatPart& part = *parts[i];
         if (part.kind != ChatPartKind::Image) { continue; }
-        const auto [width, height] = probe_image_extent(part, cache, policy);
+        const auto [width, height] = probe_image_extent(part, cache, policy, digests);
         current[i] = item_vision_tokens(image_item_for_extent(height, width, options));
         floor[i]   = std::min(current[i], item_vision_tokens(image_item_for_extent(
                                               height, width, degraded_options)));
@@ -1052,6 +1069,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
     // Probing decodes media, so it runs under the same bounded request gate as preparation.
     MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
     std::vector<std::uint64_t> caps(parts.size(), 0);
+    PartDigests digests;
     try {
         // Reject oversized images first: the plan may drop images, and a dropped image must not
         // slip past oversized_image=error.
@@ -1059,7 +1077,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
         const MediaPlan plan = plan_media_budget(
             parts, options_, policy,
             vision_budget_tokens(options_, std::numeric_limits<std::size_t>::max(), 0),
-            tokenizer_, *media_cache_);
+            tokenizer_, *media_cache_, digests);
         if (plan.changed()) {
             caps  = apply_media_plan(plan, parts);
             parts = media_parts(messages);
@@ -1077,7 +1095,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             VisionItem item =
                 part->kind == ChatPartKind::Image
                     ? [&] {
-                          const auto [width, height] = probe_image_extent(*part, *media_cache_, policy);
+                          const auto [width, height] = probe_image_extent(*part, *media_cache_, policy, digests);
                           return image_item_for_extent(height, width,
                                                        capped_image_options(options_, caps[i]));
                       }()
@@ -1147,6 +1165,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
     // Shrink or drop the oldest images when the request is over its vision budget.
     std::vector<std::uint64_t> image_caps(parts.size(), 0);
+    PartDigests digests;
     std::size_t degraded_items = 0;
     std::size_t omitted_items  = 0;
     {
@@ -1167,7 +1186,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             const MediaPlan plan = plan_media_budget(
                 parts, options_, plan_policy,
                 vision_budget_tokens(options_, maximum_prompt_tokens, preliminary_tokens),
-                tokenizer_, *media_cache_);
+                tokenizer_, *media_cache_, digests);
             if (plan.changed()) {
                 degraded_items = plan.degraded;
                 omitted_items  = plan.omitted;
@@ -1214,8 +1233,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         ChatPart* part = parts[part_index];
         try {
             check_preparation_control(control);
-            const auto digest =
-                sha256(part->media.bytes, [&control] { check_preparation_control(control); });
+            const Sha256Digest digest =
+                digests.of(*part, [&control] { check_preparation_control(control); });
             const ChatPartKind kind = part->kind;
             const ProcessorOptions item_options =
                 capped_image_options(options_, image_caps[part_index]);
