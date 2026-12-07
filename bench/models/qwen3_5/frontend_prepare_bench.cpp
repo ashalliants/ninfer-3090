@@ -187,6 +187,9 @@ int main(int argc, char** argv) {
             for (const auto& p : paths) images.push_back(read_file(p));
         }
         const auto files = listings(o.sources);
+        if (files.empty())
+            throw std::invalid_argument("--sources " + o.sources.string() +
+                                        " has no source files to use as tool results");
 
         // Grow the conversation until it reaches the token target (counted without images' cost).
         std::size_t rounds = 8;

@@ -5,8 +5,10 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <future>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 
@@ -270,8 +272,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     // user turn (whether the open turn survives into the next request). Each costs as much as the
     // prompt (about 15 ms for a 300 KiB agentic chat), and neither depends on the prompt's output,
     // so a long conversation renders them on two more threads while this one renders the prompt.
-    // They run without the cancellation checkpoint (it may not be callable off this thread); this
-    // thread checks it again once they are joined. Short chats (below
+    // They do not call the request's cancellation checkpoint (it may not be callable off this
+    // thread); this thread checks it, and stops the probes if it throws. Short chats (below
     // ChatRenderOptions::parallel_probe_bytes, where a render takes a few milliseconds) render
     // them in turn, as before.
     const bool new_turn = !continuation && options.add_generation_prompt;
@@ -283,9 +285,22 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     using Probe = std::optional<text::TemplateOutput>;
     std::future<Probe> history_probe;
     std::future<Probe> next_turn_probe;
+    // The request's own checkpoint may not be callable off this thread, so the probes poll this
+    // flag instead. It is raised when this frame unwinds (cancellation, deadline or any other
+    // throw), before the futures' destructors join the probes, so abandoned probes stop early
+    // rather than rendering the whole conversation. It is declared after the futures so it
+    // is destroyed first; on the normal path both probes were already consumed or are unused.
+    const auto abandon = std::make_shared<std::atomic<bool>>(false);
+    struct AbandonOnExit {
+        std::atomic<bool>& flag;
+        ~AbandonOnExit() { flag.store(true, std::memory_order_relaxed); }
+    } abandon_on_exit{*abandon};
     const auto launch_probe = [&](Json probe, std::span<const text::TemplateInputRegion> probe_regions) {
         auto probe_execution       = execution;
-        probe_execution.checkpoint = {};
+        probe_execution.checkpoint = [abandon] {
+            if (abandon->load(std::memory_order_relaxed))
+                throw std::runtime_error("chat template probe abandoned");
+        };
         probe_execution.regions    = probe_regions;
         return std::async(std::launch::async,
                           [this, probe = std::move(probe), probe_execution]() -> Probe {
