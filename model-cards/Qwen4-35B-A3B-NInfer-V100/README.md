@@ -162,7 +162,12 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
-- **Prefill**, long prompts: 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+- **Prefill**, real text (2026-12-07): 1.55k tok/s at 24.7K tokens and 1.62k at 99K (24.7K in 15.9 s, 99K in 61.4 s,
+  `NINFER_SM70_TENSOR_CORES=1` as the launcher sets); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+- **Follow-up turns** (2026-12-07): with one lane the next turn of a conversation continues from the state
+  left on the GPU instead of restoring it from RAM. On a 144K-token agentic chat each follow-up reached its
+  first token in 0.79-0.98 s, against 1.3-1.5 s with the restore (A B B A, identical replies, measured on a
+  Q5_K/Q6_K-expert requant of this model with the same flags).
 - **Vision**: a 320 x 240 image (80 tokens) encodes in 279 ms and a 1280 x 640 one (800 tokens) in
   285 ms, borrowing 197 and 258 MiB of the expert cache for that time. With `--vision` the decode
   geometric mean was 118.7 and 118.6 tok/s against 119.2 and 118.1 without it (A B B A).

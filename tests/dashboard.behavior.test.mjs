@@ -657,6 +657,30 @@ test("a model boundary drops the held prefill figure, so the new model never rep
   await tickOnce();
 });
 
+test("prefill reads tokens over prefill seconds across the last 10 s, not one unit's speed", async () => {
+  await settle();
+  const tickOnce = async () => { clock.now += 1000; await ctx.tick(); await settle(); };
+  const saved = { ...handlers };
+  const m = (tokens, seconds, prefilling) => `ninfer_decode_tokens_total 1\nninfer_prefill_tokens_total ${tokens}\nninfer_prefill_seconds_total ${seconds}\nninfer_requests_prefilling ${prefilling}\nninfer_spec_decode_draft_window 0\n`;
+  const at = (text) => { handlers["GET /metrics"] = () => reply(200, text); };
+  at(m(0, 0, 0)); await tickOnce();
+  at(m(0, 0, 1)); await tickOnce();
+  // Units of 300 tok/s and 2,800 tok/s alternate, one a second.
+  let tok = 0, sec = 0;
+  const units = [[300, 1], [2800, 1], [300, 1], [2800, 1], [300, 1], [2800, 1], [300, 1], [2800, 1], [300, 1], [2800, 1], [300, 1], [2800, 1]];
+  for (const [t, s] of units) { tok += t; sec += s; at(m(tok, sec, 1)); await tickOnce(); }
+  const v = run("samples.at(-1).prefill");
+  assert.ok(v > 1400 && v < 1700, `windowed prefill ${v}, expected about 1,550`);
+  at(m(tok, sec + 0.5, 1)); await tickOnce();   // between units: held
+  assert.equal(run("samples.at(-1).prefill"), v);
+  at(m(tok, sec + 0.5, 0)); await tickOnce();   // idle: 0, and the next run starts over
+  assert.equal(run("samples.at(-1).prefill"), 0);
+  at(m(tok + 2000, sec + 1.5, 1)); await tickOnce();
+  assert.equal(run("samples.at(-1).prefill"), 2000, "a new run does not average in the last one");
+  Object.assign(handlers, saved);
+  await tickOnce();
+});
+
 test("after a pin, the comparison uses only the readings taken since the pin", async () => {
   await settle();
   const now = clock.now;

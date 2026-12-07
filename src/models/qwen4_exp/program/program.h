@@ -527,6 +527,12 @@ struct ProgramOptions {
     // load), so the Program does not reopen it; null: the Program opens context_nvme_path itself.
     std::shared_ptr<TierFile> context_nvme_file;
     std::uint64_t context_bounce_bytes = 128ULL << 20;
+    // Resident resume (FlashNextOptions::resident_resume, program/resident_lane.h): a finished
+    // request whose endpoint was captured leaves its lane's device state parked, and the next binding
+    // of that lane to that endpoint (the conversation's next turn) skips the Host-to-Device restore,
+    // since the copy would write the bytes already there. Only with one lane; any other binding, or one
+    // that takes the parked pages, forgets it. The same state, bit for bit. No memory.
+    bool resident_resume = true;
     // Each MoE block's shared expert on a side stream beside the routed experts (high priority in
     // eager calls; graph replays ignore it) (execution::ForwardOptions::shared_expert_stream).
     // Designed to give the same outputs, bit for bit; not yet checked on a GPU.
@@ -799,6 +805,14 @@ public:
     // has run as one graph waiting for their n-gram rows (a test's proof that the option's route ran).
     [[nodiscard]] static std::uint64_t process_ngram_flag_rounds() noexcept;
     [[nodiscard]] static std::uint64_t process_ngram_flag_verifications() noexcept;
+    // Resident resume: bindings every Program in this process resumed in place, without a restore
+    // (a test's proof that the route ran).
+    [[nodiscard]] static std::uint64_t process_resident_resumes() noexcept;
+    // The context cache: endpoints every Program in this process skipped for lack of Host room, and
+    // endpoints that fitted only once their conversation's superseded points were erased
+    // (endpoint_room_victims; a test's proof that the Host tier was full and the endpoint kept).
+    [[nodiscard]] static std::uint64_t process_endpoints_skipped() noexcept;
+    [[nodiscard]] static std::uint64_t process_endpoint_room_releases() noexcept;
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);
@@ -847,6 +861,15 @@ public:
         std::size_t host_bytes = 0;
     };
     [[nodiscard]] std::optional<EndpointNeed> endpoint_need(SequenceHandle sequence) const;
+    // When the endpoint does not fit, the Engine first offers the request's continuation owner's
+    // points it may erase: this returns those the endpoint supersedes (prefixes of the prompt below
+    // its end, unpinned, unless the template rewrites the turn on closure), to erase so `shortage`
+    // more Host bytes come free, or none when they cannot free enough (program/endpoint_room.h).
+    // Without it the owner's own prompt checkpoint, captured minutes before and covering 3 tokens
+    // less, kept the endpoint out of a full tier, and the next turn prefilled the output again.
+    [[nodiscard]] std::vector<CheckpointHandle> endpoint_room_victims(SequenceHandle sequence,
+                                                                      std::span<const CheckpointHandle> points,
+                                                                      std::size_t shortage);
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     [[nodiscard]] bool reclaim_capture_reservation(runtime::ContextResourceUsage shortage);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;

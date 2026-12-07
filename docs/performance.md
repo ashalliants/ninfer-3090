@@ -27,6 +27,18 @@ identical answers): code 234.8-235.0 -> 238.4-238.5 tok/s, maths 215.9-216.0 -> 
 run-to-run spread (code 168.0-169.2 -> 169.3-169.4). Details in
 [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (sm_70 only; the 3090 has int8 MMA).
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B prefill reads its n-gram rows through the whole call (2026-12-07)
+
+The next prefill call's n-gram rows (thousands of random 4 KiB reads from the volume) are now read on a
+worker thread from the start of each call, instead of after the call had queued its forward, which left
+the device idle ~110 ms at the end of most calls. Real text through `ninfer-serve`, router flags,
+`NINFER_SM70_TENSOR_CORES=1`, chunk 1024, 200 W, A B B A, the same greedy replies: the Q8_0 build
+prefills 24.7K tokens in 15.93-15.97 s against 17.75-18.07, 79K in 47.8-47.9 s against 52.7-53.6 and 99K
+in 61.4 s against 65.4-66.2 (1.62k tok/s); the Q5_K/Q6_K-expert build 24.7K in 10.04 s against 11.25 and
+8.2K in 3.55 s against 4.24. That build with `--prefill-chunk 4096 --ngram-ram-mib auto` prefills
+2.83-2.90k tok/s from 9.5K to 34.5K and 2.60k at 99K. Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B fresh start fills the expert cache (2026-12-07)
 
 On a slow link (the V100's x4 eGPU), the startup fills every free expert frame in the background,
@@ -49,6 +61,19 @@ resources, on the V100 host's Ryzen 7 8845HS: `Frontend::prepare` **38-45 ms aga
 19-33. On a 144K-token text-only chat through `ninfer-serve` (Tesla V100, 200 W) the follow-ups'
 TTFT moved by less than the log's 0.1 s resolution (1.3-1.5 s both ways, A B B A); the saving is
 larger with images, which that run did not include.
+
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B follow-up turns without a restore (2026-12-07)
+
+With one lane, a finished request's state stays on the GPU and the conversation's next turn continues
+from it, instead of restoring its checkpoint from the host RAM tier over the x4 link. On a
+144,278-token agentic chat, six follow-ups (560-840 new tokens each, 99.5-99.6% cached) reached the
+first token in **0.79-0.98 s**, against 1.3-1.5 s with the restore (552-565 ms of it), A B B A, identical
+replies, 200 W, no throttling; the router's Q5_K/Q6_K-expert build with its flags. Any other request
+in between, or two lanes, restores as before. The same change keeps a conversation's endpoint when the
+Host tier is full, releasing that conversation's own superseded checkpoints to make room: before it, 64
+of 151 turns of a router agent loop (110-170K tokens, 4 GiB tier) dropped their endpoint, and each next
+turn prefilled the previous reply again (9.18 s against 1.56 s). Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
 
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (2026-12-04)
 

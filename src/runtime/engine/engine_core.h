@@ -1896,6 +1896,23 @@ private:
                 need = program.endpoint_need(*request->sequence);
                 if (!need || need->host_bytes == 0 || need->host_bytes <= free()) { return; }
             }
+            // Then the dialogue's own points the endpoint supersedes (a Program that names them):
+            // its next turn resumes from the endpoint, and those points (this prompt's checkpoint
+            // a few tokens short of it, older turns' anchors) only serve a retry or an edit. Without
+            // this a full tier kept the prompt's checkpoint and refused the endpoint every turn.
+            if constexpr (requires(std::span<const typename decltype(resources_.points(0))::value_type> points) {
+                              program.endpoint_room_victims(*request->sequence, points, std::size_t{});
+                          }) {
+                constexpr ReclaimRights rights{.purpose = ReclaimPurpose::OptionalWrite};
+                auto points = resources_.points(request->continuation_owner);
+                std::erase_if(points, [&](const auto handle) { return !resources_.erasable(handle, rights); });
+                const auto victims =
+                    program.endpoint_room_victims(*request->sequence, points, need->host_bytes - free());
+                bool released = false;
+                for (const auto handle : victims) { released = resources_.erase(program, handle, rights) || released; }
+                if (released) { scheduler_.capacity_released(); }
+                if (need->host_bytes <= free()) { return; }
+            }
             const auto admission = resources_.capture_admission(program, request->continuation_owner,
                                                                 *request->base_plan, need->frontier);
             auto decision = resources_.begin_reclaim(program, admission);

@@ -272,7 +272,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
            "[--moe-fused-route] [--cpu-verify-misses] [--prefill-cpu-share F [--prefill-cpu-all-columns N] [--prefill-cpu-max-columns N]] [--cpu-verify-workers N] [--gdn-async-commit] [--hc-int8 [--hc-fused-read] | --no-hc-int8] "
            "[--ngram-flag-wait] [--partial-ram-residency] [--ggml-decode-mma] "
-           "[--ram-headroom-mib N] [--allow-unlocked-host-memory] [--expert-cache-mib N] [--engram-dir DIR] [--context-nvme-mib N [--context-nvme-dir DIR]] "
+           "[--ram-headroom-mib N] [--allow-unlocked-host-memory] [--expert-cache-mib N] [--engram-dir DIR] [--context-nvme-mib N [--context-nvme-dir DIR]] [--no-resident-resume] "
            "[--chat-template FILE] "
            "[--lm-head-draft] [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16] [--numeric-tripwire [--numeric-tripwire-limit F|inf]] "
@@ -396,7 +396,10 @@ std::string serve_usage_text(const char* argv0) {
            "checkpoints in pinned RAM (--host-context-mib, default 4096, 0 turns reuse off) or, with "
            "--context-nvme-mib N, in a scratch file of up to N MiB on local disk (removed at exit; "
            "--context-nvme-dir DIR, default beside the model) with --host-context-mib as its RAM "
-           "cache (0: disk only); --context-store DIR keeps it across restarts; "
+           "cache (0: disk only); --context-store DIR keeps it across restarts; with one lane a "
+           "finished request's state stays on the GPU and the conversation's next turn resumes from it "
+           "without copying its checkpoint back (--no-resident-resume always restores from the cache; "
+           "the same output); "
            "DeepSeek-V4.1-Flash reads its Engram tables from --engram-dir DIR (or NINFER_DSV4_ENGRAM_DIR), the folder "
            "python3 -m tools.convert.dsv4_engram_volume writes; without one layers 1 and 14 run without their injection "
            "and the answers are of reduced quality; "
@@ -1313,6 +1316,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         } else if (arg == "--context-nvme-mib") {
             options.flash_next.context_nvme_bytes =
                 parse_mib_bytes(require_value("--context-nvme-mib"), "context-nvme-mib");
+        } else if (arg == "--no-resident-resume") {
+            options.flash_next.resident_resume = false;
         } else if (arg == "--context-nvme-dir") {
             options.flash_next.context_nvme_dir = require_value("--context-nvme-dir");
             if (options.flash_next.context_nvme_dir.empty()) {

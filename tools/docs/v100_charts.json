@@ -136,7 +136,7 @@
       "title": "Qwen4-35B-A3B on one Tesla V100 32 GB",
       "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, 200 W, no thermal throttling, set against every other single 32 GB V100 figure we found for this model. Those are third-party reported (hatched): other boxes, quants and prompts, not re-run by us. Grey bars are our own earlier builds or another model on our engine.",
       "desc": "Qwen4-35B-A3B on one Tesla V100: decode against the other engines' reported single-card figures; decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.",
-      "date": "2026-12-04 to 2026-12-06",
+      "date": "2026-12-04 to 2026-12-07",
       "footnote": "other engines' figures are third-party reported (hatched), not measured on this box; sources in docs/tesla-v100.md",
       "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), prefill #727/#728, batch labelling #727-#729 (2026-12-06)",
       "panels": [
@@ -163,6 +163,9 @@
            {"label": "UD-Q4_K_XL, before #728", "detail": "WMMA expert kernels, 512-token GEMM slices (3.87-3.92 s)", "value": 2330, "kind": "prev"},
            {"label": "Q8_0, 285K-token prompt", "detail": "tensor-core expert kernels (1,269-1,342)", "value": 1342, "kind": "ours"},
            {"label": "Q8_0, 285K, before them", "detail": "dp4a expert kernels (1,151-1,183)", "value": 1183, "kind": "prev"},
+           {"label": "Q8_0, 99K-token real-text prompt", "detail": "n-gram rows read through the whole call (61.4 s)", "value": 1617, "kind": "ours"},
+           {"label": "Q8_0, 99K, before it", "detail": "rows read after the call's launches (65.4-66.2 s)", "value": 1518, "kind": "prev"},
+           {"label": "Q8_0, 24.7K-token real-text prompt", "detail": "15.9 s, against 17.8-18.1 before", "value": 1550, "kind": "ours"},
            {"label": "Q8_0, 9.1K-token prompt", "detail": "tensor-core expert kernels (933-965)", "value": 965, "kind": "ours"},
            {"label": "Q8_0, 9.1K, before them", "detail": "dp4a expert kernels (883-903)", "value": 903, "kind": "prev"}
          ]},
