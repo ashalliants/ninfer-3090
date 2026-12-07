@@ -454,3 +454,9 @@ add_test(NAME ninfer_qwen3_5_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "PYTHONUTF8=1" "NINFER_TOOL_PROBE=$<TARGET_FILE:ninfer_qwen3_5_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
+
+# Which images a request over its Vision budget shrinks, prefix-stable across turns that append
+# one (header only, links no kernel).
+ninfer_add_test(ninfer_qwen3_5_media_budget_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_media_budget_plan.cpp"
+  LIBRARIES ninfer_core)

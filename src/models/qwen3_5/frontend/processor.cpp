@@ -2,6 +2,7 @@
 
 #include "media/decode/decode.h"
 #include "models/qwen3_5/frontend/digest.h"
+#include "models/qwen3_5/frontend/media_budget_plan.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 
 #include <algorithm>
@@ -22,6 +23,8 @@
 #include <string_view>
 #include <utility>
 #include <unordered_map>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -477,9 +480,9 @@ VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const Process
 
 // Request-level vision budget. A long agent session re-sends every earlier screenshot, so the sum
 // outgrows the budget even when each image is fine. Rather than reject, shrink the oldest images
-// to a small ceiling, oldest first, and only as many as needed; if that is not enough, replace the
-// oldest with a text note. Decisions depend only on the images' order and sizes, so a request that
-// appends one image keeps the earlier decisions and the prompt prefix stays reusable.
+// to a small ceiling (plan_vision_shrinks, media_budget_plan.h); if that is not enough, replace the
+// oldest with a text note. The shrinks replay the items in order, so a request that appends one
+// image keeps the earlier decisions and the prompt prefix stays reusable.
 struct MediaPlan {
     // Parallel to the media parts: pixel ceiling for an image, or 0 to use the processor's.
     std::vector<std::uint64_t> image_max_pixels;
@@ -493,9 +496,6 @@ struct MediaPlan {
 constexpr std::string_view kOmittedImageNote = "[image omitted: too many images for the context]";
 // Slack on the measured note length: the note's first and last token can merge with neighbours.
 constexpr std::uint64_t kOmittedNoteSlackTokens = 2;
-// A shrink event stops here rather than at the budget, so the next few turns have room to grow.
-constexpr std::uint64_t kLowWaterNumerator   = 3;
-constexpr std::uint64_t kLowWaterDenominator = 5;
 
 ProcessorOptions capped_image_options(const ProcessorOptions& options, std::uint64_t max_pixels) {
     ProcessorOptions out = options;
@@ -571,42 +571,27 @@ MediaPlan plan_media_budget(std::span<ChatPart* const> parts, const ProcessorOpt
         total += current[i];
     }
 
-    const std::uint64_t low_water = budget_tokens / kLowWaterDenominator * kLowWaterNumerator;
-    const auto shrink             = [&](std::size_t i) {
-        if (floor[i] >= current[i]) { return; }
-        total -= current[i] - floor[i];
-        current[i]               = floor[i];
-        plan.image_max_pixels[i] = options.degraded_image_max_pixels;
-        ++plan.degraded;
-    };
-    std::size_t newest_image = parts.size();
-    for (std::size_t i = parts.size(); i-- > 0;) {
-        if (parts[i]->kind == ChatPartKind::Image) {
-            newest_image = i;
-            break;
-        }
-    }
-    // Keep the newest image sharp unless nothing else is left to shrink.
-    for (std::size_t i = 0; i < parts.size() && total > low_water; ++i) {
-        if (i != newest_image) { shrink(i); }
-    }
-    if (total > budget_tokens && newest_image < parts.size()) { shrink(newest_image); }
     // A note costs tokens too, measured with the real tokenizer; an image already that small is
     // not worth replacing. If the text and the notes alone exceed the context, the final context
     // check reports context_length_exceeded, which is the right answer for that request.
     const std::uint64_t note_tokens =
-        total > budget_tokens ? tokenizer.encode(kOmittedImageNote).size() + kOmittedNoteSlackTokens
-                              : 0;
-    for (std::size_t i = 0; i < parts.size() && total > budget_tokens; ++i) {
-        if (parts[i]->kind != ChatPartKind::Image || current[i] <= note_tokens) { continue; }
-        total -= current[i] - note_tokens;
-        current[i]      = note_tokens;
-        plan.dropped[i] = true;
-        if (plan.image_max_pixels[i] != 0) {
-            plan.image_max_pixels[i] = 0;
-            --plan.degraded;
+        tokenizer.encode(kOmittedImageNote).size() + kOmittedNoteSlackTokens;
+    // Images may become notes; videos may not (std::vector<bool> has no span, hence the array).
+    const auto droppable = std::make_unique<bool[]>(parts.size());
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        droppable[i] = parts[i]->kind == ChatPartKind::Image;
+    }
+    const VisionShrinkPlan shrinks =
+        plan_vision_shrinks(current, floor, budget_tokens,
+                            std::span<const bool>(droppable.get(), parts.size()), note_tokens);
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (shrinks.dropped[i]) {
+            plan.dropped[i] = true;
+            ++plan.omitted;
+        } else if (shrinks.shrunk[i]) {
+            plan.image_max_pixels[i] = options.degraded_image_max_pixels;
+            ++plan.degraded;
         }
-        ++plan.omitted;
     }
     return plan;
 }
