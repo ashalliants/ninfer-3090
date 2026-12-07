@@ -187,9 +187,9 @@ ninfer-serve qwen4-35b-a3b-ud-q4_k_xl-mtp.ninfer \
 ```
 
 `scripts/download-model.sh qwen4-35b-a3b-q4-k-xl` in the fork fetches both files at a pinned revision and
-checks each one's size and SHA-256. `--moe-gate-up-registers` is refused by v0.24.0 for this model; the build after
-v0.24.0 accepts it (bit for bit the same output) but it measured neutral on this file (0 to +1%), so it is
-left out here. From the build after v0.24.0 the server prints `int8 hyper-connection mixers off:
+checks each one's size and SHA-256. `--moe-gate-up-registers` is refused by v0.24.0 for this model; from the build
+after v0.24.0 it is on by default (bit for bit the same output; neutral on this file, 0 to +1%), so there
+is nothing to add. From the build after v0.24.0 the server prints `int8 hyper-connection mixers off:
 ...` at startup with this file on a 24 GB card: it makes int8 copies of the mixers by default only when the
 expert cache still holds 95% of the experts beside them, and here it holds about 73% (the copies would cost
 expert frames and gained nothing in an A/B). That line is expected; nothing to change.

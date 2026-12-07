@@ -512,8 +512,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.hot_embedding_rows   = next.hot_embedding_rows;
     program_options.hot_embedding_format = plan.token_embedding_format();
     program_options.gdn_head_map         = next.gdn_head_map;
-    program_options.moe_precast_input    = next.moe_precast_input;
-    program_options.moe_gate_up_registers = next.moe_gate_up_registers;
+    // The register gate/up kernel (and the precast input it reads) is on by default for the routed models: Qwen4-35B-A3B's
+    // [E, 2048, 512] experts and Flash-Next's [E, 2560, 640]. The same output bit for bit; faster on the RTX 3090
+    // (Qwen4 UD-IQ4_XS +1.3-3.3%, UD-Q4_K_XL neutral; Flash-Next +2.49%), neutral on the Tesla V100 for Flash-Next
+    // (Qwen4 there not measured).
+    const bool registers_default =
+        config.moe.has_value() &&
+        ((config.hidden_size == 2048 && config.moe->intermediate == 512) ||
+         (config.hidden_size == 2560 && config.moe->intermediate == 640));
+    program_options.moe_precast_input     = next.moe_precast_input || registers_default;
+    program_options.moe_gate_up_registers = next.moe_gate_up_registers || registers_default;
     program_options.moe_fused_route       = next.moe_fused_route;
     program_options.cpu_verify_misses     = next.cpu_verify_misses;
     program_options.cpu_verify_workers    = next.cpu_verify_workers;

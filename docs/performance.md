@@ -733,7 +733,7 @@ per cell, the two passes averaged), with the throttle reasons sampled every 5 s 
 cap and idle only, never thermal.
 
 - **UD-IQ4_XS** (2026-12-07, commit `11546b67` of this fork, the int8 hyper-connection mixers on by
-  default, plus `--moe-gate-up-registers`). In the same sitting, A B B A against the build before that
+  default, plus `--moe-gate-up-registers`, now on by default). In the same sitting, A B B A against the build before that
   night's two kernel changes (`36c27071`), the build is +2.0-3.3% with DFlash2 + MTP and +3.0-3.8% without
   drafts, greedy output identical; the figures published the day before (`7cba05c`, 241.5 / 231.0 / 159.9)
   were lower again, and that build was not re-run beside this one. The model was converted from

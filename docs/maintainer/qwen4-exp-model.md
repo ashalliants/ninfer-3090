@@ -126,8 +126,8 @@ has the files, hashes and measurements.
   local files and wrote a 25.3 GB artifact and an 11.7 GB n-gram volume (the model is bound to its own volume).
 - **Serving on WSL.** `RLIMIT_MEMLOCK` is 64 MB there and the server refuses to start; raise it for the server's
   process only (`sudo prlimit --memlock=unlimited:unlimited --pid <shell>`). `--moe-gate-up-registers` was
-  refused by this model until 2026-12-07; it now serves the [256, 2048, 512] experts (see "Round cost on the
-  RTX 3090" under the DFlash2 drafter).
+  refused by this model until 2026-12-07; it now serves the [256, 2048, 512] experts and is on by default,
+  with `--moe-precast-input` (see "Round cost on the RTX 3090" under the DFlash2 drafter).
 - **Measured on the RTX 3090** (315 W, 32,768 context, 600 greedy tokens, median of three; throttle reasons
   sampled only at the end of each run, so not yet validated as thermal-clean): MTP with 2 drafts
   210.8 tok/s over code, story, thinking, Chinese and French, against 202.0 for 3 and 193.6 for 4 (5 and 7 not re-measured). The drafter scores the tokenizer-derived 90,068-token list by default (`--mtp-draft-vocab auto`; 144 MiB of VRAM); with the full head it was 200.3, 187.7, 174.3, 162.6 and 143.8 for 2, 3, 4, 5 and 7 drafts. One flag at a time on top of that: `--mtp-staged-drafts` 200.1, `--cpu-verify-misses` 196.3, `--moe-fused-route` 199.6, `--ngram-prefetch` 197.9 (each against the 200.3 full-head baseline, so none helps); `--hot-embedding-rows` is refused (needs an IQ4_XS or Q6_K embedding).
@@ -403,7 +403,8 @@ Kept (each bit for bit the same output; greedy answers identical on all six prom
   warp (`hyper_connection_mix_int8.cu`): 14.1 -> 12.0 µs at 3 columns (ncu, base clocks, cold caches);
   +0.5-1.5% with DFlash2 + MTP and +0.4-1.8% with MTP2 over the six prompts (A B B A against the build
   before it).
-- **The register gate/up kernel** (`--moe-gate-up-registers`, Basalt's, until now Flash-Next only) for
+- **The register gate/up kernel** (`--moe-gate-up-registers`, Basalt's, until now Flash-Next only; now on
+  by default for both models on every card, with `--moe-precast-input`) for
   these 2048-wide expert rows: +1.3-3.3% with DFlash2 + MTP and +1.3-2.6% with MTP2 on UD-IQ4_XS, neutral
   (0 to +1%) on UD-Q4_K_XL, whose K-quant decode and host-RAM experts dominate (A B B A, the same build with
   and without the flag).
