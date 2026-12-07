@@ -1088,6 +1088,33 @@ thermal throttling), on the same binary with `NINFER_SM70_MOE_EXPERT_HMMA=0` for
 
 840K was not re-measured.
 
+**N-gram rows read through the whole call** (2026-12-07). Each prefill call reads the next call's n-gram
+rows from the volume: a 1,024-token call needs ~7,600 random 4 KiB blocks, 160-250 ms on this host's
+drive. The read used to start only after the call had queued its forward, and the launch queue holds the
+host in step with the device, so it outlasted the queued work and left the device idle ~110 ms at the end
+of most calls (nsys: 3.1 s of a 28 s two-prompt prefill). It now runs on a worker thread from the start of
+the call. Real-text prompts (this repository's docs) through `ninfer-serve` with the router's flags, with
+`NINFER_SM70_TENSOR_CORES=1` as the launcher sets, chunk 1024, 200 W, no thermal throttling, A B B A,
+the same greedy replies:
+
+| Prompt | Q8_0 build, before | **after** | Q5_K/Q6_K-expert build, before | **after** |
+|---|---:|---:|---:|---:|
+| 9.5K tokens | 8.79-9.01 s | **8.80 s** | 4.38 s | **3.92 s** |
+| 24.7K | 17.75-18.07 s | **15.93-15.97 s** (1.55k tok/s) | 11.25-11.28 s | **10.04-10.05 s** |
+| 34.5K | 22.67-22.84 s | **21.67-21.69 s** | 14.39 s | **14.09-14.10 s** |
+| 79K | 52.68-53.55 s | **47.82-47.87 s** | 36.10-36.22 s | **34.14-34.23 s** |
+| 99K | 65.35-66.19 s | **61.36-61.44 s** (1.62k tok/s) | 44.27-44.33 s | **43.64-43.70 s** |
+
+The Q5_K/Q6_K-expert build (`tools/convert/requant_experts.py`, every routed expert resident; the router
+serves it) is faster again with `--prefill-chunk 4096 --ngram-ram-mib auto`, which holds 84% of the
+n-gram table in RAM beside it: 9.5K in **3.35 s** (2.83k tok/s), 24.7K in **8.52 s** (2.90k tok/s), 34.5K in
+**12.07 s** (2.86k tok/s), 79K in 29.7 s, 99K in 38.2 s (2.60k tok/s). The Q8_0 build gains nothing from
+either: chunk 4096 leaves room for fewer expert frames (7,652 against 7,883), so more experts stream,
+and `auto` holds only 36% of the table beside its 32 GiB expert pin. Its launcher keeps chunk 1024.
+
+Without `NINFER_SM70_TENSOR_CORES=1` (a bare `ninfer-serve`, which does not set it) the same prompts
+prefill at 1.29-1.40k tok/s on the Q5_K/Q6_K build, against 2.19-2.40k with it.
+
 **DFlash2** (`--spec dflash2 --draft-model DIR --draft-tokens 7`, RadixArk's drafter, which
 `download-model.sh qwen4-35b-a3b` fetches; the launcher's default when it is there). It drafts beside MTP, so
 every flag above stays. A B B A against MTP2, 2026-12-05, 200 W, no thermal throttling, same conditions:

@@ -295,9 +295,31 @@ at temperature 0.6, with `--spec mtp --draft-tokens 3 --mtp-joint-acceptance --m
 the speed is the same, as measured with `--cpu-verify-misses`. Prefill ran at 1,140 tok/s at 251K
 tokens and 842 tok/s at 840K, and a needle is found at both lengths. With the tensor-core expert kernels
 (below) it runs at 1,269-1,342 tok/s at 285K, against 1,151-1,183 with them off (A B B A, 2026-12-05);
-840K was not re-measured.
+840K was not re-measured. Since 2026-12-07 the next prefill call's n-gram rows are read on a worker thread
+(`start_rows_prefetch`, two pinned slots) from the start of each call rather than after its launches:
+real-text prompts of 24.7K and 99K tokens prefill in 15.9 s and 61.4 s against 17.8-18.1 and 65.4-66.2
+(1.55k and 1.62k tok/s, `NINFER_SM70_TENSOR_CORES=1`, chunk 1024; tables in
+[tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b)). The PLE layer is layer 1, so a prompt's first call
+(nothing prefetched) still waits for its rows after layer 0: ~0.7 s at a 4,096-token call on the V100
+host's drive, less with `--ngram-ram-mib`.
 
 Measured, no gain:
+- reading a batched prefill call's own n-gram rows on the worker thread while its front runs
+  (`advance_prefill_batch`, prototype `db545b517` on branch `ar/qwen4-batch-rows-prefetch`: one read
+  for every member, started before `run_front`). The next-call prefetch above does not apply to batches,
+  because their members are almost always on their last call. nsys on the V100 (2026-12-07, UD-Q4_K_XL,
+  the router's batch flags, bursts of 8 x 250, 8 x 1,000 and 4 x 500 tokens, experts warm) shows how long
+  the device waits for the rows before their upload: 0.01 ms a call (at most 0.02) with
+  `--ngram-ram-mib auto`, at chunk 4096 and 1024, because the front's 3-28 ms of device work outlasts a
+  read from RAM. With the table on the drive it waits 245 ms a call (48-409), and the prototype cut that
+  to 137 ms in one run (not repeated, output not compared). It was not merged because no router entry
+  batches with its table on the drive: the batch entry (UD-Q4_K_XL) holds the whole table in RAM. That
+  holds only while the table fits beside the weights. On the Q8_0 build, whose experts take most of the
+  RAM ledger, `auto` holds only about 36% of the table, and the Q5_K/Q6_K build about 84%, so most or some
+  rows come from the drive. Revisit before batching either of those (or any build whose table does not
+  fit in RAM): re-measure the wait as below, then A/B the prototype with identical batches. To
+  find the wait in nsys, look for `upload_pinned_kernel`: the rows go up through a kernel that reads
+  mapped pinned memory, not through a memcpy;
 - 4 drafts instead of 3, which measured the same. 2 drafts edge 3 by 0.25% on the geometric mean
   in an A B B A run: faster on prose and code, slower on thinking. The router serves 2;
 - streaming (evict-first) expert loads;

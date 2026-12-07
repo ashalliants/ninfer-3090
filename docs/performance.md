@@ -17,6 +17,18 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B prefill reads its n-gram rows through the whole call (2026-12-07)
+
+The next prefill call's n-gram rows (thousands of random 4 KiB reads from the volume) are now read on a
+worker thread from the start of each call, instead of after the call had queued its forward, which left
+the device idle ~110 ms at the end of most calls. Real text through `ninfer-serve`, router flags,
+`NINFER_SM70_TENSOR_CORES=1`, chunk 1024, 200 W, A B B A, the same greedy replies: the Q8_0 build
+prefills 24.7K tokens in 15.93-15.97 s against 17.75-18.07, 79K in 47.8-47.9 s against 52.7-53.6 and 99K
+in 61.4 s against 65.4-66.2 (1.62k tok/s); the Q5_K/Q6_K-expert build 24.7K in 10.04 s against 11.25 and
+8.2K in 3.55 s against 4.24. That build with `--prefill-chunk 4096 --ngram-ram-mib auto` prefills
+2.83-2.90k tok/s from 9.5K to 34.5K and 2.60k at 99K. Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B fresh start fills the expert cache (2026-12-07)
 
 On a slow link (the V100's x4 eGPU), the startup fills every free expert frame in the background,

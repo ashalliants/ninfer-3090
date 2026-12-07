@@ -162,7 +162,8 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
-- **Prefill**, long prompts: 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+- **Prefill**, real text (2026-12-07): 1.55k tok/s at 24.7K tokens and 1.62k at 99K (24.7K in 15.9 s, 99K in 61.4 s,
+  `NINFER_SM70_TENSOR_CORES=1` as the launcher sets); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
 - **Follow-up turns** (2026-12-07): with one lane the next turn of a conversation continues from the state
   left on the GPU instead of restoring it from RAM. On a 144K-token agentic chat each follow-up reached its
   first token in 0.79-0.98 s, against 1.3-1.5 s with the restore (A B B A, identical replies, measured on a
