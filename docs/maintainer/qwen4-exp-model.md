@@ -270,7 +270,13 @@ at temperature 0.6, with `--spec mtp --draft-tokens 3 --mtp-joint-acceptance --m
 the speed is the same, as measured with `--cpu-verify-misses`. Prefill ran at 1,140 tok/s at 251K
 tokens and 842 tok/s at 840K, and a needle is found at both lengths. With the tensor-core expert kernels
 (below) it runs at 1,269-1,342 tok/s at 285K, against 1,151-1,183 with them off (A B B A, 2026-12-05);
-840K was not re-measured.
+840K was not re-measured. Since 2026-12-07 the next prefill call's n-gram rows are read on a worker thread
+(`start_rows_prefetch`, two pinned slots) from the start of each call rather than after its launches:
+real-text prompts of 24.7K and 99K tokens prefill in 15.9 s and 61.4 s against 17.8-18.1 and 65.4-66.2
+(1.55k and 1.62k tok/s, `NINFER_SM70_TENSOR_CORES=1`, chunk 1024; tables in
+[tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b)). The PLE layer is layer 1, so a prompt's first call
+(nothing prefetched) still waits for its rows after layer 0: ~0.7 s at a 4,096-token call on the V100
+host's drive, less with `--ngram-ram-mib`.
 
 Measured, no gain:
 - 4 drafts instead of 3, which measured the same. 2 drafts edge 3 by 0.25% on the geometric mean
