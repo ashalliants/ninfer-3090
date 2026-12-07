@@ -190,8 +190,12 @@ different from the Qwen3.5 models:
   machine with less RAM to spare it shrinks to what fits (one startup line says so) and is off below
   512 MiB. `--host-context-mib 0` or `--no-prefix-reuse` turn reuse off; in the launcher,
   `NINFER_PREFIX_CACHE=off` (and `NINFER_HOST_CONTEXT_MIB` for the size). Restores and captures are
-  host-to-device copies of a few milliseconds; nothing is kept in VRAM, so the expert cache keeps
-  every frame.
+  copies between the GPU and host memory; no checkpoint is kept in VRAM, so the expert cache keeps
+  every frame. With one lane (`--max-concurrency 1`), a finished request's state stays on the GPU
+  until the next request, and when that is the conversation's next turn it continues from it
+  without the restore (about 1.4 GB, ~430 ms over a PCIe x4 link, at 112K tokens). Any other request
+  in between, or two lanes, restores as before; `--no-resident-resume` always restores. The output
+  is the same either way.
 - **Checkpoints on disk** (`--context-nvme-mib N`): a scratch file of up to N MiB holds the
   checkpoints, in `--context-nvme-dir DIR` or beside the model (put it on NVMe). It is created at
   startup, grows only with what is written, is capped at half the drive's free space, and is
@@ -3205,6 +3209,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--numeric-tripwire [--numeric-tripwire-limit F\|inf]` | debugging aid for the quality trades: a few small probes in every decode round look for NaN, infinity and values beyond the limit (default `65504`, the FP16 maximum; `inf` reports only NaN and infinity) and log the first sighting as one `WARN` line, without stopping generation or failing a request. Single device, Qwen3.5 family. See [numeric tripwire](maintainer/quality-trade-experiments.md#numeric-tripwire----numeric-tripwire) | off, and then free |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
+| `--no-resident-resume` | Qwen3.8-Flash-Next family: always restore a conversation's next turn from the context cache, instead of continuing from the previous turn's state still on the GPU (one lane only). The same output either way; only the restore's time changes | resident resume on |
 | `--model-suspend` | enable [model suspend](#model-suspend): the suspend, resume and residency endpoints. Needs CUDA virtual memory management | off |
 | `--suspend-snapshot pageable\|pinned` | where the retained state waits in host memory while suspended | `pageable` |
 | `--suspend-weights artifact\|host` | where a resume takes the weights from: the artifact again, or a host copy taken at suspend (weight-sized host memory, faster wake) | `artifact` |

@@ -40,6 +40,19 @@ resources, on the V100 host's Ryzen 7 8845HS: `Frontend::prepare` **38-45 ms aga
 TTFT moved by less than the log's 0.1 s resolution (1.3-1.5 s both ways, A B B A); the saving is
 larger with images, which that run did not include.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B follow-up turns without a restore (2026-12-07)
+
+With one lane, a finished request's state stays on the GPU and the conversation's next turn continues
+from it, instead of restoring its checkpoint from the host RAM tier over the x4 link. On a
+144,278-token agentic chat, six follow-ups (560-840 new tokens each, 99.5-99.6% cached) reached the
+first token in **0.79-0.98 s**, against 1.3-1.5 s with the restore (552-565 ms of it), A B B A, identical
+replies, 200 W, no throttling; the router's Q5_K/Q6_K-expert build with its flags. Any other request
+in between, or two lanes, restores as before. The same change keeps a conversation's endpoint when the
+Host tier is full, releasing that conversation's own superseded checkpoints to make room: before it, 64
+of 151 turns of a router agent loop (110-170K tokens, 4 GiB tier) dropped their endpoint, and each next
+turn prefilled the previous reply again (9.18 s against 1.56 s). Details in
+[tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (2026-12-04)
 
 The model's first figures, served through `ninfer-serve` at 200 W, 2026-12-04, with no thermal

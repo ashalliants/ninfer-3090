@@ -1066,6 +1066,15 @@ Q5_K/Q6_K-expert requant of this model, whose 10,239 frames hold every routed ex
 already full and are unchanged. The published Q8_0 build, whose cache holds about 80% of the experts,
 was not re-measured.
 
+**Follow-up turns of a long chat** (2026-12-07). With one lane, a finished request's state now stays
+on the GPU, and the conversation's next turn continues from it instead of restoring its checkpoint
+from host RAM (`--no-resident-resume` turns this off). A 144,278-token agentic chat with six
+follow-ups of 560-840 new tokens each (99.5-99.6% cached) took **TTFT 0.79-0.98 s** per follow-up,
+against 1.3-1.5 s before (the restore alone was 552-565 ms). Measured A B B A (two runs a build,
+identical replies) on the router's Q5_K/Q6_K-expert requant of this model with its flags (DFlash2 +
+n-gram copies, 1,048,576 context, INT8 KV, vision, `--host-context-mib 8192`), 200 W, no thermal
+throttling, peak 63 C. The first turn (1 min 55 s) is unchanged.
+
 The figures above use a 262,144-token envelope. A 1,048,576-token envelope measured the same with
 `--cpu-verify-misses`. Prefill ran at 1,140 tok/s at 251K tokens and 842 tok/s at 840K: a 1M-token
 prompt took about 16 minutes. The FP16 tensor-core expert kernels (2026-12-05) made long-prompt prefill
