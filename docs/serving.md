@@ -2045,10 +2045,12 @@ it. The server shrinks the **oldest** images first, to a ceiling of 64 merged to
 at 60% of the budget so the next few turns have room to grow. If every image at that ceiling still
 does not fit, the oldest are replaced by the text `[image omitted: too many images for the
 context]`; the note's token cost is measured and charged against the budget, and if the text and
-the notes alone still exceed the context the request fails with `context_length_exceeded`. The decision depends only on the images' order and sizes, so a request that appends one
-image keeps the earlier decisions and the prompt prefix stays reusable; the prefix is lost only
-when a further image has to be shrunk (the image that was newest is shrunk only if every older one
-at the ceiling still leaves the request above the 60% mark). `count_tokens` does not know the context, so for such a
+the notes alone still exceed the context the request fails with `context_length_exceeded`. The
+decisions replay the images in order, as if each had arrived in its own turn, so a request that
+appends one image keeps every earlier decision and the prompt prefix stays reusable. The prefix is
+lost only on a turn whose new image takes the images back over the budget: that turn shrinks the
+next oldest full-size images down to 60% again, about once per 40% of the budget of new images
+(roughly every ten full-size screenshots), not on every image turn. `count_tokens` does not know the context, so for such a
 request it is an upper bound on the prepared prompt. Videos are never shrunk this way, and are only
 measured for the plan once the images alone are over budget. Image sizes are remembered by content
 digest, so a repeated screenshot is not probed again on later turns.

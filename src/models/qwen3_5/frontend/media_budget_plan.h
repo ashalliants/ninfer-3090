@@ -1,0 +1,72 @@
+#pragma once
+
+// Which media items a request over its vision budget shrinks (header only, links no kernel).
+//
+// A long agent session re-sends every earlier screenshot, so the summed vision tokens outgrow the
+// budget even when each image is fine. The Processor then shrinks images to a small ceiling,
+// oldest first; a shrink event stops at a low-water mark below the budget so the next few turns
+// have room to grow, and the newest item stays sharp unless nothing else is left to shrink.
+//
+// The plan must be prefix-stable: a request that appends an item must make the same decisions
+// for the earlier items as the request before it, or the earlier items' Vision tokens change and
+// every checkpoint past the first changed one stops matching (the next turn re-encodes every
+// image and re-prefills from the start of the first changed image). So the plan does not look
+// at the whole request at once. It replays the items in order, as if each had arrived in its own
+// turn: the state after items [0, n) is exactly what a request ending at item n - 1 decided, and
+// appending item n changes an earlier decision only when it pushes the running total over the
+// budget (a shrink event, about once per 40% of the budget of new vision tokens).
+//
+// Deciding from the whole request instead (shrink oldest until the full-size total is under the
+// low water) shrank one more earlier image on every turn that added one once the session was past
+// the budget: the hysteresis was never remembered, so every image turn of a 180K-token agent
+// session resumed at its first checkpoint before the images (2.5 minutes TTFT instead of < 1 s).
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace ninfer::models::qwen3_5::frontend {
+
+// A shrink event stops at this fraction of the budget.
+inline constexpr std::uint64_t kVisionLowWaterNumerator   = 3;
+inline constexpr std::uint64_t kVisionLowWaterDenominator = 5;
+
+struct VisionShrinkPlan {
+    std::vector<bool> shrunk;          // parallel to the items
+    std::vector<std::uint64_t> tokens; // each item's tokens after the plan
+    std::uint64_t total = 0;           // their sum; may still exceed the budget (then items drop)
+};
+
+// `full` is each item's vision tokens at its normal size, `floor` its tokens shrunk (equal to
+// `full` for an item that cannot shrink: a video, or an image already that small).
+inline VisionShrinkPlan plan_vision_shrinks(std::span<const std::uint64_t> full,
+                                            std::span<const std::uint64_t> floor,
+                                            std::uint64_t budget) {
+    if (full.size() != floor.size()) {
+        throw std::invalid_argument("vision shrink plan: sizes and floors differ in length");
+    }
+    VisionShrinkPlan plan;
+    plan.shrunk.assign(full.size(), false);
+    plan.tokens.assign(full.begin(), full.end());
+    const std::uint64_t low_water = budget / kVisionLowWaterDenominator * kVisionLowWaterNumerator;
+    const auto shrink             = [&](std::size_t i) {
+        if (plan.shrunk[i] || floor[i] >= plan.tokens[i]) { return; }
+        plan.total -= plan.tokens[i] - floor[i];
+        plan.tokens[i] = floor[i];
+        plan.shrunk[i] = true;
+    };
+    // Items before `oldest` are shrunk or cannot shrink: the low-water pass only moves forward.
+    std::size_t oldest = 0;
+    for (std::size_t newest = 0; newest < full.size(); ++newest) {
+        plan.total += plan.tokens[newest];
+        if (plan.total <= budget) { continue; }
+        // A shrink event: oldest first down to the low water, the newest item kept sharp.
+        for (; oldest < newest && plan.total > low_water; ++oldest) { shrink(oldest); }
+        if (plan.total > budget) { shrink(newest); }
+    }
+    return plan;
+}
+
+} // namespace ninfer::models::qwen3_5::frontend

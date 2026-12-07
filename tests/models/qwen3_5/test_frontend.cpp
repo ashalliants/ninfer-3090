@@ -2348,16 +2348,36 @@ int test_over_budget_images_shrink_oldest_first() {
     failures += check(FrontendFactory::inspect(prepared).token_ids.size() <= options.max_context,
                       "shrunk prompt does not fit max_context");
 
-    // Appending an image keeps every earlier decision, including the image that was newest, so
-    // the prompt prefix stays reusable up to the first image that newly has to shrink.
+    // Appending an image that fits the room the shrink event left keeps every earlier decision,
+    // including the image that was newest, so the whole earlier prompt stays reusable (deciding
+    // from the whole request shrank one more earlier image on every such turn).
     const auto longer = frontend.prepare(block_images_input(13));
     const auto& next  = FrontendFactory::inspect(longer).vision_items;
     bool stable       = next.size() == 13;
-    for (std::size_t index = 0; stable && index < shrunk; ++index) {
-        stable = patches(next, index) == 16 * 16 &&
-                 next[index].content_digest == items[index].content_digest;
+    for (std::size_t index = 0; stable && index < items.size(); ++index) {
+        stable = patches(next, index) == patches(items, index) &&
+                 next[index].content_digest == items[index].content_digest &&
+                 next[index].token_spans.front().begin == items[index].token_spans.front().begin;
     }
     failures += check(stable, "appending one image changed an earlier shrink decision");
+
+    // An agent session appending a screenshot per turn: past the first shrink event, only a turn
+    // that takes the images back over the budget changes an earlier image (here 12..17 grow into
+    // the room the event at 12 left, and 18 is the next event). Every other turn's prefix is
+    // reusable; deciding from the whole request changed an earlier image on all six turns.
+    std::size_t changed_turns = 0;
+    for (std::size_t n = 13; n <= 18; ++n) {
+        const auto before = frontend.prepare(block_images_input(n - 1));
+        const auto after  = frontend.prepare(block_images_input(n));
+        const auto& was   = FrontendFactory::inspect(before).vision_items;
+        const auto& is    = FrontendFactory::inspect(after).vision_items;
+        bool same         = was.size() + 1 == is.size();
+        for (std::size_t index = 0; same && index < was.size(); ++index) {
+            same = patches(was, index) == patches(is, index);
+        }
+        changed_turns += same ? 0 : 1;
+    }
+    failures += check(changed_turns <= 1, "image turns that fit the budget changed earlier images");
     failures += check(patches(next, 11) == 32 * 32 && patches(next, 12) == 32 * 32,
                       "appending an image shrank the previously newest image");
 
