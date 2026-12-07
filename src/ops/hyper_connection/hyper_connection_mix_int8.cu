@@ -12,10 +12,11 @@
 //
 // K1b int8 hc_up_collapse_int8: a warp per 4 features d (its 16 W_up rows s*H + d, s = 0..3, are
 // one mma tile: tile row 4s + j is row s*H + d0 + j), 8 warps per CTA. Every CTA sums the partials
-// in the order s = 0..S-1 into z and forms m = SiLU(z / S) in FP32 shared memory as the BF16 K1b
-// does (CTA 0 also writes the injects). Per group of 32 values: the codes become FP16 pairs
-// exactly, m is split into hi = f16(m) and lo = f16(m - hi), and two mma.sync per 16 values give
-// the group's hi and lo sums in FP32; acc += s * (hi sum + lo sum). Columns are the mma's N (8 per
+// in the order s = 0..S-1 into z and forms m = SiLU(z / S) as the BF16 K1b does (CTA 0 also writes
+// the injects), split once per CTA into hi = f16(m) and lo = f16(m - hi) and kept in shared memory
+// as the mma's B operands (each warp splitting its own copy of every value cost 15% of the kernel at
+// T = 3). Per group of 32 values: the codes become FP16 pairs exactly, and two mma.sync per 16
+// values give the group's hi and lo sums in FP32; acc += s * (hi sum + lo sum). Columns are the mma's N (8 per
 // tile, two tiles at T > 8); a column's sums depend only on its own m, so they do not depend on T.
 // The collapse pairs the lanes holding a feature's four streams and each writes one (d, t): x =
 // bf16((1/S) * sum_s sigmoid(u_s) * Rn_s), s in order.
@@ -124,7 +125,10 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
     const std::int8_t* __restrict__ codes, const unsigned short* __restrict__ scales, int rank,
     int down_rows, int columns, float* __restrict__ inject, bf16* __restrict__ x,
     HcMixReadTail read) {
-    __shared__ __align__(16) float m[kHcMixFusedMaxColumns * (kMaxRank + 4)]; // [T][rank + 4]
+    // m's mma B operands, split once here for every warp: [T][rank / 4 + 1] quads of values 4 q .. 4 q + 3, each
+    // {hi(0, 1), hi(2, 3), lo(0, 1), lo(2, 3)} as FP16 pairs (split_f16). The row stride, = 1 mod 8 quads, puts a
+    // quarter-warp's two columns on distinct banks.
+    __shared__ uint4 m_frag[kHcMixFusedMaxColumns * (kMaxRank / 4 + 1)];
     __shared__ float inv[kStreams * kHcMixFusedMaxColumns];                   // [S][T]
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int g = lane >> 2, t4 = lane & 3, j = g & 3;
@@ -132,7 +136,8 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
     const bool live     = d0 < H; // warp-uniform
     constexpr int width = kStreams * H;
     const int groups    = rank / kHcInt8Group;
-    const int ldm       = rank + 4; // = 4 mod 32: a quarter-warp's float4 B loads on distinct banks
+    const int quads     = rank / 4;
+    const int ldf       = quads + 1;
     if constexpr (Read) {
         if (blockIdx.x == 0 && static_cast<int>(threadIdx.x) < read.counter_words) {
             read.counters[threadIdx.x] = 0U;
@@ -158,21 +163,35 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
         }
     }
 
-    // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S); CTA 0 writes the injects.
+    // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S), stored as its mma operands (four values a
+    //    thread); CTA 0 writes the injects.
     const float inv_streams = 1.0F / static_cast<float>(kStreams);
-#pragma unroll 4
-    for (int i = static_cast<int>(threadIdx.x); i < down_rows * columns; i += kUpThreads) {
-        const int k = i / columns, t = i - k * columns;
+    const auto z_over_streams = [&](int k, int t) {
         float z = 0.0F;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             z += partial[(static_cast<std::int64_t>(s) * down_rows + k) * columns + t];
         }
-        const float v = z * inv_streams;
-        if (k < rank) {
-            m[t * ldm + k] = v * sigmoidf(v);
-        } else if (inject != nullptr && blockIdx.x == 0) {
-            inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+        return z * inv_streams;
+    };
+#pragma unroll 2
+    for (int i = static_cast<int>(threadIdx.x); i < quads * columns; i += kUpThreads) {
+        const int q = i / columns, t = i - q * columns;
+        float mv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float v = z_over_streams(4 * q + e, t);
+            mv[e]         = v * sigmoidf(v);
+        }
+        uint4 f;
+        split_f16(mv[0], mv[1], f.x, f.z);
+        split_f16(mv[2], mv[3], f.y, f.w);
+        m_frag[t * ldf + q] = f;
+    }
+    if (inject != nullptr && blockIdx.x == 0) {
+        for (int i = static_cast<int>(threadIdx.x); i < (down_rows - rank) * columns; i += kUpThreads) {
+            const int r = i / columns, t = i - r * columns;
+            inject[static_cast<std::int64_t>(t) * kStreams + r] = 2.0F * sigmoidf(z_over_streams(rank + r, t));
         }
     }
     for (int i = static_cast<int>(threadIdx.x); i < kStreams * columns; i += kUpThreads) {
@@ -209,16 +228,13 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
                                             i8x2_to_half2<true>(wl), i8x2_to_half2<true>(wh)};
 #pragma unroll
                 for (int tile = 0; tile < Tiles; ++tile) {
-                    const int n    = g + 8 * tile;
-                    const float4 b = n < columns
-                                         ? *reinterpret_cast<const float4*>(
-                                               m + n * ldm + i * kHcInt8Group + t4 * 8 + h * 4)
-                                         : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-                    std::uint32_t bh0, bl0, bh1, bl1;
-                    split_f16(b.x, b.y, bh0, bl0);
-                    split_f16(b.z, b.w, bh1, bl1);
-                    mma_f16(hi[tile], a, bh0, bh1);
-                    mma_f16(lo[tile], a, bl0, bl1);
+                    // Values 32 i + 8 t4 + 4 h .. + 3 of column n: quad 8 i + 2 t4 + h (zero past the call's columns,
+                    // which is what splitting 0.0 gives).
+                    const int n   = g + 8 * tile;
+                    const uint4 f = n < columns ? m_frag[n * ldf + i * (kHcInt8Group / 4) + t4 * 2 + h]
+                                                : make_uint4(0U, 0U, 0U, 0U);
+                    mma_f16(hi[tile], a, f.x, f.y);
+                    mma_f16(lo[tile], a, f.z, f.w);
                 }
             }
             const float sl = h2f(s_lo[i]), sh = h2f(s_hi[i]);
