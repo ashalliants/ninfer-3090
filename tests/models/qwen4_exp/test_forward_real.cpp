@@ -1504,8 +1504,8 @@ int kld_mode(int argc, char** argv, const char* artifact_env) {
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
     const auto volume = open_volume(c, artifact_env, true);
-    if (hc_int8 && c.hidden_size != 2560) {
-        std::printf("SKIP: --hc-int8: the int8 mixer is built for hidden 2560 only\n");
+    if (hc_int8 && c.hidden_size != 2560 && c.hidden_size != 2048) {
+        std::printf("SKIP: --hc-int8: the int8 mixer is built for hidden 2560 and 2048 only\n");
         return 77;
     }
     // --hc-int8: the mixers' int8 copies, made once from the BF16 weights for every chunk's forward.
@@ -1641,8 +1641,8 @@ int hc_int8_prefill_mode(int argc, char** argv, const char* artifact_env) {
     const ex::Parameters parameters(*model);
     const auto& c         = model->config();
     const auto volume = open_volume(c, artifact_env, false);
-    if (c.hidden_size != 2560) {
-        std::printf("SKIP: --hc-int8-prefill: the int8 mixer is built for hidden 2560 only\n");
+    if (c.hidden_size != 2560 && c.hidden_size != 2048) {
+        std::printf("SKIP: --hc-int8-prefill: the int8 mixer is built for hidden 2560 and 2048 only\n");
         return 77;
     }
     auto mixers = ex::HcInt8Copies::mixers(parameters.layers, parameters.final_mixer,
@@ -1833,14 +1833,16 @@ int identity_mode(int argc, char** argv, const char* artifact_env, const std::st
     const auto& c         = model->config();
     const auto volume = open_volume(c, artifact_env, false);
     // The MoE options act on routed experts; the register gate/up variant and the int8 / fused-read mixers are
-    // built for Qwen3.8-Flash-Next's [E, 2560, 640] experts and hidden 2560 only.
-    const bool flash_next_shape = c.hidden_size == 2560 && c.moe && c.moe->intermediate == 640;
+    // built for Qwen3.8-Flash-Next's [E, 2560, 640] experts and Qwen4-35B-A3B's [E, 2048, 512] only.
+    const bool routed_shape = c.moe && ((c.hidden_size == 2560 && c.moe->intermediate == 640) ||
+                                        (c.hidden_size == 2048 && c.moe->intermediate == 512));
     if (flag != "--gdn-head-map" && !c.moe) {
         std::printf("SKIP: %s needs routed experts (this model is dense)\n", flag.c_str());
         return 77;
     }
-    if ((flag == "--moe-gate-up-registers" || flag.rfind("--hc-fused-read", 0) == 0) && !flash_next_shape) {
-        std::printf("SKIP: %s is built for Qwen3.8-Flash-Next's geometry (hidden 2560, experts [E, 2560, 640]) only\n",
+    if ((flag == "--moe-gate-up-registers" || flag.rfind("--hc-fused-read", 0) == 0) && !routed_shape) {
+        std::printf("SKIP: %s is built for experts [E, 2560, 640] (Qwen3.8-Flash-Next) and [E, 2048, 512] "
+                    "(Qwen4-35B-A3B) only\n",
                     flag.c_str());
         return 77;
     }

@@ -547,6 +547,22 @@ int main() {
         failures += check(serve_usage_text("ninfer-serve").find("--hc-fused-read") != std::string::npos,
                           "the usage text does not name --hc-fused-read");
     }
+    {
+        failures += check(!defaults.flash_next.no_hc_int8, "--no-hc-int8 is on by default");
+        failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--no-hc-int8"})).flash_next.no_hc_int8,
+                          "--no-hc-int8 does not reach the Engine");
+        for (const char* other : {"--hc-int8", "--hc-fused-read"}) {
+            bool refused = false;
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--no-hc-int8", other});
+            } catch (const std::invalid_argument& error) {
+                refused = std::string(error.what()).find("--no-hc-int8") != std::string::npos;
+            }
+            failures += check(refused, std::string("--no-hc-int8 beside ") + other + " was not refused");
+        }
+        failures += check(serve_usage_text("ninfer-serve").find("--no-hc-int8") != std::string::npos,
+                          "the usage text does not name --no-hc-int8");
+    }
     failures += check(!defaults.flash_next.ngram_flag_wait, "the in-graph n-gram flag wait is on by default");
     failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--ngram-flag-wait"}))
                           .flash_next.ngram_flag_wait,

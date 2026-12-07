@@ -512,8 +512,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.hot_embedding_rows   = next.hot_embedding_rows;
     program_options.hot_embedding_format = plan.token_embedding_format();
     program_options.gdn_head_map         = next.gdn_head_map;
-    program_options.moe_precast_input    = next.moe_precast_input;
-    program_options.moe_gate_up_registers = next.moe_gate_up_registers;
+    // The register gate/up kernel (and the precast input it reads) is on by default for the routed models: Qwen4-35B-A3B's
+    // [E, 2048, 512] experts and Flash-Next's [E, 2560, 640]. The same output bit for bit; faster on the RTX 3090
+    // (Qwen4 UD-IQ4_XS +1.3-3.3%, UD-Q4_K_XL neutral; Flash-Next +2.49%), neutral on the Tesla V100 for Flash-Next
+    // (Qwen4 there not measured).
+    const bool registers_default =
+        config.moe.has_value() &&
+        ((config.hidden_size == 2048 && config.moe->intermediate == 512) ||
+         (config.hidden_size == 2560 && config.moe->intermediate == 640));
+    program_options.moe_precast_input     = next.moe_precast_input || registers_default;
+    program_options.moe_gate_up_registers = next.moe_gate_up_registers || registers_default;
     program_options.moe_fused_route       = next.moe_fused_route;
     program_options.cpu_verify_misses     = next.cpu_verify_misses;
     program_options.cpu_verify_workers    = next.cpu_verify_workers;
@@ -522,8 +530,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.prefill_cpu_all_columns = next.prefill_cpu_all_columns;
     program_options.prefill_cpu_max_columns = next.prefill_cpu_max_columns;
     program_options.gdn_async_commit      = next.gdn_async_commit;
-    program_options.hc_int8               = next.hc_int8;
-    program_options.hc_fused_read         = next.hc_fused_read;
+    // Qwen4-35B-A3B (hidden size 2048, routed experts) reads its mixers from int8 copies through the fused read by
+    // default on sm_80 and newer when the expert cache still holds 95% of the experts beside the copies (the Program checks:
+    // ProgramOptions::hc_int8_auto); --no-hc-int8 keeps BF16, --hc-int8 makes them regardless. The Tesla V100 keeps its
+    // sm_70 mixer, and every other model reads int8 only when asked.
+    const bool hc_int8_default = !next.no_hc_int8 && device.compute_capability() >= 80 && config.hidden_size == 2048 &&
+                                 config.moe.has_value();
+    program_options.hc_int8               = next.hc_int8 || hc_int8_default;
+    program_options.hc_fused_read         = next.hc_fused_read || hc_int8_default;
+    program_options.hc_int8_auto          = hc_int8_default && !next.hc_int8;
     program_options.ngram_flag_wait       = next.ngram_flag_wait;
     program_options.ggml_decode_mma       = next.ggml_decode_mma;
     program_options.partial_ram_residency = partial;

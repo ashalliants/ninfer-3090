@@ -61,7 +61,9 @@ What differs from Flash-Next, and where:
   indexer, the drafter) take the generic BF16 route (`shapes/generic.cu`), which also serves
   `linear_columnwise` for any shape. The composed hyper-connection mixer serves H up to 6144. The
   fused BF16 mixer serves S = 4 with H = 2560 or 2048: at H = 2048 K1a takes 13 rows a CTA and K1b
-  26 features a CTA. The int8 mixer and the fused read stay H = 2560 only.
+  26 features a CTA. The int8 mixer and the fused read serve H = 2560 and 2048 (K1b's
+  features a CTA stay 32, one A8 group, so H = 2048 runs 64 CTAs); Qwen4-35B-A3B makes the int8 copies by
+  default on sm_80+ when the expert cache keeps 95% of the experts beside them (Program constructor).
 - **Formats.** The dense projections must be in a registered linear format: IQ4_XS, IQ3_S, Q4_K,
   Q5_K, Q6_K or Q8_0 (IQ4_NL and Q2_0 for the shared-expert down). There is no linear route for
   IQ2_*, IQ3_XXS or IQ1_M, so an "IQ2" or "IQ3_XXS" mix may use those types only for routed
@@ -123,8 +125,9 @@ has the files, hashes and measurements.
   Windows `curl.exe` with 24 parallel range requests reached 6-16 MB/s. The conversion took 55-84 s from
   local files and wrote a 25.3 GB artifact and an 11.7 GB n-gram volume (the model is bound to its own volume).
 - **Serving on WSL.** `RLIMIT_MEMLOCK` is 64 MB there and the server refuses to start; raise it for the server's
-  process only (`sudo prlimit --memlock=unlimited:unlimited --pid <shell>`). `--moe-gate-up-registers` is
-  refused by this model, so leave it out of the tuned profile.
+  process only (`sudo prlimit --memlock=unlimited:unlimited --pid <shell>`). `--moe-gate-up-registers` was
+  refused by this model until 2026-12-07; it now serves the [256, 2048, 512] experts and is on by default,
+  with `--moe-precast-input` (see "Round cost on the RTX 3090" under the DFlash2 drafter).
 - **Measured on the RTX 3090** (315 W, 32,768 context, 600 greedy tokens, median of three; throttle reasons
   sampled only at the end of each run, so not yet validated as thermal-clean): MTP with 2 drafts
   210.8 tok/s over code, story, thinking, Chinese and French, against 202.0 for 3 and 193.6 for 4 (5 and 7 not re-measured). The drafter scores the tokenizer-derived 90,068-token list by default (`--mtp-draft-vocab auto`; 144 MiB of VRAM); with the full head it was 200.3, 187.7, 174.3, 162.6 and 143.8 for 2, 3, 4, 5 and 7 drafts. One flag at a time on top of that: `--mtp-staged-drafts` 200.1, `--cpu-verify-misses` 196.3, `--moe-fused-route` 199.6, `--ngram-prefetch` 197.9 (each against the 200.3 full-head baseline, so none helps); `--hot-embedding-rows` is refused (needs an IQ4_XS or Q6_K embedding).
@@ -176,7 +179,22 @@ which has one type throughout.
   `ninfer_offloaded_moe_cpu_test`). sm_70's FP16 tensor-core prefill kernels (`expert_hmma_sm70.cu`) do not take
   these pairs: a wide call of these layers runs the canonical narrow kernels instead. The RTX 3090 build reads a
   Q4_K down in place, like the other K-quants; its IQ3 and IQ4_XS downs are staged.
-- **Not measured.** No speed, quality or end-to-end serve has been run on any of these quants yet. Only their
+- **UD-IQ4_XS, measured on the RTX 3090** (2026-12-07, commit `11546b67`; first measured 2026-12-06 at
+  `7cba05c`, figures below). Converted from the real GGUF with no
+  converter change in 76 s on the CPU: a 20.9 GB model (863 objects) and an 11.7 GB n-gram volume, which differs from
+  UD-Q4_K_XL's only in its volume id (shard 2, the engram, is byte-identical between the two quants). Every routed
+  expert fits in VRAM (10,239 frames; 9,974 beside the DFlash2 drafter), so it serves without reading experts from
+  host RAM. A B B A, two server starts per arm, median of three, 315 W, throttle sampled through the run (power cap
+  and idle only), five-prompt greedy means on 2026-12-07 with `--moe-gate-up-registers`: **171.4 tok/s without
+  drafts, 248.6 with MTP2, 269.3 with DFlash2 beside MTP** (276.6 over six prompts with maths). On code: 172.1,
+  246.1 and 244.8. The day before, without that night's two kernel changes (see "Round cost on the RTX 3090"),
+  the same means were 159.9, 231.0 and 241.5. In that sitting the int8 hyper-connection mixers, on by default
+  here because the expert cache keeps 95% of the experts beside them, accounted for +10% without drafts, +11%
+  with MTP2 and +5% with DFlash2 (`--no-hc-int8`: 145.0, 208.9, 229.6). Holding the n-gram volume in RAM with
+  `--ngram-ram-mib auto --ngram-flag-wait` added 1.8% with DFlash2 in another sitting. Against other engines:
+  [docs/performance.md](../performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
+  Not measured: quality (perplexity, KL divergence, tasks), prefill, long contexts.
+- **The rest not measured.** No speed, quality or end-to-end serve has been run on the other quants yet. Only their
   headers were checked: every one passes the converter's checks (tensor names, shapes and formats), and the
   synthetic GGUF tests convert each pair byte for byte.
 - **Still refused.** UD-IQ1_S (IQ1_S gate/up), UD-IQ1_M, UD-IQ2_XXS and UD-IQ2_XS (IQ2_XS or IQ2_S downs) have
@@ -370,6 +388,47 @@ model (PLE records sized per lane, viewed as the round's columns; Flash-Next has
 `ninfer_qwen4_exp_lanes_real_test --exact --mtp 2 --concurrency 4`. DFlash2 across lanes would need
 rounds of 8 columns per row, well past that cap, so it is not planned.
 
+#### Round cost on the RTX 3090
+
+Where a DFlash2 + MTP round goes on the RTX 3090 (UD-IQ4_XS, code, 2026-12-06; nsys with graph-node tracing
+on Windows, then the same build timed under WSL): about 10.9 ms a round at 237 tok/s and 2.6 tokens a
+round, of which the GPU is busy all but about 0.5 ms, so the lever is kernel time, not launch gaps or the
+host. Per round: the graphs' kernels 8.9 ms (the dense GGML Linears `ggml_mmvq` 2.78 ms, including the
+verification's Q6_K output head at 521-559 µs a call; the routed experts' gate/up 1.42 ms and down 0.70 ms;
+the int8 mixers' K1b 0.76 ms and K1a 0.71 ms; the fused router 0.62 ms), and on a DFlash2 round the draft:
+2.18 ms of GPU time (CUDA events) against about 1.9 ms of kernels, the 7-column Q6_K head 636 µs of it.
+
+Kept (each bit for bit the same output; greedy answers identical on all six prompts):
+
+- **The int8 mixer's K1b splits m into its FP16 mma operands once per thread block** instead of in every
+  warp (`hyper_connection_mix_int8.cu`): 14.1 -> 12.0 µs at 3 columns (ncu, base clocks, cold caches);
+  +0.5-1.5% with DFlash2 + MTP and +0.4-1.8% with MTP2 over the six prompts (A B B A against the build
+  before it).
+- **The register gate/up kernel** (`--moe-gate-up-registers`, Basalt's, until now Flash-Next only; now on
+  by default for both models on every card, with `--moe-precast-input`) for
+  these 2048-wide expert rows: +1.3-3.3% with DFlash2 + MTP and +1.3-2.6% with MTP2 on UD-IQ4_XS, neutral
+  (0 to +1%) on UD-Q4_K_XL, whose K-quant decode and host-RAM experts dominate (A B B A, the same build with
+  and without the flag).
+
+Together, against the build before both (`36c27071`, the same sitting, A B B A): +2.0-3.3% with DFlash2 + MTP and
++3.0-3.8% without drafts on UD-IQ4_XS.
+
+Tried, not kept:
+
+- K1b with two warps per 16-row tile, each over half of the K groups: 14.1 -> 12.0 µs at 3 columns and
+  15.6 -> 12.6 at 8, but the sum order changes, so the output does too; done bit for bit (the second warp
+  hands its group sums to the first, which applies the scales in order) it was slower than the change above
+  at 1 column (13.2 µs).
+- The fused router (`hc_route`) with 4 or 2 router rows a thread block instead of 8 (65 or 129 blocks):
+  slower (16.7 -> 17.8 and 20.8 µs at 3 columns); every block restages x and the routing tail is serial.
+- A `cudaStreamQuery` after every graph launch (to push the driver's queue to the card early): a wash.
+  `--ggml-decode-mma` (the tensor-core dense path): a 5-8% loss.
+- `--draft-min-p` 0.3, 0.4, 0.6, 0.7 against 0.5: within run-to-run noise on every prompt (code 224-237).
+  MTP drafts 40% of the rounds on code, 63% on the story and 10% on thinking (the rounds that keep no
+  DFlash2 draft, and the rests after them); the threshold does not move that usefully.
+- A CUDA graph for the draft (about 100 eager launches): at most about 0.25 ms of a DFlash2 round (1.5%),
+  measured as the gap between the draft's GPU span and its kernels; not built.
+
 ### N-gram copies beside DFlash2 (Qwen4-35B-A3B)
 
 `--ngram-draft-tokens 15` with `--spec dflash2 --draft-model DIR` (one lane; the launcher's default with the
@@ -539,7 +598,8 @@ figures are in the section above.
   - The RTX 3090 has not run any of this. The changed kernels compile for sm_86.
   - The generic BF16 route is untuned: its column GEMV re-reads the weight per column, which costs
     at MTP widths.
-  - The int8 hyper-connection mixer and the wide MoE route are still H = 2560 only.
+  - The wide MoE route is still H = 2560 only. (The int8 hyper-connection mixer and the fused read serve
+    H = 2048 too since 2026-12-06.)
   - The `llama-quantize` recipes above are untested.
   - The 27B has no real checkpoint run.
   - No quality measurements (KLD, perplexity) exist for the 35B-A3B.

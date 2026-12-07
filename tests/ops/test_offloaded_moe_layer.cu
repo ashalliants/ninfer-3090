@@ -7,7 +7,8 @@
 //   - moe_dispatch: counts, offsets, jobs, entries and the route log exactly, on the one-CTA and
 //     three-kernel routes.
 //   - moe_route_dispatch (fused_route): at T in {1, 2, 3, 7, 8} (one launch) and 9 (the two Ops),
-//     with all-equal, tied and all-NaN (unrankable: ids outside [0, E), logged, not dispatched)
+//     with all-equal, tied, all-NaN (unrankable: ids outside [0, E), logged, not dispatched) and all -inf
+//     (one expert in every slot)
 //     columns: ids, weights, shared gate and route log bitwise those of moe_route then moe_dispatch;
 //     the one launch's counts, offsets, jobs, job_count and entries exactly
 //     offloaded_moe::plan_dispatch (entries ascending within each expert), also on a second call into
@@ -675,6 +676,13 @@ void test_fused_route_dispatch() {
                 f32[2 * (kExperts + 1) + e] = std::numeric_limits<float>::quiet_NaN();
             }
         }
+        // Column 3 all -inf: a picked expert stays a candidate at -inf, so the column routes expert 0 every time
+        // (an expert repeated within a column, which the dispatch's rank must count entry by entry).
+        if (columns > 3) {
+            for (int e = 0; e < kExperts; ++e) {
+                f32[3 * (kExperts + 1) + e] = -std::numeric_limits<float>::infinity();
+            }
+        }
         const DeviceRouting two(f32, kExperts, kTopK, columns);
         DeviceRouting one(f32, kExperts, kTopK, columns, /*fused=*/true);
         const std::size_t entries = static_cast<std::size_t>(kTopK) * columns;
@@ -692,6 +700,11 @@ void test_fused_route_dispatch() {
             const auto ids = download<std::int32_t>(one.ids.p, entries);
             check(std::all_of(ids.begin() + 2 * kTopK, ids.begin() + 3 * kTopK, [](int id) { return id >= kExperts; }),
                   at + ": the all-NaN column routes outside [0, E)");
+        }
+        if (columns > 3) {
+            const auto ids = download<std::int32_t>(one.ids.p, entries);
+            check(std::all_of(ids.begin() + 3 * kTopK, ids.begin() + 4 * kTopK, [](int id) { return id == 0; }),
+                  at + ": the all -inf column routes expert 0 in every slot");
         }
         // A second call into the same arrays (as a replayed graph does): nothing needs clearing.
         (void)random_logits(kExperts, columns, rng, f32);

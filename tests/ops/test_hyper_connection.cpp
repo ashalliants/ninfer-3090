@@ -991,7 +991,7 @@ int main() {
             compare(run(p, r, 64, true, ws, stream), oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, 64),
                     false, true, "norm weight off 16 bytes H=" + std::to_string(kH) + " T=64");
         }
-        set_geometry(2560, 320); // the int8 and fused-read cases below are Flash-Next's
+        set_geometry(2560, 320); // the refusal cases below are Flash-Next's
         // Shapes that disagree are refused.
         {
             Problem p = make_problem(true);
@@ -1064,9 +1064,14 @@ int main() {
             } catch (const std::invalid_argument&) { threw = true; }
             check(threw, "a misaligned residual is refused");
         }
-        for (const bool inject : {true, false}) { int8_form(inject, stream); }
+        // The int8 form and the fused read at both geometries (Qwen4-35B-A3B's since the kernels took H).
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}}) {
+            set_geometry(hidden, rank);
+            for (const bool inject : {true, false}) { int8_form(inject, stream); }
+            fused_read(stream);
+        }
+        set_geometry(2560, 320);
         int8_refusals(stream);
-        fused_read(stream);
         inject_and_expand(stream);
         cudaStreamDestroy(stream);
     } catch (const std::exception& error) {

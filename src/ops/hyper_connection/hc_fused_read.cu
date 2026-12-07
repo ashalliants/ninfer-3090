@@ -48,11 +48,13 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kStreams       = 4;
-constexpr int kHidden        = 2560;
+constexpr int kHidden        = 2560; // Qwen3.8-Flash-Next's mixers
+constexpr int kHiddenQwen4   = 2048; // Qwen4-35B-A3B's: the routing kernel takes H as a template parameter
 constexpr int kRouteThreads  = 256; // a router row per warp
 constexpr int kRouteWarps    = kRouteThreads / 32;
 constexpr int kRouteColumns  = 8;   // columns of x per CTA (the CTA's column group)
-constexpr int kLaneChunks    = kHidden / 8 / 32; // a lane's 8-value chunks of a row
+template <int H>
+constexpr int kLaneChunks = H / 8 / 32; // a lane's 8-value chunks of a row
 constexpr int kMaxSegments   = 4;
 constexpr int kMaxExperts    = 2 * kRouteThreads; // the dispatch's two experts per thread
 constexpr int kMaxTopK       = 16;
@@ -89,6 +91,7 @@ struct RouterRows {
 
 // The first 16 bytes of row `row` (8 values). Segment fields are read at compile-time indices only
 // (a runtime index into the parameter would copy it to local memory), as projection_fp32 does.
+template <int H>
 __device__ __forceinline__ const uint4* row_start(const RouterRows& rows, int row) {
     const bf16* data = rows.data[0];
     int begin        = 0;
@@ -99,7 +102,7 @@ __device__ __forceinline__ const uint4* row_start(const RouterRows& rows, int ro
             begin = rows.begin[s];
         }
     }
-    return reinterpret_cast<const uint4*>(data + static_cast<std::size_t>(row - begin) * kHidden);
+    return reinterpret_cast<const uint4*>(data + static_cast<std::size_t>(row - begin) * H);
 }
 
 // The dispatch of `entries` routed ids (ids[t * k + slot]) over `experts` by one 256-thread CTA:
@@ -107,22 +110,32 @@ __device__ __forceinline__ const uint4* row_start(const RouterRows& rows, int ro
 // expert id, the job count, and each expert's entries in ascending entry index (an entry's place is
 // its rank among the earlier entries routed to the same expert): offloaded_moe::plan_dispatch. An
 // id outside [0, experts) is logged but not dispatched, as moe_dispatch does.
-__device__ void dispatch_ordered(const std::int32_t* ids, int entries, int experts,
+__device__ void dispatch_ordered(const std::int32_t* ids, int entries, int top_k, int experts,
                                  const MoeDispatch& dispatch, std::int32_t* route_log) {
     __shared__ std::int32_t count[kMaxExperts];
+    __shared__ unsigned columns_of[kMaxExperts]; // bit t: column t routed to the expert
+    __shared__ int repeated;                     // a column routed one expert twice
     __shared__ std::int32_t cursor[kMaxExperts];
     __shared__ std::int32_t routed[kMaxEntries];
     __shared__ std::int32_t warp_totals[2][kRouteWarps];
     const int i = static_cast<int>(threadIdx.x), lane = i & 31, warp = i >> 5;
-    for (int e = i; e < kMaxExperts; e += kRouteThreads) { count[e] = 0; }
+    for (int e = i; e < kMaxExperts; e += kRouteThreads) {
+        count[e]      = 0;
+        columns_of[e] = 0U;
+    }
+    if (i == 0) { repeated = 0; }
     __syncthreads();
     const int id     = i < entries ? __ldcg(ids + i) : 0;
     const bool valid = i < entries && id >= 0 && id < experts;
+    const int column = i / top_k;
     if (i < entries) {
         routed[i] = id;
         if (route_log != nullptr) { route_log[i] = id; }
     }
-    if (valid) { atomicAdd(&count[id], 1); }
+    if (valid) {
+        atomicAdd(&count[id], 1);
+        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { atomicExch(&repeated, 1); }
+    }
     __syncthreads();
     // Experts 2i and 2i + 1: an inclusive scan of the thread's count and used-expert sums.
     const int e0 = 2 * i, e1 = 2 * i + 1;
@@ -184,14 +197,21 @@ __device__ void dispatch_ordered(const std::int32_t* ids, int entries, int exper
     }
     __syncthreads();
     if (valid) {
+        // The earlier entries routed to this expert: one in each earlier column that routed to it, as a column's ids
+        // are distinct. A column of -inf logits can route one expert twice; then every earlier entry is counted.
         int rank = 0;
-        for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        if (repeated == 0) {
+            rank = __popc(columns_of[id] & ((1U << column) - 1U));
+        } else {
+            for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        }
         dispatch.entries[cursor[id] + rank] = i;
     }
 }
 
 // K1c: see the file comment. Grid (ceil((E + 1) / 8), ceil(T / 8)); dynamic shared memory holds
-// the CTA's columns of x (count * kHidden BF16), later the group's logits.
+// the CTA's columns of x (count * H BF16), later the group's logits.
+template <int H>
 __global__ void __launch_bounds__(kRouteThreads)
     hc_route_kernel(const bf16* __restrict__ x, int columns, RouterRows rows, int experts,
                     int top_k,
@@ -206,19 +226,19 @@ __global__ void __launch_bounds__(kRouteThreads)
     const int total        = experts + 1; // logits rows
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int row  = static_cast<int>(blockIdx.x) * kRouteWarps + warp;
-    constexpr int chunks = kHidden / 8;
+    constexpr int chunks = H / 8;
 
     // 1. Weights first: the warp's row, before x is staged (projection_fp32's decode mapping).
-    uint4 loaded[kLaneChunks];
+    uint4 loaded[kLaneChunks<H>];
     if (row < total) {
-        const uint4* w = row_start(rows, row);
+        const uint4* w = row_start<H>(rows, row);
 #pragma unroll
-        for (int i = 0; i < kLaneChunks; ++i) {
+        for (int i = 0; i < kLaneChunks<H>; ++i) {
             loaded[i] = detail::ld_nc_na_16(w + lane + 32 * i);
         }
     }
     const auto* xs =
-        reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(first_column) * kHidden);
+        reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(first_column) * H);
     for (int i = static_cast<int>(threadIdx.x); i < count * chunks; i += kRouteThreads) {
         cp_async_mem<16>(staged + i, xs + i);
     }
@@ -231,7 +251,7 @@ __global__ void __launch_bounds__(kRouteThreads)
     if (row < total) {
         float sums[kRouteColumns] = {};
 #pragma unroll
-        for (int i = 0; i < kLaneChunks; ++i) {
+        for (int i = 0; i < kLaneChunks<H>; ++i) {
             const int chunk = lane + 32 * i;
             const bf16* wv  = reinterpret_cast<const bf16*>(&loaded[i]);
             float wf[8];
@@ -268,7 +288,7 @@ __global__ void __launch_bounds__(kRouteThreads)
     __syncthreads();
     if (last == 0) { return; }
     __threadfence();
-    // count * total floats, within the count * kHidden BF16 of the staged columns.
+    // count * total floats, within the count * H BF16 of the staged columns.
     auto* column_logits = reinterpret_cast<float*>(staged);
     for (int i = static_cast<int>(threadIdx.x); i < count * total; i += kRouteThreads) {
         column_logits[i] = __ldcg(logits + static_cast<std::size_t>(first_column) * total + i);
@@ -290,7 +310,7 @@ __global__ void __launch_bounds__(kRouteThreads)
     __syncthreads();
     if (last == 0) { return; }
     __threadfence();
-    dispatch_ordered(ids, columns * top_k, experts, dispatch, route_log);
+    dispatch_ordered(ids, columns * top_k, top_k, experts, dispatch, route_log);
 }
 
 } // namespace
@@ -329,12 +349,12 @@ void hc_fused_read(Tensor& residual, const Tensor& y, const Tensor& prev_inject,
                 norm_weight.dtype == DType::FP32 && norm_weight.is_contiguous(),
             "residual, y and x must be contiguous BF16, the injects and the norm weight FP32");
     require(T >= 1 && T <= kHcInt8MaxColumns, "serves 1..16 columns");
-    require(H == kHidden && streams == kStreams && residual.ne[0] == streams * H &&
+    require((H == kHidden || H == kHiddenQwen4) && streams == kStreams && residual.ne[0] == streams * H &&
                 y.ne[0] == H && y.ne[1] == T && out.x.ne[1] == T &&
                 prev_inject.ne[0] == streams && prev_inject.ne[1] == T &&
                 out.inject.ne[0] == streams && out.inject.ne[1] == T &&
                 norm_weight.numel() == residual.ne[0] && down.n == rank + streams,
-            "shapes disagree (S = 4, H = 2560, the down copy with its injection rows)");
+            "shapes disagree (S = 4, H = 2560 or 2048, the down copy with its injection rows)");
     require(detail::hc_mix_int8_fused_supported(down, up, H, streams, rank, T),
             "the int8 mixer does not serve these copies");
     require(aligned16(residual.data) && aligned16(y.data) && aligned16(out.x.data),
@@ -438,10 +458,9 @@ void hc_fused_read(Tensor& residual, const Tensor& y, const Tensor& prev_inject,
         }
     }
     const int count = std::min(T, kRouteColumns);
-    hc_route_kernel<<<dim3((total + kRouteWarps - 1) / kRouteWarps,
-                           (T + kRouteColumns - 1) / kRouteColumns),
-                      kRouteThreads, static_cast<std::size_t>(count) * kHidden * sizeof(bf16),
-                      stream>>>(
+    auto* route = H == kHiddenQwen4 ? hc_route_kernel<kHiddenQwen4> : hc_route_kernel<kHidden>;
+    route<<<dim3((total + kRouteWarps - 1) / kRouteWarps, (T + kRouteColumns - 1) / kRouteColumns), kRouteThreads,
+            static_cast<std::size_t>(count) * H * sizeof(bf16), stream>>>(
         static_cast<const bf16*>(out.x.data), T, rows, experts, top_k,
         static_cast<float*>(out.logits.data), static_cast<std::int32_t*>(routing.ids.data),
         static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), d,

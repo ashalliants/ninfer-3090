@@ -71,7 +71,7 @@ struct Dims {
     static constexpr int kDownCtas           = H / kDownRows;                  // 40
     static constexpr int kXGroups            = H / canon::kA8Values;           // 80
     static constexpr int kHGroups            = I / canon::kA8Values;           // 20
-    __host__ __device__ static constexpr int registers_row_blocks() { return I / kRegistersRows; } // 80 items per job (the register variant)
+    __host__ __device__ static constexpr int registers_row_blocks() { return I / kRegistersRows; } // items per job of the register variant (80 for QwenDims)
     // The expert's activation between gate/up and down, and which down formats the model's records use: Qwen's
     // records have Q2_0 or IQ4_NL downs (32- and 64-value blocks) and a plain SwiGLU.
     static constexpr bool kKQuantDowns = KQuantDowns;
@@ -440,8 +440,12 @@ __global__ void __launch_bounds__(kRouteDispatchThreads)
     __shared__ std::int32_t cursor[kRouteDispatchThreads];
     __shared__ std::int32_t warp_totals[2][kDispatchThreads / 32];
     __shared__ std::int32_t routed[kRouteDispatchEntries];
+    __shared__ unsigned columns_of[kRouteDispatchThreads]; // bit t: column t routed to the expert
+    __shared__ int repeated;                               // a column routed one expert twice
     const int i = threadIdx.x, warp = i / 32;
-    count[i]    = 0;
+    count[i]      = 0;
+    columns_of[i] = 0U;
+    if (i == 0) { repeated = 0; }
     constexpr int kUnused = kDispatchThreads / 32 - kRouteDispatchWarps;
     if (i < 2 * kUnused) { warp_totals[i / kUnused][kRouteDispatchWarps + i % kUnused] = 0; }
     if (warp < columns) { route_column(logits, experts, top_k, warp, i % 32, ids, weights, shared_gate); }
@@ -450,19 +454,29 @@ __global__ void __launch_bounds__(kRouteDispatchThreads)
     const int entries = columns * top_k;
     const int id      = i < entries ? ids[i] : 0;
     const bool valid  = i < entries && id >= 0 && id < experts;
+    const int column = i / top_k;
     if (i < entries) {
         routed[i] = id;
         if (route_log != nullptr) { route_log[i] = id; }
     }
-    if (valid) { atomicAdd(&count[id], 1); }
+    if (valid) {
+        atomicAdd(&count[id], 1);
+        if ((atomicOr(&columns_of[id], 1U << column) & (1U << column)) != 0U) { atomicExch(&repeated, 1); }
+    }
     __syncthreads();
     const int c = count[i];
     if (i < experts) { dispatch.counts[i] = c; }
     dispatch_scan(c, experts, dispatch.offsets, cursor, dispatch.jobs, dispatch.job_count, warp_totals);
     __syncthreads();
     if (valid) {
+        // The earlier entries routed to this expert: one in each earlier column that routed to it, as a column's ids
+        // are distinct. A column of -inf logits can route one expert twice; then every earlier entry is counted.
         int rank = 0;
-        for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        if (repeated == 0) {
+            rank = __popc(columns_of[id] & ((1U << column) - 1U));
+        } else {
+            for (int j = 0; j < i; ++j) { rank += routed[j] == id ? 1 : 0; }
+        }
         dispatch.entries[cursor[id] + rank] = i;
     }
 }
@@ -811,14 +825,16 @@ __global__ void __launch_bounds__(kThreads)
 // (so it applies SwiGLU itself and the kernel needs no shared memory), and the activations are the
 // call's precast planes read in place.
 //
-// Why the outputs are the staged kernel's bits (canonical_ggml.h steps 4-5): a gate/up row has 80
-// sub-blocks, so canonical lane partial l (l < 32) receives, in this order, the fma of sub-blocks l,
-// l + 32 and, for l < 16 only, l + 64; then the butterfly adds the partials at 16, 8, 4, 2, 1. Here
-// lane l holds partial l of both rows, gate g[l] and up u[l]:
-//   - passes 1 and 2: every lane decodes sub-block s = l + 32 * pass of both rows and applies
-//     canon::accumulate to g[l] and u[l], exactly as row_dots does;
-//   - pass 3: lane l < 16 decodes the gate row's sub-block 64 + l, lane l >= 16 the up row's
-//     sub-block 64 + (l - 16). Every lane forms the two operands of that sub-block's fma for each
+// Why the outputs are the staged kernel's bits (canonical_ggml.h steps 4-5): canonical lane partial l
+// (l < 32) of a row receives, in this order, the fma of sub-blocks l, l + 32, ... below the row's count
+// (80 for Flash-Next's rows: l + 64 for l < 16 only; 64 for Qwen4-35B-A3B's: exactly two each); then the
+// butterfly adds the partials at 16, 8, 4, 2, 1. Here lane l holds partial l of both rows, gate g[l]
+// and up u[l]:
+//   - the full passes (2 for both shapes): every lane decodes sub-block s = l + 32 * pass of both rows
+//     and applies canon::accumulate (and, for the affine K-quants, canon::accumulate_offset) to g[l]
+//     and u[l], exactly as row_dots does;
+//   - a half pass (rows of 80 only): lane l < 16 decodes the gate row's sub-block 64 + l, lane
+//     l >= 16 the up row's sub-block 64 + (l - 16). Every lane forms the two operands of that sub-block's fma for each
 //     column, the scale product c * d (canon::mul_rn) and float(P); a __shfl_down_sync by 16 moves
 //     lane l + 16's pair (the up row's sub-block 64 + l) to lane l, and only lanes l < 16 apply
 //     fma(c * d, float(P), partial) to g[l] with their own pair and to u[l] with the received one.
@@ -851,39 +867,15 @@ __device__ __forceinline__ int sub_product(const moe::device::Sub& w, const int4
     return w.m0 * lo + w.m1 * hi;
 }
 
-// The canonical rowdots of one gate row and one up row (global memory, wherever the record lives)
-// against n <= NC precast columns (codes cq[c], scales cd[c]: the column's planes), the whole warp;
-// every lane returns gate row value g[c] and up row value u[c]. See above for the order.
-template <class Dm, QType F, int NC>
-__device__ __forceinline__ void gate_up_pair(const std::uint8_t* gate, const std::uint8_t* up,
-                                             const std::int8_t* const (&cq)[NC], const float* const (&cd)[NC], int n,
-                                             float (&g)[NC], float (&u)[NC],
-                                             const typename moe::device::ExpertFormat<F>::Table& grid) {
-    using Format = moe::device::ExpertFormat<F>;
-    static_assert(Dm::kXGroups == 2 * 32 + 16, "the passes assume 80 sub-blocks a row");
+// The half pass of gate_up_pair (rows of 80 sub-blocks), balanced: the gate row's sub-blocks 64-79 on lanes 0-15,
+// the up row's on lanes 16-31.
+template <QType F, int NC>
+__device__ __forceinline__ void gate_up_half_pass(const std::uint8_t* gate, const std::uint8_t* up,
+                                                  const std::int8_t* const (&cq)[NC], const float* const (&cd)[NC],
+                                                  int n, float (&g)[NC], float (&u)[NC],
+                                                  const typename moe::device::ExpertFormat<F>::Table& grid) {
+    using Format   = moe::device::ExpertFormat<F>;
     const int lane = threadIdx.x % 32;
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        g[c] = 0.0F;
-        u[c] = 0.0F;
-    }
-#pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int s               = lane + 32 * pass;
-        const moe::device::Sub wg = Format::decode(gate, s, grid);
-        const moe::device::Sub wu = Format::decode(up, s, grid);
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            if (c < n) {
-                const int4* a  = reinterpret_cast<const int4*>(cq[c] + s * canon::kA8Values);
-                const int4 a0  = a[0], a1 = a[1];
-                const float da = cd[c][s];
-                g[c]           = canon::accumulate(g[c], wg.c, da, sub_product(wg, a0, a1));
-                u[c]           = canon::accumulate(u[c], wu.c, da, sub_product(wu, a0, a1));
-            }
-        }
-    }
-    // Pass 3, balanced: the gate row's sub-blocks 64-79 on lanes 0-15, the up row's on lanes 16-31.
     const int s              = 64 + (lane & 15);
     const moe::device::Sub w = Format::decode(lane < 16 ? gate : up, s, grid);
 #pragma unroll
@@ -901,6 +893,52 @@ __device__ __forceinline__ void gate_up_pair(const std::uint8_t* gate, const std
             }
         }
     }
+}
+
+// The canonical rowdots of one gate row and one up row (global memory, wherever the record lives)
+// against n <= NC precast columns (codes cq[c], scales cd[c]: the column's planes), the whole warp;
+// every lane returns gate row value g[c] and up row value u[c]. See above for the order.
+template <class Dm, QType F, int NC>
+__device__ __forceinline__ void gate_up_pair(const std::uint8_t* gate, const std::uint8_t* up,
+                                             const std::int8_t* const (&cq)[NC], const float* const (&cd)[NC], int n,
+                                             float (&g)[NC], float (&u)[NC],
+                                             const typename moe::device::ExpertFormat<F>::Table& grid) {
+    using Format = moe::device::ExpertFormat<F>;
+    constexpr int kFullPasses = Dm::kXGroups / 32;
+    constexpr bool kHalfPass  = Dm::kXGroups % 32 == 16;
+    static_assert(Dm::kXGroups % 16 == 0, "the passes take 32 sub-blocks a row, then at most one half pass of 16");
+    static_assert(!(kHalfPass && moe::device::kAffineExpert<F>), "the half pass applies no K-quant offset");
+    const int lane = threadIdx.x % 32;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        g[c] = 0.0F;
+        u[c] = 0.0F;
+    }
+#pragma unroll
+    for (int pass = 0; pass < kFullPasses; ++pass) {
+        const int s               = lane + 32 * pass;
+        const moe::device::Sub wg = Format::decode(gate, s, grid);
+        const moe::device::Sub wu = Format::decode(up, s, grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                const int4* a  = reinterpret_cast<const int4*>(cq[c] + s * canon::kA8Values);
+                const int4 a0  = a[0], a1 = a[1];
+                const float da = cd[c][s];
+                g[c]           = canon::accumulate(g[c], wg.c, da, sub_product(wg, a0, a1));
+                if constexpr (moe::device::kAffineExpert<F>) {
+                    g[c] = canon::accumulate_offset(g[c], wg.o, da, code_sum<F>(a0, a1));
+                }
+                u[c] = canon::accumulate(u[c], wu.c, da, sub_product(wu, a0, a1));
+                if constexpr (moe::device::kAffineExpert<F>) {
+                    u[c] = canon::accumulate_offset(u[c], wu.o, da, code_sum<F>(a0, a1));
+                }
+            }
+        }
+    }
+    if constexpr (kHalfPass) {
+        gate_up_half_pass<F, NC>(gate, up, cq, cd, n, g, u, grid);
+    }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
 #pragma unroll
@@ -911,8 +949,9 @@ __device__ __forceinline__ void gate_up_pair(const std::uint8_t* gate, const std
     }
 }
 
-// A co-resident grid (coresident_grid) loops over the pass's (row block, job) items, job-major: item
-// i is row block i % 80 of job i / 80, and its warp w computes intermediate 8 (i % 80) + w, gate and
+// A co-resident grid (coresident_grid) loops over the pass's (row block, job) items, job-major: with
+// B = Dm::registers_row_blocks() (80 for Flash-Next, 64 for Qwen4-35B-A3B), item i is row block i % B
+// of job i / B, and its warp w computes intermediate 8 (i % B) + w, gate and
 // up rows, then SwiGLU, and h in FP32 to the entry's row of h_rows ([entries][kIntermediate]), as
 // gate_up_kernel does. The columns' codes and scales are the call's precast planes (xq, xd), read
 // where they are. No shared memory and no barrier: the warps of a block are independent.
@@ -1242,14 +1281,20 @@ void launch_pass_nc(QType down, const bf16* x, const MoeDispatch& dispatch, cons
         return e;
     });
     bool staged = true;
-    if constexpr (P && Dm::kXGroups == 2 * 32 + 16) { // the register variant's passes assume 80 sub-blocks a row
+    // The register variant's passes: whole passes of 32 sub-blocks, then at most a half pass, which applies no
+    // K-quant offset. Not built for DeepSeek's shape (Dsv4Dims), whose route refuses it.
+    constexpr bool kRegistersFit =
+        !Dm::kKQuantDowns &&
+        (Dm::kXGroups % 32 == 0 || (Dm::kXGroups % 32 == 16 && !moe::device::kAffineExpert<F>));
+    if constexpr (P && kRegistersFit) {
         if (registers) {
             launch_gate_up_registers<Dm, F, NC>(dispatch, source, g, top_k, job_records, flags, base, jobs, h_rows, precast,
-                                            stream);
+                                                stream);
             staged = false;
         }
     } else {
-        require(!registers, "the register gate/up variant is built for 80 sub-blocks a row only");
+        require(!registers, "the register gate/up variant needs the precast input, and is built for [E, 2560, 640] "
+                            "and [E, 2048, 512] only");
     }
     if (staged) {
         gate_up_kernel<Dm, F, NC, P><<<dim3(Dm::kGateUpCtas, jobs), kThreads, gate_up_smem, stream>>>(
@@ -1872,11 +1917,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     if (x.ne[0] == moe::kQwen4A3bShape.hidden) {
         // Qwen4-35B-A3B's [E, 2048, 512] records: the narrow kernels at that shape serve every width (a job of more
-        // than 8 columns takes several passes); no wide route, CPU channel or caller's cast is built for it.
-        require(input.codes == nullptr && input.scales == nullptr,
-                "the [E, 2048, 512] experts take no caller's A8 input (it is built for [E, 2560, 640] only)");
+        // than 8 columns takes several passes); no wide route is built for it. A caller's cast (hc_fused_read's
+        // planes) takes the place of the precast planes, as at [E, 2560, 640].
         moe_experts_narrow(moe::kQwen4A3bShape, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
-                           wait_for_cpu);
+                           wait_for_cpu, input);
         return;
     }
     require(x.ne[0] == moe::kHidden && outputs.ne[0] == moe::kHidden && outputs.ne[1] == x.ne[1] * top_k &&
@@ -2038,7 +2082,7 @@ bool qwen4_block_down_record(QType gate_up, QType down) noexcept {
 template <class Dm>
 void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, const MoeDispatch& dispatch,
                          const MoeExpertSource& source, std::int32_t top_k, std::int32_t max_jobs, void* workspace,
-                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu) {
+                         Tensor& outputs, cudaStream_t stream, bool wait_for_cpu, MoeA8Input input) {
     const Geometry g  = device_geometry(geometry);
     const auto layout = carve_workspace(workspace, max_jobs, outputs.ne[1], source.precast_input ? x.ne[1] : 0,
                                         Dm::kHidden, Dm::kIntermediate);
@@ -2057,7 +2101,11 @@ void narrow_shape_passes(const moe::RecordGeometry& geometry, const Tensor& x, c
     PrecastInput precast;
     PrecastJob precast_job;
     int precast_job_ctas = 0;
-    if (source.precast_input) {
+    if (input.codes != nullptr) {
+        // The caller's cast (hc_fused_read's planes): the kernels read it as they read their own precast planes.
+        precast.q = const_cast<std::int8_t*>(input.codes);
+        precast.d = const_cast<float*>(input.scales);
+    } else if (source.precast_input) {
         const std::int64_t groups = static_cast<std::int64_t>(x.ne[1]) * Dm::kXGroups;
         const int precast_ctas =
             grid_blocks(groups * kPrecastLanes, kThreads, kGridMaxX, "precast input exceeds the launch grid");
@@ -2125,8 +2173,13 @@ std::size_t moe_experts_narrow_workspace_bytes(moe::MoeShape shape, std::int32_t
 
 void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                         std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream,
-                        bool wait_for_cpu) {
+                        bool wait_for_cpu, MoeA8Input input) {
     require(known_shape(shape), "no narrow route is built for this expert shape");
+    const bool cast_given = input.codes != nullptr || input.scales != nullptr;
+    require(!cast_given || (is_shape<Qwen4A3bDims>(shape) && input.codes != nullptr && input.scales != nullptr &&
+                            reinterpret_cast<std::uintptr_t>(input.codes) % 16 == 0 &&
+                            reinterpret_cast<std::uintptr_t>(input.scales) % 16 == 0),
+            "a caller's A8 input needs both 16-byte aligned planes, and the narrow route takes one at [E, 2048, 512] only");
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     require(x.ne[0] == shape.hidden && outputs.ne[0] == shape.hidden && outputs.ne[1] == x.ne[1] * top_k && top_k > 0,
             "experts geometry differs from the expert shape");
@@ -2145,9 +2198,12 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
             "the narrow route of this expert shape has no CPU-served misses (built for [E, 2560, 640] and "
             "[E, 2048, 512] only)");
     if (cpu_served(x, source)) { require_cpu_channel(x, source); }
-    require(source.gate_up_variant == GateUpVariant::Staged,
-            "the narrow route of this expert shape has the staged gate/up kernel only (GateUpVariant::Registers is "
-            "built for [E, 2560, 640] only)");
+    // GateUpVariant::Registers: [E, 2048, 512] only (DeepSeek's IQ1/IQ2 gate/up rows keep the staged kernel), reading
+    // the precast input or the caller's cast.
+    require(source.gate_up_variant == GateUpVariant::Staged ||
+                (is_shape<Qwen4A3bDims>(shape) && (source.precast_input || cast_given)),
+            "the narrow route's register gate/up kernel (GateUpVariant::Registers) is built for [E, 2048, 512] and "
+            "reads the precast input: set precast_input");
     // Everything that can refuse the call is checked here, before the first launch: launches are asynchronous, so a
     // refusal after one would leave queued writes to the caller's workspace and staging memory behind an exception.
     const bool dsv4 = is_shape<Dsv4Dims>(shape);
@@ -2173,10 +2229,11 @@ void moe_experts_narrow(moe::MoeShape shape, const Tensor& x, const MoeDispatch&
                 "precast input exceeds INT_MAX groups");
     }
     if (dsv4) {
-        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true);
+        narrow_shape_passes<Dsv4Dims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, true,
+                                      MoeA8Input{});
     } else {
         narrow_shape_passes<Qwen4A3bDims>(geometry, x, dispatch, source, top_k, max_jobs, workspace, outputs, stream,
-                                          wait_for_cpu);
+                                          wait_for_cpu, input);
     }
 }
 

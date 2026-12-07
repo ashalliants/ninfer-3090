@@ -65,6 +65,9 @@ namespace detail {
 struct ReduceMax {
     __device__ static unsigned apply(unsigned a, unsigned b) { return a > b ? a : b; }
 };
+struct ReduceMin {
+    __device__ static unsigned apply(unsigned a, unsigned b) { return a < b ? a : b; }
+};
 struct ReduceAnd {
     __device__ static unsigned apply(unsigned a, unsigned b) { return a & b; }
 };
@@ -103,6 +106,14 @@ __device__ __forceinline__ unsigned masked_reduce_max(unsigned mask, unsigned va
     return __reduce_max_sync(mask, value);
 #else
     return detail::shuffle_reduce<detail::ReduceMax>(mask, value);
+#endif
+}
+
+__device__ __forceinline__ unsigned masked_reduce_min(unsigned mask, unsigned value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(mask, value);
+#else
+    return detail::shuffle_reduce<detail::ReduceMin>(mask, value);
 #endif
 }
 

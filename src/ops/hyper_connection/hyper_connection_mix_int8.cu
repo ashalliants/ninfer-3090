@@ -12,10 +12,11 @@
 //
 // K1b int8 hc_up_collapse_int8: a warp per 4 features d (its 16 W_up rows s*H + d, s = 0..3, are
 // one mma tile: tile row 4s + j is row s*H + d0 + j), 8 warps per CTA. Every CTA sums the partials
-// in the order s = 0..S-1 into z and forms m = SiLU(z / S) in FP32 shared memory as the BF16 K1b
-// does (CTA 0 also writes the injects). Per group of 32 values: the codes become FP16 pairs
-// exactly, m is split into hi = f16(m) and lo = f16(m - hi), and two mma.sync per 16 values give
-// the group's hi and lo sums in FP32; acc += s * (hi sum + lo sum). Columns are the mma's N (8 per
+// in the order s = 0..S-1 into z and forms m = SiLU(z / S) as the BF16 K1b does (CTA 0 also writes
+// the injects), split once per CTA into hi = f16(m) and lo = f16(m - hi) and kept in shared memory
+// as the mma's B operands (each warp splitting its own copy of every value cost 15% of the kernel at
+// T = 3). Per group of 32 values: the codes become FP16 pairs exactly, and two mma.sync per 16
+// values give the group's hi and lo sums in FP32; acc += s * (hi sum + lo sum). Columns are the mma's N (8 per
 // tile, two tiles at T > 8); a column's sums depend only on its own m, so they do not depend on T.
 // The collapse pairs the lanes holding a feature's four streams and each writes one (d, t): x =
 // bf16((1/S) * sum_s sigmoid(u_s) * Rn_s), s in order.
@@ -37,6 +38,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace detail {
@@ -45,7 +47,8 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kStreams      = 4;
-constexpr int kHidden       = 2560;
+constexpr int kHidden       = 2560; // Qwen3.8-Flash-Next's mixers
+constexpr int kHiddenQwen4  = 2048; // Qwen4-35B-A3B's: K1b takes H as a template parameter
 constexpr int kMaxRank      = 512;
 constexpr int kMaxGroups    = kMaxRank / kHcInt8Group;
 constexpr int kWarpFeatures = 4; // d per warp: 4 features x 4 streams = one 16-row tile
@@ -53,7 +56,7 @@ constexpr int kUpWarps      = 8;
 constexpr int kUpThreads    = kUpWarps * 32;
 constexpr int kCtaFeatures  = kUpWarps * kWarpFeatures; // 80 CTAs: one wave on 82 SMs
 constexpr int kQuantThreads = 256;
-static_assert(kHidden % kCtaFeatures == 0 && kCtaFeatures == canon::kA8Values,
+static_assert(kHidden % kCtaFeatures == 0 && kHiddenQwen4 % kCtaFeatures == 0 && kCtaFeatures == canon::kA8Values,
               "every K1b warp is live and a CTA's features are one A8 group per column");
 
 __device__ __forceinline__ float h2f(unsigned short h) { return __half2float(__ushort_as_half(h)); }
@@ -114,22 +117,27 @@ __global__ void __launch_bounds__(kQuantThreads)
 // 32 features of x are then cast to A8 (ggml::quantize_q8_1_group, one column per thread) into
 // read.codes and read.scales, and CTA 0 zeroes the routing kernel's counters. `residual` is unused
 // then. Without Read, `read` is unused.
-template <int Tiles, bool Read> // Tiles: 8-column mma tiles, 1 for T <= 8, 2 for T <= 16
+// H: the hidden size (kHidden or kHiddenQwen4). A warp's arithmetic does not depend on it.
+template <int H, int Tiles, bool Read> // Tiles: 8-column mma tiles, 1 for T <= 8, 2 for T <= 16
 __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
     const float* __restrict__ partial, const float* __restrict__ inv_in,
     const bf16* __restrict__ residual, const float* __restrict__ norm_weight,
     const std::int8_t* __restrict__ codes, const unsigned short* __restrict__ scales, int rank,
     int down_rows, int columns, float* __restrict__ inject, bf16* __restrict__ x,
     HcMixReadTail read) {
-    __shared__ __align__(16) float m[kHcMixFusedMaxColumns * (kMaxRank + 4)]; // [T][rank + 4]
+    // m's mma B operands, split once here for every warp: [T][rank / 4 + 1] quads of values 4 q .. 4 q + 3, each
+    // {hi(0, 1), hi(2, 3), lo(0, 1), lo(2, 3)} as FP16 pairs (split_f16). The row stride, = 1 mod 8 quads, puts a
+    // quarter-warp's two columns on distinct banks.
+    __shared__ uint4 m_frag[kHcMixFusedMaxColumns * (kMaxRank / 4 + 1)];
     __shared__ float inv[kStreams * kHcMixFusedMaxColumns];                   // [S][T]
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int g = lane >> 2, t4 = lane & 3, j = g & 3;
     const int d0        = (static_cast<int>(blockIdx.x) * kUpWarps + warp) * kWarpFeatures;
-    const bool live     = d0 < kHidden; // warp-uniform
-    constexpr int width = kStreams * kHidden;
+    const bool live     = d0 < H; // warp-uniform
+    constexpr int width = kStreams * H;
     const int groups    = rank / kHcInt8Group;
-    const int ldm       = rank + 4; // = 4 mod 32: a quarter-warp's float4 B loads on distinct banks
+    const int quads     = rank / 4;
+    const int ldf       = quads + 1;
     if constexpr (Read) {
         if (blockIdx.x == 0 && static_cast<int>(threadIdx.x) < read.counter_words) {
             read.counters[threadIdx.x] = 0U;
@@ -138,8 +146,8 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
 
     // 1. Weights first: this thread's 8 codes of each group in tile rows g (stream g / 4) and g + 8
     //    (stream 2 + g / 4) and the two rows' scales.
-    const std::int64_t row_lo = static_cast<std::int64_t>(g >> 2) * kHidden + (live ? d0 + j : 0);
-    const std::int64_t row_hi = row_lo + 2 * kHidden;
+    const std::int64_t row_lo = static_cast<std::int64_t>(g >> 2) * H + (live ? d0 + j : 0);
+    const std::int64_t row_hi = row_lo + 2 * H;
     uint2 q_lo[kMaxGroups], q_hi[kMaxGroups];
     unsigned short s_lo[kMaxGroups], s_hi[kMaxGroups];
 #pragma unroll
@@ -155,21 +163,35 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
         }
     }
 
-    // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S); CTA 0 writes the injects.
+    // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S), stored as its mma operands (four values a
+    //    thread); CTA 0 writes the injects.
     const float inv_streams = 1.0F / static_cast<float>(kStreams);
-#pragma unroll 4
-    for (int i = static_cast<int>(threadIdx.x); i < down_rows * columns; i += kUpThreads) {
-        const int k = i / columns, t = i - k * columns;
+    const auto z_over_streams = [&](int k, int t) {
         float z = 0.0F;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             z += partial[(static_cast<std::int64_t>(s) * down_rows + k) * columns + t];
         }
-        const float v = z * inv_streams;
-        if (k < rank) {
-            m[t * ldm + k] = v * sigmoidf(v);
-        } else if (inject != nullptr && blockIdx.x == 0) {
-            inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+        return z * inv_streams;
+    };
+#pragma unroll 2
+    for (int i = static_cast<int>(threadIdx.x); i < quads * columns; i += kUpThreads) {
+        const int q = i / columns, t = i - q * columns;
+        float mv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float v = z_over_streams(4 * q + e, t);
+            mv[e]         = v * sigmoidf(v);
+        }
+        uint4 f;
+        split_f16(mv[0], mv[1], f.x, f.z);
+        split_f16(mv[2], mv[3], f.y, f.w);
+        m_frag[t * ldf + q] = f;
+    }
+    if (inject != nullptr && blockIdx.x == 0) {
+        for (int i = static_cast<int>(threadIdx.x); i < (down_rows - rank) * columns; i += kUpThreads) {
+            const int r = i / columns, t = i - r * columns;
+            inject[static_cast<std::int64_t>(t) * kStreams + r] = 2.0F * sigmoidf(z_over_streams(rank + r, t));
         }
     }
     for (int i = static_cast<int>(threadIdx.x); i < kStreams * columns; i += kUpThreads) {
@@ -206,16 +228,13 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
                                             i8x2_to_half2<true>(wl), i8x2_to_half2<true>(wh)};
 #pragma unroll
                 for (int tile = 0; tile < Tiles; ++tile) {
-                    const int n    = g + 8 * tile;
-                    const float4 b = n < columns
-                                         ? *reinterpret_cast<const float4*>(
-                                               m + n * ldm + i * kHcInt8Group + t4 * 8 + h * 4)
-                                         : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-                    std::uint32_t bh0, bl0, bh1, bl1;
-                    split_f16(b.x, b.y, bh0, bl0);
-                    split_f16(b.z, b.w, bh1, bl1);
-                    mma_f16(hi[tile], a, bh0, bh1);
-                    mma_f16(lo[tile], a, bl0, bl1);
+                    // Values 32 i + 8 t4 + 4 h .. + 3 of column n: quad 8 i + 2 t4 + h (zero past the call's columns,
+                    // which is what splitting 0.0 gives).
+                    const int n   = g + 8 * tile;
+                    const uint4 f = n < columns ? m_frag[n * ldf + i * (kHcInt8Group / 4) + t4 * 2 + h]
+                                                : make_uint4(0U, 0U, 0U, 0U);
+                    mma_f16(hi[tile], a, f.x, f.y);
+                    mma_f16(lo[tile], a, f.z, f.w);
                 }
             }
             const float sl = h2f(s_lo[i]), sh = h2f(s_hi[i]);
@@ -238,7 +257,7 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
     float w_norm[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        w_norm[s] = norm_weight[static_cast<std::int64_t>(s) * kHidden + d];
+        w_norm[s] = norm_weight[static_cast<std::int64_t>(s) * H + d];
     }
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
@@ -254,12 +273,12 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) {
                 const std::int64_t at = static_cast<std::int64_t>(t) * width +
-                                        static_cast<std::int64_t>(s) * kHidden + d;
+                                        static_cast<std::int64_t>(s) * H + d;
                 float r;
                 if constexpr (Read) {
                     const std::int64_t tt = t;
                     const float g         = read.inject[tt * kStreams + s];
-                    const float y         = __bfloat162float(read.y[tt * kHidden + d]);
+                    const float y         = __bfloat162float(read.y[tt * H + d]);
                     const float old       = __bfloat162float(read.residual[at]);
                     const bf16 folded     = __float2bfloat16_rn(__fmaf_rn(g, y, old));
                     read.residual[at] = folded;
@@ -270,7 +289,7 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
                 const float rn = r * inv[s * columns + t] * w_norm[s];
                 sum += sigmoidf(u[s]) * rn;
             }
-            x[static_cast<std::int64_t>(t) * kHidden + d] = __float2bfloat16_rn(sum * inv_streams);
+            x[static_cast<std::int64_t>(t) * H + d] = __float2bfloat16_rn(sum * inv_streams);
         }
     }
     if constexpr (Read) {
@@ -281,11 +300,11 @@ __global__ __launch_bounds__(kUpThreads, 1) void hc_up_collapse_int8_kernel(
         const int t = static_cast<int>(threadIdx.x);
         if (t < columns) {
             const bf16* group =
-                x + static_cast<std::int64_t>(t) * kHidden + blockIdx.x * kCtaFeatures;
+                x + static_cast<std::int64_t>(t) * H + blockIdx.x * kCtaFeatures;
             int words[canon::kA8Values / 4];
             const float d = ggml::quantize_q8_1_group(group, words);
             const std::int64_t g =
-                static_cast<std::int64_t>(t) * (kHidden / canon::kA8Values) + blockIdx.x;
+                static_cast<std::int64_t>(t) * (H / canon::kA8Values) + blockIdx.x;
             auto* out      = reinterpret_cast<int4*>(read.codes + g * canon::kA8Values);
             out[0]         = make_int4(words[0], words[1], words[2], words[3]);
             out[1]         = make_int4(words[4], words[5], words[6], words[7]);
@@ -307,10 +326,10 @@ bool hc_mix_int8_fused_supported(const HcInt8Weights& down, const HcInt8Weights&
                                  std::int32_t hidden, std::int32_t streams, std::int32_t rank,
                                  std::int32_t columns) noexcept {
     return int8_aligned(down) && int8_aligned(up) && columns >= 1 &&
-           columns <= kHcMixFusedMaxColumns && hidden == kHidden && streams == kStreams &&
-           rank > 0 && rank % kHcInt8Group == 0 && rank <= kMaxRank &&
-           down.k == kStreams * kHidden && (down.n == rank || down.n == rank + kStreams) &&
-           up.n == kStreams * kHidden && up.k == rank;
+           columns <= kHcMixFusedMaxColumns && (hidden == kHidden || hidden == kHiddenQwen4) &&
+           streams == kStreams && rank > 0 && rank % kHcInt8Group == 0 && rank <= kMaxRank &&
+           down.k == kStreams * hidden && (down.n == rank || down.n == rank + kStreams) &&
+           up.n == kStreams * hidden && up.k == rank;
 }
 
 void hc_mix_int8_fused(const Tensor& residual, const Tensor& norm_weight, const HcInt8Weights& down,
@@ -335,11 +354,15 @@ void hc_mix_int8_fused(const Tensor& residual, const Tensor& norm_weight, const 
         reinterpret_cast<const float*>(static_cast<const std::byte*>(partials) +
                                        hc_mix_fused_inv_offset(down.n, streams, columns));
     const bool fold = read != nullptr;
-    auto* kernel    = fold ? (columns <= 8 ? hc_up_collapse_int8_kernel<1, true>
-                                           : hc_up_collapse_int8_kernel<2, true>)
-                           : (columns <= 8 ? hc_up_collapse_int8_kernel<1, false>
-                                           : hc_up_collapse_int8_kernel<2, false>);
-    kernel<<<kHidden / kCtaFeatures, kUpThreads, 0, stream>>>(
+    const auto pick = [&](auto hidden) {
+        constexpr int H = decltype(hidden)::value;
+        return fold ? (columns <= 8 ? hc_up_collapse_int8_kernel<H, 1, true> : hc_up_collapse_int8_kernel<H, 2, true>)
+                    : (columns <= 8 ? hc_up_collapse_int8_kernel<H, 1, false> : hc_up_collapse_int8_kernel<H, 2, false>);
+    };
+    const int H  = x.ne[0];
+    auto* kernel = H == kHiddenQwen4 ? pick(std::integral_constant<int, kHiddenQwen4>{})
+                                     : pick(std::integral_constant<int, kHidden>{});
+    kernel<<<H / kCtaFeatures, kUpThreads, 0, stream>>>(
         partial, inv, fold ? nullptr : static_cast<const bf16*>(residual.data),
         static_cast<const float*>(norm_weight.data), up.codes, up.scales, rank, down.n, columns,
         inject != nullptr ? static_cast<float*>(inject->data) : nullptr,

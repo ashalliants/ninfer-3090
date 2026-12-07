@@ -591,6 +591,11 @@ struct ProgramOptions {
     // mixer, the router, routing, dispatch and the A8 cast of x). Requires hc_int8. Bitwise the
     // outputs of hc_int8 alone; the workspace terms add Forward::hc_fused_read_workspace_bytes.
     bool hc_fused_read = false;
+    // hc_int8 and hc_fused_read were set by the model's default, not asked for: the Program makes the
+    // copies only when the expert cache still holds at least 95% of the experts beside them (Qwen4-35B-A3B on sm_80+,
+    // whose int8 copies otherwise cost more in expert misses than they save), and turns both off
+    // otherwise, with a startup line.
+    bool hc_int8_auto = false;
     // FlashNextOptions::ngram_flag_wait: a single-row plain round and an MTP verification run as one
     // graph (ngram_rows_in_graph): the front, wait_flag_sequence (core/host_flag_wait.h) on the
     // Program's mapped flag, the rows' copy from the pinned block, the back. The host reads the rows

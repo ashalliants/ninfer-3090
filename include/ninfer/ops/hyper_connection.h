@@ -101,15 +101,15 @@ void hc_int8_quantize(const Weight& w, DeviceSpan codes, DeviceSpan scales, Devi
  *
  * Supported domain:
  *   BF16 form: down and up are contiguous BF16 weights registered with Linear for their [N, K];
- *   every T. The geometry S = 4, H = 2560, rank a multiple of 8 up to 512 is the one served
+ *   every T. The geometry S = 4, H = 2560 or 2048, rank a multiple of 8 up to 512 is the one served
  *   without Linear at T <= 16. Int8 form: down and up are HcInt8Weights (hc_int8_quantize) with
- *   16-byte aligned codes and scales, at S = 4, H = 2560, rank a multiple of 32 up to 512 and
+ *   16-byte aligned codes and scales, at S = 4, H = 2560 or 2048, rank a multiple of 32 up to 512 and
  *   1 <= T <= kHcInt8MaxColumns only (a caller runs wider calls on the BF16 weights); anything
  *   else is refused. residual is 16-byte aligned; eps > 0.
  *
  * Numeric:
  *   Arithmetic is FP32 from the represented inputs; the int8 form's weights are the codes' values
- *   q * s (exact in FP32). Two profiles: at T <= 16 with the S = 4, H = 2560 geometry every
+ *   q * s (exact in FP32). Two profiles: at T <= 16 with the S = 4, H = 2560 or 2048 geometry every
  *   intermediate (Rn, z, m, u) stays FP32 and only x is rounded to BF16, so a column's x and inject
  *   do not depend on T within 1..16; otherwise Rn, z, m and u are rounded to BF16 (the composed
  *   profile) and Linear's BF16 criterion applies to z and u. The int8 form (the first profile)
@@ -198,8 +198,8 @@ struct HcFusedReadOutputs {
  *   sum N_i = E + 1; outputs as HcFusedReadOutputs. 1 <= T <= kHcInt8MaxColumns.
  *
  * Supported domain:
- *   The int8 mixer's domain (hyper_connection_mix, int8 form: S = 4, H = 2560, rank a multiple of
- *   32 up to 512) with the injection rows; one to four router segments, each contiguous and
+ *   The int8 mixer's domain (hyper_connection_mix, int8 form: S = 4, H = 2560 or 2048, rank a
+ *   multiple of 32 up to 512) with the injection rows; one to four router segments, each contiguous and
  *   16-byte aligned; 1 <= E <= 512 and 1 <= top_k <= min(16, E). residual, y, x and the A8
  *   planes are 16-byte aligned; every tensor is contiguous. eps > 0.
  *

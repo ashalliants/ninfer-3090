@@ -77,6 +77,7 @@ const char* name(QType f) {
     case QType::GGML_REC_IQ3_S_IQ4_NL: return "iq3_s+iq4_nl";
     case QType::GGML_REC_IQ4_XS_IQ4_NL: return "iq4_xs+iq4_nl";
     case QType::GGML_REC_Q8_0_Q8_0: return "q8_0+q8_0";
+    case QType::GGML_REC_IQ4_XS_Q4_K: return "iq4_xs+q4_k";
     default: return "?";
     }
 }
@@ -123,7 +124,7 @@ std::vector<std::uint8_t> bank_bytes(QType format, int experts, std::uint64_t st
 
 std::uint64_t stride_of(QType format) { return (om::record_geometry(format, shape()).bytes + 255) / 256 * 256; }
 std::vector<QType> formats() {
-    if (g_qwen4) { return {QType::GGML_REC_Q8_0_Q8_0, QType::GGML_REC_IQ2_XS_IQ4_NL, QType::GGML_REC_IQ4_XS_IQ4_NL}; }
+    if (g_qwen4) { return {QType::GGML_REC_Q8_0_Q8_0, QType::GGML_REC_IQ2_XS_IQ4_NL, QType::GGML_REC_IQ4_XS_IQ4_NL, QType::GGML_REC_IQ4_XS_Q4_K}; }
     return {std::begin(kFormats), std::end(kFormats)};
 }
 

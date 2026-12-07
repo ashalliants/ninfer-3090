@@ -69,6 +69,153 @@
         "Where we lose: at 98K tokens of context open-jet reports 95.9 tok/s against our 94.0 (0.98x). syv-ai's batch mode reports about 1,035 tok/s at 64 requests; NInfer is built for one to eight.",
         "Quants differ: ours is this fork's Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet Unsloth's Q4_K_M. Conditions and sources for every figure: docs/performance.md, \"Qwen3.8-27B against the best published RTX 3090 figures\"."
       ]
+    },
+    {
+      "file": "rtx3090-qwen4-35b-a3b.svg",
+      "title": "Qwen4-35B-A3B on one RTX 3090: against other engines",
+      "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, on Unsloth's UD-IQ4_XS (the quant most reports use) and UD-Q4_K_XL (our published build). Every other bar is a third-party report (hatched): another machine, another prompt and an unstated power limit, none re-run by us. Read the order, not the ratios.",
+      "desc": "Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than every MTP and llama.cpp figure and than Strata's DFlash2 report, and slower than inference.rs's DFlash2 report on code.",
+      "date": "2026-12-07",
+      "gpu": "One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8",
+      "power": "315 W limit, throttle sampled through the run (power cap only)",
+      "footnote": "other engines' figures are third-party reported (hatched), not run here; sources in docs/performance.md",
+      "build": "11546b67 with --moe-gate-up-registers, int8 mixers by default (UD-IQ4_XS, 2026-12-07); v0.24.0 (UD-Q4_K_XL: MTP2 #724/#725, DFlash2 + MTP A/B, 2026-12-06)",
+      "panels": [
+        {
+          "type": "rows",
+          "title": "Decode, one request, against other engines (tok/s)",
+          "note": "Ours are the mean of five prompts (code, story, a word problem, Chinese, French); each reported figure is one number, usually on code. Ours on code, UD-IQ4_XS: 246.1 with MTP2, 244.8 with DFlash2 + MTP, 172.1 plain.",
+          "rows": [
+            {
+              "label": "Ours, DFlash2 + MTP",
+              "detail": "UD-IQ4_XS, greedy, 600 tokens, 32K context",
+              "value": 269.3,
+              "kind": "ours"
+            },
+            {
+              "label": "Ours, MTP2",
+              "detail": "UD-IQ4_XS, same prompts and sitting",
+              "value": 248.6,
+              "kind": "ours"
+            },
+            {
+              "label": "Ours, DFlash2 + MTP",
+              "detail": "UD-Q4_K_XL (our published build), v0.24.0",
+              "value": 223.6,
+              "kind": "alt"
+            },
+            {
+              "label": "Ours, MTP2",
+              "detail": "UD-Q4_K_XL, same prompts as above, v0.24.0",
+              "value": 206.2,
+              "kind": "alt"
+            },
+            {
+              "label": "inference.rs, DFlash2",
+              "detail": "UD-IQ4_XS, 3 drafts, code, 128K context",
+              "value": 265,
+              "kind": "reported"
+            },
+            {
+              "label": "Strata, DFlash2",
+              "detail": "UD-IQ4_XS, int8 KV, 41K context (203 at 249K), Windows",
+              "value": 259,
+              "kind": "reported"
+            },
+            {
+              "label": "FreeToken, MTP",
+              "detail": "UD-IQ4_XS, external Q8_0 MTP head, short code prompt",
+              "value": 198.0,
+              "kind": "reported"
+            },
+            {
+              "label": "Strata",
+              "detail": "UD-Q4_K_M, greedy; context and drafts not stated",
+              "value": 170.6,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp, patched MoE kernel, MTP K=2",
+              "detail": "UD-IQ4_XS, 4K context (stock K=1: 147.1)",
+              "value": 158.6,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp b12973, native MTP",
+              "detail": "UD-IQ4_XS, 57K context (109.6 without)",
+              "value": 147.6,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp b12969, stock",
+              "detail": "Q4_K_M, 64K context, benchmark run; drafts not stated",
+              "value": 113.5,
+              "kind": "reported"
+            },
+            {
+              "label": "llama.cpp b12973, MTP 2, tuned",
+              "detail": "UD-Q4_K_XL (our quant), 256K context, 14 GB expert cache",
+              "value": 109.7,
+              "kind": "reported"
+            }
+          ]
+        },
+        {
+          "type": "grouped",
+          "title": "Ours on UD-IQ4_XS: DFlash2 beside MTP, MTP2 and plain, per prompt (tok/s)",
+          "note": "Greedy, 600 tokens, A B B A (two server starts per arm, the median of three runs per cell, the two passes averaged), the server's own decode rate. DFlash2 + MTP gives up 1-10% to MTP2 on code, the story and Chinese.",
+          "groups": [
+            "code",
+            "story",
+            "word problem",
+            "maths",
+            "Chinese",
+            "French"
+          ],
+          "series": [
+            {
+              "name": "Ours, DFlash2 + MTP",
+              "kind": "ours",
+              "values": [
+                244.8,
+                200.2,
+                368.0,
+                313.0,
+                227.4,
+                306.2
+              ]
+            },
+            {
+              "name": "Ours, MTP2",
+              "kind": "alt",
+              "values": [
+                246.1,
+                222.7,
+                278.7,
+                272.6,
+                234.2,
+                261.4
+              ]
+            },
+            {
+              "name": "Ours, plain",
+              "kind": "prev",
+              "values": [
+                172.1,
+                171.8,
+                171.3,
+                171.6,
+                170.8,
+                171.2
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "Where we lose: inference.rs's DFlash2 report on code (265 against our 244.8 with DFlash2 + MTP and 246.1 with MTP2 on the same UD-IQ4_XS quant, 0.92-0.93x). Strata's 259 is below our six-prompt mean with DFlash2 (276.6, 1.07x; their prompt is not stated), though not our code, story and Chinese prompts. We are above every MTP and llama.cpp figure (1.24x FreeToken's 198 on code, 1.57-1.68x llama.cpp's MTP figures) and above inference.rs's plain 141 (172.1 on code).",
+        "Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine's 450 and seppia's 598 (seppia's is a block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, \"Qwen4-35B-A3B against other engines' reported RTX 3090 figures\"."
+      ]
     }
   ]
 }

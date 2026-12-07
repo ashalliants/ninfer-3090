@@ -700,8 +700,8 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
         }
     }
     // The CPU expert path (miss service, worker team) serves Qwen3.8-Flash-Next's experts [E, 2560, 640] and the
-    // routed Qwen4-35B-A3B's [256, 2048, 512] (ops::offloaded_moe::kQwen4A3bShape, the narrow route); the register
-    // gate/up variant and the int8 and fused-read mixer routes are built for Flash-Next's geometry only.
+    // routed Qwen4-35B-A3B's [256, 2048, 512] (ops::offloaded_moe::kQwen4A3bShape, the narrow route), as is the
+    // register gate/up variant; the int8 and fused-read mixer routes for hidden sizes 2560 and 2048.
     if (c.moe && (c.hidden_size != 2560 || c.moe->intermediate != 640)) {
         const std::string shape = " is built for Qwen3.8-Flash-Next's [E, 2560, 640] experts only, not this model's [" +
                                   std::to_string(c.moe->experts) + ", " + std::to_string(c.hidden_size) + ", " +
@@ -710,10 +710,10 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
                                c.moe->intermediate == ops::offloaded_moe::kQwen4A3bShape.intermediate;
         if (o.cpu_verify_misses && !qwen4_a3b) { refuse("--cpu-verify-misses" + shape); }
         if (o.prefill_cpu_share_num != 0 && !qwen4_a3b) { refuse("--prefill-cpu-share" + shape); }
-        if (o.moe_gate_up_registers) { refuse("--moe-gate-up-registers" + shape); }
+        if (o.moe_gate_up_registers && !qwen4_a3b) { refuse("--moe-gate-up-registers" + shape); }
     }
-    if (c.hidden_size != 2560) {
-        const std::string width = " is built for hidden size 2560 (Qwen3.8-Flash-Next) only, not this model's " +
+    if (c.hidden_size != 2560 && c.hidden_size != 2048) {
+        const std::string width = " is built for hidden sizes 2560 (Qwen3.8-Flash-Next) and 2048 (Qwen4-35B-A3B) only, not this model's " +
                                   std::to_string(c.hidden_size) + ": remove it";
         if (o.hc_fused_read) { refuse("--hc-fused-read" + width); }
         if (o.hc_int8) { refuse("--hc-int8" + width); }
@@ -1219,6 +1219,34 @@ public:
         allocated += plan_.bytes.cpu_misses;
         if (plan_.bytes.ngram_flag_wait != 0) { start_ngram_flag(); }
         allocated += plan_.bytes.ngram_flag_wait;
+        if (plan_.bytes.hc_int8_bytes != 0 && options_.hc_int8_auto && options_.expert_cache && c_.moe) {
+            // The default int8 mixers (ProgramOptions::hc_int8_auto) are made only when the expert cache still
+            // holds at least 95% of the experts beside them: the frames they cost are then the coldest experts'.
+            // RTX 3090: UD-IQ4_XS with DFlash2 keeps 9,974 of 10,239 frames and gains 5%; UD-Q4_K_XL, at about
+            // 73%, loses 165 frames to them and gains nothing measurable.
+            VramDemand demand;
+            demand.headroom    = options_.vram_headroom;
+            demand.elastic     = options_.vram_monitor && !options_.partial_ram_residency;
+            demand.graphs      = plan_.bytes.graph_bound;
+            demand.fixed       = plan_.bytes.fixed_bytes() - allocated; // the int8 copies among them
+            demand.frame_bytes = plan_.frame_stride;
+            demand.max_frames  = plan_.bytes.max_frames;
+            if (options_.expert_cache_bytes) {
+                // --expert-cache-mib caps the cache the same way the allocation below does, so a cap under 95%
+                // leaves the copies off.
+                demand.max_frames = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(*options_.expert_cache_bytes / plan_.frame_stride, demand.max_frames));
+            }
+            const VramSizing room = size_expert_frames(vram_->query(), demand);
+            if (static_cast<std::uint64_t>(room.frames) * 100 < static_cast<std::uint64_t>(plan_.bytes.max_frames) * 95) {
+                diagnostic("int8 hyper-connection mixers off: with them the expert cache would hold " +
+                           std::to_string(room.frames) + " of " + std::to_string(plan_.bytes.max_frames) +
+                           " frames, under 95% (--hc-int8 makes them anyway)");
+                plan_.bytes.hc_int8_bytes = 0;
+                options_.hc_int8          = false;
+                options_.hc_fused_read    = false;
+            }
+        }
         if (plan_.bytes.hc_int8_bytes != 0) {
             // --hc-int8: the int8 copies of every mixer the forward runs, made from the BF16 weights
             // (which stay loaded); the forward's mixers read them.
