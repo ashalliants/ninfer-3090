@@ -185,6 +185,12 @@ launch fails instantly with exit 127 (it still looks "completed"; read the outpu
 
 Do not wait idle on one while the other builds; check both logs when notified.
 
+**Default: build all three locally on the 3090 PC** (Windows in `build-ninja`, Linux sm_86 and V100 sm_70 under
+WSL, as above). In the step 1 `AskUserQuestion`, offer this as the first option, "Build all three locally
+(Recommended)", with Vast/GPU-less hosts as the alternative, plus whether the 3090 is free for the smoke tests and
+whether a real V100 is available. Only use the section below when the user picks the alternative or this host has
+no CUDA.
+
 **No local CUDA / no 3090 (this WSL host has neither, and only the GPU-less Windows toolchain)**:
 ask the user up front, in one `AskUserQuestion`, how Linux is built (Vast, the default here), that Windows
 is built via `powershell.exe` from WSL, and that a **new** Vast instance is to be rented and destroyed
