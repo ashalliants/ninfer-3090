@@ -369,3 +369,12 @@ un.bat" qwen38-27b'
   died with exit 127 in a second.
 - **Release notes must be LF.** v0.22.0 put CRLF notes in the Linux archives after a Python write on Windows. The packagers now refuse a CRLF notes file; write it with `newline='\n'` (or the Write tool) and check with `tr -cd '\r' < file | wc -c` (Git Bash's `grep` hides CRs).
 - The release PR merged with some checks still pending (none required); look at `gh pr checks` afterwards.
+
+
+## Traps hit in v0.25.0
+
+Details are in `docs/maintainer/release-process.md` ("Traps hit in v0.25.0"). In short: smoke tests must send
+`NINFER_API_KEY` as a bearer token; relink the Windows build after the notes commit so the version has no
+`-dirty`; run `check-linux-scripts.sh` from a plain `git archive` copy via WSL; remove the smoke folder's
+`models` junction with `cmd /c rmdir` before deleting the folder; never end a `run_in_background` command with `&`;
+copy the trailer's session URL from the system reminder.

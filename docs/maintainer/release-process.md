@@ -381,3 +381,29 @@ had changed the objects); packaging a few minutes each.
   look at `gh pr checks <n>` afterwards and say in the report if any failed.
 - **Skill fixes belong in the same PR as the doc.** When the doc and `.claude/skills/release/SKILL.md` disagree,
   fix both; v0.21.0 found stale V100 size figures in each.
+
+## Traps hit in v0.25.0
+
+v0.25.0 was built entirely locally (Windows in `build-ninja`, Linux sm_86 and V100 sm_70 under WSL). Cold
+timings: Windows about 25 minutes, WSL sm_86 about 9, WSL sm_70 about 15, each packager a few minutes.
+
+- **A smoke test needs the API key.** The launcher passes `NINFER_API_KEY` through from the environment, so
+  `/v1/models` answers 401 without it and a poll loop that does not send `Authorization: Bearer ...` waits for
+  the whole timeout while the server is up. Send the key from the environment (WSL does not inherit it: read
+  `#key=` from the `Dashboard:` line in the launcher's log). Never print it.
+- **A Windows build can say `-dirty` for a clean tree.** The version string is read at configure time. After
+  committing the notes, run the `winbuild.ps1` step again (it relinks in a minute or two) before packaging, and
+  check `ninfer-serve.exe --version` reads `<VERSION>+<commit>` with no `-dirty`. Untracked files
+  (`--untracked-files=no`) never count.
+- **`scripts/check-linux-scripts.sh` fails in the WSL export** with `run-v100.sh: (home) did not start the server
+  it built`, because the export holds `build-v100/` and the check assumes none. Run it from a plain
+  `git archive` copy in `checks/scriptcheck/`. It needs `python3`, which Git Bash lacks, so run it through `wsl.exe`.
+- **Clean up a smoke folder without following its `models` junction.** The Windows smoke test links `models` to
+  the real model folder. `Remove-Item -Recurse` or `rm -rf` on a folder containing the junction can follow it;
+  remove the junction itself first (`cmd /c rmdir <path>\models`) and check the real folder afterwards.
+- **Awk cannot read a Windows `$TEMP` path** passed with `-v`; splice a file into the notes with `head`/`tail`
+  instead, and check the result (the first attempt deleted the placeholder and inserted nothing).
+- **A `run_in_background` command ending in `&` orphans the job**, as the skill says; it happened again with the
+  Windows build launch. Redirect inside the command and let the harness background it.
+- **Commit trailers: copy the session URL from the system reminder**, not from a PR body (a PR's URL belongs to
+  another session).
