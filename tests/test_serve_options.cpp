@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -558,7 +559,7 @@ int main() {
             } catch (const std::invalid_argument& error) {
                 refused = std::string(error.what()).find("--no-hc-int8") != std::string::npos;
             }
-            failures += check(refused, std::string("--no-hc-int8 beside ") + other + " was not refused");
+            failures += check(refused, (std::string("--no-hc-int8 beside ") + other + " was not refused").c_str());
         }
         failures += check(serve_usage_text("ninfer-serve").find("--no-hc-int8") != std::string::npos,
                           "the usage text does not name --no-hc-int8");
@@ -1741,6 +1742,24 @@ int main() {
                       "--context-store-max-gib was accepted without --context-store");
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store-idle-seconds", "5"}),
                       "--context-store-idle-seconds was accepted without --context-store");
+    {
+        const auto plain = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--context-store", "cache"}));
+        failures += check(plain.context_store.quiet == std::chrono::seconds(0) && !plain.context_store.buffer_bytes,
+                          "the context store is quiet, or its writer budget set, by default");
+        const auto quiet = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--context-store", "cache",
+                                                      "--context-store-quiet-seconds", "900",
+                                                      "--context-store-buffer-mib", "512"}));
+        failures += check(quiet.context_store.quiet == std::chrono::seconds(900) &&
+                              quiet.context_store.buffer_bytes == std::uint64_t{512} << 20U,
+                          "--context-store-quiet-seconds or --context-store-buffer-mib does not reach the Engine");
+        failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store-quiet-seconds", "900"}),
+                          "--context-store-quiet-seconds was accepted without --context-store");
+        failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store-buffer-mib", "512"}),
+                          "--context-store-buffer-mib was accepted without --context-store");
+        failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", "cache",
+                                    "--context-store-buffer-mib", "99999999"}),
+                          "an out-of-range --context-store-buffer-mib was accepted");
+    }
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", ""}),
                       "an empty --context-store was accepted");
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", "cache",

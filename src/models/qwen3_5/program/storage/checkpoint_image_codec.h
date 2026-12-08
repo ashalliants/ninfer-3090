@@ -109,6 +109,23 @@ private:
 // local state and the threat is corruption, not tampering.
 [[nodiscard]] std::uint64_t image_checksum(std::span<const std::uint8_t> bytes);
 
+// image_checksum over bytes handed in pieces, in order: the same value for the same `total` bytes
+// however they are split. `total` is the length of everything the checksum covers.
+class ImageChecksum {
+public:
+    explicit ImageChecksum(std::uint64_t total) noexcept;
+    void update(std::span<const std::uint8_t> bytes) noexcept;
+    // After exactly `total` bytes.
+    [[nodiscard]] std::uint64_t finish() const noexcept;
+
+private:
+    std::uint64_t hash_  = 0;
+    std::uint64_t total_ = 0;
+    std::uint64_t seen_  = 0;
+    std::uint8_t carry_[8]{};
+    std::size_t carried_ = 0;
+};
+
 // The image's head up to its configuration section: magic, `version` and the caller's model binding.
 void write_head(ImageWriter& writer, std::uint32_t version, std::string_view binding);
 // Reads the head: a reader over the body (the image without its trailing checksum) positioned at the

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -243,6 +244,26 @@ public:
     // the failed image remains visible.
     PutResult put(const Description& description, std::span<const std::uint8_t> image,
                   std::span<const Region> regions);
+
+    // An image read front to back, so a put need not hold all of it in memory. `next(count)`
+    // returns the next `count` bytes, valid until the following call; `rewind()` starts again from
+    // the first byte, which must be the same bytes (a put reads the image twice: once to learn
+    // which chunks are new, so it makes room for exactly those before writing any, then to write
+    // them). A source that has to stop (a request arrived) throws Aborted: the put then removes
+    // what it wrote and is not counted as a failure.
+    class Source {
+    public:
+        virtual ~Source() = default;
+        [[nodiscard]] virtual std::uint64_t size() const = 0;
+        [[nodiscard]] virtual std::span<const std::uint8_t> next(std::size_t count) = 0;
+        virtual void rewind() = 0;
+    };
+    struct Aborted : std::runtime_error {
+        Aborted() : std::runtime_error("context store write abandoned") {}
+    };
+    // The same as above from a Source, holding one chunk (chunk_bytes) or the image's header at a
+    // time, never the image.
+    PutResult put(const Description& description, Source& image, std::span<const Region> regions);
 
     // Reassembles an image, verifying every chunk. nullopt when it is absent or damaged; a damaged
     // image is removed so it is not offered again (with a remote, a chunk file that is missing

@@ -118,6 +118,7 @@ using CheckpointHandle   = qwen3_5::CheckpointHandle;
 using CheckpointMetadata = qwen3_5::CheckpointMetadata;
 using CheckpointSummary  = qwen3_5::CheckpointSummary;
 using CheckpointImage    = qwen3_5::CheckpointImage;
+using CheckpointImageStream = qwen3_5::CheckpointImageStream;
 using ImportedCheckpoints = qwen3_5::ImportedCheckpoints;
 using SourceCandidate    = qwen3_5::SourceCandidate;
 using BindingReservation = qwen3_5::BindingReservation;
@@ -951,6 +952,11 @@ public:
                                                      const std::optional<PreparedSessionKey>& session,
                                                      std::string_view binding,
                                                      std::vector<std::uint8_t> buffer = {}) const;
+    // The same image as a stream (qwen3_5::CheckpointImageStream), so the context store can write it
+    // a chunk at a time: read it to its end, or drop it, before this Program does anything else.
+    [[nodiscard]] std::unique_ptr<CheckpointImageStream> stream_checkpoints(std::span<const CheckpointHandle> points,
+                                                                          const std::optional<PreparedSessionKey>& session,
+                                                                          std::string_view binding) const;
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t> image, std::string_view binding) const;
     [[nodiscard]] std::optional<ImportedCheckpoints> import_checkpoints(std::span<const std::uint8_t> image,
                                                                         std::string_view binding);

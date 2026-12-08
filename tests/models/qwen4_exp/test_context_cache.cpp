@@ -11,6 +11,7 @@
 #include "models/qwen4_exp/memory_plan.h"
 #include "models/qwen4_exp/program/checkpoint_image.h"
 #include "models/qwen4_exp/program/context_cache.h"
+#include "models/qwen3_5/program/storage/checkpoint_image_codec.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -569,6 +570,79 @@ void test_image_round_trip() {
     std::printf("ok: a checkpoint image round-trips\n");
 }
 
+// The checksum taken in pieces is the checksum of the whole, however the pieces fall: whole words,
+// words split between pieces, and the bytes after the last whole word.
+void test_image_checksum_in_pieces() {
+    namespace codec = models::qwen3_5::detail::image_codec;
+    std::vector<std::uint8_t> bytes(67);
+    for (std::size_t i = 0; i < bytes.size(); ++i) { bytes[i] = static_cast<std::uint8_t>(i * 37U + 11U); }
+    for (std::size_t length = 0; length <= bytes.size(); ++length) {
+        const std::span<const std::uint8_t> whole(bytes.data(), length);
+        for (std::size_t piece = 1; piece <= 17; ++piece) {
+            codec::ImageChecksum checksum(length);
+            for (std::size_t at = 0; at < length; at += piece) {
+                checksum.update(whole.subspan(at, std::min(piece, length - at)));
+            }
+            require(checksum.finish() == codec::image_checksum(whole),
+                    "the checksum of " + std::to_string(length) + " bytes in pieces of " + std::to_string(piece) +
+                        " differs from the whole");
+        }
+    }
+    std::printf("ok: an image checksum taken in pieces is the whole's\n");
+}
+
+// The streamed image is the exported one, byte for byte, however it is read; and a stream stops
+// rather than read slabs that a released point no longer owns.
+void test_image_stream() {
+    const CheckpointLayout layout = test_layout();
+    HostCheckpointStore a(64, kSlab);
+    MemoryTier ta(64, kSlab);
+    const auto tokens = sequence(400);
+    const auto prompt = identity(tokens);
+    const auto reply  = identity(sequence(330));
+    const Handle p = point(a, ta, layout, prompt, 200, {}, runtime::CheckpointRole::InputReplay, 200, tokens[200], true, 1);
+    const std::vector<std::uint32_t> full(a.at(p).pages.begin(), a.at(p).pages.begin() + 3);
+    const Handle e = point(a, ta, layout, reply, 330, full, runtime::CheckpointRole::Continuation, 329, std::nullopt, false, 2);
+    models::qwen3_5::PreparedSessionKey session;
+    session.size = 5;
+    std::memcpy(session.bytes.data(), "chat1", 5);
+    const Handle both[] = {p, e};
+    const auto image    = export_checkpoint_image(a, ta, layout, both, session, "binding-1");
+    // Pieces smaller than a word, splitting words, a page, a state image, and the whole image.
+    for (const std::size_t piece : {std::size_t{1}, std::size_t{7}, std::size_t{13}, layout.page_bytes() + 5,
+                                    layout.image_bytes(), image.bytes.size()}) {
+        auto stream = stream_checkpoint_image(a, ta, layout, both, session, "binding-1");
+        require(stream->size() == image.bytes.size(), "the stream knows the image's size before reading it");
+        require(stream->tokens == image.tokens && stream->keys.size() == image.keys.size() &&
+                    stream->keys[0].digests == image.keys[0].digests &&
+                    stream->prefix_digests == image.prefix_digests && stream->regions.size() == image.regions.size(),
+                "the stream's description matches the image's");
+        for (std::size_t r = 0; r < image.regions.size(); ++r) {
+            require(stream->regions[r].offset == image.regions[r].offset &&
+                        stream->regions[r].length == image.regions[r].length,
+                    "the stream's regions match the image's");
+        }
+        std::vector<std::uint8_t> bytes(image.bytes.size());
+        for (std::size_t at = 0; at < bytes.size(); at += piece) {
+            stream->read(std::span<std::uint8_t>(bytes).subspan(at, std::min(piece, bytes.size() - at)));
+        }
+        require(bytes == image.bytes, "a streamed image read in pieces of " + std::to_string(piece) +
+                                          " is the exported image");
+    }
+    // A point released while its image is read: the stream refuses to read its slabs.
+    auto stream = stream_checkpoint_image(a, ta, layout, {&e, 1}, session, "binding-1");
+    std::vector<std::uint8_t> head(16);
+    stream->read(head);
+    require(a.erase(e), "the endpoint could not be erased");
+    bool stopped = false;
+    try {
+        std::vector<std::uint8_t> rest(static_cast<std::size_t>(stream->size()) - head.size());
+        stream->read(rest);
+    } catch (const std::logic_error&) { stopped = true; }
+    require(stopped, "a stream read the slabs of a released point");
+    std::printf("ok: a streamed checkpoint image is the exported image\n");
+}
+
 void test_image_refusals() {
     const CheckpointLayout layout = test_layout();
     HostCheckpointStore a(64, kSlab);
@@ -706,6 +780,8 @@ int main() {
         test_ledger_fit();
         test_free_callback();
         test_image_round_trip();
+        test_image_checksum_in_pieces();
+        test_image_stream();
         test_image_refusals();
         test_shared_prefix_images();
         test_steered_images();

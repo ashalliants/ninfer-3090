@@ -385,6 +385,10 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.context_store.ttl = std::chrono::hours(options.context_store_ttl_hours);
     engine_options.context_store.idle_persist =
         std::chrono::seconds(options.context_store_idle_seconds);
+    engine_options.context_store.quiet = std::chrono::seconds(options.context_store_quiet_seconds);
+    if (options.context_store_buffer_mib) {
+        engine_options.context_store.buffer_bytes = *options.context_store_buffer_mib << 20U;
+    }
     engine_options.context_store.restore_budget =
         std::chrono::seconds(options.context_store_restore_seconds);
     engine_options.context_store.flush_budget =

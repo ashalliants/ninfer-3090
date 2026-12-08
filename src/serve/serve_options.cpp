@@ -251,7 +251,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--host-pause-reserve-mib N] "
            "[--request-log-jsonl FILE] [--request-log-lossy-detail] "
            "[--context-store DIR [--context-store-max-gib N] [--context-store-ttl-hours N] "
-           "[--context-store-idle-seconds N] [--context-store-restore-seconds N] "
+           "[--context-store-idle-seconds N] [--context-store-quiet-seconds N] "
+           "[--context-store-buffer-mib N] [--context-store-restore-seconds N] "
            "[--context-store-flush-seconds N] [--context-store-compress] "
            "[--context-store-peer DIR]... [--context-store-peer-poll-ms N] "
            "[--context-store-s3-endpoint URL --context-store-s3-bucket NAME "
@@ -532,6 +533,14 @@ std::string serve_usage_text(const char* argv0) {
            "disk); --context-store-ttl-hours N removes sessions unused that long (default 168, "
            "0 keeps them until space is needed); --context-store-idle-seconds N writes a session "
            "unused that long in the background (default 30, 0 writes only at shutdown); "
+           "--context-store-quiet-seconds N writes nothing in the background until the server has "
+           "had no request for N s (then streamed from the cache a chunk at a time; no write-on-evict; "
+           "shutdown and unload still write; default 0, off), for a box where disk writes and RAM "
+           "must not compete with serving; "
+           "--context-store-buffer-mib N bounds the RAM images waiting for the background writer may "
+           "take (default: Qwen3.8-Flash-Next and Qwen4 plan up to 2048 in the RAM ledger, others "
+           "2048; an image that does not fit is streamed once the server is idle, or for an eviction "
+           "recomputed); "
            "--context-store-restore-seconds N bounds start-up restoring (of sessions on disk; a "
            "bucket's are downloaded when a request asks for one) and a request's wait for its "
            "stored session, a download included (default 120); "
@@ -792,6 +801,17 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             } else if (arg == "--context-store-idle-seconds") {
                 options.context_store_idle_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
                     require_value("--context-store-idle-seconds"), "context-store-idle-seconds"));
+                context_store_tuning = true;
+            } else if (arg == "--context-store-quiet-seconds") {
+                options.context_store_quiet_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
+                    require_value("--context-store-quiet-seconds"), "context-store-quiet-seconds"));
+                context_store_tuning = true;
+            } else if (arg == "--context-store-buffer-mib") {
+                const auto mib = parse_u64(require_value("--context-store-buffer-mib"), "context-store-buffer-mib");
+                if (mib > (std::uint64_t{1} << 24U)) {
+                    throw std::invalid_argument("--context-store-buffer-mib is out of range");
+                }
+                options.context_store_buffer_mib = mib;
                 context_store_tuning = true;
             } else if (arg == "--context-store-restore-seconds") {
                 options.context_store_restore_seconds = static_cast<std::uint32_t>(

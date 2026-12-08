@@ -8,6 +8,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdint>
+#include <span>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -184,6 +185,90 @@ void test_round_trip() {
     check(store.find("abc123")->last_used_ms > used_before, "a read did not refresh last use");
     check(!store.load("deadbeef").has_value(), "an unknown id loaded");
     check(!store.load("../escape").has_value(), "an unsafe id loaded");
+}
+
+// An image read front to back, piece by piece, with the largest piece it was asked for; it stops
+// (ContextStore::Aborted) once `stop_after` pieces have been read, when given.
+class PieceSource final : public ContextStore::Source {
+public:
+    explicit PieceSource(std::vector<std::uint8_t> image, std::size_t stop_after = SIZE_MAX)
+        : image_(std::move(image)), stop_after_(stop_after) {}
+    [[nodiscard]] std::uint64_t size() const override { return image_.size(); }
+    [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
+        if (pieces == stop_after_) { throw ContextStore::Aborted(); }
+        ++pieces;
+        largest = std::max(largest, count);
+        // A fresh buffer each time, as a stream fills one: the store must not keep a piece.
+        piece_.assign(image_.begin() + static_cast<std::ptrdiff_t>(at_),
+                      image_.begin() + static_cast<std::ptrdiff_t>(at_ + count));
+        at_ += count;
+        return piece_;
+    }
+    void rewind() override {
+        ++rewinds;
+        at_ = 0;
+    }
+    std::size_t pieces  = 0;
+    std::size_t rewinds = 0;
+    std::size_t largest = 0;
+
+private:
+    std::vector<std::uint8_t> image_;
+    std::vector<std::uint8_t> piece_;
+    std::size_t at_ = 0;
+    std::size_t stop_after_;
+};
+
+// A put from a Source stores what a put of the whole image stores, reads its regions one chunk at a
+// time, and one that stops leaves nothing behind and is not a failure.
+void test_put_from_a_source() {
+    const auto head   = pseudo_random(300, 1);
+    const auto state  = pseudo_random(2500, 2);
+    const auto kv     = pseudo_random(4000, 3);
+    const auto tail   = pseudo_random(8, 4);
+    const auto image  = concat({head, state, kv, tail});
+    const std::array regions{ContextStore::Region{300, 2500}, ContextStore::Region{2800, 4000}};
+    TempDirectory whole_directory;
+    ContextStore whole(options_for(whole_directory.path()));
+    const auto expected = whole.put(describe("abc123"), image, regions);
+
+    TempDirectory directory;
+    ContextStore store(options_for(directory.path()));
+    PieceSource source(image);
+    const auto put = store.put(describe("abc123"), source, regions);
+    check(put.image_bytes == expected.image_bytes && put.chunk_bytes_written == expected.chunk_bytes_written &&
+              put.chunk_bytes_reused == 0,
+          "a put from a source wrote other chunks than a put of the whole image");
+    check(source.largest <= 1024, "a put from a source asked for more than one chunk at a time");
+    check(store.load("abc123").value_or(std::vector<std::uint8_t>{}) == image, "a put from a source did not round trip");
+    check(chunk_files(directory.path()).size() == chunk_files(whole_directory.path()).size(),
+          "a put from a source wrote another number of chunk files");
+
+    // Grown by a chunk: only the new chunk is written, as for a whole image.
+    const auto grown = concat({head, state, kv, pseudo_random(1024, 5), tail});
+    PieceSource again(grown);
+    const auto second = store.put(describe("abc124", 120), again,
+                                  std::array{ContextStore::Region{300, 2500}, ContextStore::Region{2800, 5024}});
+    check(second.chunk_bytes_written == 1024 + (4000 % 1024) && store.load("abc124") == grown,
+          "a grown image from a source rewrote chunks the store held");
+
+    check(source.rewinds == 1, "a put from a source did not read it twice (plan, then write)");
+
+    // Stopped part way through writing its chunks (the first read is 9 pieces: the header, three
+    // chunks of state, four of pages and the checksum): nothing of it stays, and it is not counted
+    // as a failure.
+    const auto files_before    = chunk_files(directory.path()).size();
+    const auto failures_before = store.stats().put_failures;
+    PieceSource stopping(concat({head, pseudo_random(2500, 6), pseudo_random(4000, 7), tail}), 9 + 3);
+    bool aborted = false;
+    try {
+        (void)store.put(describe("abc125"), stopping, regions);
+    } catch (const ContextStore::Aborted&) { aborted = true; }
+    check(aborted, "a source that stopped did not abandon the put");
+    check(!store.find("abc125") && chunk_files(directory.path()).size() == files_before,
+          "an abandoned put left an image or chunk files behind");
+    check(store.stats().put_failures == failures_before, "an abandoned put counted as a failure");
+    check(store.load("abc124") == grown, "an abandoned put damaged another image");
 }
 
 void test_incremental_put_writes_only_new_chunks() {
@@ -3980,6 +4065,7 @@ int main() {
     test_image_id();
     test_load_into_a_reused_buffer();
     test_round_trip();
+    test_put_from_a_source();
     test_incremental_put_writes_only_new_chunks();
     test_restart_recovers_images();
     test_corruption_is_a_miss_and_removed();

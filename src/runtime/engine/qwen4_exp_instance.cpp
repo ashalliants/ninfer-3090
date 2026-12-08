@@ -64,6 +64,13 @@ constexpr std::size_t kMaxSteeringVectors = 16;
 // default; about six 32K-token conversations, or many more sharing a prefix), off below 512 MiB (four
 // 32K-token checkpoints' state images), sized in 64 MiB steps.
 constexpr std::uint64_t kDefaultHostContextBytes = 4ULL << 30;
+// The context store (planned in the RAM ledger): its writer's budget when none is given, the store's
+// chunk, the slabs an image stream reads per tier call (checkpoint_image.cpp), and its header's bytes
+// per context token held while a session is streamed.
+constexpr std::uint64_t kDefaultStoreBufferBytes   = 2ULL << 30;
+constexpr std::uint64_t kStoreChunkBytes           = 32ULL << 20;
+constexpr std::uint32_t kStreamSlabsPerTransfer    = 64;
+constexpr std::uint64_t kStoreHeaderBytesPerToken  = 48;
 constexpr std::uint64_t kMinimumHostContextBytes = 512ULL << 20;
 constexpr std::uint64_t kHostContextGranule      = 64ULL << 20;
 // The context cache's NVMe tier: its pinned bounce buffer (both halves), and the share of the
@@ -757,6 +764,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.context_cache.enabled ? options.context_cache.host_capacity_bytes.value_or(kDefaultHostContextBytes) : 0;
     // The tier's RAM frames address only the file's slabs: RAM beyond the NVMe size would be pinned for nothing.
     if (nvme_usable) { requested_cache = std::min(requested_cache, nvme_bytes); }
+    // A session written to the context store is streamed from the cache: the stream's staging (one
+    // transfer of slabs and one page or state image), the store's chunk, and the image's header (its
+    // token ledger and prefix digests, about 24 bytes a token) copied twice on the way. Planned before
+    // the cache is sized, so a tight box takes it from the cache rather than failing the plan.
+    const std::uint64_t store_stream_bytes =
+        options.context_store.enabled()
+            ? std::uint64_t{std::max<std::uint32_t>(kStreamSlabsPerTransfer, geometry.image_slabs)} * geometry.record +
+                  std::max<std::uint64_t>(geometry.page_kv_bytes, geometry.image_bytes) + kStoreChunkBytes +
+                  std::uint64_t{options.max_context} * kStoreHeaderBytesPerToken
+            : 0;
+    demand.pageable += store_stream_bytes;
     const auto cache_fit = models::qwen4_exp::fit_context_cache(snapshot, demand, requested_cache, kMinimumHostContextBytes,
                                                                 kHostContextGranule);
     demand.context_cache = cache_fit.bytes;
@@ -766,6 +784,35 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.context_store.enabled(), requested_cache, cache_fit, geometry.holds_two_checkpoints(cache_fit.bytes),
         nvme_status, kMinimumHostContextBytes);
     if (!store_start.refusal.empty()) { throw std::invalid_argument(store_start.refusal); }
+    // Images copied out for the context store's background writer (an eviction, or an idle write
+    // while requests run) take up to the writer's budget, planned here before the n-gram table takes
+    // what is left. With --context-store-quiet-seconds nothing is copied out, so there is none.
+    std::uint64_t store_buffer_bytes = 0;
+    if (options.context_store.enabled() && store_start.store_on) {
+        const std::uint64_t asked = options.context_store.quiet.count() > 0
+                                        ? 0
+                                        : options.context_store.buffer_bytes.value_or(kDefaultStoreBufferBytes);
+        store_buffer_bytes = models::qwen4_exp::fit_ngram_ram(snapshot, demand, asked);
+        demand.pageable += store_buffer_bytes;
+        char line[320];
+        if (options.context_store.quiet.count() > 0) {
+            std::snprintf(line, sizeof(line),
+                          "context store: written only after %lld s without requests, streamed from the cache "
+                          "(%.0f MiB of RAM while it writes; nothing held for a background writer)",
+                          static_cast<long long>(options.context_store.quiet.count()),
+                          static_cast<double>(store_stream_bytes) / static_cast<double>(1ULL << 20));
+        } else {
+            std::snprintf(line, sizeof(line),
+                          "context store: %.2f GiB of RAM for images waiting for the disk%s; idle sessions are "
+                          "streamed from the cache when nothing else runs",
+                          static_cast<double>(store_buffer_bytes) / static_cast<double>(1ULL << 30),
+                          store_buffer_bytes < asked
+                              ? " (less than asked: what the RAM ledger spares beside the experts and the context "
+                                "cache; an eviction that does not fit is recomputed)"
+                              : "");
+        }
+        report(line);
+    }
     // --ngram-ram-mib: the n-gram volume's RAM-held blocks take what is left after everything else
     // (the context cache included) and a margin, never more than the volume.
     if (next.ngram_ram_bytes != 0) {
@@ -905,7 +952,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // One WARN line once the engine is ready (the startup log prints load.warnings).
     if (!store_start.store_on) { summary.warnings.push_back(store_start.warning); }
     return {.instance = std::move(instance), .load = std::move(summary), .context_store_on = store_start.store_on,
-            .context_store_off_cause = store_start.cause};
+            .context_store_off_cause = store_start.cause, .context_store_buffer_bytes = store_buffer_bytes};
 }
 
 } // namespace ninfer::runtime

@@ -51,6 +51,8 @@ struct ConstructedQwen4Exp {
     // context cache it restores into (models::qwen4_exp::decide_context_store; load.warnings says why).
     bool context_store_on = true;
     models::qwen4_exp::ContextStoreOff context_store_off_cause = models::qwen4_exp::ContextStoreOff::None;
+    // The context store writer's RAM budget the ledger planned (ContextStoreOptions::buffer_bytes).
+    std::uint64_t context_store_buffer_bytes = 0;
 };
 
 // True when the artifact's text component is Qwen4ExpForCausalLM. False for anything unreadable

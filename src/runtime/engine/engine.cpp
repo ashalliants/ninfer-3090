@@ -120,6 +120,8 @@ constexpr std::size_t kMaximumPendingEvictionBytes = std::size_t{4} << 30U;
 // Linux RTX 3090 box, against 90 ms to copy into one already mapped). One buffer, at most this
 // large, released once the writer has been idle this long.
 constexpr std::size_t kMaximumSpareExportBytes = std::size_t{8} << 30U;
+// The writer's RAM budget when the model sets none (ContextStoreOptions::buffer_bytes).
+constexpr std::uint64_t kDefaultStoreBufferBytes = std::uint64_t{2} << 30U;
 constexpr auto kSpareExportBufferIdle          = std::chrono::seconds(30);
 
 // The store keeps up to this share of the volume's free space when no limit is configured.
@@ -696,6 +698,10 @@ public:
     }
 
     std::vector<std::uint8_t> spare_export_buffer; // see kMaximumSpareExportBytes
+    // The capacity of the image the writer is writing, under writer_mutex (writer_held_bytes_locked).
+    std::uint64_t active_write_bytes = 0;
+    // Set by store_put_streamed when its source stopped (worker only).
+    bool store_stream_abandoned = false;
     // Ids of queued writes that failed since the core last took them. Bounded: beyond it the
     // oldest go and `failed_write_ids_lost` says so, and the core then retries every continuation
     // whose image the store does not hold.
@@ -724,6 +730,8 @@ private:
                 models::qwen4_exp::context_store_off_summary(constructed.context_store_off_cause);
             options.context_store.directory.clear();
         }
+        // The writer's RAM budget is what the ledger planned for it.
+        options.context_store.buffer_bytes = constructed.context_store_buffer_bytes;
         qwen4               = std::move(constructed.instance);
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
@@ -883,6 +891,16 @@ private:
             .export_buffer = [this] { return take_export_buffer(); },
             .idle_persist =
                 std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.idle_persist),
+            .stream_put = [this](const runtime::ContextStore::Description& description,
+                                 runtime::ContextStore::Source& source,
+                                 std::span<const runtime::ContextStore::Region> regions) {
+                using Result = typename Hooks::StreamResult;
+                return store_put_streamed(description, source, regions) ? Result::Stored
+                       : store_stream_abandoned                         ? Result::Abandoned
+                                                                        : Result::Failed;
+            },
+            .may_buffer = [this](std::uint64_t bytes) { return may_buffer_export(bytes); },
+            .quiet = std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.quiet),
             .hydration_budget =
                 std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.restore_budget),
             .remote = options.context_store.remote != nullptr,
@@ -975,6 +993,33 @@ private:
             regions.push_back({.offset = region.offset, .length = region.length});
         }
         (void)store->put(description, image.bytes, regions);
+    }
+
+    // Writes one image to the store straight from a stream, on the calling thread (the Engine
+    // worker, while the writer is idle, or shutdown). True when it is stored; false with
+    // store_stream_abandoned set when the source stopped for a request, otherwise a failure, which
+    // the listener is told about like a failed background write.
+    bool store_put_streamed(const runtime::ContextStore::Description& description,
+                            runtime::ContextStore::Source& source,
+                            std::span<const runtime::ContextStore::Region> regions) {
+        store_stream_abandoned = false;
+        ContextStoreWriteEvent event;
+        event.id           = description.id;
+        event.tokens       = description.tokens;
+        event.bytes        = source.size();
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            (void)store->put(description, source, regions);
+        } catch (const runtime::ContextStore::Aborted&) {
+            store_stream_abandoned = true;
+            return false;
+        } catch (const std::exception& error) {
+            event.error = error.what();
+        } catch (...) { event.error = "unknown context store write failure"; }
+        event.seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        notify(event);
+        return event.error.empty();
     }
 
     // Restores the most recently used stored sessions into the empty cache, within the configured
@@ -1090,6 +1135,28 @@ private:
         failed_write_ids.push_back(std::move(id));
     }
 
+    // The writer's RAM budget (ContextStoreOptions::buffer_bytes, as the model resolved it).
+    [[nodiscard]] std::uint64_t store_buffer_budget() const noexcept {
+        return options.context_store.buffer_bytes.value_or(kDefaultStoreBufferBytes);
+    }
+
+    // What the writer holds: queued images, the one being written and the spare buffer. Under
+    // writer_mutex.
+    [[nodiscard]] std::uint64_t writer_held_bytes_locked() const noexcept {
+        std::uint64_t held = active_write_bytes + spare_export_buffer.capacity();
+        for (const auto& pending : pending_writes) { held += pending.image.bytes.capacity(); }
+        return held;
+    }
+
+    // Whether an image of `bytes` may be copied out for the writer: it goes into the spare buffer
+    // when there is one (take_export_buffer), so that much is not counted twice.
+    [[nodiscard]] bool may_buffer_export(std::uint64_t bytes) {
+        std::scoped_lock lock(writer_mutex);
+        const std::uint64_t spare = spare_export_buffer.capacity();
+        return writer_held_bytes_locked() - spare + std::max<std::uint64_t>(bytes, spare) <=
+               store_buffer_budget();
+    }
+
     // The spare buffer for the next export, if the writer holds one.
     [[nodiscard]] std::vector<std::uint8_t> take_export_buffer() {
         std::scoped_lock lock(writer_mutex);
@@ -1100,7 +1167,9 @@ private:
     // too large. Under writer_mutex; whatever it does not keep is freed by the caller's `bytes`.
     void keep_export_buffer_locked(std::vector<std::uint8_t>& bytes) noexcept {
         if (bytes.capacity() <= spare_export_buffer.capacity() ||
-            bytes.capacity() > kMaximumSpareExportBytes) {
+            bytes.capacity() > kMaximumSpareExportBytes ||
+            writer_held_bytes_locked() - spare_export_buffer.capacity() + bytes.capacity() >
+                store_buffer_budget()) {
             return;
         }
         std::swap(spare_export_buffer, bytes);
@@ -1134,7 +1203,9 @@ private:
                 ? !pending_writes.empty() &&
                       queued_bytes + image.bytes.capacity() > kMaximumPendingEvictionBytes
                 : pending_writes.size() >= kMaximumPendingStoreWrites;
-        if (full) {
+        // Whatever the kind, the writer never holds more than its RAM budget: the image is dropped
+        // (an idle one is written later, streamed once the Engine is idle).
+        if (full || writer_held_bytes_locked() + image.bytes.capacity() > store_buffer_budget()) {
             store_dropped.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
@@ -1174,6 +1245,7 @@ private:
                 }
                 write = std::move(pending_writes.front());
                 pending_writes.pop_front();
+                active_write_bytes = write.image.bytes.capacity();
                 writer_active   = true;
                 active_write_id = write.id;
             }
@@ -1189,7 +1261,8 @@ private:
             } catch (...) { event.error = "unknown context store write failure"; }
             {
                 std::scoped_lock lock(writer_mutex);
-                writer_active = false;
+                writer_active      = false;
+                active_write_bytes = 0;
                 active_write_id.clear();
                 // The continuation was counted as stored when it was queued; have it written
                 // again. The id goes with the failure, so the core retries exactly this image

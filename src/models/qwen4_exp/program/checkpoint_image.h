@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -73,6 +74,14 @@ struct CheckpointLayout {
                                                                const std::optional<qwen3_5::PreparedSessionKey>& session,
                                                                std::string_view binding,
                                                                std::vector<std::uint8_t> buffer = {});
+
+// The same image as a stream (qwen3_5::CheckpointImageStream): its tables now, its payload read from
+// `tier` as it is consumed, so it is never held whole. `store`, `tier` and `layout` must outlive it,
+// and it must be read to its end or dropped before the store changes. Throws as export_checkpoint_image.
+[[nodiscard]] std::unique_ptr<qwen3_5::CheckpointImageStream>
+stream_checkpoint_image(const HostCheckpointStore& store, CheckpointTier& tier, const CheckpointLayout& layout,
+                        std::span<const qwen3_5::CheckpointHandle> points,
+                        const std::optional<qwen3_5::PreparedSessionKey>& session, std::string_view binding);
 
 // The slab bytes an import of `image` takes. Throws std::invalid_argument for an image this layout
 // and binding cannot import.

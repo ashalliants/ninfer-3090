@@ -387,6 +387,7 @@ public:
                                    "inference engine is unavailable");
             }
             pending_.push_back(request);
+            last_arrival_.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
         request_admission_check();
         queue_cv_.notify_one();
@@ -586,6 +587,20 @@ public:
         std::function<std::vector<std::uint8_t>()> export_buffer;
         // A retained continuation unused this long is written in the background; zero disables it.
         std::chrono::milliseconds idle_persist{0};
+        // Writes an image to the store on the calling thread straight from a stream, one chunk at
+        // a time, so it is never held whole (ContextStore::put from a Source). Called only while
+        // the writer is idle; a source that stops throws ContextStore::Aborted, which is Abandoned.
+        enum class StreamResult : std::uint8_t { Stored, Abandoned, Failed };
+        std::function<StreamResult(const ContextStore::Description&, ContextStore::Source&,
+                                   std::span<const ContextStore::Region>)>
+            stream_put;
+        // Whether an image of this many bytes may be copied out for the writer now: what the
+        // writer holds (queued, in progress, its spare buffer) stays within its RAM budget.
+        // Unset: always.
+        std::function<bool(std::uint64_t)> may_buffer;
+        // Background writes only once the Engine has run no request for this long, and then
+        // streamed; write-on-evict off. Zero: no such wait.
+        std::chrono::milliseconds quiet{0};
         // The longest a request waits for its stored session to be read back.
         std::chrono::milliseconds hydration_budget{0};
         // The store keeps a copy in a bucket: a request that finds nothing has the listing
@@ -599,6 +614,7 @@ public:
     void set_context_store(ContextStoreHooks hooks) {
         std::scoped_lock lock(execution_mutex_);
         store_                = std::move(hooks);
+        last_busy_            = Clock::now();
         store_removals_seen_  = store_removal_count();
         store_failures_seen_  = store_.failures ? store_.failures() : 0;
         if (store_.store && !hydration_reader_.joinable()) {
@@ -634,6 +650,12 @@ public:
         }
         resources_.set_durability(std::move(durability));
         publish_store_read_rate();
+        // An idle worker waiting without a timeout (it had no store) starts its idle writes.
+        {
+            std::lock_guard queue_lock(queue_mutex_);
+            store_changed_ = true;
+        }
+        queue_cv_.notify_all();
     }
 
     // Prefill time the cost model expects for a prompt of `tokens` from the root, for ranking
@@ -756,9 +778,22 @@ public:
         forget_removed_store_images();
         std::uint32_t written = 0;
         // Shared prefixes first: each one serves every conversation that starts with it.
+        // Written from the cache a chunk at a time when the Program can (nothing is running), so
+        // shutdown never holds a session's image; stopped at the deadline.
+        const std::function<bool()> past_deadline = [&] { return Clock::now() >= deadline; };
+        using SessionOf = std::remove_cvref_t<
+            decltype(std::declval<typename ResourceManagement::RetainedOwner>().session)>;
         for (const auto handle : unstored_shared(program)) {
             if (Clock::now() >= deadline) { break; }
             try {
+                std::uint64_t streamed = 0;
+                const auto result = stream_to_store(program, std::span<const Checkpoint>(&handle, 1), SessionOf{},
+                                                    true, past_deadline, streamed);
+                if (result == Streamed::Stored) {
+                    shared_stored_.emplace_back(handle, streamed);
+                    ++written;
+                }
+                if (result != Streamed::Unsupported) { continue; }
                 auto image       = program.export_checkpoints({&handle, 1}, std::nullopt,
                                                               store_.binding, export_buffer());
                 const auto bytes = image.bytes.size();
@@ -784,6 +819,14 @@ public:
             forget_removed_store_images();
             if (owner.active || settled(mark(owner.token), owner.points)) { continue; }
             try {
+                std::uint64_t streamed = 0;
+                const auto result =
+                    stream_to_store(program, owner.points, owner.session, false, past_deadline, streamed);
+                if (result == Streamed::Stored) {
+                    record_stored(owner.token, owner.points, streamed);
+                    ++written;
+                }
+                if (result != Streamed::Unsupported) { continue; }
                 auto image        = program.export_checkpoints(owner.points, owner.session,
                                                                store_.binding, export_buffer());
                 const auto bytes  = image.bytes.size();
@@ -4497,6 +4540,149 @@ private:
         idle_writeback_open_ = false;
     }
 
+    // ---- streamed and budgeted store writes ----
+
+    // A stream read by the store: one piece at a time into one buffer (a chunk, or the image's
+    // header), so a write holds that and the stream's own staging, never the image. `stop` is asked
+    // before each piece; true abandons the write. A rewind makes the stream again from the cache
+    // (`make`), which is unchanged: the worker does nothing else meanwhile.
+    template <class Stream>
+    class StreamSource final : public ContextStore::Source {
+    public:
+        StreamSource(std::unique_ptr<Stream> stream, std::function<std::unique_ptr<Stream>()> make,
+                     const std::function<bool()>& stop)
+            : stream_(std::move(stream)), make_(std::move(make)), stop_(stop) {}
+        [[nodiscard]] std::uint64_t size() const override { return stream_->size(); }
+        [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
+            if (stop_ && stop_()) { throw ContextStore::Aborted(); }
+            buffer_.resize(count);
+            stream_->read(buffer_);
+            return buffer_;
+        }
+        void rewind() override {
+            stream_.reset(); // its staging goes before the new stream's is made
+            stream_ = make_();
+            if (!stream_) { throw std::logic_error("a checkpoint image stream could not be made again"); }
+        }
+
+    private:
+        std::unique_ptr<Stream> stream_;
+        std::function<std::unique_ptr<Stream>()> make_;
+        const std::function<bool()>& stop_;
+        std::vector<std::uint8_t> buffer_;
+    };
+
+    enum class Streamed : std::uint8_t { Unsupported, Stored, Abandoned, Failed };
+
+    // Whether this Program can stream its images (Program::stream_checkpoints; a null stream means
+    // it cannot for those points, and the image is copied out as before).
+    template <class Program, class Session>
+    static constexpr bool kStreamsImages =
+        requires(const Program& program, std::span<const Checkpoint> points, const Session& session,
+                 std::string_view binding) { program.stream_checkpoints(points, session, binding); };
+
+    // Writes the image of `points` straight from the cache to the store on this thread (see
+    // ContextStoreHooks::stream_put). `bytes` is the image's size when it was stored. Unsupported
+    // when the Program cannot stream or the store has no stream_put; then nothing was done.
+    template <class Program, class Session>
+    Streamed stream_to_store(Program& program, std::span<const Checkpoint> points, const Session& session,
+                             bool shared, const std::function<bool()>& stop, std::uint64_t& bytes) {
+        if constexpr (kStreamsImages<Program, Session>) {
+            if (!store_.stream_put) { return Streamed::Unsupported; }
+            auto stream = program.stream_checkpoints(points, session, store_.binding);
+            if (!stream) { return Streamed::Unsupported; } // this Program cannot stream these points
+            bytes       = stream->size();
+            const auto& endpoint = stream->keys.front();
+            ContextStore::Description description;
+            description.id = context_store_image_id(endpoint.digests, endpoint.frontier, endpoint.identity_tag, shared);
+            description.binding = store_.binding;
+            description.tokens  = stream->tokens;
+            description.shared  = shared;
+            description.checkpoints.reserve(stream->keys.size());
+            for (const auto& key : stream->keys) {
+                description.checkpoints.push_back(ContextStore::CheckpointKey{
+                    .frontier = key.frontier, .digests = key.digests, .identity_tag = key.identity_tag});
+            }
+            // Owned here: a rewind replaces the stream, and the store reads them after the write.
+            const std::vector<std::array<std::uint64_t, 2>> prefix_digests = std::move(stream->prefix_digests);
+            description.prefix_digests = prefix_digests;
+            std::vector<ContextStore::Region> regions;
+            regions.reserve(stream->regions.size());
+            for (const auto& region : stream->regions) {
+                regions.push_back({.offset = region.offset, .length = region.length});
+            }
+            using Stream = typename decltype(stream)::element_type;
+            StreamSource<Stream> source(
+                std::move(stream),
+                [&program, points, &session, this] { return program.stream_checkpoints(points, session, store_.binding); },
+                stop);
+            using Result = typename ContextStoreHooks::StreamResult;
+            switch (store_.stream_put(description, source, regions)) {
+            case Result::Stored: ++cumulative_stats_.context_store_streamed_writes; return Streamed::Stored;
+            case Result::Abandoned: ++cumulative_stats_.context_store_streams_abandoned; return Streamed::Abandoned;
+            case Result::Failed: return Streamed::Failed;
+            }
+            return Streamed::Failed;
+        } else {
+            (void)program, (void)points, (void)session, (void)shared, (void)stop, (void)bytes;
+            return Streamed::Unsupported;
+        }
+    }
+
+    // The image of `points` copied out for the background writer, or nullopt when it would take
+    // the writer past its RAM budget (ContextStoreHooks::may_buffer): a Program that streams sizes
+    // the image before copying any of it. One that cannot is copied out and its sink applies the
+    // budget.
+    template <class Program, class Session>
+    std::optional<CheckpointImage> export_for_writer(Program& program, std::span<const Checkpoint> points,
+                                                     const Session& session) {
+        if constexpr (kStreamsImages<Program, Session>) {
+            auto stream = program.stream_checkpoints(points, session, store_.binding);
+            if (!stream) { return program.export_checkpoints(points, session, store_.binding, export_buffer()); }
+            if (store_.may_buffer && !store_.may_buffer(stream->size())) {
+                ++cumulative_stats_.context_store_buffer_refusals;
+                return std::nullopt;
+            }
+            return stream->take(export_buffer());
+        } else {
+            return program.export_checkpoints(points, session, store_.binding, export_buffer());
+        }
+    }
+
+    // Whether a request is queued or running: a background write waits for neither.
+    [[nodiscard]] bool engine_busy() {
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (!pending_.empty()) { return true; }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane]) { return true; }
+        }
+        return false;
+    }
+
+    // Called at every worker boundary: the quiet period (ContextStoreHooks::quiet) restarts while
+    // the Engine has a request.
+    void note_busy() noexcept {
+        try {
+            if (engine_busy()) { last_busy_ = Clock::now(); }
+        } catch (...) {}
+    }
+
+    // Whether the Engine has run no request for ContextStoreHooks::quiet (always, without one).
+    [[nodiscard]] bool quiet_elapsed(Clock::time_point now) const noexcept {
+        if (store_.quiet.count() == 0) { return true; }
+        const Clock::time_point arrival{Clock::duration(last_arrival_.load(std::memory_order_relaxed))};
+        return now - std::max(last_busy_, arrival) >= store_.quiet;
+    }
+
+    // A streamed background write stops for a request (or shutdown), so it never delays one by
+    // more than the piece being written.
+    [[nodiscard]] bool request_waiting() {
+        std::lock_guard lock(queue_mutex_);
+        return stopping_ || !pending_.empty();
+    }
+
     // Writes at most one idle retained continuation to the store. Called by the worker between
     // units, never while a request waits for admission, binds, prefills or replays, so keeping
     // the store current does not delay a request already waiting; at least a second apart.
@@ -4542,6 +4728,9 @@ private:
                                     [&](const auto& owner) { return owner.token == entry.first; });
             });
             if (!idle_writes) { return; }
+            // --context-store-quiet-seconds: nothing in the background until the server has been
+            // quiet that long (a flush, an unload or shutdown, writes regardless).
+            if (!flushing && !quiet_elapsed(now)) { return; }
             const typename ResourceManagement::RetainedOwner* chosen = nullptr;
             std::uint32_t chosen_depth                                = 0;
             for (const auto& owner : owners) {
@@ -4562,10 +4751,35 @@ private:
             }
             if (!chosen) { return; }
             const auto started = Clock::now();
-            auto image       = program.export_checkpoints(chosen->points, chosen->session,
-                                                              store_.binding, export_buffer());
+            if (!engine_busy()) {
+                // Nothing to run: write it from the cache a chunk at a time, stopping for a
+                // request. A flush writes to the end: it is the session's last chance.
+                const std::function<bool()> stop = [&] { return !flushing && request_waiting(); };
+                std::uint64_t bytes = 0;
+                switch (stream_to_store(program, chosen->points, chosen->session, false, stop, bytes)) {
+                case Streamed::Stored:
+                    cumulative_stats_.context_store_idle_export_seconds +=
+                        std::chrono::duration<double>(Clock::now() - started).count();
+                    record_stored(chosen->token, chosen->points, bytes);
+                    ++cumulative_stats_.context_store_idle_writes;
+                    return;
+                case Streamed::Abandoned: return; // tried again once the Engine is idle
+                case Streamed::Failed: next_persist_scan_ = now + std::chrono::seconds(30); return;
+                case Streamed::Unsupported: break;
+                }
+            }
+            // Quiet mode copies nothing out while a request runs (a Program that cannot stream is
+            // copied out once the Engine is quiet, within the writer's budget).
+            if (store_.quiet.count() > 0 && !flushing && engine_busy()) { return; }
+            auto exported = export_for_writer(program, chosen->points, chosen->session);
             cumulative_stats_.context_store_idle_export_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
+            if (!exported) {
+                // Over the writer's budget now: streamed once the Engine is idle.
+                next_persist_scan_ = now + std::chrono::seconds(4);
+                return;
+            }
+            auto image       = std::move(*exported);
             const auto bytes = image.bytes.size();
             if (store_.sink(std::move(image))) {
                 record_stored(chosen->token, chosen->points, bytes);
@@ -4654,9 +4868,38 @@ private:
         const auto now = Clock::now();
         if (now < next_shared_scan_) { return; }
         next_shared_scan_ = now + kSharedPrefixRescan;
+        if (!quiet_elapsed(now)) { return; }
         try {
             auto& program = *instance_.program;
             if (program.has_context_transaction() || (store_.ready && !store_.ready())) { return; }
+            if (!engine_busy()) {
+                // Nothing to run: the first prefix the store lacks is written from the cache.
+                for (const auto handle : unstored_shared(program)) {
+                    if (const auto bytes = stored_shared_image(program, handle)) {
+                        shared_stored_.emplace_back(handle, *bytes);
+                        continue;
+                    }
+                    const auto started = Clock::now();
+                    std::uint64_t bytes = 0;
+                    const std::function<bool()> stop = [&] { return request_waiting(); };
+                    using SessionOf = std::remove_cvref_t<
+                        decltype(std::declval<typename ResourceManagement::RetainedOwner>().session)>;
+                    const auto result =
+                        stream_to_store(program, std::span<const Checkpoint>(&handle, 1), SessionOf{}, true, stop, bytes);
+                    if (result == Streamed::Unsupported) { break; }
+                    cumulative_stats_.context_store_shared_export_seconds +=
+                        std::chrono::duration<double>(Clock::now() - started).count();
+                    if (result == Streamed::Stored) {
+                        shared_stored_.emplace_back(handle, bytes);
+                        ++cumulative_stats_.context_store_shared_writes;
+                    } else if (result == Streamed::Failed) {
+                        next_shared_scan_ = now + kSharedPrefixBackoff;
+                    }
+                    return; // one a scan, as below
+                }
+            }
+            // Quiet mode copies nothing out while a request runs.
+            if (store_.quiet.count() > 0 && engine_busy()) { return; }
             // The fault isolation lives in scan_shared_prefixes (shared_prefix_scan.h), which is
             // tested without a device.
             next_shared_scan_ = now + scan_shared_prefixes(
@@ -4671,11 +4914,14 @@ private:
                 },
                 [&](const Checkpoint handle) {
                     const auto started = Clock::now();
-                    auto image = program.export_checkpoints({&handle, 1}, std::nullopt,
-                                                            store_.binding, export_buffer());
+                    using SessionOf = std::remove_cvref_t<
+                        decltype(std::declval<typename ResourceManagement::RetainedOwner>().session)>;
+                    auto image = export_for_writer(program, std::span<const Checkpoint>(&handle, 1), SessionOf{});
                     cumulative_stats_.context_store_shared_export_seconds +=
                         std::chrono::duration<double>(Clock::now() - started).count();
-                    return image;
+                    // Over the writer's budget: a failed scan, backed off and tried again.
+                    if (!image) { throw std::runtime_error("context store writer budget"); }
+                    return std::move(*image);
                 },
                 [&](CheckpointImage&& image) { return store_.shared_sink(std::move(image)); },
                 [&](const Checkpoint handle, const std::size_t bytes) {
@@ -4694,6 +4940,8 @@ private:
     // points are released and the next turn prefills.
     void write_on_evict(std::span<const typename ResourceManagement::RetainedOwner> owners) noexcept {
         if (!store_.evict_sink) { return; }
+        // Quiet mode writes nothing while requests run; an evicted conversation is recomputed.
+        if (store_.quiet.count() > 0) { return; }
         auto& program = *instance_.program;
         if (program.has_context_transaction()) { return; }
         (void)forget_failed_store_writes();
@@ -4702,7 +4950,9 @@ private:
             try {
                 if (settled(mark(owner.token), owner.points)) { continue; }
                 const auto started = Clock::now();
-                auto image = program.export_checkpoints(owner.points, owner.session, store_.binding, export_buffer());
+                auto exported = export_for_writer(program, owner.points, owner.session);
+                if (!exported) { continue; } // over the writer's budget: recomputed if it comes back
+                auto image       = std::move(*exported);
                 const auto bytes = image.bytes.size();
                 cumulative_stats_.context_store_eviction_export_seconds +=
                     std::chrono::duration<double>(Clock::now() - started).count();
@@ -5433,7 +5683,8 @@ private:
                     } else {
                         // A flush (set_store_flush) wakes it to write, then takes the branch above.
                         queue_cv_.wait(lock, [&] {
-                            return woken() || store_flush_.load(std::memory_order_acquire);
+                            return woken() || store_flush_.load(std::memory_order_acquire) ||
+                                   std::exchange(store_changed_, false);
                         });
                     }
                 }
@@ -5697,6 +5948,7 @@ private:
                     executed = true;
                 }
                 unit = "boundary";
+                note_busy();
                 persist_shared_prefix();
                 persist_idle_session();
                 start_idle_state_writeback();
@@ -5788,6 +6040,9 @@ private:
     ResourceManagement resources_;
 
     mutable std::mutex execution_mutex_;
+    // set_context_store attached a store (guarded by queue_mutex_): an idle worker waiting
+    // without a timeout looks again.
+    bool store_changed_ = false;
     // Summary-strategy reuse probes waiting for the worker (guarded by queue_mutex_).
     std::deque<std::shared_ptr<ReuseProbe>> probes_;
     // Set (under queue_mutex_) with every posted probe; serve_reuse_probes clears it.
@@ -5851,6 +6106,10 @@ private:
     std::uint64_t store_removals_seen_ = 0;
     std::uint64_t store_failures_seen_ = 0;
     Clock::time_point next_persist_scan_{};
+    // The quiet period (ContextStoreHooks::quiet): the last boundary with a request queued or
+    // running (worker only), and the last arrival (any thread; Clock ticks).
+    Clock::time_point last_busy_{};
+    std::atomic<Clock::rep> last_arrival_{0};
     std::atomic<bool> store_flush_{false};
     std::mutex hydration_mutex_;
     std::condition_variable hydration_cv_;
