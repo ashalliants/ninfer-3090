@@ -784,6 +784,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.context_store.enabled(), requested_cache, cache_fit, geometry.holds_two_checkpoints(cache_fit.bytes),
         nvme_status, kMinimumHostContextBytes);
     if (!store_start.refusal.empty()) { throw std::invalid_argument(store_start.refusal); }
+    // Started with the store off: nothing is streamed, so the plan does not keep the RAM for it.
+    if (!store_start.store_on) { demand.pageable -= store_stream_bytes; }
     // Images copied out for the context store's background writer (an eviction, or an idle write
     // while requests run) take up to the writer's budget, planned here before the n-gram table takes
     // what is left. With --context-store-quiet-seconds nothing is copied out, so there is none.

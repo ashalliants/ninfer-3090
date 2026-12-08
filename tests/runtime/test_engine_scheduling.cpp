@@ -1976,6 +1976,48 @@ void test_a_session_over_the_writer_budget_waits_and_streams() {
             "the session was not streamed, or the refusal not counted");
 }
 
+// A Program that cannot stream is sized before it is copied out: an image over the writer's budget
+// is never exported (the copy itself is the RAM the budget bounds), and is written once it fits.
+void test_an_image_over_the_budget_is_not_exported() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    std::atomic<int> asked{0};
+    std::atomic<bool> room{false};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store,
+        [&](fake::CheckpointImage&& image) {
+            put_image(store, image);
+            ++buffered;
+            return true;
+        },
+        std::ref(streamed),
+        [&](std::uint64_t) {
+            ++asked;
+            return room.load();
+        },
+        std::chrono::milliseconds(50), std::chrono::milliseconds(0), [&] { return failed.failures(); },
+        [&] { return failed.take(); });
+    rig.program().streams = false; // copied out, as qwen3_5 images are
+    unsaved_session(rig, store, failed, 1);
+    const auto exports_before = rig.program().exports();
+    require(rig.wait_for([&] { return asked > 0; }, std::chrono::seconds(5)),
+            "the writer's budget was not asked\n" + rig.dump());
+    require(rig.program().exports() == exports_before && rig.program().sizings() > 0 && buffered == 0,
+            "an image over the writer's budget was exported");
+    room = true;
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written once it fit the budget\n" + rig.dump());
+    require(buffered == 1 && streamed.calls == 0 && rig.core().runtime_stats().context_store_buffer_refusals > 0,
+            "the session was not copied out once it fit, or the refusal not counted");
+}
+
 void test_lost_failure_reports_retry_every_missing_session() {
     StoreDirectory directory;
     ContextStore::Options options;
@@ -3371,6 +3413,7 @@ int main() {
     run("a streamed write stops for a request", test_a_streamed_write_stops_for_a_request);
     run("a session over the writer budget waits and streams",
         test_a_session_over_the_writer_budget_waits_and_streams);
+    run("an image over the budget is not exported", test_an_image_over_the_budget_is_not_exported);
     run("an export reuses the writer's spare buffer", test_an_export_reuses_the_writers_spare_buffer);
     run("a foreign image of the same id does not count as stored",
         test_a_foreign_image_of_the_same_id_does_not_count_as_stored);

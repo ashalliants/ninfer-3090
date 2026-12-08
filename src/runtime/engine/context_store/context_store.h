@@ -250,13 +250,16 @@ public:
     // the first byte, which must be the same bytes (a put reads the image twice: once to learn
     // which chunks are new, so it makes room for exactly those before writing any, then to write
     // them). A source that has to stop (a request arrived) throws Aborted: the put then removes
-    // what it wrote and is not counted as a failure.
+    // what it wrote and is not counted as a failure. Once the put has evicted images to make room
+    // for this one it calls finish(): from then on the source must not throw Aborted, so a stop
+    // never loses the evicted images for nothing.
     class Source {
     public:
         virtual ~Source() = default;
         [[nodiscard]] virtual std::uint64_t size() const = 0;
         [[nodiscard]] virtual std::span<const std::uint8_t> next(std::size_t count) = 0;
         virtual void rewind() = 0;
+        virtual void finish() {}
     };
     struct Aborted : std::runtime_error {
         Aborted() : std::runtime_error("context store write abandoned") {}

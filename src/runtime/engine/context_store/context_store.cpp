@@ -1438,8 +1438,19 @@ ContextStore::PutResult ContextStore::put(const Description& description, Source
             // directory checks or writes (see VolumeLock).
             const VolumeLock volume(volume_lock_path_);
             // Raw bytes: a compressed chunk only takes less.
+            std::uint64_t evicted_before_room = 0;
+            {
+                std::scoped_lock lock(mutex_);
+                evicted_before_room = stats_.evicted_for_space + stats_.expired;
+            }
             make_room_on_volume_locked(description.id, manifest.out.size() + result.chunk_bytes_written, reused,
                                        pinned);
+            {
+                // Images were given up for this one: it is written to the end now (a stop would
+                // lose them for nothing; see Source::finish).
+                std::scoped_lock lock(mutex_);
+                if (stats_.evicted_for_space + stats_.expired != evicted_before_room) { image.finish(); }
+            }
             // Second pass: the new chunks, written as they are read again.
             if (result.chunk_bytes_written != 0) {
                 image.rewind();

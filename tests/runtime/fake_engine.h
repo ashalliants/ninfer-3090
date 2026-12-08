@@ -1377,6 +1377,18 @@ public:
         if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier, std::move(buffer)); }
         return image_of(restored->group, restored->frontier, std::move(buffer));
     }
+    // Program::checkpoint_image_bytes: the size of the image export_checkpoints would write, not
+    // counted as an export.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                                       const std::optional<CacheSessionKey>&, std::string_view) const {
+        sizings_.fetch_add(1, std::memory_order_relaxed);
+        const auto* restored = points.empty() ? nullptr : restored_point(points.front());
+        const auto* shared   = points.empty() ? nullptr : shared_prefix(points.front());
+        if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier).bytes.size(); }
+        if (restored != nullptr) { return image_of(restored->group, restored->frontier).bytes.size(); }
+        return 0;
+    }
+    [[nodiscard]] std::size_t sizings() const noexcept { return sizings_.load(std::memory_order_relaxed); }
     // Program::stream_checkpoints: off unless a test sets `streams`, so the Engine copies images
     // out as before. The stream hands out export_checkpoints' image piece by piece and records the
     // largest piece it was asked for.
@@ -1672,6 +1684,7 @@ private:
     std::deque<RestoredPoint> restored_;
     mutable std::atomic<std::size_t> exports_{0};
     mutable std::atomic<std::size_t> streamed_{0};
+    mutable std::atomic<std::size_t> sizings_{0};
     mutable std::vector<const std::uint8_t*> export_buffers_;
     std::optional<std::uint32_t> scout_lane_;
     double lossy_keep_                   = 0.2;

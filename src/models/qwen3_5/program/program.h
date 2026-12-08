@@ -810,6 +810,12 @@ public:
     export_checkpoints(std::span<const CheckpointHandle> points,
                        const std::optional<PreparedSessionKey>& session,
                        std::string_view binding, std::vector<std::uint8_t> buffer = {}) const;
+    // The size of the image export_checkpoints would write for the same arguments, found without
+    // copying any page or state (only the image's header is built), so a caller can refuse an image
+    // too large for its memory before any of it exists. Same requirements and errors as the export.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                                       const std::optional<PreparedSessionKey>& session,
+                                                       std::string_view binding) const;
     // Host bytes importing `image` needs. Throws std::invalid_argument when the image was not
     // produced for this Program configuration and binding, or is damaged.
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t> image,

@@ -195,7 +195,7 @@ public:
         : image_(std::move(image)), stop_after_(stop_after) {}
     [[nodiscard]] std::uint64_t size() const override { return image_.size(); }
     [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
-        if (pieces == stop_after_) { throw ContextStore::Aborted(); }
+        if (!finished && pieces == stop_after_) { throw ContextStore::Aborted(); }
         ++pieces;
         largest = std::max(largest, count);
         // A fresh buffer each time, as a stream fills one: the store must not keep a piece.
@@ -208,6 +208,8 @@ public:
         ++rewinds;
         at_ = 0;
     }
+    void finish() override { finished = true; }
+    bool finished       = false;
     std::size_t pieces  = 0;
     std::size_t rewinds = 0;
     std::size_t largest = 0;
@@ -3767,6 +3769,48 @@ void test_put_budgets_against_free_disk_space() {
 // Two engines' stores side by side on one volume, writing at the same moment, when the volume has
 // room for one of the images and the reserve: one put checks and writes while the other waits, so
 // exactly one is refused as "volume is full" and the volume never goes below the reserve.
+// A put from a source that had to evict images to make room is written to the end, however its
+// source would stop: stopping it then would lose the evicted images for nothing. A put that evicted
+// nothing still stops (test_put_from_a_source).
+void test_a_put_that_evicted_for_room_is_not_stopped() {
+    TempDirectory directory;
+    ContextStore::Options options = options_for(directory.path());
+    std::int64_t now_ms            = 1'000'000;
+    options.clock                  = [&] { return now_ms; };
+    std::uint64_t volume           = 16'000;
+    options.available_bytes        = [&] {
+        const std::uint64_t used = bytes_on_disk(directory.path());
+        return used < volume ? volume - used : 0;
+    };
+    options.reserve_bytes          = 2000;
+    ContextStore store(options);
+    const auto image = [](std::uint32_t seed) {
+        return concat({pseudo_random(30, seed), pseudo_random(5000, 100 + seed)});
+    };
+    const std::array regions{ContextStore::Region{30, 5000}};
+    for (std::uint32_t i = 1; i <= 2; ++i) {
+        now_ms += 1000;
+        (void)store.put(describe("a" + std::to_string(i)), image(i), regions);
+    }
+    // The pieces of the first read, from a put into an empty store (both reads are the same).
+    TempDirectory scratch_directory;
+    ContextStore scratch(options_for(scratch_directory.path()));
+    PieceSource counting(image(3));
+    (void)scratch.put(describe("a3"), counting, regions);
+    const std::size_t first_read = counting.pieces / 2;
+
+    // The third image needs room: a1 is evicted, then the source asks to stop in the second read.
+    now_ms += 1000;
+    PieceSource stopping(image(3), first_read + 1);
+    const auto put = store.put(describe("a3"), stopping, regions);
+    check(stopping.finished && put.evicted_images == 1 && !store.find("a1") && store.find("a2") &&
+              store.find("a3"),
+          "a put that evicted an image for its room was stopped, or did not evict the oldest");
+    check(store.load("a3").value_or(std::vector<std::uint8_t>{}) == image(3),
+          "the image written after evicting for room differs");
+    check(store.stats().put_failures == 0, "the put that evicted for room was counted as a failure");
+}
+
 void test_sibling_stores_check_the_volume_one_at_a_time() {
     TempDirectory root;
     const fs::path first_directory  = root.path() / "context-store";
@@ -4066,6 +4110,7 @@ int main() {
     test_load_into_a_reused_buffer();
     test_round_trip();
     test_put_from_a_source();
+    test_a_put_that_evicted_for_room_is_not_stopped();
     test_incremental_put_writes_only_new_chunks();
     test_restart_recovers_images();
     test_corruption_is_a_miss_and_removed();

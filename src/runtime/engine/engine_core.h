@@ -788,7 +788,7 @@ public:
             try {
                 std::uint64_t streamed = 0;
                 const auto result = stream_to_store(program, std::span<const Checkpoint>(&handle, 1), SessionOf{},
-                                                    true, past_deadline, streamed);
+                                                    true, past_deadline, streamed, StopReason::Deadline);
                 if (result == Streamed::Stored) {
                     shared_stored_.emplace_back(handle, streamed);
                     ++written;
@@ -821,7 +821,8 @@ public:
             try {
                 std::uint64_t streamed = 0;
                 const auto result =
-                    stream_to_store(program, owner.points, owner.session, false, past_deadline, streamed);
+                    stream_to_store(program, owner.points, owner.session, false, past_deadline, streamed,
+                                    StopReason::Deadline);
                 if (result == Streamed::Stored) {
                     record_stored(owner.token, owner.points, streamed);
                     ++written;
@@ -4554,11 +4555,13 @@ private:
             : stream_(std::move(stream)), make_(std::move(make)), stop_(stop) {}
         [[nodiscard]] std::uint64_t size() const override { return stream_->size(); }
         [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
-            if (stop_ && stop_()) { throw ContextStore::Aborted(); }
+            if (!finishing_ && stop_ && stop_()) { throw ContextStore::Aborted(); }
             buffer_.resize(count);
             stream_->read(buffer_);
             return buffer_;
         }
+        // The store evicted images for this one: it is written to the end, a request waiting.
+        void finish() override { finishing_ = true; }
         void rewind() override {
             stream_.reset(); // its staging goes before the new stream's is made
             stream_ = make_();
@@ -4569,10 +4572,14 @@ private:
         std::unique_ptr<Stream> stream_;
         std::function<std::unique_ptr<Stream>()> make_;
         const std::function<bool()>& stop_;
+        bool finishing_ = false;
         std::vector<std::uint8_t> buffer_;
     };
 
     enum class Streamed : std::uint8_t { Unsupported, Stored, Abandoned, Failed };
+    // What a stream's `stop` stands for: a request arriving (counted as an abandoned write, tried
+    // again later) or a flush deadline (shutdown, an unload: not counted).
+    enum class StopReason : std::uint8_t { Request, Deadline };
 
     // Whether this Program can stream its images (Program::stream_checkpoints; a null stream means
     // it cannot for those points, and the image is copied out as before).
@@ -4586,7 +4593,8 @@ private:
     // when the Program cannot stream or the store has no stream_put; then nothing was done.
     template <class Program, class Session>
     Streamed stream_to_store(Program& program, std::span<const Checkpoint> points, const Session& session,
-                             bool shared, const std::function<bool()>& stop, std::uint64_t& bytes) {
+                             bool shared, const std::function<bool()>& stop, std::uint64_t& bytes,
+                             StopReason stop_reason = StopReason::Request) {
         if constexpr (kStreamsImages<Program, Session>) {
             if (!store_.stream_put) { return Streamed::Unsupported; }
             auto stream = program.stream_checkpoints(points, session, store_.binding);
@@ -4619,34 +4627,46 @@ private:
             using Result = typename ContextStoreHooks::StreamResult;
             switch (store_.stream_put(description, source, regions)) {
             case Result::Stored: ++cumulative_stats_.context_store_streamed_writes; return Streamed::Stored;
-            case Result::Abandoned: ++cumulative_stats_.context_store_streams_abandoned; return Streamed::Abandoned;
+            case Result::Abandoned:
+                if (stop_reason == StopReason::Request) { ++cumulative_stats_.context_store_streams_abandoned; }
+                return Streamed::Abandoned;
             case Result::Failed: return Streamed::Failed;
             }
             return Streamed::Failed;
         } else {
-            (void)program, (void)points, (void)session, (void)shared, (void)stop, (void)bytes;
+            (void)program, (void)points, (void)session, (void)shared, (void)stop, (void)bytes, (void)stop_reason;
             return Streamed::Unsupported;
         }
     }
 
+    // Whether an image of `bytes` fits the background writer's RAM budget
+    // (ContextStoreHooks::may_buffer); a refusal is counted.
+    [[nodiscard]] bool writer_may_buffer(std::uint64_t bytes) {
+        if (!store_.may_buffer || store_.may_buffer(bytes)) { return true; }
+        ++cumulative_stats_.context_store_buffer_refusals;
+        return false;
+    }
+
     // The image of `points` copied out for the background writer, or nullopt when it would take
-    // the writer past its RAM budget (ContextStoreHooks::may_buffer): a Program that streams sizes
-    // the image before copying any of it. One that cannot is copied out and its sink applies the
-    // budget.
+    // the writer past its RAM budget: the image is sized before any of it is copied, from its
+    // stream or Program::checkpoint_image_bytes. (A Program with neither -- none has a context
+    // store -- is copied out, and the writer's queue applies the budget.)
     template <class Program, class Session>
     std::optional<CheckpointImage> export_for_writer(Program& program, std::span<const Checkpoint> points,
                                                      const Session& session) {
         if constexpr (kStreamsImages<Program, Session>) {
-            auto stream = program.stream_checkpoints(points, session, store_.binding);
-            if (!stream) { return program.export_checkpoints(points, session, store_.binding, export_buffer()); }
-            if (store_.may_buffer && !store_.may_buffer(stream->size())) {
-                ++cumulative_stats_.context_store_buffer_refusals;
+            if (auto stream = program.stream_checkpoints(points, session, store_.binding)) {
+                if (!writer_may_buffer(stream->size())) { return std::nullopt; }
+                return stream->take(export_buffer());
+            }
+        }
+        if constexpr (requires { program.checkpoint_image_bytes(points, session, store_.binding); }) {
+            if (store_.may_buffer &&
+                !writer_may_buffer(program.checkpoint_image_bytes(points, session, store_.binding))) {
                 return std::nullopt;
             }
-            return stream->take(export_buffer());
-        } else {
-            return program.export_checkpoints(points, session, store_.binding, export_buffer());
         }
+        return program.export_checkpoints(points, session, store_.binding, export_buffer());
     }
 
     // Whether a request is queued or running: a background write waits for neither.

@@ -814,12 +814,14 @@ store never needs it whole in RAM:
   chunks the store lacks so it makes room for exactly those, then to write them. It holds one chunk,
   the image's header and the cache's transfer buffers (a few hundred MB at most; the Qwen3.8-Flash-Next
   and Qwen4 RAM ledger plans it). A request that arrives stops the write at once; the session is written
-  again later (`ninfer_context_store_streams_abandoned_total`). Qwen3.8-Flash-Next and Qwen4 stream;
+  again later (`ninfer_context_store_streams_abandoned_total`). The exception is a write that
+  had to evict older sessions to make room on the disk: it runs to the end (seconds for a deep
+  session), so what was given up for it is not lost. Qwen3.8-Flash-Next and Qwen4 stream;
   the other models copy the image out as below.
 - **Copied out while requests run.** An idle session written while other requests run, a write-on-evict
   and a shared prefix written mid-traffic are copied into RAM for the background writer, as before.
   What the writer holds (queued images, the one it is writing and the buffer it keeps for the next) is
-  capped by `--context-store-buffer-mib`. An image that would go past it is not copied out: an idle
+  capped by `--context-store-buffer-mib`. Every image is sized before it is copied, and one that would go past it is not copied out: an idle
   session waits and is streamed once the server is idle, an evicted one is recomputed if it comes back
   (`ninfer_context_store_buffer_refusals_total`). Qwen3.8-Flash-Next and Qwen4 plan the budget in their RAM
   ledger before the n-gram table takes what is left (`context store: ... GiB of RAM for images waiting
