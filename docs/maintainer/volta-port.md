@@ -365,6 +365,24 @@ own, not the prefill route's. Decode (T = 1) and verify (T = 3) score identicall
 contract (rows not whole `kT2Dp4aWarps` x rows blocks, or K not whole 1,024-value warp chunks) stays
 on the emulated kernel (`dp4a_admits`) instead of throwing at launch.
 
+**Ternary verify on the tensor cores (`NINFER_SM70_T2_HMMA`, on by default in an `sm_70` build).**
+`dp4a` is linear in the column count, so an MTP3 round cost about 2.3 plain decode steps.
+`t2_small_t_hmma.cuh` keeps the quantiser's activation codes, parents and epilogues and replaces
+the integer dot with `mma.sync.m8n8k4` FP16 (exact: the codes are small integers). Two bits of a code
+shifted into the sign and exponent field of a half and masked give twice the ternary value, two
+instructions per FP16 pair; the activation codes are written by the quantiser in a plane laid out
+for the MMA's k slots and staged per warp through shared memory (read straight from global memory
+they held the kernel near 260 GB/s, staged it reaches 330-400 on the wide shapes, flat in T). A tile
+is 8 columns, a call of 2-16 columns takes one or two (`kT2HmmaMaxTokens`). Each 64-k group is summed
+exactly in FP32 by the MMA and rescaled in k order, so a column's result depends only on K and the
+shape's k-split, never on T or on the other columns in the launch: every verify width reproduces the
+same per-column bits, but not the `dp4a` kernel's bits (a different summation order of the scaled
+group sums). `hmma_min_cols` picks the narrowest call per shape from the measured crossover (K of
+6,144 or more from two columns, the 7,168..34,816-row text layers from three, the 248,320-row head
+from six); `NINFER_SM70_T2_HMMA_MIN` overrides it and `NINFER_SM70_T2_HMMA=0` keeps everything on
+`dp4a`. Figures and KLD are in [the V100 page](../tesla-v100.md). `t2_a8_small_t_hmma(T)` is the
+predicate the routing test pins (false at 1 and 17, true at 2, 4, 16).
+
 ### Decode: Qwen3.8-Flash-Next
 
 Same card at 250 W, Flash-Next IQ2_XS (`qwen4exp-iq2xs-mtp-vision.ninfer`), INT8 KV, 8K context,
