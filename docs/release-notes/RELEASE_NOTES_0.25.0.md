@@ -76,7 +76,12 @@ Models are not in the archives; `download-model` fetches them. The Windows launc
 
 ## Verification
 
-Provisional: checks are running; this section is replaced before publishing.
+All three archives were built on one machine from the same source commit with the CUDA 12.8 toolkit (Windows with MSVC 2022; Linux and V100 under WSL), and each archive's files match its inner `SHA256SUMS.txt` and its outer checksum file. Sizes: the Windows zip is about 1.2 GB, the Linux 3090 archive about 450 MB and the V100 archive about 370 MB.
+
+- **Windows zip, on an RTX 3090.** All three executables start with only the Windows folders on `PATH`. The default launcher (`.\run.bat qwen38-27b`) loaded in about 10 seconds and served one chat request ("Say hello in five words."): the answer was "Hello there, how are you". Only that one request was sent; no test suite was run on the archive.
+- **Linux 3090 archive, run under WSL on the same RTX 3090.** `./ninfer-serve --help` and `./run.sh --help` work from a fresh unpack, and the server holds `sm_86` code only. The default launcher served the same request and gave the same answer (the server lowered its context to 241,664 tokens because the desktop was holding GPU memory). Its dynamic libraries are identical to v0.24.0's.
+- **Linux V100 archive: built and dependency-checked only. This archive was not served.** `./ninfer-serve --help` works from a fresh unpack, the server holds `sm_70` code only (no PTX), and its dynamic libraries are identical to v0.24.0's. The maintainer ran the same release code (not this archive) on a real Tesla V100 and found it working; the V100 figures above come from the pull requests' measurements on a physical Tesla V100.
+- The launcher script checks (`scripts/check-linux-scripts.sh`) pass.
 
 Not run: the full test suite and the real-model tests (a release only builds `ninfer`, `ninfer-serve` and `ninfer_bench`; the pull requests list the tests each change ran). Several pull requests ran no GPU tests because the card was in production use (#758, #743, #755).
 
