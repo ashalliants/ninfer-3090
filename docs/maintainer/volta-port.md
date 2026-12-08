@@ -181,6 +181,27 @@ measured for `qsa/attention_wide_hmma.cu`:
   columns, where a fourth spilled) take 16-key tiles in turn, double-buffered in shared memory, and
   merge in shared memory at the end. Holding the next tile in registers instead took the kernel to
   255 registers with spills and ran ~1.8x slower.
+- Split caps follow the device (`NINFER_SM70_ATTN_WAVE_CAP`, on by default). 20 splits x 4 KV
+  heads is 80 CTAs, one wave on an 80-SM V100 but 1.18 waves on a 68-SM CMP 100-210: twelve CTAs run
+  a second wave that costs a whole CTA duration. `sm70_hmma_splits()` takes SMs / 4 (20 on 80 SMs,
+  17 on 68). The CUDA-core INT8 partial kernels (128 registers x 256 threads) also run two CTAs per
+  SM, so the 3090-sized 41-split cap (164 CTAs) is 1.03 waves on 80 SMs and 1.21 on 68: at one
+  sequence the cap becomes one two-CTA-per-SM wave of the device (never below the page-table
+  bound), and for several sequences the wave-filling split search `causal_small_t_wave_filled_splits`
+  of the 3090 path now also runs on `sm_70` for the INT8 cache. `NINFER_SM70_HMMA_SPLITS=N` forces
+  the tensor-core count, and `NINFER_SM70_ATTN_WAVE_CAP=0` restores the previous caps. The split
+  count changes the summation order of the reducer, so output is not bit-identical across the
+  switch.
+  Contributor's figures, NVIDIA CMP 100-210 (68 SMs, 120 W cap, power-bound, so ratios matter more
+  than absolutes), `ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4
+  --kv-dtype int8 --batch 1 --mapping fragmented --execution graph --cache cold --warmup 10
+  --repeat 61`, median us per layer call, best of two interleaved runs, switch off -> on, four
+  tokens: 2K keys 68.6 -> 66.6; 8K 217 -> 138; 16K 344 -> 228; 40K 744 -> 464; 98K 1,626 -> 1,120;
+  one token: 8K 137 -> 100, 16K 243 -> 180, 40K 505 -> 382, 98K 1,067 -> 896. Serve, MTP3 with INT8
+  KV, one stream, tok/s ABBA (on / off / off / on): 2K 62.7 / 64.1 / 63.3 / 59.3 (no change, within the
+  noise), 17K 53.9 / 53.6 / 53.3 / 52.7, 45K 56.5 / 54.2 / 50.7 / 54.5. Attention is a small share of
+  a round below 20K keys, so the gain is at the long end. Not measured on an 80-SM V100, where the
+  tensor-core cap is unchanged by construction (20) and the CUDA-core one moves from 41 to 40.
 - QK takes the Hadamard-rotated query in FP16 (per row, scaled by a power of two so its absmax
   lands in [2^7, 2^8)) against the key codes widened exactly to FP16, summed per 64-group in FP32
   and scaled by the group scale in FP32. PV folds the value scale into the probability,
