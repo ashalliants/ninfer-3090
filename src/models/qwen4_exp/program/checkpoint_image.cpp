@@ -201,139 +201,244 @@ std::size_t CheckpointLayout::page_bytes() const noexcept {
     return total;
 }
 
+namespace {
+
+// The image of a set of points, produced front to back: the header (tables) is built when the
+// stream is made, the payload (compact pages, then state images, then the checksum) is read from
+// the tier as it is consumed, one transfer of slabs at a time.
+class ImageStream final : public qwen3_5::CheckpointImageStream {
+public:
+    ImageStream(const HostCheckpointStore& store, CheckpointTier& tier, const CheckpointLayout& layout,
+                std::span<const qwen3_5::CheckpointHandle> handles,
+                const std::optional<qwen3_5::PreparedSessionKey>& session, std::string_view binding)
+        : store_(store), tier_(tier), layout_(layout) {
+        for (const auto handle : handles) {
+            if (std::find(points_.begin(), points_.end(), handle) == points_.end()) { points_.push_back(handle); }
+        }
+        if (points_.empty() || points_.size() > codec::kMaximumImagePoints) {
+            throw std::invalid_argument("checkpoint export needs between one and 64 points");
+        }
+        for (const auto handle : points_) {
+            if (!store.valid(handle)) { throw std::invalid_argument("checkpoint is not an exportable recovery point"); }
+            // A shared prefix is exported on its own: an image is one conversation or one prefix.
+            if (store.at(handle).role == runtime::CheckpointRole::SharedPrefix && (points_.size() != 1 || session)) {
+                throw std::invalid_argument("a shared prefix is exported alone, without a session");
+            }
+        }
+        // Deepest first: the first key is the image's endpoint.
+        std::stable_sort(points_.begin(), points_.end(),
+                         [&](auto a, auto b) { return store.at(a).frontier > store.at(b).frontier; });
+
+        // The tables, each entry once, in first-use order.
+        std::vector<const CheckpointIdentity*> identities;
+        std::unordered_map<std::uint32_t, std::uint32_t> page_index;
+        std::vector<PointRecord> records;
+        for (const auto handle : points_) {
+            const HostCheckpoint& r = store.at(handle);
+            if (r.image.size() != layout.image_slabs) { throw std::logic_error("context cache: a checkpoint's image size differs"); }
+            PointRecord point;
+            point.role       = r.role;
+            point.frontier   = r.frontier;
+            point.full_pages = r.full_pages;
+            point.mtp_cells  = r.mtp_cells;
+            point.next_token = r.next_token;
+            point.logits     = r.logits;
+            point.rope_delta = r.rope_delta;
+            point.tag        = r.identity_tag;
+            point.digests    = r.identity->digests.at(r.frontier);
+            const auto id    = std::find(identities.begin(), identities.end(), r.identity.get());
+            point.identity   = static_cast<std::uint32_t>(id - identities.begin());
+            if (id == identities.end()) { identities.push_back(r.identity.get()); }
+            const auto im = std::find_if(images_.begin(), images_.end(),
+                                         [&](const HostCheckpoint* other) { return other->image.front() == r.image.front(); });
+            point.image   = static_cast<std::uint32_t>(im - images_.begin());
+            if (im == images_.end()) { images_.push_back(&r); }
+            for (const std::uint32_t slab : r.pages) {
+                const auto [found, added] = page_index.try_emplace(slab, static_cast<std::uint32_t>(page_slabs_.size()));
+                if (added) { page_slabs_.push_back(slab); }
+                point.pages.push_back(found->second);
+            }
+            records.push_back(std::move(point));
+        }
+
+        ImageWriter writer(head_);
+        codec::write_head(writer, kImageVersion, binding);
+        write_config(writer, layout);
+        codec::write_session(writer, session);
+        writer.pod<std::uint32_t>(static_cast<std::uint32_t>(identities.size()));
+        writer.pod<std::uint32_t>(static_cast<std::uint32_t>(page_slabs_.size()));
+        writer.pod<std::uint32_t>(static_cast<std::uint32_t>(images_.size()));
+        writer.pod<std::uint32_t>(static_cast<std::uint32_t>(records.size()));
+        for (const CheckpointIdentity* identity : identities) {
+            codec::write_identity(writer, identity->ledger, identity->prefix_identity, identity->digests);
+        }
+        for (const PointRecord& point : records) {
+            writer.pod<std::uint8_t>(static_cast<std::uint8_t>(point.role));
+            writer.pod(point.frontier);
+            writer.pod(point.full_pages);
+            writer.pod(point.mtp_cells);
+            writer.pod<std::uint8_t>(point.next_token ? 1 : 0);
+            writer.pod<std::int32_t>(point.next_token.value_or(0));
+            writer.pod<std::uint8_t>(point.logits ? 1 : 0);
+            writer.pod(point.rope_delta);
+            writer.pod(point.identity);
+            writer.pod(point.image);
+            writer.vector(point.pages);
+            writer.pod(point.digests[0]);
+            writer.pod(point.digests[1]);
+            writer.pod(point.tag);
+        }
+        const std::size_t page_bytes   = layout.page_bytes();
+        const std::size_t pages_offset = head_.size();
+        const std::size_t image_offset = pages_offset + page_slabs_.size() * page_bytes;
+        checksum_at_                   = image_offset + images_.size() * layout.image_bytes();
+        if (!page_slabs_.empty()) { regions.push_back({pages_offset, page_slabs_.size() * page_bytes}); }
+        // One region per state image: a store chunks each region from its own start, so an image that did
+        // not change hashes to the same chunks wherever it sits and is not stored or uploaded again.
+        for (std::size_t index = 0; index < images_.size(); ++index) {
+            regions.push_back({image_offset + index * layout.image_bytes(), layout.image_bytes()});
+        }
+        checksum_.emplace(checksum_at_);
+
+        for (const PointRecord& point : records) {
+            keys.push_back(qwen3_5::PrefixShortlistKey{
+                .digests = point.digests, .frontier = point.frontier, .identity_tag = point.tag});
+        }
+        tokens              = records.front().frontier;
+        const auto& digests = identities[records.front().identity]->digests.image();
+        prefix_digests.assign(digests.begin(), digests.begin() + static_cast<std::ptrdiff_t>(tokens) + 1);
+        head_bytes_ = head_.size();
+        unit_       = std::move(head_); // the first unit handed out
+    }
+
+    [[nodiscard]] std::uint64_t size() const override { return checksum_at_ + sizeof(std::uint64_t); }
+
+    [[nodiscard]] std::uint64_t buffer_bytes() const override {
+        return head_bytes_ +
+               (std::max<std::size_t>(kSlabsPerTransfer, layout_.image_slabs) * layout_.slab_bytes) +
+               std::max(layout_.page_bytes(), layout_.image_bytes());
+    }
+
+    void read(std::span<std::uint8_t> out) override {
+        std::size_t done = 0;
+        while (done < out.size()) {
+            if (unit_at_ == unit_.size()) { refill(); }
+            const std::size_t n = std::min(out.size() - done, unit_.size() - unit_at_);
+            std::memcpy(out.data() + done, unit_.data() + unit_at_, n);
+            unit_at_ += n;
+            done += n;
+        }
+    }
+
+private:
+    // A tier read is only sound while every point still holds its slabs.
+    void check_points() const {
+        for (const auto handle : points_) {
+            if (!store_.valid(handle)) {
+                throw std::logic_error("context cache: a checkpoint was released while its image was being read");
+            }
+        }
+    }
+
+    // The next unit: one compact page, one state image, or the checksum.
+    void refill() {
+        unit_at_ = 0;
+        if (phase_ == Phase::Head) {
+            checksum_->update(unit_);
+            phase_ = Phase::Pages;
+        }
+        if (scratch_.empty()) {
+            scratch_.resize(std::max<std::size_t>(kSlabsPerTransfer, layout_.image_slabs) * layout_.slab_bytes);
+        }
+        if (phase_ == Phase::Pages) {
+            if (page_next_ < page_slabs_.size()) {
+                if (page_next_ == batch_end_) {
+                    check_points();
+                    const std::size_t n = std::min(kSlabsPerTransfer, page_slabs_.size() - page_next_);
+                    tier_.read(std::span<const std::uint32_t>(page_slabs_).subspan(page_next_, n),
+                               std::span<std::byte>(scratch_).first(n * layout_.slab_bytes));
+                    batch_begin_ = page_next_;
+                    batch_end_   = page_next_ + n;
+                }
+                unit_.resize(layout_.page_bytes());
+                compact_page(layout_, scratch_.data() + (page_next_ - batch_begin_) * layout_.slab_bytes, unit_.data());
+                ++page_next_;
+                checksum_->update(unit_);
+                return;
+            }
+            phase_ = Phase::Images;
+        }
+        if (phase_ == Phase::Images) {
+            if (image_next_ < images_.size()) {
+                check_points();
+                const HostCheckpoint& r = *images_[image_next_++];
+                tier_.read(r.image, std::span<std::byte>(scratch_).first(r.image.size() * layout_.slab_bytes));
+                unit_.resize(layout_.image_bytes());
+                std::uint8_t* out = unit_.data();
+                std::memcpy(out, scratch_.data(), layout_.state_bytes);
+                if (layout_.residual_bytes != 0) {
+                    std::memcpy(out + layout_.state_bytes, scratch_.data() + layout_.residual_offset, layout_.residual_bytes);
+                }
+                // Logits that were never captured are stored as zeros, so the bytes do not depend on stale slabs.
+                std::uint8_t* logits = out + layout_.state_bytes + layout_.residual_bytes;
+                if (r.logits) {
+                    std::memcpy(logits, scratch_.data() + layout_.logits_offset, layout_.logits_bytes);
+                } else {
+                    std::memset(logits, 0, layout_.logits_bytes);
+                }
+                checksum_->update(unit_);
+                return;
+            }
+            phase_ = Phase::Checksum;
+        }
+        if (phase_ == Phase::Checksum) {
+            const std::uint64_t checksum = checksum_->finish();
+            unit_.resize(sizeof(checksum));
+            std::memcpy(unit_.data(), &checksum, sizeof(checksum));
+            phase_ = Phase::Done;
+            return;
+        }
+        throw std::logic_error("checkpoint image read past its end");
+    }
+
+    enum class Phase : std::uint8_t { Head, Pages, Images, Checksum, Done };
+
+    const HostCheckpointStore& store_;
+    CheckpointTier& tier_;
+    const CheckpointLayout& layout_;
+    std::vector<qwen3_5::CheckpointHandle> points_;
+    std::vector<std::uint32_t> page_slabs_;
+    std::vector<const HostCheckpoint*> images_; // the first record naming each state image
+    std::vector<std::uint8_t> head_; // built here, then handed out as the first unit
+    std::size_t head_bytes_  = 0;
+    std::size_t checksum_at_ = 0;
+    std::optional<codec::ImageChecksum> checksum_;
+    Phase phase_ = Phase::Head;
+    std::vector<std::uint8_t> unit_;
+    std::size_t unit_at_ = 0;
+    std::vector<std::byte> scratch_;
+    std::size_t page_next_   = 0;
+    std::size_t batch_begin_ = 0;
+    std::size_t batch_end_   = 0;
+    std::size_t image_next_  = 0;
+};
+
+} // namespace
+
+std::unique_ptr<qwen3_5::CheckpointImageStream>
+stream_checkpoint_image(const HostCheckpointStore& store, CheckpointTier& tier, const CheckpointLayout& layout,
+                        std::span<const qwen3_5::CheckpointHandle> points,
+                        const std::optional<qwen3_5::PreparedSessionKey>& session, std::string_view binding) {
+    return std::make_unique<ImageStream>(store, tier, layout, points, session, binding);
+}
+
 qwen3_5::CheckpointImage export_checkpoint_image(const HostCheckpointStore& store, CheckpointTier& tier,
                                                  const CheckpointLayout& layout,
                                                  std::span<const qwen3_5::CheckpointHandle> handles,
                                                  const std::optional<qwen3_5::PreparedSessionKey>& session,
                                                  std::string_view binding, std::vector<std::uint8_t> reuse) {
-    std::vector<qwen3_5::CheckpointHandle> points;
-    for (const auto handle : handles) {
-        if (std::find(points.begin(), points.end(), handle) == points.end()) { points.push_back(handle); }
-    }
-    if (points.empty() || points.size() > codec::kMaximumImagePoints) {
-        throw std::invalid_argument("checkpoint export needs between one and 64 points");
-    }
-    for (const auto handle : points) {
-        if (!store.valid(handle)) { throw std::invalid_argument("checkpoint is not an exportable recovery point"); }
-        // A shared prefix is exported on its own: an image is one conversation or one prefix.
-        if (store.at(handle).role == runtime::CheckpointRole::SharedPrefix && (points.size() != 1 || session)) {
-            throw std::invalid_argument("a shared prefix is exported alone, without a session");
-        }
-    }
-    // Deepest first: the first key is the image's endpoint.
-    std::stable_sort(points.begin(), points.end(),
-                     [&](auto a, auto b) { return store.at(a).frontier > store.at(b).frontier; });
-
-    // The tables, each entry once, in first-use order.
-    std::vector<const CheckpointIdentity*> identities;
-    std::vector<std::uint32_t> page_slabs;
-    std::unordered_map<std::uint32_t, std::uint32_t> page_index;
-    std::vector<const HostCheckpoint*> images; // the first record naming each state image
-    std::vector<PointRecord> records;
-    for (const auto handle : points) {
-        const HostCheckpoint& r = store.at(handle);
-        if (r.image.size() != layout.image_slabs) { throw std::logic_error("context cache: a checkpoint's image size differs"); }
-        PointRecord point;
-        point.role       = r.role;
-        point.frontier   = r.frontier;
-        point.full_pages = r.full_pages;
-        point.mtp_cells  = r.mtp_cells;
-        point.next_token = r.next_token;
-        point.logits     = r.logits;
-        point.rope_delta = r.rope_delta;
-        point.tag        = r.identity_tag;
-        point.digests    = r.identity->digests.at(r.frontier);
-        const auto id    = std::find(identities.begin(), identities.end(), r.identity.get());
-        point.identity   = static_cast<std::uint32_t>(id - identities.begin());
-        if (id == identities.end()) { identities.push_back(r.identity.get()); }
-        const auto im = std::find_if(images.begin(), images.end(),
-                                     [&](const HostCheckpoint* other) { return other->image.front() == r.image.front(); });
-        point.image   = static_cast<std::uint32_t>(im - images.begin());
-        if (im == images.end()) { images.push_back(&r); }
-        for (const std::uint32_t slab : r.pages) {
-            const auto [found, added] = page_index.try_emplace(slab, static_cast<std::uint32_t>(page_slabs.size()));
-            if (added) { page_slabs.push_back(slab); }
-            point.pages.push_back(found->second);
-        }
-        records.push_back(std::move(point));
-    }
-
-    qwen3_5::CheckpointImage image;
-    image.bytes = std::move(reuse);
-    image.bytes.clear(); // keeps the capacity, and the pages behind it
-    ImageWriter writer(image.bytes);
-    codec::write_head(writer, kImageVersion, binding);
-    write_config(writer, layout);
-    codec::write_session(writer, session);
-    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(identities.size()));
-    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(page_slabs.size()));
-    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(images.size()));
-    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(records.size()));
-    for (const CheckpointIdentity* identity : identities) {
-        codec::write_identity(writer, identity->ledger, identity->prefix_identity, identity->digests);
-    }
-    for (const PointRecord& point : records) {
-        writer.pod<std::uint8_t>(static_cast<std::uint8_t>(point.role));
-        writer.pod(point.frontier);
-        writer.pod(point.full_pages);
-        writer.pod(point.mtp_cells);
-        writer.pod<std::uint8_t>(point.next_token ? 1 : 0);
-        writer.pod<std::int32_t>(point.next_token.value_or(0));
-        writer.pod<std::uint8_t>(point.logits ? 1 : 0);
-        writer.pod(point.rope_delta);
-        writer.pod(point.identity);
-        writer.pod(point.image);
-        writer.vector(point.pages);
-        writer.pod(point.digests[0]);
-        writer.pod(point.digests[1]);
-        writer.pod(point.tag);
-    }
-    const std::size_t page_bytes   = layout.page_bytes();
-    const std::size_t pages_offset = writer.reserve(page_slabs.size() * page_bytes);
-    const std::size_t image_offset = writer.reserve(images.size() * layout.image_bytes());
-    const std::size_t checksum_at  = writer.reserve(sizeof(std::uint64_t));
-    if (!page_slabs.empty()) { image.regions.push_back({pages_offset, page_slabs.size() * page_bytes}); }
-    // One region per state image: a store chunks each region from its own start, so an image that did
-    // not change hashes to the same chunks wherever it sits and is not stored or uploaded again.
-    for (std::size_t index = 0; index < images.size(); ++index) {
-        image.regions.push_back({image_offset + index * layout.image_bytes(), layout.image_bytes()});
-    }
-
-    const std::size_t slab_bytes = layout.slab_bytes;
-    std::vector<std::byte> buffer(std::max<std::size_t>(kSlabsPerTransfer, layout.image_slabs) * slab_bytes);
-    for (std::size_t at = 0; at < page_slabs.size(); at += kSlabsPerTransfer) {
-        const std::size_t n = std::min(kSlabsPerTransfer, page_slabs.size() - at);
-        tier.read(std::span<const std::uint32_t>(page_slabs).subspan(at, n), std::span<std::byte>(buffer).first(n * slab_bytes));
-        for (std::size_t k = 0; k < n; ++k) {
-            compact_page(layout, buffer.data() + k * slab_bytes, image.bytes.data() + pages_offset + (at + k) * page_bytes);
-        }
-    }
-    for (std::size_t i = 0; i < images.size(); ++i) {
-        const HostCheckpoint& r = *images[i];
-        tier.read(r.image, std::span<std::byte>(buffer).first(r.image.size() * slab_bytes));
-        std::uint8_t* out = image.bytes.data() + image_offset + i * layout.image_bytes();
-        std::memcpy(out, buffer.data(), layout.state_bytes);
-        if (layout.residual_bytes != 0) {
-            std::memcpy(out + layout.state_bytes, buffer.data() + layout.residual_offset, layout.residual_bytes);
-        }
-        // Logits that were never captured are stored as zeros, so the bytes do not depend on stale slabs.
-        std::uint8_t* logits = out + layout.state_bytes + layout.residual_bytes;
-        if (r.logits) {
-            std::memcpy(logits, buffer.data() + layout.logits_offset, layout.logits_bytes);
-        } else {
-            std::memset(logits, 0, layout.logits_bytes);
-        }
-    }
-    codec::seal(image.bytes, checksum_at);
-
-    for (const PointRecord& point : records) {
-        image.keys.push_back(qwen3_5::PrefixShortlistKey{
-            .digests = point.digests, .frontier = point.frontier, .identity_tag = point.tag});
-    }
-    image.tokens        = records.front().frontier;
-    const auto& digests = identities[records.front().identity]->digests.image();
-    image.prefix_digests.assign(digests.begin(), digests.begin() + static_cast<std::ptrdiff_t>(image.tokens) + 1);
-    return image;
+    ImageStream stream(store, tier, layout, handles, session, binding);
+    return stream.take(std::move(reuse));
 }
 
 std::size_t checkpoint_image_slab_bytes(const CheckpointLayout& layout, std::span<const std::uint8_t> image,

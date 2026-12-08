@@ -3422,6 +3422,16 @@ public:
         return export_checkpoint_image(*cache_, *tier_, layout_, points, session, binding, std::move(buffer));
     }
 
+    std::unique_ptr<CheckpointImageStream> stream_checkpoints(std::span<const CheckpointHandle> points,
+                                                              const std::optional<PreparedSessionKey>& session,
+                                                              std::string_view binding) const {
+        if (tx_ != Tx::None || pending_ != 0) {
+            throw std::logic_error("checkpoints cannot be exported during a context transaction");
+        }
+        if (!cache_) { throw std::invalid_argument("Qwen3.8-Flash-Next: the context cache is off"); }
+        return stream_checkpoint_image(*cache_, *tier_, layout_, points, session, binding);
+    }
+
     std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t> image, std::string_view binding) const {
         if (!cache_) { throw std::invalid_argument("Qwen3.8-Flash-Next: the context cache is off"); }
         return checkpoint_image_slab_bytes(layout_, image, binding);
@@ -8082,6 +8092,12 @@ CheckpointImage Program::export_checkpoints(std::span<const CheckpointHandle> po
                                             const std::optional<PreparedSessionKey>& session, std::string_view binding,
                                             std::vector<std::uint8_t> buffer) const {
     return impl_->export_checkpoints(points, session, binding, std::move(buffer));
+}
+
+std::unique_ptr<CheckpointImageStream> Program::stream_checkpoints(std::span<const CheckpointHandle> points,
+                                                                   const std::optional<PreparedSessionKey>& session,
+                                                                   std::string_view binding) const {
+    return impl_->stream_checkpoints(points, session, binding);
 }
 
 std::size_t Program::checkpoint_image_host_bytes(std::span<const std::uint8_t> image, std::string_view binding) const {

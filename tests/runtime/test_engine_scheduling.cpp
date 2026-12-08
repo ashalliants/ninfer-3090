@@ -205,6 +205,29 @@ public:
                                   .idle_persist = idle});
     }
 
+    // Gives the Engine a context store it writes idle conversations to, streamed through
+    // `stream_put` when nothing runs (ContextStoreHooks::stream_put) and otherwise through `write`
+    // within `may_buffer`; `quiet` as ContextStoreHooks::quiet. The store must outlive the Rig.
+    void attach_streaming_store(
+        ContextStore& store, std::function<bool(fake::CheckpointImage&&)> write,
+        std::function<EngineCore<fake::Instance>::ContextStoreHooks::StreamResult(
+            const ContextStore::Description&, ContextStore::Source&, std::span<const ContextStore::Region>)>
+            stream_put,
+        std::function<bool(std::uint64_t)> may_buffer, std::chrono::milliseconds idle,
+        std::chrono::milliseconds quiet, std::function<std::uint64_t()> failures,
+        std::function<EngineCore<fake::Instance>::FailedStoreWrites()> failed_writes) {
+        instance_.program->streams = true;
+        core_->set_context_store({.store         = &store,
+                                  .binding       = "fake-binding",
+                                  .sink          = std::move(write),
+                                  .failures      = std::move(failures),
+                                  .failed_writes = std::move(failed_writes),
+                                  .idle_persist  = idle,
+                                  .stream_put    = std::move(stream_put),
+                                  .may_buffer    = std::move(may_buffer),
+                                  .quiet         = quiet});
+    }
+
     // Gives the Engine a context store it writes public shared prefixes to, through `write`
     // (ContextStoreHooks::shared_sink: stores the image and returns whether it took it), and
     // nothing else. The store must outlive the Rig.
@@ -1779,6 +1802,222 @@ void test_a_flush_writes_unsaved_sessions_with_idle_writes_off() {
                 " writes");
 }
 
+
+// ---- streamed writes, the writer's budget and the quiet period ----
+
+using StreamResult = EngineCore<fake::Instance>::ContextStoreHooks::StreamResult;
+
+// What the tests' stream_put does: ContextStore::put from the source, as the Engine does.
+struct StreamedPuts {
+    ContextStore& store;
+    std::atomic<int> calls{0};
+    std::atomic<int> stored{0};
+    std::atomic<int> abandoned{0};
+    std::function<void()> before; // run on the worker before each put
+    StreamResult operator()(const ContextStore::Description& description, ContextStore::Source& source,
+                            std::span<const ContextStore::Region> regions) {
+        ++calls;
+        if (before) { before(); }
+        try {
+            (void)store.put(description, source, regions);
+        } catch (const ContextStore::Aborted&) {
+            ++abandoned;
+            return StreamResult::Abandoned;
+        } catch (...) { return StreamResult::Failed; }
+        ++stored;
+        return StreamResult::Stored;
+    }
+};
+
+// A stored session of conversation `group` whose write "failed": the Engine holds it unsaved. The
+// removal is reconciled before the failure is reported, as the writer would see them.
+void unsaved_session(Rig& rig, ContextStore& store, FailedWrites& failed, std::uint64_t group) {
+    const auto image = rig.program().image_of(group, 4096);
+    const auto id    = ContextStore::image_id(image.keys.front().digests, 4096, image.keys.front().identity_tag, false);
+    put_image(store, image);
+    restore_stored(rig, store, group);
+    require(store.erase(id), "the image could not be erased");
+    (void)rig.core().unsaved_store_sessions();
+    failed.fail(id);
+    require(rig.core().unsaved_store_sessions() == 1, "the failed write did not leave the session unsaved");
+}
+
+// With nothing to run, an idle session is written from the cache through the stream, not copied out
+// for the writer, and the store holds exactly its image.
+void test_an_idle_session_is_streamed_when_nothing_runs() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { ++buffered; return true; }, std::ref(streamed), {},
+        std::chrono::milliseconds(50), std::chrono::milliseconds(0), [&] { return failed.failures(); },
+        [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(5)),
+            "the idle session was not written\n" + rig.dump());
+    require(streamed.stored == 1 && buffered == 0, "the session was not streamed: " + std::to_string(streamed.stored) +
+                                                      " streamed, " + std::to_string(buffered) + " copied out");
+    const auto listed = store.list();
+    require(listed.size() == 1 && store.load(listed.front().id).has_value(), "the store does not hold the session");
+    const auto stats = rig.core().runtime_stats();
+    require(stats.context_store_streamed_writes == 1 && stats.context_store_idle_writes == 1,
+            "the streamed write was not counted");
+}
+
+// --context-store-quiet-seconds: nothing is written while requests run or until the server has
+// been quiet that long after the last one; then it is streamed.
+void test_quiet_mode_waits_for_the_server_to_be_quiet() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    constexpr auto quiet = std::chrono::milliseconds(1500);
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { ++buffered; return true; }, std::ref(streamed), {},
+        std::chrono::milliseconds(50), quiet, [&] { return failed.failures(); }, [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    auto busy = rig.run(9, 64, 1500); // runs for about 1.5 s
+    require(finished(busy), "the request did not finish\n" + rig.dump());
+    const auto ended = Clock::now();
+    std::this_thread::sleep_for(quiet / 2);
+    require(streamed.calls == 0 && buffered == 0, "a session was written before the server was quiet");
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written once the server was quiet\n" + rig.dump());
+    require(Clock::now() - ended >= quiet - std::chrono::milliseconds(100),
+            "the session was written before the quiet period ended");
+    require(streamed.stored >= 1 && buffered == 0, "quiet mode did not stream the sessions");
+}
+
+// A request arriving while a session is streamed stops the write at once; the session is written
+// again once the request is done.
+void test_a_streamed_write_stops_for_a_request() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    StreamedPuts streamed{store};
+    std::mutex gate;
+    std::condition_variable cv;
+    bool entered = false, submitted = false;
+    streamed.before = [&] {
+        std::unique_lock lock(gate);
+        if (entered) { return; } // only the first write is interrupted
+        entered = true;
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(10), [&] { return submitted; });
+    };
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { return true; }, std::ref(streamed), {}, std::chrono::milliseconds(50),
+        std::chrono::milliseconds(0), [&] { return failed.failures(); }, [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    {
+        std::unique_lock lock(gate);
+        require(cv.wait_for(lock, std::chrono::seconds(10), [&] { return entered; }), "no write was started");
+    }
+    auto request = rig.run(9, 64, 200);
+    {
+        std::lock_guard lock(gate);
+        submitted = true;
+        cv.notify_all();
+    }
+    require(finished(request), "the request did not finish\n" + rig.dump());
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written after the request\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(streamed.abandoned == 1 && streamed.stored >= 1 && stats.context_store_streams_abandoned == 1,
+            "the write did not stop for the request and resume after it: " + std::to_string(streamed.abandoned) +
+                " abandoned, " + std::to_string(streamed.stored) + " stored");
+    for (const auto& info : store.list()) {
+        require(store.load(info.id).has_value(), "an image written after the stop cannot be read back");
+    }
+}
+
+// While a request runs, a session the writer has no RAM budget for is not copied out (the request
+// may be using the memory); it is streamed once the Engine is idle.
+void test_a_session_over_the_writer_budget_waits_and_streams() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    std::atomic<int> asked{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    // Idle after 1.5 s: the session turns idle in the middle of the request below.
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { ++buffered; return true; }, std::ref(streamed),
+        [&](std::uint64_t) { ++asked; return false; }, std::chrono::milliseconds(1500), std::chrono::milliseconds(0),
+        [&] { return failed.failures(); }, [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    auto busy = rig.run(9, 64, 4000); // decodes for about 4 s
+    require(rig.wait_for([&] { return asked > 0; }, std::chrono::seconds(4)),
+            "the writer's budget was not asked while the request ran\n" + rig.dump());
+    require(buffered == 0 && streamed.calls == 0, "a session over the budget was written while a request ran");
+    require(finished(busy), "the request did not finish\n" + rig.dump());
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not streamed once the Engine was idle\n" + rig.dump());
+    require(streamed.stored >= 1 && buffered == 0 && rig.core().runtime_stats().context_store_buffer_refusals > 0,
+            "the session was not streamed, or the refusal not counted");
+}
+
+// A Program that cannot stream is sized before it is copied out: an image over the writer's budget
+// is never exported (the copy itself is the RAM the budget bounds), and is written once it fits.
+void test_an_image_over_the_budget_is_not_exported() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    std::atomic<int> asked{0};
+    std::atomic<bool> room{false};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store,
+        [&](fake::CheckpointImage&& image) {
+            put_image(store, image);
+            ++buffered;
+            return true;
+        },
+        std::ref(streamed),
+        [&](std::uint64_t) {
+            ++asked;
+            return room.load();
+        },
+        std::chrono::milliseconds(50), std::chrono::milliseconds(0), [&] { return failed.failures(); },
+        [&] { return failed.take(); });
+    rig.program().streams = false; // copied out, as qwen3_5 images are
+    unsaved_session(rig, store, failed, 1);
+    const auto exports_before = rig.program().exports();
+    require(rig.wait_for([&] { return asked > 0; }, std::chrono::seconds(5)),
+            "the writer's budget was not asked\n" + rig.dump());
+    require(rig.program().exports() == exports_before && rig.program().sizings() > 0 && buffered == 0,
+            "an image over the writer's budget was exported");
+    room = true;
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written once it fit the budget\n" + rig.dump());
+    require(buffered == 1 && streamed.calls == 0 && rig.core().runtime_stats().context_store_buffer_refusals > 0,
+            "the session was not copied out once it fit, or the refusal not counted");
+}
+
 void test_lost_failure_reports_retry_every_missing_session() {
     StoreDirectory directory;
     ContextStore::Options options;
@@ -3169,6 +3408,12 @@ int main() {
         test_a_flush_writes_unsaved_sessions_with_idle_writes_off);
     run("lost failure reports retry every missing session",
         test_lost_failure_reports_retry_every_missing_session);
+    run("an idle session is streamed when nothing runs", test_an_idle_session_is_streamed_when_nothing_runs);
+    run("quiet mode waits for the server to be quiet", test_quiet_mode_waits_for_the_server_to_be_quiet);
+    run("a streamed write stops for a request", test_a_streamed_write_stops_for_a_request);
+    run("a session over the writer budget waits and streams",
+        test_a_session_over_the_writer_budget_waits_and_streams);
+    run("an image over the budget is not exported", test_an_image_over_the_budget_is_not_exported);
     run("an export reuses the writer's spare buffer", test_an_export_reuses_the_writers_spare_buffer);
     run("a foreign image of the same id does not count as stored",
         test_a_foreign_image_of_the_same_id_does_not_count_as_stored);

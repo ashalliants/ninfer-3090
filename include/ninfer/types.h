@@ -421,6 +421,15 @@ struct ContextStoreOptions {
     // in the background so a crash loses at most this much of a conversation. Zero disables it
     // (sessions are then written only at shutdown).
     std::chrono::seconds idle_persist{30};
+    // Background writes (idle sessions, shared prefixes and write-on-evict) happen only once the
+    // Engine has run no request for this long; write-on-evict is then off. Shutdown and unload
+    // still write. Zero writes in the background whenever the rules above allow.
+    std::chrono::seconds quiet{0};
+    // Host RAM the background writer may hold: images queued for it, the one being written and the
+    // buffer kept for the next export. An image that does not fit is not copied out (an idle one is
+    // streamed once the Engine has nothing to run, which needs no such RAM). Unset: chosen by the
+    // model (Qwen3.8-Flash-Next and Qwen4: what the RAM ledger spares, at most 2 GiB; others 2 GiB).
+    std::optional<std::uint64_t> buffer_bytes;
     // Upper bound on the time spent restoring sessions into the cache at start-up, and on how long
     // a request waits for its stored session to be read back.
     std::chrono::seconds restore_budget{120};
@@ -2474,6 +2483,15 @@ struct RuntimeStats {
     // worker time spent copying them out.
     std::uint64_t context_store_shared_writes          = 0;
     double context_store_shared_export_seconds         = 0.0;
+    // Images written straight from the cache to the store a chunk at a time while the Engine had
+    // nothing else to run (idle, shared-prefix and shutdown writes; never held whole in RAM), and
+    // those abandoned because a request arrived (written again later).
+    std::uint64_t context_store_streamed_writes        = 0;
+    std::uint64_t context_store_streams_abandoned      = 0;
+    // Images not copied out for the writer because they would have taken the RAM held for it past
+    // ContextStoreOptions::buffer_bytes (an idle one is streamed later instead; an evicted one is
+    // recomputed if it comes back).
+    std::uint64_t context_store_buffer_refusals        = 0;
     // With a remote: images only the remote holds, objects and bytes moved, and failures.
     std::uint64_t context_store_remote_images            = 0;
     std::uint64_t context_store_remote_uploads           = 0;

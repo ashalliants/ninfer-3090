@@ -511,6 +511,41 @@ struct CheckpointImage {
     std::uint32_t tokens = 0;
 };
 
+// A checkpoint image produced front to back, so the context store can write it without the image
+// ever being held whole (runtime::ContextStore::Source). Its tables are taken from the cache when it
+// is created and its payload is read from the cache as it is consumed: it must be read to its end, or
+// dropped, before the Program captures, releases or imports anything (any of those may reuse the
+// slabs it reads). A read finding one of its points gone throws std::logic_error.
+class CheckpointImageStream {
+public:
+    virtual ~CheckpointImageStream() = default;
+    // As CheckpointImage's fields.
+    std::vector<CheckpointImage::Region> regions;
+    std::vector<PrefixShortlistKey> keys;
+    std::vector<std::array<std::uint64_t, 2>> prefix_digests;
+    std::uint32_t tokens = 0;
+    // The image's length in bytes, known before any of the payload is read.
+    [[nodiscard]] virtual std::uint64_t size() const = 0;
+    // The next out.size() bytes of the image.
+    virtual void read(std::span<std::uint8_t> out) = 0;
+    // Host memory the stream holds while it is read (its staging buffers), not counting the image.
+    [[nodiscard]] virtual std::uint64_t buffer_bytes() const = 0;
+
+    // The whole image as a CheckpointImage, from a stream nothing has been read from yet, in
+    // `buffer` (its capacity, and the pages behind it, reused).
+    [[nodiscard]] CheckpointImage take(std::vector<std::uint8_t> buffer) {
+        CheckpointImage image;
+        image.bytes = std::move(buffer);
+        image.bytes.resize(static_cast<std::size_t>(size()));
+        read(image.bytes);
+        image.regions        = std::move(regions);
+        image.keys           = std::move(keys);
+        image.prefix_digests = std::move(prefix_digests);
+        image.tokens         = tokens;
+        return image;
+    }
+};
+
 struct ImportedCheckpoints {
     // Host-resident restored points, in the order the image lists them (deepest first).
     std::vector<CheckpointHandle> points;
@@ -775,6 +810,12 @@ public:
     export_checkpoints(std::span<const CheckpointHandle> points,
                        const std::optional<PreparedSessionKey>& session,
                        std::string_view binding, std::vector<std::uint8_t> buffer = {}) const;
+    // The size of the image export_checkpoints would write for the same arguments, found without
+    // copying any page or state (only the image's header is built), so a caller can refuse an image
+    // too large for its memory before any of it exists. Same requirements and errors as the export.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                                       const std::optional<PreparedSessionKey>& session,
+                                                       std::string_view binding) const;
     // Host bytes importing `image` needs. Throws std::invalid_argument when the image was not
     // produced for this Program configuration and binding, or is damaged.
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t> image,

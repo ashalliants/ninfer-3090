@@ -548,6 +548,13 @@ public:
                                                      const std::optional<PreparedSessionKey>&,
                                                      std::string_view binding,
                                                      std::vector<std::uint8_t> buffer = {}) const;
+    // The size of the image export_checkpoints would write, without copying any page or state.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle>,
+                                                       const std::optional<PreparedSessionKey>&,
+                                                       std::string_view binding) const;
+    [[nodiscard]] CheckpointImage export_or_size(std::span<const CheckpointHandle>,
+                                                 const std::optional<PreparedSessionKey>&, std::string_view binding,
+                                                 std::vector<std::uint8_t> buffer, std::uint64_t* size_only) const;
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t>,
                                                           std::string_view binding) const;
     [[nodiscard]] std::optional<ImportedCheckpoints>

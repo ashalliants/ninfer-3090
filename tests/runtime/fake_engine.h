@@ -1377,6 +1377,57 @@ public:
         if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier, std::move(buffer)); }
         return image_of(restored->group, restored->frontier, std::move(buffer));
     }
+    // Program::checkpoint_image_bytes: the size of the image export_checkpoints would write, not
+    // counted as an export.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                                       const std::optional<CacheSessionKey>&, std::string_view) const {
+        sizings_.fetch_add(1, std::memory_order_relaxed);
+        const auto* restored = points.empty() ? nullptr : restored_point(points.front());
+        const auto* shared   = points.empty() ? nullptr : shared_prefix(points.front());
+        if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier).bytes.size(); }
+        if (restored != nullptr) { return image_of(restored->group, restored->frontier).bytes.size(); }
+        return 0;
+    }
+    [[nodiscard]] std::size_t sizings() const noexcept { return sizings_.load(std::memory_order_relaxed); }
+    // Program::stream_checkpoints: off unless a test sets `streams`, so the Engine copies images
+    // out as before. The stream hands out export_checkpoints' image piece by piece and records the
+    // largest piece it was asked for.
+    class Stream {
+    public:
+        explicit Stream(CheckpointImage image)
+            : regions(image.regions), keys(image.keys), prefix_digests(image.prefix_digests),
+              tokens(image.tokens), image_(std::move(image)) {}
+        std::vector<CheckpointImage::Region> regions;
+        std::vector<Key> keys;
+        std::vector<std::array<std::uint64_t, 2>> prefix_digests;
+        std::uint32_t tokens = 0;
+        [[nodiscard]] std::uint64_t size() const { return image_.bytes.size(); }
+        [[nodiscard]] std::uint64_t buffer_bytes() const { return 0; }
+        void read(std::span<std::uint8_t> out) {
+            if (out.size() > image_.bytes.size() - at_) { throw std::logic_error("fake stream read past its end"); }
+            std::memcpy(out.data(), image_.bytes.data() + at_, out.size());
+            at_ += out.size();
+            largest_read = std::max<std::size_t>(largest_read, out.size());
+        }
+        [[nodiscard]] CheckpointImage take(std::vector<std::uint8_t>) { return std::move(image_); }
+        std::size_t largest_read = 0;
+
+    private:
+        CheckpointImage image_;
+        std::size_t at_ = 0;
+    };
+    std::atomic<bool> streams{false};
+    [[nodiscard]] std::unique_ptr<Stream> stream_checkpoints(std::span<const CheckpointHandle> points,
+                                                             const std::optional<CacheSessionKey>& session,
+                                                             std::string_view binding) const {
+        if (!streams.load(std::memory_order_acquire)) { return nullptr; }
+        auto image = export_checkpoints(points, session, binding);
+        if (image.bytes.empty()) { throw std::invalid_argument("the fake has no image of these points"); }
+        streamed_.fetch_add(1, std::memory_order_relaxed);
+        return std::make_unique<Stream>(std::move(image));
+    }
+    [[nodiscard]] std::size_t streamed() const noexcept { return streamed_.load(std::memory_order_relaxed); }
+
     // The data address of the buffer each export was given (nullptr: none).
     [[nodiscard]] std::vector<const std::uint8_t*> export_buffers() const {
         std::lock_guard lock(log_mutex_);
@@ -1632,6 +1683,8 @@ private:
     // A deque: a restore adds a point while the worker may be reading the others.
     std::deque<RestoredPoint> restored_;
     mutable std::atomic<std::size_t> exports_{0};
+    mutable std::atomic<std::size_t> streamed_{0};
+    mutable std::atomic<std::size_t> sizings_{0};
     mutable std::vector<const std::uint8_t*> export_buffers_;
     std::optional<std::uint32_t> scout_lane_;
     double lossy_keep_                   = 0.2;

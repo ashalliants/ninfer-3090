@@ -1248,17 +1248,46 @@ void ContextStore::maintain() {
     maintain_locked(nullptr);
 }
 
+namespace {
+
+// A whole image in memory, handed out front to back.
+class SpanSource final : public ContextStore::Source {
+public:
+    explicit SpanSource(std::span<const std::uint8_t> image) : image_(image) {}
+    [[nodiscard]] std::uint64_t size() const override { return image_.size(); }
+    [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
+        if (count > image_.size() - at_) { throw std::logic_error("context store image read past its end"); }
+        const auto bytes = image_.subspan(at_, count);
+        at_ += count;
+        return bytes;
+    }
+    void rewind() override { at_ = 0; }
+
+private:
+    std::span<const std::uint8_t> image_;
+    std::size_t at_ = 0;
+};
+
+} // namespace
+
 ContextStore::PutResult ContextStore::put(const Description& description,
                                           std::span<const std::uint8_t> image,
+                                          std::span<const Region> regions) {
+    SpanSource source(image);
+    return put(description, source, regions);
+}
+
+ContextStore::PutResult ContextStore::put(const Description& description, Source& image,
                                           std::span<const Region> regions) {
     if (!valid_id(description.id)) { throw std::invalid_argument("context store id is invalid"); }
     if (description.checkpoints.size() > kMaximumCheckpoints) {
         throw std::invalid_argument("too many checkpoint keys");
     }
+    const std::uint64_t image_size = image.size();
     std::uint64_t cursor = 0;
     for (const Region& region : regions) {
         if (region.length == 0 || region.offset < cursor ||
-            region.offset > image.size() || region.length > image.size() - region.offset) {
+            region.offset > image_size || region.length > image_size - region.offset) {
             throw std::invalid_argument("context store regions must be ordered and inside the image");
         }
         cursor = region.offset + region.length;
@@ -1266,7 +1295,7 @@ ContextStore::PutResult ContextStore::put(const Description& description,
 
     std::scoped_lock io(io_mutex_);
     PutResult result;
-    result.image_bytes = image.size();
+    result.image_bytes = image_size;
     std::uint64_t evictions_before = 0; // including those that made room on the volume
     {
         std::scoped_lock lock(mutex_);
@@ -1278,89 +1307,104 @@ ContextStore::PutResult ContextStore::put(const Description& description,
     // Chunks the index knew but the directory lacked, now written, with their size on disk.
     std::vector<std::pair<std::string, std::uint64_t>> refilled;
     std::uint64_t stored_written = 0;
-    std::unordered_set<std::string> seen_in_put;
-    // The chunks the directory lacks, written once the volume is known to have room for them.
-    struct NewChunk {
-        ChunkRef chunk;
-        std::span<const std::uint8_t> bytes;
+    // The image's chunks in order (all_chunks), and which of them this put writes: those the
+    // directory lacks, once each.
+    struct Planned {
+        bool write = false;
         bool known = false; // the index names it (an image registered from the bucket)
     };
-    std::vector<NewChunk> new_chunks;
+    std::vector<Planned> planned;
     std::vector<ChunkRef> reused;
     // Chunks this put reuses, pinned while room is made, so no eviction removes them.
     std::vector<ChunkRef> pinned;
+    Writer manifest;
+    const std::int64_t now = now_ms();
+    const auto undo = [&] {
+        for (const fs::path& path : written) { remove_quietly(path); }
+        std::scoped_lock lock(mutex_);
+        unpin_chunks_locked(pinned);
+    };
     try {
-        // Records `bytes` as one chunk of `segment`, to be written only when the directory lacks it.
-        const auto add_chunk = [&](Segment& segment, std::span<const std::uint8_t> bytes) {
+        std::uint64_t consumed = 0;
+        const auto take = [&](std::uint64_t count) {
+            const auto bytes = image.next(static_cast<std::size_t>(count));
+            if (bytes.size() != count) { throw std::logic_error("context store image source returned a short read"); }
+            consumed += count;
+            return bytes;
+        };
+        // Reads the image once, front to back, handing each chunk to `chunk(segment, bytes)`; the
+        // bytes between regions (the image's header: its token ledger and identity, several MB
+        // for a deep context) change a little at many places each turn, as every per-token table
+        // in it grows. Beyond a small size they are cut where their content says (not at fixed
+        // offsets), so an unchanged stretch keeps its chunks however much the tables before it
+        // grew, and the manifest itself stays small. `segments` is built on the first pass only.
+        const auto read_image = [&](bool first, const auto& chunk) {
+            consumed = 0;
+            std::uint64_t position = 0;
+            const auto between = [&](std::uint64_t begin, std::uint64_t end) {
+                if (end <= begin) { return; }
+                Segment segment;
+                segment.length = end - begin;
+                const std::span<const std::uint8_t> bytes = take(end - begin);
+                if (bytes.size() < kContentChunkMinimumSegment) {
+                    segment.inline_bytes.assign(bytes.begin(), bytes.end());
+                } else {
+                    segment.chunked = true;
+                    for (std::size_t done = 0; done < bytes.size();) {
+                        const std::size_t size = content_defined_cut(bytes.subspan(done));
+                        chunk(segment, bytes.subspan(done, size));
+                        done += size;
+                    }
+                }
+                if (first) { segments.push_back(std::move(segment)); }
+            };
+            for (const Region& region : regions) {
+                between(position, region.offset);
+                Segment segment;
+                segment.chunked = true;
+                segment.length  = region.length;
+                for (std::uint64_t done = 0; done < region.length; done += options_.chunk_bytes) {
+                    chunk(segment, take(std::min(options_.chunk_bytes, region.length - done)));
+                }
+                if (first) { segments.push_back(std::move(segment)); }
+                position = region.offset + region.length;
+            }
+            between(position, image_size);
+            if (consumed != image_size) { throw std::logic_error("context store image was not read to its end"); }
+        };
+
+        // First pass: name every chunk and learn which the directory lacks.
+        std::unordered_set<std::string> seen_in_put;
+        read_image(true, [&](Segment& segment, std::span<const std::uint8_t> bytes) {
             ChunkRef chunk{.hash = hash(bytes), .length = static_cast<std::uint32_t>(bytes.size())};
             const std::string key = hex_key(chunk.hash);
-            bool present;
-            bool known;
+            Planned plan;
+            bool present = false;
             {
                 std::scoped_lock lock(mutex_);
                 const auto found = chunks_.find(key);
-                known            = found != chunks_.end();
+                plan.known       = found != chunks_.end();
                 // An image registered from the bucket names chunks the directory does not hold.
-                present = known && found->second.present;
+                present = plan.known && found->second.present;
             }
-            if (!present && seen_in_put.find(key) == seen_in_put.end()) {
-                new_chunks.push_back({chunk, bytes, known});
+            if (!present && seen_in_put.insert(key).second) {
+                plan.write = true;
                 result.chunk_bytes_written += bytes.size();
             } else {
                 if (present) { reused.push_back(chunk); }
                 result.chunk_bytes_reused += bytes.size();
             }
-            seen_in_put.insert(key);
             segment.chunks.push_back(chunk);
             all_chunks.push_back(chunk);
-        };
-        // The bytes between regions (the image's header: its token ledger and identity, several
-        // MB for a deep context) change a little at many places each turn, as every per-token table
-        // in it grows. Beyond a small size they are cut where their content says (not at fixed
-        // offsets), so an unchanged stretch keeps its chunks however much the tables before it
-        // grew, and the manifest itself stays small.
-        const auto add_between = [&](std::uint64_t begin, std::uint64_t end) {
-            if (end <= begin) { return; }
-            Segment segment;
-            segment.length = end - begin;
-            const std::span<const std::uint8_t> bytes =
-                image.subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
-            if (bytes.size() < kContentChunkMinimumSegment) {
-                segment.inline_bytes.assign(bytes.begin(), bytes.end());
-            } else {
-                segment.chunked = true;
-                for (std::size_t done = 0; done < bytes.size();) {
-                    const std::size_t size = content_defined_cut(bytes.subspan(done));
-                    add_chunk(segment, bytes.subspan(done, size));
-                    done += size;
-                }
-            }
-            segments.push_back(std::move(segment));
-        };
-        std::uint64_t position = 0;
-        for (const Region& region : regions) {
-            add_between(position, region.offset);
-            Segment segment;
-            segment.chunked = true;
-            segment.length  = region.length;
-            for (std::uint64_t done = 0; done < region.length; done += options_.chunk_bytes) {
-                const std::uint64_t size = std::min(options_.chunk_bytes, region.length - done);
-                add_chunk(segment, image.subspan(static_cast<std::size_t>(region.offset + done),
-                                                 static_cast<std::size_t>(size)));
-            }
-            segments.push_back(std::move(segment));
-            position = region.offset + region.length;
-        }
-        add_between(position, image.size());
+            planned.push_back(plan);
+        });
 
-        Writer manifest;
-        const std::int64_t now = now_ms();
         manifest.bytes(kManifestMagic, sizeof(kManifestMagic));
         manifest.pod(kManifestVersion);
         manifest.string(description.id);
         manifest.string(description.binding);
         manifest.pod<std::uint32_t>(description.tokens);
-        manifest.pod<std::uint64_t>(image.size());
+        manifest.pod<std::uint64_t>(image_size);
         manifest.pod<std::int64_t>(now);
         manifest.pod<std::uint8_t>(description.shared ? 1 : 0);
         manifest.pod<std::uint32_t>(static_cast<std::uint32_t>(description.checkpoints.size()));
@@ -1394,23 +1438,54 @@ ContextStore::PutResult ContextStore::put(const Description& description,
             // directory checks or writes (see VolumeLock).
             const VolumeLock volume(volume_lock_path_);
             // Raw bytes: a compressed chunk only takes less.
-            std::uint64_t to_write = manifest.out.size();
-            for (const NewChunk& chunk : new_chunks) { to_write += chunk.bytes.size(); }
-            make_room_on_volume_locked(description.id, to_write, reused, pinned);
-            for (const NewChunk& chunk : new_chunks) {
-                const auto [path, stored] = write_chunk(chunk.chunk, chunk.bytes);
-                written.push_back(path);
-                if (chunk.known) { refilled.emplace_back(hex_key(chunk.chunk.hash), stored.bytes); }
-                stored_written += stored.bytes;
+            std::uint64_t evicted_before_room = 0;
+            {
+                std::scoped_lock lock(mutex_);
+                evicted_before_room = stats_.evicted_for_space + stats_.expired;
+            }
+            make_room_on_volume_locked(description.id, manifest.out.size() + result.chunk_bytes_written, reused,
+                                       pinned);
+            {
+                // Images were given up for this one: it is written to the end now (a stop would
+                // lose them for nothing; see Source::finish).
+                std::scoped_lock lock(mutex_);
+                if (stats_.evicted_for_space + stats_.expired != evicted_before_room) { image.finish(); }
+            }
+            // Second pass: the new chunks, written as they are read again.
+            if (result.chunk_bytes_written != 0) {
+                image.rewind();
+                std::size_t index = 0;
+                read_image(false, [&](Segment&, std::span<const std::uint8_t> bytes) {
+                    const ChunkRef& chunk = all_chunks.at(index);
+                    const Planned plan    = planned.at(index++);
+                    if (!plan.write) { return; }
+                    if (bytes.size() != chunk.length || hash(bytes) != chunk.hash) {
+                        throw std::logic_error("context store image source changed between its two reads");
+                    }
+                    const auto [path, stored] = write_chunk(chunk, bytes);
+                    written.push_back(path);
+                    if (plan.known) { refilled.emplace_back(hex_key(chunk.hash), stored.bytes); }
+                    stored_written += stored.bytes;
+                });
             }
             write_atomically(manifest_path(description.id), manifest.out);
         }
+    } catch (const Aborted&) {
+        undo();
+        throw;
+    } catch (...) {
+        undo();
+        std::scoped_lock lock(mutex_);
+        ++stats_.put_failures;
+        throw;
+    }
 
+    try {
         Entry entry;
         entry.info = Info{.id           = description.id,
                           .binding      = description.binding,
                           .tokens       = description.tokens,
-                          .image_bytes  = image.size(),
+                          .image_bytes  = image_size,
                           .created_ms   = now,
                           .last_used_ms = now,
                           .checkpoints  = description.checkpoints,

@@ -1,6 +1,8 @@
 #include "models/qwen3_5/program/storage/checkpoint_image_codec.h"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 
 namespace ninfer::models::qwen3_5::detail::image_codec {
 namespace {
@@ -67,6 +69,75 @@ std::uint64_t image_checksum(std::span<const std::uint8_t> bytes) {
     for (std::size_t index = words * sizeof(std::uint64_t); index < bytes.size(); ++index) {
         hash = (hash ^ bytes[index]) * 0xc4ceb9fe1a85ec53ULL;
         hash ^= hash >> 29U;
+    }
+    return hash;
+}
+
+namespace {
+
+std::uint64_t mix_word(std::uint64_t hash, std::uint64_t word) noexcept {
+    hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
+    return hash ^ (hash >> 32U);
+}
+
+std::uint64_t mix_byte(std::uint64_t hash, std::uint8_t byte) noexcept {
+    hash = (hash ^ byte) * 0xc4ceb9fe1a85ec53ULL;
+    return hash ^ (hash >> 29U);
+}
+
+} // namespace
+
+ImageChecksum::ImageChecksum(std::uint64_t total) noexcept
+    : hash_(0x9e3779b97f4a7c15ULL ^ total), total_(total) {}
+
+void ImageChecksum::update(std::span<const std::uint8_t> bytes) noexcept {
+    // Whole words from the start of the image; the bytes after the last whole word are mixed one
+    // at a time in finish(), as image_checksum does.
+    const std::uint64_t word_end = total_ / sizeof(std::uint64_t) * sizeof(std::uint64_t);
+    std::size_t at = 0;
+    while (at < bytes.size()) {
+        if (seen_ >= word_end) {
+            // The tail: kept for finish().
+            const std::size_t n = std::min<std::size_t>(bytes.size() - at, sizeof(carry_) - carried_);
+            std::memcpy(carry_ + carried_, bytes.data() + at, n);
+            carried_ += n;
+            seen_ += n;
+            at += n;
+            if (n == 0) { break; }
+            continue;
+        }
+        if (carried_ != 0 || bytes.size() - at < sizeof(std::uint64_t)) {
+            // A word split between pieces.
+            const std::size_t n = std::min(bytes.size() - at, sizeof(std::uint64_t) - carried_);
+            std::memcpy(carry_ + carried_, bytes.data() + at, n);
+            carried_ += n;
+            seen_ += n;
+            at += n;
+            if (carried_ == sizeof(std::uint64_t)) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, carry_, sizeof(word));
+                hash_    = mix_word(hash_, word);
+                carried_ = 0;
+            }
+            continue;
+        }
+        const std::size_t words = std::min<std::uint64_t>((bytes.size() - at) / sizeof(std::uint64_t),
+                                                          (word_end - seen_) / sizeof(std::uint64_t));
+        for (std::size_t index = 0; index < words; ++index) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, bytes.data() + at + index * sizeof(std::uint64_t), sizeof(word));
+            hash_ = mix_word(hash_, word);
+        }
+        at += words * sizeof(std::uint64_t);
+        seen_ += words * sizeof(std::uint64_t);
+    }
+}
+
+std::uint64_t ImageChecksum::finish() const noexcept {
+    std::uint64_t hash = hash_;
+    // Only the tail can be carried at the end: a word split between pieces is complete by then.
+    if (total_ % sizeof(std::uint64_t) != 0) {
+        for (std::size_t index = 0; index < carried_; ++index) { hash = mix_byte(hash, carry_[index]); }
     }
     return hash;
 }
