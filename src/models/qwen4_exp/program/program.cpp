@@ -318,7 +318,11 @@ constexpr std::size_t kKvChunkBytes = 2ULL << 20;
 // Infernix's elastic pool backs this many tokens at startup and grows above it.
 constexpr std::uint32_t kKvBaseTokens = 32768;
 // Growth unit (4,096 tokens).
-constexpr std::uint32_t kKvGrowPages = 64;
+constexpr std::uint32_t kKvGrowPages  = 64;
+constexpr std::uint32_t kKvGrowTokens = kKvGrowPages * static_cast<std::uint32_t>(kPagedKVPageSize);
+// Initial output headroom reserved at admission for elastic VMM KV pools; decode grows in
+// kKvGrowTokens chunks on demand instead of pre-backing max_context when max_tokens is omitted.
+constexpr std::uint32_t kKvInitialOutputHeadroom = kKvGrowTokens;
 // Misses staged per pass of a layer's experts.
 constexpr std::int32_t kStagingSlots = 64;
 // Lanes (requests decoded in the same rounds): up to the forward's row bound (kMaxForwardRows, 8).
@@ -1051,7 +1055,8 @@ public:
         std::vector<TokenId> history; // prompt, then committed output
         std::uint32_t prompt_tokens = 0;
         std::uint32_t state_tokens  = 0; // positions already in the model state
-        std::uint32_t extent        = 0; // positions the request may ever hold
+        std::uint32_t extent        = 0; // currently backed KV positions for this lane
+        std::uint32_t max_extent    = 0; // logical ceiling the request may ever reach
         ops::SamplingConfig sampling;
         bool permit = false;
         std::uint64_t prefill_ns = 0, decode_ns = 0;
@@ -2233,10 +2238,20 @@ public:
             out.source_valid = false;
             return out;
         }
-        const std::uint32_t extent =
+        const std::uint32_t max_extent =
             std::min(options_.max_context, base.summary.prompt_tokens + base.summary.effective_output_tokens);
-        // The request's whole extent is taken from the pool and backed now, so its units never meet
-        // a shortage: its pages are the lowest free ones (a lane alone gets pages [0, n)).
+        // For elastic VMM KV pools, reserve only the prompt plus initial output headroom upfront and
+        // grow on demand in kKvGrowTokens chunks during decode (avoiding evicting expert cache frames
+        // for worst-case max_context when requests omit max_tokens). Dense / non-VMM models back the
+        // full extent upfront.
+        std::uint32_t extent = max_extent;
+        if (plan_.vmm) {
+            const std::uint64_t initial =
+                static_cast<std::uint64_t>(base.summary.prompt_tokens) + kKvInitialOutputHeadroom;
+            const std::uint64_t rounded =
+                ((initial + kKvGrowTokens - 1) / kKvGrowTokens) * kKvGrowTokens;
+            extent = static_cast<std::uint32_t>(std::min<std::uint64_t>(max_extent, rounded));
+        }
         const std::uint32_t need_pages = (extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
         std::vector<std::uint32_t> pages;
         if (!take_pages(need_pages, pages, out)) { return out; }
@@ -2251,12 +2266,13 @@ public:
             L()                       = Lane{};
             L().epoch                 = epoch;
         }
-        L().pages    = std::move(pages);
-        L().phase    = Phase::Binding;
-        L().epoch    = ++epoch_;
-        L().base     = plan.impl_;
-        L().extent   = extent;
-        L().admitted = Clock::now();
+        L().pages      = std::move(pages);
+        L().phase      = Phase::Binding;
+        L().epoch      = ++epoch_;
+        L().base       = plan.impl_;
+        L().extent     = extent;
+        L().max_extent = max_extent;
+        L().admitted   = Clock::now();
         if (actual) {
             // Retirement first (the Qwen3.5 Program releases them before taking its reservations),
             // then reader leases on the source and every carried point until the restore landed.
@@ -2742,11 +2758,34 @@ public:
         // One row runs the single-sequence round below.
         if (sequences.size() > 1) {
             join_gdn_fold();
+            try {
+                for (const auto& seq : sequences) {
+                    const std::uint32_t lane_idx = ContractAccess::lane(seq);
+                    const Lane& ln               = lanes_[lane_idx];
+                    if (ln.extent < ln.max_extent) {
+                        const std::uint32_t needed =
+                            std::min(ln.max_extent, ln.state_tokens + static_cast<std::uint32_t>(plan_.max_width));
+                        grow_lane_extent(lane_idx, needed);
+                    }
+                }
+            } catch (...) {
+                if (failed != nullptr) { failed->submit_host_ns += elapsed_ns(start); }
+                for (const auto& seq : sequences) {
+                    select_lane(ContractAccess::lane(seq));
+                    release_lane();
+                }
+                throw;
+            }
             if (auto speculative = try_speculate_rows(sequences, budgets, masks, start)) { return std::move(*speculative); }
             return decode_rows(sequences, failed, masks, start);
         }
         const nvtx::ScopedRange range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode);
         try {
+            if (L().extent < L().max_extent) {
+                const std::uint32_t needed =
+                    std::min(L().max_extent, L().state_tokens + static_cast<std::uint32_t>(plan_.max_width));
+                grow_lane_extent(cur_, needed);
+            }
             // With the MTP drafter, a verification round when the policy drafts.
             if (auto speculative = try_speculate(sequences[0], budgets[0], masks, start)) { return std::move(*speculative); }
             if (plan_.drafts > 0) {
@@ -2831,6 +2870,7 @@ public:
         }
         try {
             join_gdn_fold();
+            grow_lane_extent(cur_, L().state_tokens + stride, /*allow_past_max_extent=*/true);
             // The model reads the pending input token and every forced token but the last, which
             // becomes the next decode input.
             L().history.insert(L().history.end(), tokens.begin(), tokens.end());
@@ -3586,6 +3626,55 @@ private:
         for (const std::uint32_t page : pages) { page_used_[page] = 1; }
         write_block_table(cur_, pages);
         return true;
+    }
+
+    // Dynamically extends a lane's KV pages and backed VMM pool at a round boundary so requests with
+    // large or omitted max_tokens only evict expert cache frames as decode actually grows into them.
+    void grow_lane_extent(std::uint32_t lane, std::uint32_t required_tokens, bool allow_past_max_extent = false) {
+        Lane& ln = lanes_[lane];
+        const std::uint32_t limit =
+            allow_past_max_extent ? std::min(options_.max_context, std::max(ln.max_extent, required_tokens))
+                                  : ln.max_extent;
+        const std::uint32_t target_tokens = std::min(limit, required_tokens);
+        if (target_tokens <= ln.extent) { return; }
+        join_gdn_fold();
+        const std::uint64_t rounded =
+            ((static_cast<std::uint64_t>(target_tokens) + kKvGrowTokens - 1) / kKvGrowTokens) * kKvGrowTokens;
+        const std::uint32_t new_extent = static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, rounded));
+        const std::uint32_t need_pages = (new_extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        if (need_pages <= ln.pages.size()) {
+            ln.extent     = new_extent;
+            ln.max_extent = std::max(ln.max_extent, new_extent);
+            return;
+        }
+        const std::uint32_t add_count = need_pages - static_cast<std::uint32_t>(ln.pages.size());
+        std::vector<std::uint32_t> added;
+        added.reserve(add_count);
+        for (std::uint32_t page = 0; page < plan_.pool_pages && added.size() < add_count; ++page) {
+            if (!page_used_[page]) { added.push_back(page); }
+        }
+        if (added.size() < add_count) {
+            throw std::runtime_error("Qwen3.8-Flash-Next: KV pool exhausted while growing request extent");
+        }
+        std::uint32_t top = 0;
+        for (std::uint32_t page = 0; page < plan_.pool_pages; ++page) {
+            if (page_used_[page]) { top = page + 1; }
+        }
+        top              = std::max(top, added.back() + 1);
+        const bool grows = plan_.vmm && top > backed_pages_;
+        if (grows && lease_.valid()) { return_lease(); }
+        if (grows && any_lease()) {
+            throw std::runtime_error("Qwen3.8-Flash-Next: cannot grow KV pool while another lane holds a frame lease");
+        }
+        if (grows) { ensure_kv(top); }
+        for (const std::uint32_t page : added) { page_used_[page] = 1; }
+        for (std::uint32_t other = 0; other < plan_.lanes; ++other) {
+            if (parked_[other].overlaps(added)) { parked_[other].clear(); }
+        }
+        ln.pages.insert(ln.pages.end(), added.begin(), added.end());
+        ln.extent     = new_extent;
+        ln.max_extent = std::max(ln.max_extent, new_extent);
+        write_block_table(lane, ln.pages);
     }
 
     // Lane `lane`'s block table column: its logical pages' pool pages (the rest 0).
@@ -5873,7 +5962,7 @@ private:
                     L().ngram.emplace(std::move(*L().base->ngram_index));
                     L().base->ngram_index.reset();
                 } else {
-                    const std::uint32_t capacity = std::max<std::uint32_t>(L().extent, L().prompt_tokens + 1U);
+                    const std::uint32_t capacity = std::max<std::uint32_t>(L().max_extent, L().prompt_tokens + 1U);
                     L().ngram.emplace(qwen3_5::detail::ngram_index_capacity(capacity), std::vector<TokenId>{});
                     L().ngram->index_prompt(std::span<const TokenId>(L().history.data(), L().prompt_tokens), 0, {});
                 }
