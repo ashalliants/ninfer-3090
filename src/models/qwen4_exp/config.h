@@ -63,6 +63,9 @@ struct MoeConfig {
     std::uint32_t top_k               = 0;
     std::uint32_t intermediate        = 0;
     std::uint32_t shared_intermediate = 0;
+    // The routing weights' softmax runs over the first normalize_over picks (ops::MoeRouting::normalize_over);
+    // 0: all top_k, as trained. --moe-top-k-norm trained sets the trained count when --moe-top-k raises top_k.
+    std::uint32_t normalize_over = 0;
 };
 
 // One dense SwiGLU per block: down(SiLU(gate x) * up x).

@@ -117,6 +117,7 @@ inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
     note(next.shared_expert_stream, "--shared-expert-stream");
     note(next.hot_embedding_rows != 0, "--hot-embedding-rows");
     note(next.gdn_head_map, "--gdn-head-map");
+    note(next.moe_top_k != 0 || next.moe_top_k_trained_norm, "--moe-top-k / --moe-top-k-norm");
     note(next.moe_precast_input || next.moe_gate_up_registers || next.moe_fused_route, "the --moe-* options");
     note(next.cpu_verify_misses || next.cpu_verify_workers_set || next.cpu_verify_workers != unset.cpu_verify_workers ||
              next.prefill_cpu_share.num != 0 || next.prefill_cpu_share.den != unset.prefill_cpu_share.den ||

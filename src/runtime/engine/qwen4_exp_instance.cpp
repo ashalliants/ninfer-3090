@@ -421,8 +421,20 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const bool partial = next.partial_ram_residency;
     auto plan      = models::qwen4_exp::plan_load(reader, mtp, vision, next.hot_embedding_rows != 0, partial);
     binding.complete();
+    const std::uint32_t trained_top_k = plan.config().moe ? plan.config().moe->top_k : 0;
+    if (next.moe_top_k_trained_norm && next.moe_top_k == 0) {
+        throw std::invalid_argument("--moe-top-k-norm needs --moe-top-k");
+    }
+    if (next.moe_top_k != 0) { plan.set_moe_top_k(next.moe_top_k, next.moe_top_k_trained_norm); }
     const auto& config = plan.config();
     report_tag         = models::qwen4_exp::log_tag(config);
+    if (next.moe_top_k != 0) {
+        report("experimental | --moe-top-k " + std::to_string(next.moe_top_k) + ": each token routes to " +
+               std::to_string(next.moe_top_k) + " experts (trained with " + std::to_string(trained_top_k) + "), weights " +
+               (config.moe->normalize_over != 0 ? "softmaxed over the top " + std::to_string(config.moe->normalize_over) +
+                                                      " (Eq. 4 token alpha)"
+                                                : std::string("renormalized over every pick")));
+    }
     // The refusal-steering vectors (--graft): read and checked before anything is pinned or loaded.
     std::vector<std::shared_ptr<const models::qwen4_exp::SteeringVector>> steering;
     for (const GraftSource& source : options.grafts) {

@@ -247,6 +247,12 @@ struct MoeRouting {
     Tensor ids;         // I32 [k, T]
     Tensor weights;     // FP32 [k, T]
     Tensor shared_gate; // FP32 [T]
+    // The routing weights are each pick's softmax over the first `normalize_over` picks (the largest
+    // ones). 0, the default, means all top_k: Qwen's renormalization over the selected experts. A count
+    // below top_k is Ebing & Glavas's Eq. 4 token alpha ("Watch Your Norms", EMNLP 2026) used upward: run
+    // more experts than the model was trained with and set this to the trained count, so the routed
+    // weights keep the scale the model was trained with (each grows by sum(top_k) / sum(trained)).
+    std::int32_t normalize_over = 0;
 };
 
 /// logits: FP32 [E + 1, T], the router rows followed by the shared-expert gate row.

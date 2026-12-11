@@ -22,6 +22,7 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string_view>
 #include <string>
 #include <utility>
@@ -488,6 +489,20 @@ LoadPlan& LoadPlan::operator=(LoadPlan&&) noexcept = default;
 LoadPlan::~LoadPlan()                              = default;
 
 const TextConfig& LoadPlan::config() const { return impl_->config; }
+void LoadPlan::set_moe_top_k(std::uint32_t k, bool trained_norm) {
+    auto& moe = impl_->config.moe;
+    if (!moe) { throw std::invalid_argument("--moe-top-k needs a routed-expert model; this one is dense"); }
+    if (k < 1 || k > 16 || k > moe->experts) {
+        throw std::invalid_argument("--moe-top-k must be in [1, " + std::to_string(std::min<std::uint32_t>(16, moe->experts)) +
+                                    "] for this model");
+    }
+    if (trained_norm && k < moe->top_k) {
+        throw std::invalid_argument("--moe-top-k-norm trained needs --moe-top-k at least the trained " +
+                                    std::to_string(moe->top_k) + " (fewer picks leave the trained sum unknown)");
+    }
+    moe->normalize_over = trained_norm && k > moe->top_k ? moe->top_k : 0;
+    moe->top_k          = k;
+}
 const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
 std::uint64_t LoadPlan::device_bytes() const { return impl_->materialization.device_capacity(0); }
 std::uint64_t LoadPlan::pinned_bytes() const { return impl_->materialization.pinned_capacity_bytes; }

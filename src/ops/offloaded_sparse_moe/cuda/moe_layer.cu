@@ -328,11 +328,11 @@ using moe_routing::route_column; // ops/offloaded_sparse_moe/cuda/route_column.c
 // One warp per column.
 __global__ void route_kernel(const float* __restrict__ logits, int experts, int columns, int top_k,
                              std::int32_t* __restrict__ ids, float* __restrict__ weights,
-                             float* __restrict__ shared_gate) {
+                             float* __restrict__ shared_gate, int normalize_over) {
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const int lane = threadIdx.x % 32;
     if (warp >= columns) { return; }
-    route_column(logits, experts, top_k, warp, lane, ids, weights, shared_gate);
+    route_column(logits, experts, top_k, warp, lane, ids, weights, shared_gate, normalize_over);
 }
 
 // ------------------------------------------------------------------------------------- dispatch
@@ -435,7 +435,7 @@ static_assert(kRouteDispatchThreads >= 512 && kRouteDispatchEntries <= kRouteDis
 __global__ void __launch_bounds__(kRouteDispatchThreads)
     route_dispatch_kernel(const float* __restrict__ logits, int experts, int columns, int top_k, std::int32_t* ids,
                           float* __restrict__ weights, float* __restrict__ shared_gate, MoeDispatch dispatch,
-                          std::int32_t* __restrict__ route_log) {
+                          std::int32_t* __restrict__ route_log, int normalize_over) {
     __shared__ std::int32_t count[kRouteDispatchThreads];
     __shared__ std::int32_t cursor[kRouteDispatchThreads];
     __shared__ std::int32_t warp_totals[2][kDispatchThreads / 32];
@@ -448,7 +448,7 @@ __global__ void __launch_bounds__(kRouteDispatchThreads)
     if (i == 0) { repeated = 0; }
     constexpr int kUnused = kDispatchThreads / 32 - kRouteDispatchWarps;
     if (i < 2 * kUnused) { warp_totals[i / kUnused][kRouteDispatchWarps + i % kUnused] = 0; }
-    if (warp < columns) { route_column(logits, experts, top_k, warp, i % 32, ids, weights, shared_gate); }
+    if (warp < columns) { route_column(logits, experts, top_k, warp, i % 32, ids, weights, shared_gate, normalize_over); }
     // The barrier makes the CTA's global writes of the ids visible to every thread of the CTA.
     __syncthreads();
     const int entries = columns * top_k;
@@ -1819,6 +1819,7 @@ void require_route(const Tensor& logits, std::int32_t top_k, const MoeRouting& r
     require(routing.ids.ne[0] == top_k && routing.ids.ne[1] == columns && routing.weights.ne[0] == top_k &&
                 routing.weights.ne[1] == columns && routing.shared_gate.numel() == columns,
             "route output shapes disagree");
+    require(routing.normalize_over >= 0 && routing.normalize_over <= top_k, "route normalizes over 0..top_k picks");
 }
 
 } // namespace
@@ -1829,7 +1830,7 @@ void moe_route(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, cu
     route_kernel<<<grid_blocks(columns, kWarps, kGridMaxX, "route columns exceed the launch grid"), kThreads, 0,
                    stream>>>(
         static_cast<const float*>(logits.data), experts, columns, top_k, static_cast<std::int32_t*>(routing.ids.data),
-        static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data));
+        static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), routing.normalize_over);
     check_launch("route");
 }
 
@@ -1887,7 +1888,8 @@ void moe_route_dispatch(const Tensor& logits, std::int32_t top_k, MoeRouting& ro
     }
     route_dispatch_kernel<<<1, kRouteDispatchThreads, 0, stream>>>(
         static_cast<const float*>(logits.data), experts, columns, top_k, static_cast<std::int32_t*>(routing.ids.data),
-        static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), dispatch, route_log);
+        static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), dispatch, route_log,
+        routing.normalize_over);
     check_launch("route and dispatch");
 }
 

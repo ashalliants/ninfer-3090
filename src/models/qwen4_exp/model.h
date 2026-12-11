@@ -54,6 +54,11 @@ public:
     ~LoadPlan();
 
     [[nodiscard]] const TextConfig& config() const;
+    // Routes each token to k experts instead of the config's trained num_experts_per_tok (--moe-top-k);
+    // with trained_norm the weights are softmaxed over the trained count's largest picks (--moe-top-k-norm
+    // trained), which needs k at least the trained count. Call before materialize_model; throws for a
+    // dense model or k outside 1..min(16, experts).
+    void set_moe_top_k(std::uint32_t k, bool trained_norm);
     [[nodiscard]] const FrontendResources& resources() const;
     // Device bytes of the dense weights, and the page-locked Host bytes (the expert banks; with
     // vision the tower and with hot_embedding the token embedding too).

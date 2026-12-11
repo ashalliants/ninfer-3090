@@ -25,7 +25,7 @@ __device__ __forceinline__ float negative_infinity() { return __int_as_float(sta
 // hc_fused_read's routing kernel (ops/hyper_connection/hc_fused_read.cu) all run this code.
 __device__ __forceinline__ void route_column_shuffle(const float* __restrict__ logits, int experts, int top_k, int warp,
                                              int lane, std::int32_t* __restrict__ ids, float* __restrict__ weights,
-                                             float* __restrict__ shared_gate) {
+                                             float* __restrict__ shared_gate, int normalize_over) {
     const float* column = logits + static_cast<std::size_t>(warp) * (experts + 1);
     constexpr int kPerLane = 16; // 512 experts: 16 per lane; top_k <= 16 (require_route)
     float values[kPerLane];
@@ -73,7 +73,7 @@ __device__ __forceinline__ void route_column_shuffle(const float* __restrict__ l
     const float ex  = lane < top_k ? expf(picked - top) : 0.0F;
     float sum       = 0.0F;
 #pragma unroll 1
-    for (int k = 0; k < top_k; ++k) { sum += __shfl_sync(0xFFFFFFFFU, ex, k); }
+    for (int k = 0; k < normalize_over; ++k) { sum += __shfl_sync(0xFFFFFFFFU, ex, k); }
     if (lane < top_k) {
         ids[static_cast<std::size_t>(warp) * top_k + lane]     = picked_id;
         weights[static_cast<std::size_t>(warp) * top_k + lane] = ex / sum;
@@ -156,12 +156,14 @@ __device__ __forceinline__ void route_column_redux(const float* __restrict__ col
 #endif
 
 // One column's routing by one warp (the outputs as route_column_shuffle writes them; on sm_80 and newer the picks come
-// from route_column_redux, the same picks).
+// from route_column_redux, the same picks). The weights are softmaxed over the first normalize_over picks
+// (MoeRouting::normalize_over, 0: all top_k), which are the largest.
 __device__ __forceinline__ void route_column(const float* __restrict__ logits, int experts, int top_k, int warp,
                                              int lane, std::int32_t* __restrict__ ids, float* __restrict__ weights,
-                                             float* __restrict__ shared_gate) {
+                                             float* __restrict__ shared_gate, int normalize_over) {
+    normalize_over = normalize_over > 0 && normalize_over < top_k ? normalize_over : top_k;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    route_column_shuffle(logits, experts, top_k, warp, lane, ids, weights, shared_gate);
+    route_column_shuffle(logits, experts, top_k, warp, lane, ids, weights, shared_gate, normalize_over);
 #else
     const float* column = logits + static_cast<std::size_t>(warp) * (experts + 1);
     const float score   = lane == 0 ? column[experts] : 0.0F;
@@ -176,7 +178,7 @@ __device__ __forceinline__ void route_column(const float* __restrict__ logits, i
     const float ex  = lane < top_k ? expf(picked - top) : 0.0F;
     float sum       = 0.0F;
 #pragma unroll 1
-    for (int k = 0; k < top_k; ++k) { sum += __shfl_sync(0xFFFFFFFFU, ex, k); }
+    for (int k = 0; k < normalize_over; ++k) { sum += __shfl_sync(0xFFFFFFFFU, ex, k); }
     if (lane < top_k) {
         ids[static_cast<std::size_t>(warp) * top_k + lane]     = picked_id;
         weights[static_cast<std::size_t>(warp) * top_k + lane] = ex / sum;

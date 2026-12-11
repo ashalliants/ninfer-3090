@@ -71,6 +71,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -180,7 +181,8 @@ struct DeviceRouting {
     int experts = 0, k = 0, columns = 0;
 
     // fused: moe_route_dispatch instead of moe_route then moe_dispatch.
-    DeviceRouting(const std::vector<float>& host_logits, int e, int top_k, int t, bool fused = false)
+    DeviceRouting(const std::vector<float>& host_logits, int e, int top_k, int t, bool fused = false,
+                  int normalize_over = 0)
         : logits(host_logits.size() * 4), ids(static_cast<std::size_t>(top_k) * t * 4),
           weights(static_cast<std::size_t>(top_k) * t * 4), shared_gate(static_cast<std::size_t>(t) * 4),
           dispatch(ops::moe_dispatch_bytes(e, top_k * t)), route_log(static_cast<std::size_t>(top_k) * t * 4),
@@ -188,6 +190,7 @@ struct DeviceRouting {
         routing.ids         = Tensor(ids.p, DType::I32, {top_k, t});
         routing.weights     = Tensor(weights.p, DType::FP32, {top_k, t});
         routing.shared_gate = Tensor(shared_gate.p, DType::FP32, {t});
+        routing.normalize_over = normalize_over;
         view                = ops::carve_moe_dispatch(dispatch.p, e, top_k * t);
         route(host_logits, fused);
     }
@@ -299,6 +302,42 @@ void test_route_and_dispatch() {
 }
 
 // moe_combine against FP64 over its represented inputs (BF16 outputs and shared, FP32 routing).
+// MoeRouting::normalize_over (--moe-top-k-norm trained): the same picks as a plain top-16 route, each weight
+// the softmax over the 8 largest picks, so the first 8 weights sum to 1 and every weight is the plain weight
+// times sum(16) / sum(8). Both the separate and the fused route.
+void test_route_normalize_over() {
+    std::mt19937 rng(211);
+    constexpr int kExperts = 256, kTopK = 16, kTrained = 8;
+    for (bool fused : {false, true}) {
+        for (int columns : {1, 7, 40}) {
+            std::vector<float> f32;
+            (void)random_logits(kExperts, columns, rng, f32);
+            DeviceRouting plain(f32, kExperts, kTopK, columns, fused);
+            DeviceRouting scaled(f32, kExperts, kTopK, columns, fused, kTrained);
+            const std::size_t n = static_cast<std::size_t>(kTopK) * columns;
+            const auto ids_plain  = download<std::int32_t>(plain.ids.p, n);
+            const auto ids_scaled = download<std::int32_t>(scaled.ids.p, n);
+            const auto w_plain    = download<float>(plain.weights.p, n);
+            const auto w_scaled   = download<float>(scaled.weights.p, n);
+            check(ids_plain == ids_scaled, "normalize_over changed the picks");
+            for (int t = 0; t < columns; ++t) {
+                const float* wp = w_plain.data() + static_cast<std::size_t>(t) * kTopK;
+                const float* ws = w_scaled.data() + static_cast<std::size_t>(t) * kTopK;
+                double top8 = 0.0, plain8 = 0.0;
+                for (int j = 0; j < kTrained; ++j) {
+                    top8 += ws[j];
+                    plain8 += wp[j];
+                }
+                check(std::abs(top8 - 1.0) < 1e-5, "the trained count's weights do not sum to 1");
+                for (int j = 0; j < kTopK; ++j) {
+                    const double want = wp[j] / plain8;
+                    check(std::abs(ws[j] - want) <= 1e-5 * std::max(1.0, want), "a weight is not plain * sum(16)/sum(8)");
+                }
+            }
+        }
+    }
+}
+
 void test_combine() {
     std::mt19937 rng(151);
     constexpr int kExperts = 512, kTopK = 10;
@@ -1362,6 +1401,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     test_route_and_dispatch();
+    test_route_normalize_over();
     test_combine();
     test_synthetic_banks();
     test_fused_route_dispatch();

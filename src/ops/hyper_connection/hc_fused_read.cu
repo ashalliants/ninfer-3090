@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(kRouteThreads)
                     int top_k,
                     float* logits, std::int32_t* ids, float* __restrict__ weights,
                     float* __restrict__ shared_gate, MoeDispatch dispatch,
-                    std::int32_t* __restrict__ route_log, unsigned* __restrict__ counters) {
+                    std::int32_t* __restrict__ route_log, unsigned* __restrict__ counters, int normalize_over) {
     extern __shared__ uint4 staged[];
     __shared__ int last;
     const int group        = static_cast<int>(blockIdx.y);
@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(kRouteThreads)
         moe_routing::route_column(column_logits, experts, top_k, warp, lane,
                                   ids + static_cast<std::size_t>(first_column) * top_k,
                                   weights + static_cast<std::size_t>(first_column) * top_k,
-                                  shared_gate + first_column);
+                                  shared_gate + first_column, normalize_over);
     }
 
     // 4. The last group to be routed dispatches every column's entries.
@@ -389,6 +389,7 @@ void hc_fused_read(Tensor& residual, const Tensor& y, const Tensor& prev_inject,
                 routing.ids.ne[1] == T && routing.weights.ne[0] == top_k &&
                 routing.weights.ne[1] == T && routing.shared_gate.numel() == T,
             "routing must be I32 ids and FP32 weights [k, T] and an FP32 shared gate [T]");
+    require(routing.normalize_over >= 0 && routing.normalize_over <= top_k, "routing normalizes over 0..top_k picks");
     const MoeDispatch& d = out.dispatch;
     require(d.counts != nullptr && d.offsets != nullptr && d.jobs != nullptr &&
                 d.job_count != nullptr && d.entries != nullptr,
@@ -464,7 +465,7 @@ void hc_fused_read(Tensor& residual, const Tensor& y, const Tensor& prev_inject,
         static_cast<const bf16*>(out.x.data), T, rows, experts, top_k,
         static_cast<float*>(out.logits.data), static_cast<std::int32_t*>(routing.ids.data),
         static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), d,
-        out.route_log, static_cast<unsigned*>(counters.data));
+        out.route_log, static_cast<unsigned*>(counters.data), routing.normalize_over);
     detail::check_mix_launch("fused read routing");
 }
 

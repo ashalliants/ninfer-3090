@@ -319,6 +319,7 @@ void validate_flash_next_options_unused(const EngineOptions& options) {
     note(set.ngram_prefetch, "--ngram-prefetch");
     note(set.shared_expert_stream, "--shared-expert-stream");
     note(set.gdn_head_map, "--gdn-head-map");
+    note(set.moe_top_k != 0 || set.moe_top_k_trained_norm, "--moe-top-k / --moe-top-k-norm");
     note(set.moe_precast_input, "--moe-precast-input");
     note(set.moe_gate_up_registers, "--moe-gate-up-registers");
     note(set.moe_fused_route, "--moe-fused-route");

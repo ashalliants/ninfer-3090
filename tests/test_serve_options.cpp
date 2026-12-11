@@ -705,6 +705,26 @@ int main() {
         catch (const std::invalid_argument&) { negative_rejected = true; }
         failures += check(negative_rejected, "--hot-embedding-rows accepted a negative count");
     }
+    failures += check(defaults.flash_next.moe_top_k == 0, "--moe-top-k overrides the trained count by default");
+    failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--moe-top-k", "16"}))
+                              .flash_next.moe_top_k == 16,
+                      "--moe-top-k does not reach the Engine");
+    failures += check(!defaults.flash_next.moe_top_k_trained_norm, "--moe-top-k-norm is trained by default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--moe-top-k", "16", "--moe-top-k-norm", "trained"})
+                          .flash_next.moe_top_k_trained_norm,
+                      "--moe-top-k-norm trained was not parsed");
+    {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--moe-top-k-norm", "token"}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--moe-top-k-norm accepted a mode other than selected or trained");
+    }
+    for (const char* bad : {"0", "17", "-1"}) {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--moe-top-k", bad}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--moe-top-k accepted a count outside 1..16");
+    }
     failures += check(parse({"ninfer-serve", "model.ninfer", "--ngram-keepalive-ms", "25"})
                               .flash_next.ngram_keepalive_ms == 25,
                       "--ngram-keepalive-ms was not parsed");

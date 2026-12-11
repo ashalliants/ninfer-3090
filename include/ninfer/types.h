@@ -828,6 +828,16 @@ struct FlashNextOptions {
     // head first (--gdn-head-map): 216 copies a decode token fewer, and MTP's GDN replay records hold
     // a third of the key heads. The same output, bit for bit.
     bool gdn_head_map = false;
+    // Route each token to this many experts instead of the model's trained num_experts_per_tok
+    // (--moe-top-k N, 1..16; the routing kernels take at most 16). Experimental: the model was trained
+    // with its own count, so a change trades decode speed for different (not necessarily better)
+    // output. 0, the default, keeps the trained count.
+    std::uint32_t moe_top_k = 0;
+    // With --moe-top-k above the trained count, softmax the routing weights over the trained count's
+    // largest picks instead of all of them (--moe-top-k-norm trained): Eq. 4 token alpha of Ebing &
+    // Glavas, "Watch Your Norms" (EMNLP 2026), used upward, so the routed weights keep their trained
+    // scale. false (--moe-top-k-norm selected, the default): renormalize over every selected expert.
+    bool moe_top_k_trained_norm = false;
     // Cast each routed-expert call's input to A8 once (--moe-precast-input) instead of in every one
     // of its gate/up thread blocks (40 per expert): the same codes, so the same output bit for bit;
     // the call's workspace grows by about 2.8 KiB a column.

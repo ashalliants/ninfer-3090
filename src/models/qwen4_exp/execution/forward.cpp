@@ -956,7 +956,8 @@ Forward::MoeRead Forward::read_moe(const HyperConnectionParameters& mixer, const
     MoeRead read;
     read.x       = work_->alloc(DType::BF16, {H, T});
     read.inject  = work_->alloc(DType::FP32, {S, T});
-    read.routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}), work_->alloc(DType::FP32, {T})};
+    read.routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}), work_->alloc(DType::FP32, {T}),
+                    static_cast<std::int32_t>(config_.moe->normalize_over)};
     const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
     read.dispatch                   = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);
     const DeviceSpan codes  = work_->alloc_bytes(ops::hc_fused_read_a8_code_bytes(H, T));
@@ -1332,7 +1333,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             const Tensor* rows[] = {&p.router, &p.shared_score};
             ops::projection_fp32(x, rows, logits, s);
         }
-        routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}), work_->alloc(DType::FP32, {T})};
+        routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}), work_->alloc(DType::FP32, {T}),
+                   static_cast<std::int32_t>(m.normalize_over)};
         if (!moe_fused_route_) {
             ops::moe_route(logits, K, routing, s);
             copy_route_tap();
@@ -2171,7 +2173,7 @@ void Forward::mtp_block(const MtpCall& call) {
                     ops::projection_fp32(xm, rows, logits, s);
                 }
                 routing = {work_->alloc(DType::I32, {K, T}), work_->alloc(DType::FP32, {K, T}),
-                           work_->alloc(DType::FP32, {T})};
+                           work_->alloc(DType::FP32, {T}), static_cast<std::int32_t>(mc.normalize_over)};
                 if (!moe_fused_route_) { ops::moe_route(logits, K, routing, s); }
                 const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
                 dispatch                        = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);

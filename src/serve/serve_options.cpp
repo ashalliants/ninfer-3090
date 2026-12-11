@@ -270,7 +270,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--no-cuda-graph] [--no-prefix-reuse] [--devices N,M,...] [--stage-layers A,B,...] "
            "[--ngram-volume FILE] [--ngram-keepalive-ms N] [--ngram-ram-mib N|auto] [--expert-state FILE|--no-expert-state] [--default-expert-state FILE] "
            "[--vram-headroom-mib N] [--shared-expert-stream] [--mtp-constrained|--no-mtp-constrained] [--mtp-joint-acceptance] [--mtp-staged-drafts] [--mtp-draft-vocab PATH|auto|tokenizer|off] [--mtp-rows-verify] [--ngram-prefetch] "
-           "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
+           "[--hot-embedding-rows N] [--gdn-head-map] [--moe-top-k N [--moe-top-k-norm selected|trained]] [--moe-precast-input [--moe-gate-up-registers]] "
            "[--moe-fused-route] [--cpu-verify-misses] [--prefill-cpu-share F [--prefill-cpu-all-columns N] [--prefill-cpu-max-columns N]] [--cpu-verify-workers N] [--gdn-async-commit] [--hc-int8 [--hc-fused-read] | --no-hc-int8] "
            "[--ngram-flag-wait] [--partial-ram-residency] [--ggml-decode-mma] "
            "[--ram-headroom-mib N] [--allow-unlocked-host-memory] [--expert-cache-mib N] [--engram-dir DIR] [--context-nvme-mib N [--context-nvme-dir DIR]] [--no-resident-resume] "
@@ -450,7 +450,12 @@ std::string serve_usage_text(const char* argv0) {
            "(Flash-Next) or the KV cache (Qwen3.8-27B, Q4 embedding; 8192 frees about 600 MiB) "
            "(the same output; 0, the default, keeps the whole table in VRAM; at most the vocabulary); "
            "--gdn-head-map reads the GDN's key heads through the tiled head map instead of copying "
-           "them per value head (the same output, bit for bit; off by default); --moe-precast-input "
+           "them per value head (the same output, bit for bit; off by default); --moe-top-k N routes each "
+           "token to N experts (1-16) instead of the model's trained count (experimental: slower, and the "
+           "output changes; Qwen4-35B-A3B trains with 8); --moe-top-k-norm trained (with --moe-top-k above the "
+           "trained count) softmaxes the routing weights over the trained count's largest picks, keeping their "
+           "trained scale (Eq. 4 of \"Watch Your Norms\", EMNLP 2026; default selected: over every pick); "
+           "--moe-precast-input "
            "casts each routed-expert call's input to A8 once instead of in every gate/up block (the same "
            "output, bit for bit; on by default with Qwen4-35B-A3B and Qwen3.8-Flash-Next, which use it for "
            "the next option); --moe-gate-up-registers computes the routed experts' "
@@ -1307,6 +1312,16 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.flash_next.cpu_verify_workers     = static_cast<std::uint32_t>(workers);
             options.flash_next.cpu_verify_workers_set = true;
             cpu_verify_workers_set = true;
+        } else if (arg == "--moe-top-k") {
+            const int k = parse_nonnegative_int(require_value("--moe-top-k"), "moe-top-k");
+            if (k < 1 || k > 16) { throw std::invalid_argument("--moe-top-k must be in [1, 16]"); }
+            options.flash_next.moe_top_k = static_cast<std::uint32_t>(k);
+        } else if (arg == "--moe-top-k-norm") {
+            const std::string mode = require_value("--moe-top-k-norm");
+            if (mode != "selected" && mode != "trained") {
+                throw std::invalid_argument("--moe-top-k-norm must be selected or trained");
+            }
+            options.flash_next.moe_top_k_trained_norm = mode == "trained";
         } else if (arg == "--hot-embedding-rows") {
             options.flash_next.hot_embedding_rows = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--hot-embedding-rows"), "hot-embedding-rows"));
