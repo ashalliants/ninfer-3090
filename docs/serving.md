@@ -2131,6 +2131,14 @@ candidates:
 - `prompt_cache_breakpoint:{"mode":"explicit"}` on supported content creates an explicit
   candidate.
 
+`NINFER_OPENAI_SHARED_PREFIX=structural` in the server's environment drops the default implicit
+candidate: a request without `prompt_cache_options` then publishes only the Engine's structural
+candidates (after the tools, after the leading system or developer messages), as `mode:"implicit"`
+and explicit breakpoints still do theirs. With many conversations and a small Host budget, the
+default candidate publishes one public prefix per conversation; those compete with the
+conversations' own private checkpoints for the Host tier, and a later turn then resumes from the
+older public prefix and recomputes the reply after it. Unset, the default above applies.
+
 The automatic candidate precedes the message closing tokens, allowing reuse when the same message
 body grows and its previous tokens remain an exact prefix. An explicit marker keeps its requested
 location. Responses applies this policy after expanding stored history.

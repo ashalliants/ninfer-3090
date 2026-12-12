@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -277,6 +278,38 @@ int test_prompt_cache_key_grants_long_anchor() {
     long_key["prompt_cache_key"] = std::string(ninfer::kMaximumContextCacheSessionKeyBytes + 1U, 'k');
     const ApiError too_long = api_error([&] { (void)parse(long_key); });
     failures += check(too_long.param == "prompt_cache_key", "a longer prompt_cache_key is rejected");
+    return failures;
+}
+
+int test_structural_shared_prefix_mode() {
+    using Evidence = ninfer::SharedCandidateEvidence;
+    int failures   = 0;
+    ::setenv("NINFER_OPENAI_SHARED_PREFIX", "structural", 1);
+    Json body = base_request();
+    body["messages"].insert(body["messages"].begin(),
+                            Json{{"role", "system"}, {"content", "shared instructions"}});
+    const auto structural = prompt(parse(body).generation);
+    failures += check(structural.context_cache.markers.empty() &&
+                          structural.context_cache.allow_engine_automatic_shared_prefixes,
+                      "structural mode drops the default candidate, keeps the Engine's own");
+    body["prompt_cache_options"] = Json{{"mode", "implicit"}};
+    const auto requested         = prompt(parse(body).generation);
+    failures += check(requested.context_cache.markers.size() == 1 &&
+                          requested.context_cache.markers[0].evidence ==
+                              Evidence::RequestedAutomatic &&
+                          requested.context_cache.allow_engine_automatic_shared_prefixes,
+                      "structural mode keeps a requested implicit candidate");
+    body["prompt_cache_options"] = Json{{"mode", "explicit"}};
+    const auto disabled          = prompt(parse(body).generation);
+    failures += check(disabled.context_cache.markers.empty() &&
+                          !disabled.context_cache.allow_engine_automatic_shared_prefixes,
+                      "structural mode leaves explicit mode as it is");
+    ::unsetenv("NINFER_OPENAI_SHARED_PREFIX");
+    body.erase("prompt_cache_options");
+    const auto unset = prompt(parse(body).generation);
+    failures += check(unset.context_cache.markers.size() == 1 &&
+                          unset.context_cache.markers[0].evidence == Evidence::DefaultAutomatic,
+                      "unset keeps the default implicit candidate");
     return failures;
 }
 
@@ -1770,6 +1803,7 @@ int main() {
     failures += test_standard_field_policy();
     failures += test_ignore_eos_with_constraints();
     failures += test_prompt_cache_boundaries();
+    failures += test_structural_shared_prefix_mode();
     failures += test_prompt_cache_key_grants_long_anchor();
     failures += test_constrained_decoding_extensions();
     failures += test_tools();

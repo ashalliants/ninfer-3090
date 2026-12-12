@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -168,7 +169,23 @@ OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body
     return policy;
 }
 
+namespace {
+// NINFER_OPENAI_SHARED_PREFIX=structural: a request that leaves prompt_cache_options out gets no
+// default implicit candidate at its latest boundary; the Engine's structural candidates (after the
+// tools, after the leading system/developer messages) stay enabled. A request that asks for implicit
+// caching still gets its candidate. Unset, or any other value, keeps the default.
+bool openai_shared_prefix_structural_only() {
+    const char* value = std::getenv("NINFER_OPENAI_SHARED_PREFIX");
+    return value != nullptr && std::string_view(value) == "structural";
+}
+} // namespace
+
 void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCachePolicy policy) {
+    const OpenAIPromptCacheAutomatic requested_automatic = policy.automatic;
+    if (policy.automatic == OpenAIPromptCacheAutomatic::Default &&
+        openai_shared_prefix_structural_only()) {
+        policy.automatic = OpenAIPromptCacheAutomatic::Disabled;
+    }
     std::vector<std::optional<CacheBoundary>*> explicit_boundaries;
     for (ToolDefinition& tool : request.tools) {
         if (tool.cache_boundary_after) {
@@ -241,8 +258,10 @@ void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCa
     // prompt, which no differing request can ever match: ten identical-preamble requests each
     // recomputed their whole prompt. Explicit mode is the client taking every write decision, so
     // there the Engine adds none of its own.
+    // Judged on what the request asked for: the structural-only mode above drops the default
+    // implicit candidate, not the Engine's structural ones.
     request.allow_engine_automatic_shared_prefixes =
-        policy.automatic != OpenAIPromptCacheAutomatic::Disabled;
+        requested_automatic != OpenAIPromptCacheAutomatic::Disabled;
 }
 
 namespace {
