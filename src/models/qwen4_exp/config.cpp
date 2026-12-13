@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,6 +90,77 @@ RopeConfig rope(const Json& value, std::uint32_t head_dim) {
     return out;
 }
 
+NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::uint32_t head_width);
+
+} // namespace
+
+std::uint32_t ngram_row_bytes(QType format, std::uint32_t head_width) noexcept {
+    if (head_width == 0) { return 0; }
+    if (format == QType::BF16) { return 2 * head_width; }
+    if (format != QType::GGML_IQ4_NL && format != QType::GGML_Q8_0) { return 0; }
+    const auto block = ggml_block(format);
+    return head_width % block.values == 0 ? head_width / block.values * block.bytes : 0;
+}
+
+NgramTableConfig ngram_table_from_header(std::span<const std::byte> header, const NgramTableConfig& bound,
+                                         std::uint32_t head_width) {
+    // tools/artifact/ngram_volume.py: magic, version 2, header bytes, rows, row bytes, rows per block,
+    // block bytes, blocks, volume id (16 bytes at 44), row format (32 NUL-padded bytes at 60).
+    constexpr char kMagic[8] = {'N', 'I', 'N', 'F', 'E', 'R', 'N', 'G'};
+    if (header.size() < 92) { throw std::invalid_argument("short n-gram volume header"); }
+    const auto u32 = [&](std::size_t at) {
+        std::uint32_t v = 0;
+        std::memcpy(&v, header.data() + at, sizeof(v));
+        return v;
+    };
+    const auto u64 = [&](std::size_t at) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, header.data() + at, sizeof(v));
+        return v;
+    };
+    if (std::memcmp(header.data(), kMagic, 8) != 0 || u32(8) != 2) {
+        throw std::invalid_argument("not a version 2 n-gram volume");
+    }
+    const auto* name = reinterpret_cast<const char*>(header.data() + 60);
+    const std::string format(name, strnlen(name, 32));
+    // As the Python reader: the name is NUL-padded and the rest of the header is zero.
+    const auto zero = [](std::span<const std::byte> bytes) {
+        return std::all_of(bytes.begin(), bytes.end(), [](std::byte b) { return b == std::byte{0}; });
+    };
+    if (!zero(header.subspan(60 + format.size(), 32 - format.size())) || !zero(header.subspan(92))) {
+        throw std::invalid_argument("n-gram volume header has bytes past its fields");
+    }
+    NgramTableConfig out = bound;
+    try {
+        out.format = artifact::parse_format(format);
+    } catch (const std::exception&) {
+        throw std::invalid_argument("n-gram volume row format '" + format + "' is unknown");
+    }
+    out.header_bytes   = u32(12);
+    out.rows           = u64(16);
+    out.row_bytes      = u32(24);
+    out.rows_per_block = u32(28);
+    out.block_bytes    = u32(32);
+    out.blocks         = u64(36);
+    std::memcpy(out.volume_id.data(), header.data() + 44, 16);
+    if (out.rows != bound.rows || out.volume_id != bound.volume_id) {
+        throw std::invalid_argument("n-gram volume does not hold this artifact's table (row count or volume id differ)");
+    }
+    const std::uint32_t row_bytes = ngram_row_bytes(out.format, head_width);
+    if (row_bytes == 0) {
+        throw std::invalid_argument("n-gram volume rows are " + format + ", the engine decodes ggml_iq4_nl, ggml_q8_0 or bf16");
+    }
+    if (out.row_bytes != row_bytes || out.header_bytes != 4096 || out.block_bytes != 4096 ||
+        out.rows_per_block != out.block_bytes / out.row_bytes ||
+        out.blocks != (out.rows + out.rows_per_block - 1) / out.rows_per_block) {
+        throw std::invalid_argument("n-gram volume geometry is inconsistent with its row format");
+    }
+    out.file_bytes = std::uint64_t(out.header_bytes) + out.blocks * out.block_bytes;
+    return out;
+}
+
+namespace {
+
 NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::uint32_t head_width) {
     require_members(value,
                     {"format", "rows", "row_bytes", "rows_per_block", "block_bytes", "header_bytes", "blocks",
@@ -95,8 +168,8 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
                     {}, "n-gram table");
     NgramTableConfig out;
     out.format = artifact::parse_format(artifact::require_id(value.at("format"), "n-gram table format"));
-    if (out.format != QType::GGML_IQ4_NL && out.format != QType::GGML_Q8_0) {
-        throw ArtifactError("n-gram table rows must be ggml_iq4_nl or ggml_q8_0");
+    if (out.format != QType::GGML_IQ4_NL && out.format != QType::GGML_Q8_0 && out.format != QType::BF16) {
+        throw ArtifactError("n-gram table rows must be ggml_iq4_nl, ggml_q8_0 or bf16");
     }
     out.rows           = wide(value, "rows");
     out.row_bytes      = dimension(value, "row_bytes");
@@ -106,8 +179,8 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
     out.blocks         = wide(value, "blocks");
     out.file_bytes     = wide(value, "file_bytes");
     if (out.rows != hash_rows) { throw ArtifactError("n-gram table rows differ from the hash domain"); }
-    const auto block = ggml_block(out.format);
-    if (head_width % block.values != 0 || out.row_bytes != head_width / block.values * block.bytes ||
+    const std::uint32_t row_bytes = ngram_row_bytes(out.format, head_width);
+    if (row_bytes == 0 || out.row_bytes != row_bytes ||
         out.block_bytes != 4096 || out.header_bytes != 4096 || out.rows_per_block != out.block_bytes / out.row_bytes ||
         out.blocks != (out.rows + out.rows_per_block - 1) / out.rows_per_block ||
         out.file_bytes != std::uint64_t(out.header_bytes) + out.blocks * out.block_bytes) {

@@ -438,6 +438,24 @@ python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cp
   --out out/qwen4_35b_a3b_q8_0.ninfer --ngram-out out/qwen4_35b_a3b_q8_0.ngram
 ```
 
+The n-gram volume holds the GGUF's Q8_0 rows. The PLE table is BF16 in the checkpoint, and its Q8_0
+rounding shows in the logits: on llama.cpp b13171 with ISTA-DASLab's IQ3_XXS GSQ-RCO weights, swapping
+only the n-gram table from BF16 to Q8_0 changed 2.5% of the top-1 tokens over 16 x 4096 tokens of text
+(KLD mean 0.008; not measured on NInfer, whose server returns no log-probabilities for this model). To
+serve the BF16 table instead, `tools.convert.ngram_reencode` writes a second volume from a GGUF whose
+`per_layer_token_embd.weight` is BF16 (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf` in
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), 41.0 GB). It
+checks every row against the Q8_0 volume (each Q8_0 value within 0.6 |d| of the BF16 one) and gives
+the new volume the old one's id; the artifact is not rewritten, and the server reads the rows in the
+volume's format ([storage layouts Section 11](maintainer/storage-layouts.md#11-the-n-gram-volume-outside-the-artifact)).
+The BF16 volume is 41.0 GB against 21.8 GB:
+
+```bash
+python -m tools.convert.ngram_reencode out/qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-ngram-BF16.gguf \
+  out/qwen4_35b_a3b_bf16.ngram
+ninfer-serve out/qwen4_35b_a3b_q8_0_vision.ninfer --ngram-volume out/qwen4_35b_a3b_bf16.ngram ...
+```
+
 The same command takes Unsloth's other quants in that repository, by swapping the folder and file name:
 `UD-IQ2_S`, `UD-IQ2_M`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`,
 `UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and

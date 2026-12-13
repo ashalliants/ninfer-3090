@@ -36,8 +36,10 @@ def test_real_table_geometry_reuses_the_45_row_page_packing():
         nv.geometry("ggml_q8_0", 4, 32 * 121)
     with pytest.raises(ValueError, match="multiple of 32"):
         nv.geometry("ggml_iq4_nl", 4, 100)
-    with pytest.raises(ValueError, match="GGML block rows"):
-        nv.geometry("bf16", 4, 64)
+    with pytest.raises(ValueError, match="GGML block rows or BF16 rows"):
+        nv.geometry("fp32", 4, 64)
+    # An unquantized table (tools/convert/ngram_reencode.py): 128 BF16 values, 16 rows a page.
+    assert nv.geometry("bf16", 160_003_584, 128) == nv.VolumeGeometry("bf16", 160_003_584, 256, 16, 10_000_224)
 
 
 def test_header_fields_sit_at_their_documented_offsets():

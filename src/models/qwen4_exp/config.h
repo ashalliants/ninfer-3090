@@ -15,8 +15,10 @@
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -94,6 +96,18 @@ struct NgramTableConfig {
     std::uint64_t file_bytes     = 0;
     std::array<std::uint8_t, 16> volume_id{};
 };
+
+// Bytes of one n-gram row of `head_width` values stored as `format`: whole GGML IQ4_NL or Q8_0
+// blocks, or BF16 words. 0 for any other format, or a width that is not whole blocks.
+[[nodiscard]] std::uint32_t ngram_row_bytes(QType format, std::uint32_t head_width) noexcept;
+
+// The table a version 2 volume header (its first 4 KiB) describes, when the volume holds the rows of
+// `bound` (the artifact's table: same row count, same volume id) in a row format the engine decodes,
+// which may differ from the artifact's own: a BF16 volume written from the unquantized PLE table
+// (tools/convert/ngram_reencode.py) serves an artifact converted with Q8_0 rows. Throws
+// std::invalid_argument when the header is not such a volume.
+[[nodiscard]] NgramTableConfig ngram_table_from_header(std::span<const std::byte> header,
+                                                       const NgramTableConfig& bound, std::uint32_t head_width);
 
 struct PleConfig {
     std::uint32_t layer         = 0; // zero-based decoder layer the injection precedes

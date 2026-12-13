@@ -140,6 +140,29 @@ void embed_case(int T, cudaStream_t stream) {
     check(d_out.read() == want, "ple_embed T=" + std::to_string(T) + " equals the exact decode");
 }
 
+void embed_bf16_case(int T, cudaStream_t stream) {
+    std::mt19937 rng(29U + static_cast<unsigned>(T));
+    constexpr int kWidth = 128; // Qwen4-35B-A3B's head width
+    std::vector<std::uint16_t> rows(static_cast<std::size_t>(kWidth) * kHeads * T);
+    for (auto& w : rows) {
+        // Any finite BF16: both signs, every exponent but the all-ones one, subnormals included.
+        w = static_cast<std::uint16_t>(((rng() & 1U) << 15) | ((rng() % 255U) << 7) | (rng() & 0x7FU));
+    }
+    Buffer<std::uint16_t> d_rows(rows);
+    Buffer<std::uint16_t> d_out(std::vector<std::uint16_t>(rows.size(), 0xFFFF));
+    const Tensor in(d_rows.p, DType::U8, {2 * kWidth, kHeads, T});
+    Tensor out(d_out.p, DType::BF16, {kWidth * kHeads, T});
+    ninfer::ops::ple_embed(in, QType::BF16, out, stream);
+    t::cuda_check(cudaStreamSynchronize(stream), "embed bf16");
+    check(d_out.read() == rows, "ple_embed BF16 T=" + std::to_string(T) + " copies the rows bit for bit");
+    bool threw = false;
+    try {
+        ninfer::ops::ple_embed(Tensor(d_rows.p, DType::U8, {2 * kWidth - 1, kHeads, 1}), QType::BF16,
+                               out, stream);
+    } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "ple_embed refuses BF16 rows of an odd byte count");
+}
+
 void embed_refusals(cudaStream_t stream) {
     Buffer<std::uint8_t> d_rows(std::vector<std::uint8_t>(kRowBytes * kHeads, 0));
     Buffer<std::uint16_t> d_out(std::vector<std::uint16_t>(kEmbed, 0));
@@ -428,6 +451,7 @@ int main() {
         cudaStream_t stream = nullptr;
         t::cuda_check(cudaStreamCreate(&stream), "stream");
         for (const int T : {1, 5, 64}) { embed_case(T, stream); }
+        for (const int T : {1, 5, 64}) { embed_bf16_case(T, stream); }
         embed_refusals(stream);
         for (const int T : {1, 5, 64}) { gate_case(T, stream); }
         conv_case(1, {0}, {0}, stream);       // decode, in place

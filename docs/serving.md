@@ -271,7 +271,8 @@ different from the Qwen3.5 models:
   cache, so its drive sets prefill speed; the 40 GB artifact is read only once, at load. Put the
   volume on the fastest drive, even when the model cannot go there: `--ngram-volume FILE` (in the
   launcher, `NINFER_NGRAM_VOLUME`) reads a copy anywhere, and the server refuses a volume that does
-  not belong to the model. The plain and `-mtp` artifacts converted with `--ngram-reuse` share one
+  not belong to the model. A volume of the model's table in another row format, such as Qwen4-35B-A3B's
+  BF16 volume ([weight conversion](weight-conversion.md)), is served in its own format. The plain and `-mtp` artifacts converted with `--ngram-reuse` share one
   volume, so one copy serves both. Measured 2026-10-12 on this RTX 3090 with the plain artifact
   (no speculation) on a SATA SSD, moving only the volume to an NVMe drive (warm requests,
   n = 12 / 12 / 6 per drive; prefill medians and the mean of the per-prompt ratios; prefill with
