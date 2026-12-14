@@ -49,6 +49,12 @@ ninfer_add_test(ninfer_qwen4_exp_endpoint_room_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_endpoint_room.cpp"
   LIBRARIES ninfer_core)
 
+# Host only, header only: a lone lane's lazily grown KV extent (issue #765): what a request takes at
+# admission and how far it grows before each decode round or forced step.
+ninfer_add_test(ninfer_qwen4_exp_lazy_kv_extent_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lazy_kv_extent.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)

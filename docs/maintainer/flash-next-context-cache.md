@@ -222,7 +222,7 @@ reference count:
 |---|---|
 | `plan_request` | capture groups as Qwen3.5: InputReplay at the prompt's recovery frontier (or its end), LongAnchor and SharedPrefix at the frontend's opportunities; a LongAnchor fewer than 64 tokens above a private group joins it (Keeping the endpoint, above); vision items are never split; `publish_continuation` when the cache is on and the prompt is reusable |
 | `inspect_source` | exact match (digests, then tokens, positions and media); remaining work from F, including the images it encodes again (any image with a token at or after F); one Host-to-Device transfer requirement of the restored bytes; carried private points and retirements as Qwen3.5 |
-| `start_binding` / `poll_context` | backs the request's extent, pins the source, restores pages and state (skipped when the lane still holds the source: Resident resume), sets `state_tokens = F`, the mirror and the drafter's position (below); a consumed source is released after the restore |
+| `start_binding` / `poll_context` | backs the request's extent (one lane: its prompt and one growth unit, grown as it decodes; several lanes: the whole extent), pins the source, restores pages and state (skipped when the lane still holds the source: Resident resume), sets `state_tokens = F`, the mirror and the drafter's position (below); a consumed source is released after the restore |
 | prefill | a call stops at the next capture frontier; reaching a mid-prompt one returns `capture_ready`; the prompt-end group is offered at the Begin commit |
 | `prepare_capture` / `start_capture` / `skip_capture` | reserves slabs (the Engine's capture admission evicts for it), at the prompt's last group also E's from free slabs; copies, publishes the checkpoint in the next `poll_context` |
 | `endpoint_need` / `finish` | the endpoint checkpoint E at `state_tokens` (Continuation role). Before `finish` the Engine reads its Host need (`endpoint_need`: pages past the mirror plus a state image, less the slabs the prompt-end capture set aside) and makes room: first by erasing the conversation's own points E supersedes (`endpoint_room_victims`), then by evicting under the continuation's capture admission; `finish` skips E only when both fail. In an agent loop the prompt's recovery frontier is the loop's first assistant turn, so E is the only checkpoint past it: without room every turn prefills the whole loop again |
@@ -230,7 +230,8 @@ reference count:
 | `physical_usage` | Host capacity, occupancy and peak; one state slot, the lane's KV pages |
 | `checkpoint_recovery_loss`, `checkpoint_recovery_frontier` | Qwen3.5's lineage arithmetic over Flash-Next identities |
 
-Pausing stays refused (one lane reserves its whole extent at admission), so there is no Snapshot or
+Pausing stays refused (with several lanes each reserves its whole extent at admission; one lane grows
+its extent as it decodes, which no other lane can block), so there is no Snapshot or
 Replay. Keys, handles and the mirror are per lane, so more lanes add no new ownership rule.
 
 ## The MTP drafter
