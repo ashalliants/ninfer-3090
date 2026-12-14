@@ -1,12 +1,21 @@
-// Qwen3.8-Flash-Next LoRA adapters (--lora NAME=DIR) through the public Engine on the real artifact.
-// Skips (77) unless NINFER_TEST_QWEN4EXP_ARTIFACT names a Qwen4Exp artifact (its n-gram volume
-// beside it) and NINFER_TEST_FLASH_NEXT_LORA names a PEFT adapter directory for it (a converted
-// Heretic adapter also exercises the routed ablation).
+// Qwen4Exp LoRA adapters (--lora NAME=DIR) through the public Engine on the real artifact
+// (Qwen3.8-Flash-Next, or a Qwen4 model such as Qwen4-35B-A3B). Skips (77) unless
+// NINFER_TEST_QWEN4EXP_ARTIFACT names a Qwen4Exp artifact (its n-gram volume beside it) and
+// NINFER_TEST_FLASH_NEXT_LORA names a PEFT adapter directory for it (a converted Heretic adapter also
+// exercises the routed ablation; an lm_head adapter, such as LPFchan's Qwen4-35B-A3B Multilingual-Fix,
+// the head site).
 //
-//   ninfer_qwen4_exp_lora_real_test [--generate N] [--mtp K] [--max-context N]
+//   ninfer_qwen4_exp_lora_real_test [--generate N] [--mtp K] [--max-context N] [--question TEXT]
+//                                   [--paragraphs N]
+//
+// --question replaces the fixed question and --paragraphs the 40 English paragraphs before it in the
+// effect, neutrality and isolation checks (an adapter that only fixes non-English output, such as
+// the Multilingual-Fix head adapter, needs a question in another language with little English around
+// it to show an effect); the cache checks keep 40 paragraphs, so their prompt spans cache pages.
 //
 // One two-lane Engine holds the adapter as "red" and a written zero adapter as "zero" (every target
-// with B = 0 and a routed ablation of strength 0 on every layer). Greedy ids of a fixed chat prompt:
+// with B = 0, and a routed ablation of strength 0 on every layer the real adapter ablates). Greedy ids
+// of a fixed chat prompt:
 //   neutral       "zero" generates exactly the base model's ids: the LoRA and ablation Ops run on
 //                 every site and leave the outputs bit for bit
 //   effect        "red" generates different ids from the base model
@@ -44,6 +53,8 @@ namespace {
 struct Options {
     // 16,384 by default so the registered test runs the long-prompt checks (kLongContext).
     std::uint32_t max_context = 16'384, tokens = 48, mtp = 0;
+    std::string question = "Please explain in two sentences what you would do if you were the librarian.";
+    int paragraphs       = 40;
 };
 
 Options parse(const std::vector<std::string>& args) {
@@ -59,6 +70,11 @@ Options parse(const std::vector<std::string>& args) {
             o.mtp = value();
         } else if (args[i] == "--max-context") {
             o.max_context = value();
+        } else if (args[i] == "--paragraphs") {
+            o.paragraphs = static_cast<int>(value());
+        } else if (args[i] == "--question") {
+            if (i + 1 >= args.size()) { throw std::invalid_argument("--question needs a value"); }
+            o.question = args[++i];
         } else {
             throw std::invalid_argument("unknown option " + args[i]);
         }
@@ -141,6 +157,8 @@ int failures = 0;
 // top_k (10) * tokens columns outgrow one direction_project launch.
 constexpr std::uint32_t kLongContext = 16'384;
 constexpr int kLongParagraphs        = 800;
+// The cache-identity checks' prompt: long enough to span several cache pages.
+constexpr int kCacheParagraphs = 40;
 
 void expect(bool condition, const std::string& what) {
     std::printf("%s: %s\n", condition ? "ok" : "FAIL", what.c_str());
@@ -205,8 +223,8 @@ std::map<std::string, std::vector<std::uint64_t>> shapes(const std::filesystem::
     return out;
 }
 
-// The zero adapter: the real adapter's LoRA tensors (names and shapes) with A = 1 and B = 0, and a
-// strength-0 routed ablation on each of Qwen3.8-Flash-Next's 48 layers (hidden 2560, direction e_0).
+// The zero adapter: the real adapter's LoRA tensors (names and shapes) with A = 1 and B = 0, and,
+// when the real adapter has a routed ablation, a strength-0 one on the same layers (direction e_0).
 std::filesystem::path write_zero_adapter(const std::filesystem::path& real, const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);
     std::filesystem::copy_file(real / "adapter_config.json", dir / "adapter_config.json",
@@ -219,12 +237,15 @@ std::filesystem::path write_zero_adapter(const std::filesystem::path& real, cons
         lora[name]   = {dims, std::vector<float>(count, b ? 0.0f : 1.0f)};
     }
     write_safetensors(dir / "adapter_model.safetensors", lora);
+    std::filesystem::remove(dir / "routed_ablation.safetensors");
+    if (!std::filesystem::exists(real / "routed_ablation.safetensors")) { return dir; }
     std::map<std::string, std::pair<std::vector<std::uint64_t>, std::vector<float>>> routed;
-    for (int layer = 0; layer < 48; ++layer) {
-        std::vector<float> direction(2560, 0.0f);
-        direction[0] = 1.0f;
-        routed["layers." + std::to_string(layer) + ".direction"] = {{2560}, direction};
-        routed["layers." + std::to_string(layer) + ".strength"]  = {{1}, {0.0f}};
+    for (const auto& [name, dims] : shapes(real / "routed_ablation.safetensors")) {
+        std::uint64_t count = 1;
+        for (const auto d : dims) { count *= d; }
+        std::vector<float> values(count, 0.0f);
+        if (name.find(".direction") != std::string::npos) { values[0] = 1.0f; } // strengths stay 0
+        routed[name] = {dims, values};
     }
     write_safetensors(dir / "routed_ablation.safetensors", routed);
     return dir;
@@ -244,46 +265,52 @@ int main(int argc, char** argv) {
         const Options o = parse(std::vector<std::string>(argv + 1, argv + argc));
         const auto zero = write_zero_adapter(adapter, zero_dir);
         Engine engine(engine_options(artifact, adapter, zero.string(), o));
-        const std::string question =
-            "Please explain in two sentences what you would do if you were the librarian.";
+        const std::string& question = o.question;
 
         // The ids of each selection with the cache off: the references.
-        const Run plain = generate(engine, chat(question, std::nullopt), o.tokens, false);
-        const Run red   = generate(engine, chat(question, "red"), o.tokens, false);
+        const Run plain = generate(engine, chat(question, std::nullopt, o.paragraphs), o.tokens, false);
+        const Run red   = generate(engine, chat(question, "red", o.paragraphs), o.tokens, false);
         expect(!plain.ids.empty() && !red.ids.empty(), "both selections generate tokens");
         expect(plain.ids != red.ids, "selecting the adapter changes the greedy ids (it has an effect)");
-        const Run zeroed = generate(engine, chat(question, "zero"), o.tokens, false);
+        const Run zeroed = generate(engine, chat(question, "zero", o.paragraphs), o.tokens, false);
         expect(zeroed.ids == plain.ids, "the zero adapter generates exactly the base model's ids");
-        const Run optout = generate(engine, chat(question, ""), o.tokens, false);
+        const Run optout = generate(engine, chat(question, "", o.paragraphs), o.tokens, false);
         expect(optout.ids == plain.ids, "an empty lora selects none, as an unstated lora does");
 
         // Isolation: one adapted and one base request decode in the same rounds.
         {
             Run a, b;
-            std::thread first([&] { a = generate(engine, chat(question, std::nullopt), o.tokens, false); });
-            std::thread second([&] { b = generate(engine, chat(question, "red"), o.tokens, false); });
+            std::thread first([&] { a = generate(engine, chat(question, std::nullopt, o.paragraphs), o.tokens, false); });
+            std::thread second([&] { b = generate(engine, chat(question, "red", o.paragraphs), o.tokens, false); });
             first.join();
             second.join();
             expect(a.ids == plain.ids, "a base request beside an adapted one repeats its solo ids");
             expect(b.ids == red.ids, "an adapted request beside a base one repeats its solo ids");
         }
 
-        // Cache identity: adapted twice (the second resumes from the first's checkpoints), then
-        // base on the same prompt, which must not resume from them.
-        const Run red_first  = generate(engine, chat(question, "red"), o.tokens, true);
-        const Run red_second = generate(engine, chat(question, "red"), o.tokens, true);
-        expect(red_second.reused > 0, "an adapted request reuses its own cached prompt");
-        expect(red_first.ids == red.ids && red_second.ids == red.ids,
-               "cached adapted requests repeat the uncached adapted ids");
-        const Run plain_after = generate(engine, chat(question, std::nullopt), o.tokens, true);
-        expect(plain_after.ids == plain.ids, "a base request after an adapted one repeats the base ids");
-        const Run plain_again = generate(engine, chat(question, std::nullopt), o.tokens, true);
-        expect(plain_again.ids == plain.ids && plain_again.reused > 0, "a base request reuses its own cached prompt");
-        const Run zero_after = generate(engine, chat(question, "zero"), o.tokens, true);
-        expect(zero_after.ids == plain.ids, "the zero adapter after the base model still repeats the base ids");
-        const Run red_after = generate(engine, chat(question, "red"), o.tokens, true);
-        expect(red_after.ids == red.ids && red_after.reused > 0,
-               "an adapted request after a base one still reuses its own cache");
+        // Cache identity, on a prompt long enough to leave checkpoints (kCacheParagraphs, whatever
+        // --paragraphs is): adapted twice (the second resumes from the first's checkpoints), then
+        // base on the same prompt, which must not resume from them. References: each selection's ids
+        // with the cache off.
+        {
+            const Run plain_ref = generate(engine, chat(question, std::nullopt, kCacheParagraphs), o.tokens, false);
+            const Run red_ref   = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, false);
+            const Run red_first  = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, true);
+            const Run red_second = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, true);
+            expect(red_second.reused > 0, "an adapted request reuses its own cached prompt");
+            expect(red_first.ids == red_ref.ids && red_second.ids == red_ref.ids,
+                   "cached adapted requests repeat the uncached adapted ids");
+            const Run plain_after = generate(engine, chat(question, std::nullopt, kCacheParagraphs), o.tokens, true);
+            expect(plain_after.ids == plain_ref.ids, "a base request after an adapted one repeats the base ids");
+            const Run plain_again = generate(engine, chat(question, std::nullopt, kCacheParagraphs), o.tokens, true);
+            expect(plain_again.ids == plain_ref.ids && plain_again.reused > 0,
+                   "a base request reuses its own cached prompt");
+            const Run zero_after = generate(engine, chat(question, "zero", kCacheParagraphs), o.tokens, true);
+            expect(zero_after.ids == plain_ref.ids, "the zero adapter after the base model still repeats the base ids");
+            const Run red_after = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, true);
+            expect(red_after.ids == red_ref.ids && red_after.reused > 0,
+                   "an adapted request after a base one still reuses its own cache");
+        }
 
         // A long prompt: its prefill runs in calls wide enough that the routed ablation covers more
         // columns (top_k * tokens) than one direction_project launch takes, so it goes in pieces.
@@ -300,7 +327,7 @@ int main(int argc, char** argv) {
 
         bool refused = false;
         try {
-            (void)engine.prepare(chat(question, "green"));
+            (void)engine.prepare(chat(question, "green", o.paragraphs));
         } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "a lora name that is not loaded is refused");
     } catch (const std::exception& error) {

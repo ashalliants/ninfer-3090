@@ -1,7 +1,8 @@
 // Qwen3.8-Flash-Next LoRA adapter loading (models/qwen4_exp/lora.h) against a small geometry:
 // layer 0 Gated DeltaNet (2 key heads, 6 value heads of 4), layer 1 attention. The three targets
 // mapped and scaled, the out_proj A's value heads moved from the Hugging Face (grouped) order to the
-// artifact's (tiled) order, the routed ablation read and normalised, the digest, and every refusal.
+// artifact's (tiled) order, the lm_head target (alone, as LPFchan's Qwen4-35B-A3B adapter has it, and
+// beside layer targets), the routed ablation read and normalised, the digest, and every refusal.
 // CPU only.
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/lora.h"
@@ -47,11 +48,12 @@ int check(bool condition, const std::string& message) {
 }
 
 constexpr std::uint64_t kHidden = 16, kKeyHeads = 2, kValueHeads = 6, kHeadDim = 4;
-constexpr std::uint64_t kValueWidth = kValueHeads * kHeadDim, kQueryWidth = 12, kShared = 10;
+constexpr std::uint64_t kValueWidth = kValueHeads * kHeadDim, kQueryWidth = 12, kShared = 10, kVocab = 40;
 
 q::TextConfig model() {
     q::TextConfig text;
     text.hidden_size        = kHidden;
+    text.vocab_size         = kVocab;
     text.num_hidden_layers  = 2;
     text.layer_types        = {q::MixerKind::Gdn, q::MixerKind::Attention};
     text.gdn.key_heads      = kKeyHeads;
@@ -95,6 +97,12 @@ void add_pair(Adapter& a, std::uint32_t layer, const std::string& module, std::u
               const std::string& dtype = "F32") {
     a.tensors[name(layer, module, "A")] = {dtype, {2, in}, values(2 * in, seed)};
     a.tensors[name(layer, module, "B")] = {dtype, {kHidden, 2}, values(kHidden * 2, seed + 1)};
+}
+
+// lm_head's lora_A [r, hidden] and lora_B [vocab, r] (PEFT names them at the top of the model).
+void add_head(Adapter& a, std::uint32_t seed, std::uint64_t vocab = kVocab) {
+    a.tensors["base_model.model.lm_head.lora_A.weight"] = {"BF16", {2, kHidden}, values(2 * kHidden, seed)};
+    a.tensors["base_model.model.lm_head.lora_B.weight"] = {"BF16", {vocab, 2}, values(vocab * 2, seed + 1)};
 }
 
 Adapter full_adapter() {
@@ -212,6 +220,40 @@ int main() {
         failures += check(load(rescaled).digest != loaded.digest, "digest sees the scale");
     }
 
+    // lm_head: alone (target_modules ["lm_head"]) and beside the layer targets.
+    {
+        Adapter head_only;
+        head_only.config["target_modules"] = {"lm_head"};
+        add_head(head_only, 90);
+        const q::LoraAdapter loaded = load(head_only);
+        failures += check(loaded.head.has_value() && loaded.adapted_modules == 1 && loaded.routed_layers == 0,
+                          "a head-only adapter loads one module, the head");
+        bool no_layers = true;
+        for (const auto& layer : loaded.layers) {
+            no_layers = no_layers && !layer.mixer_output && !layer.ffn_down && !layer.routed;
+        }
+        failures += check(no_layers, "a head-only adapter adapts no layer");
+        failures += check(loaded.head->rank == 2 && loaded.head->in == static_cast<std::int32_t>(kHidden) &&
+                              loaded.head->out == static_cast<std::int32_t>(kVocab),
+                          "the head pair is [2, hidden] x [vocab, 2]");
+        failures += check(loaded.parameter_count == 2 * kHidden + kVocab * 2, "head parameter count");
+        failures += check(loaded.head->a == head_only.tensors.at("base_model.model.lm_head.lora_A.weight").values,
+                          "the head's A is read as stored");
+        const std::vector<float>& b = head_only.tensors.at("base_model.model.lm_head.lora_B.weight").values;
+        bool scaled                 = true;
+        for (std::size_t i = 0; i < b.size(); ++i) { scaled = scaled && loaded.head->b[i] == 2.0f * b[i]; }
+        failures += check(scaled, "the head's B carries the scale");
+        failures += check(load(head_only).digest == loaded.digest, "head digest deterministic");
+
+        Adapter both = full_adapter();
+        add_head(both, 90);
+        const q::LoraAdapter combined = load(both);
+        failures += check(combined.head && combined.adapted_modules == 5, "the head beside four layer modules");
+        failures += check(combined.digest != load(full_adapter()).digest && combined.digest != loaded.digest,
+                          "the digest sees the head");
+        failures += check(!load(full_adapter()).head, "an adapter without lm_head has no head");
+    }
+
     // The permutation helper is a pure reordering and refuses a ragged A.
     {
         std::vector<float> a(kValueWidth);
@@ -302,7 +344,22 @@ int main() {
         refused(lone, "has only lora_A", "a lone lora_A");
         Adapter vision = full_adapter();
         vision.tensors["base_model.model.model.visual.blocks.0.attn.proj.lora_A.weight"] = {"F32", {2, 4}, values(8, 4)};
-        refused(vision, "Vision, MTP, embedding and head adapters are not supported", "a Vision tensor");
+        refused(vision, "Vision, MTP and embedding adapters are not supported", "a Vision tensor");
+        Adapter embedding = full_adapter();
+        embedding.tensors["base_model.model.model.language_model.embed_tokens.lora_embedding_A"] = {"F32", {2, kVocab},
+                                                                                                    values(2 * kVocab, 5)};
+        refused(embedding, "is not in a text layer", "an embedding tensor");
+        Adapter head_vocab = full_adapter();
+        add_head(head_vocab, 91, kVocab + 8);
+        refused(head_vocab, "lm_head has lora_A/lora_B shapes that do not match", "a head of another vocabulary");
+        Adapter head_lone = full_adapter();
+        add_head(head_lone, 92);
+        head_lone.tensors.erase("base_model.model.lm_head.lora_A.weight");
+        refused(head_lone, "lm_head has only lora_B", "a lone head lora_B");
+        Adapter head_dora = full_adapter();
+        add_head(head_dora, 93);
+        head_dora.tensors["base_model.model.lm_head.lora_magnitude_vector"] = {"F32", {kVocab}, values(kVocab, 6)};
+        refused(head_dora, "is not a lora_A or lora_B weight", "a head DoRA magnitude");
         Adapter far = full_adapter();
         add_pair(far, 9, "mlp.shared_expert.down_proj", kShared, 80);
         refused(far, "names layer 9", "a layer past the model");

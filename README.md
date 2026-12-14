@@ -586,9 +586,10 @@ On Bazzite and other distributions the Dockerfile is the shortest path:
   A4000 hardware.
 - Per-request prompt grafts: named phantom-KV prefixes injected by token replay or direct KV
   injection, including under MTP and DFlash2 speculation.
-- Per-request LoRA adapters on the dense models, Qwen3.6-35B-A3B and Qwen3.8-Flash-Next: PEFT adapters loaded with
-  `--lora NAME=PATH` and selected with `"lora": "NAME"`, served beside the base model
-  ([LoRA adapters](docs/serving.md#lora-adapters)).
+- Per-request LoRA adapters on the dense models, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: PEFT adapters
+  loaded with `--lora NAME=PATH` and selected with `"lora": "NAME"`, served beside the base model
+  ([LoRA adapters](docs/serving.md#lora-adapters)). On Qwen3.8-Flash-Next and Qwen4-35B-A3B that includes output-head
+  (`lm_head`) adapters such as the Qwen4-35B-A3B Multilingual-Fix LoRA.
 
 ## Serving APIs
 

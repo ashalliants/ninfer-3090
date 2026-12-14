@@ -1,5 +1,6 @@
 // Implements: include/ninfer/ops/lora.h
-// Single variant: a split-K shrink into FP32 partials, then a per-output expand (kernel/lora.cuh).
+// Single variant: a split-K shrink into FP32 partials, then a per-output expand (kernel/lora.cuh)
+// into BF16 outputs or FP32 ones (a head adapter's logits).
 // The column map travels by value (`slot`) or, for a device map, as a pointer the kernels read.
 #include "ops/launcher/lora.h"
 
@@ -63,8 +64,8 @@ void lora_apply_launch(const Tensor& x, const LoraDown& down, std::span<const Lo
     std::int32_t widest = 0, deepest = 0;
     for (std::size_t o = 0; o < up.size(); ++o) {
         LoraExpandOutput& out = expand.outputs[o];
-        out.out               = static_cast<__nv_bfloat16*>(up[o].output.data);
-        out.ld                = up[o].output.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        out.out               = up[o].output.data;
+        out.ld                = up[o].output.nb[1] / static_cast<std::int64_t>(dtype_size(up[o].output.dtype));
         for (int s = 0; s < kLoraKernelAdapters; ++s) {
             out.b[s] = static_cast<const __nv_bfloat16*>(up[o].b[static_cast<std::size_t>(s)]);
         }
@@ -81,30 +82,39 @@ void lora_apply_launch(const Tensor& x, const LoraDown& down, std::span<const Lo
     expand.width   = columns.width;
     expand.splits  = splits;
     expand.partial = partial;
-    const auto launch_expand = [&]<int Cols>() {
-        const dim3 grid(static_cast<unsigned>((widest + kLoraThreads - 1) / kLoraThreads),
-                        static_cast<unsigned>((total + Cols - 1) / Cols),
-                        static_cast<unsigned>(up.size()));
-        const std::size_t shared = static_cast<std::size_t>(deepest) * Cols * sizeof(float);
-        lora_expand_kernel<Cols><<<grid, kLoraThreads, shared, stream>>>(expand);
+    // Every output of a call has the first output's dtype (the wrapper checks): BF16 projection
+    // outputs, or the FP32 logits of a head adapter.
+    const auto launch_expand = [&]<class Out>() {
+        const auto narrow = [&]<int Cols>() {
+            const dim3 grid(static_cast<unsigned>((widest + kLoraThreads - 1) / kLoraThreads),
+                            static_cast<unsigned>((total + Cols - 1) / Cols),
+                            static_cast<unsigned>(up.size()));
+            const std::size_t shared = static_cast<std::size_t>(deepest) * Cols * sizeof(float);
+            lora_expand_kernel<Out, Cols><<<grid, kLoraThreads, shared, stream>>>(expand);
+        };
+        if (total <= 1) {
+            narrow.template operator()<1>();
+        } else if (total <= 2) {
+            narrow.template operator()<2>();
+        } else if (total <= 4) {
+            narrow.template operator()<4>();
+        } else if (total <= kLoraExpandColumns) {
+            narrow.template operator()<kLoraExpandColumns>();
+        } else {
+            constexpr int rows_per_block = kLoraThreads * kLoraExpandRows;
+            const dim3 grid(static_cast<unsigned>((widest + rows_per_block - 1) / rows_per_block),
+                            static_cast<unsigned>((total + kLoraExpandColumns - 1) / kLoraExpandColumns),
+                            static_cast<unsigned>(up.size()));
+            const std::size_t shared =
+                static_cast<std::size_t>(deepest) * kLoraExpandColumns * sizeof(float);
+            lora_expand_rows_kernel<Out, kLoraExpandColumns, kLoraExpandRows>
+                <<<grid, kLoraThreads, shared, stream>>>(expand);
+        }
     };
-    if (total <= 1) {
-        launch_expand.template operator()<1>();
-    } else if (total <= 2) {
-        launch_expand.template operator()<2>();
-    } else if (total <= 4) {
-        launch_expand.template operator()<4>();
-    } else if (total <= kLoraExpandColumns) {
-        launch_expand.template operator()<kLoraExpandColumns>();
+    if (up[0].output.dtype == DType::FP32) {
+        launch_expand.template operator()<float>();
     } else {
-        constexpr int rows_per_block = kLoraThreads * kLoraExpandRows;
-        const dim3 grid(static_cast<unsigned>((widest + rows_per_block - 1) / rows_per_block),
-                        static_cast<unsigned>((total + kLoraExpandColumns - 1) / kLoraExpandColumns),
-                        static_cast<unsigned>(up.size()));
-        const std::size_t shared =
-            static_cast<std::size_t>(deepest) * kLoraExpandColumns * sizeof(float);
-        lora_expand_rows_kernel<kLoraExpandColumns, kLoraExpandRows>
-            <<<grid, kLoraThreads, shared, stream>>>(expand);
+        launch_expand.template operator()<__nv_bfloat16>();
     }
     CUDA_CHECK(cudaGetLastError());
 }

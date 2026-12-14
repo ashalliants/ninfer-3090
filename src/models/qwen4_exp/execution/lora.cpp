@@ -39,12 +39,23 @@ void pack(const std::vector<std::shared_ptr<const LoraAdapter>>& adapters, const
     out.rank         = rank;
     out.layer_count  = static_cast<std::int32_t>(L);
     out.hidden       = static_cast<std::int32_t>(H);
-    out.widest_input = static_cast<std::int32_t>(
-        std::max({config.gdn.value_width(), config.attention.query_width(),
-                  config.moe ? config.moe->shared_intermediate : config.dense->intermediate}));
+    out.widest_input = static_cast<std::int32_t>(lora_widest_input(config));
     out.layers.resize(L);
     out.routed_active.assign(L, 0);
     if (routed) { packed.routed.assign(slots * L * H + slots * L * 2, 0.0f); }
+
+    // The head: one output, the logits, read at the same padded rank.
+    out.head.down.rank    = rank;
+    out.head.output_count = 1;
+    out.head.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
+    for (std::size_t slot = 0; slot < slots; ++slot) {
+        if (!adapters[slot]->head) { continue; }
+        const qwen3_5::LoraPair& pair = *adapters[slot]->head;
+        const auto in = static_cast<std::size_t>(pair.in), r = static_cast<std::size_t>(pair.rank),
+                   n  = static_cast<std::size_t>(pair.out);
+        packed.fixups.push_back({&out.head.down.a[slot], packed.packer.add(pair.a.data(), r, in, in, R)});
+        packed.fixups.push_back({&out.head.outputs[0].b[slot], packed.packer.add(pair.b.data(), n, r, R, n)});
+    }
 
     for (std::size_t layer = 0; layer < L; ++layer) {
         LoraBlock& block = out.layers[layer];
@@ -74,6 +85,11 @@ void pack(const std::vector<std::shared_ptr<const LoraAdapter>>& adapters, const
 }
 
 } // namespace
+
+std::uint32_t lora_widest_input(const TextConfig& config) {
+    return std::max({config.gdn.value_width(), config.attention.query_width(),
+                     config.moe ? config.moe->shared_intermediate : config.dense->intermediate, config.hidden_size});
+}
 
 std::size_t LoraTable::site_workspace_bytes(std::int32_t columns) const {
     if (rank == 0) { return 0; }

@@ -4,7 +4,8 @@
 // Two stages. Shrink: a warp per RowsPerWarp rank rows, a block per (Cols-column tile, 8 warps, K
 // split of kLoraSplitK values); its lanes split the K chunk and each split writes its FP32 partial
 // dot products. Expand: a block per (256 * Rows output rows, Cols-column tile, output); it sums the
-// partials in split order and adds B * u to the BF16 output. Every (row, column) value takes the
+// partials in split order and adds B * u to the output (BF16, or FP32 for the logits of a head
+// adapter: the kernels take the output type as Out). Every (row, column) value takes the
 // same operations in the same order whatever the tile, the rows per warp or thread, or the call's
 // other columns, and the split length is a constant: a column's arithmetic never depends on the
 // call's width or neighbours, or on the device.
@@ -49,7 +50,7 @@ struct LoraShrinkParams {
 };
 
 struct LoraExpandOutput {
-    __nv_bfloat16* out;
+    void* out;       // BF16 or FP32 (the Out of the expand kernel; every output of a call has one dtype)
     std::int64_t ld; // elements between columns
     const __nv_bfloat16* b[kLoraKernelAdapters];
     std::int32_t n;
@@ -174,7 +175,13 @@ __global__ __launch_bounds__(kLoraThreads) void lora_shrink_kernel(const LoraShr
     }
 }
 
-template <int Cols>
+// An output value as FP32, and the sum stored back with the output's one rounding (none for FP32).
+__device__ __forceinline__ float lora_load(const __nv_bfloat16* out, std::int64_t at) { return __bfloat162float(out[at]); }
+__device__ __forceinline__ float lora_load(const float* out, std::int64_t at) { return out[at]; }
+__device__ __forceinline__ void lora_store(__nv_bfloat16* out, std::int64_t at, float v) { out[at] = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void lora_store(float* out, std::int64_t at, float v) { out[at] = v; }
+
+template <class Out, int Cols>
 __global__ __launch_bounds__(kLoraThreads) void lora_expand_kernel(const LoraExpandParams p) {
     extern __shared__ float u[]; // [rank_count, Cols]
     const LoraExpandOutput& o = p.outputs[blockIdx.z];
@@ -219,9 +226,8 @@ __global__ __launch_bounds__(kLoraThreads) void lora_expand_kernel(const LoraExp
 #pragma unroll
     for (int c = 0; c < Cols; ++c) {
         acc[c] = 0.0f;
-        old[c] = b_row[c] == nullptr
-                     ? 0.0f
-                     : __bfloat162float(o.out[static_cast<std::int64_t>(col0 + c) * o.ld + n]);
+        old[c] = b_row[c] == nullptr ? 0.0f
+                                     : lora_load(static_cast<const Out*>(o.out), static_cast<std::int64_t>(col0 + c) * o.ld + n);
     }
 #pragma unroll 4
     for (int i0 = 0; i0 < o.rank_count; i0 += 8) {
@@ -243,14 +249,14 @@ __global__ __launch_bounds__(kLoraThreads) void lora_expand_kernel(const LoraExp
 #pragma unroll
     for (int c = 0; c < Cols; ++c) {
         if (b_row[c] == nullptr) { continue; }
-        o.out[static_cast<std::int64_t>(col0 + c) * o.ld + n] = __float2bfloat16_rn(old[c] + acc[c]);
+        lora_store(static_cast<Out*>(o.out), static_cast<std::int64_t>(col0 + c) * o.ld + n, old[c] + acc[c]);
     }
 }
 
 // Wide calls (prefill): each thread takes Rows output rows, n and n + 256, ..., so every u value
 // read from shared memory feeds Rows FMAs. A row's arithmetic is lora_expand_kernel's exactly:
 // the same FMAs in the same order into its own accumulator, then one add to the old value.
-template <int Cols, int Rows>
+template <class Out, int Cols, int Rows>
 __global__ __launch_bounds__(kLoraThreads) void lora_expand_rows_kernel(const LoraExpandParams p) {
     extern __shared__ float u[]; // [rank_count, Cols]
     const LoraExpandOutput& o = p.outputs[blockIdx.z];
@@ -290,15 +296,15 @@ __global__ __launch_bounds__(kLoraThreads) void lora_expand_rows_kernel(const Lo
     for (int r = 0; r < Rows; ++r) { live[r] = n0 + r * kLoraThreads < o.n; }
 
     float acc[Rows][Cols];
-    __nv_bfloat16 old[Rows][Cols];
+    Out old[Rows][Cols];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
 #pragma unroll
         for (int c = 0; c < Cols; ++c) {
             acc[r][c] = 0.0f;
             old[r][c] = (live[r] && b_base[c] != nullptr)
-                            ? o.out[static_cast<std::int64_t>(col0 + c) * o.ld + n0 + r * kLoraThreads]
-                            : __float2bfloat16_rn(0.0f);
+                            ? static_cast<const Out*>(o.out)[static_cast<std::int64_t>(col0 + c) * o.ld + n0 + r * kLoraThreads]
+                            : Out(0.0f);
         }
     }
     // Every adapted column of the tile on one adapter (a prefill chunk, one sequence's verify
@@ -372,8 +378,8 @@ __global__ __launch_bounds__(kLoraThreads) void lora_expand_rows_kernel(const Lo
 #pragma unroll
         for (int c = 0; c < Cols; ++c) {
             if (b_base[c] == nullptr) { continue; }
-            o.out[static_cast<std::int64_t>(col0 + c) * o.ld + n] =
-                __float2bfloat16_rn(__bfloat162float(old[r][c]) + acc[r][c]);
+            lora_store(static_cast<Out*>(o.out), static_cast<std::int64_t>(col0 + c) * o.ld + n,
+                       static_cast<float>(old[r][c]) + acc[r][c]);
         }
     }
 }
