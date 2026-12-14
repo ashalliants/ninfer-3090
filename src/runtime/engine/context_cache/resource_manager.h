@@ -404,6 +404,7 @@ public:
         auto* owner              = find_owner(token);
         owner->active            = true;
         owner->publication_order = publication_order;
+        owner->request_session   = base.context_cache().session_key;
         replace_points(program, *owner, carried);
         prune(program);
         balance_reused(program);
@@ -428,6 +429,7 @@ public:
                      .retained_at = ++clock_,
                      .since       = unproven_turnovers_,
                      .publisher   = token,
+                     .session     = owner ? owner->request_session : std::nullopt,
                      .turn_end    = owner && std::any_of(owner->points.begin(), owner->points.end(),
                                                          [&](const auto& point) {
                                                           return same_input(program, point, handle);
@@ -1253,6 +1255,7 @@ private:
         // owner. Its points stay usable (a retry of the old branch revives it) but go first.
         bool superseded = false;
         std::optional<SessionKey> session;
+        std::optional<SessionKey> request_session; // the adopting request's key (Shared::session)
         std::vector<Point> points;
     };
 
@@ -1375,6 +1378,9 @@ private:
         bool pinned = false;
         std::uint64_t since = 0; // as Point::since
         OwnerToken publisher = 0;
+        // The publishing request's session key, kept with the entry: the owner may be pruned, or
+        // not yet finished (which records Owner::session), when the entry is first used.
+        std::optional<SessionKey> session;
         // Published with its dialogue's input point, at the end of that request's prompt; and
         // whether that dialogue has since continued from it (adopt).
         bool turn_end  = false;
@@ -1387,14 +1393,8 @@ private:
     // Whether a request with `advice` may be the dialogue that published `shared`: not when both
     // name a session and the sessions differ. Without a session key on either side nothing tells
     // dialogues apart, and the first use is taken as that dialogue's next turn.
-    [[nodiscard]] bool same_dialogue(const Shared& shared, const auto& advice) const {
-        if (!advice.session_key) { return true; }
-        for (const auto& owner : owners_) {
-            if (owner.token == shared.publisher && owner.session) {
-                return *owner.session == *advice.session_key;
-            }
-        }
-        return true;
+    [[nodiscard]] static bool same_dialogue(const Shared& shared, const auto& advice) {
+        return !shared.session || !advice.session_key || *shared.session == *advice.session_key;
     }
 
     // Whether `point` is an input point at the same place as `shared`.

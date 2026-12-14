@@ -971,7 +971,8 @@ struct SecondTurn {
 
     explicit SecondTurn(std::optional<std::uint64_t> first_session  = {},
                         std::optional<std::uint64_t> second_session = {},
-                        std::size_t capacity                        = 80)
+                        std::size_t capacity                        = 80,
+                        bool publisher_gone                         = false)
         : f(capacity) {
         system = f.program.add({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {f.program.host_block(16)});
         f.publish(system);
@@ -987,7 +988,11 @@ struct SecondTurn {
         f.cache.publish(f.program, first, shared);
         endpoint = f.program.add(turn, {f.program.host_block(16)}, Role::Continuation);
         f.cache.publish(f.program, first, endpoint);
-        f.cache.finish(f.program, first, one, f.next_order);
+        if (publisher_gone) {
+            f.cache.abandon(f.program, first); // as if pruned before anyone used the entry
+        } else {
+            f.cache.finish(f.program, first, one, f.next_order);
+        }
 
         Key follow = prompt;
         for (std::uint32_t token = 100; token < 111; ++token) { follow.push_back(token); }
@@ -1049,6 +1054,11 @@ void test_another_dialogue_using_a_prompt_entry_is_not_its_continuation() {
             "another session's first use of a prompt entry took the dialogue's retention");
     require(other.releases_before(other.next_input, other.shared),
             "a prompt entry another session used lost its shared-prefix retention");
+    // The publishing owner is gone (or never finished) when the entry is first used: the entry
+    // still remembers whose it is.
+    SecondTurn pruned(7, 8, 80, true);
+    require(!pruned.f.cache.retention(pruned.second).reused,
+            "a pruned publisher's session was forgotten with its owner");
 }
 
 void test_a_second_use_of_a_prompt_entry_shares_it() {
