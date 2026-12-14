@@ -253,6 +253,66 @@ bool answer_ok(const Case& c, const std::string& content) {
     return true;
 }
 
+// --partial-ram-residency only (NINFER_TEST_PARTIAL_RAM): the image buffer's lifecycle across requests.
+// Each image fits the buffer alone (the frontend downscales to it), so only several together can
+// overflow. One image's greedy ids come first; then the same image is repeated until the combined
+// plan exceeds the buffer, which must be refused as MediaBudgetExceeded naming the buffer (a 400, not a
+// 500); then the chart, the two-image compare and a many-image request that fits must still answer as
+// before, which holds only if the refusal and every earlier encode gave the buffer back.
+void partial_arena_check(Engine& engine, std::uint32_t max_context, std::uint32_t tokens) {
+    const auto all  = cases();
+    const auto find = [&](const char* name) -> const Case* {
+        const auto it = std::find_if(all.begin(), all.end(), [&](const Case& c) { return c.name == name; });
+        return it == all.end() ? nullptr : &*it;
+    };
+    const Case* chart   = find("chart");
+    const Case* compare = find("compare");
+    const Case* scene   = find("scene");
+    if (chart == nullptr || compare == nullptr || scene == nullptr) {
+        check(false, "partial arena: the chart, compare and scene fixtures are present");
+        return;
+    }
+    const auto before   = engine.generate(engine.prepare(prompt_of(*chart)), greedy(tokens));
+    const auto compare0 = engine.generate(engine.prepare(prompt_of(*compare)), greedy(tokens));
+    // The scene repeated n times in one request.
+    const auto repeated = [&](std::size_t n) {
+        Case many = *scene;
+        many.images.assign(n, scene->images.front());
+        return many;
+    };
+    std::size_t refused_at = 0;
+    std::string refusal;
+    for (std::size_t n = 2; n <= 64 && refused_at == 0; n *= 2) {
+        const Case many = repeated(n);
+        try {
+            const PromptInput input = prompt_of(many);
+            if (engine.count_tokens(input) + 64 > max_context) { break; }
+            (void)engine.generate(engine.prepare(input), greedy(1));
+        } catch (const RequestError& error) {
+            check(error.kind() == RequestErrorKind::MediaBudgetExceeded,
+                  "partial arena: " + std::to_string(n) + " images are refused as MediaBudgetExceeded");
+            refused_at = n;
+            refusal    = error.what();
+        }
+    }
+    check(refused_at != 0, "partial arena: some number of images together exceeds the image buffer (512 MiB)");
+    check(refusal.find("image buffer") != std::string::npos,
+          "partial arena: the refusal names the image buffer (" + refusal + ")");
+    // The refusal released everything: single and multi-image requests answer as before, then a many-image
+    // request that still fits (one fewer than refused) encodes and answers.
+    const auto after   = engine.generate(engine.prepare(prompt_of(*chart)), greedy(tokens));
+    const auto compare1 = engine.generate(engine.prepare(prompt_of(*compare)), greedy(tokens));
+    check(before.generated_token_ids == after.generated_token_ids && answer_ok(*chart, after.content),
+          "partial arena: the chart answers identically after the refusal");
+    check(compare0.generated_token_ids == compare1.generated_token_ids && answer_ok(*compare, compare1.content),
+          "partial arena: the two-image compare answers identically after the refusal");
+    if (refused_at > 2) {
+        const auto fits = engine.generate(engine.prepare(prompt_of(repeated(refused_at / 2))), greedy(8));
+        check(fits.prompt.has_media && fits.timings.vision_seconds > 0.0,
+              "partial arena: " + std::to_string(refused_at / 2) + " images together, under the buffer, still encode");
+    }
+}
+
 // 1. The frontend's rendering of each case: image tokens, their frame and their M-RoPE positions.
 void check_placement(const std::string& artifact) {
     const artifact::Reader reader(artifact);
@@ -637,6 +697,7 @@ int main(int argc, char** argv) {
                       c.name + ": the answer holds the expected facts");
                 first_ids.push_back(result.generated_token_ids);
             }
+            if (options.flash_next.partial_ram_residency) { partial_arena_check(engine, max_context, tokens); }
         }
         if (mtp_available) {
             wait_for_ram(ram_before);

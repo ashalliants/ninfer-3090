@@ -744,6 +744,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // ledger can spare above the reserve, up to the requested size, and is off below a minimum.
     const auto snapshot = host_memory_snapshot();
     std::optional<models::qwen4_exp::PartialRamDemand> partial_need;
+    std::uint64_t partial_block_pinned = 0; // what plan_pinned_weights put in expert_banks before the slot pool: the tower
     if (partial) {
         // --partial-ram-residency: RAM holds the experts the frames do not, plus spares, the hottest
         // experts (the warm start's ranking) in VRAM. The state is read here once and handed to the
@@ -789,6 +790,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         const auto partial_plan = models::qwen4_exp::plan_partial_ram(need);
         // The slot pool joins what plan_pinned_weights counted: with --vision, the tower (its pinned
         // block holds no text bank in this mode).
+        partial_block_pinned = demand.expert_banks;
         demand.expert_banks += partial_plan.bytes;
         program_options.partial_slots     = partial_plan.slots;
         program_options.partial_vram_keys = partial_plan.vram_keys;
@@ -894,7 +896,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // still succeed above it, so this warns (a failed pin then names the flags to change).
         auto capped         = *partial_need;
         capped.pin_cap      = models::qwen4_exp::wddm_pin_cap(snapshot.total_physical);
-        capped.other_pinned = demand.other_pinned + demand.context_cache + std::max(demand.later_pinned, demand.load_staging);
+        capped.other_pinned = partial_block_pinned + demand.other_pinned + demand.context_cache + std::max(demand.later_pinned, demand.load_staging);
         const auto warning  = models::qwen4_exp::plan_partial_ram(capped).cap_warning;
         if (!warning.empty()) { report("warning: " + warning); }
     }
