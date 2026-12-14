@@ -225,10 +225,24 @@ __global__ void commit_kernel(const bf16* __restrict__ normalized, int span, int
 } // namespace
 
 void ple_embed(const Tensor& rows, QType format, Tensor& out, cudaStream_t stream) {
-    require(format == QType::GGML_IQ4_NL || format == QType::GGML_Q8_0, "embed decodes GGML IQ4_NL or Q8_0 rows only");
+    require(format == QType::GGML_IQ4_NL || format == QType::GGML_Q8_0 || format == QType::BF16,
+            "embed decodes GGML IQ4_NL or Q8_0 rows, or BF16 rows, only");
     require(contiguous(rows, DType::U8) && contiguous(out, DType::BF16) && rows.ne[3] == 1 &&
                 out.ne[2] == 1 && out.ne[3] == 1,
             "embed requires contiguous U8 rows [B, heads, T] and BF16 output");
+    if (format == QType::BF16) {
+        // Row (h, t) holds values [h*E, (h+1)*E) of column t as BF16 words, in out's own order: a copy.
+        const int row_bytes = rows.ne[0], heads = rows.ne[1], columns = rows.ne[2];
+        require(row_bytes > 0 && row_bytes % 2 == 0 && heads > 0 && columns > 0, "embed rows must be whole BF16 words");
+        require(out.ne[0] == heads * (row_bytes / 2) && out.ne[1] == columns, "embed shapes disagree");
+        const std::size_t bytes = static_cast<std::size_t>(row_bytes) * heads * columns;
+        const auto* r = static_cast<const std::byte*>(rows.data);
+        const auto* o = static_cast<const std::byte*>(out.data);
+        require(r + bytes <= o || o + bytes <= r, "embed rows must not overlap the output");
+        const cudaError_t error = cudaMemcpyAsync(out.data, rows.data, bytes, cudaMemcpyDeviceToDevice, stream);
+        if (error != cudaSuccess) { throw std::runtime_error(std::string("ple embed: ") + cudaGetErrorString(error)); }
+        return;
+    }
     const bool q8 = format == QType::GGML_Q8_0;
     const int block_bytes = q8 ? kQ80BlockBytes : kBlockBytes;
     const int row_bytes = rows.ne[0], heads = rows.ne[1], columns = rows.ne[2];

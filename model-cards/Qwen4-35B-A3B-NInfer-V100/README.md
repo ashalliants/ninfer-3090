@@ -122,6 +122,24 @@ Sources (Unsloth's `unsloth/Qwen4-35B-A3B-GGUF`, revision `85a51187d937d87d799be
 | `mmproj-BF16.gguf` | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
 | MTP drafter (2026-12-07 update): `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` @ `400b9113d44de8dfb8541a690aebbeaf8f597d3b` | 38,232,743,776 | `6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04` |
 
+### Optional: the n-gram table in BF16
+
+The n-gram volume holds Unsloth's Q8_0 rows of a table that is BF16 in the checkpoint. A community
+measurement on llama.cpp ([issue #771](https://github.com/ashalliants/ninfer-3090/issues/771)) found the
+Q8_0 rows change 2.48% of top-1 tokens against BF16 (KLD mean 0.0081). To serve the BF16 rows instead,
+write a second volume from a BF16 copy of the table (`BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf` in
+Unsloth's repository, 41.0 GB) and point the server at it; the model file is unchanged:
+
+```bash
+python -m tools.convert.ngram_reencode qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-BF16-00003-of-00003.gguf \
+  qwen4_35b_a3b_bf16.ngram
+ninfer-serve qwen4_35b_a3b_q8_0_vision.ninfer --ngram-volume qwen4_35b_a3b_bf16.ngram ...
+```
+
+The tool checks every row against the Q8_0 volume and refuses another table. The BF16 volume takes 41.0 GB
+of disk instead of 21.8 GB and 120 MiB more host RAM; no speed change was measured
+([weight conversion](https://github.com/ashalliants/ninfer-3090/blob/master/docs/weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact)).
+
 ## Running it
 
 Get [NInfer-3090](https://github.com/ashalliants/ninfer-3090) and build it for the V100 from source on

@@ -143,6 +143,11 @@ private:
     std::thread keepalive_thread_;
 };
 
+// The table the volume at `path` holds: `bound` (the artifact's), or the same rows in another row
+// format the engine decodes (ngram_table_from_header). Reads only the 4 KiB header.
+[[nodiscard]] NgramTableConfig read_ngram_volume_table(const std::filesystem::path& path,
+                                                       const NgramTableConfig& bound, std::uint32_t head_width);
+
 // The volume beside the artifact: `<artifact>.ngram`.
 [[nodiscard]] std::filesystem::path default_ngram_volume(const std::filesystem::path& artifact);
 

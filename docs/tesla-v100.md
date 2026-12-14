@@ -1136,6 +1136,8 @@ n-gram table in RAM beside it: 9.5K in **3.35 s** (2.83k tok/s), 24.7K in **8.52
 **12.07 s** (2.86k tok/s), 79K in 29.7 s, 99K in 38.2 s (2.60k tok/s). The Q8_0 build gains nothing from
 either: chunk 4096 leaves room for fewer expert frames (7,652 against 7,883), so more experts stream,
 and `auto` holds only 36% of the table beside its 32 GiB expert pin. Its launcher keeps chunk 1024.
+With a BF16 n-gram volume ([weight conversion](weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact))
+the same RAM holds under half the share of the table; those prefill times are for the Q8_0 volume.
 
 Without `NINFER_SM70_TENSOR_CORES=1` (a bare `ninfer-serve`, which does not set it) the same prompts
 prefill at 1.29-1.40k tok/s on the Q5_K/Q6_K build, against 2.19-2.40k with it.

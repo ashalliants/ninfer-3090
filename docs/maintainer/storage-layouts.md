@@ -494,7 +494,7 @@ offset size field
 32     4    block_bytes, 4096
 36     8    blocks = ceil(rows / rows_per_block)
 44     16   volume id
-60     32   row format: a NUL-padded ggml_* block format name
+60     32   row format: a NUL-padded ggml_* block format name, or bf16
 ```
 
 All integers are little-endian and the rest of the 4096-byte header block is zero. Block `b` is
@@ -510,3 +510,12 @@ file_bytes    = 4096 * (1 + blocks)
 
 For the 90-byte IQ4_NL rows of the 160-wide table, 45 rows fill 4050 bytes of each block and 46 are
 zero: 7,111,146 blocks, 29,127,258,112 bytes with the header (1.1% more than the unpaged rows).
+
+A volume may hold the artifact's table in another row format than `ngram_table` records. Before
+loading, the server reads the volume's header; when its row count and volume id are the artifact's
+and its row format is one the PLE Op decodes (`ggml_iq4_nl`, `ggml_q8_0` or `bf16`, BF16 rows being
+the table's words, two bytes per value), it serves the volume's geometry instead
+(`ngram_table_from_header`). This is how a BF16 volume written by `tools/convert/ngram_reencode.py`
+serves an artifact converted with Q8_0 rows. For Qwen4-35B-A3B's table (160,003,584 rows of 128
+values), 256-byte BF16 rows pack 16 to a block: 10,000,224 blocks, 40,960,921,600 bytes with the
+header, against 21.8 GB for the Q8_0 rows.

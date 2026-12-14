@@ -22,7 +22,7 @@ offset bytes field
 32     4     block bytes, 4096
 36     8     blocks, ``ceil(rows / rows per block)``
 44     16    volume id
-60     32    row format, an ASCII NUL-padded NInfer format name (``ggml_iq4_nl``)
+60     32    row format, an ASCII NUL-padded NInfer format name (``ggml_iq4_nl``, ``bf16``)
 ====== ===== ==========================================================================
 
 The rest of the 4096-byte header block is zero. Block b follows at ``4096 * (1 + b)`` and holds
@@ -43,7 +43,7 @@ from typing import BinaryIO, Callable, Iterable
 
 import numpy as np
 
-from .formats import GgmlBlockFormat, get_format
+from .formats import DirectFormat, GgmlBlockFormat, get_format
 
 MAGIC = b"NINFERNG"
 VERSION = 2
@@ -90,17 +90,35 @@ class VolumeGeometry:
         }
 
 
-def geometry(format: str, rows: int, row_elems: int) -> VolumeGeometry:
-    """The volume of *rows* rows of *row_elems* values in GGML block format *format*."""
+def _row_elems(format: str, row_bytes: int) -> int:
+    """Values in a *row_bytes*-byte row of *format* (GGML blocks or BF16 words), else an error."""
     spec = get_format(format)
-    if not isinstance(spec, GgmlBlockFormat):
-        raise ValueError(f"an n-gram volume holds GGML block rows, not {format}")
-    if rows <= 0 or row_elems <= 0 or row_elems % spec.block_elems:
+    if isinstance(spec, GgmlBlockFormat) and row_bytes % spec.block_bytes == 0:
+        return row_bytes // spec.block_bytes * spec.block_elems
+    if isinstance(spec, DirectFormat) and spec.name == "bf16" and row_bytes % 2 == 0:
+        return row_bytes // 2
+    raise ValueError(f"row format {format!r} with {row_bytes}-byte rows")
+
+
+def geometry(format: str, rows: int, row_elems: int) -> VolumeGeometry:
+    """The volume of *rows* rows of *row_elems* values in GGML block format *format*, or BF16.
+
+    BF16 rows hold an unquantized table (tools/convert/ngram_reencode.py).
+    """
+    spec = get_format(format)
+    if isinstance(spec, DirectFormat) and spec.name == "bf16":
+        if rows <= 0 or row_elems <= 0:
+            raise ValueError(f"bf16 rows need a positive width, got {rows} rows of {row_elems}")
+        row_bytes = 2 * row_elems
+    elif not isinstance(spec, GgmlBlockFormat):
+        raise ValueError(f"an n-gram volume holds GGML block rows or BF16 rows, not {format}")
+    elif rows <= 0 or row_elems <= 0 or row_elems % spec.block_elems:
         raise ValueError(
             f"{format} rows need a positive multiple of {spec.block_elems} values, "
             f"got {rows} rows of {row_elems}"
         )
-    row_bytes = row_elems // spec.block_elems * spec.block_bytes
+    else:
+        row_bytes = row_elems // spec.block_elems * spec.block_bytes
     if row_bytes > BLOCK_BYTES:
         raise ValueError(f"an n-gram row must fit one {BLOCK_BYTES}-byte block, got {row_bytes}")
     per_block = BLOCK_BYTES // row_bytes
@@ -139,10 +157,7 @@ def read_header(path: str | Path) -> VolumeHeader:
         raise ValueError(f"{path}: n-gram volume version {version}, this reader takes {VERSION}")
     format = name.rstrip(b"\0").decode("ascii", "replace")
     try:
-        spec = get_format(format)
-        if not isinstance(spec, GgmlBlockFormat) or row_bytes % spec.block_bytes:
-            raise ValueError(f"row format {format!r} with {row_bytes}-byte rows")
-        expected = geometry(format, rows, row_bytes // spec.block_bytes * spec.block_elems)
+        expected = geometry(format, rows, _row_elems(format, row_bytes))
     except ValueError as error:
         raise ValueError(f"{path}: invalid n-gram volume header: {error}") from None
     if (

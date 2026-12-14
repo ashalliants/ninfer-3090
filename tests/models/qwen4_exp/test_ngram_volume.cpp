@@ -13,6 +13,13 @@
 // each column laid out here and handed to NgramHash::row_ids directly. And the prefetch
 // --ngram-prefetch does: the anchor column's rows read ahead are cached when verification reads
 // the whole window.
+//
+// ngram_table_from_header and read_ngram_volume_table: a volume holding the artifact's rows in
+// another row format the engine decodes (BF16 rows for an artifact converted with Q8_0 rows) is
+// adopted with the volume's own geometry; the artifact's own header gives back its table; another
+// table (row count or volume id), an unknown or undecodable format, a geometry that disagrees with
+// the format, a version 1 header, a short header, stray bytes in the header and a missing file are
+// refused.
 
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/program/ngram_rows.h"
@@ -155,6 +162,87 @@ std::vector<std::uint32_t> ids_of(const q4::NgramHash& hash, const std::vector<s
     return ids;
 }
 
+q4::NgramTableConfig table_of(ninfer::QType format, std::uint32_t row_bytes, std::uint64_t rows) {
+    q4::NgramTableConfig table;
+    table.format         = format;
+    table.rows           = rows;
+    table.row_bytes      = row_bytes;
+    table.rows_per_block = kBlockBytes / row_bytes;
+    table.block_bytes    = kBlockBytes;
+    table.header_bytes   = 4096;
+    table.blocks         = (rows + table.rows_per_block - 1) / table.rows_per_block;
+    table.file_bytes     = table.header_bytes + table.blocks * kBlockBytes;
+    for (std::size_t i = 0; i < table.volume_id.size(); ++i) { table.volume_id[i] = static_cast<std::uint8_t>(i * 17); }
+    return table;
+}
+
+bool same_table(const q4::NgramTableConfig& a, const q4::NgramTableConfig& b) {
+    return a.format == b.format && a.rows == b.rows && a.row_bytes == b.row_bytes &&
+           a.rows_per_block == b.rows_per_block && a.block_bytes == b.block_bytes &&
+           a.header_bytes == b.header_bytes && a.blocks == b.blocks && a.file_bytes == b.file_bytes &&
+           a.volume_id == b.volume_id;
+}
+
+void check_volume_header() {
+    using ninfer::QType;
+    constexpr std::uint32_t kWidth     = 128;         // Qwen4-35B-A3B's PLE heads
+    constexpr std::uint64_t kTableRows = 160'003'584; // and its table
+    check(q4::ngram_row_bytes(QType::BF16, kWidth) == 256 && q4::ngram_row_bytes(QType::GGML_Q8_0, kWidth) == 136 &&
+              q4::ngram_row_bytes(QType::GGML_IQ4_NL, 160) == 90,
+          "row bytes of BF16, Q8_0 and IQ4_NL rows");
+    check(q4::ngram_row_bytes(QType::GGML_Q8_0, 100) == 0 && q4::ngram_row_bytes(QType::FP32, kWidth) == 0 &&
+              q4::ngram_row_bytes(QType::BF16, 0) == 0,
+          "no row bytes for partial blocks, FP32 rows or a zero width");
+
+    const q4::NgramTableConfig bound = table_of(QType::GGML_Q8_0, 136, kTableRows);
+    const q4::NgramTableConfig bf16  = table_of(QType::BF16, 256, kTableRows);
+    const auto adopted = q4::ngram_table_from_header(header_of(bf16, 2, "bf16"), bound, kWidth);
+    check(same_table(adopted, bf16), "a BF16 volume of the artifact's rows is adopted with its own geometry");
+    check(adopted.rows_per_block == 16 && adopted.blocks == 10'000'224 &&
+              adopted.file_bytes == 4096 + std::uint64_t{10'000'224} * 4096,
+          "the BF16 geometry of Qwen4-35B-A3B's table");
+    check(same_table(q4::ngram_table_from_header(header_of(bound, 2, "ggml_q8_0"), bound, kWidth), bound),
+          "the artifact's own volume gives back its table");
+
+    const auto refused_header = [&](const std::vector<std::byte>& header, const char* what) {
+        bool threw = false;
+        try {
+            (void)q4::ngram_table_from_header(header, bound, kWidth);
+        } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, std::string("refused: ") + what);
+    };
+    q4::NgramTableConfig other = bf16;
+    other.volume_id[3] ^= 1;
+    refused_header(header_of(other, 2, "bf16"), "another volume id");
+    refused_header(header_of(table_of(QType::BF16, 256, kTableRows + 1), 2, "bf16"), "another row count");
+    refused_header(header_of(bf16, 2, "bogus"), "an unknown row format");
+    refused_header(header_of(table_of(QType::FP32, 512, kTableRows), 2, "fp32"), "FP32 rows");
+    refused_header(header_of(bound, 2, "bf16"), "BF16 named over Q8_0 geometry");
+    refused_header(header_of(bf16, 1, "bf16"), "a version 1 header");
+    refused_header(std::vector<std::byte>(64), "a short header");
+    auto padded = header_of(bf16, 2, "bf16");
+    padded[60 + 6] = std::byte{'x'}; // after the name's NUL
+    refused_header(padded, "a format field that is not NUL-padded");
+    auto tail = header_of(bf16, 2, "bf16");
+    tail[4095] = std::byte{1};
+    refused_header(tail, "a non-zero header tail");
+
+    const auto path = std::filesystem::temp_directory_path() / "ninfer_ngram_volume_header_test.ngram";
+    {
+        const auto header = header_of(bf16, 2, "bf16");
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    }
+    check(same_table(q4::read_ngram_volume_table(path, bound, kWidth), bf16), "read_ngram_volume_table reads the header");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    bool threw = false;
+    try {
+        (void)q4::read_ngram_volume_table(path, bound, kWidth);
+    } catch (const std::runtime_error&) { threw = true; }
+    check(threw, "refused: a missing volume");
+}
+
 void check_window_rows() {
     const q4::NgramHash hash = make_hash();
     const std::vector<std::int32_t> history{10, 20, 30, 40, 50, 7, 60, 70};
@@ -210,6 +298,7 @@ void check_window_rows() {
 
 int main() {
     check_window_rows();
+    check_volume_header();
     const auto path = std::filesystem::temp_directory_path() / "ninfer_ngram_volume_test.ngram";
     try {
         const q4::NgramTableConfig table = make_volume(path);

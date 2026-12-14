@@ -65,6 +65,10 @@ public:
     [[nodiscard]] QType token_embedding_format() const;
     // The output head's stored format (GGML IQ4_XS, Q6_K or Q5_K): --mtp-draft-vocab sizes its rows.
     [[nodiscard]] QType output_head_format() const;
+    // Takes the n-gram table the volume at `volume` holds (read_ngram_volume_table): the artifact's,
+    // or its rows in another row format (a BF16 volume for an artifact converted with Q8_0 rows).
+    // No-op for a model without a PLE layer.
+    void adopt_ngram_volume(const std::filesystem::path& volume);
 
     struct Impl;
 

@@ -7,8 +7,10 @@
 #include "artifact/formats.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -55,6 +57,20 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
         read_le<std::uint32_t>(p + 32) != table.block_bytes || read_le<std::uint64_t>(p + 36) != table.blocks ||
         std::memcmp(p + 44, table.volume_id.data(), 16) != 0 || format != artifact::format_name(table.format)) {
         throw std::runtime_error(path.string() + ": n-gram volume does not belong to this artifact");
+    }
+}
+
+NgramTableConfig read_ngram_volume_table(const std::filesystem::path& path, const NgramTableConfig& bound,
+                                         std::uint32_t head_width) {
+    std::array<std::byte, 4096> header{};
+    std::ifstream in(path, std::ios::binary);
+    if (!in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()))) {
+        throw std::runtime_error(path.string() + ": cannot read the n-gram volume header");
+    }
+    try {
+        return ngram_table_from_header(header, bound, head_width);
+    } catch (const std::invalid_argument& error) {
+        throw std::runtime_error(path.string() + ": " + error.what());
     }
 }
 

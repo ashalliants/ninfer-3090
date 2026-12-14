@@ -33,7 +33,7 @@ namespace ninfer::ops {
  */
 
 /**
- * Op: ple_embed (decode GGML IQ4_NL n-gram rows to BF16)
+ * Op: ple_embed (decode GGML IQ4_NL or Q8_0 n-gram rows to BF16, or copy BF16 rows)
  *
  * Math / indexing:
  *   Each row is B / 18 IQ4_NL blocks of 32 values (tensor-formats.md, GGML formats): block b is an
@@ -45,10 +45,12 @@ namespace ninfer::ops {
  *   rows U8 [B, heads, T] with B a positive multiple of 18; out BF16 [heads*E, T]; T >= 1.
  *
  * Supported domain:
- *   format == QType::GGML_IQ4_NL.
+ *   format == QType::GGML_IQ4_NL; QType::GGML_Q8_0 (B / 34 blocks: FP16 d_b, 32 int8 q); QType::BF16
+ *   (B / 2 BF16 words, E = B / 2: an unquantized table's rows, out is a copy of rows).
  *
  * Numeric:
- *   The FP32 product d_b * kvalue is exact; out is its round-to-nearest-even BF16. Exact output.
+ *   The FP32 product d_b * kvalue (or d_b * q) is exact; out is its round-to-nearest-even BF16.
+ *   BF16 rows are copied bit for bit. Exact output.
  *
  * Effects: writes out; rows is read only and must not overlap it.
  * Workspace: none. Execution: stream-ordered; graph capturable.

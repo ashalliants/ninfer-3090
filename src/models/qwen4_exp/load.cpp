@@ -15,6 +15,7 @@
 #include "artifact/views.h"
 #include "models/qwen3_5/vision_config.h"
 #include "models/qwen4_exp/memory_plan.h"
+#include "models/qwen4_exp/program/ngram_volume.h"
 
 #include <cuda_runtime.h>
 
@@ -494,6 +495,11 @@ std::uint64_t LoadPlan::pinned_bytes() const { return impl_->materialization.pin
 const std::vector<std::uint64_t>& LoadPlan::expert_record_strides() const { return impl_->strides; }
 QType LoadPlan::token_embedding_format() const { return impl_->token_embedding; }
 QType LoadPlan::output_head_format() const { return impl_->output_head; }
+void LoadPlan::adopt_ngram_volume(const std::filesystem::path& volume) {
+    auto& ple = impl_->config.ple;
+    if (!ple || volume.empty()) { return; }
+    ple->table = read_ngram_volume_table(volume, ple->table, ple->head_width());
+}
 
 Model::Model(TextConfig config, TextWeights weights, std::optional<MtpWeights> mtp, std::vector<BoundWeight> bound,
              std::vector<ExpertBank> banks, std::optional<ExpertBank> mtp_bank, std::optional<VisionWeights> vision,

@@ -318,6 +318,14 @@ What the conversion and the engine handle for this checkpoint:
   output head and the engram rows stay Q8_0. llama.cpp's merged tensors are split back. The NextN
   block becomes the MTP drafter, whose experts stay Q8_0 and whose matrices are read as BF16. The
   engram table's padding (512 rows) is inferred from the table.
+- **A BF16 n-gram volume** (issue #771). The engram rows are Q8_0 here, from a BF16 checkpoint table.
+  `tools.convert.ngram_reencode` writes a BF16 volume of the same rows under the same volume id (checking
+  every row against the Q8_0 volume), and the engine adopts a volume's own row format when its row count and
+  id match the artifact's `ngram_table` (`ngram_table_from_header`, `LoadPlan::adopt_ngram_volume`);
+  `ple_embed` copies BF16 rows. 256-byte rows, 16 per block: a 41.0 GB volume and a 256 MiB host row cache
+  (136 MiB for Q8_0). The reporter measured no decode or prefill change on a V100; not measured on the
+  RTX 3090, whose artifacts have IQ4_NL volumes the tool does not re-encode
+  ([weight conversion](../weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact)).
 - **UD-Q8_K_XL was not picked.** Its dense projections are BF16, which run on the generic BF16 route
   and read about twice the bytes per token. Q8_0's dense projections hit the tuned Q8_0 shapes.
 - **Tokenizer and template.** Qwen4 marks `<think>` and `<tool_call>` as special tokens; they are

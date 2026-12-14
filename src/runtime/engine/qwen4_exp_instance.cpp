@@ -9,6 +9,7 @@
 
 #include "runtime/engine/qwen4_exp_instance.h"
 
+#include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
@@ -420,6 +421,22 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // frames and RAM slots.
     const bool partial = next.partial_ram_residency;
     auto plan      = models::qwen4_exp::plan_load(reader, mtp, vision, next.hot_embedding_rows != 0, partial);
+    // The n-gram volume's header decides the table's row format: the artifact's, or the same rows
+    // re-encoded (a BF16 volume for an artifact converted with Q8_0 rows). A missing volume is left
+    // to the Program, which reports it.
+    if (plan.config().ple) {
+        const auto volume   = !next.ngram_volume_path.empty()
+                                  ? std::filesystem::path(next.ngram_volume_path)
+                                  : models::qwen4_exp::default_ngram_volume(options.artifact_path);
+        const QType bound   = plan.config().ple->table.format;
+        if (std::filesystem::exists(volume)) { plan.adopt_ngram_volume(volume); }
+        const QType adopted = plan.config().ple->table.format;
+        if (adopted != bound) {
+            report("n-gram table: the volume holds the artifact's rows as " +
+                   std::string(artifact::format_name(adopted)) + " (the artifact's are " +
+                   std::string(artifact::format_name(bound)) + ")");
+        }
+    }
     binding.complete();
     const auto& config = plan.config();
     report_tag         = models::qwen4_exp::log_tag(config);
