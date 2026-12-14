@@ -169,6 +169,13 @@ ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_mtp_test
   ninfer_qwen4_exp_engine_real_test --resident --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_resident_resume_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# GPU, real artifact with the MTP drafter (skips otherwise): lazy_kv_growth, the engine test's --lazy-kv
+# mode (issue #765). An uncapped request on a lone lane grows its KV part-way through decode (MTP
+# verifications included) and matches the same request capped, token for token.
+ninfer_add_test_variant(ninfer_qwen4_exp_lazy_kv_real_test
+  ninfer_qwen4_exp_engine_real_test --lazy-kv --mtp 2)
+set_tests_properties(ninfer_qwen4_exp_lazy_kv_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # GPU, real artifact (skips otherwise): endpoint_room_check, the engine test's --endpoint-room mode. A
 # 40-turn chat through the frontend on a 512 MiB (the minimum) Host tier never skips its endpoint, and the tier fills.
 ninfer_add_test_variant(ninfer_qwen4_exp_endpoint_room_real_test
