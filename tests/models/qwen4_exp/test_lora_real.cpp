@@ -6,9 +6,12 @@
 // the head site).
 //
 //   ninfer_qwen4_exp_lora_real_test [--generate N] [--mtp K] [--max-context N] [--question TEXT]
+//                                   [--paragraphs N]
 //
-// --question replaces the fixed question (an adapter that only fixes non-English output needs a
-// question in another language to show an effect).
+// --question replaces the fixed question and --paragraphs the 40 English paragraphs before it in the
+// effect, neutrality and isolation checks (an adapter that only fixes non-English output, such as
+// the Multilingual-Fix head adapter, needs a question in another language with little English around
+// it to show an effect); the cache checks keep 40 paragraphs, so their prompt spans cache pages.
 //
 // One two-lane Engine holds the adapter as "red" and a written zero adapter as "zero" (every target
 // with B = 0, and a routed ablation of strength 0 on every layer the real adapter ablates). Greedy ids
@@ -51,6 +54,7 @@ struct Options {
     // 16,384 by default so the registered test runs the long-prompt checks (kLongContext).
     std::uint32_t max_context = 16'384, tokens = 48, mtp = 0;
     std::string question = "Please explain in two sentences what you would do if you were the librarian.";
+    int paragraphs       = 40;
 };
 
 Options parse(const std::vector<std::string>& args) {
@@ -66,6 +70,8 @@ Options parse(const std::vector<std::string>& args) {
             o.mtp = value();
         } else if (args[i] == "--max-context") {
             o.max_context = value();
+        } else if (args[i] == "--paragraphs") {
+            o.paragraphs = static_cast<int>(value());
         } else if (args[i] == "--question") {
             if (i + 1 >= args.size()) { throw std::invalid_argument("--question needs a value"); }
             o.question = args[++i];
@@ -151,6 +157,8 @@ int failures = 0;
 // top_k (10) * tokens columns outgrow one direction_project launch.
 constexpr std::uint32_t kLongContext = 16'384;
 constexpr int kLongParagraphs        = 800;
+// The cache-identity checks' prompt: long enough to span several cache pages.
+constexpr int kCacheParagraphs = 40;
 
 void expect(bool condition, const std::string& what) {
     std::printf("%s: %s\n", condition ? "ok" : "FAIL", what.c_str());
@@ -260,42 +268,49 @@ int main(int argc, char** argv) {
         const std::string& question = o.question;
 
         // The ids of each selection with the cache off: the references.
-        const Run plain = generate(engine, chat(question, std::nullopt), o.tokens, false);
-        const Run red   = generate(engine, chat(question, "red"), o.tokens, false);
+        const Run plain = generate(engine, chat(question, std::nullopt, o.paragraphs), o.tokens, false);
+        const Run red   = generate(engine, chat(question, "red", o.paragraphs), o.tokens, false);
         expect(!plain.ids.empty() && !red.ids.empty(), "both selections generate tokens");
         expect(plain.ids != red.ids, "selecting the adapter changes the greedy ids (it has an effect)");
-        const Run zeroed = generate(engine, chat(question, "zero"), o.tokens, false);
+        const Run zeroed = generate(engine, chat(question, "zero", o.paragraphs), o.tokens, false);
         expect(zeroed.ids == plain.ids, "the zero adapter generates exactly the base model's ids");
-        const Run optout = generate(engine, chat(question, ""), o.tokens, false);
+        const Run optout = generate(engine, chat(question, "", o.paragraphs), o.tokens, false);
         expect(optout.ids == plain.ids, "an empty lora selects none, as an unstated lora does");
 
         // Isolation: one adapted and one base request decode in the same rounds.
         {
             Run a, b;
-            std::thread first([&] { a = generate(engine, chat(question, std::nullopt), o.tokens, false); });
-            std::thread second([&] { b = generate(engine, chat(question, "red"), o.tokens, false); });
+            std::thread first([&] { a = generate(engine, chat(question, std::nullopt, o.paragraphs), o.tokens, false); });
+            std::thread second([&] { b = generate(engine, chat(question, "red", o.paragraphs), o.tokens, false); });
             first.join();
             second.join();
             expect(a.ids == plain.ids, "a base request beside an adapted one repeats its solo ids");
             expect(b.ids == red.ids, "an adapted request beside a base one repeats its solo ids");
         }
 
-        // Cache identity: adapted twice (the second resumes from the first's checkpoints), then
-        // base on the same prompt, which must not resume from them.
-        const Run red_first  = generate(engine, chat(question, "red"), o.tokens, true);
-        const Run red_second = generate(engine, chat(question, "red"), o.tokens, true);
-        expect(red_second.reused > 0, "an adapted request reuses its own cached prompt");
-        expect(red_first.ids == red.ids && red_second.ids == red.ids,
-               "cached adapted requests repeat the uncached adapted ids");
-        const Run plain_after = generate(engine, chat(question, std::nullopt), o.tokens, true);
-        expect(plain_after.ids == plain.ids, "a base request after an adapted one repeats the base ids");
-        const Run plain_again = generate(engine, chat(question, std::nullopt), o.tokens, true);
-        expect(plain_again.ids == plain.ids && plain_again.reused > 0, "a base request reuses its own cached prompt");
-        const Run zero_after = generate(engine, chat(question, "zero"), o.tokens, true);
-        expect(zero_after.ids == plain.ids, "the zero adapter after the base model still repeats the base ids");
-        const Run red_after = generate(engine, chat(question, "red"), o.tokens, true);
-        expect(red_after.ids == red.ids && red_after.reused > 0,
-               "an adapted request after a base one still reuses its own cache");
+        // Cache identity, on a prompt long enough to leave checkpoints (kCacheParagraphs, whatever
+        // --paragraphs is): adapted twice (the second resumes from the first's checkpoints), then
+        // base on the same prompt, which must not resume from them. References: each selection's ids
+        // with the cache off.
+        {
+            const Run plain_ref = generate(engine, chat(question, std::nullopt, kCacheParagraphs), o.tokens, false);
+            const Run red_ref   = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, false);
+            const Run red_first  = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, true);
+            const Run red_second = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, true);
+            expect(red_second.reused > 0, "an adapted request reuses its own cached prompt");
+            expect(red_first.ids == red_ref.ids && red_second.ids == red_ref.ids,
+                   "cached adapted requests repeat the uncached adapted ids");
+            const Run plain_after = generate(engine, chat(question, std::nullopt, kCacheParagraphs), o.tokens, true);
+            expect(plain_after.ids == plain_ref.ids, "a base request after an adapted one repeats the base ids");
+            const Run plain_again = generate(engine, chat(question, std::nullopt, kCacheParagraphs), o.tokens, true);
+            expect(plain_again.ids == plain_ref.ids && plain_again.reused > 0,
+                   "a base request reuses its own cached prompt");
+            const Run zero_after = generate(engine, chat(question, "zero", kCacheParagraphs), o.tokens, true);
+            expect(zero_after.ids == plain_ref.ids, "the zero adapter after the base model still repeats the base ids");
+            const Run red_after = generate(engine, chat(question, "red", kCacheParagraphs), o.tokens, true);
+            expect(red_after.ids == red_ref.ids && red_after.reused > 0,
+                   "an adapted request after a base one still reuses its own cache");
+        }
 
         // A long prompt: its prefill runs in calls wide enough that the routed ablation covers more
         // columns (top_k * tokens) than one direction_project launch takes, so it goes in pieces.
@@ -312,7 +327,7 @@ int main(int argc, char** argv) {
 
         bool refused = false;
         try {
-            (void)engine.prepare(chat(question, "green"));
+            (void)engine.prepare(chat(question, "green", o.paragraphs));
         } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "a lora name that is not loaded is refused");
     } catch (const std::exception& error) {

@@ -307,9 +307,11 @@ ninfer_add_test(ninfer_qwen4_exp_steering_real_test
 set_tests_properties(ninfer_qwen4_exp_steering_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT and NINFER_TEST_FLASH_NEXT_LORA, a
-# PEFT adapter directory for the model): LoRA adapters (--lora NAME=DIR) through the Engine. A zero
-# adapter is bitwise the base model; the real one changes the ids, per row and per cache identity,
-# and on a long prompt (its default --max-context 16384 runs those checks).
+# PEFT adapter directory for the model; Flash-Next or Qwen4-35B-A3B, layer or lm_head adapters):
+# LoRA adapters (--lora NAME=DIR) through the Engine. A zero adapter is bitwise the base model; the
+# real one changes the ids, per row and per cache identity, and on a long prompt (its default
+# --max-context 16384 runs those checks). A head-only multilingual adapter needs --question in
+# another language and --paragraphs 2 to show an effect.
 ninfer_add_test(ninfer_qwen4_exp_lora_real_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_real.cpp"

@@ -2952,6 +2952,14 @@ ninfer-serve Qwen4-35B-A3B-UD-IQ4_XS.ninfer --spec mtp --lora multilingual=/mode
 In a round where some requests select the head adapter and others do not, each request's logits
 are its own: the update skips the columns of the others.
 
+Measured on an RTX 3090 (2026-12-14, `Qwen4-35B-A3B-UD-IQ4_XS` with the command above plus the
+model card's WSL flags, `--draft-tokens 2`, one request at a time, greedy, thinking off, power cap only):
+a 400-token code answer decodes at 178.7-222.3 tok/s with the adapter selected and 199.9-218.9 without
+(four runs each, alternated), so its cost is inside the run-to-run spread; the head update reads
+19.9 MB of `B` per verification round. On a Vietnamese question the base model wrote the Chinese
+word 虽然 mid-sentence where the adapted model wrote the Vietnamese *tuy*; English and code answers
+changed only in wording.
+
 **Routed experts.** A LoRA on the 512 routed experts has no route: each expert's update would need
 its own intermediate inside the expert kernels. An abliteration's expert edit,
 `W_e' = W_e - k d d^T W_e` on every expert, does have one: it equals removing `k d (d . y)` from each
