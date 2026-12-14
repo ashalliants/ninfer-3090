@@ -35,7 +35,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -933,11 +932,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     std::unique_ptr<models::qwen4_exp::Model> model;
     try {
         model = models::qwen4_exp::materialize_model(std::move(plan), device, &options.startup_observer);
-    } catch (const std::runtime_error& error) {
+    } catch (const artifact::PinnedWeightBlockError& error) {
         // A pin the RAM ledger allowed can still be refused: Windows limits what one process may
         // page-lock below what is free (a 32 GB machine refused 16.3 GiB with 22.3 GiB free, #764),
         // and no figure the ledger can read predicts it. Name the mode that pins far less.
-        if (partial || std::string_view(error.what()).find("failed to pin") == std::string_view::npos) { throw; }
+        if (partial) { throw; }
         throw std::runtime_error(
             label + " could not pin its " + std::to_string(mib(plan_pinned)) +
             " MiB of experts and weights in RAM: " + error.what() +
