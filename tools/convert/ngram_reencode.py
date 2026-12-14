@@ -4,10 +4,11 @@ A converted Qwen4-35B-A3B artifact records its n-gram table as GGML Q8_0 rows (i
 volume beside it holds them. Q8_0 moves the table's values by up to half a block step, which shows in
 the logits: on llama.cpp b13171 with ISTA-DASLab's IQ3_XXS GSQ-RCO weights of Qwen4-35B-A3B, swapping
 only the n-gram table from BF16 to Q8_0 flips 2.5% of the top-1 tokens over 16 x 4096 tokens of text
-(KLD mean 0.008, 99.9th percentile 0.56).
+(KLD mean 0.008, 99.9th percentile 0.56; measured by the reporter of issue #771).
 
 This writes the BF16 rows of a GGUF's ``per_layer_token_embd.weight`` (``ngram/Qwen4-35B-A3B-ngram-BF16.gguf``
-in ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF, for one) as a volume bound to the same artifact: the header of
+in ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF, or ``BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf`` in
+unsloth/Qwen4-35B-A3B-GGUF, byte-identical in a 6,656-row sample) as a volume bound to the same artifact: the header of
 the artifact's existing volume gives the row count and the volume id, which the new volume repeats;
 its row format is ``bf16``. The engine reads a volume's header before loading and decodes the rows in
 the volume's own format (``ngram_table_from_header``), so the artifact is not rewritten.
@@ -57,11 +58,8 @@ def bf16_table(path: Path) -> np.ndarray:
     t = gguf.tensors[PLE_TABLE]
     if t.type.format != "bf16":
         raise ValueError(f"{path}: {PLE_TABLE} is {t.type.format}, not bf16")
-    size = path.stat().st_size
-    start = t.offset if t.offset >= gguf.data_start else gguf.data_start + t.offset
-    if start + t.rows * t.row_bytes > size:
-        raise ValueError(f"{path}: the table runs past the end of the file")
-    return np.memmap(path, np.uint8, "r", offset=start, shape=(t.rows, t.row_bytes))
+    # GgufTensor.offset is absolute, and GgufFile has checked the region lies inside the file.
+    return np.memmap(path, np.uint8, "r", offset=t.offset, shape=(t.rows, t.row_bytes))
 
 
 def reencode(model_volume: Path, gguf: Path, output: Path, *, progress=print) -> None:

@@ -146,3 +146,28 @@ def test_an_existing_output_is_not_replaced(tmp_path):
     with pytest.raises(FileExistsError):
         nr.reencode(old, _gguf(tmp_path / "table.gguf", words), out, progress=_quiet)
     assert out.read_bytes() == b"keep"
+
+
+def _reference(volume: Path, table: nv.VolumeGeometry, volume_id: bytes = VOLUME_ID):
+    """tools.flash_next.reference's Weights over *volume*, its artifact recording *table*."""
+    from tools.flash_next.reference import Weights
+
+    weights = Weights.__new__(Weights)
+    weights.config = {"ngram_table": {**table.config(volume_id), "volume_id": volume_id.hex()}}
+    weights.volume = volume
+    return weights
+
+
+def test_the_python_reference_reads_the_volume_in_its_own_format(tmp_path):
+    words = _table(1)
+    old = _q8_volume(tmp_path / "model.ngram", words)
+    out = tmp_path / "model-bf16.ngram"
+    nr.reencode(old, _gguf(tmp_path / "table.gguf", words), out, progress=_quiet)
+    bound = nv.geometry("ggml_q8_0", ROWS, WIDTH)  # what the artifact records
+    rows = [0, 33, 61, ROWS - 1]
+    exact = (words[rows].astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    assert np.array_equal(_reference(out, bound).ngram_rows(rows, WIDTH).numpy(), exact)
+    q8 = _reference(old, bound).ngram_rows(rows, WIDTH).numpy()
+    assert not np.array_equal(q8, exact) and np.abs(q8 - exact).max() < 0.01
+    with pytest.raises(ValueError, match="does not hold this artifact's table"):
+        _reference(out, bound, bytes(16)).ngram_rows(rows, WIDTH)

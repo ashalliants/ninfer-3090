@@ -40,6 +40,7 @@ import time
 import numpy as np
 import torch
 
+from tools.artifact import ngram_volume
 from tools.artifact.codecs.ggml_blocks import decode_blocks, unpack_expert_records
 from tools.artifact.formats import GgmlBlockFormat, get_format
 from tools.artifact.layouts import ggml_blocks_geometry, ggml_expert_record_geometry
@@ -132,14 +133,25 @@ class Weights:
                 decode(down, spec.down, g.hidden, g.intermediate))
 
     def ngram_rows(self, rows: list[int], row_values: int) -> torch.Tensor:
-        """The volume's rows (IQ4_NL), decoded exactly: [len(rows), row_values]."""
+        """The volume's rows, decoded exactly: [len(rows), row_values].
+
+        The volume's own header gives the row format, as in the engine: a volume of the artifact's
+        table may hold its rows in another format (a BF16 volume, tools/convert/ngram_reencode.py).
+        """
+        header = ngram_volume.read_header(self.volume)
         table = self.config["ngram_table"]
+        if header.geometry.rows != table["rows"] or header.volume_id != bytes.fromhex(table["volume_id"]):
+            raise ValueError(f"{self.volume}: the n-gram volume does not hold this artifact's table")
+        g = header.geometry
         out = []
-        with self.volume.open("rb") as stream:
-            for r in rows:
-                block, slot = divmod(r, table["rows_per_block"])
-                stream.seek(table["header_bytes"] + block * table["block_bytes"] + slot * table["row_bytes"])
-                out.append(decode_blocks(table["format"], stream.read(table["row_bytes"])))
+        by_row = ngram_volume.read_rows(self.volume, g, rows)
+        for r in rows:
+            data = by_row[r]
+            if g.format == "bf16":
+                words = np.frombuffer(data, np.uint16).astype(np.uint32) << 16
+                out.append(words.view(np.float32))
+            else:
+                out.append(decode_blocks(g.format, data))
         return torch.from_numpy(np.stack(out).astype(np.float64)).reshape(len(rows), row_values)
 
 

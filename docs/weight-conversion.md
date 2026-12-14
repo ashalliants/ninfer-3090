@@ -438,17 +438,28 @@ python -m tools.convert --recipe qwen4_exp_gguf --name Qwen4-35B-A3B --device cp
   --out out/qwen4_35b_a3b_q8_0.ninfer --ngram-out out/qwen4_35b_a3b_q8_0.ngram
 ```
 
-The n-gram volume holds the GGUF's Q8_0 rows. The PLE table is BF16 in the checkpoint, and its Q8_0
-rounding shows in the logits: on llama.cpp b13171 with ISTA-DASLab's IQ3_XXS GSQ-RCO weights, swapping
-only the n-gram table from BF16 to Q8_0 changed 2.5% of the top-1 tokens over 16 x 4096 tokens of text
-(KLD mean 0.008; not measured on NInfer, whose server returns no log-probabilities for this model). To
-serve the BF16 table instead, `tools.convert.ngram_reencode` writes a second volume from a GGUF whose
-`per_layer_token_embd.weight` is BF16 (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf` in
-[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), 41.0 GB). It
-checks every row against the Q8_0 volume (each Q8_0 value within 0.6 |d| of the BF16 one) and gives
-the new volume the old one's id; the artifact is not rewritten, and the server reads the rows in the
-volume's format ([storage layouts Section 11](maintainer/storage-layouts.md#11-the-n-gram-volume-outside-the-artifact)).
-The BF16 volume is 41.0 GB against 21.8 GB:
+The same command takes Unsloth's other quants in that repository, by swapping the folder and file name:
+`UD-IQ2_S`, `UD-IQ2_M`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`,
+`UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and
+served end to end so far; for the others only the converter's header checks and the kernels' tests have run.
+
+### A BF16 n-gram volume for the Q8_0 artifact
+
+The Q8_0 artifact's n-gram volume holds the GGUF's Q8_0 rows, but the PLE table is BF16 in the
+checkpoint. The reporter of [issue #771](https://github.com/ashalliants/ninfer-3090/issues/771) measured
+the rounding on llama.cpp b13171 (Tesla V100, ISTA-DASLab's IQ3_XXS GSQ-RCO weights): swapping only the
+n-gram table from BF16 to Q8_0 changed 2.48% of the top-1 tokens over 16 x 4096 tokens of text (KLD mean
+0.0081). NInfer's server returns no log-probabilities for this model, so the KLD has not been measured on
+NInfer.
+
+To serve the BF16 table, `tools.convert.ngram_reencode` writes a second volume from a GGUF whose
+`per_layer_token_embd.weight` is BF16: `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` in
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), or
+`BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf` in `unsloth/Qwen4-35B-A3B-GGUF` (both 41.0 GB; their rows were
+byte-identical in a 6,656-row sample). It checks every row against the Q8_0 volume (each Q8_0 value within
+0.6 |d| of the BF16 one, so a GGUF of another table is refused) and gives the new volume the old one's id.
+The artifact is not rewritten: the server reads the volume's header and serves the rows in the volume's own
+format ([storage layouts Section 11](maintainer/storage-layouts.md#11-the-n-gram-volume-outside-the-artifact)).
 
 ```bash
 python -m tools.convert.ngram_reencode out/qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-ngram-BF16.gguf \
@@ -456,10 +467,12 @@ python -m tools.convert.ngram_reencode out/qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3
 ninfer-serve out/qwen4_35b_a3b_q8_0_vision.ninfer --ngram-volume out/qwen4_35b_a3b_bf16.ngram ...
 ```
 
-The same command takes Unsloth's other quants in that repository, by swapping the folder and file name:
-`UD-IQ2_S`, `UD-IQ2_M`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`,
-`UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and
-served end to end so far; for the others only the converter's header checks and the kernels' tests have run.
+What it costs: 41.0 GB of disk against 21.8 GB, 256 MiB of host RAM for the row cache against 136 MiB, and
+`--ngram-ram-mib` holds about half as many rows per MiB. Each row read from disk is still one 4 KiB read,
+and the reporter measured no decode or prefill change on a Tesla V100 with the volume on NVMe (issue #771).
+A setup that holds most of the Q8_0 table in RAM (`--ngram-ram-mib auto` on the V100's Q5_K/Q6_K build holds
+84%) holds under half of the BF16 one, so more rows come from disk; that case has not been measured. Only Q8_0 volumes can be re-encoded: the RTX 3090 artifacts (`UD-IQ4_XS`, `UD-Q4_K_XL`) have IQ4_NL
+volumes, which the row check does not decode.
 `UD-IQ1_S` to `UD-IQ2_XS`, the three `UD-Q5_K_*` quants and `UD-Q8_K_XL` are refused at conversion, with the
 tensor named ([which and why](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-other-mixes-ud-iq2_s-to-ud-q6_k_xl)).
 
