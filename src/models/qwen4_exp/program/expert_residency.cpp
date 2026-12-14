@@ -115,7 +115,7 @@ ExpertResidency::ExpertResidency(const TextConfig& config, std::vector<const std
             // Windows may refuse to page-lock this much in one process (WDDM): more VRAM frames make
             // the pool smaller.
             throw std::runtime_error(
-                "Qwen3.8-Flash-Next could not pin " + std::to_string(homes_->pool_bytes() >> 20) +
+                model_label(c_) + " could not pin " + std::to_string(homes_->pool_bytes() >> 20) +
                 " MiB of RAM for --partial-ram-residency's expert slots (" + error.what() +
                 "): give the expert cache more VRAM with a lower --vram-headroom-mib, free RAM, or start without "
                 "--partial-ram-residency");
@@ -731,7 +731,7 @@ std::uint32_t ExpertResidency::place_partial(std::span<const std::uint32_t> vram
     commands_.clear();
     const std::uint32_t loaded = controller_->seed(vram_keys, counts, commands_);
     if (loaded != vram_keys.size()) {
-        throw std::runtime_error("Qwen3.8-Flash-Next: --partial-ram-residency planned " + std::to_string(vram_keys.size()) +
+        throw std::runtime_error(model_label(c_) + ": --partial-ram-residency planned " + std::to_string(vram_keys.size()) +
                                  " experts in VRAM but the expert cache holds " + std::to_string(loaded) +
                                  "; free VRAM or lower --vram-headroom-mib");
     }

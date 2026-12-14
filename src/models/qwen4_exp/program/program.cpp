@@ -1166,7 +1166,7 @@ public:
         if (plan_.vmm) {
             kv_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv.bytes, kKvChunkBytes);
             kv_base_ = static_cast<std::byte*>(kv_vmm_->base());
-            if (!map_kv(plan_.base_pages)) { throw std::runtime_error("Qwen3.8-Flash-Next: the KV pool's base does not fit"); }
+            if (!map_kv(plan_.base_pages)) { throw std::runtime_error(model_label(c_) + ": the KV pool's base does not fit"); }
             allocated += kv_vmm_->mapped_bytes();
         } else {
             kv_backing_ = DeviceBuffer(plan_.kv.bytes);
@@ -1380,7 +1380,7 @@ public:
             }
             sizing_.frames = grown.frames;
             if (kv_growth > static_cast<std::uint64_t>(sizing_.frames) * plan_.frame_stride) {
-                throw std::runtime_error("Qwen3.8-Flash-Next: the KV of --max-context " + std::to_string(options_.max_context) +
+                throw std::runtime_error(model_label(c_) + ": the KV of --max-context " + std::to_string(options_.max_context) +
                                          " does not fit beside the expert cache: lower --max-context or free VRAM");
             }
             frames_now_ = residency_->frames();
@@ -6994,7 +6994,7 @@ private:
         if (!options_.partial_ram_residency) { return std::nullopt; }
         const auto banks = parameters_.model.expert_banks();
         if (options_.partial_slots.size() != banks.size()) {
-            throw std::invalid_argument("Qwen3.8-Flash-Next: --partial-ram-residency needs one RAM slot count per layer");
+            throw std::invalid_argument(model_label(c_) + ": --partial-ram-residency needs one RAM slot count per layer");
         }
         for (const auto& bank : banks) {
             if (bank.host_records != nullptr) {
@@ -7004,7 +7004,7 @@ private:
         partial_reader_ = std::make_unique<artifact::Reader>(options_.artifact_path);
         if (artifact::artifact_id_hex(partial_reader_->artifact_id()) !=
             artifact::artifact_id_hex(parameters_.model.info().artifact_id)) {
-            throw std::invalid_argument("Qwen3.8-Flash-Next: --partial-ram-residency reads its experts from another "
+            throw std::invalid_argument(model_label(c_) + ": --partial-ram-residency reads its experts from another "
                                         "artifact than the one loaded");
         }
         ExpertResidency::PartialSetup setup;
@@ -7193,7 +7193,7 @@ private:
                 if (!map_kv(target)) {
                     // The memory is not there after all (another program took it): refuse this request
                     // rather than overcommit the device.
-                    throw std::runtime_error("Qwen3.8-Flash-Next: no VRAM left for this request's KV");
+                    throw std::runtime_error(model_label(c_) + ": no VRAM left for this request's KV");
                 }
             } catch (...) {
                 (void)device_.synchronize_status();
