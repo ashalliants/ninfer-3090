@@ -965,16 +965,19 @@ void test_rewind_evaluation_preserves_sources_until_binding() {
 // next turn's client renders the reply to different tokens, so it resumes from the public entry,
 // as a new owner, and publishes its own input point and endpoint.
 struct SecondTurn {
-    Fixture f{80};
+    Fixture f;
     Handle system, input, shared, endpoint, next_input, next_endpoint;
     Fixture::Token first = 0, second = 0;
 
-    SecondTurn() {
+    explicit SecondTurn(std::optional<std::uint64_t> first_session  = {},
+                        std::optional<std::uint64_t> second_session = {},
+                        std::size_t capacity                        = 80)
+        : f(capacity) {
         system = f.program.add({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {f.program.host_block(16)});
         f.publish(system);
         Key turn(25);
         std::iota(turn.begin(), turn.end(), 1);
-        const Base one{.tokens = turn};
+        const Base one{.tokens = turn, .advice = {.session_key = first_session}};
         first = f.begin(one, system);
         const Key prompt(turn.begin(), turn.begin() + 20);
         const auto prompt_state = f.program.host_block(16);
@@ -988,7 +991,7 @@ struct SecondTurn {
 
         Key follow = prompt;
         for (std::uint32_t token = 100; token < 111; ++token) { follow.push_back(token); }
-        const Base two{.tokens = follow};
+        const Base two{.tokens = follow, .advice = {.session_key = second_session}};
         second     = f.begin(two, shared);
         next_input = f.program.add(follow, {f.program.host_block(16)}, Role::InputReplay);
         f.cache.publish(f.program, second, next_input);
@@ -1033,6 +1036,19 @@ void test_a_passed_prompt_entry_goes_before_the_turn_above_it() {
     const auto victims = turn.f.cache.host_victims(turn.f.program, 32, std::nullopt);
     require(victims && *victims == std::vector<Handle>{turn.shared},
             "a passed prompt entry was priced as the next turn's fallback");
+}
+
+void test_another_dialogue_using_a_prompt_entry_is_not_its_continuation() {
+    // The same session continues; an unrelated session's first use is shared use, and does not
+    // take the publishing dialogue's continuation retention.
+    SecondTurn same(7, 7);
+    require(same.f.cache.retention(same.second).reused,
+            "the publishing session's next turn was not a resume of the dialogue");
+    SecondTurn other(7, 8);
+    require(!other.f.cache.retention(other.second).reused,
+            "another session's first use of a prompt entry took the dialogue's retention");
+    require(other.releases_before(other.next_input, other.shared),
+            "a prompt entry another session used lost its shared-prefix retention");
 }
 
 void test_a_second_use_of_a_prompt_entry_shares_it() {
@@ -3817,6 +3833,7 @@ int main() {
         test_dialogue_resumed_from_its_own_prompt_entry_keeps_its_new_prompt();
         test_a_passed_prompt_entry_goes_before_the_turn_above_it();
         test_a_second_use_of_a_prompt_entry_shares_it();
+        test_another_dialogue_using_a_prompt_entry_is_not_its_continuation();
         test_waiting_source_survives_catalog_replacement_and_transfers_ownership();
         test_waiting_sources_preserve_other_readers_and_obey_revocation_order();
         test_waiting_retention_allows_demotion_but_not_optional_deletion();

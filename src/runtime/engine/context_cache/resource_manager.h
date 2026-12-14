@@ -366,7 +366,8 @@ public:
                     }
                     if (choice.take_over) { token = owner->token; }
                 } else if (auto* shared = find_shared(choice.shared_entry)) {
-                    if (shared->turn_end && !shared->continued) {
+                    if (shared->turn_end && !shared->continued &&
+                        same_dialogue(*shared, base.context_cache())) {
                         // The entry at the end of a dialogue's own prompt (the OpenAI default
                         // implicit candidate at the latest message). Its first use is that
                         // dialogue's next turn: a resume of the dialogue, as from its own input
@@ -375,7 +376,8 @@ public:
                         priority          = {.reused = true, .last_demand = used_at};
                         proven_frontier   = choice.source.reused_tokens;
                     } else {
-                        shared->priority = {.reused = true, .last_demand = used_at};
+                        shared->priority      = {.reused = true, .last_demand = used_at};
+                        shared->external_use = true;
                     }
                 }
             }
@@ -1377,7 +1379,23 @@ private:
         // whether that dialogue has since continued from it (adopt).
         bool turn_end  = false;
         bool continued = false;
+        // Another request has used it. Monotonic: priority.reused is a retention tier that
+        // balance_reused() may demote, so it cannot record that history.
+        bool external_use = false;
     };
+
+    // Whether a request with `advice` may be the dialogue that published `shared`: not when both
+    // name a session and the sessions differ. Without a session key on either side nothing tells
+    // dialogues apart, and the first use is taken as that dialogue's next turn.
+    [[nodiscard]] bool same_dialogue(const Shared& shared, const auto& advice) const {
+        if (!advice.session_key) { return true; }
+        for (const auto& owner : owners_) {
+            if (owner.token == shared.publisher && owner.session) {
+                return *owner.session == *advice.session_key;
+            }
+        }
+        return true;
+    }
 
     // Whether `point` is an input point at the same place as `shared`.
     [[nodiscard]] static bool same_input(Program& program, const Point& point, Handle shared) {
@@ -1769,7 +1787,7 @@ private:
         const auto shared = std::find_if(shared_.begin(), shared_.end(),
                                          [&](const auto& entry) { return entry.handle == handle; });
         if (shared == shared_.end() || !shared->turn_end || shared->pinned ||
-            shared->priority.reused || !program.valid_checkpoint(handle)) {
+            shared->external_use || shared->external_use || shared->priority.reused || !program.valid_checkpoint(handle)) {
             return false;
         }
         const auto frontier = program.checkpoint_metadata(handle).frontier;
