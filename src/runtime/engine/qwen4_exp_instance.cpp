@@ -18,6 +18,7 @@
 #include "models/dflash2/release.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen4_exp/execution/lora.h"
+#include "models/qwen4_exp/execution/vision.h"
 #include "models/qwen4_exp/lora.h"
 #include "models/qwen4_exp/memory_plan.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
@@ -34,6 +35,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -372,6 +374,37 @@ std::vector<std::string> lora_names(const std::vector<LoraSource>& loras) {
     return names;
 }
 
+// The most merged tokens of one image the frontend lets through (it downscales larger ones):
+// --vision-max-merged, and with --partial-ram-residency no more than one encode in the Program's image
+// buffer holds (models::qwen4_exp::kPartialVisionArenaBytes).
+std::uint32_t vision_item_tokens(const models::qwen4_exp::Model& model,
+                                 const models::qwen4_exp::execution::Parameters& parameters, const EngineOptions& options) {
+    const std::uint32_t asked = options.vision_max_merged_tokens;
+    if (!options.flash_next.partial_ram_residency || !model.vision_config() || !model.vision_layout() || !parameters.vision) {
+        return asked;
+    }
+    constexpr std::uint32_t kLargest = 16384; // --vision-max-merged's ceiling
+    const std::uint32_t cap          = asked == 0 ? kLargest : asked;
+    const std::uint32_t fits         = models::qwen4_exp::execution::vision_arena_item_tokens(
+        *model.vision_config(), *parameters.vision, *model.vision_layout(), models::qwen4_exp::kPartialVisionArenaBytes, cap);
+    if (fits < 64) {
+        throw std::runtime_error(models::qwen4_exp::model_label(model.config()) + ": the " +
+                                 std::to_string(models::qwen4_exp::kPartialVisionArenaBytes >> 20) +
+                                 " MiB image buffer of --partial-ram-residency cannot encode even a small image with "
+                                 "this vision tower: remove --vision or --partial-ram-residency");
+    }
+    if (fits < cap) {
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "images: encoded in a %llu MiB buffer of their own (--partial-ram-residency lends no expert "
+                      "frames); an image above %u merged tokens (about %.1f megapixels) is downscaled to fit",
+                      static_cast<unsigned long long>(models::qwen4_exp::kPartialVisionArenaBytes >> 20), fits,
+                      static_cast<double>(fits) * 1024.0 / 1e6);
+        report(line);
+    }
+    return std::min(fits, cap);
+}
+
 } // namespace
 
 Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> source, const EngineOptions& options)
@@ -385,7 +418,7 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
                                                .media_cache_bytes        = options.media_cache_bytes,
                                                .media_live_bytes         = options.media_live_bytes,
                                                .media_preprocess_threads = options.media_preprocess_threads,
-                                               .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                               .vision_max_merged_tokens = vision_item_tokens(*model, parameters, options),
                                                .steering_names           = graft_names(options.grafts),
                                                .lora_names               = lora_names(options.loras),
                                                // --ngram-draft-tokens: the copy index over each prompt and the
@@ -411,8 +444,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The vision tower (0.84 GiB, pinned beside the experts) loads only for --vision.
     const bool vision = options.enable_vision;
     if (vision && !models::qwen4_exp::has_vision(reader)) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next: this artifact has no vision tower: convert it with --mmproj "
-                                    "to use --vision, or remove --vision");
+        throw std::invalid_argument(std::filesystem::path(options.artifact_path).filename().string() +
+                                    ": this artifact has no vision tower: convert it with --mmproj to use --vision, "
+                                    "or remove --vision");
     }
     // --hot-embedding-rows: the token embedding is pinned whole (beside the banks) and only its first
     // rows get a device copy.
@@ -629,7 +663,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     models::qwen4_exp::HostMemoryDemand demand;
     demand.reserve             = next.ram_headroom_bytes;
     demand.lock_limit_advisory = next.allow_unlocked_host_memory;
-    models::qwen4_exp::plan_pinned_weights(demand, plan.pinned_bytes(), hot_embedding);
+    demand.model               = models::qwen4_exp::model_label(config);
+    const std::uint64_t plan_pinned = plan.pinned_bytes();
+    models::qwen4_exp::plan_pinned_weights(demand, plan_pinned, hot_embedding);
     demand.later_pinned = kProgramPinnedAllowance;
     std::uint64_t cpu_misses_pageable = 0;
     {
@@ -751,7 +787,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         demand.later_pinned += models::qwen4_exp::partial_place_bounce_bytes(need.frame_bytes);
         need.headroom = check.headroom;
         const auto partial_plan = models::qwen4_exp::plan_partial_ram(need);
-        demand.expert_banks               = partial_plan.bytes;
+        // The slot pool joins what plan_pinned_weights counted: with --vision, the tower (its pinned
+        // block holds no text bank in this mode).
+        demand.expert_banks += partial_plan.bytes;
         program_options.partial_slots     = partial_plan.slots;
         program_options.partial_vram_keys = partial_plan.vram_keys;
         report("partial RAM residency: " + std::to_string(partial_plan.vram_keys.size()) + " of " +
@@ -889,7 +927,21 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Device memory is allocated before the expert banks are pinned.
     SpillGuard guard(*vram);
     guard.begin();
-    auto model = models::qwen4_exp::materialize_model(std::move(plan), device, &options.startup_observer);
+    const std::string label = models::qwen4_exp::model_label(config); // `config` lives in the plan moved below
+    std::unique_ptr<models::qwen4_exp::Model> model;
+    try {
+        model = models::qwen4_exp::materialize_model(std::move(plan), device, &options.startup_observer);
+    } catch (const std::runtime_error& error) {
+        // A pin the RAM ledger allowed can still be refused: Windows limits what one process may
+        // page-lock below what is free (a 32 GB machine refused 16.3 GiB with 22.3 GiB free, #764),
+        // and no figure the ledger can read predicts it. Name the mode that pins far less.
+        if (partial || std::string_view(error.what()).find("failed to pin") == std::string_view::npos) { throw; }
+        throw std::runtime_error(
+            label + " could not pin its " + std::to_string(mib(plan_pinned)) +
+            " MiB of experts and weights in RAM: " + error.what() +
+            ". Start with --partial-ram-residency, which pins only the experts the VRAM expert cache does not "
+            "hold (images work with it too), or free RAM and start again");
+    }
     device.synchronize();
     if (const std::uint64_t spilled = guard.end(dense); spilled != 0) {
         throw std::runtime_error(std::to_string(mib(spilled)) +

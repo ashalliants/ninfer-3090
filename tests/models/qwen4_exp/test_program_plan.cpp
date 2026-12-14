@@ -20,7 +20,8 @@
 // --ngram-flag-wait: the round graphs' wait counter is a named term (the flag and error word a
 // pinned one), zero when off; ngram_rows_in_graph's rule.
 // --partial-ram-residency: the residency term grows by the host slot table (8 bytes per expert),
-// zero when off; --vision and a KV base are refused naming the flag.
+// zero when off; a KV base is refused naming the flag; --vision adds the image buffer
+// (kPartialVisionArenaBytes) as a fixed term instead of borrowing expert frames (#764).
 // --mtp-draft-vocab: the gathered draft head is a named term (rows, then an I32 id each), zero
 // without a vocabulary or MTP; load_draft_vocab filters, sorts, dedupes and pads the ids.
 
@@ -920,8 +921,20 @@ int main() {
             };
             q4::ProgramOptions images = partial;
             images.vision             = true;
-            check(refuses(images, "--partial-ram-residency") && refuses(images, "--vision"),
-                  "--partial-ram-residency with --vision is refused naming both");
+            // Accepted now (#764): on a well-formed routed model, planning goes past every host check
+            // (it stops only at reading the device).
+            const q4::TextConfig routed = routed_ple_config();
+            const std::vector<std::uint64_t> banks(routed.num_hidden_layers, 1ULL << 20);
+            check(plan_passes_host_checks(images, routed, banks), "--partial-ram-residency with --vision is accepted");
+            q4::ProgramOptions full    = images;
+            full.partial_ram_residency = false;
+            check(q4::plan_vision_arena(images) == q4::kPartialVisionArenaBytes && q4::plan_vision_arena(partial) == 0 &&
+                      q4::plan_vision_arena(full) == 0,
+                  "--partial-ram-residency with --vision plans the image buffer; text only or full residency, none");
+            q4::ProgramDevicePlan arena;
+            arena.io           = 500;
+            arena.vision_arena = 12;
+            check(arena.fixed_bytes() == 512, "fixed_bytes counts the image buffer");
             q4::ProgramOptions base = partial;
             base.kv_base_tokens     = 4096;
             check(refuses(base, "--partial-ram-residency"), "--partial-ram-residency with a KV base is refused");

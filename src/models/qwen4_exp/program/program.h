@@ -341,6 +341,13 @@ struct PhysicalUsageSnapshot {
 // Device memory a Program allocates besides its expert frames, from the options and the model's
 // configuration alone, so startup checks it before the weights are read. The constructor
 // allocates exactly these sizes.
+// Image input with --partial-ram-residency: the size of the dedicated device buffer images encode in
+// (ProgramDevicePlan::vision_arena). The streamed tower's staging takes about 130 MiB of it; the rest
+// holds one item's encode workspace and the prompt's handoff (4 KiB per image token at hidden 2048).
+// Larger images are downscaled to fit (execution::vision_arena_item_tokens, whose bound startup
+// prints), and a prompt whose images together do not fit is refused.
+inline constexpr std::uint64_t kPartialVisionArenaBytes = 512ULL << 20;
+
 struct ProgramDevicePlan {
     std::uint32_t kv_pages = 0;
     std::uint64_t kv        = 0; // KV pages and block table backed at startup (the elastic pool's base)
@@ -387,6 +394,10 @@ struct ProgramDevicePlan {
     // --spec dflash2 --draft-model: the DFlash2 drafter's weights, state, workspace and taps
     // (DFlash2Drafter::device_bytes; 0 without it).
     std::uint64_t dflash2 = 0;
+    // Image input with --partial-ram-residency (whose frame pool lends nothing): the device buffer
+    // every encode runs in, the prompt's handoff at its start and the encode window after it
+    // (kPartialVisionArenaBytes; 0 otherwise, the encode borrowing expert frames instead).
+    std::uint64_t vision_arena = 0;
     // The context cache's endpoint staging (with a pinned Host tier): copies of a finished lane's
     // state image that the tier is written from in the background (plan_endpoint_staging; 0 when
     // prefix reuse is off).
@@ -398,7 +409,7 @@ struct ProgramDevicePlan {
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + staging + state + io + residency + speculation + shared_expert_workspace +
                mtp_constrained_masks + mtp_draft_probs + hot_embedding + cpu_misses + hc_int8_bytes +
-               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2 + endpoint_staging;
+               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2 + endpoint_staging + vision_arena;
     }
 };
 
@@ -513,7 +524,9 @@ struct ProgramOptions {
     // the host work moves; the rows, the drafts and the output are unchanged.
     bool ngram_prefetch = false;
     // Image input: the model loaded its vision tower. Prompts with media encode it into frames lent
-    // by the expert cache (its io words are planned only when set).
+    // by the expert cache (its io words are planned only when set); with partial_ram_residency, whose
+    // pool lends no frames, into a dedicated device buffer of kPartialVisionArenaBytes instead
+    // (ProgramDevicePlan::vision_arena).
     bool vision = false;
     // The context cache's pinned Host tier (checkpoints for prefix reuse), sized by the startup RAM
     // ledger. Without an NVMe tier it holds every checkpoint (0: no prefix reuse); with one it is
@@ -649,6 +662,11 @@ struct NgramFlagPlan {
     std::uint64_t pinned = 0;
 };
 [[nodiscard]] NgramFlagPlan plan_ngram_flag_wait(const ProgramOptions& options) noexcept;
+// The image buffer of --partial-ram-residency with --vision (ProgramDevicePlan::vision_arena):
+// kPartialVisionArenaBytes then, 0 otherwise (images borrow expert frames, or there are none).
+[[nodiscard]] constexpr std::uint64_t plan_vision_arena(const ProgramOptions& options) noexcept {
+    return options.vision && options.partial_ram_residency ? kPartialVisionArenaBytes : 0;
+}
 
 // --gdn-async-commit: whether a verification commit runs its GDN replay fold on the fold stream
 // (true) or on the device stream as before. Only a commit the row continues from (`terminal`

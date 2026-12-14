@@ -53,6 +53,29 @@ VisionPassPlan plan_vision_pass(const qwen3_5::VisionConfig& config,
     return out;
 }
 
+std::uint64_t vision_arena_bytes(const VisionPassPlan& plan) noexcept {
+    return align(plan.handoff_bytes) + plan.window_bytes;
+}
+
+std::uint32_t vision_arena_item_tokens(const qwen3_5::VisionConfig& config,
+                                       const qwen3_5::execution::VisionParameters& parameters,
+                                       const qwen3_5::VisionOverlayLayout& layout, std::uint64_t arena_bytes,
+                                       std::uint32_t cap) {
+    const auto fits = [&](std::uint32_t merged) {
+        const std::size_t counts[] = {merged};
+        return vision_arena_bytes(plan_vision_pass(config, parameters, layout, counts)) <= arena_bytes;
+    };
+    if (cap == 0 || !fits(1)) { return 0; }
+    if (fits(cap)) { return cap; }
+    // A pass's bytes grow with its item's tokens: the largest that fits, by bisection.
+    std::uint32_t low = 1, high = cap; // fits(low), !fits(high)
+    while (high - low > 1) {
+        const std::uint32_t mid = low + (high - low) / 2;
+        (fits(mid) ? low : high) = mid;
+    }
+    return low;
+}
+
 std::size_t encode_vision(DeviceContext& device, const qwen3_5::VisionConfig& config,
                           const qwen3_5::execution::VisionParameters& parameters,
                           const qwen3_5::VisionOverlayLayout& layout, std::span<const std::byte> pinned_block,

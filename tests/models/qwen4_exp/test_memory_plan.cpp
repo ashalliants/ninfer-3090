@@ -195,6 +195,18 @@ void test_starved_and_describe() {
     std::snprintf(expected, sizeof(expected), "%.1f GiB short",
                   static_cast<double>(need_for_full(d) - kGiB) / static_cast<double>(kGiB));
     require(refusal.find(expected) != std::string::npos, std::string("the refusal names ") + expected + ": " + refusal);
+    // Every line names the model the ledger plans for (#764: a Qwen4-35B-A3B start printed Flash-Next's name).
+    HostMemoryDemand named = d;
+    named.model            = "Qwen4-35B-A3B";
+    HostMemorySnapshot locked = snapshot(need_for_full(d) + 10 * kGiB, need_for_full(d) + 10 * kGiB);
+    locked.lock_limit         = 8 * kGiB;
+    HostMemoryDemand advisory    = named;
+    advisory.lock_limit_advisory = true;
+    for (const std::string& line : {plan_host_memory(snapshot(kGiB, kGiB), named).summary(),
+                                    plan_host_memory(locked, named).summary(), plan_host_memory(locked, advisory).summary()}) {
+        require(line.find("Qwen4-35B-A3B") != std::string::npos && line.find("Flash-Next") == std::string::npos,
+                "the summary names the model it plans for: " + line);
+    }
 }
 
 // ---------------------------------------------------------------- RT7

@@ -47,6 +47,16 @@ struct VisionPassPlan {
                                               const qwen3_5::VisionOverlayLayout& layout,
                                               std::span<const std::size_t> merged_counts);
 
+// A dedicated encode buffer (--partial-ram-residency, ProgramDevicePlan::vision_arena) holds the
+// handoff at its start and the window after it, 256-aligned: the bytes a pass takes there.
+[[nodiscard]] std::uint64_t vision_arena_bytes(const VisionPassPlan& plan) noexcept;
+// The most merged tokens one item may have, at most `cap`, for its pass to fit `arena_bytes` of such
+// a buffer; 0 when not even the smallest item fits (the tower's staging alone is too large).
+[[nodiscard]] std::uint32_t vision_arena_item_tokens(const qwen3_5::VisionConfig& config,
+                                                     const qwen3_5::execution::VisionParameters& parameters,
+                                                     const qwen3_5::VisionOverlayLayout& layout,
+                                                     std::uint64_t arena_bytes, std::uint32_t cap);
+
 // Encodes `items` in order on `stream`: the tower is streamed from `pinned_block` (where
 // `parameters` point) into the window's staging, each item runs in the window's workspace, and its
 // merged embeddings BF16 [out, merged] are copied to the next columns of `handoff` [out, tokens].
