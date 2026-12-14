@@ -1,6 +1,6 @@
 #pragma once
 
-// The device form of Qwen3.8-Flash-Next's LoRA adapters (models/qwen4_exp/lora.h) and where the
+// The device form of the Qwen4Exp models' LoRA adapters (models/qwen4_exp/lora.h) and where the
 // forward pass applies them. Each adapter takes one slot (the order of --lora); a call's selection
 // is a device I32 per sequence (the adapter slot, or -1 for the base model), so a captured graph
 // serves every selection.
@@ -8,6 +8,9 @@
 // Per layer, two LoRA sites (ops::lora_apply through qwen3_5::execution::LoraSite, one output each):
 //   mixer output   x = the GDN's gated-norm output, or the attention's gated output   B: [hidden]
 //   ffn down       x = the shared expert's (or the dense FFN's) SwiGLU activation    B: [hidden]
+// one more after the final norm:
+//   head           x = the final hidden state (the head's BF16 input)              B: [vocab], into
+//                                                                                     the FP32 logits
 // and the routed ablation: ops::direction_project on the routed experts' outputs [hidden, K * T]
 // before the combine, strength p = the layer's strength (0 for a slot without one, which leaves its
 // columns untouched).
@@ -36,6 +39,9 @@ struct LoraBlock {
 struct LoraTable {
     std::vector<qwen3_5::execution::LoraAdapterInfo> adapters; // slot order
     std::vector<LoraBlock> layers;
+    // lm_head: the selected adapter's update of the FP32 logits; no adapter's A when none adapts it
+    // (the site then launches nothing).
+    qwen3_5::execution::LoraSite head;
     std::int32_t rank = 0; // R: the largest adapter rank rounded up to 8 (0: no LoRA module at all)
     DeviceBuffer matrices;
     // Routed ablation: FP32 directions [slots][layers][hidden] and (strength, 0) pairs
@@ -52,6 +58,10 @@ struct LoraTable {
     // Workspace one site needs at `columns` columns (ops::lora_workspace_bytes at the widest input).
     [[nodiscard]] std::size_t site_workspace_bytes(std::int32_t columns) const;
 };
+
+// The widest input K of any LoRA site (the workspace's): the mixer outputs', the FFN down's or the
+// head's (hidden).
+[[nodiscard]] std::uint32_t lora_widest_input(const TextConfig& config);
 
 // The bytes load_lora_table uploads for `adapters` (planned before anything is allocated).
 [[nodiscard]] std::size_t lora_table_bytes(const std::vector<std::shared_ptr<const LoraAdapter>>& adapters,
@@ -70,8 +80,9 @@ struct LoraCall {
 };
 [[nodiscard]] LoraCall lora_call(const Tensor& slots, std::int32_t width);
 
-// Applies `site` to `y` (BF16 [hidden, T]) from `x` (BF16 [K, T]); nothing when the call selects
-// nothing or no loaded adapter adapts the site. Workspace from `workspace`.
+// Applies `site` to `y` (BF16 [hidden, T], or the head's FP32 logits [vocab, T]) from `x` (BF16
+// [K, T]); nothing when the call selects nothing or no loaded adapter adapts the site. Workspace
+// from `workspace`.
 void apply_lora(const qwen3_5::execution::LoraSite& site, const Tensor& x, Tensor& y, const LoraCall& call,
                 WorkspaceArena& workspace, cudaStream_t stream);
 

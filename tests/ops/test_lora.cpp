@@ -3,6 +3,8 @@
 // o_proj and down_proj, with mixed adapter slots per row, null matrices, and the batch-invariance
 // and untouched-column guarantees of the contract. A device column map (the decode rounds' graphs)
 // must give the host map's bits, eagerly and from one captured graph replayed for many selections.
+// FP32 outputs (a head adapter on the FP32 logits) at Qwen4-35B-A3B's lm_head shape: hidden 2048,
+// vocabulary 248,320, LPFchan's rank 37 padded to 40, against FP64, by host and device map and graph.
 #include "core/device.h"
 #include "ninfer/ops/lora.h"
 #include "ops/op_tester.h"
@@ -12,6 +14,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -385,6 +390,161 @@ int run_device_map(std::int32_t rows, std::int32_t width, std::uint32_t seed) {
     return failures;
 }
 
+// The FP32 output's error is the FP32 accumulation of the rank-40 update over K = 2048 and one FP32
+// rounding of the sum (no BF16 output rounding): about 1e-6 of the update's scale, ~1 here.
+constexpr PointwiseCriterion lora_fp32_criterion() { return {/*absolute*/ 2.0e-5, /*relative*/ 2.0e-6}; }
+
+// A head adapter on FP32 logits: K = hidden 2048, N = the vocabulary 248,320, rank 37 padded with zero
+// rows/columns to 40 (as the model's packer does), two adapters (slot 1 only for some rows). `rows`
+// groups of `width` columns (decode rows, a verify round's W columns); some rows select none.
+// Checked against FP64 for the host map, bitwise for the device map eagerly and from a graph, and
+// every unselected column keeps its bits.
+int run_fp32_logits(std::int32_t rows, std::int32_t width, std::uint32_t seed) {
+    const std::int32_t k = 2048, rank = 40, trained = 37, n = 248320, T = rows * width;
+    const int adapters = 2;
+    const std::string label = "lora fp32 logits B" + std::to_string(rows) + " W" + std::to_string(width);
+    std::vector<float> x(static_cast<std::size_t>(k) * T), logits(static_cast<std::size_t>(n) * T);
+    fill_uniform(x, seed, -3.0f, 3.0f);
+    round_to_bf16(x);
+    fill_uniform(logits, seed + 1u, -20.0f, 20.0f);
+    std::vector<std::vector<float>> a(adapters), b(adapters);
+    for (int s = 0; s < adapters; ++s) {
+        a[s].assign(static_cast<std::size_t>(rank) * k, 0.0f);
+        b[s].assign(static_cast<std::size_t>(n) * rank, 0.0f);
+        std::vector<float> ta(static_cast<std::size_t>(trained) * k), tb(static_cast<std::size_t>(n) * trained);
+        fill_uniform(ta, seed + 10u + s, -0.022f, 0.022f);
+        fill_uniform(tb, seed + 20u + s, -0.05f, 0.05f);
+        round_to_bf16(ta);
+        round_to_bf16(tb);
+        std::copy(ta.begin(), ta.end(), a[s].begin());
+        for (std::int32_t row = 0; row < n; ++row) {
+            std::copy_n(tb.begin() + static_cast<std::ptrdiff_t>(row) * trained, trained,
+                        b[s].begin() + static_cast<std::ptrdiff_t>(row) * rank);
+        }
+    }
+    std::vector<std::int32_t> slots(static_cast<std::size_t>(rows));
+    for (std::int32_t r = 0; r < rows; ++r) slots[r] = r % 3 == 1 ? -1 : (r % 3 == 2 ? 1 : 0);
+    ops::LoraColumns host;
+    host.rows  = rows;
+    host.width = width;
+    for (std::int32_t r = 0; r < rows; ++r) host.slot[r] = slots[r];
+
+    std::vector<double> expected(logits.begin(), logits.end());
+    for (std::int32_t t = 0; t < T; ++t) {
+        const std::int32_t s = slots[t / width];
+        if (s < 0) continue;
+        std::vector<double> u(rank, 0.0);
+        for (std::int32_t j = 0; j < rank; ++j)
+            for (std::int32_t i = 0; i < k; ++i)
+                u[j] += static_cast<double>(a[s][static_cast<std::size_t>(j) * k + i]) *
+                        x[static_cast<std::size_t>(t) * k + i];
+        for (std::int32_t row = 0; row < n; ++row) {
+            double add = 0.0;
+            for (std::int32_t j = 0; j < rank; ++j) add += static_cast<double>(b[s][static_cast<std::size_t>(row) * rank + j]) * u[j];
+            expected[static_cast<std::size_t>(t) * n + row] += add;
+        }
+    }
+
+    GuardedDeviceBuffer dx(x.size() * 2), dy(logits.size() * 4),
+        device_map(static_cast<std::size_t>(ops::kLoraMaxRows) * sizeof(std::int32_t));
+    dx.copy_from_host(encode_bf16(x).data(), dx.bytes());
+    std::vector<GuardedDeviceBuffer> da, db;
+    da.reserve(adapters);
+    db.reserve(adapters);
+    ops::LoraDown down;
+    down.rank = rank;
+    ops::LoraUp up;
+    up.rank_count = rank;
+    up.output     = Tensor(dy.data(), DType::FP32, {n, T});
+    for (int s = 0; s < adapters; ++s) {
+        da.emplace_back(a[s].size() * 2);
+        da.back().copy_from_host(encode_bf16(a[s]).data(), da.back().bytes());
+        db.emplace_back(b[s].size() * 2);
+        db.back().copy_from_host(encode_bf16(b[s]).data(), db.back().bytes());
+        down.a[s] = da.back().data();
+        up.b[s]   = db.back().data();
+    }
+    const Tensor input(dx.data(), DType::BF16, {k, T});
+    DeviceArena workspace(ops::lora_workspace_bytes(rank, k, T) + 4096);
+    const auto reset = [&] { dy.copy_from_host(logits.data(), dy.bytes()); };
+
+    int failures = 0;
+    reset();
+    ops::lora_apply(input, down, std::span(&up, 1), host, workspace, nullptr);
+    cuda_synchronize();
+    const auto got = from_device<float>(dy.data(), logits.size());
+    failures += verify_pointwise(label, std::vector<double>(got.begin(), got.end()), expected, lora_fp32_criterion());
+    for (std::int32_t t = 0; t < T; ++t) {
+        if (slots[t / width] >= 0) continue;
+        if (std::memcmp(got.data() + static_cast<std::size_t>(t) * n, logits.data() + static_cast<std::size_t>(t) * n,
+                        static_cast<std::size_t>(n) * 4) != 0) {
+            std::cout << "FAIL " << label << ": an unselected column changed\n";
+            ++failures;
+            break;
+        }
+    }
+
+    ops::LoraColumns device_columns;
+    device_columns.rows        = rows;
+    device_columns.width       = width;
+    device_columns.device_slot = static_cast<const std::int32_t*>(device_map.data());
+    device_map.copy_from_host(slots.data(), slots.size() * sizeof(std::int32_t));
+    reset();
+    ops::lora_apply(input, down, std::span(&up, 1), device_columns, workspace, nullptr);
+    cuda_synchronize();
+    if (from_device<float>(dy.data(), logits.size()) != got) {
+        std::cout << "FAIL " << label << ": the device map differs from the host map\n";
+        ++failures;
+    }
+    cudaStream_t stream;
+    cudaGraph_t captured;
+    cudaGraphExec_t executable;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    ops::lora_apply(input, down, std::span(&up, 1), device_columns, workspace, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+    CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
+    // Nothing selected, then the mixed selection: the graph reads each replay's map.
+    const std::vector<std::int32_t> none(static_cast<std::size_t>(rows), -1);
+    device_map.copy_from_host(none.data(), none.size() * sizeof(std::int32_t));
+    reset();
+    CUDA_CHECK(cudaGraphLaunch(executable, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (from_device<float>(dy.data(), logits.size()) != logits) {
+        std::cout << "FAIL " << label << ": a graph replay selecting none changed the logits\n";
+        ++failures;
+    }
+    device_map.copy_from_host(slots.data(), slots.size() * sizeof(std::int32_t));
+    reset();
+    CUDA_CHECK(cudaGraphLaunch(executable, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (from_device<float>(dy.data(), logits.size()) != got) {
+        std::cout << "FAIL " << label << ": a graph replay differs from the host map\n";
+        ++failures;
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(captured));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    failures += dy.verify_guards(label.c_str());
+    failures += dx.verify_guards(label.c_str());
+
+    // A call's outputs share one dtype.
+    {
+        GuardedDeviceBuffer other(static_cast<std::size_t>(1024) * T * 2);
+        std::array<ops::LoraUp, 2> mixed{up, up};
+        mixed[1].output = Tensor(other.data(), DType::BF16, {1024, T});
+        bool refused    = false;
+        try {
+            ops::lora_apply(input, down, mixed, host, workspace, nullptr);
+        } catch (const std::invalid_argument&) { refused = true; }
+        if (!refused) {
+            std::cout << "FAIL " << label << ": a BF16 output beside an FP32 one was accepted\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 ops::LoraColumns map(std::initializer_list<std::int32_t> slots, std::int32_t width) {
     ops::LoraColumns out;
     out.rows  = static_cast<std::int32_t>(slots.size());
@@ -457,6 +617,12 @@ int main() {
     failures += run_device_map(8, 1, 75u);
     failures += run_device_map(3, 4, 77u);
     failures += run_device_map(2, 16, 79u);
+    // A head adapter on the FP32 logits: one decode column, decode rows, an MTP3 verify round of two
+    // rows, and a nine-column call (the wide expand route).
+    failures += run_fp32_logits(1, 1, 81u);
+    failures += run_fp32_logits(4, 1, 83u);
+    failures += run_fp32_logits(2, 4, 85u);
+    failures += run_fp32_logits(1, 9, 87u);
     std::cout << (failures ? "FAIL" : "OK") << " lora\n";
     return failures ? 1 : 0;
 }

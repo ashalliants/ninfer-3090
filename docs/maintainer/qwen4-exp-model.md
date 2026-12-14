@@ -814,13 +814,26 @@ before the first steered request must already contain it).
 ## LoRA adapters
 
 `--lora NAME=DIR` loads a PEFT adapter (`models/qwen4_exp/lora.h`; the serving side is in
-[serving.md](../serving.md#lora-on-qwen38-flash-next)). The PEFT reading (settings, the safetensors
+[serving.md](../serving.md#lora-on-qwen38-flash-next-and-qwen4)). The PEFT reading (settings, the safetensors
 table, the digest) is shared with the dense models (`models/qwen3_5/load/peft.h`), as are the device
 sites (`qwen3_5::execution::LoraSite`, `LoraPacker`) and the Op (`ops::lora_apply`).
 
 - **Targets.** The three residual writers outside the routed experts:
-  `linear_attn.out_proj` (GDN layers, input 6,144), `self_attn.o_proj` (QSA layers, input 4,096) and
-  `mlp.shared_expert.down_proj` (input 640). Anything else, `target_parameters` included, refuses.
+  `linear_attn.out_proj` (GDN layers, input 6,144 on Flash-Next), `self_attn.o_proj` (QSA layers,
+  input 4,096) and `mlp.shared_expert.down_proj` (input 640), and the output head `lm_head` (input
+  hidden, output the vocabulary: `A` [r, hidden], `B` [vocab, r]). Anything else, `target_parameters`
+  included, refuses. The Qwen4 models load through the same loader (`Qwen4ExpForCausalLM`;
+  `src/models/qwen3_5/load/lora.cpp` is the Qwen3.5/3.6/3.8 loader, which still refuses the head).
+- **Head.** `LoraTable::head` is one more site after the final norm: `x` is the head's BF16 input
+  (`final_mixer`'s output, gathered to the logit columns in `run_back`), the output the FP32 logits
+  (`ops::lora_apply` takes FP32 outputs for it, one FP32 rounding of `old + B u`). `Forward::adapt_head`
+  runs it after `projection_fp32` in `run_back` (prefill's last column, single-lane decode and the
+  single-sequence MTP/DFlash2 verify: one row of `n` logit columns), `run_rows_back` (one column per
+  row) and `run_rows_verify_back` (W columns per row), each with the call's own selection, so a row
+  that selects no head adapter keeps its logits bit for bit and verification sees the adapted logits
+  plain decode sees. The MTP drafter's head (full or `--mtp-draft-vocab`) and `head_logits` (the
+  DFlash2 drafter's) stay unadapted. Its rank is padded to the table's `R` like every site; LPFchan's
+  Qwen4-35B-A3B adapter (r=37) packs to 40: 19.9 MB of BF16 `B`.
 - **Head order.** PEFT names and shapes follow the Hugging Face checkpoint, whose GDN value heads
   are grouped (value head i pairs with key head i / 3); the artifact keeps the GGUF's tiled order
   (head j pairs with key head j mod 16, see GDN above). The loader moves an `out_proj` A's columns a

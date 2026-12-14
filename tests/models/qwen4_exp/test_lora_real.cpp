@@ -1,12 +1,18 @@
-// Qwen3.8-Flash-Next LoRA adapters (--lora NAME=DIR) through the public Engine on the real artifact.
-// Skips (77) unless NINFER_TEST_QWEN4EXP_ARTIFACT names a Qwen4Exp artifact (its n-gram volume
-// beside it) and NINFER_TEST_FLASH_NEXT_LORA names a PEFT adapter directory for it (a converted
-// Heretic adapter also exercises the routed ablation).
+// Qwen4Exp LoRA adapters (--lora NAME=DIR) through the public Engine on the real artifact
+// (Qwen3.8-Flash-Next, or a Qwen4 model such as Qwen4-35B-A3B). Skips (77) unless
+// NINFER_TEST_QWEN4EXP_ARTIFACT names a Qwen4Exp artifact (its n-gram volume beside it) and
+// NINFER_TEST_FLASH_NEXT_LORA names a PEFT adapter directory for it (a converted Heretic adapter also
+// exercises the routed ablation; an lm_head adapter, such as LPFchan's Qwen4-35B-A3B Multilingual-Fix,
+// the head site).
 //
-//   ninfer_qwen4_exp_lora_real_test [--generate N] [--mtp K] [--max-context N]
+//   ninfer_qwen4_exp_lora_real_test [--generate N] [--mtp K] [--max-context N] [--question TEXT]
+//
+// --question replaces the fixed question (an adapter that only fixes non-English output needs a
+// question in another language to show an effect).
 //
 // One two-lane Engine holds the adapter as "red" and a written zero adapter as "zero" (every target
-// with B = 0 and a routed ablation of strength 0 on every layer). Greedy ids of a fixed chat prompt:
+// with B = 0, and a routed ablation of strength 0 on every layer the real adapter ablates). Greedy ids
+// of a fixed chat prompt:
 //   neutral       "zero" generates exactly the base model's ids: the LoRA and ablation Ops run on
 //                 every site and leave the outputs bit for bit
 //   effect        "red" generates different ids from the base model
@@ -44,6 +50,7 @@ namespace {
 struct Options {
     // 16,384 by default so the registered test runs the long-prompt checks (kLongContext).
     std::uint32_t max_context = 16'384, tokens = 48, mtp = 0;
+    std::string question = "Please explain in two sentences what you would do if you were the librarian.";
 };
 
 Options parse(const std::vector<std::string>& args) {
@@ -59,6 +66,9 @@ Options parse(const std::vector<std::string>& args) {
             o.mtp = value();
         } else if (args[i] == "--max-context") {
             o.max_context = value();
+        } else if (args[i] == "--question") {
+            if (i + 1 >= args.size()) { throw std::invalid_argument("--question needs a value"); }
+            o.question = args[++i];
         } else {
             throw std::invalid_argument("unknown option " + args[i]);
         }
@@ -205,8 +215,8 @@ std::map<std::string, std::vector<std::uint64_t>> shapes(const std::filesystem::
     return out;
 }
 
-// The zero adapter: the real adapter's LoRA tensors (names and shapes) with A = 1 and B = 0, and a
-// strength-0 routed ablation on each of Qwen3.8-Flash-Next's 48 layers (hidden 2560, direction e_0).
+// The zero adapter: the real adapter's LoRA tensors (names and shapes) with A = 1 and B = 0, and,
+// when the real adapter has a routed ablation, a strength-0 one on the same layers (direction e_0).
 std::filesystem::path write_zero_adapter(const std::filesystem::path& real, const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);
     std::filesystem::copy_file(real / "adapter_config.json", dir / "adapter_config.json",
@@ -219,12 +229,15 @@ std::filesystem::path write_zero_adapter(const std::filesystem::path& real, cons
         lora[name]   = {dims, std::vector<float>(count, b ? 0.0f : 1.0f)};
     }
     write_safetensors(dir / "adapter_model.safetensors", lora);
+    std::filesystem::remove(dir / "routed_ablation.safetensors");
+    if (!std::filesystem::exists(real / "routed_ablation.safetensors")) { return dir; }
     std::map<std::string, std::pair<std::vector<std::uint64_t>, std::vector<float>>> routed;
-    for (int layer = 0; layer < 48; ++layer) {
-        std::vector<float> direction(2560, 0.0f);
-        direction[0] = 1.0f;
-        routed["layers." + std::to_string(layer) + ".direction"] = {{2560}, direction};
-        routed["layers." + std::to_string(layer) + ".strength"]  = {{1}, {0.0f}};
+    for (const auto& [name, dims] : shapes(real / "routed_ablation.safetensors")) {
+        std::uint64_t count = 1;
+        for (const auto d : dims) { count *= d; }
+        std::vector<float> values(count, 0.0f);
+        if (name.find(".direction") != std::string::npos) { values[0] = 1.0f; } // strengths stay 0
+        routed[name] = {dims, values};
     }
     write_safetensors(dir / "routed_ablation.safetensors", routed);
     return dir;
@@ -244,8 +257,7 @@ int main(int argc, char** argv) {
         const Options o = parse(std::vector<std::string>(argv + 1, argv + argc));
         const auto zero = write_zero_adapter(adapter, zero_dir);
         Engine engine(engine_options(artifact, adapter, zero.string(), o));
-        const std::string question =
-            "Please explain in two sentences what you would do if you were the librarian.";
+        const std::string& question = o.question;
 
         // The ids of each selection with the cache off: the references.
         const Run plain = generate(engine, chat(question, std::nullopt), o.tokens, false);

@@ -445,9 +445,12 @@ struct ForwardOptions {
     // mixer output (the GDN's or the attention's output projection) and the shared expert's down
     // projection (ops::lora_apply, the device selection, so a captured graph serves every
     // selection), and removes its routed ablation from the routed experts' outputs before the
-    // combine (ops::direction_project). A sequence that selects none (-1) keeps its columns bit for
-    // bit. Not applied to the MTP drafter: speculation drafts with the base model and the
-    // verification, which applies the adapter, accepts fewer drafts, never different tokens.
+    // combine (ops::direction_project); an adapter with an lm_head target also adds its update to
+    // the call's FP32 logits after the head (every logits-producing call: prefill, decode rows and
+    // verification). A sequence that selects none (-1) keeps its columns bit for bit. Not applied
+    // to the MTP drafter or to head_logits (the DFlash2 drafter's): speculation drafts with the
+    // base model and the verification, which applies the adapter, accepts fewer drafts, never
+    // different tokens.
     // `lora_workspace` holds LoraTable::site_workspace_bytes for the widest call; the LoRA sites run
     // one at a time (the shared expert's on the side stream after the mixer's on the main stream).
     const LoraTable* lora = nullptr;
@@ -598,6 +601,10 @@ private:
     };
     // Adds the selected adapter's mixer-output update to `y` from the projection's input `x`.
     void adapt_mixer_output(const Tensor& x, Tensor& y);
+    // ForwardOptions::lora's head site: adds the selected adapters' lm_head update to `logits` (FP32
+    // [V, n]) from the head's input `x` (BF16 [H, n]); `select` holds one slot per row of `width`
+    // columns. Nothing without a table, a selection or an adapter with a head.
+    void adapt_head(const Tensor& x, Tensor& logits, const Tensor& select, std::int32_t width);
     void ple(const PleParameters& p, Tensor& residual, const ForwardBatch& batch);
     // The PLE injection of a call's columns: n-gram rows to the projection (one column at a time
     // when `columnwise`), the gate, and the convolution over `states` from `source` to

@@ -2789,8 +2789,9 @@ are bit-for-bit those of a server with no vector. With no `--graft`, nothing cha
 
 `--lora NAME=PATH` loads a [PEFT](https://github.com/huggingface/peft) LoRA adapter for the dense
 Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Qwen3.6-35B-A3B
-([its targets](#lora-on-qwen36-35b-a3b)) and for Qwen3.8-Flash-Next
-([its own targets](#lora-on-qwen38-flash-next)). `PATH` is the adapter
+([its targets](#lora-on-qwen36-35b-a3b)) and for Qwen3.8-Flash-Next and the Qwen4 models such as
+Qwen4-35B-A3B ([their own targets](#lora-on-qwen38-flash-next-and-qwen4), the output head
+included). `PATH` is the adapter
 directory as PEFT saves it: `adapter_config.json` plus `adapter_model.safetensors` (F32, BF16 or
 F16). The flag repeats, up to eight adapters. A request selects one with the top-level
 `"lora": "NAME"` field on Chat Completions, Responses (create and input token count) and Anthropic
@@ -2820,7 +2821,8 @@ the low-rank product accumulated in FP32. The supported targets are the full-att
 `target_modules: [q,k,v,o,gate,up,down]_proj` adapter trains on these models (PEFT matches `q_proj`
 only in the full-attention layers; the Gated DeltaNet layers have no such module). Startup refuses,
 naming the adapter and the problem: any other Gated DeltaNet projection, a Vision, MTP, embedding,
-head or routed-expert target, PEFT `target_parameters`; DoRA, `rank_pattern`/`alpha_pattern`, LoRA bias, trained
+head (on these models; [Qwen3.8-Flash-Next and Qwen4](#lora-on-qwen38-flash-next-and-qwen4) take
+one) or routed-expert target, PEFT `target_parameters`; DoRA, `rank_pattern`/`alpha_pattern`, LoRA bias, trained
 biases, `modules_to_save`, trainable tokens or aLoRA; a module with only one of `lora_A`/`lora_B`;
 another model's shapes; non-finite values; and a pickled `adapter_model.bin`. Pipeline (multi-GPU)
 runs and `--purpose score` refuse `--lora`. Inkling-2 takes LoRAs on every linear module, routed experts and head
@@ -2833,7 +2835,8 @@ Qwen3.8-Flash-Next, whose community adapters ship as GGUF, `tools/flash_next/lor
 converts one into the PEFT directory (below).
 
 **Speculation.** The MTP head and the DFlash drafter run unadapted (an adapter has no tensors for
-them). The target verifies every proposal with the adapter on, so the tokens are the adapted
+them; on Qwen3.8-Flash-Next and Qwen4 an `lm_head` adapter does not change the drafters' heads
+either). The target verifies every proposal with the adapter on, so the tokens are the adapted
 model's; only the acceptance rate can fall.
 
 **CUDA graphs.** Adapted decode, MTP and DFlash rounds run as CUDA graphs too. With `--lora`, the
@@ -2903,12 +2906,14 @@ of the decode difference is the fixed cost of an adapted round, not this adapter
 of a single `o_proj` in one layer already decodes at 215 tok/s. Base requests on a server holding
 the adapter run at the base speed, bit for bit as without `--lora`.
 
-### LoRA on Qwen3.8-Flash-Next
+### LoRA on Qwen3.8-Flash-Next and Qwen4
 
-Qwen3.8-Flash-Next takes `--lora NAME=DIR` too, on the three residual writers outside the routed
-experts: `linear_attn.out_proj` (the Gated DeltaNet layers), `self_attn.o_proj` (the attention
-layers) and `mlp.shared_expert.down_proj`. That is where the published uncensoring edits for this
-model live, so a server can offer each as an option beside the stock model and the refusal vector
+Qwen3.8-Flash-Next and the Qwen4 models (Qwen4-35B-A3B, which runs on the same engine) take
+`--lora NAME=DIR` too, on the three residual writers outside the routed experts:
+`linear_attn.out_proj` (the Gated DeltaNet layers), `self_attn.o_proj` (the attention layers) and
+`mlp.shared_expert.down_proj`, and on the output head, `lm_head`. The residual writers are where the
+published uncensoring edits for these models live, so a server can offer each as an option beside
+the stock model and the refusal vector
 ([Refusal steering](#refusal-steering-on-qwen38-flash-next)). Selection, `--default-lora`, the
 launchers and the `400 unknown_lora` error work as above; a request may also select a steering
 vector with `"graft"`, and the two apply together.
@@ -2929,8 +2934,23 @@ request that selects none keeps its tokens bit for bit (the LoRA launches are in
 adapter is loaded and do nothing for it), and so does an adapter whose `B` is zero. PEFT stores the
 Gated DeltaNet's value heads in the Hugging Face order; the artifact keeps the GGUF's, so the loader
 reorders an `out_proj` A's columns a head at a time. Startup refuses any other target (attention
-`q/k/v`, the gated projections, the shared expert's gate/up, the router, Vision, MTP), `target_parameters`
-and everything the dense loader refuses.
+`q/k/v`, the gated projections, the shared expert's gate/up, the router, the embedding, Vision, MTP),
+`target_parameters` and everything the dense loader refuses.
+
+**Head adapters.** An `lm_head` target adds `(alpha / r) * B (A h)` to the FP32 logits, where `h` is
+the final hidden state the head reads (after the final norm), before sampling, logprobs and grammar
+masks: on the first token after the prompt, on every decode round and on every column of an MTP or
+DFlash2 verification, so speculative and plain decoding give the same tokens. An adapter may hold
+only the head, such as
+[LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA)
+(its `peft/` directory: r=37, 248,320 x 37 `B`, 19 MiB on the GPU), which loads as published:
+
+```bash
+ninfer-serve Qwen4-35B-A3B-UD-IQ4_XS.ninfer --spec mtp --lora multilingual=/models/loras/qwen4-35b-multilingual-fix/peft
+```
+
+In a round where some requests select the head adapter and others do not, each request's logits
+are its own: the update skips the columns of the others.
 
 **Routed experts.** A LoRA on the 512 routed experts has no route: each expert's update would need
 its own intermediate inside the expert kernels. An abliteration's expert edit,

@@ -1,14 +1,19 @@
 #pragma once
 
-// LoRA adapters for Qwen3.8-Flash-Next, read from a PEFT checkpoint (adapter_config.json +
-// adapter_model.safetensors) and applied unmerged, per request (`--lora NAME=DIR`, "lora": "NAME").
+// LoRA adapters for the Qwen4Exp models (Qwen3.8-Flash-Next and the Qwen4 open-weight models such as
+// Qwen4-35B-A3B), read from a PEFT checkpoint (adapter_config.json + adapter_model.safetensors) and
+// applied unmerged, per request (`--lora NAME=DIR`, "lora": "NAME").
 //
 // Supported targets, each y = W x + s * B (A x) with s = lora_alpha / r (use_rslora: / sqrt(r)):
 //   model.language_model.layers.N.linear_attn.out_proj      the Gated DeltaNet output (GDN layers)
 //   model.language_model.layers.N.self_attn.o_proj          the gated attention output (QSA layers)
-//   model.language_model.layers.N.mlp.shared_expert.down_proj
-// These are every residual writer outside the routed experts, which is where the published
-// uncensoring adapters (huihui's abliteration as a LoRA, Heretic's MPOA) put their edit.
+//   model.language_model.layers.N.mlp.shared_expert.down_proj  (mlp.down_proj on a dense model)
+//   lm_head                                                  the output head: FP32 logits [vocab]
+// The layer targets are every residual writer outside the routed experts, which is where the
+// published uncensoring adapters (huihui's abliteration as a LoRA, Heretic's MPOA) put their edit.
+// The head target adds s * B (A h) to the logits of the final hidden state h (after the final
+// norm), as LPFchan's Qwen4-35B-A3B Multilingual-Fix adapter does; the MTP and DFlash2 drafters'
+// heads stay unadapted (verification applies it).
 //
 // PEFT names follow the Hugging Face checkpoint, whose Gated DeltaNet value heads are grouped (value
 // head i pairs with key head i / (value heads / key heads)); the artifact's GGUF weights keep them
@@ -56,6 +61,8 @@ struct LoraAdapter {
     float alpha       = 0;
     float scale       = 0;
     std::vector<LoraLayer> layers; // one per text layer
+    // lm_head: A [rank, hidden], B [vocab, rank] with the scale folded in.
+    std::optional<qwen3_5::LoraPair> head;
     // A digest of every tensor read (names, shapes, values), the scale and the routed ablation;
     // never zero. Part of the prefix identity of a request that selects the adapter.
     std::uint64_t digest          = 0;
@@ -66,7 +73,7 @@ struct LoraAdapter {
 
 // Reads and validates `source` against the model. Throws std::invalid_argument naming the adapter
 // and the first problem: not a plain-LoRA PEFT directory, a target with no route (any other module,
-// routed experts, MTP, Vision, embedding or head), a module on the wrong kind of layer, a shape of
+// routed experts, MTP, Vision or embedding), a module on the wrong kind of layer, a shape of
 // another model, only one of lora_A/lora_B, non-finite values, or a malformed routed ablation.
 [[nodiscard]] LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config);
 

@@ -281,11 +281,20 @@ ninfer_add_test(ninfer_qwen4_exp_steering_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_steering.cpp"
   LIBRARIES ninfer_model_loading)
 
-# Host only: the LoRA adapter loader (--lora NAME=DIR on Qwen3.8-Flash-Next) on a small geometry: the
-# three targets, the GDN out_proj's value-head reorder, the routed ablation, the digest, every refusal.
+# Host only: the LoRA adapter loader (--lora NAME=DIR on the Qwen4Exp models) on a small geometry: the
+# three layer targets and lm_head, the GDN out_proj's value-head reorder, the routed ablation, the
+# digest, every refusal.
 ninfer_add_test(ninfer_qwen4_exp_lora_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
   LIBRARIES ninfer_model_loading ninfer::json)
+
+# GPU, no artifact: the lm_head LoRA site at Qwen4-35B-A3B's head shape (hidden 2048, vocabulary
+# 248,320). Synthetic PEFT head adapters through the loader, the device table and the head call: each
+# selected column's FP32 logits move by (alpha / r) * B (A h) against FP64, an unselected one keeps its
+# bits; decode rows and verification rounds, eager and from a graph replayed with another selection.
+ninfer_add_test(ninfer_qwen4_exp_lora_head_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_head.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
 # GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT and NINFER_TEST_STEERING_VECTOR, a
 # GGUF control vector for the model): refusal steering (--graft NAME=PATH) through the Engine. The

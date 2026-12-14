@@ -7701,9 +7701,7 @@ std::uint64_t plan_lora(const ProgramOptions& options, const TextConfig& config,
     for (const auto& adapter : options.loras) {
         if (adapter->adapted_modules > 0) { rank = std::max(rank, (adapter->rank + 7) / 8 * 8); }
     }
-    const std::int32_t widest_input = static_cast<std::int32_t>(
-        std::max({config.gdn.value_width(), config.attention.query_width(),
-                  config.moe ? config.moe->shared_intermediate : config.dense->intermediate}));
+    const auto widest_input = static_cast<std::int32_t>(execution::lora_widest_input(config));
     // The workspace of one site at the widest call, with room for the arena's alignment.
     const std::size_t workspace = rank > 0 ? ops::lora_workspace_bytes(rank, widest_input, std::max(columns, 1)) + 256 : 0;
     return execution::lora_table_bytes(options.loras, config) + workspace;

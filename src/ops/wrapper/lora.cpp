@@ -21,7 +21,7 @@ bool aligned16(const void* pointer) {
     return (reinterpret_cast<std::uintptr_t>(pointer) & 15U) == 0;
 }
 
-// Byte extent of a [rows, columns] BF16 view with column stride nb[1].
+// Byte extent of a [rows, columns] BF16 or FP32 view with column stride nb[1].
 struct Extent {
     std::uintptr_t begin = 0;
     std::uintptr_t end   = 0;
@@ -30,13 +30,13 @@ struct Extent {
 Extent extent(const Tensor& t) {
     const auto begin = reinterpret_cast<std::uintptr_t>(t.data);
     const auto last  = static_cast<std::uintptr_t>(t.ne[1] - 1) * static_cast<std::uintptr_t>(t.nb[1]) +
-                      static_cast<std::uintptr_t>(t.ne[0]) * sizeof(std::uint16_t);
+                      static_cast<std::uintptr_t>(t.ne[0]) * static_cast<std::uintptr_t>(t.nb[0]);
     return {begin, begin + last};
 }
 
 bool overlaps(Extent a, Extent b) { return a.begin < b.end && b.begin < a.end; }
 
-// Whether two [rows, columns] BF16 views share an element. Row slices of one plane (the FFN's
+// Whether two [rows, columns] views of one dtype share an element. Row slices of one plane (the FFN's
 // [gate | up] columns) interleave, so their byte extents always intersect although no element is
 // shared: when both views step columns by the same stride and each column's run fits in it, they are
 // disjoint exactly when one run sits beside the other within the stride (modulo the stride, since
@@ -44,8 +44,8 @@ bool overlaps(Extent a, Extent b) { return a.begin < b.end && b.begin < a.end; }
 bool views_overlap(const Tensor& a, const Tensor& b) {
     if (!overlaps(extent(a), extent(b))) { return false; }
     const auto stride = static_cast<std::uint64_t>(a.nb[1]);
-    const auto run_a  = static_cast<std::uint64_t>(a.ne[0]) * sizeof(std::uint16_t);
-    const auto run_b  = static_cast<std::uint64_t>(b.ne[0]) * sizeof(std::uint16_t);
+    const auto run_a  = static_cast<std::uint64_t>(a.ne[0]) * static_cast<std::uint64_t>(a.nb[0]);
+    const auto run_b  = static_cast<std::uint64_t>(b.ne[0]) * static_cast<std::uint64_t>(b.nb[0]);
     if (a.ne[1] <= 1 || b.ne[1] <= 1 || a.nb[1] != b.nb[1] || stride == 0 || run_a > stride ||
         run_b > stride) {
         return true;
@@ -57,15 +57,17 @@ bool views_overlap(const Tensor& a, const Tensor& b) {
     return !(d >= run_a && d + run_b <= stride);
 }
 
-// A [rows, T] BF16 matrix view whose columns are contiguous runs of `rows` values.
-void require_matrix(const Tensor& t, std::int32_t columns, const char* what) {
-    if (t.dtype != DType::BF16 || t.data == nullptr) {
-        reject(std::string(what) + " must be a non-null BF16 tensor");
+// A [rows, T] matrix view (BF16, or FP32 where `fp32_allowed`) whose columns are contiguous runs of
+// `rows` values.
+void require_matrix(const Tensor& t, std::int32_t columns, const char* what, bool fp32_allowed = false) {
+    if (t.data == nullptr || !(t.dtype == DType::BF16 || (fp32_allowed && t.dtype == DType::FP32))) {
+        reject(std::string(what) + (fp32_allowed ? " must be a non-null BF16 or FP32 tensor"
+                                                 : " must be a non-null BF16 tensor"));
     }
     if (t.ne[0] <= 0 || t.ne[1] != columns || t.ne[2] != 1 || t.ne[3] != 1) {
         reject(std::string(what) + " must be [rows, T] with T the column map's columns");
     }
-    if (t.nb[0] != static_cast<std::int64_t>(sizeof(std::uint16_t)) ||
+    if (t.nb[0] != static_cast<std::int64_t>(t.dtype == DType::FP32 ? sizeof(float) : sizeof(std::uint16_t)) ||
         (columns > 1 && t.nb[1] < t.nb[0] * t.ne[0])) {
         reject(std::string(what) + " must hold each column's rows contiguously");
     }
@@ -116,7 +118,12 @@ void lora_apply(const Tensor& x, const LoraDown& down, std::span<const LoraUp> u
     }
     for (std::size_t o = 0; o < up.size(); ++o) {
         const LoraUp& output = up[o];
-        require_matrix(output.output, total, "an output");
+        require_matrix(output.output, total, "an output", /*fp32_allowed=*/true);
+        if (output.output.dtype != up[0].output.dtype) { reject("the outputs of one call must share a dtype"); }
+        if (output.output.dtype == DType::FP32 &&
+            ((reinterpret_cast<std::uintptr_t>(output.output.data) & 3U) != 0 || output.output.nb[1] % 4 != 0)) {
+            reject("an FP32 output and its column stride must be 4-byte aligned");
+        }
         if (output.rank_count < 8 || output.rank_count > kLoraMaxOutputRank ||
             output.rank_count % 8 != 0 || output.rank_offset < 0 || output.rank_offset % 8 != 0 ||
             output.rank_offset + output.rank_count > down.rank) {

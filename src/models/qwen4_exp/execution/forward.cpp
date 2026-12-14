@@ -857,6 +857,7 @@ void Forward::run_back(const ForwardBatch& batch, std::uint32_t begin, Tensor& l
     Tensor last    = work_->alloc(DType::BF16, {H, batch.logit_columns.ne[0]});
     ops::gather_columns(final_x, batch.logit_columns, last, s);
     ops::projection_fp32(last, parameters_.output_head, logits, s);
+    adapt_head(last, logits, batch.lora, batch.logit_columns.ne[0]);
 }
 
 void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
@@ -902,6 +903,16 @@ void Forward::adapt_mixer_output(const Tensor& x, Tensor& y) {
     if (lora_block_ == nullptr || !lora_call_.any()) { return; }
     auto scope = lora_work_->scope();
     apply_lora(lora_block_->mixer_output, x, y, lora_call_, *lora_work_, device_.stream);
+}
+
+void Forward::adapt_head(const Tensor& x, Tensor& logits, const Tensor& select, std::int32_t width) {
+    if (lora_ == nullptr || select.data == nullptr) { return; }
+    const LoraCall call = lora_call(select, width);
+    if (call.columns.rows * width != logits.ne[1]) {
+        throw std::logic_error("Qwen4Exp forward: the LoRA selection does not cover the logits' columns");
+    }
+    auto scope = lora_work_->scope();
+    apply_lora(lora_->head, x, logits, call, *lora_work_, device_.stream);
 }
 
 void Forward::drafter_tap(std::uint32_t layer, const Tensor& xa) {
@@ -1490,6 +1501,7 @@ void Forward::run_rows_back(const ForwardRowsBatch& batch, Tensor& logits) {
         auto scope     = work_->scope();
         Tensor final_x = mix(parameters_.final_mixer, residual_, nullptr);
         ops::projection_fp32(final_x, parameters_.output_head, logits, s);
+        adapt_head(final_x, logits, batch.lora, 1);
     }
     residual_ = Tensor{};
 }
@@ -1724,6 +1736,7 @@ void Forward::run_rows_verify_back(const ForwardRowsVerifyBatch& batch, Tensor& 
         auto scope     = work_->scope();
         Tensor final_x = mix(parameters_.final_mixer, residual_, nullptr);
         ops::projection_fp32(final_x, parameters_.output_head, logits, s);
+        adapt_head(final_x, logits, batch.lora, W);
     }
     residual_ = Tensor{};
 }

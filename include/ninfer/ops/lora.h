@@ -51,7 +51,7 @@ struct LoraDown {
     std::int32_t rank = 0;
 };
 
-// One updated output: per adapter slot, BF16 [N, rank_count] row-major (row n holds rank_count
+// One updated output (BF16 or FP32 [N, T]): per adapter slot, BF16 [N, rank_count] row-major (row n holds rank_count
 // contiguous values), or null where the slot does not touch this output. It reads rows
 // [rank_offset, rank_offset + rank_count) of the down-projected vector.
 struct LoraUp {
@@ -76,19 +76,22 @@ struct LoraUp {
  * Logical shapes:
  *   x is BF16 [K, T]: column t is K contiguous values at x + t * x.nb[1] bytes. Each output is BF16
  *   [N_o, T] with N_o contiguous values per column at output.nb[1]-byte column stride (a row slice
- *   of a wider plane is accepted). T = columns.rows * columns.width, 1 <= rows <= kLoraMaxRows.
+ *   of a wider plane is accepted), or FP32 [N_o, T] laid out the same way (the FP32 logits a head
+ *   adapter updates); every output of one call has the same dtype. T = columns.rows *
+ *   columns.width, 1 <= rows <= kLoraMaxRows.
  *
  * Supported domain:
  *   K a positive multiple of 8; down.rank in [8, kLoraMaxRank] and a multiple of 8; every
  *   rank_count a positive multiple of 8, at most kLoraMaxOutputRank, with rank_offset a multiple
  *   of 8 and rank_offset + rank_count <= down.rank; 1 to kLoraMaxOutputs outputs; slots in
  *   [-1, kLoraMaxAdapters) (host slots; device slots out of range select none). x, the A and B matrices are 16-byte aligned and x's column stride is a
- *   multiple of 16 bytes; outputs are 2-byte aligned. Outputs do not overlap x or each other.
+ *   multiple of 16 bytes; BF16 outputs are 2-byte aligned, FP32 outputs and their column stride
+ *   4-byte aligned. Outputs do not overlap x or each other.
  *
  * Numeric:
  *   The oracle evaluates the update in FP64 from the represented BF16 x, A, B and old output; the
- *   BF16 result is compared with it directly, so the one output rounding belongs to the Op's
- *   criterion. u is not a semantic boundary: accumulation order and precision are private. The
+ *   result is compared with it directly, so the one output rounding (to BF16, or to FP32 for an
+ *   FP32 output) belongs to the Op's criterion. u is not a semantic boundary: accumulation order and precision are private. The
  *   result of a column does not depend on the other columns of the call.
  *
  * Effects:

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string_view>
@@ -18,7 +19,7 @@ using peft::AdapterError;
 // never reused.
 constexpr std::uint64_t kLoraDigestVersion = 1;
 
-enum class Module : std::uint8_t { GdnOutput, AttentionOutput, SharedDown, DenseDown };
+enum class Module : std::uint8_t { GdnOutput, AttentionOutput, SharedDown, DenseDown, Head };
 
 const char* module_name(Module module) {
     switch (module) {
@@ -26,18 +27,28 @@ const char* module_name(Module module) {
     case Module::AttentionOutput: return "self_attn.o_proj";
     case Module::SharedDown: return "mlp.shared_expert.down_proj";
     case Module::DenseDown: return "mlp.down_proj";
+    case Module::Head: return "lm_head";
     }
     return "?";
 }
 
 struct ParsedName {
-    std::uint32_t layer = 0;
+    std::uint32_t layer = 0; // unused for the head
     Module module       = Module::GdnOutput;
     bool is_a           = false;
 };
 
+// ".lora_A.weight" or ".lora_B.weight", the rest of a tensor's name after its module.
+bool parse_half(std::string_view rest, const std::function<void(const std::string&)>& refuse) {
+    if (rest == ".lora_A.weight") { return true; }
+    if (rest != ".lora_B.weight") {
+        refuse("is not a lora_A or lora_B weight (DoRA magnitudes and LoRA biases are not supported)");
+    }
+    return false;
+}
+
 // "base_model.model." + ("model.language_model." | "model.") + "layers.N." + module +
-// (".lora_A.weight" | ".lora_B.weight").
+// (".lora_A.weight" | ".lora_B.weight"), or the output head "base_model.model.lm_head" + the half.
 ParsedName parse_name(const std::string& name, const AdapterError& error) {
     std::string_view rest(name);
     const auto take = [&](std::string_view prefix) {
@@ -45,12 +56,20 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
         rest.remove_prefix(prefix.size());
         return true;
     };
-    const auto refuse = [&](const std::string& why) { error.fail("tensor '" + name + "' " + why); };
+    const std::function<void(const std::string&)> refuse = [&](const std::string& why) {
+        error.fail("tensor '" + name + "' " + why);
+    };
     if (!take("base_model.model.")) { refuse("is not a PEFT LoRA tensor (no base_model.model. prefix)"); }
-    if (!take("model.language_model.") && !take("model.")) {
-        refuse("is outside the text model (Vision, MTP, embedding and head adapters are not supported)");
+    if (take("lm_head")) {
+        ParsedName out;
+        out.module = Module::Head;
+        out.is_a   = parse_half(rest, refuse);
+        return out;
     }
-    if (!take("layers.")) { refuse("is not in a text layer (Vision, MTP, embedding and head adapters are not supported)"); }
+    if (!take("model.language_model.") && !take("model.")) {
+        refuse("is outside the text model and not lm_head (Vision, MTP and embedding adapters are not supported)");
+    }
+    if (!take("layers.")) { refuse("is not in a text layer (Vision, MTP and embedding adapters are not supported)"); }
     std::size_t digits = 0;
     while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') { ++digits; }
     if (digits == 0 || digits > 6 || digits >= rest.size() || rest[digits] != '.') { refuse("has no layer index"); }
@@ -70,13 +89,9 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
                "abliteration's expert edit into routed_ablation.safetensors");
     } else {
         refuse("adapts a module with no LoRA route on Qwen4Exp (only linear_attn.out_proj, self_attn.o_proj, "
-               "and mlp.shared_expert.down_proj or, on a dense model, mlp.down_proj are supported)");
+               "mlp.shared_expert.down_proj or, on a dense model, mlp.down_proj, and lm_head are supported)");
     }
-    if (rest == ".lora_A.weight") {
-        out.is_a = true;
-    } else if (rest != ".lora_B.weight") {
-        refuse("is not a lora_A or lora_B weight (DoRA magnitudes and LoRA biases are not supported)");
-    }
+    out.is_a = parse_half(rest, refuse);
     return out;
 }
 
@@ -196,23 +211,27 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config
     const std::uint64_t hidden = config.hidden_size;
     for (const auto& [key, halves] : found) {
         const auto [layer, module] = key;
-        const std::string where    = "layer " + std::to_string(layer) + " " + module_name(module);
+        const bool head            = module == Module::Head;
+        const std::string where    = head ? std::string("lm_head") : "layer " + std::to_string(layer) + " " + module_name(module);
         error.require(!halves.a.empty() && !halves.b.empty(),
                       where + " has only " + (!halves.a.empty() ? "lora_A" : "lora_B"));
         const std::uint64_t in = module == Module::GdnOutput         ? config.gdn.value_width()
                                  : module == Module::AttentionOutput ? config.attention.query_width()
                                  : module == Module::SharedDown      ? config.moe->shared_intermediate
-                                                                     : config.dense->intermediate;
+                                 : module == Module::DenseDown       ? config.dense->intermediate
+                                                                     : hidden;
+        // Every layer site writes the residual stream; the head writes the vocabulary's logits.
+        const std::uint64_t out = head ? config.vocab_size : hidden;
         const auto& tensors = files.weights.tensors();
         const std::vector<std::uint64_t> a_shape{static_cast<std::uint64_t>(settings.rank), in};
-        const std::vector<std::uint64_t> b_shape{hidden, static_cast<std::uint64_t>(settings.rank)};
+        const std::vector<std::uint64_t> b_shape{out, static_cast<std::uint64_t>(settings.rank)};
         error.require(tensors.at(halves.a).shape == a_shape && tensors.at(halves.b).shape == b_shape,
                       where + " has lora_A/lora_B shapes that do not match this model at r=" +
                           std::to_string(settings.rank) + " (an adapter for another model?)");
         qwen3_5::LoraPair pair;
         pair.rank = settings.rank;
         pair.in   = static_cast<std::int32_t>(in);
-        pair.out  = static_cast<std::int32_t>(hidden);
+        pair.out  = static_cast<std::int32_t>(out);
         pair.a    = files.weights.read(halves.a, digest);
         pair.b    = files.weights.read(halves.b, digest);
         if (module == Module::GdnOutput) {
@@ -222,6 +241,10 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& config
         for (float& v : pair.b) { v *= settings.scale; }
         adapter.parameter_count += pair.a.size() + pair.b.size();
         ++adapter.adapted_modules;
+        if (head) {
+            adapter.head = std::move(pair);
+            continue;
+        }
         LoraLayer& target = adapter.layers[layer];
         (module == Module::SharedDown || module == Module::DenseDown ? target.ffn_down : target.mixer_output) =
             std::move(pair);
