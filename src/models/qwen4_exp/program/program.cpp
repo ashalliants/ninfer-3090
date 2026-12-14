@@ -4756,21 +4756,25 @@ private:
             // to fit it alone (vision_arena_item_tokens), so only several images together can overflow.
             const std::uint64_t need = execution::vision_arena_bytes(base.vision_plan);
             if (need > vision_arena_.bytes) {
-                throw std::invalid_argument(
+                // A RequestError, so the server answers 400 (a client fault, not one to retry) rather
+                // than 500.
+                throw RequestError(
+                    RequestErrorKind::MediaBudgetExceeded,
                     model_label(c_) + ": the images need " + std::to_string(need >> 20) +
-                    " MiB of device memory to encode, more than the " + std::to_string(vision_arena_.bytes >> 20) +
-                    " MiB image buffer of --partial-ram-residency holds (" + std::to_string(base.vision_plan.tokens) +
-                    " image tokens): send fewer images in one request");
+                        " MiB of device memory to encode, more than the " + std::to_string(vision_arena_.bytes >> 20) +
+                        " MiB image buffer of --partial-ram-residency holds (" + std::to_string(base.vision_plan.tokens) +
+                        " image tokens): send fewer or smaller images in one request");
             }
         } else if (const std::uint32_t need = frames_for(base.vision_plan.window_bytes) + frames_for(base.vision_plan.handoff_bytes),
                    most = residency_->frames() - residency_->frames() / 4;
                    need > most) {
-            throw std::invalid_argument(
-                "Qwen3.8-Flash-Next: the images need " +
-                std::to_string((static_cast<std::uint64_t>(need) * residency_->frame_stride()) >> 20) +
-                " MiB of device memory to encode, more than the expert cache can lend (" +
-                std::to_string((static_cast<std::uint64_t>(most) * residency_->frame_stride()) >> 20) +
-                " MiB): send fewer or smaller images");
+            throw RequestError(
+                RequestErrorKind::MediaBudgetExceeded,
+                model_label(c_) + ": the images need " +
+                    std::to_string((static_cast<std::uint64_t>(need) * residency_->frame_stride()) >> 20) +
+                    " MiB of device memory to encode, more than the expert cache can lend (" +
+                    std::to_string((static_cast<std::uint64_t>(most) * residency_->frame_stride()) >> 20) +
+                    " MiB): send fewer or smaller images");
         }
         base.rope_positions = data.positions;
         base.rope_delta     = data.rope_delta;

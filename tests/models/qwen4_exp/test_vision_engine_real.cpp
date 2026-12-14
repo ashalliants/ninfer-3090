@@ -28,6 +28,9 @@
 // --bench [--mtp K] [--generate N] CASE...: one Engine, each case (chart, scene, compare, wallpaper)
 // once per argument; prints prompt tokens, image tokens, vision and prefill seconds, decode tok/s and
 // the answer.
+//
+// NINFER_TEST_PARTIAL_RAM (any value): every Engine runs with --partial-ram-residency, so the images
+// encode in its dedicated device buffer rather than lent expert frames (default mode and --bench).
 
 #include "artifact/reader.h"
 #include "core/vram_budget.h"
@@ -184,6 +187,11 @@ EngineOptions base_options(const std::string& artifact, std::uint32_t max_contex
     // Flash-Next load with no way to raise it. Harmless where the real limit is high enough:
     // cudaHostAlloc is the real test either way.
     options.flash_next.allow_unlocked_host_memory = true;
+    // NINFER_TEST_PARTIAL_RAM: --partial-ram-residency, whose images encode in their own device
+    // buffer instead of lent expert frames (#764); also what lets a 32 GB host (WSL) run this test.
+    if (std::getenv("NINFER_TEST_PARTIAL_RAM") != nullptr) {
+        options.flash_next.partial_ram_residency = true;
+    }
     return options;
 }
 

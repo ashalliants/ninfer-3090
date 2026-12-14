@@ -345,7 +345,13 @@ What the conversion and the engine handle for this checkpoint:
   of the device plan, so the expert cache is sized without it): the handoff at its start, held until the
   prompt's last call as a lent handoff is, the window after it. The frontend's per-image bound
   (`--vision-max-merged`) is lowered to the largest item that fits (`vision_arena_item_tokens`), so
-  larger images are downscaled rather than refused. Not yet run on a GPU with a real artifact.
+  larger images are downscaled rather than refused. Run on an RTX 3090 (WSL, 2026-12-14) with the
+  UD-IQ4_XS artifact plus Unsloth's `mmproj-BF16.gguf` grafted by `add_mmproj`: the bound is 6,641
+  merged tokens (window 483 MiB and handoff 25.8 MiB at 6,592 tokens, encoded in 2.4 s); photos of
+  768 x 1024 up to 5388 x 3368 were described correctly, two images of 5,936 tokens together encoded
+  in one pass, and two of 10,780 tokens were refused (524 MiB needed). That refusal, and the lent-frame
+  one, are `RequestError(MediaBudgetExceeded)`, so the server answers 400, not 500 (a client would
+  retry a 500). The warm-up encode takes about 0.1 s on Linux.
 - **CPU miss service.** The service now covers [2048, 512] experts and Q8_0, with an AVX2 decoder.
   `--cpu-verify-misses` and `--prefill-cpu-share` are accepted for this model. When every expert of a
   call is cached, the planning kernel returns at once (4.4 us instead of 13.8).

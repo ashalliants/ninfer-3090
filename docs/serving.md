@@ -148,10 +148,13 @@ different from the Qwen3.5 models:
   images and video the same way, from an artifact with its own mmproj (its tower's merger projects to
   2048); see [weight conversion](weight-conversion.md) for adding it to an artifact already converted.
   With `--partial-ram-residency` the expert cache lends nothing, so images encode in a 512 MiB device
-  buffer of their own instead, taken from the expert cache at startup (about 300 experts of
-  Qwen4-35B-A3B's, which then get RAM slots). An image too large for it is downscaled to fit (startup
-  prints the largest size it keeps), and a request whose images together do not fit is
-  refused with "send fewer images in one request". This is the mode for a 32 GB Windows machine: full
+  buffer of their own instead, taken from the expert cache at startup (up to about 300 of
+  Qwen4-35B-A3B's experts, which then get RAM slots; fewer when the card had room to spare). An image
+  too large for it is downscaled to fit: startup prints the largest size it keeps, 6,641 image tokens
+  (about 6.8 megapixels) for Qwen4-35B-A3B, so a 4000 x 3000 or 5388 x 3368 photo is read at about that
+  size (measured on an RTX 3090: about 2.4 s to encode). A request whose images together do not fit is
+  refused with HTTP 400 (`media_budget_exceeded`, "send fewer or smaller images in one request"): a
+  768 x 1024 photo with a 2418 x 2192 one fit, a 4000 x 3000 photo with a 1795 x 2397 one did not. This is the mode for a 32 GB Windows machine: full
   residency pins every expert in one allocation (about 17 GiB for Qwen4-35B-A3B with its tower), which
   Windows can refuse even with more RAM free; startup then stops naming `--partial-ram-residency` (#764).
 - **DSpark speculation** (Inkling-2, `--spec dspark [--draft-tokens N] [--draft-min-p P] [--dspark-adaptive on|off]`):
