@@ -337,7 +337,13 @@ What the conversion and the engine handle for this checkpoint:
   select with a bin-overflow fallback, and its scratch is sized by the envelope. `ninfer_qsa_test`
   covers selection over 262K blocks, a small context in a 1M envelope and attention at position
   1,000,000. KV pages grow into expert-cache frames only as a chat grows, so a short chat at 1M keeps
-  79.3% of the experts cached (79.6% at 262K).
+  79.3% of the experts cached (79.6% at 262K). With one lane (`--max-concurrency 1`) that holds for
+  a request that leaves `max_tokens` out as well: it is admitted with its prompt and one 4,096-token
+  unit of output (at least the pool's 32,768-token base) and grows a unit at a time as it decodes
+  (issue #765; `program/lazy_kv_extent.h`). Before, its output limit was the rest of the context, so
+  admission backed the whole `--max-context` pool before the first token (the report measured 12 GiB
+  and 43% of the expert frames at 1M on a V100). With several lanes each request still backs its whole output
+  limit at admission: a growth part-way through could meet another lane's lent frames or VRAM.
 - **Vision (images and video).** Unsloth's `mmproj-BF16.gguf` is the same Qwen3.5 tower as
   Flash-Next's (27 blocks of width 1152, two temporal frames, a 2 x 2 merger, no deepstack) with the
   merger projecting to 2048, so `--mmproj` converts it unchanged and the engine runs it through

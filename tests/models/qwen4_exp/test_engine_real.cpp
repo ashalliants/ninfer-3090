@@ -13,7 +13,10 @@
 //      short/long alternations stay within the OS video-memory budget at every sample, and greedy
 //      ids repeat. --kv-cycle runs only this check.
 //
-//   ninfer_qwen4_exp_engine_real_test [TOKENS] [--generate N] [--max-context N] [--kv-cycle]
+//   4. --lazy-kv [--mtp K] runs only lazy_kv_growth (issue #765): an uncapped request on a lone lane
+//      grows its KV part-way through decode and matches the same request capped, token for token.
+//
+//   ninfer_qwen4_exp_engine_real_test [TOKENS] [--generate N] [--max-context N] [--kv-cycle] [--lazy-kv [--mtp K]]
 //
 // Bench mode: one Engine, then each job in order (a prompt and greedy output tokens with model
 // stops disabled, so every request runs to N). Reports prefill and decode tok/s per job; the
@@ -515,6 +518,54 @@ bool kv_cycle(const std::string& artifact, const std::vector<TokenId>& prompt, c
                 kept ? "ok" : "FAIL", static_cast<unsigned long long>(first_usage >> 20),
                 static_cast<unsigned long long>(last_usage >> 20));
     return ok && sampled && over == 0 && kept;
+}
+
+bool same(const char* label, const std::vector<TokenId>& reference, const std::vector<TokenId>& ids);
+
+// A lone lane's lazily grown KV (issue #765): a request that leaves its output uncapped takes its
+// prompt and one 4,096-token unit at admission, not the whole --max-context, and grows a unit at a
+// time as it decodes. A 4,000-token prompt on a 1,024-token base is admitted with 8,192 positions,
+// so 4,400 greedy tokens (MTP on) cross a growth part-way through decode. The uncapped request
+// (output limit = the whole context, cancelled after 4,400 tokens) must match the capped one token
+// for token, and a short request after both repeats its ids (the pool shrank back consistently).
+// The Program logs each growth ("KV pool grew to ...").
+bool lazy_kv_growth(const std::string& artifact, const std::vector<TokenId>& prompt,
+                    const std::vector<TokenId>& long_part, std::uint32_t mtp) {
+    constexpr std::uint32_t kContext = 65'536, kTokens = 4'400;
+    std::vector<TokenId> long_prompt;
+    while (long_prompt.size() < 4'000) { long_prompt.insert(long_prompt.end(), long_part.begin(), long_part.end()); }
+    long_prompt.resize(4'000);
+    EngineOptions options                = base_options(artifact, kContext);
+    options.flash_next.save_expert_state = false;
+    options.flash_next.kv_base_tokens    = 1024;
+    if (mtp > 0) {
+        options.speculative.backend      = SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = mtp;
+    }
+    Engine engine(options);
+    const Run small = generate(engine, prompt, 8);
+    print_run("lazy kv, short prompt", small, prompt.size());
+    const Run capped = generate(engine, long_prompt, kTokens);
+    print_run("lazy kv, capped (grows past 8,192 positions)", capped, long_prompt.size());
+    // Uncapped: the output limit is the rest of the context; cancelled once kTokens are committed.
+    RequestOptions request;
+    request.execution.requested_output_tokens = kContext;
+    request.execution.allow_prefix_reuse      = false;
+    request.execution.sampling.temperature    = 0.0F;
+    request.stop.include_model_defaults       = false;
+    request.output.raw                        = true;
+    CancelSink sink(kTokens);
+    auto handle = engine.submit(engine.prepare_tokens(long_prompt, false), request, OutputConsumerMode::Streaming,
+                                GenerationObservationOptions{.live_timings = true});
+    auto result = handle.wait(&sink, CancellationView([&sink] { return sink.cancelled(); }));
+    std::printf("lazy kv, uncapped: %zu tokens before the cancel\n", result.generated_token_ids.size());
+    bool ok = capped.ids.size() == kTokens && result.generated_token_ids.size() >= kTokens;
+    if (!ok) { std::printf("FAIL: lazy kv: %zu capped / %zu uncapped tokens\n", capped.ids.size(), result.generated_token_ids.size()); }
+    result.generated_token_ids.resize(std::min<std::size_t>(result.generated_token_ids.size(), kTokens));
+    ok = same("lazy kv, uncapped against capped", capped.ids, result.generated_token_ids) && ok;
+    const Run again = generate(engine, prompt, 8);
+    ok = same("lazy kv, short prompt after the growths", small.ids, again.ids) && ok;
+    return ok;
 }
 
 bool same(const char* label, const std::vector<TokenId>& reference, const std::vector<TokenId>& ids) {
@@ -1906,7 +1957,8 @@ int main(int argc, char** argv) {
         }
         std::string tokens_arg = "@" + std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids";
         std::uint32_t generate_tokens = 48, max_context = 8192, prompt_tokens = 300;
-        bool kv_cycle_only = false, cache_mode = false, resident_mode = false;
+        std::uint32_t lazy_mtp = 0;
+        bool kv_cycle_only = false, lazy_kv_only = false, cache_mode = false, resident_mode = false;
         std::vector<std::string> cache_args;
         if (!args.empty() && (args.front() == "--cache" || args.front() == "--resident")) {
             cache_mode    = args.front() == "--cache";
@@ -1917,6 +1969,10 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < args.size(); ++i) {
             if (args[i] == "--kv-cycle") {
                 kv_cycle_only = true;
+            } else if (args[i] == "--lazy-kv") {
+                lazy_kv_only = true;
+            } else if (args[i] == "--mtp" && i + 1 < args.size()) {
+                lazy_mtp = static_cast<std::uint32_t>(std::stoul(args[++i]));
             } else if (args[i] == "--generate" && i + 1 < args.size()) {
                 generate_tokens = static_cast<std::uint32_t>(std::stoul(args[++i]));
             } else if (args[i] == "--max-context" && i + 1 < args.size()) {
@@ -1951,6 +2007,11 @@ int main(int argc, char** argv) {
             }
             return cache_check(artifact, cache_args, long_prompt, fixture("ppl_tokens-doc", 600),
                                fixture("ppl_tokens-code", 200));
+        }
+        if (lazy_kv_only) {
+            const bool grown = lazy_kv_growth(artifact, prompt, long_prompt, lazy_mtp);
+            std::printf(grown ? "qwen4_exp lazy kv passed\n" : "FAIL: qwen4_exp lazy kv\n");
+            return grown ? 0 : 1;
         }
         if (kv_cycle_only) {
             const bool cycled = kv_cycle(artifact, prompt, long_prompt);

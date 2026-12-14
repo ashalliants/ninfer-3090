@@ -49,6 +49,12 @@ ninfer_add_test(ninfer_qwen4_exp_endpoint_room_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_endpoint_room.cpp"
   LIBRARIES ninfer_core)
 
+# Host only, header only: a lone lane's lazily grown KV extent (issue #765): what a request takes at
+# admission and how far it grows before each decode round or forced step.
+ninfer_add_test(ninfer_qwen4_exp_lazy_kv_extent_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lazy_kv_extent.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
@@ -162,6 +168,13 @@ set_tests_properties(ninfer_qwen4_exp_resident_resume_test PROPERTIES SKIP_RETUR
 ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_mtp_test
   ninfer_qwen4_exp_engine_real_test --resident --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_resident_resume_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# GPU, real artifact with the MTP drafter (skips otherwise): lazy_kv_growth, the engine test's --lazy-kv
+# mode (issue #765). An uncapped request on a lone lane grows its KV part-way through decode (MTP
+# verifications included) and matches the same request capped, token for token.
+ninfer_add_test_variant(ninfer_qwen4_exp_lazy_kv_real_test
+  ninfer_qwen4_exp_engine_real_test --lazy-kv --mtp 2)
+set_tests_properties(ninfer_qwen4_exp_lazy_kv_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips otherwise): endpoint_room_check, the engine test's --endpoint-room mode. A
 # 40-turn chat through the frontend on a 512 MiB (the minimum) Host tier never skips its endpoint, and the tier fills.
