@@ -2,6 +2,7 @@
 #include "runtime/engine/context_cache/resource_manager.h"
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -957,6 +958,89 @@ void test_rewind_evaluation_preserves_sources_until_binding() {
                 f.program.valid_checkpoint(leased) && f.program.valid_checkpoint(shared) &&
                 early.source.private_points == std::vector<Handle>{anchor},
             "anchor rewind retained a deeper input replay or released its leased history");
+}
+
+// A dialogue's first turn, as the OpenAI default policy publishes it (#769): its input point and
+// the implicit public entry at the end of its prompt (one shared state), and its endpoint. The
+// next turn's client renders the reply to different tokens, so it resumes from the public entry,
+// as a new owner, and publishes its own input point and endpoint.
+struct SecondTurn {
+    Fixture f{80};
+    Handle system, input, shared, endpoint, next_input, next_endpoint;
+    Fixture::Token first = 0, second = 0;
+
+    SecondTurn() {
+        system = f.program.add({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {f.program.host_block(16)});
+        f.publish(system);
+        Key turn(25);
+        std::iota(turn.begin(), turn.end(), 1);
+        const Base one{.tokens = turn};
+        first = f.begin(one, system);
+        const Key prompt(turn.begin(), turn.begin() + 20);
+        const auto prompt_state = f.program.host_block(16);
+        input                   = f.program.add(prompt, {prompt_state}, Role::InputReplay);
+        shared                  = f.program.add(prompt, {prompt_state});
+        f.cache.publish(f.program, first, input);
+        f.cache.publish(f.program, first, shared);
+        endpoint = f.program.add(turn, {f.program.host_block(16)}, Role::Continuation);
+        f.cache.publish(f.program, first, endpoint);
+        f.cache.finish(f.program, first, one, f.next_order);
+
+        Key follow = prompt;
+        for (std::uint32_t token = 100; token < 111; ++token) { follow.push_back(token); }
+        const Base two{.tokens = follow};
+        second     = f.begin(two, shared);
+        next_input = f.program.add(follow, {f.program.host_block(16)}, Role::InputReplay);
+        f.cache.publish(f.program, second, next_input);
+        Key reply = follow;
+        reply.insert(reply.end(), {111, 112, 113});
+        next_endpoint = f.program.add(reply, {f.program.host_block(16)}, Role::Continuation);
+        f.cache.publish(f.program, second, next_endpoint);
+        f.cache.finish(f.program, second, two, f.next_order);
+    }
+
+    // Frees Host one more block at a time until `handle` goes; whether `kept` survived it.
+    bool releases_before(Handle handle, Handle kept) {
+        for (std::size_t step = 1; step < 8 && f.program.valid_checkpoint(handle); ++step) {
+            const auto victims = f.cache.host_victims(f.program, 16 * step, std::nullopt);
+            if (!victims) { return false; }
+            auto cursor = f.cache.begin_reclaim(f.program);
+            f.cache.commit_host_victims(f.program, *victims, cursor);
+        }
+        return !f.program.valid_checkpoint(handle) && f.program.valid_checkpoint(kept);
+    }
+};
+
+void test_dialogue_resumed_from_its_own_prompt_entry_keeps_its_new_prompt() {
+    SecondTurn turn;
+    require(turn.f.cache.retention(turn.second).reused,
+            "resuming from the end of the dialogue's own prompt was not a resume of the dialogue");
+    // The old prompt's entry only serves an edit of turn two; the new input point serves the next
+    // turn. Ranking that entry as a shared prefix kept it, and every later turn recomputed all
+    // the turns after it.
+    require(turn.releases_before(turn.shared, turn.next_input),
+            "a dialogue's own prompt entry outranked its next turn's input point");
+}
+
+void test_a_passed_prompt_entry_goes_before_the_turn_above_it() {
+    SecondTurn turn;
+    // As Native leaves it: the first turn's own points are gone, its prompt entry is not.
+    require(turn.f.cache.erase(turn.f.program, turn.input) &&
+                turn.f.cache.erase(turn.f.program, turn.endpoint),
+            "fixture could not drop the first turn's own points");
+    // The second turn's input point passed the old entry, which now only serves an edit of turn
+    // two: it costs less than even the latest reply.
+    const auto victims = turn.f.cache.host_victims(turn.f.program, 32, std::nullopt);
+    require(victims && *victims == std::vector<Handle>{turn.shared},
+            "a passed prompt entry was priced as the next turn's fallback");
+}
+
+void test_a_second_use_of_a_prompt_entry_shares_it() {
+    SecondTurn turn;
+    // Another request with the same prompt: now the entry is genuinely shared.
+    turn.f.use_shared(turn.shared);
+    require(turn.releases_before(turn.next_input, turn.shared),
+            "a prompt entry two requests used lost its shared-prefix retention");
 }
 
 void test_waiting_source_survives_catalog_replacement_and_transfers_ownership() {
@@ -3730,6 +3814,9 @@ int main() {
         test_private_role_wins_same_position_without_erasing_shared();
         test_resume_preserves_owner_and_does_not_create_a_hit();
         test_rewind_evaluation_preserves_sources_until_binding();
+        test_dialogue_resumed_from_its_own_prompt_entry_keeps_its_new_prompt();
+        test_a_passed_prompt_entry_goes_before_the_turn_above_it();
+        test_a_second_use_of_a_prompt_entry_shares_it();
         test_waiting_source_survives_catalog_replacement_and_transfers_ownership();
         test_waiting_sources_preserve_other_readers_and_obey_revocation_order();
         test_waiting_retention_allows_demotion_but_not_optional_deletion();

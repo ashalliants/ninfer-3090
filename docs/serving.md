@@ -2135,6 +2135,12 @@ The automatic candidate precedes the message closing tokens, allowing reuse when
 body grows and its previous tokens remain an exact prefix. An explicit marker keeps its requested
 location. Responses applies this policy after expanding stored history.
 
+The next turn of the same conversation resuming from the automatic candidate counts as that
+conversation continuing, not as another request sharing the prefix. Once a later turn's prompt
+has been cached past it, an entry no other request used is released first when the Host cache is
+full, so each turn resumes from the conversation's newest prompt rather than an old one. A second
+request using the entry marks it shared.
+
 One request carries at most four writes. Explicit markers take precedence: four explicit candidates
 leave no extra slot for an automatic candidate. If more explicit markers appear in the history, the
 latest four remain write candidates. Exact reads of already-published prefixes do not require the

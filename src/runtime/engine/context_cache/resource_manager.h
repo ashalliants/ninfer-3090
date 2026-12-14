@@ -366,7 +366,17 @@ public:
                     }
                     if (choice.take_over) { token = owner->token; }
                 } else if (auto* shared = find_shared(choice.shared_entry)) {
-                    shared->priority = {.reused = true, .last_demand = used_at};
+                    if (shared->turn_end && !shared->continued) {
+                        // The entry at the end of a dialogue's own prompt (the OpenAI default
+                        // implicit candidate at the latest message). Its first use is that
+                        // dialogue's next turn: a resume of the dialogue, as from its own input
+                        // point, not evidence that another request shares the prefix (#769).
+                        shared->continued = true;
+                        priority          = {.reused = true, .last_demand = used_at};
+                        proven_frontier   = choice.source.reused_tokens;
+                    } else {
+                        shared->priority = {.reused = true, .last_demand = used_at};
+                    }
                 }
             }
             if (!token) {
@@ -408,18 +418,32 @@ public:
         if (summary.role == CheckpointRole::SharedPrefix) {
             if (std::none_of(shared_.begin(), shared_.end(),
                              [&](const auto& entry) { return entry.handle == handle; })) {
+                const auto* owner = find_owner(token);
                 shared_.push_back(
                     {.handle   = handle,
                      .ordinal  = ++ordinal_,
                      .priority = demand_priority(program.checkpoint_key(handle, summary.frontier)),
                      .retained_at = ++clock_,
-                     .since       = unproven_turnovers_});
+                     .since       = unproven_turnovers_,
+                     .publisher   = token,
+                     .turn_end    = owner && std::any_of(owner->points.begin(), owner->points.end(),
+                                                         [&](const auto& point) {
+                                                          return same_input(program, point, handle);
+                                                      })});
                 index_.insert(program, handle, summary.frontier);
             }
         } else {
             auto* owner = find_owner(token);
             if (!owner) {
                 throw std::logic_error("checkpoint publication lost continuation owner");
+            }
+            if (summary.role == CheckpointRole::InputReplay) {
+                for (auto& shared : shared_) {
+                    if (shared.publisher == token &&
+                        same_input(program, {handle, summary.role}, shared.handle)) {
+                        shared.turn_end = true;
+                    }
+                }
             }
             const auto observed = demand_priority(program.checkpoint_key(handle, summary.frontier));
             if (summary.role == CheckpointRole::InputReplay && observed.reused &&
@@ -1348,7 +1372,24 @@ private:
         std::uint64_t retained_at;
         bool pinned = false;
         std::uint64_t since = 0; // as Point::since
+        OwnerToken publisher = 0;
+        // Published with its dialogue's input point, at the end of that request's prompt; and
+        // whether that dialogue has since continued from it (adopt).
+        bool turn_end  = false;
+        bool continued = false;
     };
+
+    // Whether `point` is an input point at the same place as `shared`.
+    [[nodiscard]] static bool same_input(Program& program, const Point& point, Handle shared) {
+        if (point.role != CheckpointRole::InputReplay || !program.valid_checkpoint(point.handle) ||
+            !program.valid_checkpoint(shared)) {
+            return false;
+        }
+        const auto frontier = program.checkpoint_metadata(point.handle).frontier;
+        return frontier == program.checkpoint_metadata(shared).frontier &&
+               program.checkpoint_key(point.handle, frontier) ==
+                   program.checkpoint_key(shared, frontier);
+    }
 
     static bool contains(std::span<const Handle> handles, Handle handle) {
         return std::find(handles.begin(), handles.end(), handle) != handles.end();
@@ -1693,6 +1734,59 @@ private:
         return *evaluation.retained;
     }
 
+    // A prompt-end entry (Shared::turn_end) that no other request has used, once a later input
+    // point on its lineage survives, only serves an edit of the turn it ended: the next turn
+    // resumes from that input point. Priced by recovery loss alone it cost everything back to the
+    // previous fallback while the input point above it cost only the turn between them, so a full
+    // tier kept the old entry, released the dialogue's newest prompt, and every later turn
+    // recomputed from the old entry (#769). Releasing such an entry therefore costs one token: not
+    // zero, as losing an edit is still a loss and a release that loses nothing still goes first
+    // (as stored_loss ranks a restorable loss).
+    struct ClosedSplit {
+        std::vector<Handle> open;   // priced as before
+        std::vector<Handle> closed; // passed prompt-end entries
+    };
+
+    // The loss of releasing open and closed together, `open_loss` being open's against survivors
+    // that exclude closed.
+    [[nodiscard]] static std::uint64_t closed_split_loss(const ClosedSplit& split,
+                                                         std::uint64_t open_loss) {
+        return split.closed.empty() ? open_loss : std::max<std::uint64_t>(1, open_loss);
+    }
+
+    [[nodiscard]] ClosedSplit split_closed(Program& program,
+                                           std::span<const Handle> removed) const {
+        ClosedSplit out;
+        for (const auto handle : removed) {
+            (passed_prompt_end(program, handle, removed) ? out.closed : out.open).push_back(handle);
+        }
+        return out;
+    }
+
+    // Whether `handle` is an unused prompt-end entry below a surviving later input point.
+    [[nodiscard]] bool passed_prompt_end(Program& program, Handle handle,
+                                         std::span<const Handle> removed) const {
+        const auto shared = std::find_if(shared_.begin(), shared_.end(),
+                                         [&](const auto& entry) { return entry.handle == handle; });
+        if (shared == shared_.end() || !shared->turn_end || shared->pinned ||
+            shared->priority.reused || !program.valid_checkpoint(handle)) {
+            return false;
+        }
+        const auto frontier = program.checkpoint_metadata(handle).frontier;
+        const auto key      = program.checkpoint_key(handle, frontier);
+        for (const auto& owner : owners_) {
+            for (const auto& point : owner.points) {
+                if (point.role != CheckpointRole::InputReplay || contains(removed, point.handle) ||
+                    !program.valid_checkpoint(point.handle) ||
+                    program.checkpoint_metadata(point.handle).frontier <= frontier) {
+                    continue;
+                }
+                if (program.checkpoint_key(point.handle, frontier) == key) { return true; }
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] std::uint64_t recovery_loss(Program& program, std::span<const Handle> removed,
                                               std::span<const Handle> kept,
                                               const Evaluation& evaluation) const {
@@ -1724,12 +1818,18 @@ private:
             } else if (const auto* prepared = retained_loss(program, evaluation)) {
                 // The survivors here are the retained set less `sources`, which is what the
                 // prepared table answers without rebuilding and sorting the set per candidate.
-                facts.loss = stored_loss(sources, (*prepared)(sources, {}));
+                const auto split = split_closed(program, sources);
+                facts.loss       = closed_split_loss(
+                    split, split.open.empty()
+                                     ? 0
+                                     : stored_loss(sources, (*prepared)(split.open, split.closed)));
             } else {
-                facts.loss = stored_loss(
-                    sources, recovery_loss(program, sources,
-                                           action_survivors(program, sources, facts, evaluation),
-                                           evaluation));
+                const auto split = split_closed(program, sources);
+                facts.loss       = closed_split_loss(
+                    split, stored_loss(sources, recovery_loss(program, split.open,
+                                                                    action_survivors(program, sources,
+                                                                                     facts, evaluation),
+                                                                    evaluation)));
             }
         }
         return *facts.loss;
@@ -1965,7 +2065,8 @@ private:
             if (sources.empty()) { sources.push_back(*admission.checkpoint); }
             auto other = std::vector<Handle>(kept.begin(), kept.end());
             std::erase_if(other, [&](auto handle) { return contains(sources, handle); });
-            return recovery_loss(program, sources, other, evaluation);
+            const auto split = split_closed(program, sources);
+            return closed_split_loss(split, recovery_loss(program, split.open, other, evaluation));
         }
         return 0;
     }
@@ -2003,7 +2104,11 @@ private:
             if (const auto* prepared = retained_loss(program, evaluation)) {
                 auto sources = admission->sources;
                 if (sources.empty()) { sources.push_back(*admission->checkpoint); }
-                return (*prepared)(sources, gone) > loss;
+                const auto split = split_closed(program, sources);
+                auto absent      = split.closed;
+                absent.insert(absent.end(), gone.begin(), gone.end());
+                const auto saved = split.open.empty() ? 0 : (*prepared)(split.open, absent);
+                return closed_split_loss(split, saved) > loss;
             }
         }
         const auto kept = preserving ? retained(program, evaluation)
@@ -2198,6 +2303,17 @@ private:
         return admission.frontier - fallback;
     }
 
+    // The loss commit_release books for `handles` when the quote did not carry one.
+    [[nodiscard]] std::uint64_t committed_loss(Program& program,
+                                               std::span<const Handle> handles) const {
+        const auto split = split_closed(program, handles);
+        return closed_split_loss(
+            split, stored_loss(handles, split.open.empty()
+                                            ? 0
+                                            : program.checkpoint_recovery_loss(
+                                                  split.open, surviving(program, handles))));
+    }
+
     void commit_release(Program& program, std::span<const Handle> handles, ReclaimCursor& cursor,
                         std::optional<std::uint64_t> quoted_loss = std::nullopt) {
         if (handles.empty()) { return; }
@@ -2205,13 +2321,9 @@ private:
             throw std::logic_error("cache release lacks waiting-source revocation rights");
         }
         notify_releasing(program, handles);
-        const auto loss =
-            cursor.gain_limit && !superseded_only(handles)
-                ? (quoted_loss
-                       ? *quoted_loss
-                       : stored_loss(handles, program.checkpoint_recovery_loss(
-                                                  handles, surviving(program, handles))))
-                : 0;
+        const auto loss = cursor.gain_limit && !superseded_only(handles)
+                              ? (quoted_loss ? *quoted_loss : committed_loss(program, handles))
+                              : 0;
         for (const auto handle : handles) {
             if (!erase(program, handle, cursor.rights)) {
                 throw std::logic_error("quoted cache release changed before commit");
