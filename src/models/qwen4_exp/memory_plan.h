@@ -52,6 +52,8 @@ struct HostMemoryDemand {
     // RLIMIT_MEMLOCK check below becomes a warning, like the Windows WDDM pin_cap already is, rather
     // than a startup refusal.
     bool lock_limit_advisory = false;
+    // The model named in summary()'s lines (model_label: "Qwen4-35B-A3B", "Qwen3.8-Flash-Next", ...).
+    std::string model = "the model";
 };
 
 struct HostMemoryLedger {

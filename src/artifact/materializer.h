@@ -17,6 +17,14 @@ namespace ninfer::artifact {
 
 class Reader;
 
+// The one pinned Host block that holds a plan's pinned weights could not be allocated. Raised only
+// for that block (not for the load's upload staging slots, which fail the same way with the same
+// text) so a caller can tell the weights' pin from a later one; the message is the allocator's own.
+class PinnedWeightBlockError : public ArtifactError {
+public:
+    using ArtifactError::ArtifactError;
+};
+
 struct DevicePlacement {
     ObjectHandle object;
     std::uint64_t offset    = 0;

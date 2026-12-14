@@ -405,8 +405,12 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         throw ArtifactError("pinned Host backing exceeds size_t");
     }
     if (!plan.pinned_objects.empty()) {
-        out.pinned_ = std::make_unique<PinnedHostBuffer>(
-            static_cast<std::size_t>(plan.pinned_capacity_bytes));
+        try {
+            out.pinned_ = std::make_unique<PinnedHostBuffer>(
+                static_cast<std::size_t>(plan.pinned_capacity_bytes));
+        } catch (const std::runtime_error& error) {
+            throw PinnedWeightBlockError(error.what());
+        }
         auto* const block          = static_cast<std::byte*>(out.pinned_->data());
         std::uint64_t previous_end = 0;
         for (const auto& placement : plan.pinned_objects) {

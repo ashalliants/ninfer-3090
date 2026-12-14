@@ -59,6 +59,11 @@ Every value is stored as the source holds it, with the one exception below.
   the same GGUF. The artifact is bound to this volume's id and the server refuses any other. It is a
   separate 11.7 GB file, read on every prompt.
 - **No vision tower.** This conversion was run without Unsloth's `mmproj`, so the file takes text only.
+  To add images, graft Unsloth's `mmproj-BF16.gguf` onto it with `python -m tools.convert.add_mmproj BASE
+  MMPROJ OUT` (it writes a new 21.8 GB file; give its n-gram volume the new name, `OUT.ngram`) and serve
+  it with `--vision`. With `--partial-ram-residency` images encode in a 512 MiB VRAM buffer taken from the
+  expert cache, and photos above about 6.8 megapixels are downscaled to fit it (run on an RTX 3090 under
+  WSL, from the first release after v0.25.0).
 
 ## Files
 

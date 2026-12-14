@@ -353,6 +353,19 @@ What the conversion and the engine handle for this checkpoint:
   noise) and it holds 10 MiB of VRAM between images; figures in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). `python -m tools.convert.add_mmproj BASE MMPROJ OUT` adds the
   tower to an artifact already converted, copying every base object unchanged, so the 60 GB GGUF is
   not streamed again; the vision artifact on the V100 router was made that way (39.5 GB).
+  With `--partial-ram-residency` (#764: the only mode that starts on a 32 GB Windows machine, where
+  Windows refused the full mode's single ~17 GiB pin with 22 GiB free) the frame pool lends nothing, so
+  the encode runs in a dedicated 512 MiB device buffer instead (`kPartialVisionArenaBytes`, a fixed term
+  of the device plan, so the expert cache is sized without it): the handoff at its start, held until the
+  prompt's last call as a lent handoff is, the window after it. The frontend's per-image bound
+  (`--vision-max-merged`) is lowered to the largest item that fits (`vision_arena_item_tokens`), so
+  larger images are downscaled rather than refused. Run on an RTX 3090 (WSL, 2026-12-14) with the
+  UD-IQ4_XS artifact plus Unsloth's `mmproj-BF16.gguf` grafted by `add_mmproj`: the bound is 6,641
+  merged tokens (window 483 MiB and handoff 25.8 MiB at 6,592 tokens, encoded in 2.4 s); photos of
+  768 x 1024 up to 5388 x 3368 were described correctly, two images of 5,936 tokens together encoded
+  in one pass, and two of 10,780 tokens were refused (524 MiB needed). That refusal, and the lent-frame
+  one, are `RequestError(MediaBudgetExceeded)`, so the server answers 400, not 500 (a client would
+  retry a 500). The warm-up encode takes about 0.1 s on Linux.
 - **CPU miss service.** The service now covers [2048, 512] experts and Q8_0, with an AVX2 decoder.
   `--cpu-verify-misses` and `--prefill-cpu-share` are accepted for this model. When every expert of a
   call is cached, the planning kernel returns at once (4.4 us instead of 13.8).

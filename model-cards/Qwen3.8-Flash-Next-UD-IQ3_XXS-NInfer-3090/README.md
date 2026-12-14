@@ -226,8 +226,9 @@ quantization is Unsloth's own. Model code adapted from [Infernix](https://github
 ## Limits
 
 - **Slower than the IQ2_XS build**, by a lot (tables above): it is the quality option, not the speed option.
-- **No images.** The file carries the vision tower, but `--partial-ram-residency`, which this build needs,
-  refuses `--vision`. Use the IQ2_XS build for images.
+- **No images in the launcher.** The file carries the vision tower, and `--partial-ram-residency`, which
+  this build needs, now encodes images in a 512 MiB buffer of its own, but images on this build have not
+  been measured, so the launcher keeps them off. Use the IQ2_XS build for images.
 - **`--partial-ram-residency` is new.** Its decode with write-backs and its startup time were measured
   here for the first time; they are not tuned, and prefill under it does not use the expert stream.
 - **RAM is tight on a 64 GB machine.** Close browsers before starting if the server reports a shortfall.

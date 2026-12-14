@@ -191,7 +191,7 @@ void require_hot_embedding_format(QType embedding, std::uint32_t hot_rows) {
 
 void plan_pinned_weights(HostMemoryDemand& demand, std::uint64_t pinned_block, const HotEmbeddingPlan& hot) {
     if (pinned_block < hot.table) {
-        throw std::logic_error("Qwen3.8-Flash-Next: the pinned block is smaller than the embedding it holds");
+        throw std::logic_error("qwen4exp: the pinned block is smaller than the embedding it holds");
     }
     demand.expert_banks = pinned_block - hot.table;
     demand.other_pinned = hot.table;
@@ -396,10 +396,10 @@ std::string HostMemoryLedger::summary() const {
     char line[960]; // the extreme-shortfall warning below is longer than the other branches
     if (lock_limited && !demand.lock_limit_advisory) {
         std::snprintf(line, sizeof(line),
-                      "RAM: the memory-lock limit is %.1f GiB but Qwen3.8-Flash-Next pins %.1f GiB of experts and "
+                      "RAM: the memory-lock limit is %.1f GiB but %s pins %.1f GiB of experts and "
                       "weights. Raise it (ulimit -l unlimited, or LimitMEMLOCK=infinity for a service) and start "
                       "again",
-                      gib(*snapshot.lock_limit), gib(pinned_total));
+                      gib(*snapshot.lock_limit), demand.model.c_str(), gib(pinned_total));
     } else if (lock_limited && fits) {
         // fits is required here: lock_limited is set whenever pinned_total exceeds the limit,
         // whether or not that is the (or the only) reason for the outcome. Advisory mode only
@@ -415,10 +415,10 @@ std::string HostMemoryLedger::summary() const {
         // way under the pin, not orders of magnitude) has not shown this; only the extreme case has.
         const bool severe = *snapshot.lock_limit < pinned_total / 100;
         std::snprintf(line, sizeof(line),
-                      "RAM: the memory-lock limit is %.1f GiB, below the %.1f GiB Qwen3.8-Flash-Next pins. "
+                      "RAM: the memory-lock limit is %.1f GiB, below the %.1f GiB %s pins. "
                       "Continuing anyway (--allow-unlocked-host-memory): a pin that genuinely cannot be made "
                       "will still fail loudly when it is made, not silently.%s",
-                      gib(*snapshot.lock_limit), gib(pinned_total),
+                      gib(*snapshot.lock_limit), gib(pinned_total), demand.model.c_str(),
                       severe ? " WARNING: this shortfall is extreme (under 1% of what is needed) -- a measured "
                                "session saw decode collapse to a fraction of normal speed under exactly this gap. "
                                "This is very likely to be unusably slow; fix the host's memory-lock limit (or move "
@@ -440,9 +440,9 @@ std::string HostMemoryLedger::summary() const {
             "Close other programs (other model servers, Docker containers, browsers) and start again";
 #endif
         std::snprintf(line, sizeof(line),
-                      "RAM: %.1f of %.1f GiB free, but Qwen3.8-Flash-Next pins %.1f GiB of experts and weights and keeps %.1f GiB "
+                      "RAM: %.1f of %.1f GiB free, but %s pins %.1f GiB of experts and weights and keeps %.1f GiB "
                       "free for the system: %.1f GiB short%s. %s",
-                      gib(snapshot.available_physical), gib(snapshot.total_physical),
+                      gib(snapshot.available_physical), gib(snapshot.total_physical), demand.model.c_str(),
                       gib(demand.expert_banks + demand.other_pinned), gib(demand.reserve), gib(short_by), commit_limited ? " (the page file is too small)" : "", kOthers);
     }
     return line;

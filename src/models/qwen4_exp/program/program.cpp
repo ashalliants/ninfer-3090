@@ -845,10 +845,6 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     }
     (void)plan_hot_embedding(c.vocab_size, c.hidden_size, o.hot_embedding_rows,
                              o.hot_embedding_format); // refuses N above the vocabulary
-    if (o.partial_ram_residency && o.vision) {
-        throw std::invalid_argument(M + ": --partial-ram-residency lends no expert frames, and images are "
-                                    "encoded in lent frames: remove --vision or --partial-ram-residency");
-    }
     if (o.partial_ram_residency && o.kv_base_tokens != 0) {
         throw std::invalid_argument(M + ": --partial-ram-residency maps the whole KV at startup (it "
                                     "takes no expert frames): leave kv_base_tokens at 0");
@@ -984,6 +980,8 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     b.steering                = plan_steering(o, c);
     b.lora                    = plan_lora(o, c, std::max(widest, d.wide_chunk));
     b.ngram_flag_wait         = plan_ngram_flag_wait(o).device;
+    // --partial-ram-residency lends no expert frames, so images encode in a buffer of their own.
+    b.vision_arena            = plan_vision_arena(o);
     b.staging   = d.staging;
     b.state     = d.state_total;
     // Only a Host tier uses the staging. An NVMe tier copies synchronously, so a configuration that
@@ -1086,9 +1084,11 @@ public:
         std::int32_t joint_offered = 0;
         SpeculativeStats speculative;
         // Image input: the lane's RoPE positions; the handoff of its encoded images (lent frames,
-        // given back once the prompt's last call ran) and the encode's measurements.
+        // given back once the prompt's last call ran; with --partial-ram-residency the start of the
+        // vision arena, held as long) and the encode's measurements.
         LaneRope rope;
         ExpertResidency::FrameLease vision_lease;
+        bool vision_in_arena = false;
         Tensor vision_handoff;
         bool vision_encoded         = false;
         double vision_seconds       = 0;
@@ -1169,7 +1169,7 @@ public:
         if (plan_.vmm) {
             kv_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv.bytes, kKvChunkBytes);
             kv_base_ = static_cast<std::byte*>(kv_vmm_->base());
-            if (!map_kv(plan_.base_pages)) { throw std::runtime_error("Qwen3.8-Flash-Next: the KV pool's base does not fit"); }
+            if (!map_kv(plan_.base_pages)) { throw std::runtime_error(model_label(c_) + ": the KV pool's base does not fit"); }
             allocated += kv_vmm_->mapped_bytes();
         } else {
             kv_backing_ = DeviceBuffer(plan_.kv.bytes);
@@ -1309,6 +1309,10 @@ public:
         }
         if (plan_.bytes.lora != 0) { build_lora_table(); }
         allocated += plan_.bytes.lora;
+        if (plan_.bytes.vision_arena != 0) {
+            vision_arena_ = DeviceBuffer(plan_.bytes.vision_arena);
+            allocated += plan_.bytes.vision_arena;
+        }
 
         if (c_.moe) {
             // A dense model has no routed experts: no residency, frames, expert cache or stream.
@@ -1379,7 +1383,7 @@ public:
             }
             sizing_.frames = grown.frames;
             if (kv_growth > static_cast<std::uint64_t>(sizing_.frames) * plan_.frame_stride) {
-                throw std::runtime_error("Qwen3.8-Flash-Next: the KV of --max-context " + std::to_string(options_.max_context) +
+                throw std::runtime_error(model_label(c_) + ": the KV of --max-context " + std::to_string(options_.max_context) +
                                          " does not fit beside the expert cache: lower --max-context or free VRAM");
             }
             frames_now_ = residency_->frames();
@@ -3549,10 +3553,13 @@ private:
         return false;
     }
 
-    // Another lane's image handoff is lent (until its prompt's last call ran).
+    // A lane holds an image handoff: lent frames, or the vision arena (--partial-ram-residency).
+    static bool holds_handoff(const Lane& lane) noexcept { return lane.vision_lease.valid() || lane.vision_in_arena; }
+
+    // Another lane's image handoff is held (until its prompt's last call ran).
     bool other_lane_holds_handoff() const noexcept {
         for (std::uint32_t lane = 0; lane < plan_.lanes; ++lane) {
-            if (lane != cur_ && lanes_[lane].vision_lease.valid()) { return true; }
+            if (lane != cur_ && holds_handoff(lanes_[lane])) { return true; }
         }
         return false;
     }
@@ -3693,7 +3700,7 @@ private:
 
     void release_lane() noexcept {
         const bool wide = lease_.valid() && lease_owner_ == cur_;
-        if (wide || L().vision_lease.valid()) {
+        if (wide || holds_handoff(L())) {
             // Each step runs whatever the earlier ones did: a failed sync or lease return must not
             // leave the other lease lent (the lane is reset below, which would drop its only owner).
             auto sync   = [&] { device_.synchronize(); };
@@ -4819,15 +4826,30 @@ private:
         if (base.vision_plan.tokens != base.visual.size()) {
             throw std::logic_error("Qwen3.8-Flash-Next: the encode plan disagrees with the image tokens");
         }
-        const std::uint32_t need = frames_for(base.vision_plan.window_bytes) + frames_for(base.vision_plan.handoff_bytes);
-        const std::uint32_t most = residency_->frames() - residency_->frames() / 4;
-        if (need > most) {
-            throw std::invalid_argument(
-                "Qwen3.8-Flash-Next: the images need " +
-                std::to_string((static_cast<std::uint64_t>(need) * residency_->frame_stride()) >> 20) +
-                " MiB of device memory to encode, more than the expert cache can lend (" +
-                std::to_string((static_cast<std::uint64_t>(most) * residency_->frame_stride()) >> 20) +
-                " MiB): send fewer or smaller images");
+        if (vision_arena_.p != nullptr) {
+            // --partial-ram-residency: the arena, not lent frames. The frontend downscales each image
+            // to fit it alone (vision_arena_item_tokens), so only several images together can overflow.
+            const std::uint64_t need = execution::vision_arena_bytes(base.vision_plan);
+            if (need > vision_arena_.bytes) {
+                // A RequestError, so the server answers 400 (a client fault, not one to retry) rather
+                // than 500.
+                throw RequestError(
+                    RequestErrorKind::MediaBudgetExceeded,
+                    model_label(c_) + ": the images need " + std::to_string(need >> 20) +
+                        " MiB of device memory to encode, more than the " + std::to_string(vision_arena_.bytes >> 20) +
+                        " MiB image buffer of --partial-ram-residency holds (" + std::to_string(base.vision_plan.tokens) +
+                        " image tokens): send fewer or smaller images in one request");
+            }
+        } else if (const std::uint32_t need = frames_for(base.vision_plan.window_bytes) + frames_for(base.vision_plan.handoff_bytes),
+                   most = residency_->frames() - residency_->frames() / 4;
+                   need > most) {
+            throw RequestError(
+                RequestErrorKind::MediaBudgetExceeded,
+                model_label(c_) + ": the images need " +
+                    std::to_string((static_cast<std::uint64_t>(need) * residency_->frame_stride()) >> 20) +
+                    " MiB of device memory to encode, more than the expert cache can lend (" +
+                    std::to_string((static_cast<std::uint64_t>(most) * residency_->frame_stride()) >> 20) +
+                    " MiB): send fewer or smaller images");
         }
         base.rope_positions = data.positions;
         base.rope_delta     = data.rope_delta;
@@ -4877,6 +4899,10 @@ private:
             device_.synchronize();
             return_lease();
         }
+        if (vision_arena_.p != nullptr) {
+            encode_lane_vision_in_arena();
+            return;
+        }
         const std::uint32_t handoff_frames = frames_for(plan.handoff_bytes), window_frames = frames_for(plan.window_bytes);
         if (handoff_frames + window_frames > residency_->lendable()) {
             throw std::runtime_error("Qwen3.8-Flash-Next: the expert cache cannot lend the " +
@@ -4913,11 +4939,57 @@ private:
         diagnostic(line);
     }
 
+    // The handoff and the window in the vision arena (--partial-ram-residency): the handoff at its
+    // start, held until the prompt's last call ran (one lane at a time, as with lent frames), the
+    // window after it. Nothing is lent, so the expert cache keeps every frame and its promotions.
+    struct ArenaPass {
+        DeviceSpan handoff, window;
+    };
+    ArenaPass arena_pass(const execution::VisionPassPlan& plan) const {
+        const std::uint64_t need = execution::vision_arena_bytes(plan);
+        if (need > vision_arena_.bytes) {
+            throw std::runtime_error(model_label(c_) + ": the images need " + std::to_string(need >> 20) +
+                                     " MiB to encode, more than the " + std::to_string(vision_arena_.bytes >> 20) +
+                                     " MiB image buffer holds: send fewer or smaller images");
+        }
+        auto* const base             = static_cast<std::byte*>(vision_arena_.p);
+        const std::uint64_t at       = need - plan.window_bytes; // the handoff, 256-aligned
+        return {{base, plan.handoff_bytes}, {base + at, vision_arena_.bytes - at}};
+    }
+
+    void encode_lane_vision_in_arena() {
+        const auto& base  = *L().base;
+        const auto& plan  = L().vision_plan;
+        const auto& model = parameters_.model;
+        const ArenaPass pass = arena_pass(plan);
+        std::vector<execution::VisionEncodeItem> items;
+        for (const std::size_t k : L().vision_items) {
+            items.push_back({base.payloads.at(k)->span(), &base.vision->items[k]});
+        }
+        const auto start    = Clock::now();
+        L().vision_in_arena = true; // return_vision (release_lane on a throw) lets it go
+        L().vision_handoff  = Tensor(pass.handoff.data, DType::BF16, {plan.out, static_cast<std::int32_t>(plan.tokens)});
+        L().vision_uploaded = execution::encode_vision(device_, *model.vision_config(), *parameters_.vision,
+                                                       *model.vision_layout(), model.pinned_weights(), items, plan,
+                                                       pass.window, L().vision_handoff, device_.stream);
+        device_.synchronize();
+        L().vision_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+        L().vision_encoded = true;
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "vision: %zu image(s), %u tokens encoded in %.1f ms (window %.0f MiB and handoff %.1f MiB in the "
+                      "%.0f MiB image buffer, %.0f MiB of the tower streamed)",
+                      items.size(), plan.tokens, L().vision_seconds * 1e3,
+                      static_cast<double>(plan.window_bytes) / (1 << 20), static_cast<double>(plan.handoff_bytes) / (1 << 20),
+                      static_cast<double>(vision_arena_.bytes) / (1 << 20), static_cast<double>(L().vision_uploaded) / (1 << 20));
+        diagnostic(line);
+    }
+
     // One encode of a blank image of the processor's smallest size (16 x 16 patches) at startup, in
-    // lent frames like a request's: the tower's kernels and Linear routes set themselves up here
+    // lent frames like a request's (in the vision arena with --partial-ram-residency): the tower's kernels and Linear routes set themselves up here
     // (2-7 s measured on the first image of a process) instead of in the first request.
     void warm_vision() {
-        if (!parameters_.vision || expert_frames() == 0) { return; }
+        if (!parameters_.vision || (expert_frames() == 0 && vision_arena_.p == nullptr)) { return; }
         const auto& model  = parameters_.model;
         const auto& config = *model.vision_config();
         const std::int32_t side = 16;
@@ -4939,13 +5011,28 @@ private:
         const std::vector<std::uint16_t> blank(patches * config.patch_width(), 0);
         const std::size_t counts[] = {merged};
         const auto plan = execution::plan_vision_pass(config, *parameters_.vision, *model.vision_layout(), counts);
+        const execution::VisionEncodeItem item{blank, &control.items.front()};
+        if (vision_arena_.p != nullptr) {
+            if (execution::vision_arena_bytes(plan) > vision_arena_.bytes) { return; }
+            const auto start     = Clock::now();
+            const ArenaPass pass = arena_pass(plan);
+            Tensor handoff(pass.handoff.data, DType::BF16, {plan.out, static_cast<std::int32_t>(plan.tokens)});
+            (void)execution::encode_vision(device_, config, *parameters_.vision, *model.vision_layout(), model.pinned_weights(),
+                                           std::span<const execution::VisionEncodeItem>(&item, 1), plan, pass.window,
+                                           handoff, device_.stream);
+            device_.synchronize();
+            char line[120];
+            std::snprintf(line, sizeof(line), "vision: tower warmed up in %.1f s",
+                          std::chrono::duration<double>(Clock::now() - start).count());
+            diagnostic(line);
+            return;
+        }
         const std::uint32_t handoff_frames = frames_for(plan.handoff_bytes), window_frames = frames_for(plan.window_bytes);
         if (handoff_frames + window_frames > residency_->lendable()) { return; }
         const auto start = Clock::now();
         ScopedLease handoff_lease(*residency_, device_, residency_->lend(handoff_frames, device_.stream));
         ScopedLease window(*residency_, device_, residency_->lend(window_frames, device_.stream));
         Tensor handoff(handoff_lease.lease().memory.data, DType::BF16, {plan.out, static_cast<std::int32_t>(plan.tokens)});
-        const execution::VisionEncodeItem item{blank, &control.items.front()};
         (void)execution::encode_vision(device_, config, *parameters_.vision, *model.vision_layout(), model.pinned_weights(),
                                        std::span<const execution::VisionEncodeItem>(&item, 1), plan, window.lease().memory,
                                        handoff, device_.stream);
@@ -4960,6 +5047,13 @@ private:
 
     // Returns the handoff's frames once the device has run the prompt's calls.
     void return_vision() {
+        if (L().vision_in_arena) {
+            // Nothing to give back: the next encode reuses the arena on the same stream, after this
+            // prompt's calls.
+            L().vision_in_arena = false;
+            L().vision_handoff  = Tensor{};
+            return;
+        }
         if (!L().vision_lease.valid()) { return; }
         // Another lane's wide run sits above this handoff: it goes back first.
         if (lease_.valid() && lease_owner_ != cur_) {
@@ -4974,7 +5068,7 @@ private:
     // The image columns of call [begin, begin + width): their handoff slice and call-local columns
     // (written to the io block the call uploads), or null when the call holds no image token.
     const execution::VisionInput* stage_vision(std::int32_t begin, std::int32_t width) {
-        if (!L().vision_lease.valid() || L().visual.empty()) { return nullptr; }
+        if (!holds_handoff(L()) || L().visual.empty()) { return nullptr; }
         auto* words = reinterpret_cast<std::int32_t*>(static_cast<std::byte*>(io_host_.data()) + plan_.io.vision_columns);
         const auto a = static_cast<std::uint32_t>(begin), b = static_cast<std::uint32_t>(begin + width);
         const VisualSlice slice =
@@ -4992,7 +5086,7 @@ private:
     // token after it, so its columns are the image tokens in [first + K k + 1, + n_k + 1). Null when
     // no cell's next token is an image token.
     const execution::VisionInput* stage_mtp_vision(std::int32_t first, std::int32_t cells) {
-        if (!L().vision_lease.valid() || L().visual.empty() || cells <= 0) { return nullptr; }
+        if (!holds_handoff(L()) || L().visual.empty() || cells <= 0) { return nullptr; }
         const std::int32_t K   = execution::kMtpChunkColumns, subchunks = (cells + K - 1) / K;
         const std::int32_t out = L().vision_handoff.ne[0];
         auto* words = reinterpret_cast<std::int32_t*>(static_cast<std::byte*>(io_host_.data()) + plan_.io.mtp_vision_columns);
@@ -6975,7 +7069,7 @@ private:
         if (!options_.partial_ram_residency) { return std::nullopt; }
         const auto banks = parameters_.model.expert_banks();
         if (options_.partial_slots.size() != banks.size()) {
-            throw std::invalid_argument("Qwen3.8-Flash-Next: --partial-ram-residency needs one RAM slot count per layer");
+            throw std::invalid_argument(model_label(c_) + ": --partial-ram-residency needs one RAM slot count per layer");
         }
         for (const auto& bank : banks) {
             if (bank.host_records != nullptr) {
@@ -6985,7 +7079,7 @@ private:
         partial_reader_ = std::make_unique<artifact::Reader>(options_.artifact_path);
         if (artifact::artifact_id_hex(partial_reader_->artifact_id()) !=
             artifact::artifact_id_hex(parameters_.model.info().artifact_id)) {
-            throw std::invalid_argument("Qwen3.8-Flash-Next: --partial-ram-residency reads its experts from another "
+            throw std::invalid_argument(model_label(c_) + ": --partial-ram-residency reads its experts from another "
                                         "artifact than the one loaded");
         }
         ExpertResidency::PartialSetup setup;
@@ -7174,7 +7268,7 @@ private:
                 if (!map_kv(target)) {
                     // The memory is not there after all (another program took it): refuse this request
                     // rather than overcommit the device.
-                    throw std::runtime_error("Qwen3.8-Flash-Next: no VRAM left for this request's KV");
+                    throw std::runtime_error(model_label(c_) + ": no VRAM left for this request's KV");
                 }
             } catch (...) {
                 (void)device_.synchronize_status();
@@ -7562,6 +7656,8 @@ private:
     std::uint64_t batched_prefills_ = 0;
     bool merge_capture_splits_      = false;
     // The staged call's image columns and its drafter cells' (per sub-chunk).
+    // --partial-ram-residency with --vision: the buffer images encode in (ProgramDevicePlan::vision_arena).
+    DeviceBuffer vision_arena_;
     execution::VisionInput vision_input_;
     const execution::VisionInput* call_vision_ = nullptr;
     std::vector<execution::VisionInput> mtp_vision_inputs_;
