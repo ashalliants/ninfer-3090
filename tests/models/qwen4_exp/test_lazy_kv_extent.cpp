@@ -12,6 +12,7 @@
 using ninfer::models::qwen4_exp::decode_round_needs;
 using ninfer::models::qwen4_exp::grown_extent;
 using ninfer::models::qwen4_exp::lazy_initial_extent;
+using ninfer::models::qwen4_exp::round_width;
 using ninfer::models::qwen4_exp::round_up_tokens;
 
 namespace {
@@ -63,6 +64,11 @@ void decode_rounds() {
     require(decode_round_needs(1'000, 4, 1'002) == 1'002, "drafts never reach past the ceiling");
     require(decode_round_needs(1'000, 1, kContext) == 1'001, "a plain round writes its position");
     require(decode_round_needs(1'000, 0, kContext) == 1'001, "a round always writes its own position");
+    // The round's width is bounded by the tokens the request may still emit (a bounded thinking budget).
+    require(round_width(4, kContext) == 4, "a large budget keeps the full width");
+    require(round_width(4, 2) == 2, "a budget of 2 drafts at most 1");
+    require(round_width(4, 1) == 1 && round_width(4, 0) == 1, "the last token is a plain round");
+    require(decode_round_needs(1'000, round_width(4, 2), kContext) == 1'002, "growth ignores drafts the budget forbids");
 }
 
 // A lone lane decoding an uncapped request: every round's positions lie inside what it holds, it

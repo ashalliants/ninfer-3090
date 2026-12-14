@@ -46,6 +46,12 @@ namespace ninfer::models::qwen4_exp {
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(cap, round_up_tokens(needed, unit)));
 }
 
+// The widest a decode round can be: `max_width` (1 + drafts), cut to the tokens the request may
+// still emit (a round drafts at most one fewer), and never under 1.
+[[nodiscard]] constexpr std::uint32_t round_width(std::uint32_t max_width, std::uint32_t tokens_remaining) noexcept {
+    return std::max<std::uint32_t>(1, std::min(max_width, tokens_remaining));
+}
+
 // The positions a decode round may write before it runs: its input position and, for a
 // verification round, `width` - 1 drafts after it (`width` is the widest round, 1 + drafts), never
 // past the request's ceiling (the round's budget keeps a verification inside it).

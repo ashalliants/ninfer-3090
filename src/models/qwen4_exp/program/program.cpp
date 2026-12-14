@@ -2758,8 +2758,13 @@ public:
         }
         const nvtx::ScopedRange range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode);
         try {
-            // The positions this round may write (a verification's drafts too) are the lane's first.
-            grow_extent(decode_round_needs(L().state_tokens, static_cast<std::uint32_t>(plan_.max_width), L().max_extent));
+            // The positions this round may write (a verification's drafts too) are the lane's first. A
+            // round drafts at most one token fewer than the request may still emit
+            // (generated_tokens_remaining), so the width is bounded by that budget too.
+            grow_extent(decode_round_needs(L().state_tokens,
+                                           round_width(static_cast<std::uint32_t>(plan_.max_width),
+                                                       budgets[0].generated_tokens_remaining),
+                                           L().max_extent));
             // With the MTP drafter, a verification round when the policy drafts.
             if (auto speculative = try_speculate(sequences[0], budgets[0], masks, start)) { return std::move(*speculative); }
             if (plan_.drafts > 0) {
