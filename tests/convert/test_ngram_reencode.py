@@ -124,6 +124,13 @@ def test_another_row_count_is_refused(tmp_path):
     _refused(tmp_path, old, _gguf(tmp_path / "short.gguf", _table(1, ROWS - 1)), "99 rows")
 
 
+def test_another_row_width_is_refused(tmp_path):
+    old = _q8_volume(tmp_path / "model.ngram", _table(1))
+    narrow = _bf16(np.zeros((ROWS, WIDTH // 2), np.float32))
+    gguf = write_gguf(tmp_path / "narrow.gguf", [], [(nr.PLE_TABLE, GGUF_BF16, (WIDTH // 2, ROWS), narrow.tobytes())])
+    _refused(tmp_path, old, gguf, "hold 64 values")
+
+
 def test_a_table_that_is_not_bf16_is_refused(tmp_path):
     words = _table(1)
     old = _q8_volume(tmp_path / "model.ngram", words)

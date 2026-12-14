@@ -71,7 +71,12 @@ def reencode(model_volume: Path, gguf: Path, output: Path, *, progress=print) ->
     rows, row_bytes = table.shape
     if rows != old.rows:
         raise ValueError(f"{gguf}: {rows} rows, the artifact's table has {old.rows}")
-    g = ngram_volume.geometry("bf16", rows, row_bytes // 2)
+    width = row_bytes // 2
+    old_width = old.row_bytes // 34 * 32  # values per Q8_0 row (34-byte blocks of 32)
+    if row_bytes % 2 or width != old_width:
+        raise ValueError(f"{gguf}: {PLE_TABLE} rows are {row_bytes} bytes ({row_bytes / 2:g} values), "
+                         f"the artifact's Q8_0 rows hold {old_width} values")
+    g = ngram_volume.geometry("bf16", rows, width)
     progress(f"{model_volume.name}: {old.rows} {old.format} rows of {old.row_bytes} bytes, volume id "
              f"{bound.volume_id.hex()} -> {output.name}: bf16 rows of {g.row_bytes} bytes, "
              f"{g.file_bytes / 2**30:.2f} GiB")
