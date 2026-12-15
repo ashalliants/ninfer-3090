@@ -649,40 +649,43 @@ bool ContextStore::write_retirements_locked(const std::string& id,
     return true;
 }
 
-void ContextStore::block_retirements_locked(const std::vector<Retirement>& retirements) {
-    for (const Retirement& retirement : retirements) {
-        const auto held = entries_.find(retirement.id);
-        if (held != entries_.end() && held->second.info.created_ms == retirement.created_ms) {
-            remove_entry_locked(retirement.id, false);
-        }
-    }
-    std::scoped_lock remote_lock(remote_mutex_);
-    for (const Retirement& retirement : retirements) {
-        retiring_.emplace(retirement.id, retirement.created_ms);
-    }
-}
-
-void ContextStore::release_record_locked(const std::string& id) {
-    std::error_code error;
-    if (!options_.remote || !fs::exists(retirements_path(id), error)) { return; }
-    const std::vector<Retirement> owed = read_retirements_locked(id);
-    std::scoped_lock remote_lock(remote_mutex_);
-    release_retirements_locked(owed);
+void ContextStore::acquire_retirements_locked(const std::vector<Retirement>& retirements) {
+    for (const Retirement& retirement : retirements) { ++retiring_[{retirement.id, retirement.created_ms}]; }
 }
 
 void ContextStore::release_retirements_locked(const std::vector<Retirement>& retirements) {
     for (const Retirement& retirement : retirements) {
-        const bool queued = std::any_of(remote_queue_.begin(), remote_queue_.end(), [&](const RemoteTask& task) {
-            return task.kind == RemoteTask::Kind::Upload &&
-                   std::any_of(task.retire.begin(), task.retire.end(), [&](const Retirement& other) {
-                       return other.id == retirement.id && other.created_ms == retirement.created_ms;
-                   });
-        });
-        // The marker a declined registration left goes too, so the next refresh tries it again.
-        if (!queued && retiring_.erase({retirement.id, retirement.created_ms}) != 0) {
+        const auto found = retiring_.find({retirement.id, retirement.created_ms});
+        if (found == retiring_.end()) { continue; }
+        if (--found->second == 0) {
+            retiring_.erase(found);
+            // The marker a declined registration left goes too, so the next refresh tries it again.
             remote_failed_.erase(retirement.id);
         }
     }
+}
+
+void ContextStore::set_owed_locked(Entry& entry, std::vector<Retirement> owed) {
+    {
+        std::scoped_lock remote_lock(remote_mutex_);
+        acquire_retirements_locked(owed);
+        release_retirements_locked(entry.owed);
+    }
+    entry.owed = std::move(owed);
+    std::vector<std::string> stale;
+    for (const Retirement& retirement : entry.owed) {
+        const auto held = entries_.find(retirement.id);
+        if (held != entries_.end() && &held->second != &entry &&
+            held->second.info.created_ms == retirement.created_ms) {
+            stale.push_back(retirement.id);
+        }
+    }
+    for (const std::string& id : stale) { remove_entry_locked(id, false); }
+}
+
+void ContextStore::settle_upload_locked(RemoteTask& task) {
+    release_retirements_locked(task.retire);
+    task.retire.clear();
 }
 
 void ContextStore::merge_retirements(std::vector<Retirement>& to, const std::vector<Retirement>& from) {
@@ -866,6 +869,7 @@ void ContextStore::unpin_chunks_locked(const std::vector<ChunkRef>& chunks) {
 void ContextStore::remove_entry_locked(const std::string& id, bool corrupt) {
     const auto found = entries_.find(id);
     if (found != entries_.end()) {
+        set_owed_locked(found->second, {}); // its record goes below
         release_references(found->second);
         manifest_total_bytes_ -= found->second.manifest_bytes;
         entries_.erase(found);
@@ -876,7 +880,6 @@ void ContextStore::remove_entry_locked(const std::string& id, bool corrupt) {
     remove_quietly(used_path(id));
     remove_quietly(published_path(id));
     remove_quietly(peer_origin_path(id));
-    release_record_locked(id);
     remove_quietly(retirements_path(id));
 }
 
@@ -1165,7 +1168,7 @@ void ContextStore::scan() {
             remove_quietly(retirements_path(id));
             continue;
         }
-        block_retirements_locked(read_retirements_locked(id));
+        set_owed_locked(found->second, read_retirements_locked(id));
     }
 }
 
@@ -1360,8 +1363,9 @@ bool ContextStore::drop_queued_upload_locked(const std::string* protect) {
                 continue;
             }
             // As when the queue is full: the image is uploaded again by its next write.
-            // Its retirements stay owed (the image's record) and blocked.
+            // What it owed stays owed by the image's record, if the image is still here.
             unused = std::move(it->chunks);
+            settle_upload_locked(*it);
             remote_queue_.erase(it);
             ++stats_.remote_uploads_dropped;
             break;
@@ -1664,9 +1668,7 @@ ContextStore::PutResult ContextStore::put(const Description& description, Source
         // Retirements the replaced version of this id still owed (it was never published):
         // this write owes them now.
         std::vector<Retirement> inherited;
-        if (options_.remote && had_previous && !replaced.published) {
-            inherited = read_retirements_locked(description.id);
-        }
+        if (had_previous) { inherited = replaced.owed; }
         std::vector<Retirement> superseded;
         std::vector<std::string> prefixes_used;
         if (!description.prefix_digests.empty()) {
@@ -1710,28 +1712,30 @@ ContextStore::PutResult ContextStore::put(const Description& description, Source
             // are removed here, so a restart before the upload still retires them.
             std::vector<Retirement> carried = inherited;
             for (const Retirement& other : superseded) {
-                merge_retirements(carried, read_retirements_locked(other.id));
+                merge_retirements(carried, entries_.at(other.id).owed);
             }
             std::vector<Retirement> owed = superseded;
             merge_retirements(owed, carried);
+            Entry& written = entries_.at(description.id);
             if (write_retirements_locked(description.id, owed)) {
                 inherited = std::move(carried);
+                set_owed_locked(written, std::move(owed)); // removes the superseded images too
             } else {
                 // Not recorded: the older images are not superseded by this write (they stay
                 // here, each with its own record, and the next write of the conversation
                 // supersedes them) rather than removed with nothing on disk to retire them by.
+                // The record on disk is still the replaced version's.
                 superseded.clear();
+                set_owed_locked(written, inherited);
             }
+            // The replaced version owes nothing now: this one does.
+            std::scoped_lock remote_lock(remote_mutex_);
+            release_retirements_locked(replaced.owed);
+            replaced.owed.clear();
         }
         for (const Retirement& other : superseded) {
             remove_entry_locked(other.id, false);
             ++stats_.superseded;
-        }
-        if (options_.remote) {
-            // Until this image's upload retires them, a refresh must not register them again:
-            // the ones it owes from earlier writes too, whose blocks a failed upload lifted.
-            block_retirements_locked(superseded);
-            block_retirements_locked(inherited);
         }
         ++stats_.puts;
         stats_.bytes_written += result.chunk_bytes_written;
@@ -2196,6 +2200,9 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
             // A queued upload of an image this write superseded is not needed: this one has
             // everything it has. Its wait and the manifests it was to delete pass to this one.
             std::vector<Retirement> retire;
+            // Tasks this call ends. Settled at the end, after what they owed is owned by the
+            // task that takes it over, so no retirement is unblocked in between.
+            std::vector<RemoteTask> ended;
             for (auto it = remote_queue_.begin(); it != remote_queue_.end();) {
                 const bool replaced =
                     it->kind == RemoteTask::Kind::Upload &&
@@ -2209,6 +2216,7 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
                 merge_retirements(retire, it->retire);
                 unused.insert(unused.end(), it->chunks.begin(), it->chunks.end());
                 ++stats_.remote_uploads_skipped; // stats_ is guarded by mutex_, which put() holds
+                ended.push_back(std::move(*it));
                 it = remote_queue_.erase(it);
             }
             merge_retirements(retire, superseded);
@@ -2221,7 +2229,12 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
                     unused.insert(unused.end(), task.chunks.begin(), task.chunks.end());
                     task.manifest   = std::move(manifest);
                     task.chunks     = std::move(chunks);
-                    merge_retirements(task.retire, retire);
+                    // The task keeps what it owed and owes the new ones too.
+                    std::vector<Retirement> owed = task.retire;
+                    merge_retirements(owed, retire);
+                    acquire_retirements_locked(owed);
+                    release_retirements_locked(task.retire);
+                    task.retire     = std::move(owed);
                     task.ready      = std::min(task.ready, ready);
                     task.generation = generation;
                     task.created_ms = created_ms;
@@ -2234,17 +2247,20 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
                     for (auto it = remote_queue_.begin(); it != remote_queue_.end(); ++it) {
                         if (it->kind == RemoteTask::Kind::Upload) {
                             unused.insert(unused.end(), it->chunks.begin(), it->chunks.end());
+                            ended.push_back(std::move(*it));
                             remote_queue_.erase(it);
                             ++stats_.remote_uploads_dropped;
                             break;
                         }
                     }
                 }
+                acquire_retirements_locked(retire);
                 remote_queue_.push_back(RemoteTask{RemoteTask::Kind::Upload, id, std::move(manifest),
                                                    std::move(chunks), std::move(retire), ready,
                                                    generation, created_ms});
                 queued = true;
             }
+            for (RemoteTask& task : ended) { settle_upload_locked(task); }
         }
     }
     unpin_chunks_locked(unused);
@@ -2303,6 +2319,8 @@ void ContextStore::remote_loop() {
         } catch (...) {}
         prune_remote_state();
         lock.lock();
+        // A running upload owned its retirements until here, however it ended.
+        if (task.kind == RemoteTask::Kind::Upload) { settle_upload_locked(task); }
         remote_busy_ = false;
         if (remote_queue_.empty()) { remote_idle_cv_.notify_all(); }
     }
@@ -2311,6 +2329,7 @@ void ContextStore::remote_loop() {
     for (RemoteTask& task : remote_queue_) {
         if (task.kind == RemoteTask::Kind::Upload) {
             pinned.insert(pinned.end(), task.chunks.begin(), task.chunks.end());
+            settle_upload_locked(task);
         }
     }
     remote_queue_.clear();
@@ -2351,12 +2370,9 @@ bool ContextStore::upload_unpublished(std::string_view binding,
                 } catch (...) { continue; }
                 std::vector<ChunkRef> chunks = entry.chunks;
                 for (const ChunkRef& chunk : chunks) { ++chunks_[hex_key(chunk.hash)].pins; }
-                // What it was to retire survives a restart in its record (see put()), and is
-                // blocked again in case an earlier upload failed and lifted the blocks.
-                std::vector<Retirement> owed = read_retirements_locked(id);
-                block_retirements_locked(owed);
+                // What it was to retire survives a restart in its record (see put()).
                 enqueue_upload(id, entry.generation, entry.info.created_ms, std::move(manifest),
-                               std::move(chunks), {}, std::move(owed));
+                               std::move(chunks), {}, entry.owed);
                 --room;
             }
         }
@@ -2477,6 +2493,7 @@ void ContextStore::upload_image(RemoteTask& task) {
                 // Its retirements are fenced, published or fenced out alike: it owes none. (A newer
                 // write of the id has its own record, holding these too.)
                 remove_quietly(retirements_path(task.id));
+                set_owed_locked(found->second, {});
             }
         }
         // The images this one superseded leave the bucket, or every engine keeps registering
@@ -2484,11 +2501,10 @@ void ContextStore::upload_image(RemoteTask& task) {
         // chunks are mostly this image's too; the rest expire under the bucket's lifecycle rule.
         // Deletions that failed before are retried here. The versions are fenced now, which keeps
         // them from being registered: they need no block any longer.
-        std::vector<Retirement> retire = std::move(task.retire);
-        task.retire.clear();
+        // (The task owns its retirements until remote_loop() settles it.)
+        std::vector<Retirement> retire = task.retire;
         {
             std::scoped_lock lock(remote_mutex_);
-            for (const Retirement& retired : retire) { retiring_.erase({retired.id, retired.created_ms}); }
             retire.insert(retire.end(), retire_backlog_.begin(), retire_backlog_.end());
             retire_backlog_.clear();
         }
@@ -2521,18 +2537,8 @@ void ContextStore::upload_image(RemoteTask& task) {
             ++stats_.remote_retired;
         }
     }
-    // Not published: what it retires stays owed (the image's record, or a newer write's) and
-    // blocked, for the next upload of the image. Unless no record owes it any longer (the image
-    // went while this upload ran): then nothing will retire it, and the versions are released.
-    if (!succeeded) {
-        std::scoped_lock io(io_mutex_);
-        std::scoped_lock lock(mutex_);
-        std::error_code error;
-        if (!fs::exists(retirements_path(task.id), error) && !error) {
-            std::scoped_lock remote_lock(remote_mutex_);
-            release_retirements_locked(task.retire);
-        }
-    }
+    // Not published: what it retires stays owed by the image's record (or a newer write's) for
+    // the next upload of the image; the task's own share is released when remote_loop() settles it.
     std::scoped_lock io(io_mutex_);
     std::scoped_lock lock(mutex_);
     unpin_chunks_locked(task.chunks);

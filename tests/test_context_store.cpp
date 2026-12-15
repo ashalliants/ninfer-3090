@@ -8,6 +8,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <filesystem>
 #include <fstream>
@@ -1978,6 +1979,56 @@ void test_a_failed_fetch_of_a_local_write_expires() {
     check(drained(store), "the upload that runs the prune did not finish");
     (void)store.refresh_remote();
     check(store.find("0a").has_value(), "a failed fetch of a local write was given up on for good");
+}
+
+// The image that owes a retirement goes while its upload is running (taken off the queue, its
+// fences not yet written): the running upload still owes it, so a refresh in between does not
+// register the retired version.
+void test_a_running_upload_keeps_what_it_owes_blocked() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore store(remote_options_refreshing_explicitly(directory.path(), remote));
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->clock += 10;
+    std::atomic<bool> paused{false};
+    bool registered_meanwhile = true;
+    remote->on_exists = [&] {
+        // The upload's first bucket call: its own tombstone check, before any fence.
+        if (paused.exchange(true)) { return; }
+        (void)store.erase("b");
+        (void)store.refresh_remote();
+        registered_meanwhile = store.find("a").has_value();
+    };
+    put_turn(store, 2);
+    check(drained(store), "turn 2's upload did not finish");
+    remote->on_exists = nullptr;
+    check(paused, "the upload never checked its tombstone");
+    check(!registered_meanwhile, "a version a running upload owes was registered while it ran");
+}
+
+// The image that owes a retirement goes while its upload is queued, and the queued upload is
+// then given up (the queue is full): nothing owes the version any longer, so it may be registered
+// again, the bucket's copy being the latest.
+void test_a_dropped_upload_releases_what_nothing_else_owes() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options_refreshing_explicitly(directory.path(), remote);
+    options.remote_upload_delay   = std::chrono::seconds(3600);
+    ContextStore store(options);
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->clock += 10;
+    put_turn(store, 2); // queued, owes turn 1
+    check(store.erase("b"), "the replacement was not erased");
+    for (std::size_t index = 0; index < ContextStore::kMaximumQueuedUploads; ++index) {
+        char id[8];
+        std::snprintf(id, sizeof(id), "c%03zx", index);
+        (void)store.put(describe(id), pseudo_random(100, 100 + index), std::array{ContextStore::Region{0, 100}});
+    }
+    check(store.stats().remote_uploads_dropped >= 1, "the full queue dropped nothing");
+    check(store.refresh_remote() >= 1 && store.find("a").has_value(),
+          "a version nothing owes any longer stayed blocked after its upload was dropped");
 }
 
 // A request to the bucket that is still going at the deadline is abandoned there, for the
@@ -4426,6 +4477,8 @@ int main() {
     test_a_failed_upload_keeps_what_it_owes_blocked_until_the_retry();
     test_a_restart_removes_a_retired_version_still_held();
     test_a_failed_fetch_of_a_local_write_expires();
+    test_a_running_upload_keeps_what_it_owes_blocked();
+    test_a_dropped_upload_releases_what_nothing_else_owes();
     test_remote_requests_are_abandoned_at_the_deadline();
     test_the_refresh_queued_at_start_can_be_turned_off();
     test_remote_only_manifests_are_bounded_by_max_bytes();
