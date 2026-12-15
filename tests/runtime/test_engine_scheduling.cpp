@@ -67,6 +67,8 @@ struct Settings {
     std::uint32_t max_pending        = 8;
     // PrefillScheduleOptions::batch_tokens (0: off).
     std::uint32_t batch_tokens       = 0;
+    // EngineOptions::suspend.enabled (Pageable snapshots, auto_resume on by default).
+    bool suspend = false;
 };
 
 class Rig {
@@ -99,6 +101,7 @@ public:
                 instance_.program->add_shared_prefix(group, frontier));
         }
         options.admission_affinity    = settings.admission_affinity;
+        options.suspend.enabled       = settings.suspend;
         options.prefill_schedule      = {.stall_budget_ms      = settings.stall_budget,
                                          .yield_remaining_ms   = settings.yield_ms,
                                          .decode_share_percent = settings.decode_share,
@@ -238,6 +241,7 @@ public:
     }
 
     fake::Program& program() { return *instance_.program; }
+    fake::Instance& instance() { return instance_; }
     EngineCore<fake::Instance>& core() { return *core_; }
 
     [[nodiscard]] std::vector<Event> events() const { return instance_.program->events(); }
@@ -3297,6 +3301,74 @@ void test_prefill_batch_refuses_pacing_and_slices() {
     }
 }
 
+// #325: a suspend of a model that is already suspended only sets auto_resume, but it must still
+// refuse while a request is reserved. A request reserved with auto_resume on (counted, still
+// preparing its prompt) would otherwise be queued after a suspend(false) and fail "model is
+// suspended" instead of resuming the model.
+void test_a_suspend_of_a_suspended_model_waits_for_a_reserved_request() {
+    Rig rig({.chunk = 256, .lanes = 1, .suspend = true});
+    (void)rig.core().suspend(true);
+    require(rig.core().residency().state == ModelResidency::Suspended,
+            "the idle model did not suspend");
+
+    // Hold the next request inside submit(), after it is reserved and before it is queued.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    rig.instance().frontend.on_output_session = [&] {
+        std::unique_lock lock(mutex);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return release; });
+    };
+    std::optional<Result> result;
+    std::exception_ptr submit_error;
+    std::thread submitter([&] {
+        try {
+            result = rig.run(1, 300, 3);
+        } catch (...) { submit_error = std::current_exception(); }
+    });
+    bool held = false;
+    {
+        std::unique_lock lock(mutex);
+        held = cv.wait_for(lock, std::chrono::seconds(20), [&] { return entered; });
+    }
+    const auto refused = [&](bool auto_resume) {
+        try {
+            (void)rig.core().suspend(auto_resume);
+            return false;
+        } catch (const RequestError& error) {
+            return error.kind() == RequestErrorKind::Overloaded;
+        }
+    };
+    // Both refuse, as GenerationService::suspend does: one rule for every suspend. The one that
+    // would leave auto_resume on goes first, so the one that turns it off decides the request.
+    const bool refused_on  = held && refused(true);
+    const bool refused_off = held && refused(false);
+    {
+        std::lock_guard lock(mutex);
+        release = true;
+        cv.notify_all();
+    }
+    submitter.join();
+    rig.instance().frontend.on_output_session = nullptr;
+    if (submit_error) { std::rethrow_exception(submit_error); }
+    require(held, "the request never reached its preparation");
+    // Before the fix the suspend(false) went through and this request failed "model is suspended".
+    require(finished(*result), "the reserved request did not finish\n" + rig.dump());
+    require(refused_on, "suspend(true) of a suspended model went through under a reserved request");
+    require(refused_off, "suspend(false) of a suspended model went through under a reserved request");
+    require(rig.instance().resumes.load() == 1, "the reserved request did not resume the model");
+
+    // Idle again: a suspend, and a second one that only turns auto_resume off, both go through.
+    require(rig.core().suspend(true).state == ModelResidency::Suspended,
+            "the idle model did not suspend again");
+    const ResidencyStatus held_status = rig.core().suspend(false);
+    require(held_status.state == ModelResidency::Suspended && !held_status.auto_resume,
+            "an idle suspended model did not take auto_resume off");
+}
+
 int main() {
 #ifdef _WIN32
     // The fake Program sleeps 1 ms per decode step and the scenarios budget seconds of wall time on
@@ -3318,6 +3390,8 @@ int main() {
         }
     };
     run("a request runs to completion", test_a_request_runs_to_completion);
+    run("a suspend of a suspended model waits for a reserved request",
+        test_a_suspend_of_a_suspended_model_waits_for_a_reserved_request);
     run("prefill batch runs waiting prompts together",
         test_prefill_batch_runs_waiting_prompts_together);
     run("prefill batch waits for binds that take several cycles",
