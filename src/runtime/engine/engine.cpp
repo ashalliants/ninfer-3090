@@ -501,7 +501,7 @@ public:
         return qwen4 != nullptr ? qwen4->frontend : active->frontend;
     }
 
-    [[nodiscard]] bool returns_logprobs() const { return qwen4 == nullptr && inkling2 == nullptr && dsv4 == nullptr; }
+    [[nodiscard]] bool returns_logprobs() const { return inkling2 == nullptr && dsv4 == nullptr; }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (inkling2 != nullptr) { return options.max_context; }
