@@ -1174,9 +1174,13 @@ and the design are in `docs/maintainer/pipeline-parallel-plan.md`.
 ## Current limits
 
 - One model per process, on one GPU or split into pipeline stages with `--devices` (Linux). No
-  tensor parallelism and no CPU/GPU weight offload. The pipeline on the current context engine has
-  been verified only with stages sharing one GPU (`--devices 0,0`); distinct GPUs are unverified on
-  this build.
+  tensor parallelism. Weights live in VRAM except in two cases: the `qwen4exp` models
+  (Qwen3.8-Flash-Next and Qwen4-35B-A3B) keep their routed experts in pinned host RAM behind a VRAM
+  expert cache (`--expert-cache-mib`, `--partial-ram-residency`), and can compute some cache misses
+  on the CPU (`--cpu-verify-misses`, `--prefill-cpu-share`); and `--vision-residency overlay` keeps
+  the Vision tower in pinned host memory (see [serving](docs/serving.md)). Other models' weights are
+  not offloaded. The pipeline on the current context engine has been verified only with stages
+  sharing one GPU (`--devices 0,0`); distinct GPUs are unverified on this build.
 - Concurrency is fixed at startup and limited to 1-8, or 1-16 for Inkling-2 and for Qwen3.6-35B-A3B
   (mixture-of-experts) when rounds above eight requests decode plain (`--mtp-batch-drafts` ending in 0,
   or no `--spec`); the compact 35B-A3B fits C1-C6 at 4K and

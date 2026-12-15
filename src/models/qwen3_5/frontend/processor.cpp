@@ -454,24 +454,6 @@ VisionItem image_item_for_extent(int height, int width, const ProcessorOptions& 
     return item;
 }
 
-void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& options,
-                                 const media::decode::Policy& policy) {
-    if (part.kind != ChatPartKind::Image ||
-        part.media.image_resize_policy != ImageResizePolicy::RejectOversized) {
-        return;
-    }
-    const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    const int aligned_h = round_even(static_cast<double>(image.height) / kFactor) * kFactor;
-    const int aligned_w = round_even(static_cast<double>(image.width) / kFactor) * kFactor;
-    const std::uint64_t area =
-        checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
-    if (area > options.image_max_pixels) {
-        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
-                             "image exceeds the native Vision geometry and oversized_image is "
-                             "set to 'error'");
-    }
-}
-
 VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
                               const media::decode::Policy& policy) {
     const media::decode::VideoInfo video = media::decode::inspect_video(
@@ -492,8 +474,9 @@ std::uint64_t item_vision_tokens(const VisionItem& item) {
 }
 
 // Width and height of an image, remembered by content digest so a repeated image is not probed
-// (decoded) again. Two requests that miss at the same moment may both probe: the result is the
-// same, and the probes run under the preparation gate, so the duplicate work stays bounded.
+// again (a header read for common still formats, otherwise a decode). Two requests that miss at
+// the same moment may both probe: the result is the same, and the probes run under the
+// preparation gate, so the duplicate work stays bounded.
 // Each media part's SHA-256, computed once per request: the budget plan's extent probe and the
 // preparation cache key both need it, and hashing every screenshot of a long chat twice a turn
 // was measurable. Keyed by the part, whose bytes do not change while the request is prepared.
@@ -517,6 +500,28 @@ std::pair<int, int> probe_image_extent(const ChatPart& part, MediaPreprocessCach
     const media::decode::ImageInfo info = media::decode::inspect_image(part.media.bytes, policy);
     cache.remember_image_extent(digest, info.width, info.height);
     return {info.width, info.height};
+}
+
+// Refuses an image the client asked not to have shrunk (oversized_image: error) when it is larger
+// than the native Vision geometry. Its extent comes from the same digest-keyed cache the budget
+// plan uses, so a long chat's images are not probed again on every turn.
+void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& options,
+                                 const media::decode::Policy& policy, MediaPreprocessCache& cache,
+                                 PartDigests& digests) {
+    if (part.kind != ChatPartKind::Image ||
+        part.media.image_resize_policy != ImageResizePolicy::RejectOversized) {
+        return;
+    }
+    const auto [width, height] = probe_image_extent(part, cache, policy, digests);
+    const int aligned_h        = round_even(static_cast<double>(height) / kFactor) * kFactor;
+    const int aligned_w        = round_even(static_cast<double>(width) / kFactor) * kFactor;
+    const std::uint64_t area =
+        checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
+    if (area > options.image_max_pixels) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                             "image exceeds the native Vision geometry and oversized_image is "
+                             "set to 'error'");
+    }
 }
 
 // What a request's media will cost before any of it is decoded: the images' Vision tokens (from
@@ -1042,7 +1047,9 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
     MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
     PartDigests digests;
     try {
-        for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, policy); }
+        for (const ChatPart* part : parts) {
+            enforce_image_resize_policy(*part, options_, policy, *media_cache_, digests);
+        }
         validate_media_item_count(parts, options_);
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
@@ -1145,7 +1152,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         const MediaPreparationPermit probe_permit = media_cache_->acquire_request(control);
         try {
             for (const ChatPart* part : parts) {
-                enforce_image_resize_policy(*part, options_, plan_policy);
+                enforce_image_resize_policy(*part, options_, plan_policy, *media_cache_, digests);
             }
             validate_media_item_count(parts, options_);
             demand = measure_media(parts, options_, plan_policy, *media_cache_, digests);

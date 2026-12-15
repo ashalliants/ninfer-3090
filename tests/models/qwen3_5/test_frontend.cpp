@@ -1953,6 +1953,46 @@ int test_image_resize_rejection_policy() {
     return failures;
 }
 
+// oversized_image=error reads the image's extent from the digest-keyed memo the budget plan uses
+// (issue #759), so a long chat's images are not probed again on every turn. Observed by seeding
+// the memo with an extent the image does not have: only a memo hit can refuse this small image.
+int test_image_resize_rejection_uses_extent_memo() {
+    const std::vector<std::uint8_t> bytes = block_ppm(64, 64, 90);
+    fi::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(fi::ChatPart::image(
+        fi::MediaData{.bytes               = bytes,
+                      .media_type          = "image/x-portable-pixmap",
+                      .source_name         = "memo.ppm",
+                      .image_resize_policy = ninfer::ImageResizePolicy::RejectOversized}));
+    auto make_cache = [] {
+        return std::make_shared<fi::MediaPreprocessCache>(ninfer::kDefaultMediaCacheBytes,
+                                                          ninfer::kDefaultMediaLiveBytes);
+    };
+
+    auto fresh = make_cache();
+    fi::Processor plain(fixture_tokenizer(), thinking_toggle_template(), fi::ProcessorOptions{},
+                        fresh);
+    int failures = check(plain.count_tokens(std::vector<fi::ChatMessage>{message}) != 0,
+                         "oversized_image=error rejected a small image");
+    const auto remembered = fresh->image_extent(fi::sha256(bytes));
+    failures += check(remembered && *remembered == std::pair<int, int>{64, 64},
+                      "oversized_image=error did not leave the image's extent in the memo");
+
+    auto seeded = make_cache();
+    seeded->remember_image_extent(fi::sha256(bytes), 4096, 4096);
+    fi::Processor memo(fixture_tokenizer(), thinking_toggle_template(), fi::ProcessorOptions{},
+                       seeded);
+    bool refused = false;
+    try {
+        (void)memo.count_tokens(std::vector<fi::ChatMessage>{message});
+    } catch (const fi::ProcessorError& error) {
+        refused = error.kind() == fi::ProcessorErrorKind::InvalidMedia;
+    }
+    failures += check(refused, "oversized_image=error probed the image instead of the extent memo");
+    return failures;
+}
+
 int test_explicit_leading_instruction_cache_boundary() {
     const Frontend frontend           = make_frontend(resources(), false);
     constexpr std::string_view stable = "stable cache section.";
@@ -4403,6 +4443,7 @@ int main() {
     failures += test_media_token_ids_come_from_tokenizer();
     failures += test_template_media_contract();
     failures += test_image_resize_rejection_policy();
+    failures += test_image_resize_rejection_uses_extent_memo();
     failures += test_explicit_leading_instruction_cache_boundary();
     failures += test_loaded_tools_stay_out_of_prompt();
     failures += test_trimmed_source_cache_boundaries();

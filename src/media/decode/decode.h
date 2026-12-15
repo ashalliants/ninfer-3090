@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -67,11 +68,21 @@ struct VideoInfo {
     std::vector<int> indices;
 };
 
-// Exact display geometry without RGB conversion. Image probing decodes the first displayed frame
-// so codec crop and orientation match decode_image(). Video probing walks the selected frame
+// Exact display geometry without RGB conversion. Image probing reads the size from the file
+// header for still PNG, JPEG, WebP, GIF and binary PGM/PPM it can account for completely
+// (inspect_image_header), and otherwise decodes the first displayed frame, so codec crop and
+// orientation match decode_image() either way. Video probing walks the selected frame
 // sequence so frame-count, truncation, pixel-budget, crop, and sampling semantics match
 // decode_video(), but it does not materialize RGB frames.
 ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy);
+// The header-only half of inspect_image(): its result for files it can read without decoding,
+// nullopt for the rest. Throws what inspect_image() throws for the same file (byte limit, pixel
+// budget).
+std::optional<ImageInfo> inspect_image_header(std::span<const std::uint8_t> bytes,
+                                              const Policy& policy);
+// The decoding half of inspect_image(): always opens the file with FFmpeg. The reference the
+// header reader is tested against.
+ImageInfo inspect_image_decoded(std::span<const std::uint8_t> bytes, const Policy& policy);
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
                         double target_fps, int min_frames, int max_frames);
 
