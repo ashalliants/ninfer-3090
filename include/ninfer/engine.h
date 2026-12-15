@@ -144,7 +144,8 @@ public:
 
     // Model residency (EngineOptions::suspend; throws std::invalid_argument when it is off). A
     // suspend gives the model's device memory back to the GPU while the Engine is idle and refuses
-    // (RequestError Overloaded) otherwise; it never cancels work. A resume maps the memory again at
+    // (RequestError Overloaded) otherwise, also when the model is already suspended and the call
+    // would only change `auto_resume`; it never cancels work. A resume maps the memory again at
     // the same addresses and restores weights and retained state. A generation request that
     // arrives while suspended resumes the model first, unless `auto_resume` is false (then it fails
     // as Unavailable). `auto_resume` left empty takes EngineOptions::suspend.auto_resume.

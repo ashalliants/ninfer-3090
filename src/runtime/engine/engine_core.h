@@ -473,7 +473,10 @@ public:
 
     // Model residency (EngineOptions::suspend). A suspend runs between units while the Engine is
     // idle -- nothing queued, admitted, paused or running, no context transaction -- and refuses
-    // (Overloaded) otherwise; it never cancels work. While suspended nothing executes: a queued
+    // (Overloaded) otherwise; it never cancels work. That holds for a suspend of a model that is
+    // already suspended too, which only sets auto_resume: turning it off under a request reserved
+    // while it was on would fail that request "model is suspended" once it is queued (the same
+    // rule as GenerationService::suspend one layer up). While suspended nothing executes: a queued
     // generation request resumes the model first when auto_resume is set and fails as Unavailable
     // when it is not. A failed resume leaves the model suspended with its state intact, fails the
     // requests that were waiting on it and is retried by the next request or an explicit resume.
@@ -484,27 +487,21 @@ public:
         device_.bind_to_current_thread();
         drain_idle_state_writeback();
         if (suspended_.load(std::memory_order_acquire)) {
-            auto_resume_.store(auto_resume.value_or(suspend_options_.auto_resume),
-                               std::memory_order_release);
+            // Checked and stored under the queue lock, as on the resident path below: submit()
+            // reads auto_resume under it when it reserves a request.
+            {
+                std::lock_guard queue_lock(queue_mutex_);
+                require_idle_for_suspend_locked();
+                auto_resume_.store(auto_resume.value_or(suspend_options_.auto_resume),
+                                   std::memory_order_release);
+            }
             publish_residency();
             return residency();
         }
         if constexpr (kInstanceSuspendable) {
             {
                 std::lock_guard queue_lock(queue_mutex_);
-                // outstanding_ counts a request from the moment submit() reserves it, so one
-                // still preparing its prompt (not yet in pending_) also keeps the engine busy.
-                bool busy = outstanding_ != 0 || !pending_.empty() || materializing_.has_value() ||
-                            !paused_.empty() || context_owner_ != nullptr ||
-                            !sibling_waits_.empty() || admission_decision_.has_value() ||
-                            instance_.program->has_context_transaction();
-                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                    busy = busy || slots_[lane] != nullptr;
-                }
-                if (busy) {
-                    throw RequestError(RequestErrorKind::Overloaded,
-                                       "model suspend requires an idle engine");
-                }
+                require_idle_for_suspend_locked();
                 // Set before the queue lock is released: a request submitted from here on waits
                 // for the resume (or is refused) instead of racing the release of the memory it
                 // would use.
@@ -5524,6 +5521,23 @@ private:
         if (!state_snapshot_) {
             throw std::invalid_argument(
                 "model suspend is disabled; start the Engine with suspend enabled");
+        }
+    }
+
+    // Under the queue mutex: refuses a suspend (Overloaded) unless nothing is reserved, queued,
+    // admitted, paused or running and no context transaction is open.
+    void require_idle_for_suspend_locked() const {
+        // outstanding_ counts a request from the moment submit() reserves it, so one still
+        // preparing its prompt (not yet in pending_) also keeps the engine busy.
+        bool busy = outstanding_ != 0 || !pending_.empty() || materializing_.has_value() ||
+                    !paused_.empty() || context_owner_ != nullptr || !sibling_waits_.empty() ||
+                    admission_decision_.has_value() || instance_.program->has_context_transaction();
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            busy = busy || slots_[lane] != nullptr;
+        }
+        if (busy) {
+            throw RequestError(RequestErrorKind::Overloaded,
+                               "model suspend requires an idle engine");
         }
     }
 

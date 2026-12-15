@@ -539,8 +539,13 @@ struct Frontend {
     }
     template <class... Options>
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt&, const Options&...) const {
+        if (on_output_session) { on_output_session(); }
         return {};
     }
+
+    // Runs on the submitting thread while submit() prepares a request it has already reserved
+    // (counted in outstanding_, not yet queued), so a test can hold a request in that window.
+    std::function<void()> on_output_session;
 };
 
 // ---- the simulation --------------------------------------------------------------------------
@@ -1737,6 +1742,23 @@ struct Instance {
     explicit Instance(std::uint32_t prefill_chunk, Cost cost = {})
         : program(std::make_unique<fake::Program>(prefill_chunk, cost)) {}
     void install_external_checkpoints() noexcept {}
+
+    // Model suspend (EngineOptions::suspend), so the Engine's residency logic runs here. Nothing
+    // is released or copied: the snapshots the Engine passes (Pageable, no reservation) are never
+    // touched, so no CUDA call is made. A suspend or resume only counts itself.
+    [[nodiscard]] bool suspendable() const noexcept { return true; }
+    [[nodiscard]] std::uint64_t releasable_device_bytes() const noexcept { return 0; }
+    [[nodiscard]] std::uint64_t weight_host_copy_bytes() const noexcept { return 0; }
+    ResidencyTransition suspend(Device&, DeviceSnapshot&, DeviceSnapshot*) {
+        suspends.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    ResidencyTransition resume(Device&, DeviceSnapshot&, DeviceSnapshot*) {
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    std::atomic<std::uint32_t> suspends{0};
+    std::atomic<std::uint32_t> resumes{0};
 };
 
 } // namespace ninfer::runtime::fake
