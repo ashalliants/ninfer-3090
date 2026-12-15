@@ -366,7 +366,7 @@ public:
                     }
                     if (choice.take_over) { token = owner->token; }
                 } else if (auto* shared = find_shared(choice.shared_entry)) {
-                    if (shared->turn_end && !shared->continued &&
+                    if (shared->turn_end && !shared->continued && !shared->external_use &&
                         same_dialogue(*shared, base.context_cache())) {
                         // The entry at the end of a dialogue's own prompt (the OpenAI default
                         // implicit candidate at the latest message). Its first use is that
@@ -1787,7 +1787,7 @@ private:
         const auto shared = std::find_if(shared_.begin(), shared_.end(),
                                          [&](const auto& entry) { return entry.handle == handle; });
         if (shared == shared_.end() || !shared->turn_end || shared->pinned ||
-            shared->external_use || shared->external_use || shared->priority.reused || !program.valid_checkpoint(handle)) {
+            shared->external_use || shared->priority.reused || !program.valid_checkpoint(handle)) {
             return false;
         }
         const auto frontier = program.checkpoint_metadata(handle).frontier;

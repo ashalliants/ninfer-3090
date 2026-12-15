@@ -972,7 +972,8 @@ struct SecondTurn {
     explicit SecondTurn(std::optional<std::uint64_t> first_session  = {},
                         std::optional<std::uint64_t> second_session = {},
                         std::size_t capacity                        = 80,
-                        bool publisher_gone                         = false)
+                        bool publisher_gone                         = false,
+                        std::optional<std::uint64_t> first_user     = {})
         : f(capacity) {
         system = f.program.add({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {f.program.host_block(16)});
         f.publish(system);
@@ -994,6 +995,11 @@ struct SecondTurn {
             f.cache.finish(f.program, first, one, f.next_order);
         }
 
+        if (first_user) {
+            // Another request uses the entry before the publishing dialogue's next turn.
+            const Base other{.tokens = prompt, .advice = {.session_key = first_user}};
+            f.cache.abandon(f.program, f.begin(other, shared));
+        }
         Key follow = prompt;
         for (std::uint32_t token = 100; token < 111; ++token) { follow.push_back(token); }
         const Base two{.tokens = follow, .advice = {.session_key = second_session}};
@@ -1059,6 +1065,29 @@ void test_another_dialogue_using_a_prompt_entry_is_not_its_continuation() {
     SecondTurn pruned(7, 8, 80, true);
     require(!pruned.f.cache.retention(pruned.second).reused,
             "a pruned publisher's session was forgotten with its owner");
+}
+
+// The first-use state machine of a published prompt entry, one row per transition (#769):
+// who uses it first decides whether that use resumes the dialogue or is sharing.
+void test_prompt_entry_first_use_transitions() {
+    struct Row {
+        const char* what;
+        std::optional<std::uint64_t> publisher, first_user, user;
+        bool publisher_gone;
+        bool continuation;
+    };
+    const Row rows[] = {
+        {"same dialogue first", 7, {}, 7, false, true},
+        {"no sessions at all", {}, {}, {}, false, true},
+        {"other session first", 7, {}, 8, false, false},
+        {"other session first, publisher pruned", 7, {}, 8, true, false},
+        {"other session used it, then the publisher", 7, 8, 7, false, false},
+        {"a third session used it, then the publisher", 7, 99, 7, false, false},
+    };
+    for (const auto& row : rows) {
+        SecondTurn turn(row.publisher, row.user, 80, row.publisher_gone, row.first_user);
+        require(turn.f.cache.retention(turn.second).reused == row.continuation, row.what);
+    }
 }
 
 void test_a_second_use_of_a_prompt_entry_shares_it() {
@@ -3844,6 +3873,7 @@ int main() {
         test_a_passed_prompt_entry_goes_before_the_turn_above_it();
         test_a_second_use_of_a_prompt_entry_shares_it();
         test_another_dialogue_using_a_prompt_entry_is_not_its_continuation();
+        test_prompt_entry_first_use_transitions();
         test_waiting_source_survives_catalog_replacement_and_transfers_ownership();
         test_waiting_sources_preserve_other_readers_and_obey_revocation_order();
         test_waiting_retention_allows_demotion_but_not_optional_deletion();
