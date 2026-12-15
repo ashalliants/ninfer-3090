@@ -1505,6 +1505,13 @@ public:
     }
     // Set by a test: import_checkpoints throws, as a failure the Engine did not foresee would.
     std::atomic<bool> import_throws{false};
+    // What binding a checkpoint at a frontier imported from a stored image would copy, as a test
+    // sets it before any request (default: nothing). The Engine prices a hydration's upload with it.
+    std::function<std::vector<ContextTransferRequirement>(std::uint32_t)> stored_transfers;
+    [[nodiscard]] std::vector<ContextTransferRequirement>
+    stored_checkpoint_transfers(std::uint32_t frontier) const {
+        return stored_transfers ? stored_transfers(frontier) : std::vector<ContextTransferRequirement>{};
+    }
 
 private:
     static constexpr std::uint32_t kSharedBase = 1'000'000;

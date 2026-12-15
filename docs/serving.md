@@ -870,9 +870,13 @@ holds a checkpoint of that very prompt deeper than the deepest checkpoint the ca
 conversation was evicted since), and reading that image back, copying it to the GPU and prefilling
 the rest is cheaper than the best start the cache offers, a background reader loads the image while
 the request waits. The context cost model prices all three: the prefill and copy terms are the
-calibrated ones the cache already ranks its own sources by, and the read is a fixed 5 ms plus the
-image size at a rate that starts at 1 GB/s and is refined from every read the server makes (at
-start-up and for requests), so a slow or a fast store volume is priced as it is
+calibrated ones the cache already ranks its own sources by, and the copy is of the checkpoint the
+request would resume from (its state and its KV up to that point, as the cache prices the same copy
+once the image is in the Host tier), not of the whole image, which can hold several of the
+conversation's checkpoints. The copy count is an estimate: the KV is priced as one contiguous
+run, which is how the image is laid out when the Host tier has the room, and a fragmented Host tier
+splits it into more copies. The read is the whole image: a fixed 5 ms plus the image size at a rate
+that starts at 1 GB/s and is refined from every read the server makes (at start-up and for requests), so a slow or a fast store volume is priced as it is
 (`ninfer_context_store_read_bytes_per_second` shows the rate in use). A short gain on a large image
 is therefore prefilled, and a long one is read back however deep the cache's own start is. The
 reader runs out of the admission order but without holding up other requests, for at most

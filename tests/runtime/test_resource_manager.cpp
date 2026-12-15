@@ -3404,6 +3404,70 @@ void test_slow_store_read_is_not_a_discount() {
             "a store slower than recomputation changed the eviction order");
 }
 
+// A stored image is read whole, but only the checkpoint a request resumes from is copied to the
+// device (issue #288): the upload is priced on that checkpoint's transfers, with their copy count,
+// exactly as admission prices a cache source's, not on the whole image as one copy.
+void test_store_restore_uploads_only_the_selected_checkpoint() {
+    using ninfer::runtime::ContextResourceClass;
+    using ninfer::runtime::ContextTransferDirection;
+    using ninfer::runtime::ContextTransferRequirement;
+    using ninfer::runtime::kContextCostQ32One;
+    constexpr std::uint64_t GiB = 1ULL << 30U;
+    ninfer::runtime::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32 = 300'000 * kContextCostQ32One;                  // 0.3 ms per token
+    costs.store_read = {.batch_ns = 5'000'000, .ns_per_byte_q32 = kContextCostQ32One / 4}; // 4 GB/s
+    costs.transfer[1] = {.batch_ns = 10'000, .operation_ns = 10'000,
+                         .ns_per_byte_q32 = kContextCostQ32One};                // 1 GB/s
+    const Fixture::Cache cache(true, costs);
+
+    // A 4 GiB image of one conversation holds three checkpoints; the request's prompt (12,000
+    // tokens) matches the one at 10,000, whose State and KV are 1 GiB in two Host runs.
+    const std::uint64_t image = 4 * GiB;
+    const auto checkpoint     = [](std::uint32_t kv_copies) {
+        return std::vector<ContextTransferRequirement>{
+            {.resource  = ContextResourceClass::State,
+             .direction = ContextTransferDirection::HostToDevice,
+             .units     = 1,
+             .work      = {.payload_bytes = GiB / 8, .copy_operations = 1}},
+            {.resource   = ContextResourceClass::MainKV,
+             .direction  = ContextTransferDirection::HostToDevice,
+             .units      = GiB - GiB / 8,
+             .page_count = 1'000,
+             .work       = {.payload_bytes = GiB - GiB / 8, .copy_operations = kv_copies}}};
+    };
+    const auto contiguous = checkpoint(2);
+    const auto read       = costs.store_read_ns(image);
+    const auto restore    = cache.store_restore_ns(image, contiguous);
+    require(restore == read + costs.transfer_ns(ContextTransferDirection::HostToDevice,
+                                                {.payload_bytes = GiB, .copy_operations = 3}),
+            "the restore was not the whole image's read plus the checkpoint's upload");
+    // The upload is what admission charges for the same transfers once the image is imported.
+    Source imported{.transfers = contiguous};
+    require(restore - read == cache.source_cost_ns(imported),
+            "the hydration upload and admission priced the same transfers differently");
+    const auto whole = cache.store_restore_ns(image);
+    require(whole == read + costs.transfer_ns(ContextTransferDirection::HostToDevice,
+                                              {.payload_bytes = image, .copy_operations = 1}),
+            "a restore without the checkpoint's transfers is no longer the whole image as one copy");
+
+    // The choice it changes: restoring and prefilling the last 2,000 tokens against prefilling all
+    // 12,000. Priced on the whole image the restore loses; priced on the checkpoint it wins.
+    const auto prefill = [&](std::uint32_t tokens) {
+        return costs.prefill_ns(ninfer::runtime::make_prefill_work(0, tokens, 0, 0, 0));
+    };
+    require(whole + prefill(2'000) >= prefill(12'000),
+            "fixture: the whole-image price already favoured the restore");
+    require(restore + prefill(2'000) < prefill(12'000),
+            "the selected checkpoint's restore was priced above recomputing it");
+
+    // A checkpoint whose pages are split into many runs costs its copies: 200,000 copies at 10 us
+    // are 2 s, past the 1 GiB's 1.07 s at 1 GB/s.
+    const auto fragmented = cache.store_restore_ns(image, checkpoint(200'000));
+    require(fragmented == read + 10'000 + 200'001ULL * 10'000,
+            "a fragmented checkpoint's upload did not cost its copy operations");
+    require(fragmented > restore, "a fragmented checkpoint was priced like a contiguous one");
+}
+
 // Write-on-evict: before a committed release takes a point, the store is shown every inactive,
 // live continuation that loses it, with all of its points still valid.
 void test_release_offers_live_continuations_before_their_points_go() {
@@ -3897,6 +3961,7 @@ int main() {
         test_stored_continuation_is_priced_as_a_disk_restore();
         test_agent_loop_endpoint_evicts_stored_history();
         test_slow_store_read_is_not_a_discount();
+        test_store_restore_uploads_only_the_selected_checkpoint();
         test_release_offers_live_continuations_before_their_points_go();
         test_release_of_a_shallower_point_is_not_offered();
         std::cout << "ok\n";

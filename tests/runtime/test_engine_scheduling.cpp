@@ -69,6 +69,9 @@ struct Settings {
     std::uint32_t batch_tokens       = 0;
     // EngineOptions::suspend.enabled (Pageable snapshots, auto_resume on by default).
     bool suspend = false;
+    // The cost model's HostToDevice copy: per byte and per copy operation (0: free).
+    std::uint64_t upload_ns_per_byte   = 0;
+    std::uint64_t upload_operation_ns  = 0;
 };
 
 class Rig {
@@ -111,6 +114,8 @@ public:
         ContextMachineCostModel costs;
         costs.prefill.chunk_ns     = kFixedNs;
         costs.prefill.token_ns_q32 = kPerTokenNs << 32U;
+        costs.transfer[1]          = {.operation_ns    = settings.upload_operation_ns,
+                                      .ns_per_byte_q32 = settings.upload_ns_per_byte << 32U};
         core_ = std::make_unique<EngineCore<fake::Instance>>(instance_, device_, options, costs);
     }
 
@@ -1597,6 +1602,53 @@ void test_an_import_that_throws_fails_only_the_hydration() {
     }
 }
 
+// A stored image is read whole, but only the checkpoint the request resumes from is copied to the
+// device (issue #288). One conversation's 16 MiB image holds checkpoints at 30,000, 20,000 and
+// 10,000 tokens. Resuming a 40,000-token prompt (4.4 s of prefill) from 30,000 leaves 1.1 s; at
+// 250 ns per uploaded byte the whole image would take 4.2 s to copy, so whole-image pricing never
+// read it. The checkpoint's own 960 KB take 0.24 s: worth the read. The same bytes split into a
+// million copies at 10 us each take 10 s: not worth it.
+void test_hydration_prices_the_selected_checkpoints_upload() {
+    auto bucket = std::make_shared<MemoryBucket>();
+    StoreDirectory directory;
+    ContextStore store(bucket_store_options(directory.path(), bucket));
+    require(store_drained(store), "the start-up refresh did not finish");
+    constexpr std::size_t kBytes = std::size_t{16} << 20U;
+    ContextStore::Description description;
+    description.id      = session_id(7, 30'000);
+    description.binding = "fake-binding";
+    description.tokens  = 30'000;
+    for (const std::uint32_t frontier : {30'000U, 20'000U, 10'000U}) {
+        description.checkpoints.push_back({.frontier = frontier, .digests = {7, 0}, .identity_tag = 0});
+    }
+    std::vector<std::uint8_t> image(64 + kBytes, 7);
+    (void)store.put(description, image, std::array{ContextStore::Region{64, kBytes}});
+    require(store.find(description.id).has_value(), "the session was not stored");
+    // Whether the request read the image back (the fake imports nothing, so a read is counted as
+    // a failed hydration), with the checkpoint's KV in `copies` copies at 32 bytes per token.
+    const auto hydrated = [&](std::uint32_t copies) {
+        Rig rig({.chunk = 1024, .lanes = 1, .upload_ns_per_byte = 250, .upload_operation_ns = 10'000});
+        rig.program().stored_transfers = [copies](std::uint32_t frontier) {
+            return std::vector<ContextTransferRequirement>{
+                {.resource   = ContextResourceClass::MainKV,
+                 .direction  = ContextTransferDirection::HostToDevice,
+                 .units      = std::uint64_t{frontier} * 32,
+                 .page_count = frontier / 256,
+                 .work       = {.payload_bytes = std::uint64_t{frontier} * 32, .copy_operations = copies}}};
+        };
+        rig.attach_store(store, std::chrono::seconds(2));
+        auto result = rig.run(7, kLongPrompt, 1);
+        require(finished(result), "the request did not finish\n" + rig.dump());
+        const auto events = rig.hydration_events();
+        require(events.size() <= 1 && (events.empty() || events[0].frontier == 30'000),
+                "the hydration did not read the deepest checkpoint");
+        return rig.core().runtime_stats().context_store_hydration_failures == 1;
+    };
+    require(hydrated(4), "a checkpoint whose own upload is cheap was not read back: the whole "
+                         "image's upload was priced");
+    require(!hydrated(1'000'000), "a checkpoint split into a million copies was read back: its "
+                                  "copy count was not priced");
+}
 
 // ---- idle writes ---------------------------------------------------------------------------
 
@@ -3495,6 +3547,8 @@ int main() {
         test_a_read_finished_after_the_deadline_is_not_imported);
     run("an import that throws fails only the hydration",
         test_an_import_that_throws_fails_only_the_hydration);
+    run("hydration prices the selected checkpoint's upload",
+        test_hydration_prices_the_selected_checkpoints_upload);
     run("an unrelated removal does not rewrite stored sessions",
         test_an_unrelated_removal_does_not_rewrite_stored_sessions);
     run("a session the store evicted is not written back",

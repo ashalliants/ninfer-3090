@@ -218,4 +218,37 @@ ProgramImpl::inspect_source(const RequestBasePlan& base, std::optional<Checkpoin
     }
     return candidate;
 }
+
+// inspect_source's transfers for a Host-resident checkpoint whose State and pages are all off the
+// device, as an imported one is: a restore of the State image, each KV table's pages as one Host
+// run, and the tail page's device copy (a bind that cannot move the history copies it).
+std::vector<runtime::ContextTransferRequirement>
+ProgramImpl::stored_checkpoint_transfers(std::uint32_t frontier) const {
+    std::vector<runtime::ContextTransferRequirement> transfers;
+    if (frontier == 0) { return transfers; }
+    transfers.push_back(state_transfer_requirement(state_images->host_layout(),
+                                                   runtime::ContextTransferDirection::HostToDevice));
+    const auto add = [&](const LogicalKVPageStore& pages, std::uint32_t kv_frontier,
+                         runtime::ContextResourceClass resource) {
+        const auto count = kv_pages_for_frontier(kv_frontier);
+        if (count == 0) { return; }
+        const auto& physical = pages.physical_pool();
+        transfers.push_back(kv_transfer_requirement(resource,
+                                                    runtime::ContextTransferDirection::HostToDevice,
+                                                    count, physical.host_transfer_run_work(count)));
+        if (kv_frontier % kPagedKVPageSize) {
+            transfers.push_back(kv_transfer_requirement(
+                resource, runtime::ContextTransferDirection::DeviceToDevice, 1,
+                physical.device_copy_work(1)));
+        }
+    };
+    add(*text_kv_pages, frontier, runtime::ContextResourceClass::MainKV);
+    if (backend_kv_pages) {
+        // The draft history a capture records: one token short of the frontier under MTP.
+        add(*backend_kv_pages,
+            speculative_backend == SpeculativeBackend::Mtp ? frontier - 1U : frontier,
+            runtime::ContextResourceClass::BackendKV);
+    }
+    return transfers;
+}
 } // namespace ninfer::models::qwen3_5::detail
