@@ -179,6 +179,15 @@ window、vision、grafts、image 格式版本）；任何不符都是 miss，不
 因为 draft context 只能靠重新 prefill 整段历史重建。n-gram copy 宽度不进 binding。格式版本或
 binding 不符的旧 image 在启动摘要中计数（`context_store_foreign`），随 TTL/LRU 淘汰。
 
+运行时 hydration（`start_hydration`）把读回定价为整份序列化 image 的读取，加上所选 checkpoint
+的上传：Program 的 `stored_checkpoint_transfers(frontier)` 在读取前按自身几何给出该 checkpoint
+导入后 `inspect_source` 会报告的 `ContextTransferRequirement`（一个 StateImage 与 frontier 以内的
+Main/backend KV 页，KV 按一个连续 Host run 计，加部分尾页的设备复制），与 admission 对 cache
+source 的传输定价相同（`ResourceManager::store_restore_ns`）。copy 次数是估计：Host 放置在
+import 时才确定，碎片化的 Host tier 会拆成更多次复制。未实现该查询的 Program 仍把整份 image
+按一次 HostToDevice 复制定价。eviction 的 `stored_loss` 保持整份 image 定价（可能是多个 image，
+且此时不知道后续请求从哪个 checkpoint 恢复）。
+
 前缀索引的 digest 用于缩小候选范围，采用前还要校验 token、位置、媒体与执行身份。独立重算得到
 的 state 与 KV 不能因为 token 相同就拼接；共享页和跨介质副本沿用其真实内容身份。
 

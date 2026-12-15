@@ -5031,6 +5031,22 @@ private:
         return ns >= static_cast<double>(UINT64_MAX) ? UINT64_MAX : static_cast<std::uint64_t>(ns);
     }
 
+    // Reading a stored image of `image_bytes` and binding its checkpoint at `frontier`. The upload
+    // is priced on what admission copies for that checkpoint once it is imported (a Program's
+    // stored_checkpoint_transfers: its State image and KV pages up to the frontier), not on the
+    // whole image, which can hold several checkpoints. That is an estimate: the import decides the
+    // Host placement, so a fragmented Host tier can split the pages into more copies than it says.
+    // A Program without the query prices the whole image as one copy.
+    [[nodiscard]] std::uint64_t stored_restore_ns(std::uint64_t image_bytes, std::uint32_t frontier) const {
+        const auto& program = *instance_.program;
+        if constexpr (requires { program.stored_checkpoint_transfers(frontier); }) {
+            const auto upload = program.stored_checkpoint_transfers(frontier);
+            return resources_.store_restore_ns(image_bytes, upload);
+        } else {
+            return resources_.store_restore_ns(image_bytes);
+        }
+    }
+
     // Before admission: when the store holds a checkpoint of this very prompt deeper than anything
     // the cache offers, and reading it back, copying it to the device and prefilling the rest is
     // cheaper than the best source the cache offers (the cost model prices all three), read it
@@ -5077,8 +5093,9 @@ private:
             for_each_stored_match(base, [&](const ContextStore::Info& info,
                                             const ContextStore::CheckpointKey& key) {
                 if (info.fetch_bytes > 0 && remote_fetch_ns(info.fetch_bytes) >= wait_ns) { return; }
-                const auto restore = resources_.store_restore_ns(info.image_bytes);
-                if (restore >= best_cost || key.frontier <= resident) { return; }
+                if (key.frontier <= resident) { return; }
+                const auto restore = stored_restore_ns(info.image_bytes, key.frontier);
+                if (restore >= best_cost) { return; }
                 const auto prefill = resources_.prefill_ns(
                     instance_.program->prefill_work(base, key.frontier, prompt_tokens));
                 const auto cost = prefill > UINT64_MAX - restore ? UINT64_MAX : restore + prefill;

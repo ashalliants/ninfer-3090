@@ -2199,19 +2199,31 @@ public:
         // Resident resume: the lane holds this checkpoint's state, so binding it copies nothing (the
         // Engine ranks it as a prefix held on the device). A binding that finds otherwise restores.
         if (resident_enabled() && parked_[0].holds(*handle)) { return out; }
-        const std::size_t pages = record.pages.size();
-        out.transfers.push_back(runtime::ContextTransferRequirement{
-            .resource  = runtime::ContextResourceClass::State,
-            .direction = runtime::ContextTransferDirection::HostToDevice,
-            .units     = 1,
-            .work      = {.payload_bytes = image_bytes_, .copy_operations = 1}});
-        out.transfers.push_back(runtime::ContextTransferRequirement{
-            .resource   = runtime::ContextResourceClass::MainKV,
-            .direction  = runtime::ContextTransferDirection::HostToDevice,
-            .units      = pages * page_kv_bytes_,
-            .page_count = static_cast<std::uint32_t>(pages),
-            .work       = {.payload_bytes = pages * page_kv_bytes_, .copy_operations = 1}});
+        out.transfers = host_restore_transfers(record.pages.size());
         return out;
+    }
+
+    // A Host checkpoint's restore: its state image and its `pages` KV pages, one copy each.
+    std::vector<runtime::ContextTransferRequirement> host_restore_transfers(std::size_t pages) const {
+        return {runtime::ContextTransferRequirement{
+                    .resource  = runtime::ContextResourceClass::State,
+                    .direction = runtime::ContextTransferDirection::HostToDevice,
+                    .units     = 1,
+                    .work      = {.payload_bytes = image_bytes_, .copy_operations = 1}},
+                runtime::ContextTransferRequirement{
+                    .resource   = runtime::ContextResourceClass::MainKV,
+                    .direction  = runtime::ContextTransferDirection::HostToDevice,
+                    .units      = pages * page_kv_bytes_,
+                    .page_count = static_cast<std::uint32_t>(pages),
+                    .work       = {.payload_bytes = pages * page_kv_bytes_, .copy_operations = 1}}};
+    }
+
+    // What inspect_source reports for a checkpoint at `frontier` imported from a stored image: it
+    // holds one page per started page of its frontier (checkpoint_image.cpp).
+    std::vector<runtime::ContextTransferRequirement> stored_checkpoint_transfers(std::uint32_t frontier) const {
+        if (frontier == 0) { return {}; }
+        return host_restore_transfers((frontier + static_cast<std::uint32_t>(kPagedKVPageSize) - 1U) /
+                                      static_cast<std::uint32_t>(kPagedKVPageSize));
     }
 
     BindingReservation start_binding(const RequestBasePlan& plan, runtime::LaneId lane_id, const SourceCandidate& candidate,
@@ -8132,6 +8144,10 @@ std::optional<SourceCandidate> Program::inspect_source(const RequestBasePlan& ba
                                                        std::span<const CheckpointHandle> private_points,
                                                        std::span<const CheckpointHandle> retired_points) const {
     return impl_->inspect_source(base, checkpoint, consume_source, private_points, retired_points);
+}
+
+std::vector<runtime::ContextTransferRequirement> Program::stored_checkpoint_transfers(std::uint32_t frontier) const {
+    return impl_->stored_checkpoint_transfers(frontier);
 }
 
 qwen3_5::PrefixShortlistKey Program::checkpoint_key(CheckpointHandle checkpoint, std::uint32_t frontier) const {

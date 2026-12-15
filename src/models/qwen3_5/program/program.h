@@ -599,6 +599,15 @@ public:
                    bool consume_source                              = false,
                    std::span<const CheckpointHandle> private_points = {},
                    std::span<const CheckpointHandle> retired_points = {}) const;
+    // The transfers inspect_source would report for a checkpoint at `frontier` imported from a
+    // stored image (import_checkpoints), found from this Program's geometry before the image is
+    // read: the State image and every Main (and draft) KV page up to the frontier copied from the
+    // Host tier, as one Host run per KV table, which is what the import lays out when the Host tier
+    // has the room (a fragmented one splits it into more copies), and the partial tail page's
+    // device copy. The Engine prices a hydration's upload with it, so a checkpoint is priced on
+    // its own bytes rather than on the whole image's.
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    stored_checkpoint_transfers(std::uint32_t frontier) const;
     [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage
         checkpoint_footprint(std::span<const CheckpointHandle>) const;

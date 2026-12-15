@@ -379,6 +379,8 @@ public:
     inspect_source(const RequestBasePlan&, std::optional<CheckpointHandle>, bool = false,
                    std::span<const CheckpointHandle> = {},
                    std::span<const CheckpointHandle> = {}) const;
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    stored_checkpoint_transfers(std::uint32_t frontier) const;
     [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage
         checkpoint_footprint(std::span<const CheckpointHandle>) const;

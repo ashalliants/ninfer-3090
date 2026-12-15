@@ -841,6 +841,9 @@ public:
                    bool consume_source                              = false,
                    std::span<const CheckpointHandle> private_points = {},
                    std::span<const CheckpointHandle> retired_points = {}) const;
+    // The transfers inspect_source would report for a checkpoint at `frontier` imported from a
+    // stored image (qwen3_5::Program::stored_checkpoint_transfers): its state image and its pages.
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement> stored_checkpoint_transfers(std::uint32_t frontier) const;
     [[nodiscard]] qwen3_5::PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage checkpoint_footprint(std::span<const CheckpointHandle>) const;
     [[nodiscard]] CheckpointSummary checkpoint_summary(CheckpointHandle checkpoint) const;

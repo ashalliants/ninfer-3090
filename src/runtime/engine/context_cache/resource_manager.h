@@ -96,14 +96,29 @@ public:
         return transfer > UINT64_MAX - prefill ? UINT64_MAX : transfer + prefill;
     }
 
-    // Reading a stored image of `image_bytes` back into the Host tier and copying it to the
-    // device: what resuming from the durable store costs before the prefill it leaves.
+    // Reading a stored image of `image_bytes` back into the Host tier, then binding one of its
+    // checkpoints: what resuming from the durable store costs before the prefill it leaves. The
+    // read is the whole serialized image (every checkpoint it holds is read and imported); the
+    // upload is `upload`, the transfers admission makes to bind the selected checkpoint once it is
+    // Host-resident (its State image and KV pages up to its frontier, with their copy count),
+    // priced exactly as source_cost_ns prices a cache source's transfers.
+    [[nodiscard]] std::uint64_t
+    store_restore_ns(std::uint64_t image_bytes,
+                     std::span<const ContextTransferRequirement> upload) const noexcept {
+        const auto read = costs_.store_read_ns(image_bytes);
+        const auto copy = price_context_transfer_requirements(costs_, upload);
+        return read > UINT64_MAX - copy ? UINT64_MAX : read + copy;
+    }
+
+    // The same without the selected checkpoint's transfers (a Program that cannot say them before
+    // import): the whole image as one HostToDevice copy.
     [[nodiscard]] std::uint64_t store_restore_ns(std::uint64_t image_bytes) const noexcept {
-        const auto read   = costs_.store_read_ns(image_bytes);
-        const auto upload = costs_.transfer_ns(
-            ContextTransferDirection::HostToDevice,
-            TransferWork{.payload_bytes = image_bytes, .copy_operations = 1});
-        return read > UINT64_MAX - upload ? UINT64_MAX : read + upload;
+        const std::array upload{ContextTransferRequirement{
+            .resource  = ContextResourceClass::State,
+            .direction = ContextTransferDirection::HostToDevice,
+            .units     = image_bytes,
+            .work      = {.payload_bytes = image_bytes, .copy_operations = 1}}};
+        return store_restore_ns(image_bytes, upload);
     }
 
     void observe_store_read(std::uint64_t image_bytes, std::uint64_t nanoseconds) noexcept {
@@ -1915,7 +1930,9 @@ private:
     }
 
     // Recovery loss is counted in prompt tokens to recompute. A loss the store can restore costs
-    // its read and upload instead: the same tokens, scaled by restore time over prefill time.
+    // its read and upload instead: the same tokens, scaled by restore time over prefill time. The
+    // upload stays priced on the whole stored bytes: they can be several images (one per holder),
+    // and which checkpoint a later request would resume from is not known here.
     [[nodiscard]] std::uint64_t stored_loss(std::span<const Handle> sources,
                                             std::uint64_t loss) const {
         if (loss == 0) { return 0; }

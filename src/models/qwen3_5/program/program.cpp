@@ -179,6 +179,11 @@ Program::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
     return impl_->inspect_source(base, checkpoint, consume_source, private_points, retired_points);
 }
 
+std::vector<runtime::ContextTransferRequirement>
+Program::stored_checkpoint_transfers(std::uint32_t frontier) const {
+    return impl_->stored_checkpoint_transfers(frontier);
+}
+
 PrefixShortlistKey Program::checkpoint_key(CheckpointHandle h, std::uint32_t f) const {
     return impl_->checkpoint_key(h, f);
 }
