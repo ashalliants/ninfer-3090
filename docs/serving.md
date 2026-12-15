@@ -1068,6 +1068,13 @@ The local directory becomes a cache of the bucket.
   from a queue, so another engine that still holds an older turn cannot bring it back, and a delete
   lost to a crash is not undone by the next start. A session saved again under the same id later is a
   new version and is not affected. The markers are tiny and expire under the same lifecycle rule.
+  The versions a write is to retire are recorded beside its manifest in the directory
+  (`manifests/<id>.retire`) until its upload succeeds, so an engine that stops or crashes before the
+  upload still retires them when it uploads the session after the restart, and does not register
+  them from the bucket meanwhile. Markers stay up even when the later manifest then fails to upload:
+  the later turn is uploaded again, and a marker another engine wrote for the same version is never
+  removed. At worst an older turn stops being found a little before its successor reaches the
+  bucket, which costs a prefill, never a wrong answer.
 - The bucket's keys sit under a folder named by a hash of the model, configuration and artifact
   (the store's binding), so an engine lists only sessions it could use.
 - At start-up, and every minute after, the engine lists the bucket and registers sessions it does

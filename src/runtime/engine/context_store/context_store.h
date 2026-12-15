@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -216,6 +217,10 @@ public:
         // Manifests that were not registered, republished or uploaded because a tombstone in the
         // bucket says that version was retired by a newer write of its conversation.
         std::uint64_t remote_fenced           = 0;
+        // Records of the retirements an unpublished image still owes (its `.retire` file) that
+        // could not be read at start-up or recovery: treated as owing none, so the versions they
+        // named stay in the bucket until a lifecycle rule expires them.
+        std::uint64_t corrupt_retirements     = 0;
         std::uint64_t remote_uploads_skipped  = 0;
         // Queued uploads given up to keep the files they hold within the limits (the queue's
         // length, or max_bytes); their images are uploaded at their next write.
@@ -382,6 +387,12 @@ private:
         std::vector<std::uint8_t> inline_bytes; // inline segments only
         std::vector<ChunkRef> chunks;           // chunked segments only
     };
+    // A manifest version a write superseded: its id and the created_ms inside it, which together
+    // name the tombstone `tombstones/<id>.<created_ms>`.
+    struct Retirement {
+        std::string id;
+        std::int64_t created_ms = 0;
+    };
     struct Entry {
         Info info;
         std::uint64_t manifest_bytes = 0;
@@ -414,6 +425,9 @@ private:
         // manifest says so). Such an image is the peer's to upload, so a use here, and the flush
         // before shutdown, never put it in the bucket. A write of the id here is a different manifest, so it is no longer the peer's.
         bool peer_origin = false;
+        // With a remote: what its `.retire` record says it owes (kept equal to the file). One
+        // owner of each in retiring_; set and released only through set_owed_locked().
+        std::vector<Retirement> owed;
     };
     struct ChunkUse {
         std::uint32_t references = 0;
@@ -437,12 +451,6 @@ private:
     struct StoredChunk {
         bool compressed     = false;
         std::uint64_t bytes = 0; // file size
-    };
-    // A manifest version a write superseded: its id and the created_ms inside it, which together
-    // name the tombstone `tombstones/<id>.<created_ms>`.
-    struct Retirement {
-        std::string id;
-        std::int64_t created_ms = 0;
     };
     struct RemoteTask {
         enum class Kind : std::uint8_t { Upload, Refresh, Prefetch, Touch } kind;
@@ -474,6 +482,37 @@ private:
     // published only when its manifest on disk is that one (not a newer write still to upload).
     [[nodiscard]] std::filesystem::path published_path(const std::string& id) const;
     void write_published_locked(const std::string& id, std::span<const std::uint8_t> manifest) const;
+    // With a remote: the manifest versions an image not yet published must retire once it is
+    // (the Retirement list of its upload), one `<id> <created_ms>` line each. Written before the
+    // images it supersedes are removed here, so a restart before the upload still fences and
+    // deletes them; removed once the upload of that version succeeds, or the image goes.
+    [[nodiscard]] std::filesystem::path retirements_path(const std::string& id) const;
+    // The image's record; empty when it has none. One that cannot be read counts in
+    // corrupt_retirements, is removed, and owes nothing. Called with mutex_ held.
+    [[nodiscard]] std::vector<Retirement> read_retirements_locked(const std::string& id);
+    // Replaces the record (removes it when `retirements` is empty). False when it could not be
+    // written; the record already there is left as it was.
+    [[nodiscard]] bool write_retirements_locked(const std::string& id,
+                                                const std::vector<Retirement>& retirements) const;
+    // Retirement ownership. Every version in retiring_ is owed by named owners, each counted
+    // once: an entry (its `owed`, mirroring its `.retire` record) and an upload task (its
+    // `retire`, from enqueue_upload() until settle_upload_locked(), whether queued or running).
+    // A version is blocked from registration while any owner remains. acquire/release adjust
+    // the counts (remote_mutex_ held); a version whose count reaches zero is unblocked, with
+    // the marker a declined registration left, so the next refresh tries it again.
+    void acquire_retirements_locked(const std::vector<Retirement>& retirements);
+    void release_retirements_locked(const std::vector<Retirement>& retirements);
+    // Replaces what `entry` owes (acquire the new list, then release the old). A retired version
+    // the index holds again (left by a crash inside put(), or registered before the block) is
+    // removed; a newer write of the same id is not touched. With mutex_ held, not remote_mutex_;
+    // `entry` must not be one of the retired versions.
+    void set_owed_locked(Entry& entry, std::vector<Retirement> owed);
+    // The one way an upload task ends (run, failed, dropped, replaced, or never run at
+    // shutdown): releases what it owed. A task whose retirements pass to another acquires them
+    // there first. With remote_mutex_ held.
+    void settle_upload_locked(RemoteTask& task);
+    // Appends the retirements of `from` that `to` does not already hold.
+    static void merge_retirements(std::vector<Retirement>& to, const std::vector<Retirement>& from);
     [[nodiscard]] std::filesystem::path chunk_path(const std::array<std::uint64_t, 2>& hash) const;
     [[nodiscard]] std::filesystem::path
     compressed_chunk_path(const std::array<std::uint64_t, 2>& hash) const;
@@ -560,13 +599,12 @@ private:
     find_remote_chunk(const std::array<std::uint64_t, 2>& hash);
     void enqueue_remote(RemoteTask task);
     // `superseded`: images this write superseded. Their queued uploads are dropped and their
-    // manifests are deleted from the bucket after this upload.
+    // manifests are deleted from the bucket after this upload. `inherited`: retirements still owed
+    // by images this one replaced (their `.retire` records), retired the same way, but whose ids
+    // may have been written again since, so no queued upload is dropped for them.
     void enqueue_upload(const std::string& id, std::uint64_t generation, std::int64_t created_ms,
                         std::vector<std::uint8_t> manifest, std::vector<ChunkRef> chunks,
-                        std::vector<Retirement> superseded);
-    // A replacement that will not be published (its upload failed or was dropped): the images it
-    // was to retire may be registered from the bucket again. Called with remote_mutex_ held.
-    void release_retirements_locked(const std::vector<Retirement>& retirements);
+                        std::vector<Retirement> superseded, std::vector<Retirement> inherited = {});
     // The tombstone that says the manifest version (`id`, `created_ms`) was retired. An engine
     // that still holds a retired version must not put it back in the bucket, and none registers
     // it from there. A version is named by the id and the created_ms inside the manifest, so an
@@ -638,7 +676,11 @@ private:
     };
     std::unordered_map<std::string, RemoteFailure> remote_failed_;
     // Superseded manifests whose deletion from the bucket failed: retried after the next upload.
-    std::vector<std::string> retire_backlog_;
+    std::vector<Retirement> retire_backlog_;
+    // Retirements owed, as (id, created_ms) -> number of owners (see acquire_retirements_locked):
+    // the version is not registered from the bucket while it is here. Not pruned: it holds only
+    // what live owners owe. Guarded by remote_mutex_.
+    std::map<std::pair<std::string, std::int64_t>, std::uint32_t> retiring_;
     // Serializes refreshes. Timed, so a caller with a deadline gives up at it rather than behind a
     // slow refresh.
     std::timed_mutex refresh_mutex_;
