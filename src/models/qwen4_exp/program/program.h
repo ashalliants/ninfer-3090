@@ -200,7 +200,8 @@ public:
           rows_(other.rows_), row_count_(std::exchange(other.row_count_, 0)),
           tokens_(std::exchange(other.tokens_, {})), timing_(std::exchange(other.timing_, {})),
           constraint_failed_(other.constraint_failed_), counts_(other.counts_),
-          stride_(std::exchange(other.stride_, 1U)), speculative_(std::exchange(other.speculative_, false)) {}
+          stride_(std::exchange(other.stride_, 1U)), speculative_(std::exchange(other.speculative_, false)),
+          token_logprobs_(std::move(other.token_logprobs_)) {}
     PendingBatch& operator=(PendingBatch&&)      = delete;
     PendingBatch(const PendingBatch&)            = delete;
     PendingBatch& operator=(const PendingBatch&) = delete;
@@ -215,6 +216,11 @@ public:
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return stride_; }
     [[nodiscard]] bool constraint_failed(std::size_t row) const { return constraint_failed_.at(row); }
     [[nodiscard]] bool token_domain_failed(std::size_t) const noexcept { return false; }
+    // The log-probabilities of the row's licensed tokens, in order, when its request asked for them (one entry per
+    // licensed token); empty otherwise. The Engine takes the entries of the tokens it commits.
+    [[nodiscard]] std::span<const runtime::TokenLogprobs> token_logprobs(std::size_t row) const {
+        return token_logprobs_.at(row);
+    }
     [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
 
 private:
@@ -228,6 +234,7 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> counts_{};
     std::uint32_t stride_ = 1;
     bool speculative_     = false;
+    std::array<std::vector<runtime::TokenLogprobs>, kMaximumConcurrency> token_logprobs_;
 
     friend struct detail::ContractAccess;
 };

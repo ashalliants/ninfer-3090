@@ -83,7 +83,7 @@ public:
     // for any other, the option is refused at startup and the Engine never takes the path.
     using ProgramType = typename ModelContract::Program;
     using BasePlan    = typename ModelContract::RequestBasePlan;
-    // Token logprobs need a Program whose pending batch can carry them (the Qwen3.5 one).
+    // Token logprobs need a Program whose pending batch can carry them (the Qwen3.5 and qwen4_exp ones).
     static constexpr bool kLogprobsCapable =
         requires(const typename ModelContract::PendingBatch& pending) {
             pending.token_logprobs(std::size_t{});

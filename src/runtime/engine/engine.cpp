@@ -324,9 +324,9 @@ public:
     static_assert(GenerationCore::kLossyCapable,
                   "the Qwen3.5 Program must provide the lossy prefill contract the Engine uses");
     static_assert(!Qwen4ExpCore::kLossyCapable);
-    // Token log-probabilities: the Qwen3.5 Program carries them, qwen4_exp does not.
+    // Token log-probabilities: the Qwen3.5 and qwen4_exp Programs carry them.
     static_assert(GenerationCore::kLogprobsCapable);
-    static_assert(!Qwen4ExpCore::kLogprobsCapable);
+    static_assert(Qwen4ExpCore::kLogprobsCapable);
     // Inkling-2: its own core and frontend (runtime/engine/inkling2_core.h).
     using Inkling2Core = runtime::Inkling2Core;
     // DeepSeek-V4.1-Flash: the common core over its own (minimal) Program; neither is provided.

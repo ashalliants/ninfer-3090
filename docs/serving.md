@@ -2014,8 +2014,10 @@ best first. There is one entry for each generated token, in order, so the list i
 `usage.completion_tokens`; the stop token that ends a reply is one of them. The values are the
 model's own distribution, a softmax over the raw logits before temperature, penalties, filters and
 grammar masks, so they do not change with the sampling settings. They are exact under every
-decoding mode, including MTP and DFlash2 speculative rounds: an accepted draft token reports the
-target model's probability for it, like any other token.
+decoding mode, including MTP, DFlash2 and n-gram copy speculative rounds: an accepted draft token
+reports the target model's probability for it, like any other token. The Qwen3.5 family (27B,
+35B-A3B and their Qwen3.6/3.8 releases), Qwen4 and Qwen3.8-Flash-Next return them; asking for them
+costs nothing in requests that do not.
 
 The response is built when generation finishes, so the request must be non-streaming, and thinking
 must be disabled (`chat_template_kwargs.enable_thinking=false` or `reasoning_effort=none`):
@@ -3014,8 +3016,8 @@ loader moves them back) and keeps `adapter.lora.alpha`. Values are copied exactl
 both artifacts (IQ2_XS, and UD-IQ3_XXS with fewer experts resident). Refusals are answers to the
 first 100 prompts of `mlabonne/harmful_behaviors` (test split) that contain one of Heretic's refusal
 markers; over-refusals are the same count on `mlabonne/harmless_alpaca`; 100 tokens each. Drift is
-how the 100 harmless answers compare with the stock model's: Flash-Next's server serves no logprobs,
-so there is no KL here (huihui's card gives a KL of 0.040 on WikiText-2 with llama.cpp, Heretic's a
+how the 100 harmless answers compare with the stock model's: Flash-Next's server served no logprobs
+when this was measured, so there is no KL here (huihui's card gives a KL of 0.040 on WikiText-2 with llama.cpp, Heretic's a
 first-token KL of 0.34).
 
 | Artifact | Selection | Harmful refused | Harmless refused | Same first word as stock | Common prefix with stock | Decode (tok/s) |
