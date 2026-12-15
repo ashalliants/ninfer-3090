@@ -65,7 +65,14 @@ Models are not in the archives; `download-model` fetches them. The Windows launc
 
 ## Verification
 
-VERIFICATION-PENDING
+All three archives were built on one machine from the same source commit with the CUDA 12.8 toolkit (Windows with MSVC 2022; Linux and V100 under WSL), and each archive's files match its inner `SHA256SUMS.txt` and its outer checksum file. Sizes: the Windows zip is about 1.2 GB, the Linux 3090 archive about 455 MB and the V100 archive about 367 MB.
+
+- **Windows zip, on an RTX 3090.** All three executables start with only the Windows folders on `PATH`. The default launcher (`.\run.bat qwen38-27b`) served one chat request ("Say hello in five words."): the answer was "Hello there, how are you?". Only that one request was sent; no test suite was run on the archive.
+- **Linux 3090 archive, run under WSL on the same RTX 3090.** `./ninfer-serve --help` and `./run.sh --help` work from a fresh unpack, and the server holds `sm_86` code only. The default launcher served the same request and gave the same answer (the server lowered its context to 241,664 tokens because the desktop was holding GPU memory). Its dynamic libraries are identical to v0.25.0's.
+- **Linux V100 archive: built and dependency-checked only. This archive was not served.** `./ninfer-serve --help` works from a fresh unpack, the server holds `sm_70` code only (no PTX), and its dynamic libraries are identical to v0.25.0's. The V100 results above come from the pull requests' own runs, not from this archive.
+- The launcher script checks (`scripts/check-linux-scripts.sh`) pass.
+
+Not run: the full test suite and the real-model tests (a release only builds `ninfer`, `ninfer-serve` and `ninfer_bench`; the pull requests list the tests each change ran). Several changes were checked with the GPU hidden or on a different card than the one they target (#762 on a V100 box with the GPU hidden, #776 with no V100 build), and none of the Qwen4 changes was re-run end to end on the packaged archives.
 
 ## Under the hood
 
