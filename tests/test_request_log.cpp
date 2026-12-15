@@ -1135,6 +1135,24 @@ int main() {
     failures += check(throughput_report_has_activity(running),
                       "a running request makes the interval loggable");
 
+    // A queue yield that lost its promised snapshot (#358) is a warning of its own, written once per
+    // interval in which the counter rose, and it alone makes the interval loggable.
+    ThroughputReport lost = idle;
+    lost.previous.prefill_yield_snapshot_losses = 1;
+    lost.current.prefill_yield_snapshot_losses  = 3;
+    const auto lost_record = render_yield_snapshot_losses(lost);
+    failures += check(lost_record && lost_record->severity == OperationalSeverity::Warning &&
+                          lost_record->message.find("lost its snapshot | 2 pauses (3 total)") !=
+                              std::string::npos,
+                      "a lost yield snapshot is not logged as a warning with its counts");
+    failures += check(throughput_report_has_activity(lost),
+                      "a lost yield snapshot alone must make the interval loggable");
+    ThroughputReport kept = idle;
+    kept.previous.prefill_yield_snapshot_losses = 3;
+    kept.current.prefill_yield_snapshot_losses  = 3;
+    failures += check(!render_yield_snapshot_losses(kept) && !render_yield_snapshot_losses(idle),
+                      "a yield warning was written with no new lost snapshot");
+
     ThroughputReport zero_rounds;
     const Json zero_rounds_json =
         Json::parse(format_throughput_json("serve-test", 5001, zero_rounds));

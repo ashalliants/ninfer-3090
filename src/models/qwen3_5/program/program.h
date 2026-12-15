@@ -675,9 +675,11 @@ public:
     // transaction is in flight, or the Host tier has no free slot.
     [[nodiscard]] bool start_state_writeback();
     // `require_snapshot` makes the pause all-or-nothing for a caller that only serves the queue: it is
-    // refused, with nothing changed, where the progress could not be saved (a replaying lane, or a
-    // chunk part-way through a Vision item). A backup reservation that fails after the pause has
-    // begun can still leave a snapshot-less pause; see the yield documentation.
+    // refused, with nothing changed, where the progress could not be saved (a replaying lane, a
+    // chunk part-way through a Vision item, a snapshot whose Host copy does not fit, or a
+    // masked-draft Normalize unit with no Device pages). A backup that still fails after those
+    // checks passed is a broken invariant: the pause completes without a snapshot (the request
+    // replays, output stays correct) and the Engine counts and logs it.
     [[nodiscard]] bool start_pause(SequenceHandle sequence, bool save_snapshot,
                                    runtime::ExecutionTiming* timing = nullptr,
                                    bool require_snapshot = false);

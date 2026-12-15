@@ -430,6 +430,17 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
+std::optional<OperationalRecord> render_yield_snapshot_losses(const ThroughputReport& report) {
+    const auto now    = report.current.prefill_yield_snapshot_losses;
+    const auto before = report.previous.prefill_yield_snapshot_losses;
+    if (now <= before) { return std::nullopt; }
+    std::ostringstream out;
+    out << "prefill yield lost its snapshot | " << (now - before) << " pause"
+        << (now - before == 1 ? "" : "s") << " (" << now << " total) | the paused prefill "
+        << "recomputes its progress; output is unaffected | this is a bug, please report it";
+    return OperationalRecord{.severity = OperationalSeverity::Warning, .message = out.str()};
+}
+
 OperationalLog::OperationalLog(std::shared_ptr<spdlog::logger> logger)
     : logger_(std::move(logger)) {}
 
@@ -502,6 +513,7 @@ void OperationalLog::response_failure(std::uint64_t request_id,
 
 void OperationalLog::throughput(const ThroughputReport& report) const {
     write(render_throughput(report));
+    if (const auto lost = render_yield_snapshot_losses(report)) { write(*lost); }
 }
 
 void OperationalLog::http_failure(std::string_view endpoint, const RequestFailure& failure,

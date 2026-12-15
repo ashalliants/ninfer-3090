@@ -144,6 +144,8 @@ bool throughput_report_has_activity(const ThroughputReport& report) {
            report.current.active_captures_completed != report.previous.active_captures_completed ||
            report.current.active_captures_aborted != report.previous.active_captures_aborted ||
            report.current.preemptions != report.previous.preemptions ||
+           report.current.prefill_yield_snapshot_losses !=
+               report.previous.prefill_yield_snapshot_losses ||
            report.current.snapshot_restores != report.previous.snapshot_restores ||
            report.current.replay_restores != report.previous.replay_restores ||
            report.current.replayed_tokens != report.previous.replayed_tokens ||

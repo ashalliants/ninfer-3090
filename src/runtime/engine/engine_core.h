@@ -2811,6 +2811,13 @@ private:
                 }
                 request->suspended      = std::move(progress.paused);
                 request->model_state    = EngineRequestState::Paused;
+                if (request->pause_requires_snapshot && !request->suspended->has_snapshot()) {
+                    // start_pause accepted a snapshot-required pause, so its checks said the
+                    // snapshot would be kept; it was not. The request replays (correct output, lost
+                    // work). Counted so serve logs and exports it rather than it passing silently.
+                    ++cumulative_stats_.prefill_yield_snapshot_losses;
+                }
+                request->pause_requires_snapshot = false;
                 request->recovery_route = request->suspended->has_snapshot()
                                               ? GenerationRecoveryRoute::Snapshot
                                               : GenerationRecoveryRoute::Replay;
@@ -3010,7 +3017,8 @@ private:
             return false;
         }
         call.finish(call.failed_timing());
-        request->paused_while_replaying = request->is_replaying();
+        request->paused_while_replaying  = request->is_replaying();
+        request->pause_requires_snapshot = require_snapshot;
         if (!request->is_replaying()) { request->resume_phase = request->model_state; }
         request->model_state = EngineRequestState::Pausing;
         request->paused_at   = pause_started;

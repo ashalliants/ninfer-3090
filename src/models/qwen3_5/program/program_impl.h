@@ -418,6 +418,10 @@ public:
                                                               PauseHostNeed* need = nullptr) const;
     [[nodiscard]] std::size_t pause_state_image_unplaced(SequenceHandle sequence) const;
     [[nodiscard]] bool pause_snapshot_fits(SequenceHandle sequence) const;
+    // Whether a snapshot pause of `lane` could reserve its masked-draft Normalize unit (the draft
+    // context appended up to the frontier before the snapshot), counting what the pause releases
+    // first. True when the lane has nothing to normalize.
+    [[nodiscard]] bool pause_normalization_fits(std::uint32_t lane) const;
     // General-budget Host bytes that allocations of whole `unit`s could take now.
     [[nodiscard]] std::size_t host_placeable_bytes(std::size_t unit) const noexcept;
     [[nodiscard]] std::size_t

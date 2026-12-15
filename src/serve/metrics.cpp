@@ -385,6 +385,9 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready,
             "Prompt tokens those steps left for later steps.");
     COUNTER(prefill_yields, "prefill_yields_total",
             "Prefills paused so a short request at the head of the queue could be admitted.");
+    COUNTER(prefill_yield_snapshot_losses, "prefill_yield_snapshot_losses_total",
+            "Of those, pauses that lost their snapshot after it was promised, so the prefill "
+            "recomputes its progress. Expected zero; a rise is a bug.");
     COUNTER(deferred_prefill_turns, "deferred_prefill_turns_total",
             "Worker cycles that skipped their prefill step to give decode rounds their share.");
     COUNTER(sliced_prefill_steps, "sliced_prefill_steps_total",

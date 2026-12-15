@@ -1428,6 +1428,7 @@ server restarts.
 | `ninfer_paced_prefill_steps_total`, `ninfer_paced_prefill_deferred_tokens_total` | prefill steps cut short by `--prefill-stall-budget-ms` because another lane was decoding, and the prompt tokens they pushed to later steps |
 | `ninfer_prefill_backlog_seconds` | gauge: predicted prefill work ahead of a new request (resident remainder plus queued requests uncached); the same figure as `prefill_backlog_seconds` in `/v1/load` |
 | `ninfer_prefill_yields_total` | prefills paused so a short request at the head of the queue could be admitted (`--yield-long-prefill-ms`) |
+| `ninfer_prefill_yield_snapshot_losses_total` | of those, pauses that completed without the snapshot they were promised, so the prefill recomputed its progress. Expected to stay at zero: a rise is a bug, and the server logs a warning for it |
 | `ninfer_deferred_prefill_turns_total` | worker cycles that held the prefill step back for `--prefill-decode-share` |
 | `ninfer_sliced_prefill_steps_total`, `ninfer_prefill_slice_boundaries_total` | prefill steps run in layer slices (`--prefill-layer-slices`), and the boundaries between their slices where a neighbour's decode round ran |
 | `ninfer_batched_prefill_steps_total`, `ninfer_batched_prefill_members_total` | prefill steps that ran several prompts as one pass (`--prefill-batch-tokens`), and the prompt steps they carried |
@@ -3719,7 +3720,11 @@ it is restored behind the newcomer, once that request has been admitted (or afte
 Several limits keep it from doing harm: a pause that cannot save the prefill's progress is not made (the
 alternative would recompute it all), a prompt with media is never paused, a request is paused at most
 four times, and the same newcomer never pauses a second prefill. `ninfer_prefill_yields_total` counts the
-pauses. It needs a free state slot and Host room for the snapshot's KV and state (the same capacity as a
+pauses. Every check that decides whether the progress can be saved (Host room for the snapshot, and with
+DFlash a GPU page for the draft context the snapshot appends) runs before the prefill is touched, so a
+yield that cannot keep its snapshot is simply not made. Should one still lose it, the prefill recomputes
+its progress (the output is unaffected), the server logs a warning, and
+`ninfer_prefill_yield_snapshot_losses_total` counts it. It needs a free state slot and Host room for the snapshot's KV and state (the same capacity as a
 pause for resource pressure). A yield evicts no cached history to make that room, so once the cache has
 filled the Host it stops firing; `--host-pause-reserve-mib` keeps room that the cache cannot fill. It
 does nothing when a lane is free. Off by default; Qwen3.8-Flash-Next refuses
