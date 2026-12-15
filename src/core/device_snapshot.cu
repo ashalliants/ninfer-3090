@@ -9,6 +9,7 @@
 #include <cstring>
 #include <future>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,6 +37,15 @@ constexpr std::size_t kSlots     = 4;
 // A host copy between a staging slot and ordinary memory runs on this many threads: one thread
 // copies at well under bus speed, and the first touch of a fresh pageable page faults it in.
 constexpr std::size_t kCopyThreads = 4;
+
+// A transfer reports a CUDA failure as an exception rather than aborting: the snapshot's contract
+// is that a failed restore keeps the host copy for a retry, and the caller rolls back on a failed
+// capture.
+void check(cudaError_t err, const char* what) {
+    if (err == cudaSuccess) { return; }
+    throw std::runtime_error(std::string("device snapshot: ") + what +
+                             " failed: " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+}
 
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -129,7 +139,9 @@ struct StagingSlot {
     std::size_t used = 0;
     bool busy        = false;
 
-    StagingSlot() { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+    StagingSlot() {
+        check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "cudaEventCreate");
+    }
     ~StagingSlot() {
         if (event != nullptr) { (void)cudaEventDestroy(event); }
     }
@@ -144,18 +156,65 @@ struct StagingSlot {
     // afterwards.
     void settle() {
         if (busy) {
-            CUDA_CHECK(cudaEventSynchronize(event));
+            check(snapshot_transfer_ops().event_synchronize(event), "cudaEventSynchronize");
             for (const Piece& piece : pieces) {
                 parallel_copy(piece.host, at(piece.offset), piece.bytes);
             }
         }
+        discard();
+    }
+
+    // Forgets the slot's copies without landing them. Only after its stream has drained.
+    void discard() noexcept {
         pieces.clear();
         used = 0;
         busy = false;
     }
 };
 
+// Waits for every rank's transfer stream, ignoring errors. A transfer that fails part way can leave
+// copies it queued earlier still running; until they finish, nothing they read or write (staging
+// slots, the pinned block, the device ranges) may be freed, reused or unmapped. A failed binding
+// does not skip a rank's wait: the stream belongs to its device, and the wait is attempted
+// regardless. The runtime's pending error is cleared around each rank, so the transfer's failure
+// neither leaks into the next binding nor into a later unrelated check.
+void quiesce(const DeviceContext& device) noexcept {
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        (void)cudaGetLastError();
+        cudaStream_t stream = nullptr;
+        try {
+            stream = device.transfer_stream_for_rank(rank);
+        } catch (...) {
+            continue; // no such rank: nothing was queued there
+        }
+        std::optional<RankBinding> bound;
+        try {
+            bound.emplace(device, rank);
+        } catch (...) {}
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
+    }
+}
+
 } // namespace
+
+SnapshotTransferOps real_snapshot_transfer_ops() noexcept {
+    return SnapshotTransferOps{
+        .memcpy_async =
+            [](void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
+               cudaStream_t stream) {
+                return cudaMemcpyAsync(destination, source, bytes, kind, stream);
+            },
+        .event_record      = [](cudaEvent_t event,
+                           cudaStream_t stream) { return cudaEventRecord(event, stream); },
+        .event_synchronize = [](cudaEvent_t event) { return cudaEventSynchronize(event); },
+    };
+}
+
+SnapshotTransferOps& snapshot_transfer_ops() noexcept {
+    static SnapshotTransferOps ops = real_snapshot_transfer_ops();
+    return ops;
+}
 
 struct DeviceSnapshot::Impl {
     Memory memory;
@@ -239,6 +298,7 @@ DeviceSnapshot::Stats DeviceSnapshot::capture(DeviceContext& device,
     try {
         transfer(device, /*to_host=*/true);
     } catch (...) {
+        quiesce(device);
         clear();
         throw;
     }
@@ -255,7 +315,8 @@ void DeviceSnapshot::transfer(DeviceContext& device, bool to_host) {
         offsets[index] = running;
         running += impl.ranges[index].bytes;
     }
-    std::byte* const host = impl.host_base();
+    std::byte* const host          = impl.host_base();
+    const SnapshotTransferOps& ops = snapshot_transfer_ops();
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
         const RankBinding bound(device, rank);
         const cudaStream_t stream = device.transfer_stream_for_rank(rank);
@@ -268,13 +329,12 @@ void DeviceSnapshot::transfer(DeviceContext& device, bool to_host) {
             auto* const device_bytes = static_cast<std::byte*>(range.address);
             std::byte* const host_bytes = host + offsets[index];
             if (impl.memory == Memory::Pinned) {
-                CUDA_CHECK(cudaMemcpyAsync(to_host ? static_cast<void*>(host_bytes) : device_bytes,
-                                           to_host ? static_cast<const void*>(device_bytes)
-                                                   : host_bytes,
-                                           range.bytes,
-                                           to_host ? cudaMemcpyDeviceToHost
-                                                   : cudaMemcpyHostToDevice,
-                                           stream));
+                check(ops.memcpy_async(
+                          to_host ? static_cast<void*>(host_bytes) : device_bytes,
+                          to_host ? static_cast<const void*>(device_bytes) : host_bytes,
+                          range.bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,
+                          stream),
+                      "cudaMemcpyAsync");
                 continue;
             }
             if (slots.empty()) {
@@ -287,7 +347,7 @@ void DeviceSnapshot::transfer(DeviceContext& device, bool to_host) {
                 StagingSlot* slot = slots[current].get();
                 if (slot->used == kSlotBytes) {
                     // Full: its copies go out under one event and the next slot takes over.
-                    CUDA_CHECK(cudaEventRecord(slot->event, stream));
+                    check(ops.event_record(slot->event, stream), "cudaEventRecord");
                     slot->busy = true;
                     current    = (current + 1) % kSlots;
                     slot       = slots[current].get();
@@ -295,24 +355,26 @@ void DeviceSnapshot::transfer(DeviceContext& device, bool to_host) {
                 }
                 const std::size_t chunk = std::min(kSlotBytes - slot->used, range.bytes - done);
                 if (to_host) {
-                    CUDA_CHECK(cudaMemcpyAsync(slot->at(slot->used), device_bytes + done, chunk,
-                                               cudaMemcpyDeviceToHost, stream));
+                    check(ops.memcpy_async(slot->at(slot->used), device_bytes + done, chunk,
+                                           cudaMemcpyDeviceToHost, stream),
+                          "cudaMemcpyAsync");
                     slot->pieces.push_back({host_bytes + done, slot->used, chunk});
                 } else {
                     parallel_copy(slot->at(slot->used), host_bytes + done, chunk);
-                    CUDA_CHECK(cudaMemcpyAsync(device_bytes + done, slot->at(slot->used), chunk,
-                                               cudaMemcpyHostToDevice, stream));
+                    check(ops.memcpy_async(device_bytes + done, slot->at(slot->used), chunk,
+                                           cudaMemcpyHostToDevice, stream),
+                          "cudaMemcpyAsync");
                 }
                 slot->used += chunk;
                 done += chunk;
             }
         }
         if (!slots.empty() && slots[current]->used != 0) {
-            CUDA_CHECK(cudaEventRecord(slots[current]->event, stream));
+            check(ops.event_record(slots[current]->event, stream), "cudaEventRecord");
             slots[current]->busy = true;
         }
         for (const auto& slot : slots) { slot->settle(); }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
     }
 }
 
@@ -320,7 +382,17 @@ void DeviceSnapshot::transfer(DeviceContext& device, bool to_host) {
 DeviceSnapshot::Stats DeviceSnapshot::restore(DeviceContext& device) {
     const auto start = Clock::now();
     if (impl_->ranges.empty()) { return Stats{}; }
-    transfer(device, /*to_host=*/false);
+    try {
+        transfer(device, /*to_host=*/false);
+    } catch (...) {
+        // The ranges and the host copy stay for a retry; the staging slots start over empty, since
+        // a slot whose event was never recorded would otherwise look settled while its copies ran.
+        quiesce(device);
+        for (const auto& ring : impl_->staging) {
+            for (const auto& slot : ring) { slot->discard(); }
+        }
+        throw;
+    }
     return Stats{.bytes = impl_->bytes, .seconds = seconds_since(start)};
 }
 

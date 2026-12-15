@@ -4,8 +4,14 @@
 // and its captured graphs across a release and a restore; a device snapshot carries the live bytes
 // of several ranges (including ranges longer than one staging slot) out to pageable or pinned host
 // memory and back; a KV page pool reports exactly the bytes of its free pages.
+//
+// Fault injection (issue #325): each driver call a region makes, and each copy, event record and
+// event wait a snapshot transfer makes, is failed on demand through the test seams in cuda_vmm.h
+// and device_snapshot.h. After every injected failure the error surfaces, no physical allocation or
+// mapping is left behind, no copy is still in flight, and the operation succeeds when retried.
 
 #include "core/arena.h"
+#include "core/cuda_vmm.h"
 #include "core/device.h"
 #include "core/device_snapshot.h"
 #include "core/layout.h"
@@ -16,6 +22,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -214,6 +221,368 @@ void free_extents_cover_free_pages() {
     pool.dematerialize(*reservation, 0, pages);
 }
 
+// ---- Fault injection: VmmRegion -------------------------------------------------------------
+
+// Counts what the region holds through the driver seam and fails the call named by its countdown:
+// a countdown of n fails the nth call from now, once; zero never fails.
+struct DriverFaults {
+    int create  = 0;
+    int map     = 0;
+    int access  = 0;
+    int unmap   = 0;
+    int release = 0;
+};
+
+DriverFaults driver_faults;
+long live_handles  = 0; // created and not yet released
+long live_mappings = 0; // mapped and not yet unmapped
+
+bool fires(int& countdown) { return countdown > 0 && --countdown == 0; }
+
+ninfer::vmm::DriverOps counting_driver_ops() {
+    return ninfer::vmm::DriverOps{
+        .mem_create =
+            [](CUmemGenericAllocationHandle* handle, std::size_t bytes,
+               const CUmemAllocationProp* prop, unsigned long long flags) {
+                if (fires(driver_faults.create)) { return CUDA_ERROR_OUT_OF_MEMORY; }
+                const CUresult result = cuMemCreate(handle, bytes, prop, flags);
+                if (result == CUDA_SUCCESS) { ++live_handles; }
+                return result;
+            },
+        .mem_map =
+            [](CUdeviceptr va, std::size_t bytes, std::size_t offset,
+               CUmemGenericAllocationHandle handle, unsigned long long flags) {
+                if (fires(driver_faults.map)) { return CUDA_ERROR_UNKNOWN; }
+                const CUresult result = cuMemMap(va, bytes, offset, handle, flags);
+                if (result == CUDA_SUCCESS) { ++live_mappings; }
+                return result;
+            },
+        .mem_set_access =
+            [](CUdeviceptr va, std::size_t bytes, const CUmemAccessDesc* desc, std::size_t count) {
+                // WDDM's refusal to make a mapping resident, the realistic failure here.
+                if (fires(driver_faults.access)) { return CUDA_ERROR_NOT_READY; }
+                return cuMemSetAccess(va, bytes, desc, count);
+            },
+        .mem_unmap =
+            [](CUdeviceptr va, std::size_t bytes) {
+                if (fires(driver_faults.unmap)) { return CUDA_ERROR_UNKNOWN; }
+                const CUresult result = cuMemUnmap(va, bytes);
+                if (result == CUDA_SUCCESS) { --live_mappings; }
+                return result;
+            },
+        .mem_release =
+            [](CUmemGenericAllocationHandle handle) {
+                if (fires(driver_faults.release)) { return CUDA_ERROR_UNKNOWN; }
+                const CUresult result = cuMemRelease(handle);
+                if (result == CUDA_SUCCESS) { --live_handles; }
+                return result;
+            },
+    };
+}
+
+bool throws(const std::function<void()>& body) {
+    try {
+        body();
+    } catch (const std::runtime_error&) { return true; }
+    return false;
+}
+
+// Three 64 MiB pieces; the fault strikes the piece after the first, so the call fails part way.
+constexpr std::size_t kFaultPiece  = 64ULL << 20;
+constexpr std::size_t kFaultRegion = 3 * kFaultPiece;
+
+// A region that has survived a fault still works: it can be backed, written and read at its
+// address, released, and backed again.
+bool region_usable(ninfer::VmmRegion& region, void* address, std::uint32_t seed) {
+    region.restore_backing();
+    if (!region.backed() || region.span().data != address) { return false; }
+    fill(address, kFaultRegion, seed);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (!holds(address, kFaultRegion, seed)) { return false; }
+    region.release_backing();
+    region.restore_backing();
+    return region.backed();
+}
+
+void region_survives(const char* label, const std::function<void(ninfer::VmmRegion&)>& fault,
+                     const std::function<void(ninfer::VmmRegion&)>& provoke) {
+    driver_faults = {};
+    live_handles  = 0;
+    live_mappings = 0;
+    {
+        const ninfer::vmm::ScopedDriverOps counting(counting_driver_ops());
+        {
+            ninfer::VmmRegion region(
+                kFaultRegion, ninfer::VmmRegion::Options{.device = 0, .piece_bytes = kFaultPiece});
+            void* const address = region.span().data;
+            fault(region);
+            const bool failed = throws([&] { provoke(region); });
+            driver_faults     = {};
+            std::cerr << label << ": " << (failed ? "failed" : "did not fail") << " as injected, "
+                      << live_handles << " handle(s) and " << live_mappings << " mapping(s) held\n";
+            if (!failed) {
+                std::cerr << "expectation failed: " << label << ": the injected fault surfaces\n";
+                ++failures;
+            }
+            bool usable = false;
+            try {
+                usable = region_usable(region, address, 0xC0DEU);
+            } catch (const std::exception& error) {
+                std::cerr << label << ": retry threw: " << error.what() << '\n';
+            }
+            if (!usable) {
+                std::cerr << "expectation failed: " << label
+                          << ": the region is usable once the fault clears\n";
+                ++failures;
+            }
+        }
+        if (live_handles != 0 || live_mappings != 0) {
+            std::cerr << "expectation failed: " << label << ": " << live_handles
+                      << " physical allocation(s) and " << live_mappings
+                      << " mapping(s) outlive the region\n";
+            ++failures;
+        }
+    }
+}
+
+// A fault while the constructor maps the first backing: the constructor throws, and nothing it
+// created stays mapped or allocated, though the object is never destroyed.
+void region_construction_survives(const char* label, DriverFaults faults) {
+    driver_faults = faults;
+    live_handles  = 0;
+    live_mappings = 0;
+    bool failed   = false;
+    {
+        const ninfer::vmm::ScopedDriverOps counting(counting_driver_ops());
+        failed = throws([] {
+            ninfer::VmmRegion region(
+                kFaultRegion, ninfer::VmmRegion::Options{.device = 0, .piece_bytes = kFaultPiece});
+        });
+    }
+    driver_faults = {};
+    if (!failed) {
+        std::cerr << "expectation failed: " << label << ": the injected fault surfaces\n";
+        ++failures;
+    }
+    if (live_handles != 0 || live_mappings != 0) {
+        std::cerr << "expectation failed: " << label << ": " << live_handles
+                  << " physical allocation(s) and " << live_mappings
+                  << " mapping(s) outlive the failed constructor\n";
+        ++failures;
+    }
+}
+
+void region_fault_injection() {
+    region_construction_survives("constructor, cuMemSetAccess refused", DriverFaults{.access = 2});
+    region_construction_survives("constructor, cuMemSetAccess refused and cuMemUnmap fails",
+                                 DriverFaults{.access = 2, .unmap = 1});
+    const auto released = [](ninfer::VmmRegion& region) { region.release_backing(); };
+    const auto restore  = [](ninfer::VmmRegion& region) { region.restore_backing(); };
+    // Restore faults: the region starts released, the second piece's call fails.
+    region_survives(
+        "restore, cuMemCreate refused",
+        [&](ninfer::VmmRegion& region) {
+            released(region);
+            driver_faults.create = 2;
+        },
+        restore);
+    region_survives(
+        "restore, cuMemMap fails",
+        [&](ninfer::VmmRegion& region) {
+            released(region);
+            driver_faults.map = 2;
+        },
+        restore);
+    region_survives(
+        "restore, cuMemSetAccess refused",
+        [&](ninfer::VmmRegion& region) {
+            released(region);
+            driver_faults.access = 2;
+        },
+        restore);
+    // Issue #325 item 3: the access grant fails and so does the unmap that should undo the map.
+    region_survives(
+        "restore, cuMemSetAccess refused and cuMemUnmap fails",
+        [&](ninfer::VmmRegion& region) {
+            released(region);
+            driver_faults.access = 2;
+            driver_faults.unmap  = 1;
+        },
+        restore);
+    // Release faults: the second piece's unmap or release fails.
+    region_survives(
+        "release, cuMemUnmap fails", [&](ninfer::VmmRegion&) { driver_faults.unmap = 2; },
+        released);
+    region_survives(
+        "release, cuMemRelease fails", [&](ninfer::VmmRegion&) { driver_faults.release = 2; },
+        released);
+}
+
+// ---- Fault injection: DeviceSnapshot --------------------------------------------------------
+
+// Holds a stream busy for `nanoseconds`, so copies queued behind it are still in flight when the
+// host call that queued them returns.
+__global__ void hold_stream(unsigned long long nanoseconds) {
+    unsigned long long start = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    for (;;) {
+        unsigned long long now = 0;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (now - start >= nanoseconds) { break; }
+        __nanosleep(10000);
+    }
+}
+
+struct TransferFaults {
+    int copy   = 0;
+    int record = 0;
+    int wait   = 0;
+};
+
+TransferFaults transfer_faults;
+
+// An injected failure leaves a real pending error in the runtime, as a failed runtime call does, so
+// the cleanup after it runs in the state a production failure leaves behind.
+cudaError_t injected_failure() {
+    return cudaMemcpyAsync(nullptr, nullptr, 1, cudaMemcpyDeviceToHost, nullptr);
+}
+
+ninfer::SnapshotTransferOps faulty_transfer_ops() {
+    return ninfer::SnapshotTransferOps{
+        .memcpy_async =
+            [](void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
+               cudaStream_t stream) {
+                if (fires(transfer_faults.copy)) { return injected_failure(); }
+                return cudaMemcpyAsync(destination, source, bytes, kind, stream);
+            },
+        .event_record =
+            [](cudaEvent_t event, cudaStream_t stream) {
+                if (fires(transfer_faults.record)) { return injected_failure(); }
+                return cudaEventRecord(event, stream);
+            },
+        .event_synchronize =
+            [](cudaEvent_t event) {
+                if (fires(transfer_faults.wait)) { return injected_failure(); }
+                return cudaEventSynchronize(event);
+            },
+    };
+}
+
+enum class Direction { Capture, Restore };
+
+// Injects `faults` into a capture or a restore whose earlier copies are held in flight behind a
+// busy transfer stream, then checks that the failure surfaced with the stream drained (no buffer
+// is freed or reused, and no memory released, under a live copy), that the snapshot is in its
+// documented state, and that a retry carries the right bytes.
+void snapshot_survives(ninfer::DeviceContext& device, ninfer::DeviceSnapshot::Memory memory,
+                       Direction direction, TransferFaults faults, const char* label) {
+    constexpr std::size_t kBytes = 200ULL * 1024 * 1024;
+    ninfer::VmmRegion region(kBytes, ninfer::VmmRegion::Options{.device = 0});
+    auto* base = static_cast<std::byte*>(region.span().data);
+    fill(base, kBytes, 0x5EEDU);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // Three ranges; the long one fills two staging slots and part of a third.
+    const std::vector<ninfer::DeviceSnapshot::Range> ranges{
+        {0, base, 4096},
+        {0, base + 1024 * 1024, 150ULL * 1024 * 1024},
+        {0, base + 160ULL * 1024 * 1024, 30ULL * 1024 * 1024},
+    };
+    std::size_t live = 0;
+    for (const auto& range : ranges) { live += range.bytes; }
+    const std::size_t capacity = memory == ninfer::DeviceSnapshot::Memory::Pinned ? live : 0;
+    ninfer::DeviceSnapshot snapshot(memory, capacity);
+    const cudaStream_t transfer = device.transfer_stream_for_rank(0);
+
+    const auto expect_case = [&](bool condition, const char* what) {
+        if (condition) { return; }
+        std::cerr << "expectation failed: " << label << ": " << what << '\n';
+        ++failures;
+    };
+    const auto ranges_hold = [&] {
+        bool kept = true;
+        for (const auto& range : ranges) {
+            const std::size_t begin = static_cast<std::byte*>(range.address) - base;
+            std::vector<std::uint32_t> words(range.bytes / 4);
+            CUDA_CHECK(
+                cudaMemcpy(words.data(), range.address, range.bytes, cudaMemcpyDeviceToHost));
+            for (std::size_t index = 0; index < words.size(); ++index) {
+                const std::size_t word = begin / 4 + index;
+                kept                   = kept &&
+                       words[index] == (0x5EEDU ^ static_cast<std::uint32_t>(word * 2654435761U));
+            }
+        }
+        return kept;
+    };
+    const auto wipe = [&] {
+        region.release_backing();
+        region.restore_backing();
+        CUDA_CHECK(cudaMemset(base, 0, kBytes));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    };
+    const auto faulted = [&](const std::function<void()>& call) {
+        hold_stream<<<1, 1, 0, transfer>>>(300ULL * 1000 * 1000);
+        CUDA_CHECK(cudaGetLastError());
+        transfer_faults = faults;
+        bool failed     = false;
+        {
+            const ninfer::ScopedSnapshotTransferOps faulty(faulty_transfer_ops());
+            failed = throws(call);
+        }
+        transfer_faults        = {};
+        const cudaError_t idle = cudaStreamQuery(transfer);
+        expect_case(cudaGetLastError() == cudaSuccess,
+                    "the failure leaves no pending runtime error behind");
+        expect_case(failed, "the injected fault surfaces");
+        expect_case(idle == cudaSuccess, "no copy is in flight once the call has failed");
+        CUDA_CHECK(cudaStreamSynchronize(transfer));
+    };
+
+    if (direction == Direction::Capture) {
+        faulted([&] { (void)snapshot.capture(device, ranges); });
+        expect_case(snapshot.empty() && snapshot.bytes() == 0, "a failed capture leaves it empty");
+        const auto captured = snapshot.capture(device, ranges);
+        expect_case(captured.bytes == live, "a retried capture holds the live bytes");
+        wipe();
+        (void)snapshot.restore(device);
+        expect_case(ranges_hold(), "the retried capture restores the right bytes");
+    } else {
+        (void)snapshot.capture(device, ranges);
+        wipe();
+        faulted([&] { (void)snapshot.restore(device); });
+        expect_case(!snapshot.empty() && snapshot.bytes() == live,
+                    "a failed restore keeps the host copy");
+        CUDA_CHECK(cudaMemset(base, 0, kBytes));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const auto restored = snapshot.restore(device);
+        expect_case(restored.bytes == live && ranges_hold(),
+                    "a retried restore carries the right bytes");
+    }
+}
+
+void snapshot_fault_injection(ninfer::DeviceContext& device) {
+    using Memory = ninfer::DeviceSnapshot::Memory;
+    // Pageable: the third chunk copy fails after two full slots were queued; the second slot's
+    // event record fails with both slots' copies queued; the first wait for a slot fails with every
+    // slot still in flight.
+    snapshot_survives(device, Memory::Pageable, Direction::Capture, {.copy = 3},
+                      "pageable capture, third copy fails");
+    snapshot_survives(device, Memory::Pageable, Direction::Capture, {.record = 2},
+                      "pageable capture, second event record fails");
+    snapshot_survives(device, Memory::Pageable, Direction::Capture, {.wait = 1},
+                      "pageable capture, first slot wait fails");
+    snapshot_survives(device, Memory::Pageable, Direction::Restore, {.copy = 3},
+                      "pageable restore, third copy fails");
+    snapshot_survives(device, Memory::Pageable, Direction::Restore, {.record = 2},
+                      "pageable restore, second event record fails");
+    snapshot_survives(device, Memory::Pageable, Direction::Restore, {.wait = 1},
+                      "pageable restore, first slot wait fails");
+    // Pinned: one copy per range, the second fails with the first queued.
+    snapshot_survives(device, Memory::Pinned, Direction::Capture, {.copy = 2},
+                      "pinned capture, second copy fails");
+    snapshot_survives(device, Memory::Pinned, Direction::Restore, {.copy = 2},
+                      "pinned restore, second copy fails");
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +603,8 @@ int main() {
         snapshot_round_trip(device, ninfer::DeviceSnapshot::Memory::Pageable);
         snapshot_round_trip(device, ninfer::DeviceSnapshot::Memory::Pinned);
         free_extents_cover_free_pages();
+        region_fault_injection();
+        snapshot_fault_injection(device);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

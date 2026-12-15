@@ -57,7 +57,9 @@ public:
 
     // Maps fresh physical pieces at the same addresses; their contents are undefined. When the
     // device cannot supply them, every piece this call created is released again before it throws,
-    // so the region stays unbacked and the caller may retry once memory is free. Idempotent.
+    // so the region stays unbacked and the caller may retry once memory is free. A piece the driver
+    // also refuses to unmap stays mapped and tracked, with its handle, and the retry reuses it.
+    // Idempotent.
     void restore_backing();
 
 private:
