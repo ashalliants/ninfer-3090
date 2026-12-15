@@ -407,3 +407,20 @@ timings: Windows about 25 minutes, WSL sm_86 about 9, WSL sm_70 about 15, each p
   Windows build launch. Redirect inside the command and let the harness background it.
 - **Commit trailers: copy the session URL from the system reminder**, not from a PR body (a PR's URL belongs to
   another session).
+
+## Traps hit in v0.26.0
+
+v0.26.0 was again built entirely locally. Two small ones:
+
+- **`rm -f dist/*X.Y.Z*` leaves the Windows staging folder.** `package-release.ps1` leaves a directory named like the
+  archive (without `.zip`) in `dist/`, and `rm -f` refuses it. The packager rebuilds the zip regardless, but remove
+  the folder (`rm -rf dist/ninfer-rtx3090-windows-x64-X.Y.Z-rtx3090`) when cleaning before a repackage and after the
+  release, so a stale tree cannot be mistaken for the new one. Check the new zip's embedded notes against the
+  committed ones (`diff`) and its inner `SHA256SUMS.txt`.
+- **The WSL smoke test of the Linux 3090 archive needs a `models/` link to the Windows folder.** The 27B artifact
+  (`qwen3_8_27b.ninfer`) lives only in `C:\ninfer-fork\ninfer-3090\models`, not in `~/ninfer-models` (which holds
+  Qwen4 files). Symlink `models` to `/mnt/c/ninfer-fork/ninfer-3090/models` inside the unpacked archive, generate a
+  random `NINFER_API_KEY` inside the script (never print it), start `./run.sh qwen38-27b` with `setsid`, and stop
+  its process group after the one request. Wrap the whole thing in `Invoke-WithGpuLock` from `pwsh`. The lock's
+  spill watch then warns about `vmwp` (WSL's own process) holding GPU memory in system RAM; that is the test server
+  itself, and a smoke test takes no timings, so ignore it.
