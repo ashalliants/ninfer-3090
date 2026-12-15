@@ -486,9 +486,14 @@ private:
     // The image's record; empty when it has none. One that cannot be read counts in
     // corrupt_retirements, is removed, and owes nothing. Called with mutex_ held.
     [[nodiscard]] std::vector<Retirement> read_retirements_locked(const std::string& id);
-    // Replaces the record (removes it when `retirements` is empty). A failed write leaves the
-    // retirements to the queued upload alone, as they were before the record existed.
-    void write_retirements_locked(const std::string& id, const std::vector<Retirement>& retirements) const;
+    // Replaces the record (removes it when `retirements` is empty). False when it could not be
+    // written; the record already there is left as it was.
+    [[nodiscard]] bool write_retirements_locked(const std::string& id,
+                                                const std::vector<Retirement>& retirements) const;
+    // Until the retirements are settled a refresh must not register those versions again: blocks
+    // their ids (not ones the index holds, written here again since) in remote_failed_ with the
+    // marker release_retirements_locked() lifts and prune_remote_state() leaves. With mutex_ held.
+    void block_retirements_locked(const std::vector<Retirement>& retirements);
     // Appends the retirements of `from` that `to` does not already hold.
     static void merge_retirements(std::vector<Retirement>& to, const std::vector<Retirement>& from);
     [[nodiscard]] std::filesystem::path chunk_path(const std::array<std::uint64_t, 2>& hash) const;
@@ -601,7 +606,8 @@ private:
     void upload_image(RemoteTask& task);
     void touch_remote_image(const std::string& id);
     // Drops confirmations, touches and quarantines older than remote_touch_interval: none is
-    // trusted any longer, so keeping them would only grow with every chunk ever uploaded.
+    // trusted any longer, so keeping them would only grow with every chunk ever uploaded. The
+    // blocks of retirements still owed (block_retirements_locked) are kept.
     void prune_remote_state();
     // Expired: stopped at the deadline, a miss like Transient.
     enum class FetchStatus : std::uint8_t { Complete, Transient, Corrupt, Expired };

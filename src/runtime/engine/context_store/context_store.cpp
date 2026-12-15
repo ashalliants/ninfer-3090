@@ -629,11 +629,11 @@ std::vector<ContextStore::Retirement> ContextStore::read_retirements_locked(cons
     return retirements;
 }
 
-void ContextStore::write_retirements_locked(const std::string& id,
+bool ContextStore::write_retirements_locked(const std::string& id,
                                             const std::vector<Retirement>& retirements) const {
     if (retirements.empty()) {
         remove_quietly(retirements_path(id));
-        return;
+        return true;
     }
     std::string text;
     for (const Retirement& retirement : retirements) {
@@ -644,9 +644,17 @@ void ContextStore::write_retirements_locked(const std::string& id,
                          std::span<const std::uint8_t>(
                              reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
     } catch (const std::exception&) {
-        // Without the record a restart before the upload leaves the superseded versions in the
-        // bucket, unfenced; a stale record of an earlier write is no longer this image's.
-        remove_quietly(retirements_path(id));
+        return false;
+    }
+    return true;
+}
+
+void ContextStore::block_retirements_locked(const std::vector<Retirement>& retirements) {
+    const std::int64_t now = now_ms();
+    std::scoped_lock remote_lock(remote_mutex_);
+    for (const Retirement& retirement : retirements) {
+        if (entries_.count(retirement.id) != 0) { continue; }
+        remote_failed_[retirement.id] = {std::numeric_limits<std::int64_t>::max(), now};
     }
 }
 
@@ -1129,12 +1137,7 @@ void ContextStore::scan() {
             remove_quietly(retirements_path(id));
             continue;
         }
-        const std::vector<Retirement> retirements = read_retirements_locked(id);
-        std::scoped_lock remote_lock(remote_mutex_);
-        for (const Retirement& retirement : retirements) {
-            if (entries_.count(retirement.id) != 0) { continue; } // written here again since
-            remote_failed_[retirement.id] = {std::numeric_limits<std::int64_t>::max(), now_ms()};
-        }
+        block_retirements_locked(read_retirements_locked(id));
     }
 }
 
@@ -1677,24 +1680,30 @@ ContextStore::PutResult ContextStore::put(const Description& description, Source
         if (options_.remote) {
             // What the superseded images still owed passes to this one too. Recorded before they
             // are removed here, so a restart before the upload still retires them.
+            std::vector<Retirement> carried = inherited;
             for (const Retirement& other : superseded) {
-                merge_retirements(inherited, read_retirements_locked(other.id));
+                merge_retirements(carried, read_retirements_locked(other.id));
             }
             std::vector<Retirement> owed = superseded;
-            merge_retirements(owed, inherited);
-            write_retirements_locked(description.id, owed);
+            merge_retirements(owed, carried);
+            if (write_retirements_locked(description.id, owed)) {
+                inherited = std::move(carried);
+            } else {
+                // Not recorded: the older images are not superseded by this write (they stay
+                // here, each with its own record, and the next write of the conversation
+                // supersedes them) rather than removed with nothing on disk to retire them by.
+                superseded.clear();
+            }
         }
         for (const Retirement& other : superseded) {
             remove_entry_locked(other.id, false);
             ++stats_.superseded;
         }
-        if (options_.remote && !superseded.empty()) {
-            // Until this image's upload deletes their manifests from the bucket, a refresh
-            // must not register them again.
-            std::scoped_lock remote_lock(remote_mutex_);
-            for (const Retirement& other : superseded) {
-                remote_failed_[other.id] = {std::numeric_limits<std::int64_t>::max(), now};
-            }
+        if (options_.remote) {
+            // Until this image's upload retires them, a refresh must not register them again:
+            // the ones it owes from earlier writes too, whose blocks a failed upload lifted.
+            block_retirements_locked(superseded);
+            block_retirements_locked(inherited);
         }
         ++stats_.puts;
         stats_.bytes_written += result.chunk_bytes_written;
@@ -2329,9 +2338,12 @@ bool ContextStore::upload_unpublished(std::string_view binding,
                 } catch (...) { continue; }
                 std::vector<ChunkRef> chunks = entry.chunks;
                 for (const ChunkRef& chunk : chunks) { ++chunks_[hex_key(chunk.hash)].pins; }
-                // What it was to retire survives a restart in its record (see put()).
+                // What it was to retire survives a restart in its record (see put()), and is
+                // blocked again in case an earlier upload failed and lifted the blocks.
+                std::vector<Retirement> owed = read_retirements_locked(id);
+                block_retirements_locked(owed);
                 enqueue_upload(id, entry.generation, entry.info.created_ms, std::move(manifest),
-                               std::move(chunks), {}, read_retirements_locked(id));
+                               std::move(chunks), {}, std::move(owed));
                 --room;
             }
         }
@@ -2519,7 +2531,10 @@ void ContextStore::prune_remote_state() {
         it = now - it->second >= horizon ? remote_touched_.erase(it) : std::next(it);
     }
     for (auto it = remote_failed_.begin(); it != remote_failed_.end();) {
-        it = now - it->second.failed_ms >= horizon ? remote_failed_.erase(it) : std::next(it);
+        // A retirement's block lasts until the retirement is settled or given up
+        // (release_retirements_locked), however long the replacement's upload waits.
+        const bool retiring = it->second.remote_modified_ms == std::numeric_limits<std::int64_t>::max();
+        it = !retiring && now - it->second.failed_ms >= horizon ? remote_failed_.erase(it) : std::next(it);
     }
 }
 

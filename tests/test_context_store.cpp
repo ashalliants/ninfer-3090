@@ -1806,6 +1806,78 @@ void test_a_failed_manifest_upload_leaves_its_fences() {
           "the record outlived the upload that settled it");
 }
 
+// The upload of a replacement fails before any fence went up (the bucket is down), which lifts the
+// blocks on what it retires. Written again with nothing new to supersede, it still owes those
+// versions (its record), so they are blocked again until its upload runs.
+void test_a_rewrite_after_a_failed_upload_blocks_what_it_still_owes() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options_refreshing_explicitly(directory.path(), remote);
+    options.remote_upload_delay   = std::chrono::seconds(3600);
+    ContextStore store(options);
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->down = true;
+    remote->clock += 10;
+    put_turn(store, 2);
+    check(drained(store), "the failed upload did not settle");
+    check(store.stats().remote_upload_failures == 1, "the upload did not fail");
+    remote->down = false;
+    remote->clock += 10;
+    put_turn(store, 2); // waits out its delay
+    (void)store.refresh_remote();
+    check(!store.find("a").has_value(), "a version the rewrite still owes was registered again");
+    check(drained(store), "the rewrite did not upload");
+    check(remote_objects_matching(*remote, "manifests/a.manifest") == 0 &&
+              remote_objects_matching(*remote, "tombstones/a.") == 1,
+          "the rewrite did not retire what the failed upload owed");
+}
+
+// A restart's block on what an unpublished image owes lasts until its upload, however long that
+// waits: it is not pruned with the rest of the remote bookkeeping.
+void test_a_retirement_block_outlasts_the_bookkeeping_horizon() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        put_turn(store, 1);
+        check(drained(store), "turn 1 did not upload");
+        remote->clock += 10;
+        put_turn(store, 2);
+    }
+    ContextStore::Options options   = remote_options(directory.path(), remote);
+    options.remote_upload_delay     = std::chrono::seconds(3600);
+    options.remote_touch_interval   = std::chrono::seconds(1);
+    ContextStore store(options);
+    check(drained(store), "the start-up refresh did not finish"); // also the first prune
+    check(!store.find("a").has_value(), "a superseded version was registered after the restart");
+    remote->clock += 120'000;
+    (void)store.put(describe("c0"), pseudo_random(2000, 9), std::array{ContextStore::Region{0, 2000}});
+    check(drained(store), "the unrelated upload did not finish"); // the prune runs after it
+    (void)store.refresh_remote();
+    check(!store.find("a").has_value(), "a retirement's block expired before its upload ran");
+}
+
+// The record cannot be written: the older images are not superseded by this write, so nothing is
+// removed that a restart could no longer retire.
+void test_a_put_whose_record_cannot_be_written_supersedes_nothing() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options(directory.path(), remote);
+    options.remote_upload_delay   = std::chrono::seconds(3600);
+    ContextStore store(options);
+    check(drained(store), "the start-up refresh did not finish");
+    put_turn(store, 1);
+    // A directory in the record's place makes its write fail.
+    fs::create_directories(directory.path() / "manifests" / "b.retire" / "blocker");
+    put_turn(store, 2);
+    check(store.find("b").has_value(), "the put failed");
+    check(store.find("a").has_value(), "an image was superseded without a record to retire it by");
+    check(store.stats().superseded == 0, "a supersession was counted");
+}
+
 // A request to the bucket that is still going at the deadline is abandoned there, for the
 // listing, the manifests it registers and the chunks a load fetches, and is not counted as a
 // failed bucket.
@@ -4246,6 +4318,9 @@ int main() {
     test_restart_before_the_upload_still_retires_superseded_versions();
     test_a_damaged_retirement_record_is_dropped();
     test_a_failed_manifest_upload_leaves_its_fences();
+    test_a_rewrite_after_a_failed_upload_blocks_what_it_still_owes();
+    test_a_retirement_block_outlasts_the_bookkeeping_horizon();
+    test_a_put_whose_record_cannot_be_written_supersedes_nothing();
     test_remote_requests_are_abandoned_at_the_deadline();
     test_the_refresh_queued_at_start_can_be_turned_off();
     test_remote_only_manifests_are_bounded_by_max_bytes();
