@@ -773,8 +773,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                            tokens);
                 }
                 if (draft->dflash2.has_value()) {
-                    const auto local_width =
-                        std::min(width, dimension(draft->sliding_window.value_or(0)));
+                    // A window wider than one materialization call (DSpine's 8192) is appended in
+                    // pieces of at most 2048 columns (execution/draft.cpp).
+                    const auto local_width = std::min(
+                        {width, dimension(draft->sliding_window.value_or(0)), std::int32_t{2048}});
                     (void)workspace::dflash_context(layout, config, *draft, local_width * batch);
                     linear_scratch(layout, parameters.draft->feature_projection,
                                    local_width * batch, local_width * batch);
@@ -794,6 +796,69 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 WorkspaceLayoutBuilder layout;
                 const std::int32_t tokens = width * batch;
                 matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                if (draft->dflash2 && draft->dflash2->dspine) {
+                    // run_dspine_backbone (execution/draft.cpp): the residual above plus these
+                    // round-long buffers, one layer's attention and MLP scratch at a time, then the
+                    // shared top-16 candidate head. The selector needs no workspace.
+                    const auto& bridge = *draft->dflash2->dspine;
+                    const auto mask_columns = drafts * batch;
+                    for (int i = 0; i < 4; ++i) {
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                    }
+                    for (int i = 0; i < 2; ++i) {
+                        matrix(layout, DType::BF16, dimension(bridge.code_size), tokens);
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        matrix(layout, DType::BF16, dimension(bridge.rank), tokens);
+                    }
+                    matrix(layout, DType::FP32, 1, tokens);
+                    matrix(layout, DType::FP32, 1, tokens);
+                    matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
+                    {
+                        auto layer = layout.scope();
+                        matrix(layout, DType::BF16, dimension(draft->attention.query_width()),
+                               tokens);
+                        matrix(layout, DType::BF16, dimension(draft->attention.key_width()), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->attention.key_width()), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->attention.query_width()),
+                               tokens);
+                        scratch(layout, ops::sliding_window_attention_workspace_capacity_bytes(
+                                            {dimension(draft->attention.head_dim),
+                                             dimension(draft->attention.num_attention_heads),
+                                             dimension(draft->attention.num_key_value_heads)},
+                                            dimension(draft->sliding_window.value_or(0)),
+                                            {0, plan.capacity}, width, width, batch));
+                        // The output projection runs as a plain linear plus a residual add.
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                        for (const auto& block : parameters.draft->layers) {
+                            linear_scratch(layout, block.output, tokens, tokens);
+                        }
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->intermediate_size), tokens);
+                        for (const auto& block : parameters.draft->layers) {
+                            const auto& p = block.mlp.gate_up;
+                            scratch(layout, execution::rotated_workspace_bytes(
+                                                p.hadamard_signs, p.weight.k, tokens,
+                                                ops::linear_swiglu_workspace_capacity_bytes(
+                                                    p.weight.qtype, p.weight.n, p.weight.k,
+                                                    p.policy, tokens, tokens)));
+                            add_scratch(layout, block.mlp.down, tokens, tokens, /*prefill=*/false);
+                        }
+                    }
+                    matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
+                           mask_columns);
+                    const auto& head = plan.proposal_head == ProposalHead::Optimized
+                                           ? parameters.proposal->head
+                                           : parameters.draft->output_head;
+                    if (execution::rotated(head.hadamard_signs)) {
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
+                    }
+                    scratch(layout, ops::linear_topk_workspace_capacity_bytes(
+                                        head.weight.qtype, head.weight.n, head.weight.k,
+                                        mask_columns, mask_columns));
+                    context_rows_scratch(layout, mask_columns);
+                    return finish(layout);
+                }
                 if (draft->dflash2.has_value()) {
                     const auto prepare = [&] {
                         (void)workspace::dflash2_branch(layout, config, *draft, width, batch);

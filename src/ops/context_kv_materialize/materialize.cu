@@ -36,6 +36,9 @@ struct DeviceLayerView {
     static_assert(std::is_same_v<decltype(cache_v), KvValueCodeT<KvCacheStorage::BFloat16>*>,
                   "context KV cache V plane must match the BF16 storage: V is symmetric with K here");
     std::int32_t padded_capacity;
+    // capacity - 1 of the cyclic cache: absolute position p lives in slot p & ring_mask. The
+    // capacity is a power of two (2048 for DFlash2, 8192 for DSpine).
+    std::int32_t ring_mask;
 };
 
 struct DeviceLayers {
@@ -57,8 +60,8 @@ __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerVi
     float sin0, cos0, sin1, cos1;
     dflash_rope_sincos(positions, column, j, &sin0, &cos0);
     dflash_rope_sincos(positions, column, j + 1, &sin1, &cos1);
-    const auto dst = 128LL * ((positions[column] & 2047) + (long long)layer.padded_capacity *
-                                                               (head + 8 * slots[column / width]));
+    const auto dst = 128LL * ((positions[column] & layer.ring_mask) +
+                              (long long)layer.padded_capacity * (head + 8 * slots[column / width]));
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
     out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
     out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
@@ -297,7 +300,7 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                 key_scratch[row + 1024LL * (packed_column + max_count * batch * layer_index)] =
                     result;
             } else {
-                const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
+                const auto dst     = row % 128 + 128LL * ((positions[column] & layer.ring_mask) +
                                                       (long long)layer.padded_capacity *
                                                           (row / 128 + 8 * slots[request]));
                 layer.cache_v[dst] = __float2bfloat16_rn(result);
@@ -342,7 +345,7 @@ struct MaterializeProjectionEpilogue {
         if (!value)
             scratch[row + 1024LL * (packed_column + max_count * batch * layer_index)] = result;
         else {
-            const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
+            const auto dst     = row % 128 + 128LL * ((positions[column] & layer.ring_mask) +
                                                   (long long)layer.padded_capacity *
                                                       (row / 128 + 8 * slots[request]));
             layer.cache_v[dst] = __float2bfloat16_rn(result);
@@ -443,6 +446,7 @@ DeviceLayers make_device_layers(
             static_cast<__nv_bfloat16*>(source.cache.k.data),
             static_cast<__nv_bfloat16*>(source.cache.v.data),
             static_cast<std::int32_t>(source.cache.padded_capacity),
+            static_cast<std::int32_t>(source.cache.capacity) - 1,
         };
     }
     return result;

@@ -135,6 +135,12 @@ def main(argv=None):
         help="comma-separated text,vision,mtp,dflash,dflash2",
     )
     parser.add_argument(
+        "--only-component",
+        metavar="NAME",
+        help="convert only this optional component's parameters and leave the text weights unread: "
+        "a donor for tools.artifact.add_component (--replace swaps a drafter for another)",
+    )
+    parser.add_argument(
         "--resource",
         action="append",
         default=[],
@@ -275,6 +281,16 @@ def main(argv=None):
                 companions=companions,
                 resource_overrides=overrides,
             )
+        if args.only_component:
+            prefix = args.only_component + "/"
+            if args.only_component not in components or args.only_component == "text":
+                raise ValueError("--only-component names a selected optional component")
+            model.parameters = {
+                name: value for name, value in model.parameters.items() if name.startswith(prefix)
+            }
+            model.packing_groups = [
+                group for group in model.packing_groups if all(n in model.parameters for n in group)
+            ]
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
         if args.proposal:

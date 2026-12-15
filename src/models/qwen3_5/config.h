@@ -102,11 +102,21 @@ struct VisionConfig {
     [[nodiscard]] std::uint64_t merger_width() const;
 };
 
+// Tencent's DSpine head: the DFlash2 backbone with a code bridge after every layer in place of the
+// dynamic convolutions, a causal block, and a serial proposal walk (docs/maintainer/dflash.md).
+struct DSpineConfig {
+    std::uint32_t code_size = 0; // C, the bridge code width
+    std::uint32_t rank      = 0; // R, the message width
+    float eps               = 0; // bridge normalisation epsilon
+};
+
 struct DFlash2Config {
     std::uint32_t conv_kernel_size = 0;
     std::uint32_t conv_group_size  = 0;
     std::uint32_t selector_rank    = 0;
     std::uint32_t selector_top_k   = 0;
+    // Set for a DSpine head; the convolution and selector-rank fields are then unused (zero).
+    std::optional<DSpineConfig> dspine;
 };
 
 struct DraftConfig {

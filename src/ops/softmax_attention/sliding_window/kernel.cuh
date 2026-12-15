@@ -4,8 +4,10 @@
 
 namespace ninfer::ops {
 
+template <bool Causal>
 struct SlidingWindowAttentionPolicy {
-    static constexpr bool PageMapped = false;
+    static constexpr bool PageMapped  = false;
+    static constexpr bool CausalQuery = Causal;
 
     const std::int32_t* positions;
     int padded_context;
@@ -33,7 +35,7 @@ struct SlidingWindowAttentionPolicy {
     __device__ __forceinline__ void prime(int, int, int, int) {}
 };
 
-template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput>
+template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput, bool Causal = false>
 __launch_bounds__(WarpsPerCta * 32, 2) __global__
     void sliding_window_attention_split_partial_kernel(
         const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
@@ -49,12 +51,12 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
     context_k += lane_elements * lanes[batch];
     context_v += lane_elements * lanes[batch];
     const std::int32_t* batch_positions = positions + static_cast<std::int64_t>(Tokens) * batch;
-    SlidingWindowAttentionPolicy policy{
+    SlidingWindowAttentionPolicy<Causal> policy{
         .positions      = batch_positions,
         .padded_context = padded_context,
         .window_mask = window_mask,
     };
-    context_query_split_partial_body<SlidingWindowAttentionPolicy, Tokens, WarpsPerCta,
+    context_query_split_partial_body<SlidingWindowAttentionPolicy<Causal>, Tokens, WarpsPerCta,
                                      KeyBlock, DirectOutput>(
         q, query_k, query_v, valid_columns, context_k, context_v, policy,
         DirectOutput && valid_columns[batch] == 0 ? 0 : batch_positions[0], max_context,

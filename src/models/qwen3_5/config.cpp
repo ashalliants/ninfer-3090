@@ -218,7 +218,10 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
                     {"sliding_window"}, "draft config");
-    if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
+    // A DSpine head rides the DFlash2 component slot: same backbone, its own bridge and selector.
+    const bool dspine = dflash2 && architecture(value) == "DSpineDraftModel";
+    if (architecture(value) !=
+            (dspine ? "DSpineDraftModel" : dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
         value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
     }
@@ -250,7 +253,12 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         out.sliding_window = dimension(value, "sliding_window");
     }
     const auto& config = value.at("dflash_config");
-    if (dflash2) {
+    if (dspine) {
+        require_members(config,
+                        {"target_layer_ids", "mask_token_id", "selector_top_k", "code_size",
+                         "bridge_rank", "bridge_eps"},
+                        {}, "DSpine config");
+    } else if (dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
@@ -274,7 +282,21 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
     if (out.mask_token_id >= target.vocab_size) {
         throw ArtifactError("mask token exceeds target embedding rows");
     }
-    if (dflash2) {
+    if (dspine) {
+        DFlash2Config extra{};
+        extra.selector_top_k = dimension(config, "selector_top_k");
+        extra.dspine         = DSpineConfig{dimension(config, "code_size"),
+                                            dimension(config, "bridge_rank"),
+                                            positive_float(config, "bridge_eps")};
+        // The Ops are written for the Qwen3.8-27B head: H=5120, C=1024, R=512, top-16 candidates,
+        // five layers, the window and RoPE the fused context materializer and attention register.
+        if (target.hidden_size != 5120 || extra.dspine->code_size != 1024 ||
+            extra.dspine->rank != 512 || extra.selector_top_k != 16 ||
+            out.num_hidden_layers != 5 || out.sliding_window.value_or(0) != 8192) {
+            throw ArtifactError("DSpine geometry is outside the registered 27B profile");
+        }
+        out.dflash2 = extra;
+    } else if (dflash2) {
         DFlash2Config extra{
             dimension(config, "conv_kernel_size"), dimension(config, "conv_group_size"),
             dimension(config, "selector_rank"), dimension(config, "selector_top_k")};

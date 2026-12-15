@@ -21,6 +21,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k10240.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k17408.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k25600.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k4096.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k4608.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k6144.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n6144_k2560.cu"

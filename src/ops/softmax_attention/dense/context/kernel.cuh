@@ -5,7 +5,8 @@
 namespace ninfer::ops {
 
 struct ContextAttentionPolicy {
-    static constexpr bool PageMapped = true;
+    static constexpr bool PageMapped  = true;
+    static constexpr bool CausalQuery = false;
 
     const std::int32_t* block_table;
     int physical_pages;

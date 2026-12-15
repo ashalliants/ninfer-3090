@@ -218,13 +218,24 @@ def vision_config(source: dict, text: dict) -> dict:
     return result
 
 
+def is_dspine(raw: dict) -> bool:
+    """Whether a draft source is Tencent's DSpine head (it rides the dflash2 component slot)."""
+    return raw.get("architectures") == ["DSpineDraftModel"]
+
+
 def draft_config(raw: dict, target: dict, backend: str) -> dict:
-    architecture = "DFlash2DraftModel" if backend == "dflash2" else "DFlashDraftModel"
+    dspine = backend == "dflash2" and is_dspine(raw)
+    architecture = (
+        "DSpineDraftModel"
+        if dspine
+        else "DFlash2DraftModel" if backend == "dflash2" else "DFlashDraftModel"
+    )
     _fixed(raw, "architectures", [architecture], backend)
     _fixed(raw, "model_type", "qwen3", backend)
     _fixed(raw, "hidden_act", "silu", backend)
     _fixed(raw, "attention_bias", False, backend)
-    _fixed(raw, "is_causal", False, backend)
+    # DSpine's block is causal; DFlash and DFlash2 attend both ways inside it.
+    _fixed(raw, "is_causal", dspine, backend)
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
@@ -295,7 +306,27 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     if type(mask) is not int or not 0 <= mask < target["vocab_size"]:
         raise ValueError(f"{backend}: mask token outside target embedding")
     output = {"target_layer_ids": list(taps), "mask_token_id": mask}
-    if backend == "dflash2":
+    if dspine:
+        bridge = draft.get("selected_prefix_code_bridge", {})
+        refine = raw.get("code_bridge_second_pass", {})
+        if (
+            draft.get("draft_block_causal") is not True
+            or draft.get("selected_prefix_terminal") is not False
+            or draft.get("selected_prefix_feature_write_mode") != "independent"
+            or draft.get("selected_prefix_last_write_refine", {}).get("kind")
+            != "exact_sender"
+            or refine.get("mode") != "serial_table"
+        ):
+            raise ValueError("DSpine: unsupported bridge, refinement or terminal mode")
+        output["selector_top_k"] = _positive(refine.get("head_topk"), "dspine.head_topk")
+        output["code_size"] = _positive(bridge.get("code_size"), "dspine.code_size")
+        output["bridge_rank"] = _positive(bridge.get("rank"), "dspine.rank")
+        output["bridge_eps"] = _f32(bridge.get("eps"), "dspine.eps")
+        if draft.get("selected_prefix_feature_layers") != list(
+            range(1, result["num_hidden_layers"] + 1)
+        ):
+            raise ValueError("DSpine: every layer must carry a bridge write")
+    elif backend == "dflash2":
         for key in (
             "conv_kernel_size",
             "conv_group_size",
@@ -812,6 +843,47 @@ class _Builder:
                 inputs=inputs,
             )
 
+    def dspine_bridge(self, store, config, target, draft):
+        """Tencent's DSpine code bridge (tools.convert.dspine_tables writes the two tables).
+
+        Every bridge tensor stays BF16: the head's refinement depends on its exact rounding, and the
+        Ops that read them take BF16 (ops/dspine_bridge.h)."""
+        h, layers = target["hidden_size"], config["num_hidden_layers"]
+        c, r, v = draft["code_size"], draft["bridge_rank"], target["vocab_size"]
+        bridge = "selected_prefix_bridge."
+        for i in range(layers):
+            p = f"dflash2/bridge/{i}/"
+            if i + 1 < layers:  # layers 0..L-2 read through the stacked early weights
+                self.add(
+                    p + "read",
+                    store,
+                    bridge + "early_read_weights",
+                    (c, h),
+                    source_shape=(layers - 1, c, h),
+                    offset=i * c * h,
+                )
+            else:
+                self.add(p + "read", store, bridge + "read_weight", (c, h))
+            self.add(
+                p + "write",
+                store,
+                bridge + "feature_write_weights",
+                (h, r),
+                source_shape=(layers, h, r),
+                offset=i * h * r,
+            )
+        for role, source in (
+            ("gate", "gate.weight"),
+            ("predecessor_gate", "predecessor_gate.weight"),
+            ("prev", "prev.weight"),
+        ):
+            self.add("dflash2/bridge/" + role, store, bridge + source, (r, c))
+        self.add("dflash2/bridge/gate_bias", store, bridge + "gate.bias", (r,))
+        self.add("dflash2/bridge/codebook", store, bridge + "codebook", (v, c))
+        # Vocabulary tables from the target head and the codebook, made by dspine_tables.
+        self.add("dflash2/bridge/tg", store, bridge + "tg_table", (v, r))
+        self.add("dflash2/bridge/tsv", store, bridge + "tsv_table", (v, 2 * r))
+
     def draft(self, store, config, target, backend):
         h, d = target["hidden_size"], config["head_dim"]
         q, k = config["num_attention_heads"] * d, config["num_key_value_heads"] * d
@@ -870,7 +942,7 @@ class _Builder:
                 inputs=(p + "attention_output",),
             )
             self.dense(p, sp, store, h, config["intermediate_size"], draft=True)
-            if backend == "dflash2":
+            if backend == "dflash2" and "conv_kernel_size" in draft:
                 taps, groups = draft["conv_kernel_size"], h // draft["conv_group_size"]
                 for branch in ("attention_conv", "mlp_conv"):
                     self.add(
@@ -886,7 +958,9 @@ class _Builder:
                         (2 * taps * groups, h),
                         inputs=(p + branch + "_input",),
                     )
-        if backend == "dflash2":
+        if backend == "dflash2" and "code_size" in draft:
+            self.dspine_bridge(store, config, target, draft)
+        elif backend == "dflash2":
             rank = draft["selector_rank"]
             self.add(
                 backend + "/candidate_selector/hidden_projection",
