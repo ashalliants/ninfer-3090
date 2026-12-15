@@ -9,6 +9,7 @@
 #include <cstring>
 #include <future>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -173,16 +174,26 @@ struct StagingSlot {
 
 // Waits for every rank's transfer stream, ignoring errors. A transfer that fails part way can leave
 // copies it queued earlier still running; until they finish, nothing they read or write (staging
-// slots, the pinned block, the device ranges) may be freed, reused or unmapped. Also clears the
-// runtime's pending error, so a later unrelated check does not report the transfer's failure.
+// slots, the pinned block, the device ranges) may be freed, reused or unmapped. A failed binding
+// does not skip a rank's wait: the stream belongs to its device, and the wait is attempted
+// regardless. The runtime's pending error is cleared around each rank, so the transfer's failure
+// neither leaks into the next binding nor into a later unrelated check.
 void quiesce(const DeviceContext& device) noexcept {
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        (void)cudaGetLastError();
+        cudaStream_t stream = nullptr;
         try {
-            const RankBinding bound(device, rank);
-            (void)cudaStreamSynchronize(device.transfer_stream_for_rank(rank));
+            stream = device.transfer_stream_for_rank(rank);
+        } catch (...) {
+            continue; // no such rank: nothing was queued there
+        }
+        std::optional<RankBinding> bound;
+        try {
+            bound.emplace(device, rank);
         } catch (...) {}
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
     }
-    (void)cudaGetLastError();
 }
 
 } // namespace

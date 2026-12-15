@@ -345,7 +345,37 @@ void region_survives(const char* label, const std::function<void(ninfer::VmmRegi
     }
 }
 
+// A fault while the constructor maps the first backing: the constructor throws, and nothing it
+// created stays mapped or allocated, though the object is never destroyed.
+void region_construction_survives(const char* label, DriverFaults faults) {
+    driver_faults = faults;
+    live_handles  = 0;
+    live_mappings = 0;
+    bool failed   = false;
+    {
+        const ninfer::vmm::ScopedDriverOps counting(counting_driver_ops());
+        failed = throws([] {
+            ninfer::VmmRegion region(
+                kFaultRegion, ninfer::VmmRegion::Options{.device = 0, .piece_bytes = kFaultPiece});
+        });
+    }
+    driver_faults = {};
+    if (!failed) {
+        std::cerr << "expectation failed: " << label << ": the injected fault surfaces\n";
+        ++failures;
+    }
+    if (live_handles != 0 || live_mappings != 0) {
+        std::cerr << "expectation failed: " << label << ": " << live_handles
+                  << " physical allocation(s) and " << live_mappings
+                  << " mapping(s) outlive the failed constructor\n";
+        ++failures;
+    }
+}
+
 void region_fault_injection() {
+    region_construction_survives("constructor, cuMemSetAccess refused", DriverFaults{.access = 2});
+    region_construction_survives("constructor, cuMemSetAccess refused and cuMemUnmap fails",
+                                 DriverFaults{.access = 2, .unmap = 1});
     const auto released = [](ninfer::VmmRegion& region) { region.release_backing(); };
     const auto restore  = [](ninfer::VmmRegion& region) { region.restore_backing(); };
     // Restore faults: the region starts released, the second piece's call fails.
@@ -411,22 +441,28 @@ struct TransferFaults {
 
 TransferFaults transfer_faults;
 
+// An injected failure leaves a real pending error in the runtime, as a failed runtime call does, so
+// the cleanup after it runs in the state a production failure leaves behind.
+cudaError_t injected_failure() {
+    return cudaMemcpyAsync(nullptr, nullptr, 1, cudaMemcpyDeviceToHost, nullptr);
+}
+
 ninfer::SnapshotTransferOps faulty_transfer_ops() {
     return ninfer::SnapshotTransferOps{
         .memcpy_async =
             [](void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
                cudaStream_t stream) {
-                if (fires(transfer_faults.copy)) { return cudaErrorUnknown; }
+                if (fires(transfer_faults.copy)) { return injected_failure(); }
                 return cudaMemcpyAsync(destination, source, bytes, kind, stream);
             },
         .event_record =
             [](cudaEvent_t event, cudaStream_t stream) {
-                if (fires(transfer_faults.record)) { return cudaErrorUnknown; }
+                if (fires(transfer_faults.record)) { return injected_failure(); }
                 return cudaEventRecord(event, stream);
             },
         .event_synchronize =
             [](cudaEvent_t event) {
-                if (fires(transfer_faults.wait)) { return cudaErrorUnknown; }
+                if (fires(transfer_faults.wait)) { return injected_failure(); }
                 return cudaEventSynchronize(event);
             },
     };
@@ -494,6 +530,8 @@ void snapshot_survives(ninfer::DeviceContext& device, ninfer::DeviceSnapshot::Me
         }
         transfer_faults        = {};
         const cudaError_t idle = cudaStreamQuery(transfer);
+        expect_case(cudaGetLastError() == cudaSuccess,
+                    "the failure leaves no pending runtime error behind");
         expect_case(failed, "the injected fault surfaces");
         expect_case(idle == cudaSuccess, "no copy is in flight once the call has failed");
         CUDA_CHECK(cudaStreamSynchronize(transfer));

@@ -87,6 +87,13 @@ VmmRegion::VmmRegion(std::size_t bytes, Options options) : options_(std::move(op
     try {
         restore_backing();
     } catch (...) {
+        // restore_backing() has released what it could. A piece whose unmap the driver refused is
+        // still mapped and tracked, and this object is never destroyed, so try it once more now:
+        // the reservation can only be freed once nothing is mapped in it.
+        if (release_pieces() != CUDA_SUCCESS) {
+            base_ = 0;
+            throw; // the driver refuses twice: the reservation and that piece stay held
+        }
         (void)cuMemAddressFree(base_, reserved_);
         base_ = 0;
         throw;
