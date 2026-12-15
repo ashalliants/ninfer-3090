@@ -20,6 +20,7 @@ extern "C" {
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -47,10 +48,12 @@ void validate_input(std::span<const std::uint8_t> bytes, const Policy& policy) {
     }
 }
 
-int exif_orientation(std::span<const std::uint8_t> bytes) {
+// The JPEG EXIF orientation tag, or nullopt when the file has none this parser can read (not a
+// JPEG, no Exif APP1 in the first MiB, or a malformed one). An out-of-range value reads as 1.
+std::optional<int> exif_orientation_tag(std::span<const std::uint8_t> bytes) {
     constexpr std::size_t limit = 1ULL << 20;
     bytes                       = bytes.first(std::min(limit, bytes.size()));
-    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
+    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return std::nullopt; }
     auto be16 = [&](std::size_t offset) {
         return static_cast<std::uint16_t>((bytes[offset] << 8U) | bytes[offset + 1]);
     };
@@ -68,7 +71,7 @@ int exif_orientation(std::span<const std::uint8_t> bytes) {
             const std::size_t tiff = payload + 6;
             const bool little      = bytes[tiff] == 'I' && bytes[tiff + 1] == 'I';
             const bool big         = bytes[tiff] == 'M' && bytes[tiff + 1] == 'M';
-            if (!little && !big) { return 1; }
+            if (!little && !big) { return std::nullopt; }
             auto u16 = [&](std::size_t offset) -> std::uint16_t {
                 if (offset + 2 > bytes.size()) { return 0; }
                 return little ? static_cast<std::uint16_t>(bytes[offset] | bytes[offset + 1] << 8U)
@@ -87,23 +90,27 @@ int exif_orientation(std::span<const std::uint8_t> bytes) {
                        static_cast<std::uint32_t>(bytes[offset + 2]) << 8U |
                        static_cast<std::uint32_t>(bytes[offset + 3]);
             };
-            if (u16(tiff + 2) != 42) { return 1; }
+            if (u16(tiff + 2) != 42) { return std::nullopt; }
             const std::size_t ifd = tiff + u32(tiff + 4);
-            if (ifd + 2 > bytes.size()) { return 1; }
+            if (ifd + 2 > bytes.size()) { return std::nullopt; }
             const std::uint16_t count = u16(ifd);
             for (std::uint16_t i = 0; i < count; ++i) {
                 const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
-                if (entry + 12 > bytes.size()) { return 1; }
+                if (entry + 12 > bytes.size()) { return std::nullopt; }
                 if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
                     const int orientation = u16(entry + 8);
                     return orientation >= 1 && orientation <= 8 ? orientation : 1;
                 }
             }
-            return 1;
+            return std::nullopt;
         }
         marker += 2 + length;
     }
-    return 1;
+    return std::nullopt;
+}
+
+int exif_orientation(std::span<const std::uint8_t> bytes) {
+    return exif_orientation_tag(bytes).value_or(1);
 }
 
 struct BufferCursor {
@@ -557,11 +564,328 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
     return scan;
 }
 
-} // namespace
+// Header-only image geometry (issue #759). Each reader returns the coded size of the first frame
+// FFmpeg would output, read from the container and bitstream headers without decompressing
+// anything, or nullopt whenever the file is outside the narrow shape it is sure about: an unknown
+// format, an animated or metadata-carrying variant whose geometry or orientation FFmpeg derives in
+// ways the reader does not model, an odd codec mode, or a structurally truncated file. nullopt
+// sends the caller to the FFmpeg probe, so a file is either measured exactly as FFmpeg measures it
+// or measured by FFmpeg. A file whose structure is complete but whose compressed payload is
+// corrupt is measured here and refused later by decode_image(); that is the one difference.
+struct HeaderExtent {
+    std::uint64_t width  = 0;
+    std::uint64_t height = 0;
+    int orientation      = 1;
+};
 
-ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
-    validate_input(bytes, policy);
-    if (policy.checkpoint) { policy.checkpoint(); }
+std::uint32_t read_be32(std::span<const std::uint8_t> b, std::size_t at) {
+    return static_cast<std::uint32_t>(b[at]) << 24U | static_cast<std::uint32_t>(b[at + 1]) << 16U |
+           static_cast<std::uint32_t>(b[at + 2]) << 8U | static_cast<std::uint32_t>(b[at + 3]);
+}
+
+std::uint32_t read_le32(std::span<const std::uint8_t> b, std::size_t at) {
+    return static_cast<std::uint32_t>(b[at]) | static_cast<std::uint32_t>(b[at + 1]) << 8U |
+           static_cast<std::uint32_t>(b[at + 2]) << 16U |
+           static_cast<std::uint32_t>(b[at + 3]) << 24U;
+}
+
+std::uint32_t read_le16(std::span<const std::uint8_t> b, std::size_t at) {
+    return static_cast<std::uint32_t>(b[at]) | static_cast<std::uint32_t>(b[at + 1]) << 8U;
+}
+
+std::uint32_t read_be16(std::span<const std::uint8_t> b, std::size_t at) {
+    return static_cast<std::uint32_t>(b[at]) << 8U | static_cast<std::uint32_t>(b[at + 1]);
+}
+
+bool has_prefix(std::span<const std::uint8_t> b, std::size_t at, const char* text, std::size_t n) {
+    return at <= b.size() && n <= b.size() - at && std::memcmp(b.data() + at, text, n) == 0;
+}
+
+// PNG: IHDR, then every chunk header up to IEND. APNG (acTL/fcTL) and eXIf chunks go to FFmpeg:
+// the first is animated, and FFmpeg 8 reads EXIF orientation in the second.
+std::optional<HeaderExtent> png_extent(std::span<const std::uint8_t> b) {
+    if (!has_prefix(b, 0, "\x89PNG\r\n\x1a\n", 8)) { return std::nullopt; }
+    if (b.size() < 33 || read_be32(b, 8) != 13 || !has_prefix(b, 12, "IHDR", 4)) {
+        return std::nullopt;
+    }
+    const std::uint32_t width  = read_be32(b, 16);
+    const std::uint32_t height = read_be32(b, 20);
+    const std::uint8_t depth   = b[24];
+    const std::uint8_t color   = b[25];
+    const bool depth_ok =
+        (color == 0 && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16)) ||
+        (color == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8)) ||
+        ((color == 2 || color == 4 || color == 6) && (depth == 8 || depth == 16));
+    if (!depth_ok || b[26] != 0 || b[27] != 0 || b[28] > 1) { return std::nullopt; }
+    std::size_t at = 33;
+    bool idat      = false;
+    while (true) {
+        if (b.size() - at < 12) { return std::nullopt; }
+        const std::uint32_t length = read_be32(b, at);
+        if (length > 0x7fffffffU || length > b.size() - at - 12) { return std::nullopt; }
+        const std::span<const std::uint8_t> type = b.subspan(at + 4, 4);
+        auto is = [&](const char* name) { return std::memcmp(type.data(), name, 4) == 0; };
+        if (is("IEND")) { break; }
+        if (is("IHDR") || is("acTL") || is("fcTL") || is("fdAT") || is("eXIf")) {
+            return std::nullopt;
+        }
+        if (is("IDAT")) { idat = true; }
+        at += 12 + static_cast<std::size_t>(length);
+    }
+    if (!idat) { return std::nullopt; }
+    return HeaderExtent{width, height, 1};
+}
+
+// JPEG: the first SOF of a baseline, extended or progressive Huffman 8-bit image with common
+// sampling, and the EOI that shows the scan data is all there. Orientation is the EXIF tag the
+// FFmpeg path also reads; an Exif segment whose tag that parser cannot find goes to FFmpeg.
+std::optional<HeaderExtent> jpeg_extent(std::span<const std::uint8_t> b) {
+    if (b.size() < 4 || b[0] != 0xff || b[1] != 0xd8) { return std::nullopt; }
+    std::size_t at = 2;
+    bool exif      = false;
+    std::optional<HeaderExtent> frame;
+    while (true) {
+        if (b.size() - at < 4 || b[at] != 0xff) { return std::nullopt; }
+        const std::uint8_t kind = b[at + 1];
+        const bool app          = kind >= 0xe0 && kind <= 0xef;
+        const bool sof          = kind == 0xc0 || kind == 0xc1 || kind == 0xc2;
+        const bool table        = kind == 0xc4 || kind == 0xdb || kind == 0xdd || kind == 0xfe;
+        if (!app && !sof && !table && kind != 0xda) { return std::nullopt; }
+        const std::size_t length = read_be16(b, at + 2);
+        if (length < 2 || length > b.size() - at - 2) { return std::nullopt; }
+        const std::span<const std::uint8_t> payload = b.subspan(at + 4, length - 2);
+        if (kind == 0xda) {
+            if (!frame) { return std::nullopt; }
+            at += 2 + length;
+            break;
+        }
+        if (kind == 0xe1 && has_prefix(payload, 0, "Exif\0\0", 6)) { exif = true; }
+        // FFmpeg's AVI1 marker selects field-interleaved (doubled-height) MJPEG.
+        if (kind == 0xe0 && has_prefix(payload, 0, "AVI1", 4)) { return std::nullopt; }
+        if (sof) {
+            if (frame || payload.size() < 6) { return std::nullopt; }
+            const std::uint32_t height    = read_be16(payload, 1);
+            const std::uint32_t width     = read_be16(payload, 3);
+            const std::uint8_t components = payload[5];
+            if (payload[0] != 8 || height == 0 || width == 0) { return std::nullopt; }
+            if ((components != 1 && components != 3) ||
+                payload.size() != 6 + 3 * static_cast<std::size_t>(components)) {
+                return std::nullopt;
+            }
+            const std::uint8_t luma = payload[7];
+            const int h             = luma >> 4U;
+            const int v             = luma & 0x0fU;
+            if (components == 1 ? luma != 0x11
+                                : (h < 1 || h > 2 || v < 1 || v > 2 || payload[10] != 0x11 ||
+                                   payload[13] != 0x11)) {
+                return std::nullopt;
+            }
+            frame = HeaderExtent{width, height, 1};
+        }
+        at += 2 + length;
+    }
+    // Entropy-coded data stuffs every 0xff as ff 00 and only uses ff d0..d7 as markers, so the
+    // first ff d9 after the scan header is the image's EOI. A file without one is truncated.
+    bool eoi = false;
+    for (std::size_t i = at; i + 1 < b.size(); ++i) {
+        const void* found = std::memchr(b.data() + i, 0xff, b.size() - i - 1);
+        if (found == nullptr) { break; }
+        i = static_cast<std::size_t>(static_cast<const std::uint8_t*>(found) - b.data());
+        if (b[i + 1] == 0xd9) {
+            eoi = true;
+            break;
+        }
+    }
+    if (!eoi) { return std::nullopt; }
+    const std::optional<int> tag = exif_orientation_tag(b);
+    if (exif && !tag) { return std::nullopt; }
+    frame->orientation = tag.value_or(1);
+    return frame;
+}
+
+// WebP: a still VP8 or VP8L image, either simple or inside VP8X. Animation and EXIF go to FFmpeg,
+// and so does a VP8X canvas that disagrees with its bitstream (FFmpeg outputs the bitstream size).
+std::optional<HeaderExtent> webp_extent(std::span<const std::uint8_t> b) {
+    if (b.size() < 20 || !has_prefix(b, 0, "RIFF", 4) || !has_prefix(b, 8, "WEBP", 4)) {
+        return std::nullopt;
+    }
+    const std::uint64_t riff_end = static_cast<std::uint64_t>(read_le32(b, 4)) + 8;
+    if (riff_end > b.size() || riff_end < 20) { return std::nullopt; }
+    b = b.first(static_cast<std::size_t>(riff_end));
+    std::optional<HeaderExtent> canvas;
+    std::optional<HeaderExtent> image;
+    std::size_t at = 12;
+    bool first     = true;
+    // FFmpeg reads every chunk of the file, so walk them all: an EXIF chunk after the image data
+    // counts even when the VP8X flag does not announce it.
+    while (b.size() - at >= 8) {
+        const std::span<const std::uint8_t> type = b.subspan(at, 4);
+        auto is = [&](const char* name) { return std::memcmp(type.data(), name, 4) == 0; };
+        const std::size_t size = read_le32(b, at + 4);
+        if (size > b.size() - at - 8) { return std::nullopt; }
+        const std::span<const std::uint8_t> chunk = b.subspan(at + 8, size);
+        if (is("VP8X")) {
+            if (!first || chunk.size() < 10) { return std::nullopt; }
+            if ((chunk[0] & 0x0aU) != 0) { return std::nullopt; } // EXIF or animation
+            const std::uint64_t width  = (read_le32(chunk, 3) >> 8U) + 1;
+            const std::uint64_t height = (read_le32(chunk, 6) >> 8U) + 1;
+            canvas                     = HeaderExtent{width, height, 1};
+        } else if (is("VP8 ")) {
+            if (image || chunk.size() < 10 || (!first && !canvas)) { return std::nullopt; }
+            const std::uint32_t tag = chunk[0] | chunk[1] << 8U | chunk[2] << 16U;
+            if ((tag & 1U) != 0 || chunk[3] != 0x9d || chunk[4] != 0x01 || chunk[5] != 0x2a) {
+                return std::nullopt; // not a keyframe
+            }
+            image = HeaderExtent{read_le16(chunk, 6) & 0x3fffU, read_le16(chunk, 8) & 0x3fffU, 1};
+        } else if (is("VP8L")) {
+            if (image || chunk.size() < 5 || (!first && !canvas)) { return std::nullopt; }
+            if (chunk[0] != 0x2f || (chunk[4] >> 5U) != 0) {
+                return std::nullopt; // bad signature or version
+            }
+            const std::uint32_t bits = read_le32(chunk, 1);
+            image = HeaderExtent{(bits & 0x3fffU) + 1, ((bits >> 14U) & 0x3fffU) + 1, 1};
+        } else if (!canvas || !(is("ALPH") || is("ICCP") || is("XMP "))) {
+            return std::nullopt;
+        }
+        first = false;
+        at    = std::min(at + 8 + size + (size & 1U), b.size());
+    }
+    if (!image || image->width == 0 || image->height == 0) { return std::nullopt; }
+    if (canvas && (canvas->width != image->width || canvas->height != image->height)) {
+        return std::nullopt;
+    }
+    return image;
+}
+
+// GIF: FFmpeg composites every frame onto the logical screen, so the screen is the frame size.
+// The block walk checks that a first image lies inside the screen and that the file is complete.
+std::optional<HeaderExtent> gif_extent(std::span<const std::uint8_t> b) {
+    if (b.size() < 13 || !(has_prefix(b, 0, "GIF87a", 6) || has_prefix(b, 0, "GIF89a", 6))) {
+        return std::nullopt;
+    }
+    const std::uint32_t width  = read_le16(b, 6);
+    const std::uint32_t height = read_le16(b, 8);
+    if (width == 0 || height == 0) { return std::nullopt; }
+    std::size_t at = 13;
+    if ((b[10] & 0x80U) != 0) { at += 3 * (std::size_t{2} << (b[10] & 0x07U)); }
+    auto skip_sub_blocks = [&]() {
+        while (at < b.size()) {
+            const std::size_t length = b[at];
+            if (length == 0) {
+                ++at;
+                return true;
+            }
+            if (length >= b.size() - at) { return false; }
+            at += 1 + length;
+        }
+        return false;
+    };
+    bool image = false;
+    while (true) {
+        if (at >= b.size()) { return std::nullopt; }
+        const std::uint8_t block = b[at];
+        if (block == 0x3b) { break; }
+        if (block == 0x21) {
+            if (b.size() - at < 2) { return std::nullopt; }
+            at += 2;
+            if (!skip_sub_blocks()) { return std::nullopt; }
+        } else if (block == 0x2c) {
+            if (b.size() - at < 11) { return std::nullopt; }
+            const std::uint32_t left = read_le16(b, at + 1);
+            const std::uint32_t top  = read_le16(b, at + 3);
+            const std::uint32_t w    = read_le16(b, at + 5);
+            const std::uint32_t h    = read_le16(b, at + 7);
+            if (!image && (w == 0 || h == 0 || left + w > width || top + h > height)) {
+                return std::nullopt;
+            }
+            const std::uint8_t flags = b[at + 9];
+            at += 10;
+            if ((flags & 0x80U) != 0) { at += 3 * (std::size_t{2} << (flags & 0x07U)); }
+            if (at >= b.size()) { return std::nullopt; }
+            const std::uint8_t lzw_min = b[at++];
+            if (lzw_min < 2 || lzw_min > 8) { return std::nullopt; }
+            if (!skip_sub_blocks()) { return std::nullopt; }
+            image = true;
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (!image) { return std::nullopt; }
+    return HeaderExtent{width, height, 1};
+}
+
+// Binary PGM (P5) and PPM (P6), tokenised the way FFmpeg's pnm header parser does it, with the
+// sample data present in full (FFmpeg refuses a short one).
+std::optional<HeaderExtent> pnm_extent(std::span<const std::uint8_t> b) {
+    if (b.size() < 3 || b[0] != 'P' || (b[1] != '5' && b[1] != '6')) { return std::nullopt; }
+    auto space = [](std::uint8_t c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; };
+    if (!space(b[2])) { return std::nullopt; }
+    std::size_t at = 3;
+    auto number    = [&]() -> std::optional<std::uint64_t> {
+        std::uint8_t c = 0;
+        while (true) {
+            if (at >= b.size()) { return std::nullopt; }
+            c = b[at++];
+            if (c == '#') {
+                while (c != '\n') {
+                    if (at >= b.size()) { return std::nullopt; }
+                    c = b[at++];
+                }
+            } else if (!space(c)) {
+                break;
+            }
+        }
+        std::uint64_t value = 0;
+        int digits          = 0;
+        while (!space(c)) {
+            if (c < '0' || c > '9' || ++digits > 9) { return std::nullopt; }
+            value = value * 10 + (c - '0');
+            if (at >= b.size()) { return std::nullopt; }
+            c = b[at++];
+        }
+        return value;
+    };
+    const auto width  = number();
+    const auto height = number();
+    const auto maxval = number();
+    if (!width || !height || !maxval || *width == 0 || *height == 0 || *maxval == 0 ||
+        *maxval > 65535) {
+        return std::nullopt;
+    }
+    const std::uint64_t sample = *maxval > 255 ? 2 : 1;
+    const std::uint64_t needed = *width * *height * (b[1] == '6' ? 3 : 1) * sample;
+    if (needed > b.size() - at) { return std::nullopt; }
+    return HeaderExtent{*width, *height, 1};
+}
+
+std::optional<HeaderExtent> header_extent(std::span<const std::uint8_t> bytes) {
+    std::optional<HeaderExtent> found;
+    if (!found) { found = png_extent(bytes); }
+    if (!found) { found = jpeg_extent(bytes); }
+    if (!found) { found = webp_extent(bytes); }
+    if (!found) { found = gif_extent(bytes); }
+    if (!found) { found = pnm_extent(bytes); }
+    if (!found || found->width == 0 || found->height == 0) { return std::nullopt; }
+    // av_image_check_size() refuses (w + 128) * (h + 128) >= INT_MAX / 8 as invalid input; leave
+    // those to FFmpeg rather than reporting them as over the pixel budget.
+    if ((found->width + 128) * (found->height + 128) >=
+        static_cast<std::uint64_t>(std::numeric_limits<int>::max() / 8)) {
+        return std::nullopt;
+    }
+    return found;
+}
+
+ImageInfo header_info(const HeaderExtent& extent, std::uint64_t max_decoded_pixels) {
+    if (extent.width * extent.height > max_decoded_pixels) {
+        throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
+    }
+    const int width  = static_cast<int>(extent.width);
+    const int height = static_cast<int>(extent.height);
+    const bool swap  = extent.orientation >= 5;
+    return ImageInfo{.width = swap ? height : width, .height = swap ? width : height};
+}
+
+ImageInfo inspect_image_with_ffmpeg(std::span<const std::uint8_t> bytes, const Policy& policy) {
     Decoder decoder(bytes, policy.max_decoded_pixels);
     int orientation = exif_orientation(bytes);
     if (orientation == 1) {
@@ -580,6 +904,31 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
         throw_invalid_media("image contains no decoded frame");
     }
     return result;
+}
+
+} // namespace
+
+ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
+    validate_input(bytes, policy);
+    if (policy.checkpoint) { policy.checkpoint(); }
+    if (const std::optional<HeaderExtent> extent = header_extent(bytes)) {
+        return header_info(*extent, policy.max_decoded_pixels);
+    }
+    return inspect_image_with_ffmpeg(bytes, policy);
+}
+
+std::optional<ImageInfo> inspect_image_header(std::span<const std::uint8_t> bytes,
+                                              const Policy& policy) {
+    validate_input(bytes, policy);
+    const std::optional<HeaderExtent> extent = header_extent(bytes);
+    if (!extent) { return std::nullopt; }
+    return header_info(*extent, policy.max_decoded_pixels);
+}
+
+ImageInfo inspect_image_decoded(std::span<const std::uint8_t> bytes, const Policy& policy) {
+    validate_input(bytes, policy);
+    if (policy.checkpoint) { policy.checkpoint(); }
+    return inspect_image_with_ffmpeg(bytes, policy);
 }
 
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
