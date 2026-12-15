@@ -2,7 +2,7 @@
 
 // Small fixed images for the header-extent parity tests in test_media_decode.cpp (issue #759).
 // Each is a 13x7 picture (blue field, yellow box) written by Pillow 10.2, or by ImageMagick 6.9
-// for png_interlaced, png_gray16 and ppm16. Variants the tests need (EXIF orientations, an offset
+// for png_interlaced, png_gray16 and ppm16 (webp_icc carries Pillow's sRGB ICC profile). Variants the tests need (EXIF orientations, an offset
 // GIF image, a mismatched WebP canvas, truncations) are derived from these in the test itself.
 
 #include <string_view>
@@ -189,6 +189,19 @@ UklGRjAAAABXRUJQVlA4TCMAAAAvDIABAA9wWOST6A/y/McSFLSNAh3gg/lXySsiov9RRP6iAAA=
 constexpr std::string_view webp_lossy = R"b64(
 UklGRogAAABXRUJQVlA4IHwAAAAwAwCdASoNAAcAAUAmJbACdLoB+AC1AMoZ8lUmQC70YrwAAPl+nLQUf7qUMJGMtd31Wavbp0Wk
 mwE9BkqtoQ9DOo2W/3fJVP0JH4n/i52D/pHUP+lns2uPWss+lXH+P+V/yDP1UvvcY7/3fAfsFZeOfnl2Lyy/hh/RIAAA
+)b64";
+
+constexpr std::string_view webp_icc = R"b64(
+UklGRqACAABXRUJQVlA4WAoAAAAgAAAADAAABgAASUNDUEwCAAAAAAJMbGNtcwRAAABtbnRyUkdCIFhZWiAH6gAMAA8ADAAxADRh
+Y3NwQVBQTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9tYAAQAAAADTLWxjbXMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAtkZXNjAAABCAAAADZjcHJ0AAABQAAAAEx3dHB0AAABjAAAABRjaGFkAAABoAAAACxyWFlaAAAB
+zAAAABRiWFlaAAAB4AAAABRnWFlaAAAB9AAAABRyVFJDAAACCAAAACBnVFJDAAACCAAAACBiVFJDAAACCAAAACBjaHJtAAACKAAA
+ACRtbHVjAAAAAAAAAAEAAAAMZW5VUwAAABoAAAAcAHMAUgBHAEIAIABiAHUAaQBsAHQALQBpAG4AAG1sdWMAAAAAAAAAAQAAAAxl
+blVTAAAAMAAAABwATgBvACAAYwBvAHAAeQByAGkAZwBoAHQALAAgAHUAcwBlACAAZgByAGUAZQBsAHlYWVogAAAAAAAA9tYAAQAA
+AADTLXNmMzIAAAAAAAEMQgAABd7///MlAAAHkwAA/ZD///uh///9ogAAA9wAAMBuWFlaIAAAAAAAAG+gAAA49QAAA5BYWVogAAAA
+AAAAJJ8AAA+EAAC2w1hZWiAAAAAAAABilwAAt4cAABjZcGFyYQAAAAAAAwAAAAJmZgAA8qcAAA1ZAAAT0AAACltjaHJtAAAAAAAD
+AAAAAKPXAABUewAATM0AAJmaAAAmZgAAD1xWUDggLgAAABACAJ0BKg0ABwABQCYloAJ0ugH4AfgAA8gA/u1N3/1BYKzL97D/6MFw
+HA94QAA=
 )b64";
 
 } // namespace media_fixtures

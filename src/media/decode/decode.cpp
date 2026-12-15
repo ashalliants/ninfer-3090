@@ -726,7 +726,9 @@ std::optional<HeaderExtent> webp_extent(std::span<const std::uint8_t> b) {
         const std::span<const std::uint8_t> chunk = b.subspan(at + 8, size);
         if (is("VP8X")) {
             if (!first || chunk.size() < 10) { return std::nullopt; }
-            if ((chunk[0] & 0x0aU) != 0) { return std::nullopt; } // EXIF or animation
+            // Flags (libwebp and FFmpeg): ICC 0x20, alpha 0x10, EXIF 0x08, XMP 0x04, animation
+            // 0x02. Only EXIF and animation change what FFmpeg outputs.
+            if ((chunk[0] & 0x0aU) != 0) { return std::nullopt; }
             const std::uint64_t width  = (read_le32(chunk, 3) >> 8U) + 1;
             const std::uint64_t height = (read_le32(chunk, 6) >> 8U) + 1;
             canvas                     = HeaderExtent{width, height, 1};
@@ -866,10 +868,12 @@ std::optional<HeaderExtent> header_extent(std::span<const std::uint8_t> bytes) {
     if (!found) { found = gif_extent(bytes); }
     if (!found) { found = pnm_extent(bytes); }
     if (!found || found->width == 0 || found->height == 0) { return std::nullopt; }
-    // av_image_check_size() refuses (w + 128) * (h + 128) >= INT_MAX / 8 as invalid input; leave
-    // those to FFmpeg rather than reporting them as over the pixel budget.
-    if ((found->width + 128) * (found->height + 128) >=
-        static_cast<std::uint64_t>(std::numeric_limits<int>::max() / 8)) {
+    // av_image_check_size() refuses a side over INT_MAX and (w + 128) * (h + 128) >= INT_MAX / 8 as
+    // invalid input; leave those to FFmpeg rather than reporting them as over the pixel budget.
+    // Checking the sides first keeps the product within 64 bits (a PNG side can be 2^32 - 1).
+    constexpr auto int_max = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    if (found->width > int_max || found->height > int_max ||
+        (found->width + 128) * (found->height + 128) >= int_max / 8) {
         return std::nullopt;
     }
     return found;

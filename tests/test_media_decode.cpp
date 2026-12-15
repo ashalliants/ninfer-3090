@@ -230,6 +230,7 @@ constexpr std::array header_fixtures = {
     NamedFixture{"webp_lossy", media_fixtures::webp_lossy},
     NamedFixture{"webp_lossless", media_fixtures::webp_lossless},
     NamedFixture{"webp_alpha_vp8x", media_fixtures::webp_alpha},
+    NamedFixture{"webp_icc_vp8x", media_fixtures::webp_icc},
     NamedFixture{"gif", media_fixtures::gif},
     NamedFixture{"gif_animated", media_fixtures::gif_animated},
     NamedFixture{"pgm", media_fixtures::pgm},
@@ -395,6 +396,24 @@ void test_header_edge_variants() {
     png[17] = 0x01; // width 65536 + 13
     png[21] = 0x01; // height 65536 + 7
     (void)expect_parity("png oversized header", png, Route::Ffmpeg);
+    // Sides of 2^32 - 128: (w + 128) * (h + 128) is 2^64, which wraps a 64-bit product to 0.
+    png = fixture(media_fixtures::png_rgb);
+    for (const std::size_t at : {std::size_t{16}, std::size_t{20}}) {
+        png[at]     = 0xff;
+        png[at + 1] = 0xff;
+        png[at + 2] = 0xff;
+        png[at + 3] = 0x80;
+    }
+    (void)expect_parity("png wrapping header", png, Route::Ffmpeg);
+    // Sides just over INT_MAX.
+    png = fixture(media_fixtures::png_rgb);
+    for (const std::size_t at : {std::size_t{16}, std::size_t{20}}) {
+        png[at]     = 0x80;
+        png[at + 1] = 0x00;
+        png[at + 2] = 0x00;
+        png[at + 3] = 0x00;
+    }
+    (void)expect_parity("png side over INT_MAX", png, Route::Ffmpeg);
 
     // A PGM header with comments, tokenised as FFmpeg does.
     const Bytes pgm                         = fixture(media_fixtures::pgm);
