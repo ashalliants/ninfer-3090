@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -490,10 +491,16 @@ private:
     // written; the record already there is left as it was.
     [[nodiscard]] bool write_retirements_locked(const std::string& id,
                                                 const std::vector<Retirement>& retirements) const;
-    // Until the retirements are settled a refresh must not register those versions again: blocks
-    // their ids (not ones the index holds, written here again since) in remote_failed_ with the
-    // marker release_retirements_locked() lifts and prune_remote_state() leaves. With mutex_ held.
+    // Owed retirements: until they are settled no refresh or lookup registers those exact
+    // versions (retiring_). A retired version the index holds again (registered from the bucket
+    // or a peer before the block, or left by a crash inside put()) is removed; a newer write of
+    // the same id is not touched. With mutex_ held (and not remote_mutex_).
     void block_retirements_locked(const std::vector<Retirement>& retirements);
+    // The image `id` goes and its record with it: what it owed is no longer blocked, unless a
+    // queued upload still owes it (that upload settles it). With mutex_ held.
+    void release_record_locked(const std::string& id);
+    // Unblocks the retirements no queued upload owes. With remote_mutex_ held.
+    void release_retirements_locked(const std::vector<Retirement>& retirements);
     // Appends the retirements of `from` that `to` does not already hold.
     static void merge_retirements(std::vector<Retirement>& to, const std::vector<Retirement>& from);
     [[nodiscard]] std::filesystem::path chunk_path(const std::array<std::uint64_t, 2>& hash) const;
@@ -588,9 +595,6 @@ private:
     void enqueue_upload(const std::string& id, std::uint64_t generation, std::int64_t created_ms,
                         std::vector<std::uint8_t> manifest, std::vector<ChunkRef> chunks,
                         std::vector<Retirement> superseded, std::vector<Retirement> inherited = {});
-    // A replacement that will not be published (its upload failed or was dropped): the images it
-    // was to retire may be registered from the bucket again. Called with remote_mutex_ held.
-    void release_retirements_locked(const std::vector<Retirement>& retirements);
     // The tombstone that says the manifest version (`id`, `created_ms`) was retired. An engine
     // that still holds a retired version must not put it back in the bucket, and none registers
     // it from there. A version is named by the id and the created_ms inside the manifest, so an
@@ -606,8 +610,7 @@ private:
     void upload_image(RemoteTask& task);
     void touch_remote_image(const std::string& id);
     // Drops confirmations, touches and quarantines older than remote_touch_interval: none is
-    // trusted any longer, so keeping them would only grow with every chunk ever uploaded. The
-    // blocks of retirements still owed (block_retirements_locked) are kept.
+    // trusted any longer, so keeping them would only grow with every chunk ever uploaded.
     void prune_remote_state();
     // Expired: stopped at the deadline, a miss like Transient.
     enum class FetchStatus : std::uint8_t { Complete, Transient, Corrupt, Expired };
@@ -663,7 +666,13 @@ private:
     };
     std::unordered_map<std::string, RemoteFailure> remote_failed_;
     // Superseded manifests whose deletion from the bucket failed: retried after the next upload.
-    std::vector<std::string> retire_backlog_;
+    std::vector<Retirement> retire_backlog_;
+    // Retirements owed and not yet settled, as (id, created_ms): the version is not registered
+    // from the bucket. Set when a write supersedes an image (or a restart finds its record) and
+    // kept while the record owes it, through failed or dropped uploads; cleared when an upload
+    // has fenced it, or when the image that owed it goes (release_record_locked). Not pruned:
+    // it holds only what records owe. Guarded by remote_mutex_.
+    std::set<std::pair<std::string, std::int64_t>> retiring_;
     // Serializes refreshes. Timed, so a caller with a deadline gives up at it rather than behind a
     // slow refresh.
     std::timed_mutex refresh_mutex_;
