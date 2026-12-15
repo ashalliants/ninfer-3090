@@ -515,6 +515,8 @@ class MemoryObjectStore final : public ninfer::ObjectStore {
 public:
     void put(const std::string& key, std::span<const std::uint8_t> bytes) override {
         gate();
+        // Lets a test fail one put (it throws), as a bucket failing mid-upload would.
+        if (on_put) { on_put(key); }
         std::scoped_lock lock(mutex);
         if (down) { throw std::runtime_error("the bucket is unreachable"); }
         objects[key] = {std::vector<std::uint8_t>(bytes.begin(), bytes.end()), ++clock};
@@ -613,6 +615,7 @@ public:
     std::function<void()> on_chunk_get;
     std::function<void()> on_manifest_get;
     std::function<void()> on_exists;
+    std::function<void(const std::string&)> on_put;
     // Transfers waiting at the gate now (set_hold).
     std::atomic<int> held{0};
 
@@ -1686,6 +1689,121 @@ void test_queued_upload_of_a_retired_version_is_dropped() {
     check(remote_manifests(*remote) == 0 && store.stats().remote_fenced == 1,
           "a queued upload published a retired version");
     check(store.find("a").has_value(), "the local copy of a fenced version was lost");
+}
+
+// The process dies after a write superseded an older version here but before its upload ran.
+// What the upload was to retire is recorded beside the manifest, so after the restart the older
+// version is not registered from the bucket again, and the upload of the recovered replacement
+// still fences and deletes it.
+void test_restart_before_the_upload_still_retires_superseded_versions() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    std::int64_t turn1_created = 0;
+    {
+        ContextStore store(remote_options(directory.path(), remote));
+        put_turn(store, 1);
+        check(drained(store), "turn 1 did not upload");
+        turn1_created = store.find("a")->created_ms;
+    }
+    remote->clock += 10;
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        check(drained(store), "the start-up refresh did not finish");
+        put_turn(store, 2);
+        check(!store.find("a").has_value(), "turn 2 did not supersede turn 1");
+        // Closed with the upload still waiting: it never runs, as when the process dies.
+    }
+    check(remote_objects_matching(*remote, "manifests/a.manifest") == 1 &&
+              remote_objects_matching(*remote, "tombstones/") == 0,
+          "the bucket changed before the replacement's upload ran");
+    check(fs::exists(directory.path() / "manifests" / "b.retire"),
+          "the retirements the upload owes were not recorded");
+
+    ContextStore store(remote_options(directory.path(), remote));
+    check(drained(store), "the start-up refresh did not finish");
+    check(!store.find("a").has_value(), "a superseded version was registered from the bucket after a restart");
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)),
+          "the recovered replacement was not uploaded");
+    check(remote_objects_matching(*remote, "manifests/b.manifest") == 1,
+          "the recovered replacement is not in the bucket");
+    check(remote_objects_matching(*remote, "manifests/a.manifest") == 0,
+          "the superseded manifest was not deleted after the restart");
+    check(remote_objects_matching(*remote, "tombstones/a." + std::to_string(turn1_created)) == 1,
+          "the superseded version was not fenced after the restart");
+    check(!fs::exists(directory.path() / "manifests" / "b.retire"),
+          "the record outlived the upload that settled it");
+    check(!store.find("a").has_value(), "the superseded version came back");
+}
+
+// A record that cannot be read owes nothing: the image still uploads, and the damage is counted.
+void test_a_damaged_retirement_record_is_dropped() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        check(drained(store), "the start-up refresh did not finish");
+        put_turn(store, 1);
+        put_turn(store, 2);
+    }
+    const fs::path record = directory.path() / "manifests" / "b.retire";
+    check(fs::exists(record), "the retirements were not recorded");
+    {
+        std::ofstream damaged(record, std::ios::binary | std::ios::trunc);
+        damaged << "not an id\n";
+    }
+    ContextStore store(remote_options(directory.path(), remote));
+    check(drained(store), "the start-up refresh did not finish");
+    check(store.stats().corrupt_retirements == 1, "the damaged record was not counted");
+    check(!fs::exists(record), "the damaged record was kept");
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)) &&
+              remote_objects_matching(*remote, "manifests/b.manifest") == 1,
+          "an image with a damaged record was not uploaded");
+}
+
+// The manifest PUT of a replacement fails after its fences went up. The fences stay (removing
+// them could delete one another engine wrote for the same version), and the replacement, still
+// unpublished, retires the version when it is uploaded again.
+void test_a_failed_manifest_upload_leaves_its_fences() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore store(remote_options(directory.path(), remote));
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    const std::int64_t turn1_created = store.find("a")->created_ms;
+    const std::string fence = "ninfer/tombstones/a." + std::to_string(turn1_created);
+    {
+        // Another engine that held turn 1 retired it too, and wrote the same fence.
+        std::scoped_lock lock(remote->mutex);
+        remote->objects[fence] = {{}, ++remote->clock};
+    }
+    remote->on_put = [](const std::string& key) {
+        if (key.find("manifests/b.manifest") != std::string::npos) {
+            throw std::runtime_error("the bucket refused the manifest");
+        }
+    };
+    remote->clock += 10;
+    put_turn(store, 2);
+    check(drained(store), "the failed upload did not settle");
+    remote->on_put = nullptr;
+    check(store.stats().remote_upload_failures == 1 &&
+              remote_objects_matching(*remote, "manifests/b.manifest") == 0,
+          "the manifest upload did not fail");
+    check(remote_objects_matching(*remote, fence) == 1,
+          "a failed manifest upload removed a fence another engine also wrote");
+
+    // Uploaded again later, it still retires turn 1.
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)),
+          "the replacement was not uploaded again");
+    check(remote_objects_matching(*remote, "manifests/b.manifest") == 1 &&
+              remote_objects_matching(*remote, "manifests/a.manifest") == 0 &&
+              remote_objects_matching(*remote, fence) == 1,
+          "the retried upload did not retire the superseded version");
+    check(!fs::exists(directory.path() / "manifests" / "b.retire"),
+          "the record outlived the upload that settled it");
 }
 
 // A request to the bucket that is still going at the deadline is abandoned there, for the
@@ -4125,6 +4243,9 @@ int main() {
     test_repair_does_not_republish_a_retired_manifest();
     test_touch_does_not_refresh_a_present_retired_manifest();
     test_queued_upload_of_a_retired_version_is_dropped();
+    test_restart_before_the_upload_still_retires_superseded_versions();
+    test_a_damaged_retirement_record_is_dropped();
+    test_a_failed_manifest_upload_leaves_its_fences();
     test_remote_requests_are_abandoned_at_the_deadline();
     test_the_refresh_queued_at_start_can_be_turned_off();
     test_remote_only_manifests_are_bounded_by_max_bytes();
