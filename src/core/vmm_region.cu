@@ -19,27 +19,23 @@ namespace {
 
 constexpr std::size_t kDefaultPieceBytes = 256ULL * 1024ULL * 1024ULL;
 
-// Maps `handle` at `va` and grants every device in `devices` read/write access. Throws when the
-// memory cannot be made resident; nothing stays mapped then.
-void map_piece(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
-               const std::vector<int>& devices) {
-    vmm::check(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
+// Grants every device in `devices` read/write access to the mapped range at `va`. Throws when the
+// memory cannot be made resident; the range stays mapped, and the caller's cleanup unmaps it.
+void grant_access(CUdeviceptr va, std::size_t bytes, const std::vector<int>& devices) {
     std::vector<CUmemAccessDesc> access(devices.size());
     for (std::size_t index = 0; index < devices.size(); ++index) {
         access[index].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         access[index].location.id   = devices[index];
         access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
-    const CUresult result = cuMemSetAccess(va, bytes, access.data(), access.size());
-    if (result != CUDA_SUCCESS) {
-        (void)cuMemUnmap(va, bytes);
-        if (vmm::grow_refused(result)) {
-            throw std::runtime_error(
-                "the device could not make the mapped memory resident (out of memory or the "
-                "WDDM budget)");
-        }
-        vmm::check(result, "cuMemSetAccess");
+    const CUresult result =
+        vmm::driver_ops().mem_set_access(va, bytes, access.data(), access.size());
+    if (vmm::grow_refused(result)) {
+        throw std::runtime_error(
+            "the device could not make the mapped memory resident (out of memory or the WDDM "
+            "budget)");
     }
+    vmm::check(result, "cuMemSetAccess");
 }
 
 // Makes `device` the calling thread's current device for its lifetime. Releasing a region's pieces
@@ -143,7 +139,7 @@ CUresult VmmRegion::release_pieces() noexcept {
         const std::size_t at   = offset;
         offset += size;
         if (piece.mapped) {
-            const CUresult unmapped = cuMemUnmap(base_ + at, size);
+            const CUresult unmapped = vmm::driver_ops().mem_unmap(base_ + at, size);
             if (unmapped != CUDA_SUCCESS) {
                 if (first == CUDA_SUCCESS) { first = unmapped; }
                 continue; // still mapped: its handle must stay alive
@@ -151,7 +147,7 @@ CUresult VmmRegion::release_pieces() noexcept {
             piece.mapped = false;
         }
         if (piece.handle != 0) {
-            const CUresult released = cuMemRelease(piece.handle);
+            const CUresult released = vmm::driver_ops().mem_release(piece.handle);
             if (released != CUDA_SUCCESS) {
                 if (first == CUDA_SUCCESS) { first = released; }
                 continue;
@@ -182,7 +178,8 @@ void VmmRegion::restore_backing() {
             if (!piece.mapped) {
                 if (piece.handle == 0) {
                     const CUmemAllocationProp prop = vmm::device_prop(options_.device);
-                    const CUresult created         = cuMemCreate(&piece.handle, size, &prop, 0);
+                    const CUresult created =
+                        vmm::driver_ops().mem_create(&piece.handle, size, &prop, 0);
                     if (created != CUDA_SUCCESS) {
                         piece.handle = 0;
                         if (vmm::grow_refused(created)) {
@@ -192,9 +189,15 @@ void VmmRegion::restore_backing() {
                         vmm::check(created, "cuMemCreate");
                     }
                 }
-                map_piece(base_ + offset, size, piece.handle, access_);
+                vmm::check(vmm::driver_ops().mem_map(base_ + offset, size, 0, piece.handle, 0),
+                           "cuMemMap");
+                // Tracked the moment it exists: if anything below fails, release_pieces() must
+                // unmap it before it may release the handle, and must keep the handle if the unmap
+                // fails, or the address would stay mapped with nothing tracking it.
                 piece.mapped = true;
             }
+            // Also re-grants a piece an earlier failed release or grant left mapped.
+            grant_access(base_ + offset, size, access_);
             offset += size;
         }
     } catch (...) {

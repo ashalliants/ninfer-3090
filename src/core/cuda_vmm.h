@@ -79,4 +79,57 @@ inline void set_access(CUdeviceptr va, std::size_t bytes, int device) {
     check(try_set_access(va, bytes, device), "cuMemSetAccess");
 }
 
+// The driver calls VmmRegion makes to create, map, grant, unmap and release its physical pieces.
+// Production always uses the real driver; this table exists so a fault-injection test can make one
+// of them fail on demand (ScopedDriverOps) and check that the region's failure paths leave nothing
+// mapped or allocated behind. Not thread-safe to swap: a test swaps it while no region is in use.
+struct DriverOps {
+    CUresult (*mem_create)(CUmemGenericAllocationHandle* handle, std::size_t bytes,
+                           const CUmemAllocationProp* prop, unsigned long long flags);
+    CUresult (*mem_map)(CUdeviceptr va, std::size_t bytes, std::size_t offset,
+                        CUmemGenericAllocationHandle handle, unsigned long long flags);
+    CUresult (*mem_set_access)(CUdeviceptr va, std::size_t bytes, const CUmemAccessDesc* desc,
+                               std::size_t count);
+    CUresult (*mem_unmap)(CUdeviceptr va, std::size_t bytes);
+    CUresult (*mem_release)(CUmemGenericAllocationHandle handle);
+};
+
+inline DriverOps real_driver_ops() noexcept {
+    return DriverOps{
+        .mem_create =
+            [](CUmemGenericAllocationHandle* handle, std::size_t bytes,
+               const CUmemAllocationProp* prop,
+               unsigned long long flags) { return cuMemCreate(handle, bytes, prop, flags); },
+        .mem_map =
+            [](CUdeviceptr va, std::size_t bytes, std::size_t offset,
+               CUmemGenericAllocationHandle handle,
+               unsigned long long flags) { return cuMemMap(va, bytes, offset, handle, flags); },
+        .mem_set_access = [](CUdeviceptr va, std::size_t bytes, const CUmemAccessDesc* desc,
+                             std::size_t count) { return cuMemSetAccess(va, bytes, desc, count); },
+        .mem_unmap      = [](CUdeviceptr va, std::size_t bytes) { return cuMemUnmap(va, bytes); },
+        .mem_release    = [](CUmemGenericAllocationHandle handle) { return cuMemRelease(handle); },
+    };
+}
+
+inline DriverOps& driver_ops() noexcept {
+    static DriverOps ops = real_driver_ops();
+    return ops;
+}
+
+// Installs `ops` for its lifetime and puts the previous table back.
+class ScopedDriverOps {
+public:
+    explicit ScopedDriverOps(const DriverOps& ops) noexcept : previous_(driver_ops()) {
+        driver_ops() = ops;
+    }
+
+    ~ScopedDriverOps() { driver_ops() = previous_; }
+
+    ScopedDriverOps(const ScopedDriverOps&)            = delete;
+    ScopedDriverOps& operator=(const ScopedDriverOps&) = delete;
+
+private:
+    DriverOps previous_;
+};
+
 } // namespace ninfer::vmm
