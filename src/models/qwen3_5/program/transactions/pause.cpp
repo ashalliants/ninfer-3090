@@ -132,6 +132,53 @@ bool ProgramImpl::prepare_backup(ContextTransaction& tx, CheckpointState& record
                    runtime::ContextResourceClass::BackendKV);
 }
 
+bool ProgramImpl::pause_normalization_fits(std::uint32_t lane) const {
+    const auto& state = sequences[lane];
+    if (!is_masked_draft_backend(speculative_backend) || !state.kv ||
+        state.dflash_context_frontier >= state.execution_frontier) {
+        return true;
+    }
+    // start_pause drops the recovery coverage and, when the lane holds a permit, settles it before
+    // reserving the Normalize unit. settle_unit gives back the lane's reserved growth and truncates
+    // each address to its valid frontier, so the pages the unit needs may be exactly the ones the
+    // permit held: count the address and the pool as they will be after that, not as they are now.
+    // Nothing between here and the reservation takes pages from the pools (the capture
+    // reservation and pending capture it drops only give pages back).
+    const bool settles = requests[lane].permit.has_value();
+    const auto fits = [&](const KVAddressSpaceStore& addresses, const LogicalKVPageStore& pages,
+                          KVAddressSpaceHandle address, std::uint32_t valid,
+                          std::uint32_t target) {
+        const std::uint64_t mapped = addresses.mapped_pages(address);
+        std::uint64_t kept         = mapped;
+        std::uint64_t reserved     = addresses.reserved_growth_pages(address);
+        std::uint64_t available    = pages.physical_pool().available_pages();
+        if (settles) {
+            kept = std::min<std::uint64_t>(mapped, kv_pages_for_frontier(valid));
+            // The truncated pages' Device pages return to the pool when this address held their
+            // only reference.
+            for (auto i = static_cast<std::uint32_t>(kept); i < mapped; ++i) {
+                const auto page = addresses.logical_page(address, i);
+                if (pages.address_references(page) == 1 && pages.device_resident(page)) {
+                    ++available;
+                }
+            }
+            available += reserved;
+            reserved = 0;
+        }
+        const std::uint64_t required = kv_pages_for_frontier(target);
+        const std::uint64_t growth   = required > kept ? required - kept : 0;
+        return growth <= reserved || growth - reserved <= available;
+    };
+    // The demand is next_unit's for ExecutionUnitKind::Normalize, with no recovery coverage.
+    if (!fits(*text_kv_addresses, *text_kv_pages, state.kv->text, state.text_kv_valid,
+              state.text_kv_valid)) {
+        return false;
+    }
+    return !state.kv->backend ||
+           fits(*backend_kv_addresses, *backend_kv_pages, *state.kv->backend,
+                backend_kv_valid(state), backend_kv_cache() ? state.execution_frontier : 0);
+}
+
 bool ProgramImpl::start_pause(SequenceHandle handle, bool save_snapshot,
                               runtime::ExecutionTiming* observation, bool require_snapshot) {
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, observation);
@@ -164,6 +211,9 @@ bool ProgramImpl::start_pause(SequenceHandle handle, bool save_snapshot,
         // Nor is a snapshot whose Host copy would not fit: the backup below would fail, the
         // snapshot would be dropped and the request would recompute everything it had done.
         if (!pause_snapshot_fits(handle)) { return false; }
+        // Nor one whose masked-draft Normalize unit has no Device pages: the snapshot below would
+        // be dropped for the same reason.
+        if (!pause_normalization_fits(lane)) { return false; }
     }
     timing.begin_wait();
     device.synchronize();
@@ -179,6 +229,11 @@ bool ProgramImpl::start_pause(SequenceHandle handle, bool save_snapshot,
         const std::array<ExecutionUnit, 1> units{{handle, ExecutionUnitKind::Normalize, 0}};
         const auto reservation = reserve_units(units);
         if (!reservation) {
+            // With require_snapshot, pause_normalization_fits promised this reservation: a failure
+            // is a broken invariant. The lane is past the point where it can be handed back
+            // unchanged (its permit and recovery are gone), so the pause goes on without a
+            // snapshot, which is correct output at the cost of a replay, and the Engine counts a
+            // snapshot-less result of a snapshot-required pause and logs it.
             save_snapshot = false;
         } else {
             const std::array<std::uint32_t, 1> lanes{lane};
@@ -243,6 +298,11 @@ bool ProgramImpl::start_pause(SequenceHandle handle, bool save_snapshot,
         std::optional<HostContextArena::SnapshotScope> reserve;
         if (host_context_arena) { reserve.emplace(*host_context_arena); }
         if (!prepare_backup(tx, snapshot, true)) {
+            // With require_snapshot, pause_snapshot_fits said this backup places: a failure here
+            // (the fit model and the placement disagree, a replica drop or state reservation
+            // failed) is a broken invariant. The lane is already detached, so neither a throw
+            // nor a refusal would leave it consistent; the request replays (correct output) and
+            // the Engine counts and logs the lost snapshot (prefill_yield_snapshot_losses).
             tx.state_transfer.reset();
             tx.kv_transfers.clear();
             if (!revoke_snapshot(*tx.paused)) {

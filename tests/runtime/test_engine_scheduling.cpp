@@ -610,6 +610,8 @@ void test_a_short_request_pauses_a_long_prefill_and_it_resumes() {
     }
     require(expected == 8192, "the long prompt was not computed in full\n" + rig.dump());
     require(rig.core().runtime_stats().prefill_yields == 1, "the yield was not counted");
+    require(rig.core().runtime_stats().prefill_yield_snapshot_losses == 0,
+            "a yield that kept its snapshot was counted as a lost one");
 }
 
 // A Host full of cached history has no room for the long prefill's snapshot. Before #332's
@@ -626,6 +628,25 @@ void test_no_yield_when_the_snapshot_does_not_fit() {
     require(rig.count(Event::Kind::PauseStart) == 0,
             "a prefill yielded although its snapshot had no room\n" + rig.dump());
     require(rig.core().runtime_stats().prefill_yields == 0, "a yield was counted");
+}
+
+// #358: a yield's pause is accepted only with a snapshot promised. If the Program still completes it
+// without one (a broken invariant), the long prompt replays, which must stay correct, and the loss
+// is counted so serve warns and exports it rather than letting it pass as an ordinary yield.
+void test_a_yield_that_loses_its_snapshot_is_counted() {
+    Rig rig({.chunk = 1024, .lanes = 1, .yield_ms = 100});
+    rig.program().set_pause_loses_snapshot(true);
+    Result long_result;
+    start_long_prompt(rig, long_result);
+    auto short_result = rig.run(2, 100, 1);
+    rig.release();
+    require(finished(long_result) && finished(short_result), "a request did not finish\n" + rig.dump());
+    const auto done = rig.events_of(1, Event::Kind::PauseDone);
+    require(done.size() == 1 && !done.front().snapshot,
+            "fixture: the yield did not complete without its snapshot\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(stats.prefill_yields == 1, "the yield was not counted");
+    require(stats.prefill_yield_snapshot_losses == 1, "the lost snapshot was not counted");
 }
 
 std::optional<std::size_t> last_index(const std::vector<Event>& events, Event::Kind kind,
@@ -3351,6 +3372,8 @@ int main() {
     run("the fit answer is not asked without the flag",
         test_the_fit_answer_is_not_asked_without_the_flag);
     run("no yield when the snapshot does not fit", test_no_yield_when_the_snapshot_does_not_fit);
+    run("a yield that loses its snapshot is counted",
+        test_a_yield_that_loses_its_snapshot_is_counted);
     run("rotation interleaves two long prefills", test_rotation_interleaves_two_long_prefills);
     run("shortest runs one long prefill at a time", test_shortest_runs_one_long_prefill_at_a_time);
     run("shortest lets a short prompt overtake a long one",

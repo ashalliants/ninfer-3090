@@ -151,6 +151,7 @@ int main() {
     fork.paced_prefill_steps              = 6;
     fork.paced_prefill_deferred_tokens    = 14336;
     fork.prefill_yields                   = 3;
+    fork.prefill_yield_snapshot_losses    = 1;
     fork.prefill_backlog_seconds          = 61.25;
     fork.deferred_prefill_turns           = 31;
     fork.sliced_prefill_steps             = 8;
@@ -206,6 +207,7 @@ int main() {
               has_line(series, "ninfer_paced_prefill_steps_total 6") &&
               has_line(series, "ninfer_paced_prefill_deferred_tokens_total 14336") &&
               has_line(series, "ninfer_prefill_yields_total 3") &&
+              has_line(series, "ninfer_prefill_yield_snapshot_losses_total 1") &&
               has_line(series, "ninfer_prefill_backlog_seconds 61.25") &&
               has_line(series, "ninfer_deferred_prefill_turns_total 31") &&
               has_line(series, "ninfer_sliced_prefill_steps_total 8") &&

@@ -751,6 +751,11 @@ public:
         return snapshot_fits_.load(std::memory_order_acquire);
     }
     void set_snapshot_fits(bool fits) noexcept { snapshot_fits_.store(fits, std::memory_order_release); }
+    // Stands for a broken Program promise (#358): a pause accepted with a snapshot completes
+    // without it, as the real Program's does when its backup fails after the fit checks passed.
+    void set_pause_loses_snapshot(bool lose) noexcept {
+        pause_loses_snapshot_.store(lose, std::memory_order_release);
+    }
     [[nodiscard]] std::size_t release_redundant_host(std::span<const CheckpointHandle>,
                                                      std::optional<SequenceHandle> pending_backup = std::nullopt) {
         redundant_releases_.fetch_add(1, std::memory_order_acq_rel);
@@ -966,7 +971,7 @@ public:
         Transaction tx;
         tx.kind     = ContextOperationKind::Pause;
         tx.lane     = sequence.lane;
-        tx.snapshot = save_snapshot;
+        tx.snapshot = save_snapshot && !pause_loses_snapshot_.load(std::memory_order_acquire);
         transaction_ = tx;
         record({Event::Kind::PauseStart, sequence.lane, lanes_[sequence.lane].plan, 0, 0,
                 lanes_[sequence.lane].cursor, save_snapshot});
@@ -1665,6 +1670,7 @@ private:
     std::optional<Transaction> transaction_;
     std::uint64_t epoch_ = 0;
     std::atomic<bool> snapshot_fits_{true};
+    std::atomic<bool> pause_loses_snapshot_{false};
     std::uint32_t next_snapshot_ = 1;
     std::set<std::uint32_t> snapshots_;
     // A deque, like restored_: a capture or an import adds a point while others are being read.

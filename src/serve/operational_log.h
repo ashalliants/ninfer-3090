@@ -38,6 +38,10 @@ render_tool_call_fallback(const RequestLogContext& context, const GenerationOutc
 [[nodiscard]] OperationalRecord render_response_failure(std::uint64_t request_id,
                                                         const RequestFailure& failure);
 [[nodiscard]] OperationalRecord render_throughput(const ThroughputReport& report);
+// A warning when a throughput interval saw a queue yield complete without the snapshot the Program
+// had promised (RuntimeStats::prefill_yield_snapshot_losses rose); nothing otherwise.
+[[nodiscard]] std::optional<OperationalRecord>
+render_yield_snapshot_losses(const ThroughputReport& report);
 [[nodiscard]] OperationalRecord render_engine_fault(const ninfer::EngineFaultEvent& event);
 // "settings | command line: --port, --spec | profiles/x.json: --vision": the options given, grouped
 // by where they came from (ServeOptions::setting_sources). Nothing when every option is a default.

@@ -235,6 +235,9 @@ struct RequestRecord {
     // The last pause interrupted a replay (resume_phase is then still the phase from before the
     // replay's own pause), so RuntimeStats::lanes reports the pausing lane as prefilling.
     bool paused_while_replaying               = false;
+    // The pause in flight was started with require_snapshot (a queue yield): completing it without
+    // a snapshot is a broken Program promise, counted in prefill_yield_snapshot_losses.
+    bool pause_requires_snapshot              = false;
     std::uint32_t admission_bypasses          = 0;
     // Times a younger waiter resuming a prefix held on the device was admitted ahead of this one
     // (EngineOptions::admission_affinity; Scheduler::kMaxAffinityOvertakes bounds it).

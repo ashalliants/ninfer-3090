@@ -623,6 +623,84 @@ public:
         expect_empty("the normalization fixture leaked resources");
     }
 
+    // 5b. Normalization with no Device page for it (#358). The draft KV pool is held full, so the
+    //     Normalize unit the pause needs cannot be reserved. A snapshot-required pause is refused
+    //     with nothing changed and the lane decodes on as if it had never been asked (it used to
+    //     start and drop its snapshot). The same pool, full, but with the lane holding a Decode
+    //     permit whose growth covers the page: the pause settles that permit before it reserves,
+    //     so the pause is made, keeps its snapshot and resumes into the unpaused next token.
+    void masked_draft_normalization_without_pages() {
+        const auto ids = make_ids(static_cast<std::uint32_t>(kPagedKVPageSize), 3);
+        TokenId expected_next = 0;
+        {
+            auto base           = request(ids);
+            const auto sequence = bind(base, 0);
+            (void)finish_prefill(sequence);
+            (void)decode(sequence);
+            expected_next = decode(sequence, 1).front();
+            abort(sequence);
+            expect_empty("the normalization reference leaked resources");
+        }
+        auto& pool = program_.backend_kv_pages->physical_pool();
+        const auto trailing = [&](qwen::SequenceHandle sequence) {
+            const auto& state = program_.sequences[qwen::detail::ContractAccess::lane(sequence).value];
+            return state.dflash_context_frontier < state.execution_frontier &&
+                   qwen::detail::kv_pages_for_frontier(state.execution_frontier) >
+                       program_.backend_kv_addresses->mapped_pages(*state.kv->backend);
+        };
+        {
+            auto base           = request(ids);
+            const auto sequence = bind(base, 0);
+            (void)finish_prefill(sequence);
+            (void)decode(sequence);
+            require(trailing(sequence),
+                    "fixture: the draft context must trail the frontier across a page boundary");
+            auto hold = pool.reserve(pool.available_pages());
+            require(hold.has_value() && pool.available_pages() == 0,
+                    "fixture: the draft KV pool could not be held full");
+            const auto lane = qwen::detail::ContractAccess::lane(sequence).value;
+            require(!program_.requests[lane].permit, "fixture: the lane still holds a permit");
+            require(program_.pause_snapshot_fits(sequence),
+                    "fixture: the snapshot's Host copy must fit, so only the Device page is short");
+            require(!program_.pause_normalization_fits(lane),
+                    "a Normalize unit with no free draft page was reported as fitting");
+            refused_untouched(sequence, "normalization with a full draft pool");
+            hold.reset();
+            require(decode(sequence, 1).front() == expected_next,
+                    "the lane decoded differently after its refused pause");
+            abort(sequence);
+            expect_empty("the refused-normalization fixture leaked resources");
+        }
+        {
+            auto base           = request(ids);
+            const auto sequence = bind(base, 0);
+            (void)finish_prefill(sequence);
+            (void)decode(sequence);
+            require(trailing(sequence),
+                    "fixture: the draft context must trail the frontier across a page boundary");
+            reserve(sequence, qwen::ExecutionUnitKind::Decode, 8);
+            auto hold = pool.reserve(pool.available_pages());
+            require(hold.has_value() && pool.available_pages() == 0,
+                    "fixture: the draft KV pool could not be held full");
+            const auto lane = qwen::detail::ContractAccess::lane(sequence).value;
+            require(program_.pause_normalization_fits(lane),
+                    "the pages the lane's permit gives back were not counted for normalization");
+            require(program_.start_pause(sequence, true, nullptr, true),
+                    "a pause whose permit covers its normalization was refused");
+            auto paused = settle();
+            require(paused.paused && paused.paused->has_snapshot(),
+                    "the pause dropped its snapshot");
+            hold.reset();
+            const auto resumed = bind(base, 1, std::nullopt, &*paused.paused,
+                                      qwen::ExecutionUnitKind::Decode);
+            require(decode(resumed, 1).front() == expected_next,
+                    "the snapshot resumed into a different next token");
+            abort(resumed);
+            paused.paused.reset();
+            expect_empty("the settled-permit normalization fixture leaked resources");
+        }
+    }
+
 private:
     DeviceContext& device_;
     ProgramImpl& program_;
@@ -784,6 +862,7 @@ int main(int argc, char** argv) {
             fit.shared_pages_not_missing();
             if (dflash) {
                 fit.masked_draft_normalization();
+                fit.masked_draft_normalization_without_pages();
             } else {
                 std::cout << "masked-draft normalization needs DFlash: run with `dflash` on an "
                              "artifact that has its drafter\n";

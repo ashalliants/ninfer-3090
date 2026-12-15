@@ -2332,6 +2332,9 @@ struct RuntimeStats {
     // Prefills paused so a short request at the head of the queue could be admitted
     // (PrefillScheduleOptions::yield_remaining_ms).
     std::uint64_t prefill_yields                    = 0;
+    // Of those, pauses that completed without their snapshot although the Program had promised it
+    // (a broken invariant: the request then recomputes the progress it had made). Expected zero.
+    std::uint64_t prefill_yield_snapshot_losses     = 0;
     // Worker cycles that skipped their prefill step so decode rounds could use their share
     // (PrefillScheduleOptions::decode_share_percent).
     std::uint64_t deferred_prefill_turns            = 0;
