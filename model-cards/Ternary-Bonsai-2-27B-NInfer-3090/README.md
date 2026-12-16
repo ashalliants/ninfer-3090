@@ -106,6 +106,11 @@ power limit during prefill; no run showed thermal slowdown:
 | Decode, plain | 67.6 tok/s | 34.0 |
 | Decode, DFlash2 7 drafts | NOT RUN | 56.0 (22%, 2.50) |
 
+Served on the same card (2026-12-16, `ninfer-serve`, MTP3, `--prefill-chunk 2048`, INT8 KV, 262,144 context,
+one request, needle-recall prose, 200 W, no thermal throttling), with the V100 prompt kernels ported from
+[volta-revival-35B](https://github.com/ddominet/volta-revival-35B): prefill **1,080-1,094 tok/s** at 8K tokens,
+899-907 at 30K and 746-748 at 72.8K, against 1,017-1,033 / 856-863 / 717-718 before (A B B A).
+
 On this card MTP is the drafter to use. Volta has no int8 tensor-core instructions, so these
 ternary GEMMs used to emulate them; prefill now dequantises each ternary matrix to FP16 exactly and
 runs cuBLAS, and decode runs a native `dp4a` kernel.

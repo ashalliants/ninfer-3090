@@ -932,6 +932,24 @@ and sums.
 Thermals: sustained prefill holds the card at its 200 W cap and took a passively cooled V100 from
 40 to 75 C in about a minute; measure in short runs without forced airflow.
 
+#### The 27B models after the volta-revival-35B port (2026-12-16)
+
+The `sm_70` kernels ported from [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) for Qwen4-35B-A3B
+(see [qwen4-exp-model.md](qwen4-exp-model.md#prompt-processing-from-volta-revival-35b-tesla-v100-2026-12-16)) also
+make the dense 27B models' served prefill 4-6% faster. `ninfer-serve`, `--prefill-chunk 2048`, INT8 KV, a
+262,144-token context, one request, needle-recall prose (prompt tokens over time to first token), 200 W, no thermal
+throttling, A B B A, every answer correct:
+
+| Prefill, tok/s | 8K tokens | 30K | 72.8K |
+|---|---:|---:|---:|
+| **Qwen3.8-27B NVFP4 QAD** (MTP3 + draft head, cuBLAS prefill), port | **1,129-1,145** | **923-934** | **766-767** |
+| the same, master | 1,063-1,077 | 878-887 | 736 |
+| **Ternary Bonsai 2.5 27B** (MTP3), port | **1,080-1,094** | **899-907** | **746-748** |
+| the same, master | 1,017-1,033 | 856-863 | 717-718 |
+
+Decode did not change beyond the spread of accepted drafts. Flash-Next's prefill is unchanged (900-938 tok/s at 8K
+on both builds).
+
 #### Flash-Next: the tensor-core route (`NINFER_SM70_TENSOR_CORES=1`)
 
 Qwen3.8-Flash-Next's prefill linears are BF16 (hyper-connection, PLE, router, indexer, MTP

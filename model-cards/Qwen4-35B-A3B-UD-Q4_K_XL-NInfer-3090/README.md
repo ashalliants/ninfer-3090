@@ -181,8 +181,11 @@ one-word label (greedy, thinking off). The flags were MTP2 (`--spec mtp --draft-
 --mtp-joint-acceptance`), `--max-concurrency 8 --prefill-batch-tokens 4096 --prefill-chunk 4096
 --ngram-ram-mib auto`, int8 KV and a 32K context. With 8 requests in flight it ran at **7.79-8.21
 requests/s** over three runs, against 4.82-4.85 without batched prefill. With 1 in flight it ran at
-5.37-5.38. The same server prefills a 9.1K-token prompt in 3.06-3.07 s (about 2,960-2,970 tok/s).
-The 1-in-flight, unbatched and 9.1K figures were re-measured on 2026-12-06.
+5.37-5.38. The 1-in-flight and unbatched figures were re-measured on 2026-12-06. With the V100 prompt
+kernels ported from [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (2026-12-16, the same
+flags, one request, 200 W, no thermal throttling, A B B A), the V100 prefills **4,840 tok/s** at 7.9K tokens
+and 4,839 at 28.9K (4,800-4,840 and 4,830-4,839), against 3,142-3,165 and 2,954-2,989 before; the labelling
+rates were not re-measured on that build. These are Tesla V100 figures only: the RTX 3090 takes none of it.
 [Conditions](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#qwen4-35b-a3b).
 
 ## Run it

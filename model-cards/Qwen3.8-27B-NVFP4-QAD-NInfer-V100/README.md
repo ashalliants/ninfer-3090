@@ -146,6 +146,11 @@ One request through `ninfer`, no speculation, BF16 KV:
 | Prefill, 22-token chat prompt | 203.6 tok/s | 206.0 tok/s |
 | Decode | 40.6 tok/s | 42.2 tok/s |
 
+Served (2026-12-16, `ninfer-serve`, MTP3 with the draft head, cuBLAS prefill, `--prefill-chunk 2048`, INT8 KV,
+262,144 context, one request, 200 W, no thermal throttling), with the V100 prompt kernels ported from
+[volta-revival-35B](https://github.com/ddominet/volta-revival-35B): prefill **1,129-1,145 tok/s** at 8K tokens,
+923-934 at 30K and 766-767 at 72.8K, against 1,063-1,077 / 878-887 / 736 before (A B B A).
+
 Method and conditions: [V100 guide](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#qwen38-27b-nvidias-nvfp4-qad-checkpoint).
 
 ## Accuracy

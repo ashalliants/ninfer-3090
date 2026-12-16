@@ -17,6 +17,30 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): prompt processing ported from volta-revival-35B (2026-12-16)
+
+The `sm_70` prefill kernels and defaults of [ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B)
+(Apache-2.0) are ported, built only for `sm_70`. Through `ninfer-serve`, one request, `NINFER_SM70_TENSOR_CORES=1`,
+200 W, peak 70 C, no thermal throttling, A B B A against master, needle-recall prose (prompt tokens over time to first
+token), every answer correct:
+
+| Prefill, tok/s | port | master |
+|---|---:|---:|
+| Qwen4-35B-A3B, Q5_K/Q6_K-expert requant (router flags: DFlash2 K7 + n-gram 15, INT8 KV, 524,288 context, chunk 4096), 37.6K | **4,747-4,821** | 2,803-2,846 |
+| the same, 72.8K / 7.9K | 4,703-4,738 / 4,725-4,726 | 2,661-2,700 / 2,742-2,967 |
+| Qwen4-35B-A3B, UD-Q4_K_XL (MTP2, `--max-concurrency 8 --prefill-chunk 4096 --prefill-batch-tokens 4096`, INT8 KV, 32,768 context), 7.9K | **4,800-4,840** | 3,142-3,165 |
+| the same, 28.9K | 4,830-4,839 | 2,954-2,989 |
+| Qwen3.8-27B NVFP4 QAD (MTP3 + draft head, cuBLAS prefill, chunk 2048, INT8 KV, 262,144 context), 8K / 30K / 72.8K | 1,129-1,145 / 923-934 / 766-767 | 1,063-1,077 / 878-887 / 736 |
+| Ternary Bonsai 2.5 27B (MTP3, chunk 2048, INT8 KV, 262,144 context), 8K / 30K / 72.8K | 1,080-1,094 / 899-907 / 746-748 | 1,017-1,033 / 856-863 / 717-718 |
+| Qwen3.8-Flash-Next UD-IQ3_XXS (router flags), 8K | 900-938 | 900-938 |
+
+The Qwen4 Q5_K/Q6_K build's first leg at 7.9K was cold (3,777-3,824) and is left out. The Qwen4 Q8_0 build was not
+re-measured. Decode is unchanged to slightly better, following the drafts accepted (Qwen4 code / story / explainer:
+Q5_K/Q6_K 204-205 / 118 / 159 against 193 / 117 / 144; UD-Q4_K_XL 179 / 127 / 158 against 167 / 122.5 / 145).
+Quality on Qwen4-35B-A3B (the router's Q5_K/Q6_K requant): KL to an FP32-math reference (master, `NINFER_SM70_TENSOR_CORES=0`; 28 prompts, top 20
+logprobs) 0.0100 against master's 0.0153; a 190-item task set (GSM8K, AIME25, tool calls) 176/190 against 175/190.
+Details in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an RTX 3090 build takes master's code).
+
 ## Qwen3.5-family frontend: follow-up questions resume at the end of the history (2026-12-16, Tesla V100)
 
 The frontend now offers the end of the history before a final user message as a cache boundary (from
@@ -58,7 +82,8 @@ the device idle ~110 ms at the end of most calls. Real text through `ninfer-serv
 prefills 24.7K tokens in 15.93-15.97 s against 17.75-18.07, 79K in 47.8-47.9 s against 52.7-53.6 and 99K
 in 61.4 s against 65.4-66.2 (1.62k tok/s); the Q5_K/Q6_K-expert build 24.7K in 10.04 s against 11.25 and
 8.2K in 3.55 s against 4.24. That build with `--prefill-chunk 4096 --ngram-ram-mib auto` prefills
-2.83-2.90k tok/s from 9.5K to 34.5K and 2.60k at 99K. Details in
+2.83-2.90k tok/s from 9.5K to 34.5K and 2.60k at 99K (since the volta-revival-35B port, 4,747-4,821 at 37.6K;
+[above](#tesla-v100-sm_70-prompt-processing-ported-from-volta-revival-35b-2026-12-16)). Details in
 [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN.
 
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B fresh start fills the expert cache (2026-12-07)
@@ -158,8 +183,9 @@ Batched prefill, the sm_70 expert kernels (barrier-free warp kernels for the K-q
 n-gram table in RAM make up the gain. The 1-in-flight and no-batching rows were re-measured on 2026-12-06
 with the sm_70 hyper-connection mix (5.02-5.04 and the 9.1K prompt in 3.09-3.10 s without it, the same
 session); the 8-in-flight rows did not move (7.97-8.25 without it, 7.96-8.27 with it). A finish also no longer waits for its context-cache endpoint to
-be written to RAM. The same server prefills a 9.1K-token prompt in 3.06-3.07 s (about 2,960-2,970 tok/s,
-request time with 8 tokens out). Details are in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX
+be written to RAM. The same server then prefilled a 9.1K-token prompt in 3.06-3.07 s (about 2,960-2,970 tok/s,
+request time with 8 tokens out); since the volta-revival-35B port it prefills 4,800-4,840 tok/s at 7.9K
+([above](#tesla-v100-sm_70-prompt-processing-ported-from-volta-revival-35b-2026-12-16)). Details are in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX
 3090 NOT RUN.
 
 ## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B batched prefill of a burst (2026-12-01, opt-in)

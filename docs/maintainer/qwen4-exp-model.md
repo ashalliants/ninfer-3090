@@ -713,6 +713,30 @@ are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
   must stay within 25% of that distance, with as many decode ids agreeing, less one flip per row.
   Measured: 2.22 / 2.42 / 2.74 batched, against 2.37 / 2.83 / 3.05 split.
 
+### Prompt processing from volta-revival-35B (Tesla V100, 2026-12-16)
+
+The `sm_70` prefill kernels and defaults of [ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B)
+(Apache-2.0) are ported: tensor-core expert kernels for Q5_K, Q6_K and Q8_0, QSA attention and index scoring on the
+tensor cores, FP16 dense and router projections, a chunked gated delta net, the hyper-connection kernels, and wider
+prompt calls with expert frames lent to them. Every change is gated on `NINFER_SM70`; an RTX 3090 build takes master's
+routes and defaults (NOT RUN there). Through `ninfer-serve`, one request, `NINFER_SM70_TENSOR_CORES=1`, 200 W, peak
+70 C, no thermal throttling, A B B A against master, needle-recall prose, every answer correct:
+
+| Prefill, tok/s | port | master |
+|---|---:|---:|
+| Q5_K/Q6_K-expert requant, router flags (DFlash2 K7 + n-gram 15, INT8 KV, 524,288 context, chunk 4096): 7.9K / 37.6K / 72.8K | 4,725-4,726 / **4,747-4,821** / 4,703-4,738 | 2,742-2,967 / 2,803-2,846 / 2,661-2,700 |
+| UD-Q4_K_XL, batch flags (MTP2, 8 lanes, chunk and batch tokens 4096, INT8 KV, 32,768 context): 7.9K / 28.9K | **4,800-4,840** / 4,830-4,839 | 3,142-3,165 / 2,954-2,989 |
+
+The Q5_K/Q6_K build's cold first leg at 7.9K (3,777-3,824) is left out. The Q8_0 build was not re-measured. Decode
+is unchanged to slightly better, following the drafts accepted (code / story / explainer, 256 tokens: Q5_K/Q6_K
+204-205 / 118 / 159 against 193 / 117 / 144; UD-Q4_K_XL 179 / 127 / 158 against 167 / 122.5 / 145).
+
+Quality: the port's kernels use precise `expf` and true division (with `__expf`/`__fdividef` its KL was 0.0155).
+On the router's Q5_K/Q6_K requant (router flags), against a reference with FP32 math (master with `NINFER_SM70_TENSOR_CORES=0`), 28 prompts, top 20 logprobs, the
+port's mean KL is **0.0100** and master's with the tensor cores 0.0153. On a 190-item task set (GSM8K 148, AIME25 19,
+tool calls 9) the port scores 176/190 and master 175/190. Tables and conditions in
+[tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b).
+
 ### Status (synthetic checkpoints)
 
 Before the release, everything below ran on synthetic checkpoints of the full geometry with random

@@ -136,9 +136,9 @@
       "title": "Qwen4-35B-A3B on one Tesla V100 32 GB",
       "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, 200 W, no thermal throttling, set against every other single 32 GB V100 figure we found for this model. Those are third-party reported (hatched): other boxes, quants and prompts, not re-run by us. Grey bars are our own earlier builds or another model on our engine.",
       "desc": "Qwen4-35B-A3B on one Tesla V100: decode against the other engines' reported single-card figures; decode per prompt with DFlash2 + MTP, MTP2 alone and the first serving build; prefill; and batch labelling requests per second against Qwen3.6-35B-A3B on the same job.",
-      "date": "2026-12-04 to 2026-12-07",
+      "date": "2026-12-04 to 2026-12-16",
       "footnote": "other engines' figures are third-party reported (hatched), not measured on this box; sources in docs/tesla-v100.md",
-      "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), MTP drafter update 2026-12-07 (2f78b3f5c), prefill #727/#728, batch labelling #727-#729 (2026-12-06)",
+      "build": "decode 2026-12-05 (#726, DFlash2 beside MTP), MTP drafter update 2026-12-07 (2f78b3f5c), prefill #727/#728 (Q8_0) and the volta-revival-35B port (UD-Q4_K_XL, Q5_K/Q6_K requant, 2026-12-16), batch labelling #727-#729 (2026-12-06)",
       "panels": [
         {"type": "rows", "title": "Decode against other engines, one V100 32 GB (tok/s)", "note": "Ours on Q8_0, the heavier quant. Each reported figure is one number with the prompt not stated, so ours are shown on code and as the geometric mean of our five prompts.",
          "rows": [
@@ -164,10 +164,12 @@
            {"name": "Ours, MTP2, new drafter", "kind": "alt", "values": [148.5, 136.8, 117.8, 127.3, 156.6, 157.5]},
            {"name": "Ours, MTP2, earlier drafter", "kind": "prev", "values": [138.7, 130.6, 118.9, 126.0, 143.0, 141.5]}
          ]},
-        {"type": "rows", "title": "Prefill (tok/s)", "note": "A fresh prompt each time. The Q8_0 build streams about 20% of its experts from host RAM over a PCIe Gen3 x4 link; the 4-bit UD-Q4_K_XL build fits them all in VRAM.",
+        {"type": "rows", "title": "Prefill (tok/s)", "note": "A fresh prompt each time. UD-Q4_K_XL and the Q5_K/Q6_K-expert requant fit every expert in VRAM; their rows are the prompt kernels ported from volta-revival-35B (2026-12-16) against master. The Q8_0 build streams about 20% of its experts from host RAM over a PCIe Gen3 x4 link; its rows are from 2026-12-05 to 2026-12-07, not re-measured on the port.",
          "rows": [
-           {"label": "UD-Q4_K_XL, 9.1K-token prompt", "detail": "--prefill-chunk 4096, 3.06-3.07 s", "value": 2970, "kind": "ours"},
-           {"label": "UD-Q4_K_XL, before #728", "detail": "WMMA expert kernels, 512-token GEMM slices (3.87-3.92 s)", "value": 2330, "kind": "prev"},
+           {"label": "UD-Q4_K_XL, 7.9K-token prompt", "detail": "batch flags, --prefill-chunk 4096 (4,800-4,840)", "value": 4840, "kind": "ours"},
+           {"label": "UD-Q4_K_XL, 7.9K, before the port", "detail": "master (3,142-3,165)", "value": 3165, "kind": "prev"},
+           {"label": "Q5_K/Q6_K requant, 37.6K-token prompt", "detail": "the router's build and flags (4,747-4,821)", "value": 4821, "kind": "ours"},
+           {"label": "Q5_K/Q6_K requant, 37.6K, before the port", "detail": "master (2,803-2,846)", "value": 2846, "kind": "prev"},
            {"label": "Q8_0, 285K-token prompt", "detail": "tensor-core expert kernels (1,269-1,342)", "value": 1342, "kind": "ours"},
            {"label": "Q8_0, 285K, before them", "detail": "dp4a expert kernels (1,151-1,183)", "value": 1183, "kind": "prev"},
            {"label": "Q8_0, 99K-token real-text prompt", "detail": "n-gram rows read through the whole call (61.4 s)", "value": 1617, "kind": "ours"},
@@ -186,7 +188,7 @@
          ]}
       ],
       "notes": [
-        "Strata, the fastest other engine found for this model on a V100, has only 16 GB-card figures (103.5 code, 66.2 prose at 32K; 1,363-1,382 tok/s prefill to 260K). Two 32 GB cards are faster than our one (sfnx: 249 code, about 5,000 tok/s prefill). docs/tesla-v100.md lists them; only single 32 GB cards are charted.",
+        "Strata, the fastest other engine found for this model on a V100, has only 16 GB-card figures (103.5 code, 66.2 prose at 32K; 1,363-1,382 tok/s prefill to 260K). Two 32 GB cards are faster than our one (sfnx: 249 code, 4,965 tok/s prefill at 10.3K; ours 4,840 at 7.9K on one card). docs/tesla-v100.md lists them; only single 32 GB cards are charted.",
         "DFlash2 + MTP leads on code and thinking (+17% and +22% over MTP2) and gives up 4-8% on prose; the launcher drafts with it when the drafter is downloaded. The context runs to 1,048,576 tokens (needle found at 251K and 840K); 840K prefilled at 842 tok/s on an earlier build, not re-measured.",
         "With one request in flight Qwen4-35B-A3B labels slower than Qwen3.6-35B-A3B (5.38 against 5.85 requests/s); with 8 in flight and batched prefill it is faster (8.21 against 6.67)."
       ]

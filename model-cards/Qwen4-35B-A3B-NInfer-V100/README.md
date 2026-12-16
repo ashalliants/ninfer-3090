@@ -198,6 +198,10 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
 
 - **Prefill**, real text (2026-12-07): 1.55k tok/s at 24.7K tokens and 1.62k at 99K (24.7K in 15.9 s, 99K in 61.4 s,
   `NINFER_SM70_TENSOR_CORES=1` as the launcher sets); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+  Builds whose experts all fit in VRAM prefill faster with the prompt kernels ported from
+  [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (2026-12-16, 200 W, A B B A): a Q5_K/Q6_K-expert
+  requant of this build (`tools/convert/requant_experts.py`) **4,821 tok/s** at 37.6K and 4,738 at 72.8K, against
+  2,846 and 2,700 before; Unsloth's UD-Q4_K_XL 4,840 at 7.9K. This Q8_0 build was not re-measured on the port.
 - **Follow-up turns** (2026-12-07): with one lane the next turn of a conversation continues from the state
   left on the GPU instead of restoring it from RAM. On a 144K-token agentic chat each follow-up reached its
   first token in 0.79-0.98 s, against 1.3-1.5 s with the restore (A B B A, identical replies, measured on a
