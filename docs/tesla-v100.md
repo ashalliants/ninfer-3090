@@ -57,6 +57,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 | **Context** | **1,048,576 tokens** (needle found at 251K and 840K) |
 | **Decode**, one stream | **163.2 tok/s** on code, **163.1** thinking, 105.2 story, 95.8 Chinese, 108.5 French (DFlash2 + MTP, temperature 0.6); **253.6** greedy maths; MTP2 alone: 139.7 code, 133.8 thinking, 110.0 story, 103.9 Chinese, 112.0 French; `--cpu-verify-misses`, warm cache. With Qwen's 2026-12-07 MTP weights ([grafted](#qwen4-35b-a3b); in the published files since 2026-12-07), greedy: MTP3 alone **148.4** six-prompt geometric mean (160 code, 172-173 maths) against 132.6 for MTP2 with the earlier weights; DFlash2 + MTP unchanged |
 | **Prefill**, long prompts | **1,269-1,342 tok/s** at 285K tokens; 842 tok/s at 840K (before the tensor-core expert kernels, not re-measured) |
+| **Prefill**, builds with every expert in VRAM (2026-12-16) | **4,840 tok/s** at 7.9K on UD-Q4_K_XL (batch flags), **4,821** at 37.6K and 4,738 at 72.8K on the router's Q5_K/Q6_K-expert requant (router flags), against 3,165 and 2,846 / 2,700 before the [volta-revival-35B port](#qwen4-35b-a3b); the Q8_0 build was not re-measured |
 
 ## Comparison charts
 
@@ -452,6 +453,16 @@ limit during the prefill runs, before and after alike; no run showed thermal slo
 | Decode, plain (`-pg 2048,256`) | 34.0 tok/s | **67.6 tok/s** |
 | Decode, MTP 3 drafts (`-pg 2048,256`) | 85.1 tok/s | **112.8 tok/s** (78% accepted, 3.32 per round) |
 
+Served (2026-12-15/16): `ninfer-serve`, MTP3, `--prefill-chunk 2048`, INT8 KV, a 262,144-token context, one
+request, needle-recall prose, prompt tokens over time to first token, 200 W, no thermal throttling, A B B A,
+every answer correct. The sm_70 kernels ported from volta-revival-35B (see [Qwen4-35B-A3B](#qwen4-35b-a3b))
+make it 4-6% faster:
+
+| Prefill, served | 8K tokens | 30K | 72.8K |
+|---|---:|---:|---:|
+| **volta-revival-35B port** | **1,080-1,094 tok/s** | **899-907** | **746-748** |
+| master | 1,017-1,033 | 856-863 | 717-718 |
+
 Volta has no int8 tensor-core instructions, so the ternary kernels' m16n8k32 s8 `mma` was emulated.
 Prefill now dequantises each ternary matrix to FP16 (exact) and runs cuBLAS
 (`NINFER_SM70_T2_PREFILL_CUBLAS=0` restores the old route); decode, verify and draft widths run a
@@ -511,6 +522,12 @@ The QAD column was 90.0 and 59.0 on 2026-11-26. The gain is the NVFP4 output hea
 tokens it ran the A16 sliced-K kernel (4.6 ms a call against 0.9 ms at one token, 11% of an MTP3 run) and now takes
 the same int8-activation `dp4a` stream as one-token decode (`--verify-a8`, the default on `sm_70`). Plain decode is
 unchanged and bit-identical.
+
+Prefill served with these settings (2026-12-15/16, MTP3 with the draft head, `--prefill-cublas --prefill-chunk 2048`,
+INT8 KV, a 262,144-token context, one request, needle-recall prose, prompt tokens over time to first token,
+200 W, no thermal throttling, A B B A, every answer correct): **1,129-1,145 tok/s** at 8K, 923-934 at 30K and
+766-767 at 72.8K with the sm_70 kernels ported from volta-revival-35B (see [Qwen4-35B-A3B](#qwen4-35b-a3b)),
+against 1,063-1,077 / 878-887 / 736 on master (+4-6%). Decode did not change beyond the spread of accepted drafts.
 
 **DFlash2 (artifact revision 2026-11-27).** The artifact now also carries the Q4/Q5 build's DFlash2
 drafter, copied byte for byte (`tools/artifact/add_component.py`; MTP output on the five prompts below
@@ -1132,8 +1149,9 @@ the same greedy replies:
 
 The Q5_K/Q6_K-expert build (`tools/convert/requant_experts.py`, every routed expert resident; the router
 serves it) is faster again with `--prefill-chunk 4096 --ngram-ram-mib auto`, which holds 84% of the
-n-gram table in RAM beside it: 9.5K in **3.35 s** (2.83k tok/s), 24.7K in **8.52 s** (2.90k tok/s), 34.5K in
-**12.07 s** (2.86k tok/s), 79K in 29.7 s, 99K in 38.2 s (2.60k tok/s). The Q8_0 build gains nothing from
+n-gram table in RAM beside it. Before the volta-revival-35B port it prefilled 2.83-2.90k tok/s from 9.5K to 34.5K and 2.60k
+at 99K; the ported prompt-processing kernels (below) take it to **4,821 tok/s** at
+37.6K. The Q8_0 build gains nothing from
 either: chunk 4096 leaves room for fewer expert frames (7,652 against 7,883), so more experts stream,
 and `auto` holds only 36% of the table beside its 32 GiB expert pin. Its launcher keeps chunk 1024.
 With a BF16 n-gram volume ([weight conversion](weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact))
@@ -1236,12 +1254,45 @@ give the same labels. With one request in flight the build is still slower than 
 (5.37-5.38 against 5.85); with 8 it is faster (7.79-8.21 against 6.67). The Q8_0 build was not measured on
 this job.
 
-The same server (one request in flight) prefills a unique 9.1K-token prompt in **3.06-3.07 s**, about
-**2,960-2,970 tok/s** (request time with 8 tokens out, three prompts of 9,092-9,136 tokens; 3.09-3.10 s
+Before the port the same server (one request in flight) prefilled a unique 9.1K-token prompt in 3.06-3.07 s,
+about 2,960-2,970 tok/s (request time with 8 tokens out, three prompts of 9,092-9,136 tokens; 3.09-3.10 s
 with the composed hyper-connection mix, the same session). With the WMMA expert kernels and 512-token
-GEMM slices it took 3.87-3.92 s.
+GEMM slices it took 3.87-3.92 s. Since the volta-revival-35B port it prefills **4,840 tok/s** at 7.9K
+(below). The labelling rates above were not re-measured on the port.
 
 RTX 3090: NOT RUN.
+
+**Prompt processing from volta-revival-35B** (2026-12-15/16). The sm_70 prefill kernels and defaults of
+[ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (Apache-2.0) are ported:
+tensor-core expert kernels for Q5_K, Q6_K and Q8_0, the four-query attention and its index scoring on the
+tensor cores, FP16 dense and router projections, a chunked gated delta net, the hyper-connection kernels,
+and wider prompt calls with expert frames lent to them. Every change is built only for `sm_70`. Measured
+through `ninfer-serve`, one request, `NINFER_SM70_TENSOR_CORES=1` as the launcher sets, 200 W, peak 70 C,
+no thermal throttling (only the power cap and idle reasons), A B B A against master, every needle-recall
+answer correct. Prefill is prompt tokens over time to first token, on needle-recall prose:
+
+| Prefill, tok/s | 7.9K tokens | 28.9K | 37.6K | 72.8K |
+|---|---:|---:|---:|---:|
+| **Q5_K/Q6_K-expert requant, the router's flags, port** | **4,725-4,726** | | **4,747-4,821** | **4,703-4,738** |
+| Q5_K/Q6_K-expert requant, master | 2,742-2,967 | | 2,803-2,846 | 2,661-2,700 |
+| **UD-Q4_K_XL, batch flags, port** | **4,800-4,840** | **4,830-4,839** | | |
+| UD-Q4_K_XL, master | 3,142-3,165 | 2,954-2,989 | | |
+
+The Q5_K/Q6_K build ran the router's flags: DFlash2 K7 + n-gram copies 15, INT8 KV, a 524,288-token
+context, `--prefill-chunk 4096`, one lane. Its first leg at 7.9K was cold (3,777-3,824) and is left out
+of the range. The UD-Q4_K_XL build ran the batch flags: MTP2, `--max-concurrency 8 --prefill-chunk 4096
+--prefill-batch-tokens 4096`, INT8 KV, a 32,768-token context. The Q8_0 build was not re-measured.
+
+Decode is unchanged to slightly better, and the differences follow how many drafts were accepted, not the
+kernels. Three 256-token prompts (code / story / explainer): the Q5_K/Q6_K build 204-205 / 118 / 159
+tok/s against master's 193 / 117 / 144, the UD-Q4_K_XL build 179 / 127 / 158 against 167 / 122.5 / 145.
+
+Quality, on the router's Q5_K/Q6_K requant with the router flags: against a reference with FP32 math (master with `NINFER_SM70_TENSOR_CORES=0`), over 28 prompts
+and the top 20 logprobs, the port's mean KL is **0.0100** and master's with the tensor cores 0.0153 (lower
+is closer). On a 190-item task set (GSM8K 148, AIME25 19, tool calls 9) the port scores 176/190 and
+master 175/190. Flash-Next's prefill did not change (900-938 tok/s at 8K on both builds).
+
+RTX 3090: NOT RUN (every change is `sm_70` only; an RTX 3090 build takes master's code).
 
 ### What limits Flash-Next here
 
@@ -1311,7 +1362,7 @@ can't disagree with the per-model charts.
 | Qwen3.8-Flash-Next | `fdcac347` (#611), like-for-like with Lapilli: 150-token thinking budget | story 89.2, code 126.0, Chinese 83.6, French 84.3, thinking 120.0; 129.6 on code with the router's flags | ~990 at 3.8K (250 W, 2026-11-18) |
 | Qwen3.6-35B-A3B | #614 (MTP3 + draft head, `rk4v4` KV, the default), #618 (DFlash K7), #621 (prefill) | MTP3: story 172.6, code 253.7, Chinese 189.5, French 191.0, thinking 265.0, conversation 192.7, JSON 302.9; DFlash K7: JSON 319.1, code 233.6; plain 155. Two requests at once: 197.5-200.4 total | 3,984 at 4.2K, 3,866 at 13.4K, 3,118 at 40.2K |
 | Inkling-2-Mini | decode 2026-11-28 (MXFP8 experts and per-entry NVFP4 verify); prefill since #596 (2026-11-24, `--prefill-cublas`) | DSpark 112.5, plain 79.8: average over 12 chats at 262,144 context with vision and INT8 KV, byte-exact UD-Q8_K_XL repack | 2,727 at 8K with `--prefill-chunk 8192` (131,072 context); 2,170 at 8K and 1,962 at 1K with the default chunk 2048 |
-| Qwen4-35B-A3B | Q8_0: #726 (DFlash2 beside MTP, 2026-12-05) and the tensor-core expert kernels (#727); UD-Q4_K_XL: #728 and #729 (2026-12-06). 200 W, `--cpu-verify-misses` on Q8_0, temperature 0.6 seed 7 | DFlash2 + MTP: story 105.2, code 163.2, Chinese 95.8, French 108.5, thinking 163.1 (greedy maths 253.6). MTP2: 110.0 / 139.7 / 103.9 / 112.0 / 133.8. First serving build: 84 / 98 / 79 / 86 / 103. Batch labelling, UD-Q4_K_XL: 7.79-8.21 requests/s with 8 in flight, 5.37-5.38 one at a time | Q8_0: 1,269-1,342 at 285K, 933-965 at 9.1K. UD-Q4_K_XL: ~2,970 at 9.1K |
+| Qwen4-35B-A3B | Q8_0: #726 (DFlash2 beside MTP, 2026-12-05) and the tensor-core expert kernels (#727); UD-Q4_K_XL: #728 and #729 (2026-12-06); prefill of UD-Q4_K_XL and the Q5_K/Q6_K requant: the volta-revival-35B port (2026-12-16). 200 W, `--cpu-verify-misses` on Q8_0, temperature 0.6 seed 7 | DFlash2 + MTP: story 105.2, code 163.2, Chinese 95.8, French 108.5, thinking 163.1 (greedy maths 253.6). MTP2: 110.0 / 139.7 / 103.9 / 112.0 / 133.8. First serving build: 84 / 98 / 79 / 86 / 103. Batch labelling, UD-Q4_K_XL: 7.79-8.21 requests/s with 8 in flight, 5.37-5.38 one at a time | Q8_0: 1,269-1,342 at 285K, 933-965 at 9.1K. UD-Q4_K_XL: 4,800-4,840 at 7.9K, 4,830-4,839 at 28.9K. Q5_K/Q6_K requant: 4,747-4,821 at 37.6K |
 
 ### Competitors measured on our box
 
