@@ -17,6 +17,17 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Qwen3.5-family frontend: follow-up questions resume at the end of the history (2026-12-16, Tesla V100)
+
+The frontend now offers the end of the history before a final user message as a cache boundary (from
+[volta-revival-35B](https://github.com/ddominet/volta-revival-35B)), so separate questions about one document,
+a regenerated last message and parallel requests over one conversation resume there instead of re-reading the
+whole history. Qwen3.8-27B NVFP4 QAD, router preset (MTP3, `--prefill-chunk 2048`, int8 KV, 262,144 context),
+Tesla V100 at 200 W, A B B A against master: a 37.7K-token document, the assistant's "OK", then three different
+questions. The second and third questions reach their first token in **0.121-0.123 s** against 42.6-42.7 s on
+master; the first question is unchanged (55.9-57.1 s against 54.3-57.3 s; a CPU compile ran beside both arms).
+All 12 answers correct. Qwen4-35B-A3B (Q5_K/Q6_K requant, router flags: DFlash2 + n-gram copies, `--prefill-chunk 4096`, int8 KV), the same test: follow-up questions **0.27-0.33 s** against 13.3-13.4 s, and an ordinary five-turn chat on a 23K-token document keeps master's time to first token (0.11-0.14 s against 0.10-0.12 s; Qwen4 skips a history capture that would save under 512 tokens, as the Qwen3.5 Program does). RTX 3090 NOT RUN (the change is frontend and capture selection, so it applies there too).
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B with Qwen's updated MTP weights (2026-12-07)
 
 Qwen re-published the MTP drafter; `tools.convert.graft_mtp` writes it into a converted artifact in place. Greedy,

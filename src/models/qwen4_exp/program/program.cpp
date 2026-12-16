@@ -2388,8 +2388,22 @@ public:
         L().mtp_live = plan_.drafts > 0;
         plan_lane_vision(base, L().reused);
         if (base.reuse) {
+            // A shared prefix inside the prompt that saves fewer than kMinimumSharedGain tokens past the
+            // checkpoint this request resumed from costs more than it saves: the next turn of one
+            // conversation resumes a few tokens before the end of its history, where the Frontend's
+            // history boundary falls. Its call split stays (base.splits); only the capture is left out.
+            // The same rule as the Qwen3.5 Program's initialize_captures.
+            constexpr std::uint32_t kMinimumSharedGain = 512;
             for (const auto& group : base.captures) {
-                if (group.frontier > L().reused) { L().captures.push_back(group); }
+                if (group.frontier <= L().reused) { continue; }
+                const bool shared_only = std::all_of(group.roles.begin(), group.roles.end(), [](auto role) {
+                    return role == runtime::CheckpointRole::SharedPrefix;
+                });
+                if (L().reused != 0 && shared_only && group.frontier < L().prompt_tokens &&
+                    group.frontier - L().reused < kMinimumSharedGain) {
+                    continue;
+                }
+                L().captures.push_back(group);
             }
         }
         L().cache_at_admission = cache_stats();
