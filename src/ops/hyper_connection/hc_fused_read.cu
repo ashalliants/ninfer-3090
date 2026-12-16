@@ -29,9 +29,11 @@
 
 #include "ninfer/ops/hyper_connection.h"
 
+#include "ops/common/canonical_ggml.h"
 #include "ops/common/memory.cuh"
 #include "ops/hyper_connection/hyper_connection_mix_fused.h"
 #include "ops/hyper_connection/hyper_connection_mix_kernels.cuh"
+#include "ops/linear/ggml/ggml_blocks.cuh"
 #include "ops/offloaded_sparse_moe/cuda/route_column.cuh"
 
 #include <cuda_bf16.h>
@@ -48,13 +50,11 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kStreams       = 4;
-constexpr int kHidden        = 2560; // Qwen3.8-Flash-Next's mixers
-constexpr int kHiddenQwen4   = 2048; // Qwen4-35B-A3B's: the routing kernel takes H as a template parameter
+constexpr int kHidden        = 2560;
+constexpr int kHiddenQwen4   = 2048;
 constexpr int kRouteThreads  = 256; // a router row per warp
 constexpr int kRouteWarps    = kRouteThreads / 32;
 constexpr int kRouteColumns  = 8;   // columns of x per CTA (the CTA's column group)
-template <int H>
-constexpr int kLaneChunks = H / 8 / 32; // a lane's 8-value chunks of a row
 constexpr int kMaxSegments   = 4;
 constexpr int kMaxExperts    = 2 * kRouteThreads; // the dispatch's two experts per thread
 constexpr int kMaxTopK       = 16;
@@ -91,7 +91,7 @@ struct RouterRows {
 
 // The first 16 bytes of row `row` (8 values). Segment fields are read at compile-time indices only
 // (a runtime index into the parameter would copy it to local memory), as projection_fp32 does.
-template <int H>
+template <int Hidden>
 __device__ __forceinline__ const uint4* row_start(const RouterRows& rows, int row) {
     const bf16* data = rows.data[0];
     int begin        = 0;
@@ -102,7 +102,7 @@ __device__ __forceinline__ const uint4* row_start(const RouterRows& rows, int ro
             begin = rows.begin[s];
         }
     }
-    return reinterpret_cast<const uint4*>(data + static_cast<std::size_t>(row - begin) * H);
+    return reinterpret_cast<const uint4*>(data + static_cast<std::size_t>(row - begin) * Hidden);
 }
 
 // The dispatch of `entries` routed ids (ids[t * k + slot]) over `experts` by one 256-thread CTA:
@@ -210,14 +210,15 @@ __device__ void dispatch_ordered(const std::int32_t* ids, int entries, int top_k
 }
 
 // K1c: see the file comment. Grid (ceil((E + 1) / 8), ceil(T / 8)); dynamic shared memory holds
-// the CTA's columns of x (count * H BF16), later the group's logits.
-template <int H>
+// the CTA's columns of x (count * Hidden BF16), later the group's logits.
+template <int Hidden, bool CastA8>
 __global__ void __launch_bounds__(kRouteThreads)
     hc_route_kernel(const bf16* __restrict__ x, int columns, RouterRows rows, int experts,
                     int top_k,
                     float* logits, std::int32_t* ids, float* __restrict__ weights,
                     float* __restrict__ shared_gate, MoeDispatch dispatch,
-                    std::int32_t* __restrict__ route_log, unsigned* __restrict__ counters) {
+                    std::int32_t* __restrict__ route_log, unsigned* __restrict__ counters,
+                    std::int8_t* __restrict__ a8_codes, float* __restrict__ a8_scales) {
     extern __shared__ uint4 staged[];
     __shared__ int last;
     const int group        = static_cast<int>(blockIdx.y);
@@ -226,19 +227,20 @@ __global__ void __launch_bounds__(kRouteThreads)
     const int total        = experts + 1; // logits rows
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int row  = static_cast<int>(blockIdx.x) * kRouteWarps + warp;
-    constexpr int chunks = H / 8;
+    constexpr int chunks      = Hidden / 8;
+    constexpr int lane_chunks = Hidden / 8 / 32;
 
     // 1. Weights first: the warp's row, before x is staged (projection_fp32's decode mapping).
-    uint4 loaded[kLaneChunks<H>];
+    uint4 loaded[lane_chunks];
     if (row < total) {
-        const uint4* w = row_start<H>(rows, row);
+        const uint4* w = row_start<Hidden>(rows, row);
 #pragma unroll
-        for (int i = 0; i < kLaneChunks<H>; ++i) {
+        for (int i = 0; i < lane_chunks; ++i) {
             loaded[i] = detail::ld_nc_na_16(w + lane + 32 * i);
         }
     }
     const auto* xs =
-        reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(first_column) * H);
+        reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(first_column) * Hidden);
     for (int i = static_cast<int>(threadIdx.x); i < count * chunks; i += kRouteThreads) {
         cp_async_mem<16>(staged + i, xs + i);
     }
@@ -246,12 +248,34 @@ __global__ void __launch_bounds__(kRouteThreads)
     cp_wait_mem<0>();
     __syncthreads();
 
+    if constexpr (CastA8) {
+        // Cast the column group's staged BF16 x to canonical A8 straight from shared memory.
+        if (blockIdx.x == 0) {
+            constexpr int kGroupsPerCol = Hidden / canon::kA8Values;
+            const auto* staged_bf16     = reinterpret_cast<const bf16*>(staged);
+            const int total_groups      = count * kGroupsPerCol;
+            for (int i = static_cast<int>(threadIdx.x); i < total_groups; i += kRouteThreads) {
+                const int col = i / kGroupsPerCol;
+                const int grp = i - col * kGroupsPerCol;
+                int words[canon::kA8Values / 4];
+                const float d = ggml::quantize_q8_1_group(
+                    staged_bf16 + col * Hidden + grp * canon::kA8Values, words);
+                const std::int64_t g =
+                    static_cast<std::int64_t>(first_column + col) * kGroupsPerCol + grp;
+                auto* out = reinterpret_cast<int4*>(a8_codes + g * canon::kA8Values);
+                out[0]    = make_int4(words[0], words[1], words[2], words[3]);
+                out[1]    = make_int4(words[4], words[5], words[6], words[7]);
+                a8_scales[g] = d;
+            }
+        }
+    }
+
     // 2. The row's dot products: chunks lane, lane + 32, ... in order, eight fmaf each, then the
     //    butterfly (projection_fp32's order, so its bits).
     if (row < total) {
         float sums[kRouteColumns] = {};
 #pragma unroll
-        for (int i = 0; i < kLaneChunks<H>; ++i) {
+        for (int i = 0; i < lane_chunks; ++i) {
             const int chunk = lane + 32 * i;
             const bf16* wv  = reinterpret_cast<const bf16*>(&loaded[i]);
             float wf[8];
@@ -349,7 +373,8 @@ void hc_fused_read(Tensor& residual, const Tensor& y, const Tensor& prev_inject,
                 norm_weight.dtype == DType::FP32 && norm_weight.is_contiguous(),
             "residual, y and x must be contiguous BF16, the injects and the norm weight FP32");
     require(T >= 1 && T <= kHcInt8MaxColumns, "serves 1..16 columns");
-    require((H == kHidden || H == kHiddenQwen4) && streams == kStreams && residual.ne[0] == streams * H &&
+    require((H == kHidden || H == kHiddenQwen4) && streams == kStreams &&
+                residual.ne[0] == streams * H &&
                 y.ne[0] == H && y.ne[1] == T && out.x.ne[1] == T &&
                 prev_inject.ne[0] == streams && prev_inject.ne[1] == T &&
                 out.inject.ne[0] == streams && out.inject.ne[1] == T &&
@@ -458,13 +483,36 @@ void hc_fused_read(Tensor& residual, const Tensor& y, const Tensor& prev_inject,
         }
     }
     const int count = std::min(T, kRouteColumns);
-    auto* route = H == kHiddenQwen4 ? hc_route_kernel<kHiddenQwen4> : hc_route_kernel<kHidden>;
-    route<<<dim3((total + kRouteWarps - 1) / kRouteWarps, (T + kRouteColumns - 1) / kRouteColumns), kRouteThreads,
-            static_cast<std::size_t>(count) * H * sizeof(bf16), stream>>>(
-        static_cast<const bf16*>(out.x.data), T, rows, experts, top_k,
-        static_cast<float*>(out.logits.data), static_cast<std::int32_t*>(routing.ids.data),
-        static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), d,
-        out.route_log, static_cast<unsigned*>(counters.data));
+    const dim3 grid((total + kRouteWarps - 1) / kRouteWarps,
+                    (T + kRouteColumns - 1) / kRouteColumns);
+    // Volta (volta-revival port): Qwen4's int8 mix runs hc_mix_int8_qwen4_fused, which leaves the
+    // A8 cast to this kernel. Other cards' int8 K1b writes the cast, so routing does not.
+#if defined(NINFER_SM70)
+    constexpr bool kQwen4CastA8 = true;
+#else
+    constexpr bool kQwen4CastA8 = false;
+#endif
+    if (H == kHiddenQwen4) {
+        hc_route_kernel<kHiddenQwen4, kQwen4CastA8>
+            <<<grid, kRouteThreads, static_cast<std::size_t>(count) * kHiddenQwen4 * sizeof(bf16),
+               stream>>>(
+                static_cast<const bf16*>(out.x.data), T, rows, experts, top_k,
+                static_cast<float*>(out.logits.data), static_cast<std::int32_t*>(routing.ids.data),
+                static_cast<float*>(routing.weights.data),
+                static_cast<float*>(routing.shared_gate.data), d, out.route_log,
+                static_cast<unsigned*>(counters.data),
+                kQwen4CastA8 ? static_cast<std::int8_t*>(out.a8_codes.data) : nullptr,
+                kQwen4CastA8 ? static_cast<float*>(out.a8_scales.data) : nullptr);
+    } else {
+        hc_route_kernel<kHidden, false>
+            <<<grid, kRouteThreads, static_cast<std::size_t>(count) * kHidden * sizeof(bf16),
+               stream>>>(
+                static_cast<const bf16*>(out.x.data), T, rows, experts, top_k,
+                static_cast<float*>(out.logits.data), static_cast<std::int32_t*>(routing.ids.data),
+                static_cast<float*>(routing.weights.data),
+                static_cast<float*>(routing.shared_gate.data), d, out.route_log,
+                static_cast<unsigned*>(counters.data), nullptr, nullptr);
+    }
     detail::check_mix_launch("fused read routing");
 }
 

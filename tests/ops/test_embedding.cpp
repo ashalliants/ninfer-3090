@@ -1344,6 +1344,60 @@ Weight q4_plane_weight(const void* payload, const Q4Planes& planes, std::int32_t
     return w;
 }
 
+int test_embedding_split_q8_0() {
+    constexpr std::int32_t kRows = 11, kHot = 4, kD = 2560;
+    constexpr std::size_t kBlockBytes = 34, kRowBytes = kD / 32 * kBlockBytes;
+    std::vector<std::uint8_t> table(kRows * kRowBytes);
+    for (std::size_t block = 0; block < table.size() / kBlockBytes; ++block) {
+        std::uint8_t* bytes = table.data() + block * kBlockBytes;
+        const auto scale = f32_to_f16(static_cast<float>(static_cast<int>(block % 17) - 8) / 256.0f);
+        bytes[0] = static_cast<std::uint8_t>(scale);
+        bytes[1] = static_cast<std::uint8_t>(scale >> 8);
+        for (std::size_t i = 2; i < kBlockBytes; ++i) {
+            bytes[i] = static_cast<std::uint8_t>(29 * block + 17 * i);
+        }
+    }
+
+    GuardedDeviceBuffer hot(kHot * kRowBytes);
+    hot.copy_from_host(table.data(), kHot * kRowBytes);
+    PinnedHostBuffer cold(table.size());
+    std::memcpy(cold.data(), table.data(), table.size());
+    std::memset(cold.data(), 0, kHot * kRowBytes); // A hot id must use the device copy.
+    void* cold_device = nullptr;
+    cuda_check(cudaHostGetDevicePointer(&cold_device, cold.data(), 0), "cudaHostGetDevicePointer");
+
+    const std::int32_t ids[] = {0, kHot - 1, kHot, kRows - 1, 1, kHot + 1, kHot};
+    constexpr std::int32_t kTokens = sizeof(ids) / sizeof(ids[0]);
+    std::vector<std::uint16_t> expected;
+    for (const std::int32_t row : ids) {
+        const auto bytes = std::as_bytes(std::span(table)).subspan(row * kRowBytes, kRowBytes);
+        for (float value : ninfer::test::ggml::decode_blocks(QType::GGML_Q8_0, bytes)) {
+            expected.push_back(f32_to_bf16(value));
+        }
+    }
+
+    const auto plane = [](const void* data, std::int32_t rows) {
+        Weight weight = iq4_xs_weight(data, rows, kD);
+        weight.qtype = QType::GGML_Q8_0;
+        weight.group = 32;
+        weight.payload_bytes = static_cast<std::uint64_t>(rows) * kRowBytes;
+        return weight;
+    };
+    GuardedDeviceBuffer device_ids(sizeof(ids));
+    device_ids.copy_from_host(ids, sizeof(ids));
+    GuardedDeviceBuffer output(expected.size() * sizeof(std::uint16_t));
+    output.fill(0xff);
+    Tensor input(device_ids.data(), DType::I32, {kTokens});
+    Tensor result(output.data(), DType::BF16, {kD, kTokens});
+    ops::embedding_split(input, plane(hot.data(), kHot), plane(cold_device, kRows), kHot, result, nullptr);
+    cuda_synchronize();
+    int failures = verify_exact("embedding_split GGML Q8_0 GPU and mapped host rows",
+                                guarded_to_host<std::uint16_t>(output, expected.size()), expected);
+    failures += output.verify_guards("embedding_split Q8_0 output");
+    failures += hot.verify_guards("embedding_split Q8_0 hot plane");
+    return failures;
+}
+
 // embedding_split over Q4_G64_FP16 RowSplit planes (the Qwen3.8-27B token embedding with
 // --hot-embedding-rows): the first kHot rows in a device payload of their own, the whole table in
 // mapped page-locked host memory read through its device pointer, as production binds it. The cold
@@ -1453,6 +1507,7 @@ int main() {
         failures += test_ggml_q5_k();
         failures += test_ggml_q6_k();
         failures += test_embedding_split_q6_k();
+        failures += test_embedding_split_q8_0();
         failures += test_embedding_split_matches_embedding();
         failures += test_embedding_split_q4(5120);
         failures += test_embedding_split_q4(320);

@@ -279,4 +279,87 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_g
     }
 }
 
+// Weight-stationary multi-column BF16 GEMV for Schedules with kWarpsPerRow == 1 and Direct
+// activations: reads each weight pack once and reuses its widened float2 values across up to
+// MaxCols columns in the exact same K-order and warp reduction as bf16_a16_gemv_kernel (bit-for-bit
+// identical to running each column alone, while cutting weight bandwidth up to 8x at verify widths).
+template <class Schedule, int MaxCols, class Output, class Epilogue>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_gemv_multicol_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight, Output output,
+    Epilogue epilogue, int input_rows, int tokens) {
+    static_assert(Schedule::kWarpsPerRow == 1, "multicol GEMV requires one warp per row");
+    static_assert(MaxCols >= 2 && MaxCols <= 8);
+    const int K         = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
+    const int first_col = static_cast<int>(blockIdx.y) * MaxCols;
+    const int col_count = tokens - first_col < MaxCols ? (tokens - first_col) : MaxCols;
+    if (col_count <= 0) { return; }
+
+    const int lane         = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp         = static_cast<int>(threadIdx.x) / kWarpSize;
+    const int cta_row0     = static_cast<int>(blockIdx.x) * Schedule::kBlockRows;
+    const int row0         = cta_row0 + warp * Schedule::kRowsPerWarp;
+    const auto destination = linear_output_tile<Schedule::kBlockRows>(output, cta_row0);
+
+    constexpr int kValuesPerPhase = kWarpSize * Schedule::kValuesPerLane;
+    const int phases =
+        K / kValuesPerPhase + (bf16_predicated_k<Schedule> && K % kValuesPerPhase != 0);
+    using Pack = Bf16GemvPack<Schedule::kValuesPerLane>;
+
+    float accumulators[MaxCols][Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
+
+#pragma unroll 1
+    for (int iteration = 0; iteration < phases; ++iteration) {
+        const int phase = bf16_phase_index<Schedule>(iteration, row0, phases);
+#pragma unroll
+        for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+            const Pack w_values =
+                load_bf16_weight_phase<Schedule>(weight, row0 + local_row, phase, 0, lane, K);
+            float2 wf[Schedule::kValuesPerLane / 2];
+#pragma unroll
+            for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
+                wf[pair] = bf16x2_bits_to_float2(w_values.words[pair]);
+            }
+#pragma unroll
+            for (int c = 0; c < MaxCols; ++c) {
+                if (c < col_count) {
+                    const Pack x_values = load_bf16_activation_phase<Schedule>(
+                        x + static_cast<std::size_t>(first_col + c) * K, phase, 0, lane, K);
+#pragma unroll
+                    for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
+                        const float2 xf          = bf16x2_bits_to_float2(x_values.words[pair]);
+                        constexpr int kChainMask = Schedule::kAccumulatorChains - 1;
+                        accumulators[c][local_row][(2 * pair) & kChainMask] =
+                            fmaf(wf[pair].x, xf.x,
+                                 accumulators[c][local_row][(2 * pair) & kChainMask]);
+                        accumulators[c][local_row][(2 * pair + 1) & kChainMask] =
+                            fmaf(wf[pair].y, xf.y,
+                                 accumulators[c][local_row][(2 * pair + 1) & kChainMask]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < MaxCols; ++c) {
+        if (c < col_count) {
+#pragma unroll
+            for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+                float total = 0.0F;
+#pragma unroll
+                for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                    total += accumulators[c][local_row][chain];
+                }
+                const float warp_total = warp_reduce_sum(total);
+                if (lane == 0) {
+                    const float values[]{warp_total};
+                    linear_finish_row(destination, epilogue, row0 + local_row, first_col + c,
+                                      values, 1);
+                }
+            }
+        }
+    }
+}
+
 } // namespace ninfer::ops::detail

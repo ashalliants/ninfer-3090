@@ -158,9 +158,11 @@ struct SavedState {
 // Which experts to load into `room` free frames: `first` that is not resident, then the best other
 // used experts that are not resident, each group by LFRU score best first (ties to the lower key);
 // with `unused_too`, then experts no use has scored yet, in key order. Never repeats a key or
-// names a resident one.
+// names a resident one. With `eligible`, only keys it accepts are chosen (partial RAM residency: an
+// expert whose only copy is on the card has no RAM home to load from).
 std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::size_t room,
-                                              std::span<const std::uint32_t> first, bool unused_too);
+                                              std::span<const std::uint32_t> first, bool unused_too,
+                                              const std::function<bool(std::uint32_t)>& eligible = {});
 
 // ---------------------------------------------------------------------------- frames
 
@@ -265,7 +267,10 @@ public:
     // frame is lent. Shrinking evicts the lowest-score residents (ABSENT writes) and relocates the
     // experts still above the new top into free frames below it (relocations precede no other
     // command); growing admits queued experts into the new frames.
-    void resize(std::uint32_t frames, std::vector<Command>& out);
+    void resize(std::uint32_t frames, std::vector<Command>& out, bool allow_writeback_evict = false);
+    // Drops a resident key to ABSENT and frees its frame. Caller must already have a host copy
+    // (or have finished writing one back); used to demote into RAM before an elastic KV shrink.
+    void release_resident(std::uint32_t key, std::vector<Command>& out);
 
     // Frame lending (design §19.3.2): a contiguous run of frames serves another use of the memory
     // (the Vision window) and comes back later. choose_run picks the run of `count` frames whose
@@ -278,7 +283,8 @@ public:
     // evicted elsewhere). Returns the number of evicted experts; `evicted`, when given, receives
     // their keys.
     std::uint32_t lend(std::uint32_t first, std::uint32_t count, std::vector<Command>& out,
-                       std::vector<std::uint32_t>* evicted = nullptr);
+                       std::vector<std::uint32_t>* evicted = nullptr,
+                       bool allow_writeback_evict          = false);
     // Returns the run: capacity grows back and queued experts load into it.
     void give_back(std::uint32_t first, std::uint32_t count, std::vector<Command>& out);
     // Warm start (design §19.3.5 S4b): sets every key's count from `counts` (empty: unchanged), then

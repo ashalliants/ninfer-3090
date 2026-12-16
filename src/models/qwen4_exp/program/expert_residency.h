@@ -30,6 +30,7 @@
 #include "core/vram_budget.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/program/expert_cache/expert_cache.h"
+#include "models/qwen4_exp/program/lent_ram.h"
 #include "models/qwen4_exp/program/ram_slots.h"
 
 #include <cuda_runtime.h>
@@ -65,6 +66,8 @@ public:
         std::vector<std::uint32_t> slots;
         std::function<void(std::uint32_t layer, std::uint32_t first, std::uint32_t count, std::span<std::byte> out)>
             read;
+        std::uint32_t stream_ring_frames = 0; // dedicated tail frames for async DMA prefill streaming (even)
+        bool allow_lend                  = false; // allow temporary frame lending with VRAM->RAM write-back
     };
 
     using SavedState = expert_cache::SavedState;
@@ -152,6 +155,9 @@ public:
     };
     // Frames that may be lent now: backed and above the quarter serving always keeps.
     [[nodiscard]] std::uint32_t lendable() const noexcept;
+    // Partial RAM residency: free and reclaimable write-back slots per layer (min, median, max) and the
+    // VRAM-only experts, for a log line when a lend fits nothing.
+    [[nodiscard]] std::string lend_room_summary() const;
     // Between rounds (nothing in flight on `compute`): waits for the promotion copies, evicts the
     // experts of the cheapest run of `count` frames and uploads the table on `compute`.
     FrameLease lend(std::uint32_t count, cudaStream_t compute);
@@ -190,6 +196,13 @@ public:
     // The pinned slot pool (host address) and its size.
     [[nodiscard]] const std::uint8_t* ram_pool() const noexcept;
     [[nodiscard]] std::uint64_t ram_pool_bytes() const noexcept;
+    // Lends the RAM slots no expert has used yet, one region per layer (lent_ram.h); a layer takes its region
+    // back slot by slot as it hands slots out, lowest first. Once, after place_partial; empty without partial
+    // RAM residency. The regions live as long as the residency: the borrower must stop using them first.
+    [[nodiscard]] std::vector<LentRam*> lend_unused_slots();
+    // Partial RAM residency's dedicated async DMA streaming ring at the tail of frame_base() (0 when off).
+    [[nodiscard]] std::uint32_t stream_ring_first() const noexcept { return frames_; }
+    [[nodiscard]] std::uint32_t stream_ring_frames() const noexcept { return ring_frames_; }
     // Write-backs every residency of this process has issued (tests that cannot reach it).
     [[nodiscard]] static std::uint64_t process_write_backs() noexcept;
     // Promotions this process has copied from slots that a write-back filled.
@@ -269,6 +282,7 @@ private:
     // The pinned slot pool and the slot table's upload block exist only in partial mode, so the
     // default (full) mode pins nothing for them.
     std::optional<PinnedHostBuffer> ram_pool_;
+    std::vector<std::unique_ptr<LentRam>> lent_slots_; // lend_unused_slots: one per layer
     const std::uint8_t* ram_device_ = nullptr; // the pool's device address
     std::optional<PinnedHostBuffer> slots_upload_; // device addresses [keys], uploaded to slots_device_
     DeviceBuffer slots_device_;
@@ -280,6 +294,9 @@ private:
         std::vector<std::pair<std::uint32_t, std::uint32_t>> moves; // (key, frame)
     };
     std::vector<WriteBack> write_backs_;
+    std::uint32_t requested_ring_frames_ = 0;
+    std::uint32_t ring_frames_           = 0;
+    bool partial_lend_                   = false;
     std::vector<expert_cache::CacheController::Command> landed_commands_;
 };
 

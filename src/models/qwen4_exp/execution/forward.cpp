@@ -6,6 +6,7 @@
 // projections are BF16 rows projected in FP32.
 
 #include "ops/linear/common/sm70_tensor_core.h"
+#include "ops/linear/ggml/ggml_tensor_core_sm70.h"
 #include "ops/linear/ggml/ggml_dispatch.h"
 #include "models/qwen4_exp/execution/forward.h"
 
@@ -36,6 +37,8 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include <algorithm>
+#include <limits>
+#include <cstdlib>
 #include <cmath>
 #include <span>
 #include <stdexcept>
@@ -81,6 +84,11 @@ void project_pair(const Tensor& x, const LinearParameters& a, const LinearParame
         ops::linear_pair(x, a.weight, b.weight, out_a, out_b, s);
         return;
     }
+    if (a.weight.layout == QuantLayout::GgmlBlocks && b.weight.layout == QuantLayout::GgmlBlocks &&
+        ops::allows_a8(a.policy) && ops::allows_a8(b.policy) &&
+        ops::detail::ggml_tensor_core_linear_pair(x, a.weight, b.weight, out_a, out_b, &work, s)) {
+        return;
+    }
     project(x, a, out_a, work, s, ggml_decode_mma);
     project(x, b, out_b, work, s, ggml_decode_mma);
 }
@@ -103,6 +111,14 @@ Tensor swiglu(const LinearParameters& gate, const LinearParameters& up, const Li
     Tensor g = tensors.alloc(DType::BF16, {I, T});
     Tensor u = tensors.alloc(DType::BF16, {I, T});
     project_pair(x, gate, up, g, u, scratch, s, ggml_decode_mma);
+#if defined(NINFER_SM70)
+    // Volta (volta-revival port): the fused SwiGLU + Q8_0 down projection (linear_swiglu_q8_k512 serves sm_70 only).
+    if (lora == nullptr && !ggml_decode_mma && down.weight.qtype == QType::GGML_Q8_0 && I == 512 &&
+        ops::allows_a8(down.policy) && T >= 1 && T <= 16) {
+        Tensor out = tensors.alloc(DType::BF16, {H, T});
+        if (ops::linear_swiglu_q8_k512(g, u, down.weight, out, s)) { return out; }
+    }
+#endif
     Tensor product = tensors.alloc(DType::BF16, {I, T});
     ops::silu_mul(g, u, product, s);
     Tensor out = tensors.alloc(DType::BF16, {H, T});
@@ -515,8 +531,22 @@ std::size_t Forward::shared_expert_workspace_bytes(const TextConfig& c, std::int
     // The sm_70 tensor-core route's staging instead, when it is on (ops/linear/common/sm70_tensor_core.h), and at
     // decode widths the sm_70 staged GGML route's (its input cast once, plus the arena's alignment slack; zero
     // elsewhere). Q8_0 stands for every format that route takes; the affine Q4_K and Q5_K take none.
+    std::size_t tc_wide = 0;
+    if (ops::detail::sm70_tensor_cores_enabled() && columns >= 1024) {
+        const std::size_t slice = static_cast<std::size_t>(std::min<std::int32_t>(columns, 4096));
+        const std::size_t gu_r  = static_cast<std::size_t>(2) * intermediate;
+        const std::size_t h     = static_cast<std::size_t>(c.hidden_size);
+        const std::size_t i     = static_cast<std::size_t>(intermediate);
+        const std::size_t gu_b  = aligned(gu_r * h * 2) + aligned(gu_r * 4) + aligned(slice * h * 2) +
+                                  aligned(slice * gu_r * 2) + aligned(slice * 4) +
+                                  ops::detail::kSm70CublasWorkspaceBytes + 6 * 256;
+        const std::size_t dn_b  = aligned(h * i * 2) + aligned(h * 4) + aligned(slice * i * 2) +
+                                  aligned(slice * h * 2) + aligned(slice * 4) +
+                                  ops::detail::kSm70CublasWorkspaceBytes + 6 * 256;
+        tc_wide = std::max(gu_b, dn_b);
+    }
     return std::max({aligned(k * t) + aligned(k / 32 * t * sizeof(float)),
-                     ops::detail::sm70_tensor_core_workspace_bound(static_cast<int>(k), columns),
+                     ops::detail::sm70_tensor_core_workspace_bound(static_cast<int>(k), columns), tc_wide,
                      ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(c.hidden_size), columns),
                      ops::detail::ggml_decode_staging_bytes(QType::GGML_Q8_0, static_cast<std::int32_t>(intermediate),
                                                             columns)});
@@ -536,11 +566,43 @@ std::size_t Forward::shared_expert_scratch_bytes(const MoeParameters& p, std::in
         bytes = std::max(bytes, ops::linear_workspace_capacity_bytes(linear->weight.qtype, linear->weight.n,
                                                                      linear->weight.k, linear->policy, first, last));
     }
+    // On sm_70 prefill, allow the side stream's shared expert to widen its tensor-core slice up to 4096 tokens
+    // (and fuse shared_gate + shared_up into one GEMM) instead of slicing 8192-token calls into 16x512-token GEMMs.
+    if (ops::detail::sm70_tensor_cores_enabled() && last >= 1024) {
+        const auto aligned      = [](std::size_t n) { return (n + 255) / 256 * 256; };
+        const std::size_t slice = static_cast<std::size_t>(std::min<std::int32_t>(last, 4096));
+        const std::size_t gu_r  = static_cast<std::size_t>(p.shared_gate.weight.n + p.shared_up.weight.n);
+        const std::size_t gu_k  = static_cast<std::size_t>(p.shared_gate.weight.k);
+        const std::size_t dn_r  = static_cast<std::size_t>(p.shared_down.weight.n);
+        const std::size_t dn_k  = static_cast<std::size_t>(p.shared_down.weight.k);
+        const std::size_t gu_b  = aligned(gu_r * gu_k * 2) + aligned(gu_r * 4) + aligned(slice * gu_k * 2) +
+                                  aligned(slice * gu_r * 2) + aligned(slice * 4) +
+                                  ops::detail::kSm70CublasWorkspaceBytes + 6 * 256;
+        const std::size_t dn_b  = aligned(dn_r * dn_k * 2) + aligned(dn_r * 4) + aligned(slice * dn_k * 2) +
+                                  aligned(slice * dn_r * 2) + aligned(slice * 4) +
+                                  ops::detail::kSm70CublasWorkspaceBytes + 6 * 256;
+        bytes = std::max({bytes, gu_b, dn_b});
+    }
     return bytes;
 }
 
+bool Forward::residual_outside(const WorkspaceArena* arena, std::int32_t columns) const noexcept {
+    return arena != nullptr && columns > 0 &&
+           static_cast<std::size_t>(config_.residual_width()) * static_cast<std::size_t>(columns) * 2 <= arena->capacity();
+}
+
+std::int32_t Forward::gdn_slice_columns(std::int32_t columns) const noexcept {
+    const bool fp32_state = !state_.gdn_recurrent.empty() && state_.gdn_recurrent.front().dtype == DType::FP32;
+    static const std::int32_t slice = [] {
+        const char* value = std::getenv("NINFER_GDN_SLICE_COLUMNS");
+        const int parsed  = value != nullptr && *value != '\0' ? std::atoi(value) : kGdnSliceColumns;
+        return parsed <= 0 ? std::numeric_limits<std::int32_t>::max() : std::max(64, parsed / 64 * 64);
+    }();
+    return fp32_state && columns > slice ? slice : columns;
+}
+
 std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t max_visible_keys,
-                                          DeviceExecutionView execution) const {
+                                          DeviceExecutionView execution, bool residual_outside) const {
     const TextConfig& c = config_;
     const std::size_t bound =
         workspace_bytes(c, columns, max_visible_keys, execution, moe_precast_input_) +
@@ -568,8 +630,8 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
         r.scratch(ops::hyper_connection_mix_workspace_capacity_bytes(p.down.weight, p.up.weight, p.down.policy,
                                                                      dim(c.hc.streams), dim(c.hc.rank), t));
     };
-    // run_front: the residual, then the embedding's scope.
-    r.alloc(W * T * bf);
+    // run_front: the residual (unless another arena holds it), then the embedding's scope.
+    if (!residual_outside) { r.alloc(W * T * bf); }
     const std::size_t residual_end = r.off;
     r.scratch(H * T * bf);
     const auto& g = c.gdn;
@@ -593,32 +655,36 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
             r.off = residual_end;
         }
         r.alloc(S * T * f); // inject
+        r.alloc(H * T * bf); // layer(): the mixer's output, below the mixer's own scope
+        const std::size_t mixer_end = r.off;
         mix(block.attn_hc);
         if (c.layer_types[l] == MixerKind::Gdn) {
             const auto& p = std::get<GdnParameters>(block.mixer);
-            r.alloc(C * T * bf);
             r.alloc(VW * T * bf);
+            r.alloc(NV * T * f);
+            r.alloc(NV * T * f);
+            r.alloc(KW * T * bf);
+            r.alloc(KW * T * bf);
+            r.alloc(VW * T * bf);
+            const std::size_t conv_end = r.off; // gdn(): the convolution's scope
+            r.alloc(C * T * bf);
             r.scratch(std::max(linear(p.qkv), linear(p.z)));
             r.alloc(2 * NV * T * bf);
             r.scratch(linear(p.control));
-            r.alloc(NV * T * f);
-            r.alloc(NV * T * f);
-            if (NV != 48) { // gdn(): the gates split out when they are not packed
+            if (NV != 48 && NV != 32) { // gdn(): the gates split out when they are not packed
                 r.alloc(NV * T * bf);
                 r.alloc(NV * T * bf);
             }
-            r.alloc(KW * T * bf);
-            r.alloc(KW * T * bf);
-            r.alloc(VW * T * bf);
+            r.off = conv_end;
             if (!gdn_head_map_) {
                 r.alloc(DK * NV * T * bf);
                 r.alloc(DK * NV * T * bf);
             }
             r.alloc(DV * NV * T * bf);
             const auto qk_heads = dim(gdn_head_map_ ? g.key_heads : g.value_heads);
-            r.scratch(ops::gated_delta_net_workspace_capacity_bytes(qk_heads, dim(g.value_heads), 1, columns));
+            r.scratch(ops::gated_delta_net_workspace_capacity_bytes(qk_heads, dim(g.value_heads), 1,
+                                                                    gdn_slice_columns(columns)));
             r.alloc(DV * NV * T * bf);
-            r.alloc(H * T * bf);
             r.scratch(linear(p.output));
         } else {
             const auto& p = std::get<AttentionParameters>(block.mixer);
@@ -644,9 +710,9 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
             r.scratch(ops::qsa_attention_workspace_capacity_bytes({dim(a.head_dim), dim(a.heads), dim(a.kv_heads)},
                                                                   geometry, KvCacheStorage::Int8Group64, 1, columns,
                                                                   execution));
-            r.alloc(H * T * bf);
             r.scratch(linear(p.output));
         }
+        r.off = mixer_end; // layer(): the mixer's input and temporaries are released
         // The feed-forward (above kHcInt8MaxColumns there is no fused read): its input mix, then
         // moe() or dense_ffn().
         mix(block.mlp_hc);
@@ -683,17 +749,17 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
         r.alloc(ops::moe_dispatch_bytes(dim(E), dim(K * T)));
         r.alloc(H * K * T * bf);
         const std::int32_t max_jobs = std::min(dim(E), dim(K * T));
-        r.alloc(ops::moe_experts_workspace_bytes(max_jobs, dim(K * T), columns, moe_precast_input_));
+        r.alloc(experts_workspace_bytes(dim(H), max_jobs, dim(K * T), columns, moe_precast_input_));
         if (!side_) { shared_tensors(true); }
-        r.alloc(H * T * bf);
+        // moe()'s result is written over the mixer's output (feed_forward).
     }
-    // run_back: the drafter's cells (mtp_cells: sub-chunks of at most kMtpChunkColumns of the call's
+    // run_back: the drafter's cells (mtp_cells: sub-chunks of at most mtp_chunk_columns(columns) of the call's
     // columns and a prepended cell; mtp_block with kv_only returns after mtp_attention's KV append),
     // then the final mix and the gathered logit columns.
     r.off = residual_end;
     if (parameters_.mtp) {
         const auto& p         = *parameters_.mtp;
-        const std::int32_t n  = std::min(columns + 1, kMtpChunkColumns);
+        const std::int32_t n  = std::min(columns + 1, mtp_chunk_columns(columns));
         const std::size_t N   = static_cast<std::size_t>(n);
         const auto rows       = [&](std::size_t width) { // project_rows: FP32 rows, then their BF16 cast
             r.alloc(width * N * f);
@@ -771,6 +837,10 @@ void Forward::head_logits(const Tensor& x, Tensor& logits) const {
     ops::projection_fp32(x, parameters_.output_head, logits, device_.stream);
 }
 
+void Forward::head_draft_logits(const Tensor& x, Tensor& logits) const {
+    ops::projection_fp32(x, draft_head_.qdata != nullptr ? draft_head_ : parameters_.output_head, logits, device_.stream);
+}
+
 std::uint32_t Forward::rows_layer() const noexcept {
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
         if (parameters_.layers[l].ple) { return l; }
@@ -786,7 +856,12 @@ void Forward::run_front(const ForwardBatch& batch, std::uint32_t end, const Forw
         throw std::invalid_argument("Qwen4Exp forward: batch geometry is invalid");
     }
     work_->reset();
-    residual_ = work_->alloc(DType::BF16, {W, T});
+    if (residual_outside(residual_work_, T)) {
+        residual_work_->reset();
+        residual_ = residual_work_->alloc(DType::BF16, {W, T});
+    } else {
+        residual_ = work_->alloc(DType::BF16, {W, T});
+    }
     segment_rope_.clear();
     if (!batch.segments.empty()) {
         if (!rows_ || batch.verify != nullptr || batch.vision != nullptr || drafter_taps_ != nullptr ||
@@ -868,18 +943,29 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     const LoraLayerScope lora(*this, layer, batch.lora, T);
     if (block.ple) { ple(*block.ple, residual, batch); }
     Tensor inject = work_->alloc(DType::FP32, {dim(config_.hc.streams), T});
-    Tensor xa     = mix(block.attn_hc, residual, &inject);
-    drafter_tap(layer, xa);
-    const std::uint32_t compact = config_.compact_layer_indices[layer];
-    Tensor y = config_.layer_types[layer] == MixerKind::Gdn
-                   ? gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch)
-                   : attention(std::get<AttentionParameters>(block.mixer), xa, compact, batch);
+    // The mixer's output is allocated before its input and its temporaries, so that those are released before the
+    // feed-forward allocates: at prefill widths they were 60 KiB a token of the 161 a wide call's workspace peaked
+    // at (in the MoE), and a call's width is what the free VRAM holds of it.
+    Tensor y = work_->alloc(DType::BF16, {dim(config_.hidden_size), T});
+    {
+        auto mixer = work_->scope();
+        Tensor xa  = mix(block.attn_hc, residual, &inject);
+        drafter_tap(layer, xa);
+        const std::uint32_t compact = config_.compact_layer_indices[layer];
+        if (config_.layer_types[layer] == MixerKind::Gdn) {
+            gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch, y);
+        } else {
+            attention(std::get<AttentionParameters>(block.mixer), xa, compact, batch, y);
+        }
+        if (tap != nullptr) {
+            copy_tap(tap->mixer_inputs, layer, xa, s);
+            copy_tap(tap->mixer_outputs, layer, y, s);
+        }
+    }
     Tensor* route_tap = tap != nullptr && tap->routes != nullptr && block.moe ? &tap->routes->at(layer) : nullptr;
     const auto [xm, ym] = feed_forward(block, layer, y, inject, residual, route_tap, cpu_channels(batch));
     steer(layer, residual, batch.steer);
     if (tap != nullptr) {
-        copy_tap(tap->mixer_inputs, layer, xa, s);
-        copy_tap(tap->mixer_outputs, layer, y, s);
         copy_tap(tap->moe_inputs, layer, xm, s);
         copy_tap(tap->moe_outputs, layer, ym, s);
         copy_tap(tap->residuals, layer, residual, s);
@@ -938,9 +1024,22 @@ void Forward::steer(std::uint32_t layer, Tensor& residual, const Tensor& select)
                            /*row_columns=*/1, device_.stream);
 }
 
-Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject) {
+Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, const Tensor* inject_y) {
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     Tensor x = work_->alloc(DType::BF16, {H, T});
+    if (inject_y != nullptr) {
+        // hyper_connection_inject(*inject_y, *inject, residual) first; the BF16 form does it where it reads.
+        Tensor target = residual;
+        if (hc_int8_ != nullptr && T <= ops::kHcInt8MaxColumns) {
+            ops::hyper_connection_inject(*inject_y, *inject, target, device_.stream);
+        } else {
+            ops::hyper_connection_inject_mix(*inject_y, *inject, target, p.norm, p.down.weight, p.up.weight,
+                                             p.down.policy, dim(config_.hc.streams), dim(config_.hc.rank),
+                                             config_.rms_norm_eps, x, p.combine ? inject : nullptr, *work_,
+                                             device_.stream);
+            return x;
+        }
+    }
     if (hc_int8_ != nullptr && T <= ops::kHcInt8MaxColumns) {
         // --hc-int8: decode-width calls read the int8 copies; wider ones keep the BF16 weights.
         const HcInt8Mixer& copies = hc_int8_->at(p);
@@ -1059,23 +1158,30 @@ void Forward::project_verify(const Tensor& x, const LinearParameters& p, Tensor&
     }
 }
 
-Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch) {
+Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch, Tensor y) {
     const cudaStream_t s = device_.stream;
     const auto& g        = config_.gdn;
-    const std::int32_t T = x.ne[1], H = dim(config_.hidden_size);
+    const std::int32_t T = x.ne[1];
     const std::int32_t C = dim(g.conv_channels()), KW = dim(g.key_width()), VW = dim(g.value_width());
     const std::int32_t NV = dim(g.value_heads), NK = dim(g.key_heads), DK = dim(g.key_head_dim),
                        DV = dim(g.value_head_dim);
     // A verification call projects its convolution inputs straight into the replay records.
     GdnReplayRecordLayer records;
     if (batch.verify != nullptr) { records = batch.verify->gdn.layer(static_cast<std::int32_t>(index), 1); }
+    // What the recurrence and the output read first, then (in a scope of their own, released before the recurrence
+    // takes its scratch) the convolution's input and the control rows.
+    Tensor z    = work_->alloc(DType::BF16, {VW, T});
+    Tensor gate = work_->alloc(DType::FP32, {NV, T});
+    Tensor beta = work_->alloc(DType::FP32, {NV, T});
+    Tensor q    = work_->alloc(DType::BF16, {KW, T});
+    Tensor k    = work_->alloc(DType::BF16, {KW, T});
+    Tensor v    = work_->alloc(DType::BF16, {VW, T});
+    {
+    auto conv_scope = work_->scope();
     Tensor qkv = batch.verify != nullptr ? records.conv.view({C, T}) : work_->alloc(DType::BF16, {C, T});
-    Tensor z   = work_->alloc(DType::BF16, {VW, T});
     project_pair(x, p.qkv, p.z, qkv, z, *work_, s, ggml_decode_mma_);
     Tensor ab = work_->alloc(DType::BF16, {2 * NV, T});
     project_verify(x, p.control, ab, batch.verify != nullptr);
-    Tensor gate = work_->alloc(DType::FP32, {NV, T});
-    Tensor beta = work_->alloc(DType::FP32, {NV, T});
     // a and b straight from the control projection's halves (no split); the gates are computed in
     // the convolution's launch below.
     const bool packed_gates = NV == 48 || NV == 32; // the gate job's head counts (gdn_gate_job.h)
@@ -1087,9 +1193,6 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         ops::gdn_gating_decay(a, b, p.decay, p.dt_bias, gate, beta, s);
     }
 
-    Tensor q = work_->alloc(DType::BF16, {KW, T});
-    Tensor k = work_->alloc(DType::BF16, {KW, T});
-    Tensor v = work_->alloc(DType::BF16, {VW, T});
     if (!batch.segments.empty()) {
         // Each segment's convolution and recurrence continue its own slot's state.
         for (const ForwardSegment& segment : batch.segments) {
@@ -1116,6 +1219,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state, conv_out, q, k, v, s);
     }
     }
+    } // conv_scope
     const GdnQk qk     = gdn_qk(q, k, DK, NK, NV, T, gdn_head_map_, *work_, s);
     const std::int32_t NQ = qk.q.ne[1];
     Tensor o = work_->alloc(DType::BF16, {DV, NV, T});
@@ -1142,24 +1246,31 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                                  device_.execution_view(), qk.map);
         }
     } else {
-        ops::gated_delta_net(qk.q, qk.k, v.view({DV, NV, T}), gate, beta, scale, /*normalize_qk=*/true, *work_,
-                             state_.gdn_recurrent.at(index), o, device_.execution_view(), qk.map);
+        // gdn_slice_columns: a wide call's recurrence in slices of whole chunks, one launch's bits.
+        const std::int32_t slice = gdn_slice_columns(T);
+        const Tensor v3          = v.view({DV, NV, T});
+        for (std::int32_t c0 = 0; c0 < T; c0 += slice) {
+            const std::int32_t w = std::min(slice, T - c0);
+            Tensor os            = o.slice(2, c0, w);
+            ops::gated_delta_net(qk.q.slice(2, c0, w), qk.k.slice(2, c0, w), v3.slice(2, c0, w), gate.slice(1, c0, w),
+                                 beta.slice(1, c0, w), scale, /*normalize_qk=*/true, *work_,
+                                 state_.gdn_recurrent.at(index), os, device_.execution_view(), qk.map);
+        }
     }
     Tensor normed = work_->alloc(DType::BF16, {DV, NV * T});
     ops::gated_rmsnorm(o.view({DV, NV * T}), p.norm, z.view({DV, NV * T}),
                        g.output_gate == GateActivation::Sigmoid ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu,
                        config_.rms_norm_eps, normed, device_.execution_view());
-    Tensor y = work_->alloc(DType::BF16, {H, T});
     project(normed.view({VW, T}), p.output, y, *work_, s, ggml_decode_mma_);
     adapt_mixer_output(normed.view({VW, T}), y);
     return y;
 }
 
 Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::uint32_t index,
-                          const ForwardBatch& batch) {
+                          const ForwardBatch& batch, Tensor y) {
     const cudaStream_t s = device_.stream;
     const auto& a        = config_.attention;
-    const std::int32_t T = x.ne[1], H = dim(config_.hidden_size);
+    const std::int32_t T = x.ne[1];
     const std::int32_t D = dim(a.head_dim), NH = dim(a.heads), KVH = dim(a.kv_heads), QW = dim(a.query_width());
     const std::int32_t IH = dim(config_.qsa.index_heads), ID = dim(config_.qsa.index_head_dim);
     // Query and gate rows interleave per head: [D query rows, D gate rows] for each of NH heads.
@@ -1235,7 +1346,6 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::ui
                                device_.execution_view());
         }
         ops::sigmoid_mul(gate, out, s);
-        Tensor y = work_->alloc(DType::BF16, {H, T});
         project(out.view({QW, T}), p.output, y, *work_, s, ggml_decode_mma_);
         adapt_mixer_output(out.view({QW, T}), y);
         return y;
@@ -1251,14 +1361,14 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::ui
     Tensor selected = work_->alloc(DType::I32, {top, T});
     Tensor counts   = work_->alloc(DType::I32, {T});
     ops::qsa_select_blocks(iq, batch.positions, kv_.block_table, kv_.pooled.at(index), geometry,
-                           {kv_.max_visible_keys}, *work_, selected, counts, device_.execution_view());
+                           {kv_.max_visible_keys}, *work_, selected, counts, device_.execution_view(),
+                           std::min(batch.positions_end, kv_.max_visible_keys));
     Tensor out = work_->alloc(DType::BF16, {D, NH, T});
     ops::qsa_attention(qn, batch.positions, selected, counts, {D, NH, KVH}, geometry,
                        static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), cache, *work_, out,
                        device_.execution_view());
     // Output gate: out * sigmoid(gate), then o_proj.
     ops::sigmoid_mul(gate, out, s);
-    Tensor y = work_->alloc(DType::BF16, {H, T});
     project(out.view({QW, T}), p.output, y, *work_, s, ggml_decode_mma_);
     adapt_mixer_output(out.view({QW, T}), y);
     return y;
@@ -1281,9 +1391,11 @@ std::pair<Tensor, Tensor> Forward::feed_forward(const BlockParameters& block, st
         Tensor ym = moe(*block.moe, read.x, layer, route_tap, cpu, &read, &read.inject, &residual);
         return {read.x, ym};
     }
-    ops::hyper_connection_inject(y, inject, residual, device_.stream);
-    Tensor xm = mix(block.mlp_hc, residual, &inject);
-    Tensor ym = block.moe ? moe(*block.moe, xm, layer, route_tap, cpu, nullptr, &inject, &residual)
+    // The inject of the mixer's output and the feed-forward's mix, one Op: at prefill widths it reads the residual
+    // once for both.
+    Tensor xm = mix(block.mlp_hc, residual, &inject, &y);
+    // The mixer's output is in the residual now: the MoE's result takes its place.
+    Tensor ym = block.moe ? moe(*block.moe, xm, layer, route_tap, cpu, nullptr, &inject, &residual, &y)
                           : dense_ffn(*block.dense, xm, inject, residual);
     return {xm, ym};
 }
@@ -1298,9 +1410,18 @@ Tensor Forward::dense_ffn(const DenseFfnParameters& p, const Tensor& x, const Te
     return y;
 }
 
+std::size_t Forward::experts_workspace_bytes(std::int32_t hidden, std::int32_t max_jobs, std::int32_t entries,
+                                             std::int32_t columns, bool precast) {
+    if (hidden == ops::offloaded_moe::kQwen4A3bShape.hidden) {
+        return ops::moe_experts_narrow_workspace_bytes(ops::offloaded_moe::kQwen4A3bShape, max_jobs, entries, columns,
+                                                       precast);
+    }
+    return ops::moe_experts_workspace_bytes(max_jobs, entries, columns, precast);
+}
+
 Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                     const std::vector<ops::MoeCpuChannel>* cpu_leg, const MoeRead* read, const Tensor* inject,
-                    Tensor* residual) {
+                    Tensor* residual, const Tensor* y_out) {
     const cudaStream_t s = device_.stream;
     const auto& m        = *config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
@@ -1332,6 +1453,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             throw std::runtime_error("Qwen4Exp forward: route tap copy failed");
         }
     };
+    ops::MoeA8Input fused_precast{};
     if (read != nullptr) {
         // ForwardOptions::hc_fused_read: routed and dispatched (and logged) by the read.
         routing  = read->routing;
@@ -1353,9 +1475,29 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         const DeviceSpan dispatch_bytes = work_->alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
         dispatch                        = ops::carve_moe_dispatch(dispatch_bytes.data, E, K * T);
         if (moe_fused_route_) {
-            // ForwardOptions::moe_fused_route: one launch for a call of at most 8 columns, the two Ops
-            // otherwise; the tap then copies the same ids.
-            ops::moe_route_dispatch(logits, K, routing, dispatch, log, s);
+            // ForwardOptions::moe_fused_route: one launch for a call of at most 16 columns, the two Ops
+            // otherwise; the tap then copies the same ids. When staging is bypassed (full VRAM cache)
+            // and precast is active on Qwen4 decode/verify, piggyback precast onto the idle SMs of
+            // route_dispatch_256_kernel so precast_kernel takes 0 ms!
+            // Volta only (volta-revival port): moe_route_dispatch_precast's fused route is sm_70's.
+#if defined(NINFER_SM70)
+            constexpr bool kFusedPrecast = true;
+#else
+            constexpr bool kFusedPrecast = false;
+#endif
+            if (kFusedPrecast && moe_precast_input_ && experts_.staging_slots == 0 &&
+                H == ops::offloaded_moe::kQwen4A3bShape.hidden && T <= ops::kMoeRouteDispatchColumns &&
+                E <= 256 && K * T <= 128) {
+                const DeviceSpan q_span = work_->alloc_bytes(static_cast<std::size_t>(T) * H);
+                const DeviceSpan d_span = work_->alloc_bytes(static_cast<std::size_t>(T) * (H / 32) * sizeof(float));
+                auto* q_ptr             = static_cast<std::int8_t*>(q_span.data);
+                auto* d_ptr             = static_cast<float*>(d_span.data);
+                if (ops::moe_route_dispatch_precast(logits, K, routing, dispatch, log, x, q_ptr, d_ptr, s)) {
+                    fused_precast = ops::MoeA8Input{q_ptr, d_ptr};
+                }
+            } else {
+                ops::moe_route_dispatch(logits, K, routing, dispatch, log, s);
+            }
             copy_route_tap();
         } else {
             ops::moe_dispatch(routing, E, dispatch, log, s);
@@ -1392,21 +1534,38 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         source.frames = stream->table(layer);
         // A streamed call's misses are the cold set its stream left out (which already encodes the
         // prefill share) and any experts beyond the ring: the CPU takes every one of at most the
-        // channel's max_job_columns (--prefill-cpu-max-columns), slots permitting.
-        if (cpu && cpu_leg == &experts_.prefill_cpu) {
+        // channel's max_job_columns (--prefill-cpu-max-columns), slots permitting. When the stream
+        // covers every miss (no cold set left out), keep the configured share_num/share_den so the
+        // CPU can still assist on RAM-backed small-column experts without stage_kernel fallback.
+        // (Volta only, volta-revival port: other cards take every miss as before.)
+#if defined(NINFER_SM70)
+        const bool keep_share = stream->covers_all();
+#else
+        const bool keep_share = false;
+#endif
+        if (cpu && cpu_leg == &experts_.prefill_cpu && !keep_share) {
             source.cpu.share_num = 1;
             source.cpu.share_den = 1;
         }
         // Every non-resident expert streamed: no staging pass (one pass over every job).
-        if (stream->covers_all()) { source.staging_slots = 0; }
+        // When a lent prefill does not cover every miss, restore staging if full-cache mode cleared it.
+        if (stream->covers_all()) {
+            source.staging_slots = 0;
+            if (!cpu && source.host_slots) {
+                source.host_slots   = 0;
+                source.host_records = source.frame_base;
+            }
+        } else if (source.staging_slots == 0 && source.staging_base != nullptr) {
+            source.staging_slots = 64;
+        }
         stream->before_experts(layer, s);
     }
     Tensor outputs              = work_->alloc(DType::BF16, {H, K * T});
     const std::int32_t max_jobs = std::min(E, K * T);
-    const DeviceSpan expert_ws  =
-        work_->alloc_bytes(ops::moe_experts_workspace_bytes(max_jobs, K * T, T, moe_precast_input_));
-    ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/!cpu,
-                     read != nullptr ? read->cast : ops::MoeA8Input{});
+    const ops::MoeA8Input a8_in = read != nullptr ? read->cast : fused_precast;
+    const bool ws_precast       = moe_precast_input_ && a8_in.codes == nullptr;
+    const DeviceSpan expert_ws = work_->alloc_bytes(experts_workspace_bytes(H, max_jobs, K * T, T, ws_precast));
+    ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/!cpu, a8_in);
     if (stream != nullptr) { stream->after_experts(layer, s); }
 
     if (fork) {
@@ -1419,7 +1578,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     if (cpu) { ops::moe_experts_cpu_wait(x, dispatch, source, max_jobs, expert_ws.data, outputs, s); }
     // ForwardOptions::lora: the selected sequences' routed ablation on every routed expert's output.
     if (lora_ != nullptr && lora_call_.any()) { apply_routed_ablation(*lora_, layer, outputs, K, lora_call_, s); }
-    Tensor y = work_->alloc(DType::BF16, {H, T});
+    Tensor y = y_out != nullptr ? *y_out : work_->alloc(DType::BF16, {H, T});
     if (inject != nullptr && residual != nullptr) {
         ops::moe_combine_inject(outputs, routing, shared, y, *inject, *residual, s);
     } else {
@@ -2038,15 +2197,17 @@ void Forward::mtp_cells(const MtpChunk& chunk, const Tensor& residual) {
     const std::int32_t T = residual.ne[1], W = dim(config_.residual_width());
     const std::int32_t cells = (chunk.prepend ? 1 : 0) + chunk.columns;
     const std::size_t column = static_cast<std::size_t>(W) * 2;
-    if (chunk.columns < 0 || chunk.columns > T || chunk.saved.bytes() != column ||
+    const std::int32_t sub = chunk.subchunk;
+    if (sub <= 0 || sub > mtp_->ones.ne[1] || sub > mtp_chunk_columns(T) ||
+        chunk.columns < 0 || chunk.columns > T || chunk.saved.bytes() != column ||
         (cells > 0 && (chunk.ids.ne[0] != cells || chunk.positions.ne[0] != cells || chunk.rope_positions == nullptr ||
                        chunk.block_start_rope == nullptr))) {
         throw std::invalid_argument("Qwen4Exp forward: MTP chunk does not match the call");
     }
     // Cell v is `saved` (v = 0 when prepending) or call column v - prepend.
     const std::int32_t first_column = chunk.prepend ? -1 : 0;
-    for (std::int32_t begin = 0; begin < cells; begin += kMtpChunkColumns) {
-        const std::int32_t n = std::min(kMtpChunkColumns, cells - begin);
+    for (std::int32_t begin = 0; begin < cells; begin += sub) {
+        const std::int32_t n = std::min(sub, cells - begin);
         auto scope  = work_->scope();
         Tensor rows = work_->alloc(DType::BF16, {W, n});
         auto* out   = static_cast<std::byte*>(rows.data);
@@ -2061,7 +2222,7 @@ void Forward::mtp_cells(const MtpChunk& chunk, const Tensor& residual) {
             CUDA_CHECK(cudaMemcpyAsync(out, static_cast<const std::byte*>(residual.data) + column * from, column * rest,
                                        cudaMemcpyDeviceToDevice, s));
         }
-        const std::int32_t k = begin / kMtpChunkColumns;
+        const std::int32_t k = begin / sub;
         MtpCall call{.residuals        = rows,
                      .ids              = chunk.ids.slice(0, begin, n),
                      .positions        = chunk.positions.slice(0, begin, n),

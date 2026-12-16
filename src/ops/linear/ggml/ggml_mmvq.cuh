@@ -80,16 +80,17 @@ constexpr std::size_t mmvq_shared_bytes() {
 // of the kernel's growth with T. The cast and every row's arithmetic are the plain route's, so the
 // bits are too. Affine formats (Q4_K, Q5_K) also need the group sums, which the stage does not keep.
 template <QType F, int K, int T, bool Residual, class Out = __nv_bfloat16, int Threads = kMmvqThreads,
-          bool Direct = false>
+          bool Direct = false, bool SwiGlu = false, int LanesOverride = 0>
 __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ x,
                                           Out* __restrict__ out, int n, int cta, int ctas, unsigned char* smem,
-                                          const unsigned char* __restrict__ staged = nullptr) {
+                                          const unsigned char* __restrict__ staged = nullptr,
+                                          const __nv_bfloat16* __restrict__ up_x = nullptr) {
     static_assert(std::is_same_v<Out, __nv_bfloat16> || (std::is_same_v<Out, float> && !Residual));
     static_assert(!(Direct && kAffine<F>), "the staged route keeps no group sums");
     constexpr int kWarps      = Threads / 32;
     using Fmt                 = Format<F>;
     constexpr int kSubs       = K / kSubValues;
-    constexpr int kLanes      = mmvq_lanes_per_row(kSubs);
+    constexpr int kLanes      = LanesOverride > 0 ? LanesOverride : mmvq_lanes_per_row(kSubs);
     constexpr int kRowsWarp   = 32 / kLanes;
     constexpr int kSubsLane   = kSubs / kLanes;
     constexpr int kChunks     = mmvq_chunks(kSubsLane);
@@ -152,10 +153,29 @@ __device__ __forceinline__ void mmvq_body(const std::uint8_t* __restrict__ w, co
                                                                          kSubValues * gi + 8 * part)
                                        : make_uint4(0, 0, 0, 0);
                 const std::uint32_t bits[4] = {raw.x, raw.y, raw.z, raw.w};
+                if constexpr (SwiGlu) {
+                    const uint4 raw_u =
+                        real ? *reinterpret_cast<const uint4*>(up_x + static_cast<std::size_t>(t) * K +
+                                                               kSubValues * gi + 8 * part)
+                             : make_uint4(0, 0, 0, 0);
+                    const std::uint32_t ubits[4] = {raw_u.x, raw_u.y, raw_u.z, raw_u.w};
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    value[2 * i]     = __uint_as_float(bits[i] << 16);
-                    value[2 * i + 1] = __uint_as_float(bits[i] & 0xFFFF0000U);
+                    for (int i = 0; i < 4; ++i) {
+                        const float g0 = __uint_as_float(bits[i] << 16);
+                        const float g1 = __uint_as_float(bits[i] & 0xFFFF0000U);
+                        const float u0 = __uint_as_float(ubits[i] << 16);
+                        const float u1 = __uint_as_float(ubits[i] & 0xFFFF0000U);
+                        const float r0 = g0 / (1.0F + expf(-g0)) * u0;
+                        const float r1 = g1 / (1.0F + expf(-g1)) * u1;
+                        value[2 * i]     = __bfloat162float(__float2bfloat16_rn(r0));
+                        value[2 * i + 1] = __bfloat162float(__float2bfloat16_rn(r1));
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        value[2 * i]     = __uint_as_float(bits[i] << 16);
+                        value[2 * i + 1] = __uint_as_float(bits[i] & 0xFFFF0000U);
+                    }
                 }
                 int words[8 / kCastLanes];
                 const float xd = quantize_q8_1_part<kCastLanes>(value, words);
@@ -255,9 +275,40 @@ __global__ void __launch_bounds__(kMmvqThreads, kMmvqMinBlocks)
     mmvq_body<F, K, T, Residual, Out>(w, x, out, n, static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), smem);
 }
 
+template <QType F, int K, int T>
+__global__ void __launch_bounds__(kMmvqThreads, kMmvqMinBlocks)
+    ggml_mmvq_swiglu_kernel(const std::uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ gate,
+                            const __nv_bfloat16* __restrict__ up, __nv_bfloat16* __restrict__ out, int n) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    // For K=512 (kSubs=16), default kLanes=4 launches only 32 CTAs for N=2048 (60% of Volta idle!).
+    // Using kLanes=16 (kSubsLane=1, kRowsCta=16) launches 128 CTAs across all 80 SMs with 1 sub-block/lane.
+    constexpr int kSwigluLanes = (K == 512) ? 16 : 0;
+    mmvq_body<F, K, T, false, __nv_bfloat16, kMmvqThreads, false, true, kSwigluLanes>(
+        w, gate, out, n, static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), smem, nullptr, up);
+}
+
+template <QType F, int K, int T>
+void launch_mmvq_swiglu_instance(const std::uint8_t* w, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                                 __nv_bfloat16* out, int n, cudaStream_t stream) {
+    constexpr std::size_t kShared = mmvq_shared_bytes<F, K, T>();
+    constexpr int kLanes          = (K == 512) ? 16 : mmvq_lanes_per_row(K / kSubValues);
+    constexpr int kRowsCta        = kMmvqWarps * (32 / kLanes);
+    const int resident            = cuda_device_value_once([] {
+        auto kernel = ggml_mmvq_swiglu_kernel<F, K, T>;
+        int device = 0, sms = 0, per_sm = 0;
+        cudaGetDevice(&device);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kMmvqThreads, kShared);
+        return sms * (per_sm > 0 ? per_sm : 1);
+    });
+    const int blocks = (n + kRowsCta - 1) / kRowsCta;
+    const int grid   = blocks < resident ? blocks : resident;
+    ggml_mmvq_swiglu_kernel<F, K, T><<<grid, kMmvqThreads, kShared, stream>>>(w, gate, up, out, n);
+}
+
 // Two matrices of one input in one launch (linear_pair): CTAs [0, first_ctas) compute the first
 // ([n1, K]), the rest the second ([n2, K]), each with the single kernel's body.
-template <QType F1, QType F2, int K, int T>
+template <QType F1, QType F2, int K, int T, int LanesOverride = 0>
 __global__ void __launch_bounds__(kMmvqThreads, kMmvqMinBlocks)
     ggml_mmvq_pair_kernel(const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w2,
                           const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out1,
@@ -267,13 +318,15 @@ __global__ void __launch_bounds__(kMmvqThreads, kMmvqMinBlocks)
     if constexpr (F1 == F2) {
         // One copy of the body (half the code; see mmvq_body): the CTA picks its matrix's operands.
         const bool second = cta >= first_ctas;
-        mmvq_body<F1, K, T, false>(second ? w2 : w1, x, second ? out2 : out1, second ? n2 : n1,
-                                   second ? cta - first_ctas : cta,
-                                   second ? static_cast<int>(gridDim.x) - first_ctas : first_ctas, smem);
+        mmvq_body<F1, K, T, false, __nv_bfloat16, kMmvqThreads, false, false, LanesOverride>(
+            second ? w2 : w1, x, second ? out2 : out1, second ? n2 : n1, second ? cta - first_ctas : cta,
+            second ? static_cast<int>(gridDim.x) - first_ctas : first_ctas, smem);
     } else if (cta < first_ctas) {
-        mmvq_body<F1, K, T, false>(w1, x, out1, n1, cta, first_ctas, smem);
+        mmvq_body<F1, K, T, false, __nv_bfloat16, kMmvqThreads, false, false, LanesOverride>(
+            w1, x, out1, n1, cta, first_ctas, smem);
     } else {
-        mmvq_body<F2, K, T, false>(w2, x, out2, n2, cta - first_ctas, static_cast<int>(gridDim.x) - first_ctas, smem);
+        mmvq_body<F2, K, T, false, __nv_bfloat16, kMmvqThreads, false, false, LanesOverride>(
+            w2, x, out2, n2, cta - first_ctas, static_cast<int>(gridDim.x) - first_ctas, smem);
     }
 }
 
@@ -342,6 +395,34 @@ void launch_mmvq_pair_instance(const std::uint8_t* w1, const std::uint8_t* w2, c
         return sms * (per_sm > 0 ? per_sm : 1);
     });
     const int needed1 = (n1 + kRowsCta - 1) / kRowsCta, needed2 = (n2 + kRowsCta - 1) / kRowsCta;
+#if defined(NINFER_SM70)
+    // For small Q8_0 K=2048 pairs (e.g. shared_gate + shared_up: [512, 512, 2048]), default kLanes=16
+    // launches only 64 CTAs on 80 SMs (20% of Volta idle!). Switching to kLanes=32 (kRowsCta=8, kSubsLane=2)
+    // launches 128 CTAs across all 80 SMs with half the sequential DP4A iterations per row!
+    if constexpr (F1 == QType::GGML_Q8_0 && F2 == QType::GGML_Q8_0 && K == 2048 && T <= 4) {
+        if (needed1 + needed2 < 80) {
+            constexpr int kWideRowsCta = kMmvqWarps; // 32 lanes/row -> 1 row/warp -> 8 rows/CTA
+            const int w1_ctas = (n1 + kWideRowsCta - 1) / kWideRowsCta;
+            const int w2_ctas = (n2 + kWideRowsCta - 1) / kWideRowsCta;
+            const int w_res   = cuda_device_value_once([] {
+                auto kernel = ggml_mmvq_pair_kernel<F1, F2, K, T, 32>;
+                int device = 0, sms = 0, per_sm = 0;
+                cudaGetDevice(&device);
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kMmvqThreads, kShared);
+                return sms * (per_sm > 0 ? per_sm : 1);
+            });
+            const int ws1 = n1 == n2 ? std::max(1, w_res / 2)
+                                     : static_cast<int>(static_cast<long long>(w_res) * n1 / (n1 + n2));
+            const int we1 = std::max(1, std::min(w1_ctas, ws1));
+            const int we2 = n1 == n2 ? we1 : std::max(1, std::min(w2_ctas, w_res - we1));
+            ggml_mmvq_pair_kernel<F1, F2, K, T, 32>
+                <<<we1 + we2, kMmvqThreads, kShared, stream>>>(w1, w2, x, out1, out2, n1, n2, we1);
+            mmvq_check(cudaGetLastError(), "pair wide launch");
+            return;
+        }
+    }
+#endif
     const int share1  = n1 == n2 ? std::max(1, resident / 2)
                                  : static_cast<int>(static_cast<long long>(resident) * n1 / (n1 + n2));
     const int each1   = std::max(1, std::min(needed1, share1));

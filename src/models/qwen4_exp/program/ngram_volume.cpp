@@ -4,6 +4,9 @@
 
 #include "models/qwen4_exp/program/ngram_volume.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 #include "artifact/formats.h"
 
 #include <algorithm>
@@ -32,9 +35,18 @@ T read_le(const std::byte* p) {
 
 } // namespace
 
+unsigned NgramVolume::cache_bits() noexcept {
+    static const unsigned bits = [] {
+        const char* value = std::getenv("NINFER_NGRAM_CACHE_BITS");
+        if (value == nullptr || *value == '\0') { return 20U; }
+        return static_cast<unsigned>(std::clamp(std::atoi(value), 16, 28));
+    }();
+    return bits;
+}
+
 NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table)
-    : file_(path), table_(table), tags_(std::size_t{1} << kCacheBits, 0xFFFFFFFFU),
-      cache_((std::size_t{1} << kCacheBits) * table.row_bytes) {
+    : file_(path), table_(table), tags_(std::size_t{1} << cache_bits(), 0xFFFFFFFFU),
+      cache_((std::size_t{1} << cache_bits()) * table.row_bytes) {
     if (table.block_bytes < 4096 || table.block_bytes % 4096 != 0 || table.header_bytes % 4096 != 0) {
         throw std::runtime_error(path.string() + ": n-gram blocks and header must be whole 4 KiB pages");
     }
@@ -75,8 +87,7 @@ NgramTableConfig read_ngram_volume_table(const std::filesystem::path& path, cons
 }
 
 NgramVolume::~NgramVolume() {
-    ram_stop_.store(true, std::memory_order_relaxed);
-    if (ram_thread_.joinable()) { ram_thread_.join(); }
+    return_borrowed();
     {
         const std::lock_guard lock(keepalive_mutex_);
         keepalive_stop_ = true;
@@ -103,6 +114,8 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     } reading{reading_};
     const std::size_t row_bytes = table_.row_bytes;
     const std::uint64_t ram_blocks = ram_loaded_.load(std::memory_order_acquire);
+    const std::uint64_t lent_blocks =
+        lent_off_.load(std::memory_order_acquire) ? 0 : lent_loaded_.load(std::memory_order_acquire);
     misses_.clear();
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
@@ -116,7 +129,17 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
                         ram_.get() + block * table_.block_bytes + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
             ++counters_.ram;
         } else {
-            misses_.push_back((static_cast<std::uint64_t>(rows[i] / table_.rows_per_block) << 32U) | i);
+            const LentRam* region  = nullptr;
+            const std::byte* chunk = nullptr;
+            if (const std::byte* at = lent_block(block, lent_blocks, region, chunk); at != nullptr && region->lent(chunk)) {
+                std::memcpy(out.data() + i * row_bytes, at + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
+                // The owner may have taken the chunk while it was copied: only a copy that ended first counts.
+                if (region->lent(chunk)) {
+                    ++counters_.ram;
+                    continue;
+                }
+            }
+            misses_.push_back((block << 32U) | i);
         }
     }
     counters_.rows += rows.size();
@@ -202,6 +225,27 @@ bool NgramVolume::cached(std::span<const std::uint32_t> rows) const noexcept {
     return true;
 }
 
+std::size_t NgramVolume::uncached(std::span<const std::uint32_t> rows) const noexcept {
+    const std::uint64_t ram_blocks = ram_loaded_.load(std::memory_order_acquire);
+    const std::uint64_t lent_blocks =
+        lent_off_.load(std::memory_order_acquire) ? 0 : lent_loaded_.load(std::memory_order_acquire);
+    std::size_t missing            = 0;
+    for (const std::uint32_t row : rows) {
+        if (row >= table_.rows || tags_[slot_of(row)] == row) { continue; }
+        const std::uint64_t block = row / table_.rows_per_block;
+        if (block < ram_blocks) { continue; }
+        const LentRam* region  = nullptr;
+        const std::byte* chunk = nullptr;
+        missing += lent_block(block, lent_blocks, region, chunk) == nullptr || !region->lent(chunk);
+    }
+    return missing;
+}
+
+double NgramVolume::read_rate() const noexcept {
+    const std::uint64_t reads = counters_.reads, ns = counters_.read_ns;
+    return reads < 20000 || ns == 0 ? 100000.0 : static_cast<double>(reads) * 1e9 / static_cast<double>(ns);
+}
+
 NgramVolume::Counters NgramVolume::counters() const noexcept {
     Counters out        = counters_;
     out.keepalive_reads = keepalive_reads_.load(std::memory_order_relaxed);
@@ -221,32 +265,142 @@ void NgramVolume::set_keepalive(std::chrono::milliseconds period, std::chrono::m
 }
 
 void NgramVolume::hold_in_ram(std::uint64_t bytes) {
-    if (ram_ || ram_thread_.joinable()) { throw std::logic_error("n-gram volume: hold_in_ram is called once"); }
+    if (ram_ || ram_thread_.joinable() || borrowed_) { throw std::logic_error("n-gram volume: hold_in_ram is called once"); }
     const std::uint64_t held = ram_bytes(table_, bytes);
     if (held == 0) { return; }
     ram_.reset(static_cast<std::byte*>(::operator new[](held, std::align_val_t{4096})));
-    ram_wanted_ = held / table_.block_bytes;
-    ram_thread_ = std::thread([this] { ram_loader(); });
+    ram_wanted_  = held / table_.block_bytes;
+    ram_running_ = true;
+    ram_thread_  = std::thread([this] { ram_loader(); });
+}
+
+std::uint64_t NgramVolume::borrow(std::span<LentRam* const> regions, std::uint64_t blocks) {
+    if (borrowed_ || !lent_.empty()) { throw std::logic_error("n-gram volume: borrow is called once"); }
+    blocks = std::min(blocks, table_.blocks - ram_wanted_);
+    const std::uint64_t chunk_bytes = kLentChunkBlocks * table_.block_bytes;
+    std::uint64_t next              = ram_wanted_;
+    for (LentRam* region : regions) {
+        if (blocks == 0 || lent_.size() >= 0xFFFFU) { break; }
+        if (region == nullptr || region->base == nullptr) { continue; }
+        // Whole chunks above what the owner uses already, at 4 KiB-aligned addresses (unbuffered reads land there).
+        const auto low  = reinterpret_cast<std::uintptr_t>(region->base) + region->taken.load();
+        const auto high = reinterpret_cast<std::uintptr_t>(region->base) + region->bytes;
+        const auto at   = (low + 4095) / 4096 * 4096;
+        if (at >= high) { continue; }
+        // The last region placed may end in a short chunk (the table's tail, or all that was asked for).
+        const std::uint64_t room  = (high - at) / chunk_bytes * kLentChunkBlocks;
+        const std::uint64_t taken = std::min(room, blocks);
+        if (taken == 0) { continue; }
+        lent_.push_back({region, reinterpret_cast<std::byte*>(at), next, taken});
+        for (std::uint64_t c = 0; c < (taken + kLentChunkBlocks - 1) / kLentChunkBlocks; ++c) {
+            lent_of_.push_back(static_cast<std::uint16_t>(lent_.size() - 1));
+        }
+        next += taken;
+        blocks -= taken;
+        if (taken % kLentChunkBlocks != 0) { break; } // a short chunk ends the borrowed run
+    }
+    lent_blocks_ = next - ram_wanted_;
+    if (lent_blocks_ == 0) { return 0; }
+    const std::lock_guard lock(ram_mutex_);
+    borrowed_ = true;
+    if (!ram_running_ && !ram_stop_.load(std::memory_order_relaxed)) {
+        // hold_in_ram's loading ended already (or there was none): the thread starts again for these.
+        if (ram_thread_.joinable()) { ram_thread_.join(); }
+        ram_running_ = true;
+        ram_thread_  = std::thread([this] { ram_loader(); });
+    }
+    return lent_blocks_;
+}
+
+void NgramVolume::return_borrowed() {
+    lent_off_.store(true, std::memory_order_release);
+    ram_stop_.store(true, std::memory_order_relaxed);
+    if (ram_thread_.joinable()) { ram_thread_.join(); }
+}
+
+std::uint64_t NgramVolume::ram_blocks_loaded() const noexcept {
+    std::uint64_t blocks = ram_loaded_.load(std::memory_order_acquire);
+    if (lent_off_.load(std::memory_order_acquire)) { return blocks; }
+    const std::uint64_t loaded      = lent_loaded_.load(std::memory_order_acquire);
+    const std::uint64_t chunk_bytes = kLentChunkBlocks * table_.block_bytes;
+    for (const Lent& lent : lent_) {
+        const std::uint64_t first = lent.first_block - ram_wanted_;
+        if (first >= loaded) { break; }
+        const std::uint64_t have = std::min(lent.blocks, loaded - first);
+        // Chunks whose first byte the owner has taken back serve no more.
+        const auto at     = reinterpret_cast<std::uintptr_t>(lent.at);
+        const auto floor  = reinterpret_cast<std::uintptr_t>(lent.region->base) + lent.region->taken.load();
+        const std::uint64_t gone =
+            floor > at ? std::min(have, (floor - at + chunk_bytes - 1) / chunk_bytes * kLentChunkBlocks) : 0;
+        blocks += have - gone;
+    }
+    return blocks;
+}
+
+bool NgramVolume::loader_paused() const {
+    if (!reading_.load(std::memory_order_relaxed)) { return false; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return true;
 }
 
 void NgramVolume::ram_loader() {
-    // 8 MiB sequential reads: a few ms each, so a read_rows call waits at most one chunk.
-    constexpr std::uint64_t kChunk = std::uint64_t{8} << 20;
-    const std::uint64_t total      = ram_wanted_ * table_.block_bytes;
-    std::uint64_t at               = 0;
     try {
-        while (at < total && !ram_stop_.load(std::memory_order_relaxed)) {
-            if (reading_.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                continue;
+        load_held();
+        for (;;) {
+            {
+                const std::lock_guard lock(ram_mutex_);
+                if (!borrowed_ || ram_stop_.load(std::memory_order_relaxed) ||
+                    lent_loaded_.load(std::memory_order_relaxed) >= lent_blocks_) {
+                    ram_running_ = false;
+                    return;
+                }
             }
-            const std::uint64_t n = std::min(kChunk, total - at);
-            if (file_.read_direct(table_.header_bytes + at, std::span<std::byte>(ram_.get() + at, n)) != n) { return; }
-            at += n;
-            ram_loaded_.store(at / table_.block_bytes, std::memory_order_release);
+            load_borrowed();
         }
     } catch (...) {
         // The loaded blocks keep serving; the rest read from the volume as without hold_in_ram.
+        const std::lock_guard lock(ram_mutex_);
+        ram_running_ = false;
+        ram_stop_.store(true, std::memory_order_relaxed);
+    }
+}
+
+void NgramVolume::load_held() {
+    // 8 MiB sequential reads: a few ms each, so a read_rows call waits at most one chunk.
+    constexpr std::uint64_t kChunk = std::uint64_t{8} << 20;
+    const std::uint64_t total      = ram_wanted_ * table_.block_bytes;
+    std::uint64_t at               = ram_loaded_.load(std::memory_order_relaxed) * table_.block_bytes;
+    while (at < total && !ram_stop_.load(std::memory_order_relaxed)) {
+        if (loader_paused()) { continue; }
+        const std::uint64_t n = std::min(kChunk, total - at);
+        if (file_.read_direct(table_.header_bytes + at, std::span<std::byte>(ram_.get() + at, n)) != n) {
+            throw std::runtime_error("n-gram volume: short read while loading into RAM");
+        }
+        at += n;
+        ram_loaded_.store(at / table_.block_bytes, std::memory_order_release);
+    }
+}
+
+void NgramVolume::load_borrowed() {
+    // One chunk (2 MiB) a read, under its region's lock: the owner taking a slot back waits at most that read.
+    std::uint64_t done = lent_loaded_.load(std::memory_order_relaxed);
+    while (done < lent_blocks_ && !ram_stop_.load(std::memory_order_relaxed)) {
+        if (loader_paused()) { continue; }
+        const Lent& lent        = lent_[lent_of_[done / kLentChunkBlocks]];
+        const std::uint64_t in  = ram_wanted_ + done - lent.first_block;
+        const std::uint64_t n   = std::min(kLentChunkBlocks, lent.blocks - in);
+        std::byte* const chunk  = lent.at + in * table_.block_bytes;
+        {
+            const std::lock_guard lock(lent.region->writing);
+            if (lent.region->lent(chunk)) {
+                const std::span<std::byte> into(chunk, n * table_.block_bytes);
+                if (file_.read_direct(table_.header_bytes + (ram_wanted_ + done) * table_.block_bytes, into) != into.size()) {
+                    throw std::runtime_error("n-gram volume: short read while loading into lent RAM");
+                }
+            }
+        }
+        done += n;
+        lent_loaded_.store(done, std::memory_order_release);
     }
 }
 

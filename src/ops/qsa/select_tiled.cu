@@ -14,12 +14,16 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
+#include "ops/linear/common/sm70_tensor_core.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -195,6 +199,153 @@ __global__ void __launch_bounds__(kScoreThreads)
         stage ^= 1;
     }
     cp_wait<0>();
+}
+
+// On Volta, one m8n8k4 warp instruction covers four 8x8 quadrants of a 16x16 tile.
+// Each CTA stages its queries once and advances through 64 keys at a time.
+struct alignas(16) Sm70ScoreShared {
+    __half q[kTileRows][kRowStride];
+    __half k[kTileBlocks][kRowStride];
+    int blocks_hi;
+};
+
+// Scale normalized BF16 operands by 16 before conversion to preserve small values.
+// This experimental route can change ordering for nearly equal scores.
+__device__ __forceinline__ unsigned sm70_score_pair(unsigned bf16_pair) {
+    const float lo = __uint_as_float(bf16_pair << 16);
+    const float hi = __uint_as_float(bf16_pair & 0xFFFF0000U);
+    const __half2 h = __floats2half2_rn(16.0F * lo, 16.0F * hi);
+    return load_vec<unsigned>(&h);
+}
+
+__device__ __forceinline__ uint4 sm70_score_chunk(uint4 x) {
+    return make_uint4(sm70_score_pair(x.x), sm70_score_pair(x.y), sm70_score_pair(x.z), sm70_score_pair(x.w));
+}
+
+__device__ __forceinline__ void sm70_stage_score_chunk(__half* dst, const bf16* src) {
+    uint4 packed{};
+    if (src) { packed = sm70_score_chunk(load_vec<uint4>(src)); }
+    *reinterpret_cast<uint4*>(dst) = packed;
+}
+
+__global__ void __launch_bounds__(kScoreThreads, 2)
+    score_sm70_kernel(const bf16* __restrict__ index_q, const std::int32_t* __restrict__ positions,
+                      const std::int32_t* __restrict__ table, const bf16* __restrict__ pooled,
+                      int column_begin, int columns, int stride, float* __restrict__ scores) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    static_assert(kTileColumns == 16 && kHeads == 4 && kTileBlocks == 64);
+    __shared__ Sm70ScoreShared sh;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int column0 = blockIdx.y * kTileColumns;
+    if (tid == 0) {
+        int hi = 0;
+        for (int c = column0; c < min(columns, column0 + kTileColumns); ++c) {
+            const int n = complete_blocks(positions[column_begin + c]);
+            if (n > kTop) { hi = max(hi, n); }
+        }
+        sh.blocks_hi = hi;
+    }
+    __syncthreads();
+    const int blocks_hi = sh.blocks_hi;
+    const int first = blockIdx.x * kTileBlocks;
+    if (first >= blocks_hi) { return; }
+
+    constexpr int kChunksPerRow = kDi / 8;
+#pragma unroll
+    for (int j = 0; j < kTileRows * kChunksPerRow / kScoreThreads; ++j) {
+        const int chunk = tid + kScoreThreads * j;
+        const int row = chunk / kChunksPerRow;
+        const int d = (chunk % kChunksPerRow) * 8;
+        const int col = column0 + row / kHeads;
+        const bf16* src = col < columns
+                              ? index_q + (static_cast<std::int64_t>(column_begin + col) * kHeads +
+                                           row % kHeads) * kDi + d
+                              : nullptr;
+        sm70_stage_score_chunk(&sh.q[row][d], src);
+    }
+
+    const int quadrant = (lane >> 2) & 3;
+    const int fragment_lane = (lane & 3) | ((lane >> 4) << 2);
+    const int query_row = 8 * (quadrant & 1) + fragment_lane;
+    const int key_row = warp * 16 + 8 * (quadrant >> 1) + fragment_lane;
+    // A tile's keys are requested a tile ahead, into registers: the loads (a page-table read, then 16 bytes of a
+    // pooled key from wherever its page lies) are in flight under the tile before's products instead of holding
+    // the whole CTA at the top of each tile. (BF16 zero is all bits clear, as the staged zero is.)
+    constexpr int kKeyChunks = kTileBlocks * kChunksPerRow / kScoreThreads;
+    uint4 ahead[kKeyChunks];
+    const auto request = [&](int base) {
+#pragma unroll
+        for (int j = 0; j < kKeyChunks; ++j) {
+            const int chunk = tid + kScoreThreads * j;
+            const int block = base + chunk / kChunksPerRow;
+            ahead[j]        = make_uint4(0, 0, 0, 0);
+            if (block < blocks_hi) {
+                const int token = block * kR;
+                const int page  = paged_kv_physical_page(table, token);
+                ahead[j] = load_vec<uint4>(pooled + static_cast<std::int64_t>(kDi / kR) * kPagedKVPageSize * page +
+                                           static_cast<std::int64_t>(kDi / kR) * (token & kPagedKVPageMask) +
+                                           (chunk % kChunksPerRow) * 8);
+            }
+        }
+    };
+    request(first);
+    for (int base = first; base < blocks_hi; base += gridDim.x * kTileBlocks) {
+#pragma unroll
+        for (int j = 0; j < kKeyChunks; ++j) {
+            const int chunk = tid + kScoreThreads * j;
+            *reinterpret_cast<uint4*>(&sh.k[chunk / kChunksPerRow][(chunk % kChunksPerRow) * 8]) =
+                sm70_score_chunk(ahead[j]);
+        }
+        __syncthreads();
+        if (base + gridDim.x * kTileBlocks < blocks_hi) { request(base + gridDim.x * kTileBlocks); }
+
+        float acc[kTileColumns / 4][8]{};
+#pragma unroll 4
+        for (int d = 0; d < kDi; d += 4) {
+            const uint2 b = load_vec<uint2>(&sh.k[key_row][d]);
+#pragma unroll
+            for (int m = 0; m < kTileColumns / 4; ++m) {
+                const uint2 a = load_vec<uint2>(&sh.q[16 * m + query_row][d]);
+                float (&v)[8] = acc[m];
+                asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                             : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3]), "+f"(v[4]), "+f"(v[5]),
+                               "+f"(v[6]), "+f"(v[7])
+                             : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+            }
+        }
+
+        const int col_offset = 2 * (quadrant & 1) + (lane >> 4);
+        const int key_offset = warp * 16 + 8 * (quadrant >> 1) + (lane & 2);
+        constexpr float scale = 0.08838834764831845F / (16.0F * 16.0F);
+#pragma unroll
+        for (int m = 0; m < kTileColumns / 4; ++m) {
+            const int column = column0 + 4 * m + col_offset;
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                const int e = pair * 4;
+                const float a = fmaxf(acc[m][e], 0.0F) + fmaxf(acc[m][e + 2], 0.0F);
+                const float b = fmaxf(acc[m][e + 1], 0.0F) + fmaxf(acc[m][e + 3], 0.0F);
+                const float2 score = make_float2((a + __shfl_xor_sync(kAll, a, 1)) * scale,
+                                                (b + __shfl_xor_sync(kAll, b, 1)) * scale);
+                if ((lane & 1) == 0 && column < columns && base + key_offset + 4 * pair < stride) {
+                    *reinterpret_cast<float2*>(scores + static_cast<std::int64_t>(column) * stride +
+                                               base + key_offset + 4 * pair) = score;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+// On with the sm_70 tensor cores (NINFER_SM70_TENSOR_CORES=1); NINFER_SM70_QSA_INDEX_HMMA=0 keeps the FP32 scores.
+bool use_sm70_score_kernel() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_QSA_INDEX_HMMA");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return enabled && sm70_tensor_cores_enabled();
 }
 
 // ------------------------------------------------------------------------------------- select
@@ -373,16 +524,22 @@ void qsa_select_group_launch(const Tensor& index_q, const Tensor& positions,
                     static_cast<unsigned>(column_tiles));
     constexpr int kScoreShared = static_cast<int>(sizeof(ScoreShared));
     static_assert(kScoreShared <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
-    const bool reserved = cuda_device_value_once([] {
-        return cudaFuncSetAttribute(score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    kScoreShared) == cudaSuccess;
-    });
-    if (!reserved) { throw std::runtime_error("qsa select: cannot reserve score shared memory"); }
     const auto* positions_data = static_cast<const std::int32_t*>(positions.data);
-    score_kernel<<<grid, kScoreThreads, kScoreShared, execution.stream>>>(
-        static_cast<const bf16*>(index_q.data), positions_data,
-        static_cast<const std::int32_t*>(block_table.data),
-        static_cast<const bf16*>(pooled_pages.data), column_begin, columns, stride, scores);
+    const auto* queries = static_cast<const bf16*>(index_q.data);
+    const auto* table = static_cast<const std::int32_t*>(block_table.data);
+    const auto* keys = static_cast<const bf16*>(pooled_pages.data);
+    if (use_sm70_score_kernel()) {
+        score_sm70_kernel<<<grid, kScoreThreads, 0, execution.stream>>>(
+            queries, positions_data, table, keys, column_begin, columns, stride, scores);
+    } else {
+        const bool reserved = cuda_device_value_once([] {
+            return cudaFuncSetAttribute(score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        kScoreShared) == cudaSuccess;
+        });
+        if (!reserved) { throw std::runtime_error("qsa select: cannot reserve score shared memory"); }
+        score_kernel<<<grid, kScoreThreads, kScoreShared, execution.stream>>>(
+            queries, positions_data, table, keys, column_begin, columns, stride, scores);
+    }
     check_launch("block scores");
     select_kernel<<<columns, kSelectThreads, 0, execution.stream>>>(
         scores, stride, positions_data, column_begin, static_cast<std::int32_t*>(selected.data),

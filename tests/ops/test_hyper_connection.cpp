@@ -14,7 +14,8 @@
 // rows, the final mixer none) at T = 1, 4, 5, 8, 9, 16 (the fused route) and 17, 64, 513 (the
 // composed route, across Linear's BF16 tiers); column invariance of the fused route (each column
 // of a 16-column call bit-identical to that column alone, and a 5-column call equal to the
-// 16-column call's first five); one graph-captured call bit-identical to the eager call; the
+// 16-column call's first five); at H = 2048 calls of 8,193 and 8,200 columns (sm_70's wide W_up slices), sampled
+// columns against the oracle; one graph-captured call bit-identical to the eager call; the
 // workspace capacity covers every T. Criteria: the fused route rounds only x to BF16 (FP32
 // intermediates), so |x - ref| <= 2^-8 |ref| + 2^-12 rms(ref), and injects to 1e-5 relative +
 // 1e-6; the composed route rounds Rn, z, m and u to BF16, so its bound is 2^-5 |ref| + 2^-6
@@ -342,11 +343,16 @@ struct Result {
     std::vector<float> inject;
 };
 
+// x_fill: x holds this BF16 pattern before the call (a caller checks that every element was written).
 Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject,
            ninfer::WorkspaceArena& ws, cudaStream_t stream, bool graph = false,
-           Int8Pair int8 = {}) {
+           Int8Pair int8 = {}, const std::uint16_t* x_fill = nullptr) {
     Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2),
         id(static_cast<std::size_t>(kS) * T * 4);
+    if (x_fill != nullptr) {
+        const std::vector<std::uint16_t> fill(static_cast<std::size_t>(kH) * T, *x_fill);
+        t::cuda_check(cudaMemcpy(xd.p, fill.data(), fill.size() * 2, cudaMemcpyHostToDevice), "x fill");
+    }
     t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
     const Tensor R(rd.p, DType::BF16, {kW, T});
     const Tensor w(p.norm_view != nullptr ? p.norm_view : p.norm_device->p, DType::FP32, {kW});
@@ -386,6 +392,88 @@ Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject,
                       "inject");
     }
     return out;
+}
+
+// hyper_connection_inject_mix against hyper_connection_inject followed by hyper_connection_mix, bit for bit: x, the
+// mix's inject output (written over the gates it read) and the residual. At prefill widths the Volta route applies
+// the inject in the launch that reads the residual for the norm.
+void test_inject_mix(Problem& p, int T, ninfer::WorkspaceArena& ws, cudaStream_t stream) {
+    const std::vector<std::uint16_t> r = residual(T, 9001U + static_cast<std::uint32_t>(T));
+    std::vector<std::uint16_t> y(static_cast<std::size_t>(kH) * T);
+    std::vector<float> gates(static_cast<std::size_t>(kS) * T);
+    std::uint32_t state = 4242U + static_cast<std::uint32_t>(T);
+    for (auto& v : y) { v = t::f32_to_bf16(uniform(state)); }
+    for (auto& v : gates) { v = 1.0F + uniform(state); }
+    const Tensor w(p.norm_view != nullptr ? p.norm_view : p.norm_device->p, DType::FP32, {kW});
+    std::vector<std::uint16_t> xs[2], rs[2];
+    std::vector<float> is[2];
+    for (int form = 0; form < 2; ++form) {
+        Device rd(r.size() * 2), yd(y.size() * 2), gd(gates.size() * 4), xd(static_cast<std::size_t>(kH) * T * 2);
+        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+        t::cuda_check(cudaMemcpy(yd.p, y.data(), y.size() * 2, cudaMemcpyHostToDevice), "y");
+        t::cuda_check(cudaMemcpy(gd.p, gates.data(), gates.size() * 4, cudaMemcpyHostToDevice), "gates");
+        Tensor R(rd.p, DType::BF16, {kW, T});
+        const Tensor Y(yd.p, DType::BF16, {kH, T});
+        Tensor G(gd.p, DType::FP32, {kS, T});
+        Tensor x(xd.p, DType::BF16, {kH, T});
+        if (form == 0) {
+            ninfer::ops::hyper_connection_inject(Y, G, R, stream);
+            ninfer::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, ninfer::ops::LinearPolicy::A16Only, kS, kRank,
+                                              kEps, x, &G, ws, stream);
+        } else {
+            ninfer::ops::hyper_connection_inject_mix(Y, G, R, w, p.down_w, p.up_w, ninfer::ops::LinearPolicy::A16Only,
+                                                     kS, kRank, kEps, x, &G, ws, stream);
+        }
+        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+        xs[form].resize(static_cast<std::size_t>(kH) * T);
+        rs[form].resize(r.size());
+        is[form].resize(gates.size());
+        t::cuda_check(cudaMemcpy(xs[form].data(), xd.p, xs[form].size() * 2, cudaMemcpyDeviceToHost), "x");
+        t::cuda_check(cudaMemcpy(rs[form].data(), rd.p, rs[form].size() * 2, cudaMemcpyDeviceToHost), "residual out");
+        t::cuda_check(cudaMemcpy(is[form].data(), gd.p, is[form].size() * 4, cudaMemcpyDeviceToHost), "inject out");
+    }
+    const std::string label = "inject_mix H=" + std::to_string(kH) + " T=" + std::to_string(T);
+    check(rs[0] != r, label + ": the inject changed the residual");
+    check(rs[0] == rs[1], label + ": the residual is the inject's, bit for bit");
+    check(xs[0] == xs[1], label + ": x is the mix's of the injected residual, bit for bit");
+    check(std::memcmp(is[0].data(), is[1].data(), is[0].size() * 4) == 0, label + ": the inject output, bit for bit");
+}
+
+void compare(const Result& got, const Reference& ref, bool fused, bool inject, const std::string& label);
+
+// Calls of at least 8,192 columns: on sm_70 the W_up product and the collapse take slices that wide instead of
+// 2,048 (hyper_connection_mix_sm70.cu), which no narrower case reaches: 8,193 columns (a one-column last slice) and
+// 8,200. A column's x and inject depend on that column alone, so the oracle is evaluated for a sample of columns:
+// the first, the last, both sides of every 2,048 and 8,192 boundary and every 131st. Every column must have been
+// written: x starts as a NaN pattern no result takes.
+void test_wide_columns(Problem& p, int T, cudaStream_t stream) {
+    const std::size_t capacity = ninfer::ops::hyper_connection_mix_workspace_capacity_bytes(
+        p.down_w, p.up_w, ninfer::ops::LinearPolicy::A16Only, kS, kRank, T);
+    ninfer::WorkspaceArena ws(capacity);
+    const auto r                 = residual(T, 77001U + static_cast<std::uint32_t>(T));
+    const std::uint16_t sentinel = 0x7FD5U;
+    const Result got             = run(p, r, T, true, ws, stream, false, {}, &sentinel);
+    const std::string tag        = "inject H=" + std::to_string(kH) + " T=" + std::to_string(T);
+    check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers the call");
+    check(std::find(got.x.begin(), got.x.end(), sentinel) == got.x.end(), tag + ": every element of x was written");
+    std::vector<int> columns;
+    for (int t = 0; t < T; ++t) {
+        const int m = t % 2048;
+        if (t % 131 == 0 || m == 0 || m == 2047 || t == T - 1) { columns.push_back(t); }
+    }
+    const int n = static_cast<int>(columns.size());
+    std::vector<std::uint16_t> rs(static_cast<std::size_t>(n) * kW);
+    Result sub;
+    sub.x.resize(static_cast<std::size_t>(n) * kH);
+    sub.inject.resize(static_cast<std::size_t>(n) * kS);
+    for (int i = 0; i < n; ++i) {
+        const std::size_t t = static_cast<std::size_t>(columns[i]);
+        std::copy_n(r.begin() + t * kW, kW, rs.begin() + static_cast<std::size_t>(i) * kW);
+        std::copy_n(got.x.begin() + t * kH, kH, sub.x.begin() + static_cast<std::size_t>(i) * kH);
+        std::copy_n(got.inject.begin() + t * kS, kS, sub.inject.begin() + static_cast<std::size_t>(i) * kS);
+    }
+    compare(sub, oracle(rs, p.norm, p.down_values, p.down_rows, p.up_values, n), false, true,
+            tag + " (" + std::to_string(n) + " columns sampled)");
 }
 
 void compare(const Result& got, const Reference& ref, bool fused, bool inject,
@@ -931,6 +1019,12 @@ int main() {
                 check(ws.peak_used() <= capacity,
                       tag + ": the workspace capacity covers T=" + std::to_string(T));
             }
+            if (inject) {
+                for (const int T : {12, 64, 513}) { test_inject_mix(p, T, ws, stream); }
+                if (kH == 2048) {
+                    for (const int T : {8193, 8200}) { test_wide_columns(p, T, stream); }
+                }
+            }
             // Column invariance of the fused route.
             const auto r16   = residual(16, 4242U);
             const Result all = run(p, r16, 16, inject, ws, stream);
@@ -1073,6 +1167,9 @@ int main() {
         set_geometry(2560, 320);
         int8_refusals(stream);
         inject_and_expand(stream);
+        set_geometry(2048, 256);
+        for (const bool inject : {true, false}) { int8_form(inject, stream); }
+        fused_read(stream);
         cudaStreamDestroy(stream);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

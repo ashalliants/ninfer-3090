@@ -101,6 +101,73 @@ __global__ void causal_conv1d_prefill_kernel(const __nv_bfloat16* x, const __nv_
     *out.column(c64).at(t) = __float2bfloat16_rn(silu(acc));
 }
 
+// Prefill vectorized 8-BF16 (16-byte) sliding-window kernel: each thread owns 8 channels across
+// kPrefillTokenTile consecutive tokens, loading the 4 conv weights once per tile and reading x
+// once per token instead of 4x (75% less HBM read traffic, 4x wider 16-byte loads/stores).
+inline constexpr int kCausalConvPrefillTokenTile = 64;
+
+template <class Output>
+__global__ void __launch_bounds__(256, 2)
+    causal_conv1d_prefill_vec8_kernel(const __nv_bfloat16* __restrict__ x,
+                                      const __nv_bfloat16* __restrict__ weight,
+                                      const __nv_bfloat16* __restrict__ conv_state, Output out,
+                                      std::int32_t C, std::int32_t T) {
+    const std::int64_t C8  = static_cast<std::int64_t>(C >> 3);
+    const std::int64_t vec = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int32_t t0  = static_cast<std::int32_t>(blockIdx.y) * kCausalConvPrefillTokenTile;
+    if (vec >= C8 || t0 >= T) { return; }
+
+    const auto* x8     = reinterpret_cast<const uint4*>(x);
+    const auto* w8     = reinterpret_cast<const uint4*>(weight);
+    const auto* state8 = reinterpret_cast<const uint4*>(conv_state);
+
+    const uint4 w0 = __ldg(w8 + vec);
+    const uint4 w1 = __ldg(w8 + C8 + vec);
+    const uint4 w2 = __ldg(w8 + 2 * C8 + vec);
+    const uint4 w3 = __ldg(w8 + 3 * C8 + vec);
+
+    auto load_x = [&](std::int32_t pos) -> uint4 {
+        if (pos >= 0) { return __ldg(x8 + static_cast<std::int64_t>(pos) * C8 + vec); }
+        return __ldg(state8 + static_cast<std::int64_t>(pos + 3) * C8 + vec);
+    };
+
+    uint4 x0 = load_x(t0 - 3);
+    uint4 x1 = load_x(t0 - 2);
+    uint4 x2 = load_x(t0 - 1);
+
+    const auto col        = out.column(vec);
+    const std::int32_t te = min(T, t0 + kCausalConvPrefillTokenTile);
+    for (std::int32_t t = t0; t < te; ++t) {
+        const uint4 x3 = __ldg(x8 + static_cast<std::int64_t>(t) * C8 + vec);
+        const std::uint32_t w0b[4] = {w0.x, w0.y, w0.z, w0.w};
+        const std::uint32_t w1b[4] = {w1.x, w1.y, w1.z, w1.w};
+        const std::uint32_t w2b[4] = {w2.x, w2.y, w2.z, w2.w};
+        const std::uint32_t w3b[4] = {w3.x, w3.y, w3.z, w3.w};
+        const std::uint32_t x0b[4] = {x0.x, x0.y, x0.z, x0.w};
+        const std::uint32_t x1b[4] = {x1.x, x1.y, x1.z, x1.w};
+        const std::uint32_t x2b[4] = {x2.x, x2.y, x2.z, x2.w};
+        const std::uint32_t x3b[4] = {x3.x, x3.y, x3.z, x3.w};
+        uint4 out_v;
+        auto* out_p = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float acc0 = __uint_as_float(w0b[i] << 16) * __uint_as_float(x0b[i] << 16);
+            acc0       = fmaf(__uint_as_float(w1b[i] << 16), __uint_as_float(x1b[i] << 16), acc0);
+            acc0       = fmaf(__uint_as_float(w2b[i] << 16), __uint_as_float(x2b[i] << 16), acc0);
+            acc0       = fmaf(__uint_as_float(w3b[i] << 16), __uint_as_float(x3b[i] << 16), acc0);
+            float acc1 = __uint_as_float(w0b[i] & 0xFFFF0000U) * __uint_as_float(x0b[i] & 0xFFFF0000U);
+            acc1       = fmaf(__uint_as_float(w1b[i] & 0xFFFF0000U), __uint_as_float(x1b[i] & 0xFFFF0000U), acc1);
+            acc1       = fmaf(__uint_as_float(w2b[i] & 0xFFFF0000U), __uint_as_float(x2b[i] & 0xFFFF0000U), acc1);
+            acc1       = fmaf(__uint_as_float(w3b[i] & 0xFFFF0000U), __uint_as_float(x3b[i] & 0xFFFF0000U), acc1);
+            out_p[i]   = __floats2bfloat162_rn(silu(acc0), silu(acc1));
+        }
+        *col.at(t) = out_v;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}
+
 template <class Output>
 __global__ void causal_conv1d_prefill_pairs_kernel(const __nv_bfloat16* x,
                                                    const __nv_bfloat16* weight,
@@ -178,6 +245,71 @@ __global__ void causal_conv1d_prefill_state_kernel(const __nv_bfloat16* x,
 // tile for the full sequence. Loading history into shared memory before any state publication makes
 // the exact-alias state form safe without a second kernel.
 // `gate` (gate.n > 0): one more CTA past the channel tiles computes the GDN gates instead.
+// Pair-vectorized small-T kernel (__nv_bfloat162): 2x fewer loads/stores and CTAs while keeping
+// >= 128 CTAs across Volta's 80 SMs (exact same shared-memory safety for in-place conv_state).
+template <class Output>
+__global__ void causal_conv1d_smallt_pairs_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+                                                  const __nv_bfloat16* conv_state_in,
+                                                  __nv_bfloat16* conv_state_out, Output out,
+                                                  std::int32_t C, std::int32_t T, GdnGateJob gate = {}) {
+    __shared__ __nv_bfloat162 history[3][kCausalConvChannelTile];
+    __shared__ __nv_bfloat162 weights[4][kCausalConvChannelTile];
+    if (gate.n > 0 && blockIdx.x == gridDim.x - 1) {
+        run_gdn_gate_job(gate, threadIdx.y * blockDim.x + threadIdx.x,
+                         static_cast<std::int64_t>(blockDim.x) * blockDim.y);
+        return;
+    }
+
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t t    = static_cast<std::int32_t>(threadIdx.y);
+    const std::int64_t C2   = static_cast<std::int64_t>(C >> 1);
+    const std::int64_t p    = static_cast<std::int64_t>(blockIdx.x) * kCausalConvChannelTile + lane;
+    const bool valid        = p < C2;
+
+    const auto* x2      = reinterpret_cast<const __nv_bfloat162*>(x);
+    const auto* weight2 = reinterpret_cast<const __nv_bfloat162*>(weight);
+    const auto* state2  = reinterpret_cast<const __nv_bfloat162*>(conv_state_in);
+    auto* state_out2    = reinterpret_cast<__nv_bfloat162*>(conv_state_out);
+
+    if (t == 0) {
+        const __nv_bfloat162 zero = __floats2bfloat162_rn(0.0f, 0.0f);
+#pragma unroll
+        for (std::int32_t s = 0; s < 3; ++s) {
+            history[s][lane] = valid ? __ldg(state2 + static_cast<std::int64_t>(s) * C2 + p) : zero;
+        }
+#pragma unroll
+        for (std::int32_t r = 0; r < 4; ++r) {
+            weights[r][lane] = valid ? __ldg(weight2 + static_cast<std::int64_t>(r) * C2 + p) : zero;
+        }
+    }
+    __syncthreads();
+    if (!valid) { return; }
+
+    const std::int32_t p0 = t - 3;
+    const std::int32_t p1 = t - 2;
+    const std::int32_t p2 = t - 1;
+    const __nv_bfloat162 x0  = p0 < 0 ? history[p0 + 3][lane] : __ldg(x2 + static_cast<std::int64_t>(p0) * C2 + p);
+    const __nv_bfloat162 x1  = p1 < 0 ? history[p1 + 3][lane] : __ldg(x2 + static_cast<std::int64_t>(p1) * C2 + p);
+    const __nv_bfloat162 x2v = p2 < 0 ? history[p2 + 3][lane] : __ldg(x2 + static_cast<std::int64_t>(p2) * C2 + p);
+    const __nv_bfloat162 x3  = __ldg(x2 + static_cast<std::int64_t>(t) * C2 + p);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    causal_conv1d_acc_pair(weights[0][lane], x0, acc0, acc1);
+    causal_conv1d_acc_pair(weights[1][lane], x1, acc0, acc1);
+    causal_conv1d_acc_pair(weights[2][lane], x2v, acc0, acc1);
+    causal_conv1d_acc_pair(weights[3][lane], x3, acc0, acc1);
+    *out.column(p).at(t) = __floats2bfloat162_rn(silu(acc0), silu(acc1));
+
+    if (t == 0) {
+#pragma unroll
+        for (std::int32_t s = 0; s < 3; ++s) {
+            const std::int32_t pos = T - 3 + s;
+            state_out2[static_cast<std::int64_t>(s) * C2 + p] =
+                pos < 0 ? history[pos + 3][lane] : x2[static_cast<std::int64_t>(pos) * C2 + p];
+        }
+    }
+}
+
 template <class Output>
 __global__ void causal_conv1d_smallt_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                             const __nv_bfloat16* conv_state_in,

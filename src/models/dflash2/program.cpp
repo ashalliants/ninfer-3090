@@ -11,10 +11,14 @@
 #include "ninfer/ops/projection_fp32.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ninfer::models::dflash2 {
@@ -25,6 +29,11 @@ constexpr std::size_t kAlign = 256;
 std::size_t padded(std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
 std::int32_t i32(std::uint64_t v) { return static_cast<std::int32_t>(v); }
+
+bool enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
 
 void cuda(cudaError_t error, const char* what) {
     if (error != cudaSuccess) { throw std::runtime_error(std::string("dflash2: ") + what + ": " + cudaGetErrorString(error)); }
@@ -42,7 +51,7 @@ std::size_t Program::workspace_bytes(const Config& c, const Target& target, std:
     // much again as the logits: a BF16 or 8-bit copy of the states, a column-split partial sum).
     const std::size_t draft = 2 * std::size_t(target.vocab_size) * c.block_size * 4 + (16U << 20) +
                               ops::dspark_block_attention_workspace_bytes({i32(c.heads), 0, 0, 0}, i32(c.block_size));
-    return std::max(extend, draft) + (8U << 20);
+    return std::max(extend, draft) + padded(chunk * c.head_dim * sizeof(float)) + (8U << 20);
 }
 
 std::size_t Program::device_bytes(const Config& c, const Target& target, std::int32_t max_chunk, bool kv_fp16, bool borrowed_workspace) {
@@ -61,7 +70,8 @@ std::size_t Program::device_bytes(const Config& c, const Target& target, std::in
                            2 * unit(d * 4) + 2 * unit(4 * h * 4));
     const std::size_t staging = unit(std::max({h * taps * h, f * h, q * h}) * 2);
     const std::size_t ring    = padded(kv * c.sliding_window * (kv_fp16 ? 2 : 4));
-    const std::size_t state   = unit(c.layers * 2 * ring + padded(h * b * 4) + 2 * padded(b * 4) + padded(b * 8));
+    const std::size_t state   = unit(c.layers * 2 * ring + padded(h * b * 4) + 2 * padded(b * 4) + padded(b * 8) +
+                                     padded(sizeof(ops::DSparkBlockContext)));
     return weights + staging + state + (borrowed_workspace ? 0 : unit(workspace_bytes(c, target, max_chunk)));
 }
 
@@ -81,9 +91,10 @@ DeviceArena drafter_workspace(const Config& config, const Target& target, std::i
 } // namespace
 
 Program::Program(const Release& release, const Target& target, TargetHooks hooks, std::int32_t max_chunk, cudaStream_t stream,
-                 bool kv_fp16, DeviceSpan workspace)
+                 bool kv_fp16, DeviceSpan workspace, bool allow_draft_graph)
     : config_(release.config()), target_(target), hooks_(std::move(hooks)), max_chunk_(max_chunk), stream_(stream),
-      workspace_(drafter_workspace(release.config(), target, max_chunk, workspace)) {
+      workspace_(drafter_workspace(release.config(), target, max_chunk, workspace)),
+      draft_graph_enabled_(allow_draft_graph && stream != nullptr && enabled("NINFER_DFLASH2_GRAPH")) {
     const Config& c = config_;
     if (max_chunk < 1 || max_chunk > i32(c.sliding_window)) {
         throw std::invalid_argument("dflash2: max_chunk must be in 1..the sliding window");
@@ -157,7 +168,8 @@ Program::Program(const Release& release, const Target& target, TargetHooks hooks
 
     // State: each layer's rings (its last `window` positions), the masks, the round's tokens and probabilities.
     const std::size_t ring = padded(std::size_t(kv) * window * (kv_fp16 ? 2 : 4));
-    const std::size_t total = c.layers * 2 * ring + padded(std::size_t(h) * b * 4) + 2 * padded(std::size_t(b) * 4) + padded(std::size_t(b) * 8);
+    const std::size_t total = c.layers * 2 * ring + padded(std::size_t(h) * b * 4) + 2 * padded(std::size_t(b) * 4) +
+                              padded(std::size_t(b) * 8) + padded(sizeof(ops::DSparkBlockContext));
     state_memory_ = DeviceBuffer(total);
     auto* base    = static_cast<std::byte*>(state_memory_.p);
     std::size_t offset = 0;
@@ -174,6 +186,7 @@ Program::Program(const Release& release, const Target& target, TargetHooks hooks
     tokens_ = carve(DType::I32, {b});
     probs_  = carve(DType::FP32, {b});
     draws_  = carve(DType::I32, {2 * b}); // FP64 [block]
+    graph_context_ = carve(DType::I32, {sizeof(ops::DSparkBlockContext) / sizeof(std::int32_t)});
     cuda(cudaMemsetAsync(state_memory_.p, 0, total, stream_), "clear");
     // The masks: the mask token's block embedding (as the anchor's).
     {
@@ -197,6 +210,14 @@ Program::~Program() {
         (void)cudaEventSynchronize(copy_done_);
         cudaEventDestroy(copy_done_);
     }
+}
+
+Tensor Program::make_rope_table(std::int32_t columns, const std::int64_t* device_start) {
+    static const bool shared_rope = enabled("NINFER_DFLASH2_SHARED_ROPE");
+    if (!shared_rope && !device_start) { return {}; }
+    Tensor table = workspace_.alloc(DType::FP32, {i32(config_.head_dim), columns});
+    ops::dspark_rope_table_fp32(table, state_.position, config_.rope_theta, stream_, device_start);
+    return table;
 }
 
 void Program::extend(std::span<const Tensor> taps, std::int32_t n) {
@@ -227,10 +248,13 @@ void Program::extend(std::span<const Tensor> taps, std::int32_t n) {
     ops::rmsnorm_fp32(fused, &hidden_norm_, c.rms_norm_eps, fused, stream_);
     const ops::A8Columns fa = a8(fused);
     Tensor k = workspace_.alloc(DType::FP32, {kv, n}), v = workspace_.alloc(DType::FP32, {kv, n});
+    const Tensor rope = make_rope_table(n);
+    const Tensor* phase = rope.data ? &rope : nullptr;
     for (Layer& l : layers_) {
         ops::dense_projection_a8_fp32(fa, l.k, nullptr, k, stream_);
         ops::dense_projection_a8_fp32(fa, l.v, nullptr, v, stream_);
-        ops::head_rmsnorm_rope_fp32(k, i32(c.head_dim), l.k_norm, c.rms_norm_eps, true, state_.position, c.rope_theta, stream_);
+        ops::head_rmsnorm_rope_fp32(k, i32(c.head_dim), l.k_norm, c.rms_norm_eps, true, state_.position, c.rope_theta,
+                                   stream_, phase);
         // A chunk longer than the ring keeps only its last `window` columns (the earlier ones would be overwritten).
         const std::int32_t keep = std::min<std::int32_t>(n, i32(l.k_ring.ne[1]));
         const Tensor ks = k.slice(1, n - keep, keep), vs = v.slice(1, n - keep, keep);
@@ -257,21 +281,65 @@ void Program::extend_last(std::span<const Tensor> taps, std::int64_t n) {
 
 std::vector<std::int32_t> Program::draft(std::int32_t anchor, std::int32_t n_drafts, const ops::DraftPick* pick,
                                                 std::span<const double> canonical, std::vector<float>* probs) {
-    const Config& c = config_;
     if (state_.position < 1) { throw std::invalid_argument("dflash2: drafting needs a committed context"); }
     if (anchor < 0 || static_cast<std::uint32_t>(anchor) >= target_.unpadded_vocab_size) { throw std::invalid_argument("dflash2: bad anchor"); }
     if (n_drafts < 1 || n_drafts > max_drafts()) { throw std::invalid_argument("dflash2: 1 to block_size - 1 drafts"); }
-    const std::int32_t h = i32(c.hidden_size), kv = i32(std::size_t(c.kv_heads) * c.head_dim), q = i32(std::size_t(c.heads) * c.head_dim);
-    const std::int32_t vocab = i32(target_.vocab_size), f = i32(c.intermediate_size), b = i32(c.block_size), groups = h / i32(c.conv_group);
     const bool sampled = pick != nullptr && pick->temperature > 0.0F;
     if (sampled && canonical.size() < static_cast<std::size_t>(n_drafts)) {
         throw std::invalid_argument("dflash2: a sampled draft takes one uniform per draft");
     }
-    workspace_.reset();
     cuda(cudaMemcpyAsync(tokens_.data, &anchor, 4, cudaMemcpyHostToDevice, stream_), "anchor upload");
     if (sampled) {
         cuda(cudaMemcpyAsync(draws_.data, canonical.data(), std::size_t(n_drafts) * 8, cudaMemcpyHostToDevice, stream_), "uniforms upload");
     }
+    const bool graph_shape = draft_graph_enabled_ && !sampled && probs && n_drafts == max_drafts();
+    if (!graph_shape || !draft_graph_warmed_ || !replay_draft_graph(n_drafts)) {
+        submit_draft(n_drafts, pick, sampled, probs != nullptr);
+        draft_graph_warmed_ |= graph_shape;
+    }
+    std::vector<std::int32_t> drafts(static_cast<std::size_t>(n_drafts));
+    cuda(cudaMemcpyAsync(drafts.data(), static_cast<const std::int32_t*>(tokens_.data) + 1, drafts.size() * 4, cudaMemcpyDeviceToHost, stream_),
+         "drafts");
+    if (probs != nullptr) {
+        probs->resize(drafts.size());
+        cuda(cudaMemcpyAsync(probs->data(), probs_.data, drafts.size() * 4, cudaMemcpyDeviceToHost, stream_), "draft probabilities");
+    }
+    cuda(cudaStreamSynchronize(stream_), "draft");
+    return drafts;
+}
+
+bool Program::replay_draft_graph(std::int32_t n_drafts) {
+    const auto window = static_cast<std::int64_t>(config_.sliding_window);
+    const auto first = std::max(state_.first, state_.position - window);
+    const ops::DSparkBlockContext context{state_.position, static_cast<int>(first % window),
+                                          static_cast<int>(state_.position - first)};
+    const auto ceiling = std::bit_ceil(static_cast<unsigned>(std::max(32, context.context_size)));
+    const auto limit = static_cast<int>(std::min(ceiling, config_.sliding_window));
+    if (limit != draft_graph_limit_) {
+        try {
+            DecodeGraphDefinition definition;
+            definition.capture(stream_, [&] { submit_draft(n_drafts, nullptr, false, true, limit); });
+            draft_graph_.instantiate(definition);
+            draft_graph_limit_ = limit;
+        } catch (const std::runtime_error& error) {
+            std::fprintf(stderr, "dflash2: using eager drafts after CUDA Graph setup failed: %s\n", error.what());
+            draft_graph_enabled_ = false;
+            draft_graph_.reset();
+            return false;
+        }
+    }
+    cuda(cudaMemcpyAsync(graph_context_.data, &context, sizeof(context), cudaMemcpyHostToDevice, stream_),
+         "graph context upload");
+    draft_graph_.launch(stream_);
+    return true;
+}
+
+void Program::submit_draft(std::int32_t n_drafts, const ops::DraftPick* pick, bool sampled, bool return_probs,
+                           int captured_context_limit) {
+    const Config& c = config_;
+    const std::int32_t h = i32(c.hidden_size), kv = i32(std::size_t(c.kv_heads) * c.head_dim), q = i32(std::size_t(c.heads) * c.head_dim);
+    const std::int32_t vocab = i32(target_.vocab_size), f = i32(c.intermediate_size), b = i32(c.block_size), groups = h / i32(c.conv_group);
+    workspace_.reset();
     // The block: the anchor's block embedding, then the masks.
     Tensor x = workspace_.alloc(DType::FP32, {h, b});
     cuda(cudaMemcpyAsync(x.data, masks_.data, std::size_t(h) * b * 4, cudaMemcpyDeviceToDevice, stream_), "block");
@@ -293,7 +361,14 @@ std::vector<std::int32_t> Program::draft(std::int32_t anchor, std::int32_t n_dra
     ops::DSparkAttentionShape shape{i32(c.heads), i32(c.kv_heads), i32(c.head_dim), i32(c.sliding_window)};
     shape.causal = c.causal;
     shape.first  = state_.first;
+    if (captured_context_limit) {
+        shape.device_context = static_cast<const ops::DSparkBlockContext*>(graph_context_.data);
+        shape.captured_context_limit = captured_context_limit;
+    }
     Tensor parts = workspace_.alloc(DType::FP32, {i32(ops::dspark_block_attention_workspace_bytes(shape, b) / 4)});
+    const auto* device_start = shape.device_context ? static_cast<const std::int64_t*>(graph_context_.data) : nullptr;
+    const Tensor rope = make_rope_table(b, device_start);
+    const Tensor* phase = rope.data ? &rope : nullptr;
     for (Layer& l : layers_) {
         // Attention, its input and output each through the layer's dynamic convolution (side 0 in, side 1 out).
         ops::rmsnorm_fp32(x, &l.input_norm, c.rms_norm_eps, n, stream_);
@@ -303,8 +378,10 @@ std::vector<std::int32_t> Program::draft(std::int32_t anchor, std::int32_t n_dra
         project(pa, l.q, qt);
         project(pa, l.k, kt);
         project(pa, l.v, vt);
-        ops::head_rmsnorm_rope_fp32(qt, i32(c.head_dim), l.q_norm, c.rms_norm_eps, true, state_.position, c.rope_theta, stream_);
-        ops::head_rmsnorm_rope_fp32(kt, i32(c.head_dim), l.k_norm, c.rms_norm_eps, true, state_.position, c.rope_theta, stream_);
+        ops::head_rmsnorm_rope_fp32(qt, i32(c.head_dim), l.q_norm, c.rms_norm_eps, true, state_.position, c.rope_theta,
+                                   stream_, phase);
+        ops::head_rmsnorm_rope_fp32(kt, i32(c.head_dim), l.k_norm, c.rms_norm_eps, true, state_.position, c.rope_theta,
+                                   stream_, phase);
         ops::dspark_block_attention_fp32(qt, l.k_ring, l.v_ring, kt, vt, state_.position, shape, attn, parts, stream_);
         project(a8(attn), l.output, z);
         ops::dflash2_conv_fp32(z, l.attention_base, delta, i32(c.conv_group), 1, x, true, stream_);
@@ -321,31 +398,24 @@ std::vector<std::int32_t> Program::draft(std::int32_t anchor, std::int32_t n_dra
     }
     ops::rmsnorm_fp32(x, &output_norm_, c.rms_norm_eps, x, stream_);
     // The drafted columns 1 .. n through the target's head (its logits before the softcap), and the selector's g.
-    const Tensor drafted    = x.slice(1, 1, n_drafts);
-    const ops::A8Columns xa = a8(drafted);
-    Tensor logits           = workspace_.alloc(DType::FP32, {vocab, n_drafts});
+    const Tensor drafted          = x.slice(1, 1, n_drafts);
+    const ops::A8Columns xa       = a8(drafted);
+    const std::int32_t head_vocab = hooks_.head_vocab_size > 0 ? hooks_.head_vocab_size : vocab;
+    Tensor logits                 = workspace_.alloc(DType::FP32, {head_vocab, n_drafts});
     hooks_.head(drafted, logits, workspace_, stream_);
     Tensor gsel = workspace_.alloc(DType::FP32, {ops::kDFlash2Rank, n_drafts});
     project(xa, selector_, gsel);
-    const std::int32_t valid = i32(target_.unpadded_vocab_size);
+    const std::int32_t valid = hooks_.head_vocab_size > 0 ? hooks_.head_vocab_size : i32(target_.unpadded_vocab_size);
     const std::int32_t count = (valid + ops::kCandidateTile - 1) / ops::kCandidateTile * ops::kDFlash2TopK;
     Tensor cand   = workspace_.alloc(DType::I32, {count, n_drafts});
     Tensor ids    = workspace_.alloc(DType::I32, {ops::kDFlash2TopK, n_drafts});
     Tensor scores = workspace_.alloc(DType::FP32, {ops::kDFlash2TopK, n_drafts});
     ops::tile_top_candidates(logits, nullptr, valid, ops::kDFlash2TopK, cand, stream_);
     ops::dflash2_top_candidates(cand, logits, ids, scores, stream_);
+    if (hooks_.head_id_map != nullptr) { ops::dflash2_remap_ids(ids, hooks_.head_id_map, stream_); }
     ops::dflash2_select(ids, scores, gsel, predecessor_, successor_, c.final_logit_softcap, sampled ? *pick : ops::DraftPick{},
                         sampled ? static_cast<const double*>(draws_.data) : nullptr, static_cast<std::int32_t*>(tokens_.data),
-                        probs != nullptr ? static_cast<float*>(probs_.data) : nullptr, stream_);
-    std::vector<std::int32_t> drafts(static_cast<std::size_t>(n_drafts));
-    cuda(cudaMemcpyAsync(drafts.data(), static_cast<const std::int32_t*>(tokens_.data) + 1, drafts.size() * 4, cudaMemcpyDeviceToHost, stream_),
-         "drafts");
-    if (probs != nullptr) {
-        probs->resize(drafts.size());
-        cuda(cudaMemcpyAsync(probs->data(), probs_.data, drafts.size() * 4, cudaMemcpyDeviceToHost, stream_), "draft probabilities");
-    }
-    cuda(cudaStreamSynchronize(stream_), "draft");
-    return drafts;
+                        return_probs ? static_cast<float*>(probs_.data) : nullptr, stream_);
 }
 
 // The byte runs of a ring that hold positions [max(first, position - capacity), position): a snapshot copies those.

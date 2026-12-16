@@ -294,4 +294,9 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 [[nodiscard]] bool linear_columnwise_supported(const Weight& w);
 void linear_columnwise(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, cudaStream_t stream);
 
+// Fused silu_mul(gate, up) + Q8_0 K=512 down projection for decode/verify widths T <= 16 (bit-exact
+// to silu_mul followed by linear, eliminating the intermediate kernel launch and HBM round-trip).
+[[nodiscard]] bool linear_swiglu_q8_k512(const Tensor& gate, const Tensor& up, const Weight& w, Tensor& out,
+                                         cudaStream_t stream);
+
 } // namespace ninfer::ops

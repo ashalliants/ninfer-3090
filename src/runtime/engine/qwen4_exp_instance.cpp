@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -173,9 +174,12 @@ void validate(const EngineOptions& options) {
     if (dflash2 && options.max_concurrency != 1) {
         refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for two lanes)");
     }
-    if (spec.ngram_draft_tokens != 0 && (!uses_mtp || options.max_concurrency != 1)) {
-        refuse("drafts n-gram copies beside DFlash2 for one request at a time: use --spec dflash2 with "
-               "--max-concurrency 1, or remove --ngram-draft-tokens");
+    // Copy rounds need the MTP verification (--spec mtp, or DFlash2 beside it). With several lanes they run as
+    // MTP's own drafts do: in the round of a row that decodes alone (Program::try_speculate); rows that decode
+    // together take the batched rounds, which copy nothing.
+    if (spec.ngram_draft_tokens != 0 && !uses_mtp) {
+        refuse("drafts n-gram copies beside its MTP or DFlash2 drafter: use --spec mtp or --spec dflash2, or "
+               "remove --ngram-draft-tokens");
     }
     if (spec.ngram_draft_tokens != 0 && (spec.ngram_min_match < 4 || spec.ngram_min_match > 64)) {
         refuse("takes --ngram-min-match in [4,64] (the CLI's range)");
@@ -549,15 +553,18 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             const GgmlBlock block = ggml_block(plan.output_head_format());
             program_options.mtp_draft_head_row_bytes =
                 static_cast<std::uint64_t>(config.hidden_size) / block.values * block.bytes;
+            const char* dflash2_q8_head_env = std::getenv("NINFER_DFLASH2_DRAFT_HEAD_Q8");
+            const bool keep_q8_draft_head =
+                dflash2_q8_head_env != nullptr && std::strcmp(dflash2_q8_head_env, "1") == 0;
             program_options.mtp_draft_head_iq4 =
-                plan.output_head_format() == QType::GGML_Q8_0 && config.hidden_size % 256 == 0;
+                !keep_q8_draft_head && plan.output_head_format() == QType::GGML_Q8_0 && config.hidden_size % 256 == 0;
             const std::uint64_t stored = program_options.mtp_draft_head_iq4
                                              ? static_cast<std::uint64_t>(config.hidden_size) / 256 * 136
                                              : program_options.mtp_draft_head_row_bytes;
             report("MTP draft vocabulary: " + std::to_string(program_options.mtp_draft_vocab->size()) + " of " +
                    std::to_string(public_tokens) + " tokens from " + source + " (" +
                    std::to_string(mib(program_options.mtp_draft_vocab->size() * stored)) + " MiB of head rows in VRAM" +
-                   (program_options.mtp_draft_head_iq4 ? ", requantized to IQ4_XS)" : ")"));
+                   (program_options.mtp_draft_head_iq4 ? ", requantized to IQ4_XS)" : ", exact Q8_0)"));
         }
     }
     program_options.relaxed_drafting     = options.relaxed_drafting.has_value();
@@ -672,7 +679,24 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                    std::to_string(kFewFrames) + " or more recommended); lower --max-context, or free VRAM");
         }
     };
-    if (partial) { check_vram(); }
+    if (partial) {
+        // This sizing runs before the RAM ledger settles the context cache, and the device plan it reads counts a
+        // lane's endpoint staging (a 63 MiB state image a lane, for a Host tier) only once the cache has a size:
+        // the frames planned here were then 26 a lane more than the Program's expert cache would hold. The 209
+        // spare frames hid that up to seven lanes; at eight the start failed ("planned 9845 experts in VRAM but
+        // the expert cache holds 9838", on v54 as well). Planned with the staging whenever the cache is on: a
+        // cache that ends without it (an NVMe tier, or no room in RAM) only leaves a few more free frames, which
+        // fill in the background.
+        const std::uint64_t cache_bytes = program_options.context_cache_bytes;
+        const std::uint64_t nvme_bytes  = program_options.context_nvme_bytes;
+        if (options.context_cache.enabled) {
+            program_options.context_cache_bytes = std::max<std::uint64_t>(cache_bytes, 1);
+            program_options.context_nvme_bytes  = 0;
+        }
+        check_vram();
+        program_options.context_cache_bytes = cache_bytes;
+        program_options.context_nvme_bytes  = nvme_bytes;
+    }
 
     // The RAM ledger: every expert (and the vision tower) is pinned, beside a reserve for Windows and
     // every other planned allocation, before anything is pinned or read.
@@ -776,6 +800,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             need.cache_limited          = allowed <= need.frames; // the option bounds the cache
             need.frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(allowed, need.frames));
         }
+        const std::uint32_t ring_frames = models::qwen4_exp::partial_stream_ring_frames(config, partial);
+        if (ring_frames >= 2 && need.frames > ring_frames + 64) {
+            need.frames -= ring_frames;
+            program_options.partial_stream_ring_frames = ring_frames;
+        }
         std::string state_note = "no saved expert state (--no-expert-state): every layer alike";
         if (!program_options.expert_state.empty()) {
             const auto warm = models::qwen4_exp::expert_cache::load_warm_start(
@@ -804,17 +833,56 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         demand.later_pinned += models::qwen4_exp::partial_place_bounce_bytes(need.frame_bytes);
         need.headroom = check.headroom;
         const auto partial_plan = models::qwen4_exp::plan_partial_ram(need);
-        // The slot pool joins what plan_pinned_weights counted: with --vision, the tower (its pinned
-        // block holds no text bank in this mode).
-        partial_block_pinned = demand.expert_banks;
-        demand.expert_banks += partial_plan.bytes;
-        program_options.partial_slots     = partial_plan.slots;
-        program_options.partial_vram_keys = partial_plan.vram_keys;
-        report("partial RAM residency: " + std::to_string(partial_plan.vram_keys.size()) + " of " +
-               std::to_string(keys) + " experts held only in VRAM (" + std::to_string(need.frames) +
-               " frames), the rest in " + std::to_string(mib(partial_plan.bytes)) + " MiB of RAM slots (" +
-               state_note + ")");
-        partial_need = std::move(need);
+        const bool elastic_kv = models::qwen4_exp::partial_elastic_kv_enabled() && device_plan.kv_max > device_plan.kv;
+        const bool wide_lend  = models::qwen4_exp::partial_wide_lend_enabled();
+        if (elastic_kv || wide_lend) {
+            // Size the RAM slot pool for worst-case full KV residency plus temporary wide-prefill
+            // frame lending while filling all startup VRAM frames with the hottest experts.
+            const std::uint64_t kv_growth_bytes = elastic_kv ? (device_plan.kv_max - device_plan.kv) : 0ULL;
+            const auto kv_shrink_frames = static_cast<std::uint32_t>(
+                (kv_growth_bytes + need.frame_bytes - 1) / need.frame_bytes);
+            std::uint32_t lend_frames = 0;
+            if (wide_lend) {
+                const std::int32_t wc = models::qwen4_exp::configured_wide_chunk();
+                // ~160 KiB/token measured workspace + DMA ring. Keep the ring pad lean: the live
+                // lend path already sizes the ring from measured stream width.
+                const std::uint64_t est_work = static_cast<std::uint64_t>(wc) * (180ULL << 10);
+                lend_frames = static_cast<std::uint32_t>((est_work + need.frame_bytes - 1) / need.frame_bytes) + 280U;
+            }
+            const std::uint32_t reserve_frames = kv_shrink_frames + lend_frames;
+            auto slot_need   = need;
+            slot_need.frames = need.frames > reserve_frames ? need.frames - reserve_frames : 0U;
+            // Dual-resident reclaimable copies already act as write-back headroom; one spare/layer
+            // is enough for the cold 1M lend on a host that also pins Official.
+            if (wide_lend) { slot_need.spares_per_layer += 1U; }
+            const auto slot_plan = models::qwen4_exp::plan_partial_ram(slot_need);
+            // The slot pool joins what plan_pinned_weights counted: with --vision, the tower (its pinned
+            // block holds no text bank in this mode).
+            partial_block_pinned = demand.expert_banks;
+            demand.expert_banks += slot_plan.bytes;
+            program_options.partial_slots     = slot_plan.slots;
+            // Keep the full hot set in startup VRAM for short-context decode. Elastic KV shrink
+            // demotes into free RAM slots before unmapping (ExpertResidency::resize) so cold 1M
+            // admission does not depend on starving the startup cache.
+            program_options.partial_vram_keys = partial_plan.vram_keys;
+            report("partial RAM residency (" + std::string(elastic_kv ? "elastic KV" : "static KV") +
+                   std::string(wide_lend ? " + wide lend" : "") + "): " +
+                   std::to_string(partial_plan.vram_keys.size()) + " of " + std::to_string(keys) +
+                   " experts held in startup VRAM (" + std::to_string(need.frames) +
+                   " frames), RAM slots sized for " + std::to_string(mib(slot_plan.bytes)) + " MiB (" +
+                   std::to_string(slot_need.frames) + " min frames, " + state_note + ")");
+            partial_need = std::move(slot_need);
+        } else {
+            partial_block_pinned = demand.expert_banks;
+            demand.expert_banks += partial_plan.bytes;
+            program_options.partial_slots     = partial_plan.slots;
+            program_options.partial_vram_keys = partial_plan.vram_keys;
+            report("partial RAM residency: " + std::to_string(partial_plan.vram_keys.size()) + " of " +
+                   std::to_string(keys) + " experts held only in VRAM (" + std::to_string(need.frames) +
+                   " frames), the rest in " + std::to_string(mib(partial_plan.bytes)) + " MiB of RAM slots (" +
+                   state_note + ")");
+            partial_need = std::move(need);
+        }
     }
     std::uint64_t requested_cache =
         options.context_cache.enabled ? options.context_cache.host_capacity_bytes.value_or(kDefaultHostContextBytes) : 0;
@@ -880,10 +948,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         const std::uint64_t volume = models::qwen4_exp::NgramVolume::ram_bytes(config.ple->table, ~std::uint64_t{0});
         const std::uint64_t asked  = std::min(next.ngram_ram_bytes, volume);
+        // NINFER_NGRAM_RAM_MARGIN_MIB: the margin left free beside the held blocks instead of the 2 GiB default
+        // (the ledger's reserve, the experts' margin and the process growth stay planned either way).
+        std::uint64_t margin = models::qwen4_exp::kNgramRamMargin;
+        if (const char* value = std::getenv("NINFER_NGRAM_RAM_MARGIN_MIB"); value != nullptr && *value != '\0') {
+            margin = std::strtoull(value, nullptr, 10) << 20U;
+        }
         const std::uint64_t fitted = models::qwen4_exp::NgramVolume::ram_bytes(
-            config.ple->table, models::qwen4_exp::fit_ngram_ram(snapshot, demand, asked));
+            config.ple->table, models::qwen4_exp::fit_ngram_ram(snapshot, demand, asked, margin));
         demand.pageable += fitted;
         program_options.ngram_ram_bytes = fitted;
+        program_options.ngram_ram_wanted = asked;
         char line[320];
         std::snprintf(line, sizeof(line),
                       "n-gram table: %.2f of %.2f GiB held in RAM (%.0f%% of its blocks), loading in the background%s",

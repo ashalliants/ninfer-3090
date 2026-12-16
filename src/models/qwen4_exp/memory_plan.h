@@ -84,9 +84,8 @@ struct HostMemoryLedger {
 
 [[nodiscard]] HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const HostMemoryDemand& demand);
 
-// --hot-embedding-rows N (FlashNextOptions::hot_embedding_rows): the token embedding, GGML IQ4_XS rows
-// of hidden / 256 blocks of 136 bytes or GGML Q6_K rows of 210-byte blocks, is loaded whole into the
-// pinned block (mapped, so the GPU reads its rows over PCIe) instead of device memory, and the Program
+// --hot-embedding-rows N (FlashNextOptions::hot_embedding_rows): the GGML IQ4_XS, Q6_K or Q8_0 token
+// embedding is loaded whole into the mapped pinned block instead of device memory, and the Program
 // copies its first N rows (the lowest ids, the most frequent tokens) to a device buffer. All zero when
 // N is 0.
 struct HotEmbeddingPlan {
@@ -98,11 +97,10 @@ struct HotEmbeddingPlan {
     std::uint64_t hot = 0;
 };
 // Refuses (std::invalid_argument naming --hot-embedding-rows) N above the vocabulary, a hidden
-// size that is not a multiple of 256 when N is nonzero, and a `format` other than GGML IQ4_XS (the
-// default, the IQ2_XS pack's embedding) or GGML Q6_K (Unsloth's UD-IQ3_XXS).
+// size that is not a multiple of the format's block width, or an unsupported format when N is nonzero.
 [[nodiscard]] HotEmbeddingPlan plan_hot_embedding(std::uint64_t vocab, std::uint64_t hidden, std::uint32_t hot_rows,
                                                   QType format = QType::GGML_IQ4_XS);
-// The two planes are read by ops::embedding_split, which takes GGML IQ4_XS or Q6_K rows: refuses
+// The two planes are read by ops::embedding_split, which takes GGML IQ4_XS, Q6_K or Q8_0 rows: refuses
 // (std::invalid_argument naming --hot-embedding-rows) a token embedding in another format when N is
 // nonzero (the GSQ-RCO IQ3_XXS pack's embedding is IQ3_S).
 void require_hot_embedding_format(QType embedding, std::uint32_t hot_rows);
@@ -163,7 +161,8 @@ struct NvmeTierStatus {
 // The NVMe tier's pinned bounce buffer the RAM ledger counts: only a usable tier allocates one, so a
 // tier that turned out unusable charges nothing (its Host-only fallback does not need it).
 [[nodiscard]] constexpr std::uint64_t nvme_bounce_demand(const NvmeTierStatus& status, std::uint64_t bounce_bytes) noexcept {
-    return status.usable ? bounce_bytes : 0;
+    // The restores' bounce buffer, and the drain's own at half its size (NvmeTier::write_async).
+    return status.usable ? bounce_bytes + bounce_bytes / 2 : 0;
 }
 // The phrase for an NVMe issue, used by the startup lines and the store warning alike.
 [[nodiscard]] std::string describe_nvme_issue(const NvmeTierStatus& status);

@@ -4,14 +4,21 @@
 // ported. Namespaces and includes are NInfer's.
 
 #include "core/device.h"
+#include "ops/common/math.cuh"
 #include "ops/common/smem_limit.h"
 #include "ninfer/ops/projection_fp32.h"
 #include "ops/common/memory.cuh"
 
 #include <cuda_bf16.h>
+#if defined(NINFER_SM70)
+#    include <cuda_fp16.h>
+#    include <mma.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -183,6 +190,118 @@ __global__ void __launch_bounds__(Threads)
     }
 }
 
+#if defined(NINFER_SM70)
+bool sm70_projection_direct_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_SM70_PROJ_DIRECT");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Direct L1-cached decode/verify projection kernel for Volta (sm_70):
+// - Zero SMEM staging & zero __syncthreads() (x <= 48 KiB fits in V100's 128 KiB L1 cache).
+// - Compact #pragma unroll 1 K-loop with 1-chunk software prefetch (~3 KiB SASS vs 37 KiB unrolled
+//   projection_kernel -> avoids Volta's 32 KiB L1 I-cache thrashing and 48-reg loaded[] bloat).
+// - High SM utilization on small-row routers (e.g. 257-row MoE router: 129 CTAs @ 64 threads vs
+//   17 CTAs @ 512 threads).
+// Exact same chunk order, fmaf order, and warp butterfly as projection_kernel -> bit-identical.
+__device__ __forceinline__ float2 proj_bf16x2_to_f2(std::uint32_t bits) {
+    return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000U));
+}
+
+template <int Threads, int Columns, class Out = Fp32Out>
+__global__ void __launch_bounds__(Threads, Columns == 8 ? (Threads == 64 ? 12 : 6) : (Threads == 64 ? 16 : 8))
+    projection_direct_sm70_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments, Out out) {
+    constexpr int Warps = Threads / 32;
+    const int chunks    = k / 8;
+    const int rows      = total_rows(segments);
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const int row       = static_cast<int>(blockIdx.x) * Warps + (static_cast<int>(threadIdx.x) >> 5);
+    if (row >= rows) { return; }
+
+    const bf16* input = x;
+#pragma unroll
+    for (int s = 0; s < kMaxSegments; ++s) {
+        if (s < segments.count && segments.x[s] != nullptr && row >= segments.begin[s]) { input = segments.x[s]; }
+    }
+    const int first_column = static_cast<int>(blockIdx.y) * Columns;
+    const auto* xs         = reinterpret_cast<const uint4*>(input + static_cast<std::size_t>(first_column) * k);
+    const uint4* roww      = row_chunk(segments, row, k, 0);
+    const int count        = min(Columns, columns - first_column);
+
+    uint4 cur = lane < chunks ? __ldg(roww + lane) : make_uint4(0, 0, 0, 0);
+    float sums[Columns];
+#pragma unroll
+    for (int c = 0; c < Columns; ++c) { sums[c] = 0.0F; }
+
+#pragma unroll 1
+    for (int chunk = lane; chunk < chunks; chunk += 32) {
+        const uint4 next = (chunk + 32 < chunks) ? __ldg(roww + chunk + 32) : make_uint4(0, 0, 0, 0);
+        const float2 w0  = proj_bf16x2_to_f2(cur.x);
+        const float2 w1  = proj_bf16x2_to_f2(cur.y);
+        const float2 w2  = proj_bf16x2_to_f2(cur.z);
+        const float2 w3  = proj_bf16x2_to_f2(cur.w);
+#pragma unroll
+        for (int column = 0; column < Columns; ++column) {
+            if (column < count) {
+                const uint4 xp  = __ldg(xs + column * chunks + chunk);
+                const float2 x0 = proj_bf16x2_to_f2(xp.x);
+                const float2 x1 = proj_bf16x2_to_f2(xp.y);
+                const float2 x2 = proj_bf16x2_to_f2(xp.z);
+                const float2 x3 = proj_bf16x2_to_f2(xp.w);
+                float acc       = sums[column];
+                acc             = fmaf(w0.x, x0.x, acc);
+                acc             = fmaf(w0.y, x0.y, acc);
+                acc             = fmaf(w1.x, x1.x, acc);
+                acc             = fmaf(w1.y, x1.y, acc);
+                acc             = fmaf(w2.x, x2.x, acc);
+                acc             = fmaf(w2.y, x2.y, acc);
+                acc             = fmaf(w3.x, x3.x, acc);
+                acc             = fmaf(w3.y, x3.y, acc);
+                sums[column]    = acc;
+            }
+        }
+        cur = next;
+    }
+
+#pragma unroll
+    for (int column = 0; column < Columns; ++column) {
+        float v = sums[column];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
+        }
+        if (lane == 0 && column < count) { out.store(row, first_column + column, rows, v); }
+    }
+}
+
+template <class Out>
+void launch_projection_direct_sm70(const bf16* x, int k, int columns, int rows, const Segments& segments, Out out,
+                                   cudaStream_t stream) {
+    if (rows <= 640) {
+        constexpr int threads = 64, rows_per_cta = threads / 32;
+        const int col_tile      = columns == 1 ? 1 : columns <= 2 ? 2 : 4;
+        const int column_groups = (columns + col_tile - 1) / col_tile;
+        auto* kernel            = col_tile == 1   ? projection_direct_sm70_kernel<threads, 1, Out>
+                                  : col_tile == 2 ? projection_direct_sm70_kernel<threads, 2, Out>
+                                                  : projection_direct_sm70_kernel<threads, 4, Out>;
+        kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, 0, stream>>>(
+            x, k, columns, segments, out);
+    } else {
+        constexpr int threads = 128, rows_per_cta = threads / 32;
+        const int col_tile      = columns == 1 ? 1 : columns <= 2 ? 2 : columns <= 4 ? 4 : kColumns;
+        const int column_groups = (columns + col_tile - 1) / col_tile;
+        auto* kernel            = col_tile == 1   ? projection_direct_sm70_kernel<threads, 1, Out>
+                                  : col_tile == 2 ? projection_direct_sm70_kernel<threads, 2, Out>
+                                  : col_tile == 4 ? projection_direct_sm70_kernel<threads, 4, Out>
+                                                  : projection_direct_sm70_kernel<threads, kColumns, Out>;
+        kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, 0, stream>>>(
+            x, k, columns, segments, out);
+    }
+}
+#endif
+
 // Wide calls (prefill chunks). A CTA owns a kWideRows x kWideColumns output tile and walks K in
 // slices of 256 elements, which is exactly one 8-element chunk per lane: in slice s lane l handles
 // chunk 32 s + l, the narrow kernels' l-th lane partial in the same order. Each slice's weight
@@ -212,6 +331,121 @@ __device__ __forceinline__ void widen8(const uint4& packed, float (&out)[8]) {
 __device__ __forceinline__ void stage16(uint4* dst, const void* src, bool valid) {
     cp_async_zfill_mem<16>(dst, src, valid ? 16 : 0);
 }
+
+#if defined(NINFER_SM70)
+bool sm70_projection_hmma_enabled() noexcept {
+    static const bool on = [] {
+        if (const char* v = std::getenv("NINFER_SM70_PROJECTION_HMMA"); v != nullptr && *v != '\0') {
+            return std::strcmp(v, "0") != 0;
+        }
+        const char* tc = std::getenv("NINFER_SM70_TENSOR_CORES");
+        return tc != nullptr && std::strcmp(tc, "1") == 0;
+    }();
+    return on;
+}
+
+constexpr int kHmmaRows       = 64;
+constexpr int kHmmaCols       = 128;
+constexpr int kHmmaStepK      = 64;
+constexpr int kHmmaLd         = kHmmaStepK + 8; // 72 halves (144 B, bank-conflict-free)
+constexpr int kHmmaCLd        = kHmmaCols + 4;  // 132 floats
+constexpr int kHmmaThreads    = 256;            // 8 warps: 4 row warps x 2 col warps
+constexpr int kHmmaSharedBytes =
+    kHmmaRows * kHmmaCLd * static_cast<int>(sizeof(float)); // 33,792 B (>= As + Bs = 27,648 B); 2 CTAs/SM w/ 96 KiB
+
+__device__ __forceinline__ uint4 proj_bf16x8_to_f16x8(uint4 v) {
+    const auto* in = reinterpret_cast<const __nv_bfloat162*>(&v);
+    uint4 r;
+    auto* out = reinterpret_cast<__half2*>(&r);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(in[i]);
+        out[i]         = __floats2half2_rn(fminf(fmaxf(f.x, -65504.0F), 65504.0F),
+                                           fminf(fmaxf(f.y, -65504.0F), 65504.0F));
+    }
+    return r;
+}
+
+__global__ void __launch_bounds__(kHmmaThreads, 2)
+    projection_wide_hmma_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments,
+                                float* __restrict__ out) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char smem[];
+    auto* As             = reinterpret_cast<__half*>(smem);
+    auto* Bs             = reinterpret_cast<__half*>(smem + kHmmaRows * kHmmaLd * sizeof(__half));
+    const int rows       = total_rows(segments);
+    const int first_row  = static_cast<int>(blockIdx.x) * kHmmaRows;
+    const int first_col  = static_cast<int>(blockIdx.y) * kHmmaCols;
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int line       = tid >> 3; // 0..31
+    const int chunk_in_k = tid & 7;  // 0..7 (8 elements each -> 64 elements)
+    const int warp       = tid >> 5;
+    const int wr         = warp >> 1; // 0..3 (16 rows each)
+    const int wc         = warp & 1;  // 0..1 (64 cols each = 4 x 16)
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { wmma::fill_fragment(acc[j], 0.0F); }
+
+    uint4 wv[2], xv[4];
+    const auto prefetch = [&](int s) {
+        const int chunk = s * 8 + chunk_in_k;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = first_row + line + i * 32;
+            wv[i]       = r < rows ? __ldg(row_chunk(segments, r, k, chunk)) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = first_col + line + j * 32;
+            xv[j]       = c < columns
+                              ? __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(c) * k + 8 * chunk))
+                              : make_uint4(0, 0, 0, 0);
+        }
+    };
+
+    const int steps = k / kHmmaStepK;
+    prefetch(0);
+#pragma unroll 1
+    for (int s = 0; s < steps; ++s) {
+        if (s > 0) { __syncthreads(); }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            *reinterpret_cast<uint4*>(As + (line + i * 32) * kHmmaLd + chunk_in_k * 8) = proj_bf16x8_to_f16x8(wv[i]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            *reinterpret_cast<uint4*>(Bs + (line + j * 32) * kHmmaLd + chunk_in_k * 8) = proj_bf16x8_to_f16x8(xv[j]);
+        }
+        __syncthreads();
+        if (s + 1 < steps) { prefetch(s + 1); }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+            wmma::load_matrix_sync(a, As + (wr * 16) * kHmmaLd + ks * 16, kHmmaLd);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(b, Bs + (wc * 64 + j * 16) * kHmmaLd + ks * 16, kHmmaLd);
+                wmma::mma_sync(acc[j], a, b, acc[j]);
+            }
+        }
+    }
+    __syncthreads();
+    auto* Cs = reinterpret_cast<float*>(smem);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wmma::store_matrix_sync(Cs + (wr * 16) * kHmmaCLd + (wc * 64 + j * 16), acc[j], kHmmaCLd, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int i = tid; i < kHmmaRows * kHmmaCols; i += kHmmaThreads) {
+        const int r = i % kHmmaRows;
+        const int c = i / kHmmaRows;
+        if (first_row + r < rows && first_col + c < columns) {
+            out[static_cast<std::size_t>(first_col + c) * rows + (first_row + r)] = Cs[r * kHmmaCLd + c];
+        }
+    }
+}
+#endif
 
 __global__ void __launch_bounds__(kWideThreads, 1)
     projection_wide_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments,
@@ -327,7 +561,11 @@ Segments bind_segments(const Tensor& x, std::span<const Tensor* const> weights, 
 } // namespace
 
 bool projection_bf16_split_supported(std::int32_t columns, std::int32_t k) noexcept {
+#if defined(NINFER_SM70)
+    return columns >= 1 && columns <= 2 * kColumns && k > 0 && k <= kMaxK;
+#else
     return columns >= 1 && columns <= kColumns && k > 0 && k <= kMaxK;
+#endif
 }
 
 void projection_bf16_split(const Tensor& x, std::span<const Tensor* const> weights, Tensor& first, Tensor& second,
@@ -335,7 +573,7 @@ void projection_bf16_split(const Tensor& x, std::span<const Tensor* const> weigh
     int rows                = 0;
     const Segments segments = bind_segments(x, weights, rows, kMaxK);
     const int k = x.ne[0], columns = x.ne[1];
-    require(projection_bf16_split_supported(columns, x.ne[0]), "the BF16 split form serves 1 to 8 columns and K up to 3072");
+    require(projection_bf16_split_supported(columns, x.ne[0]), "the BF16 split form serves 1 to 16 columns and K up to 3072");
     for (const Tensor* t : {&first, &second}) {
         require(t->data != nullptr && t->dtype == DType::BF16 && t->is_contiguous() && t->ne[1] == columns &&
                     t->ne[2] == 1 && t->ne[3] == 1,
@@ -343,15 +581,26 @@ void projection_bf16_split(const Tensor& x, std::span<const Tensor* const> weigh
     }
     require(first.ne[0] > 0 && second.ne[0] > 0 && first.ne[0] + second.ne[0] == rows,
             "the BF16 outputs' rows must split the weights' rows");
-    const std::size_t staged = static_cast<std::size_t>(columns) * k * sizeof(bf16);
-    constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
-    auto* kernel = columns == 1   ? projection_kernel<threads, rows_per_warp, 1, Bf16SplitOut>
-                   : columns <= 2 ? projection_kernel<threads, rows_per_warp, 2, Bf16SplitOut>
-                   : columns <= 4 ? projection_kernel<threads, rows_per_warp, 4, Bf16SplitOut>
-                                  : projection_kernel<threads, rows_per_warp, kColumns, Bf16SplitOut>;
-    kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, 1), threads, staged, stream>>>(
-        static_cast<const bf16*>(x.data), k, columns, segments,
-        Bf16SplitOut{static_cast<bf16*>(first.data), static_cast<bf16*>(second.data), static_cast<int>(first.ne[0])});
+    const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
+    const int column_groups  = (columns + kColumns - 1) / kColumns;
+#if defined(NINFER_SM70)
+    if (sm70_projection_direct_enabled()) {
+        launch_projection_direct_sm70(
+            static_cast<const bf16*>(x.data), k, columns, rows, segments,
+            Bf16SplitOut{static_cast<bf16*>(first.data), static_cast<bf16*>(second.data), static_cast<int>(first.ne[0])},
+            stream);
+    } else
+#endif
+    {
+        constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
+        auto* kernel = columns == 1   ? projection_kernel<threads, rows_per_warp, 1, Bf16SplitOut>
+                       : columns <= 2 ? projection_kernel<threads, rows_per_warp, 2, Bf16SplitOut>
+                       : columns <= 4 ? projection_kernel<threads, rows_per_warp, 4, Bf16SplitOut>
+                                      : projection_kernel<threads, rows_per_warp, kColumns, Bf16SplitOut>;
+        kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, staged, stream>>>(
+            static_cast<const bf16*>(x.data), k, columns, segments,
+            Bf16SplitOut{static_cast<bf16*>(first.data), static_cast<bf16*>(second.data), static_cast<int>(first.ne[0])});
+    }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("projection_bf16_split: ") + cudaGetErrorString(error));
@@ -384,13 +633,21 @@ void projection_fp32_inputs(std::span<const Tensor* const> inputs, std::span<con
         for (const Tensor* w : weights) { require(w->ne[1] % rows_per_cta == 0, "with distinct inputs every N must be a multiple of 4"); }
     }
     const std::size_t staged = static_cast<std::size_t>(columns) * k * sizeof(bf16);
-    auto* kernel = columns == 1     ? projection_kernel<128, 1, 1>
-                   : columns <= 2   ? projection_kernel<128, 1, 2>
-                   : threads == 128 ? (columns <= 4 ? projection_kernel<128, 1, 4> : projection_kernel<128, 1, kColumns>)
-                   : columns <= 4   ? projection_kernel<256, 1, 4>
-                                    : projection_kernel<256, 1, kColumns>;
-    kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, 1), threads, staged, stream>>>(
-        static_cast<const bf16*>(inputs[0]->data), k, columns, segments, Fp32Out{static_cast<float*>(out.data)});
+#if defined(NINFER_SM70)
+    if (sm70_projection_direct_enabled()) {
+        launch_projection_direct_sm70(static_cast<const bf16*>(inputs[0]->data), k, columns, rows, segments,
+                                      Fp32Out{static_cast<float*>(out.data)}, stream);
+    } else
+#endif
+    {
+        auto* kernel = columns == 1     ? projection_kernel<128, 1, 1>
+                       : columns <= 2   ? projection_kernel<128, 1, 2>
+                       : threads == 128 ? (columns <= 4 ? projection_kernel<128, 1, 4> : projection_kernel<128, 1, kColumns>)
+                       : columns <= 4   ? projection_kernel<256, 1, 4>
+                                        : projection_kernel<256, 1, kColumns>;
+        kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, 1), threads, staged, stream>>>(
+            static_cast<const bf16*>(inputs[0]->data), k, columns, segments, Fp32Out{static_cast<float*>(out.data)});
+    }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) { throw std::runtime_error(std::string("projection_fp32_inputs: ") + cudaGetErrorString(error)); }
 }
@@ -425,28 +682,60 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
         kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, staged, stream>>>(
             static_cast<const bf16*>(x.data), k, columns, segments, Fp32Out{static_cast<float*>(out.data)});
     } else if (columns >= kWideMinColumns || k > kMaxK) {
-        static_assert(kWideSharedBytes <= kMaxDynamicSharedBytes);
-        const bool configured = cuda_device_value_once([] {
-            return cudaFuncSetAttribute(projection_wide_kernel,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        kWideSharedBytes) == cudaSuccess;
-        });
-        require(configured, "the wide kernel's shared memory could not be configured");
-        projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows,
-                                      (columns + kWideColumns - 1) / kWideColumns),
-                                 kWideThreads, kWideSharedBytes, stream>>>(
-            static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data));
-    } else if (columns <= kColumns) {
-        // One row a warp; 3 to 8 columns stage 4 to 8 times one column's x, so their CTAs take 8 or 16 warps (fewer
-        // CTAs a SM fit the staging; more warps keep the weight loads in flight). Every warp's arithmetic, and so every
-        // bit, is the 4-warp CTA's.
-        const int threads = columns <= 2 ? 128 : columns <= 4 ? 256 : 512, rows_per_cta = threads / 32;
-        auto* kernel = columns == 1   ? projection_kernel<128, 1, 1>
-                       : columns <= 2 ? projection_kernel<128, 1, 2>
-                       : columns <= 4 ? projection_kernel<256, 1, 4>
-                                      : projection_kernel<512, 1, kColumns>;
-        kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, staged, stream>>>(
-            static_cast<const bf16*>(x.data), k, columns, segments, Fp32Out{static_cast<float*>(out.data)});
+#if defined(NINFER_SM70)
+        if (columns >= kWideMinColumns && k % kHmmaStepK == 0 && sm70_projection_hmma_enabled()) {
+            const bool hmma_cfg = cuda_device_value_once([] {
+                (void)cudaFuncSetAttribute(projection_wide_hmma_kernel,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+                return true;
+            });
+            (void)hmma_cfg;
+            projection_wide_hmma_kernel<<<dim3((rows + kHmmaRows - 1) / kHmmaRows,
+                                               (columns + kHmmaCols - 1) / kHmmaCols),
+                                          kHmmaThreads, kHmmaSharedBytes, stream>>>(
+                static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data));
+        } else
+#endif
+        {
+            static_assert(kWideSharedBytes <= kMaxDynamicSharedBytes);
+            const bool configured = cuda_device_value_once([] {
+                return cudaFuncSetAttribute(projection_wide_kernel,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kWideSharedBytes) == cudaSuccess;
+            });
+            require(configured, "the wide kernel's shared memory could not be configured");
+            projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows,
+                                          (columns + kWideColumns - 1) / kWideColumns),
+                                     kWideThreads, kWideSharedBytes, stream>>>(
+                static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data));
+        }
+    } else if (columns <= 2 * kColumns) {
+#if defined(NINFER_SM70)
+        if (sm70_projection_direct_enabled()) {
+            launch_projection_direct_sm70(static_cast<const bf16*>(x.data), k, columns, rows, segments,
+                                          Fp32Out{static_cast<float*>(out.data)}, stream);
+        } else
+#endif
+        {
+            if (columns <= kColumns) {
+                // One row a warp; 3 to 8 columns stage 4 to 8 times one column's x, so their CTAs take 8 or 16 warps (fewer
+                // CTAs a SM fit the staging; more warps keep the weight loads in flight). Every warp's arithmetic, and so every
+                // bit, is the 4-warp CTA's.
+                const int threads = columns <= 2 ? 128 : columns <= 4 ? 256 : 512, rows_per_cta = threads / 32;
+                auto* kernel = columns == 1   ? projection_kernel<128, 1, 1>
+                               : columns <= 2 ? projection_kernel<128, 1, 2>
+                               : columns <= 4 ? projection_kernel<256, 1, 4>
+                                              : projection_kernel<512, 1, kColumns>;
+                kernel<<<dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups), threads, staged, stream>>>(
+                    static_cast<const bf16*>(x.data), k, columns, segments, Fp32Out{static_cast<float*>(out.data)});
+            } else {
+                projection_kernel<kThreads, kRowsPerWarp>
+                    <<<dim3((rows + kRowsPerCta - 1) / kRowsPerCta, column_groups), kThreads, staged,
+                        stream>>>(static_cast<const bf16*>(x.data), k, columns, segments,
+                                  Fp32Out{static_cast<float*>(out.data)});
+            }
+        }
     } else {
         projection_kernel<kThreads, kRowsPerWarp>
             <<<dim3((rows + kRowsPerCta - 1) / kRowsPerCta, column_groups), kThreads, staged,

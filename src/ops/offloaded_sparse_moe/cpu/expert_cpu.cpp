@@ -414,6 +414,39 @@ void down_rows(CpuIsa isa, const RecordGeometry& geometry, const std::uint8_t* r
     }
 }
 
+void gate_up_unit_q8_many(const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* x, int ncols, int u,
+                          std::int8_t* const* hq, float* const* hd) {
+    float gate[kUnitRows * kMaxCpuSplitColumns];
+    float up[kUnitRows * kMaxCpuSplitColumns];
+    const int r0 = kUnitRows * u, r1 = r0 + kUnitRows;
+    row_values_avx2_q8_many(record, geometry.gate_up_row_bytes, geometry.hidden, r0, r1, x, ncols, gate);
+    row_values_avx2_q8_many(record + geometry.up_offset, geometry.gate_up_row_bytes, geometry.hidden, r0, r1, x, ncols,
+                            up);
+    for (int c = 0; c < ncols; ++c) {
+        float h[kUnitRows];
+        for (int i = 0; i < kUnitRows; ++i) {
+            h[i] = canon::swiglu_f32(gate[i * ncols + c], up[i * ncols + c]);
+        }
+        hd[c][u] = canon::a8_quantize_f32(h, hq[c] + kUnitRows * u);
+    }
+}
+
+void down_rows_q8_many(const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* h, int ncols, int r0,
+                       int r1, std::uint16_t* const* y) {
+    constexpr int kChunk = 16;
+    float values[kChunk * kMaxCpuSplitColumns];
+    for (int r = r0; r < r1; r += kChunk) {
+        const int e = r + kChunk < r1 ? r + kChunk : r1;
+        row_values_avx2_q8_many(record + geometry.down_offset, geometry.down_row_bytes, geometry.intermediate, r, e, h,
+                                ncols, values);
+        for (int i = r; i < e; ++i) {
+            for (int c = 0; c < ncols; ++c) {
+                y[c][i] = canon::f32_to_bf16_rn(values[static_cast<std::size_t>(i - r) * ncols + c]);
+            }
+        }
+    }
+}
+
 } // namespace detail
 
 namespace {

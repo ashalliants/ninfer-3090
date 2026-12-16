@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer::models::qwen4_exp::partial;
@@ -54,6 +55,31 @@ void slots_acquire_release() {
     check(throws([&] { slots.release(7); }), "releasing a key without a slot is refused");
     check(throws([&] { (void)slots.address(7); }), "the address of a key without a slot is refused");
     check(throws([] { RamSlots bad(2, 0); }), "a zero stride is refused");
+    check(slots.high_water() == 2, "the high-water mark is one past the highest slot handed out");
+    RamSlots fresh(3, 8);
+    check(fresh.high_water() == 0, "no slot handed out: a zero high-water mark");
+}
+
+// Residency::set_on_slot: every slot a key gets is announced with its end in the layer, before the
+// caller writes into it (the pool's owner takes lent slots back there).
+void slots_are_announced() {
+    const std::vector<std::uint32_t> slots{2, 3};
+    const std::vector<std::uint64_t> strides{256, 512};
+    Residency r(4, slots, strides);
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> seen;
+    r.set_on_slot([&](std::uint32_t layer, std::uint64_t end) { seen.emplace_back(layer, end); });
+    r.place_vram(0, 0);
+    r.place_ram(2);
+    r.place_ram(5);
+    r.place_ram(6);
+    check(seen == std::vector<std::pair<std::uint32_t, std::uint64_t>>{{0, 256}, {1, 512}, {1, 1024}},
+          "a RAM placement announces its slot's end in its layer");
+    seen.clear();
+    check(r.reserve_eviction(0), "a VRAM-only expert may leave into the free slot");
+    const auto offset = r.evict(0);
+    check(offset && *offset == 256 && seen == std::vector<std::pair<std::uint32_t, std::uint64_t>>{{0, 512}},
+          "a write-back announces its slot before the copy is issued");
+    check(r.slots(0).high_water() == 2 && r.slots(1).high_water() == 2, "high-water marks follow the slots handed out");
 }
 
 void slots_exhaustion() {
@@ -445,6 +471,7 @@ void gate_work_bounded() {
 int main() {
     slots_acquire_release();
     slots_exhaustion();
+    slots_are_announced();
     residency_layout();
     swap_plan_names_writebacks();
     writeback_and_reclaim();

@@ -222,9 +222,25 @@ __global__ void split_q8_0_kernel(const std::uint8_t* __restrict__ blocks, int c
 
 // --------------------------------------------------------------------------------------- head norm + rope
 
+__device__ __forceinline__ float2 rope_phase(int i, int d, std::int64_t position, double log_theta) {
+    const double angle = static_cast<double>(position) * exp(-2.0 * i / d * log_theta);
+    return make_float2(static_cast<float>(cos(angle)), static_cast<float>(sin(angle)));
+}
+
+__global__ void rope_table_kernel(float* table, int d, std::int64_t start, double log_theta,
+                                  const std::int64_t* device_start) {
+    const int i = threadIdx.x;
+    float* column = table + static_cast<std::int64_t>(blockIdx.x) * d;
+    if (device_start) { start = *device_start; }
+    const float2 phase = rope_phase(i, d, start + blockIdx.x, log_theta);
+    column[i] = phase.x;
+    column[i + d / 2] = phase.y;
+}
+
 // grid (heads, T), block D / 2: thread i takes the pair (i, i + D / 2).
+template <bool Cached>
 __global__ void head_rmsnorm_rope_kernel(float* x, int d, const float* __restrict__ weight, float eps, bool rope, std::int64_t start,
-                                         double log_theta) {
+                                         double log_theta, const float* __restrict__ table) {
     __shared__ float scratch[32];
     const int i = threadIdx.x, half = d / 2;
     float* head = x + (static_cast<std::int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * d;
@@ -237,10 +253,15 @@ __global__ void head_rmsnorm_rope_kernel(float* x, int d, const float* __restric
         head[i + half] = yb;
         return;
     }
-    const double angle = static_cast<double>(start + blockIdx.y) * exp(-2.0 * i / d * log_theta);
-    const float c = static_cast<float>(cos(angle)), s = static_cast<float>(sin(angle));
-    head[i]        = fmaf(ya, c, -yb * s);
-    head[i + half] = fmaf(yb, c, ya * s);
+    float2 phase;
+    if constexpr (Cached) {
+        const float* column = table + static_cast<std::int64_t>(blockIdx.y) * d;
+        phase = make_float2(column[i], column[i + half]);
+    } else {
+        phase = rope_phase(i, d, start + blockIdx.y, log_theta);
+    }
+    head[i]        = fmaf(ya, phase.x, -yb * phase.y);
+    head[i + half] = fmaf(yb, phase.x, ya * phase.y);
 }
 
 __global__ void silu_mul_kernel(const float* __restrict__ gate, const float* up, float* out, std::int64_t n) {
@@ -298,17 +319,34 @@ __global__ void __launch_bounds__(256) fuse_taps_kernel(TapArgs a, const float* 
 
 constexpr int kAttnQueries = 16, kAttnKeys = 32, kAttnStride = 129, kAttnThreads = 256, kAttnD = 128;
 
+__host__ __device__ int attention_tiles(int keys) { return 1 + (keys - 1) / kAttnKeys; }
+
 struct BlockAttentionArgs {
     const float* q;
     const void *k_ring, *v_ring; // FP32, or FP16 with the kernel's Fp16
     const float *k_block, *v_block;
-    std::int64_t lo;
-    int capacity, n_ctx, w, group, heads, kv, run_keys, splits;
+    int lo_slot, capacity, n_ctx, w, group, heads, kv, run_keys, splits;
     bool causal; // block key j only for query columns >= j
     float scale;
     float* out;
     float* parts; // [W, heads, splits, 2 + D] with splits > 1
+    const DSparkBlockContext* context;
 };
+
+__host__ __device__ void plan_attention_runs(BlockAttentionArgs& a) {
+    const int tiles = attention_tiles(a.n_ctx + a.w);
+    const int run_tiles = (tiles + kDSparkAttentionMaxSplits - 1) / kDSparkAttentionMaxSplits;
+    a.run_keys = run_tiles * kAttnKeys;
+    a.splits = (tiles + run_tiles - 1) / run_tiles;
+}
+
+__device__ void replay_attention_context(BlockAttentionArgs& a) {
+    if (a.context) {
+        a.lo_slot = a.context->ring_start;
+        a.n_ctx = a.context->context_size;
+        plan_attention_runs(a);
+    }
+}
 
 // grid (kv_heads, query tiles, runs), 256 threads; Fp16: the rings hold FP16, widened as they are read. Query i of kv head g: head g * group + i / W, column i % W. Run z
 // takes keys [z * run_keys, min(n, (z + 1) * run_keys)) of the n = n_ctx + W, 32 at a time staged in shared memory.
@@ -320,6 +358,8 @@ __global__ void __launch_bounds__(kAttnThreads) block_attention_kernel(BlockAtte
     __shared__ float ps[kAttnQueries][kAttnKeys + 1];
     __shared__ float row_m[kAttnQueries], row_l[kAttnQueries], row_scale[kAttnQueries];
     const int g = blockIdx.x, q0 = blockIdx.y * kAttnQueries, z = blockIdx.z, tid = threadIdx.x;
+    replay_attention_context(a);
+    if (z >= a.splits) { return; }
     const int nq = min(kAttnQueries, a.group * a.w - q0);
     const int n = a.n_ctx + a.w;
     const int k_first = z * a.run_keys, k_end = min(n, k_first + a.run_keys);
@@ -344,7 +384,11 @@ __global__ void __launch_bounds__(kAttnThreads) block_attention_kernel(BlockAtte
             float kv = 0.0F, vv = 0.0F;
             if (j < nk) {
                 if (key < a.n_ctx) {
-                    const std::int64_t at = ((a.lo + key) % a.capacity) * a.kv + g * kAttnD + d;
+                    // The run contains at most one ring's worth of context keys, so it wraps at most once.
+                    const auto offset = static_cast<unsigned>(a.lo_slot) + static_cast<unsigned>(key);
+                    const auto capacity = static_cast<unsigned>(a.capacity);
+                    const auto slot = offset < capacity ? offset : offset - capacity;
+                    const std::int64_t at = static_cast<std::int64_t>(slot) * a.kv + g * kAttnD + d;
                     if constexpr (Fp16) {
                         kv = __half2float(static_cast<const __half*>(a.k_ring)[at]), vv = __half2float(static_cast<const __half*>(a.v_ring)[at]);
                     } else {
@@ -431,6 +475,8 @@ __global__ void __launch_bounds__(kAttnThreads) block_attention_kernel(BlockAtte
 
 // grid (heads, W), 128 threads: the runs of one query in order, each weighted by e^{m_z - M} (M the largest m_z).
 __global__ void __launch_bounds__(kAttnD) block_attention_combine_kernel(BlockAttentionArgs a) {
+    replay_attention_context(a);
+    if (a.splits == 1) { return; }
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.y) * a.heads + blockIdx.x;
     const float* parts = a.parts + row * a.splits * (kAttnD + 2);
     float top = -INFINITY;
@@ -1244,14 +1290,35 @@ void split_q8_0(const void* blocks, std::int32_t rows, std::int32_t cols, void* 
 }
 
 void head_rmsnorm_rope_fp32(Tensor& x, int head_dim, const Tensor& weight, float eps, bool rope, std::int64_t start, float theta,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, const Tensor* table) {
     constexpr const char* op = "head_rmsnorm_rope_fp32";
     const Columns xc = columns(x, op, "x", true);
     require(head_dim > 0 && head_dim % 64 == 0 && head_dim <= 1024 && xc.rows % head_dim == 0, op, "bad head geometry");
     require(columns(weight, op, "weight", true).rows == head_dim, op, "weight must be [D]");
     require(eps > 0 && (!rope || (theta > 0 && std::isfinite(theta))) && start >= 0, op, "bad eps, theta or start");
-    head_rmsnorm_rope_kernel<<<dim3(xc.rows / head_dim, xc.cols), head_dim / 2, 0, stream>>>(
-        static_cast<float*>(x.data), head_dim, static_cast<const float*>(weight.data), eps, rope, start, std::log(static_cast<double>(theta)));
+    const dim3 grid(xc.rows / head_dim, xc.cols);
+    auto* data = static_cast<float*>(x.data);
+    const auto* gain = static_cast<const float*>(weight.data);
+    if (table) {
+        const Columns tc = columns(*table, op, "rope_table", true);
+        require(rope && tc.rows == head_dim && tc.cols == xc.cols, op, "rope table must match [D, T]");
+        head_rmsnorm_rope_kernel<true><<<grid, head_dim / 2, 0, stream>>>(
+            data, head_dim, gain, eps, true, 0, 0.0, static_cast<const float*>(table->data));
+    } else {
+        head_rmsnorm_rope_kernel<false><<<grid, head_dim / 2, 0, stream>>>(
+            data, head_dim, gain, eps, rope, start, std::log(static_cast<double>(theta)), nullptr);
+    }
+    check_launch(op);
+}
+
+void dspark_rope_table_fp32(Tensor& table, std::int64_t start, float theta, cudaStream_t stream,
+                            const std::int64_t* device_start) {
+    constexpr const char* op = "dspark_rope_table_fp32";
+    const Columns t = columns(table, op, "table", true);
+    require(t.rows > 0 && t.rows % 64 == 0 && t.rows <= 1024, op, "bad head geometry");
+    require(start >= 0 && theta > 0 && std::isfinite(theta), op, "bad theta or start");
+    rope_table_kernel<<<t.cols, t.rows / 2, 0, stream>>>(
+        static_cast<float*>(table.data), t.rows, start, std::log(static_cast<double>(theta)), device_start);
     check_launch(op);
 }
 
@@ -1312,20 +1379,25 @@ void dspark_block_attention_fp32(const Tensor& q, const Tensor& k_ring, const Te
     require(workspace.data != nullptr && workspace.dtype == DType::FP32 && workspace.is_contiguous() &&
                 workspace.bytes() >= dspark_block_attention_workspace_bytes(s, static_cast<int>(qc.cols)),
             op, "workspace must be contiguous FP32 storage of dspark_block_attention_workspace_bytes");
-    const auto n = static_cast<int>(n_ctx + qc.cols);
-    // Runs of whole tiles, as few as give every run kAttnKeys or more, at most kDSparkAttentionMaxSplits.
-    const int tiles = (n + kAttnKeys - 1) / kAttnKeys;
-    const int run_tiles = (tiles + kDSparkAttentionMaxSplits - 1) / kDSparkAttentionMaxSplits;
-    const int splits = (tiles + run_tiles - 1) / run_tiles;
     BlockAttentionArgs a{};
     a.q = static_cast<const float*>(q.data);
     a.k_ring = k_ring.data, a.v_ring = v_ring.data;
     a.k_block = static_cast<const float*>(k_block.data), a.v_block = static_cast<const float*>(v_block.data);
-    a.lo = lo, a.capacity = static_cast<int>(kr.cols), a.n_ctx = static_cast<int>(n_ctx), a.w = static_cast<int>(qc.cols);
-    a.group = s.heads / s.kv_heads, a.heads = s.heads, a.kv = kv, a.run_keys = run_tiles * kAttnKeys, a.splits = splits;
+    a.lo_slot = static_cast<int>(lo % kr.cols), a.capacity = static_cast<int>(kr.cols);
+    a.n_ctx = static_cast<int>(n_ctx), a.w = static_cast<int>(qc.cols);
+    a.group = s.heads / s.kv_heads, a.heads = s.heads, a.kv = kv;
+    a.context = s.device_context;
     a.causal = s.causal;
     a.scale = 1.0F / std::sqrt(static_cast<float>(s.head_dim));
     a.out = static_cast<float*>(out.data), a.parts = static_cast<float*>(workspace.data);
+    plan_attention_runs(a);
+    int splits = a.splits;
+    if (a.context) {
+        require(s.captured_context_limit >= n_ctx && s.captured_context_limit <= kr.cols &&
+                    s.captured_context_limit <= INT32_MAX - qc.cols,
+                op, "bad captured context limit");
+        splits = std::min(kDSparkAttentionMaxSplits, attention_tiles(s.captured_context_limit + qc.cols));
+    }
     const int query_tiles = (a.group * a.w + kAttnQueries - 1) / kAttnQueries;
     if (fp16) {
         block_attention_kernel<true><<<dim3(s.kv_heads, query_tiles, splits), kAttnThreads, 0, stream>>>(a);
@@ -1701,6 +1773,11 @@ void dflash2_conv_fp32(const Tensor& x, const Tensor& base, const Tensor& delta,
     check_launch(op);
 }
 
+__global__ void dflash2_remap_ids_kernel(int* __restrict__ ids, const int* __restrict__ id_map, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { ids[i] = id_map[ids[i]]; }
+}
+
 void dflash2_top_candidates(const Tensor& cand, const Tensor& logits, Tensor& ids, Tensor& scores, cudaStream_t stream) {
     constexpr const char* op = "dflash2_top_candidates";
     const Columns l = columns(logits, op, "logits", true), sc = columns(scores, op, "scores", true);
@@ -1711,6 +1788,17 @@ void dflash2_top_candidates(const Tensor& cand, const Tensor& logits, Tensor& id
             op, "ids I32, scores FP32 [16, n]");
     dflash2_top_kernel<<<l.cols, 256, 0, stream>>>(static_cast<const int*>(cand.data), cand.ne[0], static_cast<const float*>(logits.data), l.rows,
                                                    static_cast<int*>(ids.data), static_cast<float*>(scores.data));
+    check_launch(op);
+}
+
+void dflash2_remap_ids(Tensor& ids, const std::int32_t* id_map, cudaStream_t stream) {
+    constexpr const char* op = "dflash2_remap_ids";
+    require(ids.dtype == DType::I32 && ids.is_contiguous() && id_map != nullptr, op, "ids I32 contiguous and non-null id_map");
+    const int count = static_cast<int>(ids.numel());
+    if (count <= 0) { return; }
+    constexpr int kThreads = 128;
+    dflash2_remap_ids_kernel<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        static_cast<int*>(ids.data), id_map, count);
     check_launch(op);
 }
 

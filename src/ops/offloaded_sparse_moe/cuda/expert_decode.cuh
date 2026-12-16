@@ -343,9 +343,47 @@ struct ExpertFormat<QType::GGML_Q6_K> {
         ggml::Format<QType::GGML_Q6_K>::decode(row, s, tables, block);
         const std::uint8_t* b = row + (s >> 3) * 210;
         const int ib          = s & 7;
-        return from_linear(block, static_cast<std::int8_t>(b[192 + 2 * ib]), static_cast<std::int8_t>(b[193 + 2 * ib]),
+        const std::uint32_t sc = ggml::load_u16(b + 192 + 2 * ib);
+        return from_linear(block, static_cast<std::int8_t>(sc & 0xFFU), static_cast<std::int8_t>(sc >> 8),
                            half_scale(b + 208));
     }
+#if defined(NINFER_SM70)
+    // decode() with v the codes 0..63 (kOffsetCodes): the dot product subtracts 32 times the activation sum.
+    // Keep branchless ggml::q6_k_words<false> (uniform warp execution, zero MIO __shfl_sync stalls);
+    // cooperative warp-shuffle decoding regressed Q6_K gate_up/down by ~9-25% at 1053 MHz HBM2.
+    __device__ static Sub decode_codes(const std::uint8_t* row, int s, const Table&) {
+        const std::uint8_t* b = row + (s >> 3) * 210;
+        const int ib = s & 7, h = ib >> 2, qd = ib & 3;
+        Sub out;
+        ggml::q6_k_words<false>(b + 64 * h + 32 * (qd & 1), b + 128 + 32 * h, 4 * (qd >> 1), 2 * qd, out.v);
+        const std::uint32_t sc = ggml::load_u16(b + 192 + 2 * ib);
+        out.m0 = static_cast<std::int8_t>(sc & 0xFFU);
+        out.m1 = static_cast<std::int8_t>(sc >> 8);
+        out.c  = half_scale(b + 208);
+        out.o  = 0.0F;
+        return out;
+    }
+#endif
 };
+
+// Formats whose Volta decode kernels take unsigned codes (ExpertFormat::decode_codes) and subtract 32 times each
+// 16-value half's activation sum from its integer dot product: the same integers as signed codes, with the
+// per-row unpack shorter and the sums shared by every row a lane decodes.
+template <QType F>
+inline constexpr bool kOffsetCodes =
+#if defined(NINFER_SM70)
+    F == QType::GGML_Q6_K;
+#else
+    false;
+#endif
+
+template <QType F>
+__device__ __forceinline__ Sub decode_dot_codes(const std::uint8_t* row, int s, const typename ExpertFormat<F>::Table& t) {
+    if constexpr (kOffsetCodes<F>) {
+        return ExpertFormat<F>::decode_codes(row, s, t);
+    } else {
+        return ExpertFormat<F>::decode(row, s, t);
+    }
+}
 
 } // namespace ninfer::ops::offloaded_moe::device
