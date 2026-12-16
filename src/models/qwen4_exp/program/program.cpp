@@ -65,6 +65,7 @@
 #include "models/qwen4_exp/program/expert_residency.h"
 #include "models/qwen4_exp/program/fold_stream.h"
 #include "models/qwen4_exp/program/lazy_kv_extent.h"
+#include "models/qwen4_exp/program/logprobs_rows.h"
 #include "models/qwen4_exp/program/ngram_rows.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/program/nvme_tier.h"
@@ -82,6 +83,7 @@
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/ops/top_logprobs.h"
 #include "ops/offloaded_sparse_moe/cpu_share.h"
 #include "ops/common/relaxed_accept.h"
 
@@ -135,6 +137,9 @@ struct BasePlanImpl {
     mutable std::unique_ptr<qwen3_5::detail::NgramRequestIndex> ngram_index;
     qwen3_5::PreparedContextCache context_cache;
     ops::SamplingConfig sampling;
+    // logprobs / top_logprobs: the alternatives the request asks for with each token's log-probability (0: the
+    // token's own only); nullopt when it asks for none, and then no round computes them for it.
+    std::optional<std::uint32_t> logprobs_top_k;
     std::shared_ptr<const std::vector<TokenId>> prompt;
     // A prompt with media: its M-RoPE positions ([3, prompt tokens] axis-major) and rope delta, the
     // control of every item (prompt order), their patches, the image tokens' positions (ascending;
@@ -249,6 +254,11 @@ struct ContractAccess {
     static std::uint64_t transaction(const PendingBatch& p) noexcept { return p.transaction_; }
     static std::span<const SequenceHandle> rows(const PendingBatch& p) noexcept { return {p.rows_.data(), p.row_count_}; }
     static bool speculative(const PendingBatch& p) noexcept { return p.speculative_; }
+    // The tokens row `row` licenses: its count in a verification round, else one.
+    static std::int32_t licensed(const PendingBatch& p, std::size_t row) noexcept { return p.speculative_ ? p.counts_[row] : 1; }
+    static void token_logprobs(PendingBatch& p, std::size_t row, std::vector<runtime::TokenLogprobs> logprobs) {
+        p.token_logprobs_.at(row) = std::move(logprobs);
+    }
     static void consume(PendingBatch& p) noexcept {
         p.owner_       = nullptr;
         p.transaction_ = 0;
@@ -703,6 +713,13 @@ std::size_t logit_columns_for(std::int32_t max_width, std::uint32_t lanes, bool 
                            : std::max<std::size_t>(static_cast<std::size_t>(max_width), lanes);
 }
 
+// The token log-probabilities' outputs (ops::top_logprobs) over `columns` logits columns at the Op's largest k:
+// chosen FP32 [columns], top ids I32 and top log-probabilities FP32 [k, columns], each 256-aligned.
+std::uint64_t logprobs_bytes(std::uint64_t columns) noexcept {
+    const auto k = static_cast<std::uint64_t>(ops::kTopLogprobsMaxK);
+    return (4ULL + 8ULL * k) * columns + 3ULL * 256;
+}
+
 // The bytes of one column's n-gram rows (every head's row of the PLE volume); 0 without a PLE layer.
 std::size_t ngram_column_bytes(const TextConfig& c) {
     if (!c.ple) { return 0; }
@@ -998,7 +1015,8 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     const std::uint64_t logit_columns = logit_columns_for(d.max_width, d.lanes, o.mtp_rows_verify);
     b.io        = d.io.bytes + (sizeof(float) + 2ULL) * c.vocab_size * logit_columns + 2ULL * c.vocab_size * d.lanes +
                   256 * 4 +
-                  (sizeof(ops::SamplingConfig) + 4ULL * public_tokens + 4ULL * d.mask_words + 256) * d.lanes + 4096;
+                  (sizeof(ops::SamplingConfig) + 4ULL * public_tokens + 4ULL * d.mask_words + 256) * d.lanes + 4096 +
+                  logprobs_bytes(logit_columns);
     b.residency            = ExpertResidency::table_bytes(c, d.expert_route_columns, o.partial_ram_residency);
     b.speculation          = d.drafts > 0 ? d.spec.bytes : 0;
     b.expert_record_stride = d.frame_stride;
@@ -1215,6 +1233,13 @@ public:
         at = align(at + 4ULL * plan_.token_domain * plan_.lanes);
         masks_ = reinterpret_cast<std::uint32_t*>(io + at);
         at = align(at + 4ULL * plan_.mask_words * plan_.lanes);
+        // Token log-probabilities (ops::top_logprobs) of every logits column, for the requests that ask.
+        logprobs_chosen_ = reinterpret_cast<float*>(io + at);
+        at = align(at + sizeof(float) * logit_columns);
+        logprobs_ids_ = reinterpret_cast<TokenId*>(io + at);
+        at = align(at + sizeof(TokenId) * ops::kTopLogprobsMaxK * logit_columns);
+        logprobs_values_ = reinterpret_cast<float*>(io + at);
+        at = align(at + sizeof(float) * ops::kTopLogprobsMaxK * logit_columns);
         if (at > io_device_.bytes) { throw std::logic_error("Qwen3.8-Flash-Next: io layout exceeds its plan"); }
         if (plan_.bytes.mtp_constrained_masks != 0) {
             verify_masks_ = DeviceBuffer(plan_.bytes.mtp_constrained_masks);
@@ -2063,6 +2088,7 @@ public:
                                                     ? FinishReason::OutputLimit
                                                     : FinishReason::ContextCapacity;
         base->sampling      = translate(options.sampling);
+        base->logprobs_top_k = options.logprobs_top_k;
         // The added-token floor relaxed drafting compares drafts against (zero relaxes nothing).
         base->sampling.added_token_floor = relaxed_tokens_.added_token_floor;
         if (!options_.relaxed_drafting) { base->sampling.relaxed_threshold = 0.0F; }
@@ -2490,8 +2516,8 @@ public:
                 pending_       = ++transaction_;
                 L().phase    = Phase::Pending;
                 out.timing.submit_host_ns = elapsed_ns(start) - out.timing.device_wait_ns;
-                out.pending.emplace(ContractAccess::make_pending(this, pending_, handle(), {&pending_token_, 1}, out.timing,
-                                                                 failed_constraint));
+                out.pending.emplace(with_logprobs(ContractAccess::make_pending(this, pending_, handle(), {&pending_token_, 1},
+                                                                               out.timing, failed_constraint)));
             } else {
                 cache_route_download(device_.stream, width);
                 const auto wait = Clock::now();
@@ -2720,17 +2746,17 @@ public:
                 select_lane(done_lanes[0]);
                 pending_token_ = tokens[0];
                 pending_       = ++transaction_;
-                out.pending.emplace(ContractAccess::make_pending(this, pending_, done_rows[0], {&pending_token_, 1}, timing,
-                                                                 constraint_failed[0]));
+                out.pending.emplace(with_logprobs(ContractAccess::make_pending(this, pending_, done_rows[0], {&pending_token_, 1},
+                                                                               timing, constraint_failed[0])));
             } else if (finished > 1) {
                 for (std::size_t k = 0; k < finished; ++k) {
                     round_tokens_[k]    = tokens[k];
                     round_catch_up_[k]  = false;
                 }
                 pending_ = ++transaction_;
-                out.pending.emplace(ContractAccess::make_rows(this, pending_, {done_rows.data(), finished},
-                                                              {round_tokens_.data(), finished}, timing,
-                                                              {constraint_failed.data(), finished}));
+                out.pending.emplace(with_logprobs(ContractAccess::make_rows(this, pending_, {done_rows.data(), finished},
+                                                                            {round_tokens_.data(), finished}, timing,
+                                                                            {constraint_failed.data(), finished})));
             }
             ++batched_prefills_;
             return out;
@@ -2827,8 +2853,8 @@ public:
             timing.submit_host_ns = elapsed_ns(start) - timing.device_wait_ns;
             L().decode_ns += elapsed_ns(start);
             ++decode_rounds_;
-            return ContractAccess::make_pending(this, pending_, sequences[0], {&pending_token_, 1}, timing,
-                                                failed_constraint);
+            return with_logprobs(ContractAccess::make_pending(this, pending_, sequences[0], {&pending_token_, 1}, timing,
+                                                              failed_constraint));
         } catch (...) {
             if (failed != nullptr) { failed->submit_host_ns += elapsed_ns(start); }
             release_lane();
@@ -4622,7 +4648,8 @@ private:
         out.complete                = true;
         out.timing.submit_host_ns   = elapsed_ns(start) - out.timing.device_wait_ns;
         out.pending.emplace(
-            ContractAccess::make_pending(this, pending_, handle(), {&pending_token_, 1}, out.timing, failed_constraint));
+            with_logprobs(ContractAccess::make_pending(this, pending_, handle(), {&pending_token_, 1}, out.timing,
+                                                       failed_constraint)));
         L().prefill_ns += elapsed_ns(start);
         L().permit = false;
         return std::move(out);
@@ -5245,6 +5272,93 @@ private:
             g_ngram_flag_rounds);
     }
 
+    // ---------------------------------------------------------------- token log-probabilities
+    // OpenAI logprobs / top_logprobs, as the Qwen3.5 Program computes them (ops::top_logprobs): every licensed or
+    // sampled token's log-probability and the top alternatives come from the target's BF16 logits at its position,
+    // the raw distribution over the public vocabulary, before temperature, presence/frequency penalties, the
+    // grammar mask and top-k/top-p/min-p. A verification round takes them from its verify columns, so an accepted
+    // draft (MTP, DFlash2 or an n-gram copy) carries the target's distribution, never the drafter's. The Op runs
+    // eagerly after the round's sampling or acceptance, outside every captured graph, and only in a round with a
+    // row that asks: a round with none launches nothing.
+
+    std::optional<std::uint32_t> lane_logprobs(std::uint32_t lane) const {
+        const auto& base = lanes_[lane].base;
+        return base != nullptr ? base->logprobs_top_k : std::nullopt;
+    }
+
+    // A round over `lanes` (row order) with `columns` logits columns, row r's from r * stride. Returns whether one
+    // of its rows asks (the round's k is then the most alternatives any of them asks for, at least one). Every
+    // round that samples or accepts starts here, so a round that threw before its PendingBatch leaves nothing for
+    // the next.
+    bool begin_logprobs(std::span<const std::uint32_t> lanes, std::int32_t columns, std::uint32_t stride) {
+        logprobs_round_ = {};
+        std::optional<std::uint32_t> top;
+        for (const std::uint32_t lane : lanes) {
+            if (const auto k = lane_logprobs(lane)) { top = std::max(top.value_or(0U), *k); }
+        }
+        if (!top) { return false; }
+        if (columns <= 0 || static_cast<std::size_t>(columns) > logits_capacity_columns_ || lanes.size() > kMaximumLanes ||
+            *top > static_cast<std::uint32_t>(ops::kTopLogprobsMaxK)) {
+            throw std::logic_error("Qwen3.8-Flash-Next: a logprobs round is outside its planned columns");
+        }
+        logprobs_round_.k       = std::max<std::int32_t>(1, static_cast<std::int32_t>(*top));
+        logprobs_round_.columns = columns;
+        logprobs_round_.stride  = stride;
+        logprobs_round_.rows    = lanes.size();
+        std::copy(lanes.begin(), lanes.end(), logprobs_round_.lanes.begin());
+        return true;
+    }
+
+    // Enqueues the log-probabilities of the round's columns [first, first + n) from BF16 logits [V, n] and the
+    // tokens chosen there (I32 [n]).
+    void enqueue_logprobs(const Tensor& logits, const Tensor& tokens, std::int32_t first) {
+        const auto& round = logprobs_round_;
+        const std::int32_t n = tokens.ne[0];
+        if (round.k == 0 || logits.ne[1] != n || first < 0 || n <= 0 || first + n > round.columns) {
+            throw std::logic_error("Qwen3.8-Flash-Next: logprobs columns do not match the round's logits");
+        }
+        const auto at = static_cast<std::size_t>(first);
+        const auto k  = static_cast<std::size_t>(round.k);
+        Tensor chosen(logprobs_chosen_ + at, DType::FP32, {n});
+        Tensor ids(logprobs_ids_ + at * k, DType::I32, {round.k, n});
+        Tensor values(logprobs_values_ + at * k, DType::FP32, {round.k, n});
+        ops::top_logprobs(logits, tokens, plan_.token_domain, round.k, chosen, ids, values, device_.stream);
+    }
+
+    // The round's PendingBatch with each asking row's entries: one per licensed token, in order (the round has
+    // synchronized). A round nobody asked in passes through untouched.
+    PendingBatch with_logprobs(PendingBatch&& pending) {
+        const LogprobsRound round = std::exchange(logprobs_round_, LogprobsRound{});
+        if (round.k == 0) { return std::move(pending); }
+        const auto rows = ContractAccess::rows(pending);
+        if (rows.size() != round.rows) {
+            throw std::logic_error("Qwen3.8-Flash-Next: logprobs rows do not match the round's");
+        }
+        const auto columns = static_cast<std::size_t>(round.columns);
+        const auto k       = static_cast<std::size_t>(round.k);
+        std::vector<float> chosen(columns), values(k * columns);
+        std::vector<TokenId> ids(k * columns);
+        const cudaStream_t s = device_.stream;
+        CUDA_CHECK(cudaMemcpyAsync(chosen.data(), logprobs_chosen_, chosen.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(ids.data(), logprobs_ids_, ids.size() * sizeof(TokenId), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(values.data(), logprobs_values_, values.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        const LogprobsColumns view{chosen, ids, values, static_cast<std::uint32_t>(k)};
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            const std::uint32_t lane = round.lanes[row];
+            if (ContractAccess::lane(rows[row]) != lane) {
+                throw std::logic_error("Qwen3.8-Flash-Next: logprobs rows do not match the round's");
+            }
+            const auto top = lane_logprobs(lane);
+            if (!top) { continue; }
+            ContractAccess::token_logprobs(
+                pending, row,
+                row_logprobs(view, row * round.stride, static_cast<std::size_t>(ContractAccess::licensed(pending, row)),
+                             std::min<std::uint32_t>(*top, static_cast<std::uint32_t>(k))));
+        }
+        return std::move(pending);
+    }
+
     // Samples the next token from the last call's logits (`logits`, or the shared logits16_) at
     // `position` into sampled_, with the row's grammar mask when constrained. Returns whether the
     // grammar has a dead end there.
@@ -5266,6 +5380,7 @@ private:
         work_->reset();
         ops::sample(logits != nullptr ? *logits : logits16_, sampled_, plan_.token_domain, configs_, sample_position_,
                     ops::kSamplePurposeDecode, *work_, device_.stream);
+        if (begin_logprobs({&cur_, 1}, 1, 1)) { enqueue_logprobs(logits != nullptr ? *logits : logits16_, sampled_, 0); }
         CUDA_CHECK(cudaMemcpyAsync(host_token_.data(), sampled_.data, 4, cudaMemcpyDeviceToHost, device_.stream));
         return (dead & 1U) != 0;
     }
@@ -5344,8 +5459,9 @@ private:
             }
             ++decode_rounds_;
             ++rows_rounds_;
-            return ContractAccess::make_rows(this, pending_, sequences, {round_tokens_.data(), static_cast<std::size_t>(B)},
-                                             timing, {constraint_failed.data(), static_cast<std::size_t>(B)});
+            return with_logprobs(ContractAccess::make_rows(this, pending_, sequences,
+                                                           {round_tokens_.data(), static_cast<std::size_t>(B)}, timing,
+                                                           {constraint_failed.data(), static_cast<std::size_t>(B)}));
         } catch (...) {
             if (failed != nullptr) { failed->submit_host_ns += elapsed_ns(start); }
             for (std::int32_t b = 0; b < B; ++b) {
@@ -5482,6 +5598,7 @@ private:
         const Tensor positions(sample_position_.data, DType::I32, {B});
         ops::sample(wide16, out, plan_.token_domain, configs_, positions, ops::kSamplePurposeDecode, *work_,
                     device_.stream);
+        if (begin_logprobs(lanes, B, 1)) { enqueue_logprobs(wide16, out, 0); }
         CUDA_CHECK(cudaMemcpyAsync(host_token_.data(), sampled_.data, 4ULL * B, cudaMemcpyDeviceToHost, device_.stream));
     }
 
@@ -6212,6 +6329,10 @@ private:
                                                   lengths, anchors, licensed, counts, accepted, plan_.token_domain,
                                                   configs_, *work_, s, relaxed ? &kept : nullptr);
         }
+        // Column j's licensed token against column j's logits (the first LC are the row's).
+        if (begin_logprobs({&cur_, 1}, W, static_cast<std::uint32_t>(W))) {
+            enqueue_logprobs(wide16, spec_word(sp.w_licensed, W), 0);
+        }
         CUDA_CHECK(cudaMemcpyAsync(words + sp.w_licensed, spec_words_device() + sp.w_licensed,
                                    4ULL * (sp.w_accepted + 1 - sp.w_licensed), cudaMemcpyDeviceToHost, s));
         if (relaxed) {
@@ -6282,9 +6403,9 @@ private:
         timing.submit_host_ns = elapsed_ns(start) - timing.device_wait_ns;
         L().decode_ns += elapsed_ns(start);
         ++decode_rounds_;
-        return ContractAccess::make_speculative(this, pending_, row,
-                                                {pending_tokens_.data(), static_cast<std::size_t>(W)}, LC,
-                                                static_cast<std::uint32_t>(W), timing, constraint_failed);
+        return with_logprobs(ContractAccess::make_speculative(this, pending_, row,
+                                                              {pending_tokens_.data(), static_cast<std::size_t>(W)}, LC,
+                                                              static_cast<std::uint32_t>(W), timing, constraint_failed));
     }
 
     // A constrained verification's grammar masks: one per position 0..K from the drafts (position j
@@ -6615,6 +6736,11 @@ private:
                                                   lengths, anchors, licensed, counts, accepted, plan_.token_domain,
                                                   configs_, *work_, s, relaxed ? &kept : nullptr);
         }
+        // The row's columns of the round (verify_rows began it at stride W): its KW licensed tokens against its own
+        // first KW columns' logits.
+        if (logprobs_round_.k != 0 && lane_logprobs(cur_)) {
+            enqueue_logprobs(logits_k, spec_word(sp.w_licensed, KW), b * W);
+        }
         CUDA_CHECK(cudaMemcpyAsync(words + sp.w_licensed, spec_words_device() + sp.w_licensed,
                                    4ULL * (sp.w_accepted + 1 - sp.w_licensed), cudaMemcpyDeviceToHost, s));
         // `kept` was computed on the device above whenever relaxed drafting is active, but never
@@ -6765,6 +6891,7 @@ private:
             // accept_row's own device_.synchronize() (once per row) is this round's device wait;
             // timed as a whole below so submit_host_ns stays host-only, matching the single-row
             // verify()'s own split (it was all landing in submit_host_ns before, codepulse PR #451).
+            (void)begin_logprobs(lanes, B * W, static_cast<std::uint32_t>(W));
             const auto wait = Clock::now();
             for (std::int32_t b = 0; b < B; ++b) {
                 select_lane(lanes[static_cast<std::size_t>(b)]);
@@ -6799,10 +6926,10 @@ private:
             }
             ++decode_rounds_;
             ++rows_rounds_;
-            return ContractAccess::make_speculative_rows(
+            return with_logprobs(ContractAccess::make_speculative_rows(
                 this, pending_, sequences, {rows_pending_tokens_.data(), rows_pending_tokens_.size()},
                 {counts.data(), static_cast<std::size_t>(B)}, static_cast<std::uint32_t>(rows_pending_stride_), timing,
-                {constraint_failed.data(), static_cast<std::size_t>(B)});
+                {constraint_failed.data(), static_cast<std::size_t>(B)}));
         } catch (...) {
             for (std::int32_t b = 0; b < B; ++b) {
                 select_lane(round_lanes_[static_cast<std::size_t>(b)]);
@@ -7723,6 +7850,20 @@ private:
     std::array<std::uint32_t, kMaximumLanes> round_lanes_{};
     std::array<TokenId, kMaximumLanes> round_tokens_{};
     std::array<bool, kMaximumLanes> round_catch_up_{};
+    // Token log-probabilities (ops::top_logprobs) in the io block: chosen FP32 [columns], top ids I32 and top
+    // log-probabilities FP32 [k, columns], for the logits columns of the round in flight. logprobs_round_ is that
+    // round, set by begin_logprobs when one of its rows asks; with_logprobs reads it back after the round's
+    // synchronization and hands each row its entries in the round's PendingBatch.
+    float* logprobs_chosen_  = nullptr;
+    TokenId* logprobs_ids_   = nullptr;
+    float* logprobs_values_  = nullptr;
+    struct LogprobsRound {
+        std::int32_t k       = 0;  // candidates ranked per column (0: no round in flight)
+        std::int32_t columns = 0;
+        std::uint32_t stride = 1;  // row r's columns start at r * stride
+        std::size_t rows     = 0;
+        std::array<std::uint32_t, kMaximumLanes> lanes{};
+    } logprobs_round_;
     bool deferred_             = false; // a decode round's cache update awaits its commit
     std::uint64_t decode_rounds_ = 0, rows_rounds_ = 0;
     std::uint64_t budget_tokens_ = 0;

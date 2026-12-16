@@ -919,6 +919,30 @@ computed exactly as a one-column decode (the routes are column-invariant up to 8
 output equals plain greedy decoding token for token. `K` comes from Infernix's policy (the depth
 maximizing expected tokens per round cost, width cost 0.38 per draft) bounded by `--draft-tokens`.
 
+## Token log-probabilities
+
+OpenAI `logprobs` / `top_logprobs` (Chat Completions and Responses; [serving.md](../serving.md#chat-log-probabilities))
+follow the Qwen3.5 Program's convention exactly: `ops::top_logprobs` over the target's BF16 logits at each
+emitted token's position, a softmax over the raw logits of the public vocabulary, before temperature,
+presence/frequency penalties, the grammar mask and top-k/top-p/min-p. The Program enqueues it eagerly, after
+the round's sampling or acceptance and outside every captured graph, only in a round with a row whose request
+asked (`begin_logprobs`); a round with none launches nothing. Its outputs (chosen FP32, top ids and values at
+k = 20 for every logits column) sit in the io block, a few KiB.
+
+- A plain round, the prompt's first token (prefill, batched prefill, an exact hit's restored logits) and the
+  rows round take one column per row from the logits the sampler read.
+- A verification round (MTP, DFlash2 and n-gram copies share `verify`) takes column `j`'s logits against its
+  licensed token `j`, so an accepted draft carries the target's probability, never the drafter's; the row keeps
+  its first `count` columns. A round batched over lanes (`--mtp-rows-verify`) does the same per row at offset
+  `row * W` (`accept_row`).
+- After the round's synchronization `with_logprobs` reads the outputs back and gives each asking row one entry
+  per licensed token in its `PendingBatch` (`logprobs_rows.h`); the Engine keeps the committed ones.
+
+Tests: `ninfer_qwen4_exp_logprobs_rows_test` (host, the row/column mapping) and
+`ninfer_qwen4_exp_logprobs_real_test` (GPU, real artifact: every route above, greedy, alignment, the sampled
+token as the first alternative, ids unchanged by asking, an asking and a quiet lane side by side; `--dflash2 DIR`
+adds DFlash2).
+
 ## Vision tower
 
 Optional component `vision` (converted with `--mmproj` from the model's

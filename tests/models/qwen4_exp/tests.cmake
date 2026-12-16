@@ -51,6 +51,12 @@ ninfer_add_test(ninfer_qwen4_exp_endpoint_room_test
 
 # Host only, header only: a lone lane's lazily grown KV extent (issue #765): what a request takes at
 # admission and how far it grows before each decode round or forced step.
+# Host only, header only: a round's token log-probabilities split into its rows' entries (logprobs /
+# top_logprobs): one column per plain row, a verification row's licensed columns from its own window.
+ninfer_add_test(ninfer_qwen4_exp_logprobs_rows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_logprobs_rows.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_lazy_kv_extent_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lazy_kv_extent.cpp"
   LIBRARIES ninfer_core)
@@ -188,6 +194,14 @@ set_tests_properties(ninfer_qwen4_exp_endpoint_room_real_test PROPERTIES SKIP_RE
 ninfer_add_test_variant(ninfer_qwen4_exp_mtp_constrained_test
   ninfer_qwen4_exp_engine_real_test --mtp-constrained)
 set_tests_properties(ninfer_qwen4_exp_mtp_constrained_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# GPU, real artifact with the MTP drafter (skips otherwise): logprobs_check, the engine test's --logprobs mode.
+# Greedy requests with logprobs / top_logprobs under plain rounds, two plain lanes, MTP, MTP with n-gram copies and
+# MTP batched over two lanes (--mtp-rows-verify), and DFlash2 with --dflash2 DIR: one entry per generated token, each
+# the model's most likely token, alternatives best first, and the ids unchanged by asking.
+ninfer_add_test_variant(ninfer_qwen4_exp_logprobs_real_test
+  ninfer_qwen4_exp_engine_real_test --logprobs)
+set_tests_properties(ninfer_qwen4_exp_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): ngram_exact, the engine test's --ngram-exact mode.
 # "Return this file" with --ngram-draft-tokens 15 beside MTP, from the prompt and from a numbered tool result

@@ -46,6 +46,11 @@
 //
 //   ninfer_qwen4_exp_engine_real_test --ngram-exact [--max-context N] [--generate N]
 //
+// Token log-probabilities mode (logprobs_check below): greedy logprobs / top_logprobs on every decode route (plain,
+// two plain lanes, MTP, MTP with n-gram copies, MTP batched over two lanes, DFlash2 with --dflash2 DIR).
+//
+//   ninfer_qwen4_exp_engine_real_test --logprobs [--dflash2 DIR] [--max-context N] [--generate N]
+//
 // MTP exactness mode: greedy output with MTP speculation must equal plain greedy output. One plain
 // Engine decodes every job, then one MTP Engine per depth K; the ids must be identical.
 //
@@ -181,6 +186,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1898,6 +1905,190 @@ int endpoint_room_check(const std::string& artifact, const std::vector<std::stri
     return ok ? 0 : 1;
 }
 
+// Token log-probabilities (--logprobs [--dflash2 DIR]): greedy requests with logprobs / top_logprobs on every decode
+// route the Program has, each checked as the Qwen3.5 logprobs test checks its own:
+//   alignment   one entry per generated token, in step with generated_token_ids, each entry's token the generated one
+//   greedy      a greedy token is the model's most likely, so every entry's token is its first alternative with the
+//               same logprob. This is what ties a verification column to its licensed token: a misplaced column
+//               would show another position's distribution
+//   shape       alternatives best first, finite, probabilities summing to at most one
+//   unchanged   asking for logprobs does not change the generated tokens
+//   speculative MTP rounds accepted drafts and rejected some (a truncated round commits only a prefix of its
+//               columns); the copy route ran n-gram copy rounds (another verify width); the rows route ran rounds
+//               batched over two lanes (each row's columns at its own offset); DFlash2 ran rounds
+//   lanes       a request that asks and one that does not, side by side, each equal their solo runs
+// The routes: plain rounds (one lane, then two: the rows round and a batched prefill), MTP 3, MTP 2 with
+// --ngram-draft-tokens 15, MTP 3 over two lanes with --mtp-joint-acceptance --mtp-rows-verify, and DFlash2 beside
+// MTP when --dflash2 DIR names its drafter.
+int logprobs_check(const std::string& artifact, const std::vector<std::string>& args) {
+    std::string dflash2;
+    std::uint32_t max_context = 8192, tokens = 96;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dflash2" && i + 1 < args.size()) {
+            dflash2 = args[++i];
+        } else if (args[i] == "--max-context" && i + 1 < args.size()) {
+            max_context = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else if (args[i] == "--generate" && i + 1 < args.size()) {
+            tokens = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else {
+            throw std::invalid_argument("unknown option " + args[i] + " in --logprobs mode");
+        }
+    }
+    const auto prompt = [](std::string body) {
+        PromptInput input;
+        input.options.enable_thinking = false;
+        ChatMessage m;
+        m.role = ChatRole::User;
+        m.parts.push_back(MessagePart{.kind = MessagePartKind::Text, .text = std::move(body), .media = {}});
+        input.messages.push_back(std::move(m));
+        return input;
+    };
+    const std::vector<PromptInput> prompts = {
+        prompt("Write a short numbered list of five fruits, one per line."),
+        prompt("Count from 1 to 20 separated by commas."),
+        prompt("Here is src/pump/pressure.cpp:\n\n" + ngram_source_file() +
+               "\nReturn the file exactly as it is: no commentary, no code fences and no line numbers.")};
+    constexpr std::uint32_t kTop = 5;
+    const auto request = [&](std::optional<std::uint32_t> top) {
+        RequestOptions options;
+        options.execution.requested_output_tokens = tokens;
+        options.execution.sampling.temperature    = 0.0F;
+        options.execution.allow_prefix_reuse      = false;
+        options.execution.logprobs_top_k          = top;
+        return options;
+    };
+    bool ok = true;
+    const auto check = [&](bool condition, const std::string& what) {
+        if (!condition) { std::printf("FAIL: %s\n", what.c_str()); }
+        ok = condition && ok;
+        return condition;
+    };
+    const auto entries = [&](const GenerationResult& result, const std::string& label) {
+        const auto& ids = result.generated_token_ids;
+        if (!check(!ids.empty(), label + ": nothing was generated") ||
+            !check(result.token_logprobs.size() == ids.size(),
+                   label + ": " + std::to_string(result.token_logprobs.size()) + " logprob entries for " +
+                       std::to_string(ids.size()) + " tokens")) {
+            return;
+        }
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            const TokenLogprob& entry = result.token_logprobs[index];
+            const std::string where   = label + ": token " + std::to_string(index);
+            if (!check(entry.sampled.token == ids[index], where + " is not the entry's token") ||
+                !check(entry.top.size() == kTop, where + " has the wrong number of alternatives") ||
+                !check(std::isfinite(entry.sampled.logprob) && entry.sampled.logprob <= 1.0e-4F,
+                       where + " has a logprob outside (-inf, 0]")) {
+                return;
+            }
+            double mass = 0.0;
+            for (std::size_t rank = 0; rank < entry.top.size(); ++rank) {
+                if (!check(std::isfinite(entry.top[rank].logprob), where + " has a non-finite alternative") ||
+                    !check(rank == 0 || entry.top[rank - 1].logprob >= entry.top[rank].logprob,
+                           where + " has alternatives out of order")) {
+                    return;
+                }
+                mass += std::exp(static_cast<double>(entry.top[rank].logprob));
+            }
+            if (!check(mass <= 1.0 + 1.0e-3, where + " has alternatives whose probabilities exceed one") ||
+                !check(entry.top[0].token == entry.sampled.token && entry.top[0].logprob == entry.sampled.logprob,
+                       where + " is not the model's most likely token under greedy sampling")) {
+                return;
+            }
+        }
+    };
+    enum class Route { Plain, Mtp, NgramCopy, MtpRows, DFlash2 };
+    struct Case {
+        const char* name;
+        Route route;
+        std::uint32_t lanes;
+    };
+    std::vector<Case> cases = {{"plain", Route::Plain, 2}, {"mtp", Route::Mtp, 1}, {"mtp+ngram", Route::NgramCopy, 1},
+                               {"mtp rows", Route::MtpRows, 2}};
+    if (!dflash2.empty()) { cases.push_back({"dflash2", Route::DFlash2, 1}); }
+    for (const Case& c : cases) {
+        EngineOptions options                = base_options(artifact, max_context);
+        options.flash_next.save_expert_state = false;
+        options.max_concurrency              = c.lanes;
+        if (c.route != Route::Plain) {
+            options.speculative.backend      = SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens = c.route == Route::NgramCopy ? 2 : 3;
+        }
+        if (c.route == Route::NgramCopy) { options.speculative.ngram_draft_tokens = 15; }
+        if (c.route == Route::MtpRows) {
+            options.flash_next.mtp_joint_acceptance = true;
+            options.flash_next.mtp_rows_verify      = true;
+        }
+        if (c.route == Route::DFlash2) {
+            options.speculative.backend      = SpeculativeBackend::DFlash2;
+            options.speculative.draft_model  = dflash2;
+            options.speculative.draft_tokens = 7;
+        }
+        const double ram_before = available_ram_gib();
+        {
+            Engine engine(options);
+            std::vector<std::vector<TokenId>> plain_ids;
+            SpeculativeStats total;
+            for (std::size_t index = 0; index < prompts.size(); ++index) {
+                const std::string where = std::string(c.name) + " prompt " + std::to_string(index);
+                const auto plain        = engine.generate(engine.prepare(prompts[index]), request(std::nullopt));
+                check(plain.token_logprobs.empty(), where + ": logprobs appeared without being asked");
+                const auto asked = engine.generate(engine.prepare(prompts[index]), request(kTop));
+                check(asked.generated_token_ids == plain.generated_token_ids,
+                      where + ": asking for logprobs changed the output");
+                entries(asked, where);
+                plain_ids.push_back(plain.generated_token_ids);
+                total.rounds += asked.speculative.rounds;
+                total.drafted_tokens += asked.speculative.drafted_tokens;
+                total.accepted_tokens += asked.speculative.accepted_tokens;
+                total.ngram_rounds += asked.speculative.ngram_rounds;
+                std::printf("%s: %zu tokens, rounds %llu, accepted %llu of %llu, copy rounds %llu\n", where.c_str(),
+                            asked.generated_token_ids.size(), static_cast<unsigned long long>(asked.speculative.rounds),
+                            static_cast<unsigned long long>(asked.speculative.accepted_tokens),
+                            static_cast<unsigned long long>(asked.speculative.drafted_tokens),
+                            static_cast<unsigned long long>(asked.speculative.ngram_rounds));
+            }
+            if (c.route != Route::Plain) {
+                check(total.rounds > 0 && total.accepted_tokens > 0,
+                      std::string(c.name) + ": no speculative round accepted a draft");
+                check(total.drafted_tokens > total.accepted_tokens,
+                      std::string(c.name) + ": every draft was accepted, so no round was truncated");
+            }
+            if (c.route == Route::NgramCopy) {
+                check(total.ngram_rounds > 0, std::string(c.name) + ": no copy round ran");
+            }
+            if (c.lanes > 1) {
+                // A request that asks and one that does not, at once (the rows round, or the batched verification).
+                GenerationResult asking, quiet;
+                std::exception_ptr failure;
+                std::thread other([&] {
+                    try {
+                        quiet = engine.generate(engine.prepare(prompts[1]), request(std::nullopt));
+                    } catch (...) { failure = std::current_exception(); }
+                });
+                try {
+                    asking = engine.generate(engine.prepare(prompts[0]), request(kTop));
+                } catch (...) {
+                    other.join();
+                    throw;
+                }
+                other.join();
+                if (failure) { std::rethrow_exception(failure); }
+                const std::string label = std::string(c.name) + " lanes";
+                check(asking.generated_token_ids == plain_ids[0], label + ": the asking request changed beside another");
+                check(quiet.generated_token_ids == plain_ids[1], label + ": the quiet request changed beside another");
+                check(quiet.token_logprobs.empty(), label + ": the quiet request got logprobs");
+                entries(asking, label);
+                if (c.route == Route::MtpRows) {
+                    check(asking.speculative.rows_rounds > 0, label + ": no round was batched over the two lanes");
+                }
+            }
+        }
+        wait_for_ram(ram_before);
+    }
+    std::printf("%s\n", ok ? "logprobs: ok" : "logprobs: FAILED");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1915,6 +2106,9 @@ int main(int argc, char** argv) {
         }
         if (!args.empty() && args.front() == "--mtp-exact") {
             return mtp_exact(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
+        if (!args.empty() && args.front() == "--logprobs") {
+            return logprobs_check(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (!args.empty() && args.front() == "--ngram-exact") {
             return ngram_exact(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
