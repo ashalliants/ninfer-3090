@@ -99,7 +99,14 @@ Models are not in the archives; `download-model` fetches them. The Windows launc
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+All three archives were built on one machine from the same source with the CUDA 12.8 toolkit (Windows with MSVC 2022; Linux and V100 under WSL), and each archive's files match its inner `SHA256SUMS.txt` and its outer checksum file. Sizes: the Windows zip is about 1.2 GB, the Linux 3090 archive about 457 MB and the V100 archive about 369 MB. The release trees are built without `-lineinfo`, and the V100 tree without PTX.
+
+- **Windows zip, on an RTX 3090.** All three executables start with only the Windows folders on `PATH`. The default launcher (`.\run.bat qwen38-27b`) served one chat request ("Say hello in five words."): the answer was "Hello there, how are you". Only that one request was sent; no test suite was run on the archive.
+- **Linux 3090 archive, run under WSL on the same RTX 3090.** `./ninfer-serve --help` and `./run.sh --help` work from a fresh unpack, and the server holds `sm_86` code and PTX only. The default launcher served the same request and gave the same answer. Its dynamic libraries are identical to v0.26.0's.
+- **Linux V100 archive: built and dependency-checked; this archive was not served.** `./ninfer-serve --help` and `./run-v100.sh --help` work from a fresh unpack, the server holds `sm_70` code only (no PTX), and its dynamic libraries are identical to v0.26.0's. The maintainer ran this release's code on a real Tesla V100 before it was cut, but the packaged V100 archive itself was not started on one. The V100 figures above come from the pull requests' own runs on a Tesla V100.
+- The launcher script checks (`scripts/check-linux-scripts.sh`) pass.
+
+Not run: the full test suite and the real-model tests (a release only builds `ninfer`, `ninfer-serve` and `ninfer_bench`; the pull requests list the tests each change ran). **No RTX 3090 speed measurement was made for #793, #794 or #795**; the 3090's prompt kernels and 7-token copy rounds are the same as in v0.26.0, and the follow-up-question figures are from a V100.
 
 ## Under the hood
 
