@@ -11,9 +11,10 @@
 // - the owner calls take(end) before it writes below `end`; from then on bytes [0, end) are its own again,
 //   for good (`taken` only grows);
 // - the borrower writes into the region only while it holds `writing`, after checking lent() under it;
-// - the borrower reads without a lock: it copies, then checks lent() again, and discards the copy when the
-//   bytes were taken meanwhile. take() stores `taken` before the owner's write begins, so a copy whose check
-//   still passes was complete before that write.
+// - the borrower reads without the lock under a read lease (Read): it registers in `readers`, checks lent(),
+//   copies, and leaves. take() stores `taken`, then waits until no reader is registered before it returns, so
+//   the owner's write never overlaps a copy. Both sides use seq_cst: either the reader's check sees the new
+//   `taken` (and copies nothing) or take() sees the reader registered (and waits for its copy, one row).
 
 #include <atomic>
 #include <cstddef>
@@ -29,6 +30,8 @@ struct LentRam {
     std::atomic<std::uint64_t> taken{0};
     // Held by the borrower while it writes into the region, and by take() while it moves `taken`.
     std::mutex writing;
+    // Borrower reads in flight (Read leases): take() returns only once none is.
+    mutable std::atomic<std::uint32_t> readers{0};
 
     LentRam(std::byte* base_, std::uint64_t bytes_, std::uint64_t taken_) : base(base_), bytes(bytes_), taken(taken_) {}
 
@@ -36,10 +39,24 @@ struct LentRam {
     void take(std::uint64_t end) {
         if (end <= taken.load(std::memory_order_relaxed)) { return; } // the owner alone moves it
         const std::lock_guard lock(writing);
-        taken.store(end); // seq_cst: ordered against the borrower's check after its copy
+        taken.store(end); // seq_cst: ordered against a reader's registration (Read)
+        while (readers.load() != 0) {} // a reader that registered first finishes its copy (one row)
     }
     // Whether the bytes from `at` up are still the borrower's.
     [[nodiscard]] bool lent(const std::byte* at) const noexcept { return at >= base + taken.load(); }
+
+    // A borrower's unlocked read: while a Read is alive, take() does not return, so bytes the borrower found
+    // lent() after constructing it stay the borrower's until it is destroyed.
+    class Read {
+    public:
+        explicit Read(const LentRam& region) noexcept : region_(region) { region_.readers.fetch_add(1); }
+        ~Read() { region_.readers.fetch_sub(1); }
+        Read(const Read&)            = delete;
+        Read& operator=(const Read&) = delete;
+
+    private:
+        const LentRam& region_;
+    };
 };
 
 } // namespace ninfer::models::qwen4_exp

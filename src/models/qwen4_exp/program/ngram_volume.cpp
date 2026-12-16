@@ -131,10 +131,11 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         } else {
             const LentRam* region  = nullptr;
             const std::byte* chunk = nullptr;
-            if (const std::byte* at = lent_block(block, lent_blocks, region, chunk); at != nullptr && region->lent(chunk)) {
-                std::memcpy(out.data() + i * row_bytes, at + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
-                // The owner may have taken the chunk while it was copied: only a copy that ended first counts.
+            if (const std::byte* at = lent_block(block, lent_blocks, region, chunk); at != nullptr) {
+                // The lease holds the owner's take() back until the copy ends (lent_ram.h).
+                const LentRam::Read lease(*region);
                 if (region->lent(chunk)) {
+                    std::memcpy(out.data() + i * row_bytes, at + (rows[i] % table_.rows_per_block) * row_bytes, row_bytes);
                     ++counters_.ram;
                     continue;
                 }
