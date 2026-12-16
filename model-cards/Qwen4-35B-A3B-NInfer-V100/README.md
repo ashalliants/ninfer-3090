@@ -188,12 +188,14 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
   156.4 against 157.2 (unchanged). The files here carry the new drafter since 2026-12-07 (see
   [Files](#files)); the launcher's MTP-alone default is now 3 drafts. The other figures on this card were measured
   with the earlier drafter.
-- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter; `NINFER_NGRAM=off` drops them): when the
+- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter, and since 2026-12-16 beside MTP alone; `NINFER_NGRAM=off` drops them): when the
   text being written already appears in the request, a round verifies up to 15 copied tokens instead of the
   drafter's guess (7 before the 2026-12-16 build; on the router's Q5_K/Q6_K requant an edited Python file now decodes at
   437-439 tok/s and a shell script at 532-537, against 280-297 and 330-344 with 7-token rounds). Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s
   against 293.2 (+18%), a shell script 308.9 against 239.5 (+29%); code 193.1 against 194.1 and story 111.0
-  against 110.9. Answers byte-identical with and without copies.
+  against 110.9. Answers byte-identical with and without copies. Beside MTP alone (`--spec mtp --draft-tokens 3
+  --ngram-draft-tokens 15`, Q5_K/Q6_K requant, 2026-12-16): edited Python file 494-511 tok/s and shell script 543-547
+  against 217 and 221 with MTP3 alone; code 195-197 against 201, story 121 both ways.
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
