@@ -521,7 +521,8 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
                       std::span<const std::optional<std::uint32_t>> cache_boundaries,
                       std::span<const VisionItem> vision_items,
                       std::optional<std::size_t> engine_tool_marker_index,
-                      std::optional<std::uint32_t> leading_boundary, std::uint32_t graft_frontier) {
+                      std::optional<std::uint32_t> leading_boundary,
+                      std::optional<std::uint32_t> history_boundary, std::uint32_t graft_frontier) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
         throw std::invalid_argument("PromptInput supports at most four explicit cache markers");
     }
@@ -664,6 +665,18 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
             add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
                             SharedCandidateEvidence::EngineStructural,
                             *message_boundaries[*leading_boundary], engine_order++);
+        }
+        // The history before the final user message: what separate questions about one document,
+        // a regenerated or edited last message, and parallel requests over one conversation share.
+        // Each such request's own prompt ends past it, so without this boundary none of them could
+        // resume where another left off: each re-read the whole history (a 260K-token document,
+        // 51 s per question). It comes from the prompt alone, as every boundary here does, so the
+        // calls it splits do not depend on what the cache holds.
+        if (history_boundary && *history_boundary > leading_messages &&
+            *history_boundary < message_boundaries.size() && message_boundaries[*history_boundary]) {
+            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
+                            SharedCandidateEvidence::EngineStructural,
+                            *message_boundaries[*history_boundary], engine_order++);
         }
     }
     return out;
@@ -1027,6 +1040,11 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     const auto tool_call_output = fi::build_tool_call_output_contract(callable_tool_jsons);
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
+    // The messages before a final user message (prepare_context_cache).
+    const std::optional<std::uint32_t> history_boundary =
+        message_roles.size() >= 2 && message_roles.back() == ChatRole::User
+            ? std::optional<std::uint32_t>(static_cast<std::uint32_t>(message_roles.size() - 1))
+            : std::nullopt;
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
     std::optional<std::size_t> engine_tool_marker_index;
     // The tool boundary is always resolved: it bounds the product prompt (lossy prefill's M) even
@@ -1149,7 +1167,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.context_cache = prepare_context_cache(
         std::move(cache_hints), message_count, message_boundaries, rendered_markers,
         cache_boundaries, result.vision_items, engine_tool_marker_index, leading_boundary,
-        graft && graft->kind == GraftKind::PrefillKV ? graft_context_slots(*graft) : 0U);
+        history_boundary, graft && graft->kind == GraftKind::PrefillKV ? graft_context_slots(*graft) : 0U);
     if (impl_->ngram_index) {
         fi::check_preparation_control(control, "n-gram index");
         build_ngram_index(result, impl_->max_context, impl_->ngram_boundaries);

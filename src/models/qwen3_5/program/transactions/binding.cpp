@@ -20,10 +20,22 @@ void ProgramImpl::initialize_captures(std::uint32_t lane, std::uint32_t from,
     request.next_capture      = 0;
     request.capture_pending   = false;
     request.capture_prefilled = false;
+    // A shared prefix inside the prompt that saves fewer than this many tokens past the checkpoint
+    // the request resumed from costs more than it saves: a turn of one conversation resumes a few
+    // tokens before the end of its history, where the Frontend's history boundary falls. Its call
+    // split stays; only the capture is left out.
+    constexpr std::uint32_t kMinimumSharedGain = 512;
+    const std::uint32_t prompt_tokens         = request.base->summary.prompt_tokens;
     for (const auto& group : request.base->capture_groups) {
-        if (group.frontier > from && group.frontier <= through) {
-            request.capture_groups.push_back(group);
+        if (group.frontier <= from || group.frontier > through) { continue; }
+        const bool shared_only = std::all_of(group.roles.begin(), group.roles.end(), [](auto role) {
+            return role == runtime::CheckpointRole::SharedPrefix;
+        });
+        if (from != 0 && shared_only && group.frontier < prompt_tokens &&
+            group.frontier - from < kMinimumSharedGain) {
+            continue;
         }
+        request.capture_groups.push_back(group);
     }
 }
 

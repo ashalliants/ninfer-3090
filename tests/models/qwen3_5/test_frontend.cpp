@@ -30,6 +30,7 @@
 #include <iterator>
 #include <locale>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -2266,6 +2267,58 @@ int test_input_recovery_requires_proven_closing() {
     return failures;
 }
 
+// The history before a final user message is a structural shared prefix: two requests that ask
+// different questions after the same document (or regenerate the last message) share it, so the
+// first one's checkpoint there serves the next. A request with no earlier message has none, and
+// the boundary never changes the rendered tokens.
+int test_history_boundary_before_final_user_message() {
+    const auto frontend = make_frontend(resources(thinking_toggle_template_source()), false);
+    using Evidence      = ninfer::SharedCandidateEvidence;
+    int failures        = 0;
+    const auto prepare  = [&](std::vector<std::pair<ninfer::ChatRole, std::string>> turns, bool automatic) {
+        ninfer::PromptInput input;
+        for (auto& [role, text] : turns) {
+            ninfer::ChatMessage message;
+            message.role = role;
+            message.parts.push_back({.text = std::move(text)});
+            input.messages.push_back(std::move(message));
+        }
+        input.context_cache.allow_engine_automatic_shared_prefixes = automatic;
+        return frontend.prepare(std::move(input));
+    };
+    const auto structural = [](const auto& data) -> std::optional<std::uint32_t> {
+        for (const auto& opportunity : data.context_cache.opportunities) {
+            if (opportunity.evidence == Evidence::EngineStructural) { return opportunity.frontier; }
+        }
+        return std::nullopt;
+    };
+    using ninfer::ChatRole;
+    const auto first  = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
+                                 {ChatRole::User, "the first question"}}, true);
+    const auto second = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
+                                 {ChatRole::User, "a different question entirely"}}, true);
+    const auto& a = FrontendFactory::inspect(first);
+    const auto& b = FrontendFactory::inspect(second);
+    const auto fa = structural(a), fb = structural(b);
+    failures += check(fa && fb && *fa == *fb && *fa < a.token_ids.size() && *fb < b.token_ids.size() &&
+                          std::equal(a.token_ids.begin(), a.token_ids.begin() + *fa, b.token_ids.begin()),
+                      "two questions after one history do not share a structural boundary");
+    if (fa) {
+        const std::string prefix = fixture_tokenizer().decode(std::span(a.token_ids).first(*fa));
+        failures += check(prefix.ends_with("OK<|im_end|>\n") || prefix.ends_with("OK<|im_end|>"),
+                          "the history boundary is not at the end of the history");
+    }
+    const auto single = prepare({{ChatRole::User, "a long document"}}, true);
+    failures += check(!structural(FrontendFactory::inspect(single)),
+                      "a lone user message produced a history boundary");
+    const auto off = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
+                              {ChatRole::User, "the first question"}}, false);
+    failures += check(!structural(FrontendFactory::inspect(off)) &&
+                          FrontendFactory::inspect(off).token_ids == a.token_ids,
+                      "the history boundary appeared without engine boundaries, or changed the tokens");
+    return failures;
+}
+
 int test_automatic_message_boundary_fallback() {
     // The generation-dependent suffix prevents proving a complete-message prefix. The source
     // content still identifies an exact last-part boundary in the actual serialized prompt.
@@ -4450,6 +4503,7 @@ int main() {
     failures += test_source_part_recovery_boundary();
     failures += test_input_recovery_requires_proven_closing();
     failures += test_automatic_message_boundary_fallback();
+    failures += test_history_boundary_before_final_user_message();
     failures += test_media_admission_uses_aggregate_resources(frontend);
     failures += test_screenshot_session_keeps_full_detail_within_context();
     failures += test_images_past_the_context_are_refused();
