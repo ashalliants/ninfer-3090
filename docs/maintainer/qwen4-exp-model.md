@@ -614,6 +614,15 @@ artifact: "return this file" from the user message and from a numbered tool resu
 491-493 of ~579 tokens copied, at most 7 a round, the window published as 7 and copy rounds kept out of the
 per-position acceptance. Without the Frontend's index the tool-result case copies 11 tokens, and the test fails.
 
+Beside MTP alone (2026-12-16): the CLI and serve now accept `--spec mtp --ngram-draft-tokens 15`; the Program already
+proposed copies in `try_speculate` for any MTP round. A copy round takes `copy_drafts()` tokens (15 on sm_70, 7
+elsewhere), but at most `kPartialCacheCopyDrafts` (7) when the VRAM expert cache holds under 95% of the routed experts
+(Flash-Next): a 16-column round there routes to several times the experts and the misses cost more than the copy saves.
+Tesla V100, greedy, byte-identical answers: Q5_K/Q6_K MTP3 edits 494-511 / 543-547 tok/s against 217 / 221; UD-Q4_K_XL
+MTP2 509 / 513 against 195 / 194; Flash-Next MTP3 76-77 / 122 against 71 / 87 (55 / 88 with 15-token rounds). Code
+and prose unchanged within 2% (`docs/performance.md`). Time decode only after the n-gram table has loaded into RAM:
+before that, rows are read from the drive.
+
 ### Fresh start fills the expert cache (Tesla V100, 2026-12-07)
 
 On a slow link (under half of x16 Gen3, such as the V100's x4 eGPU) the startup fills every free

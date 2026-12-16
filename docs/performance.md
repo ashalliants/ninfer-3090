@@ -17,6 +17,28 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Tesla V100 (`sm_70`): Qwen4-35B-A3B n-gram copies beside MTP alone (2026-12-16)
+
+`--spec mtp --ngram-draft-tokens 15` now runs copy rounds without the DFlash2 drafter (it was refused before). Greedy,
+1,024 tokens, 200 W, no thermal throttling, warm servers with the n-gram table loaded into RAM, byte-identical answers
+with and without copies:
+
+| tok/s | edited Python file | edited shell script | code | story |
+|---|---:|---:|---:|---:|
+| Q5_K/Q6_K requant, MTP3 + copies (router flags otherwise) | **494-511** | **543-547** | 195-197 | 121 |
+| Q5_K/Q6_K requant, MTP3 | 217 | 221 | 201 | 121 |
+| UD-Q4_K_XL, MTP2 + copies (batch preset, one request) | **509** | **513** | 180 | 126 |
+| UD-Q4_K_XL, MTP2 (batch preset, one request) | 195 | 194 | 180 | 126 |
+| Flash-Next UD-IQ3_XXS, MTP3 + copies (router flags otherwise) | **76-77** | **122** | 61-62 | 49 |
+| Flash-Next UD-IQ3_XXS, MTP3 | 71 | 87 | 62 | 49 |
+
+With two requests decoding together the batch preset's rounds copy nothing, and its speed and answers were unchanged.
+When the VRAM expert cache holds under 95% of the routed experts (Flash-Next) a copy round takes at most 7 tokens:
+15-token rounds there ran 55 / 88 tok/s on the two edits (expert misses grow with the round's width), 3-token rounds
+79 / 99. Measuring note: right after a start the n-gram table is still loading into RAM in the background, and decode
+reads rows from the drive meanwhile (one run read 1,795 blocks, 1.25 s, on a 1,024-token answer); runs above waited
+for it. RTX 3090 NOT RUN.
+
 ## Tesla V100 (`sm_70`): prompt processing ported from volta-revival-35B (2026-12-16)
 
 The `sm_70` prefill kernels and defaults of [ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B)

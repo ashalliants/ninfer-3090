@@ -301,15 +301,18 @@ int main() {
                           }),
                           "CLI accepted an n-gram copy window other than 0 or 15");
     }
-    failures += check(rejects([] {
+    // Copies run beside MTP too (Qwen4-35B-A3B; the Qwen3.5 Program refuses them without DFlash2 itself).
+    failures += check(!rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
                                        "mtp", "--draft-tokens", "3", "--ngram-draft-tokens",
                                        "15"});
-                      }) && rejects([] {
+                      }),
+                      "CLI refused n-gram copy drafting beside MTP");
+    failures += check(rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
                                        "--ngram-draft-tokens", "15"});
                       }),
-                      "CLI accepted n-gram copy drafting without DFlash2");
+                      "CLI accepted n-gram copy drafting without a drafter");
     failures += check(rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
                                        "--ngram-min-match", "3"});
