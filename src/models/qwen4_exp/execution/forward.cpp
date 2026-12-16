@@ -84,7 +84,7 @@ void project_pair(const Tensor& x, const LinearParameters& a, const LinearParame
         ops::linear_pair(x, a.weight, b.weight, out_a, out_b, s);
         return;
     }
-    if (a.weight.layout == QuantLayout::GgmlBlocks && b.weight.layout == QuantLayout::GgmlBlocks &&
+    if (!ggml_decode_mma && a.weight.layout == QuantLayout::GgmlBlocks && b.weight.layout == QuantLayout::GgmlBlocks &&
         ops::allows_a8(a.policy) && ops::allows_a8(b.policy) &&
         ops::detail::ggml_tensor_core_linear_pair(x, a.weight, b.weight, out_a, out_b, &work, s)) {
         return;
