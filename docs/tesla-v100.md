@@ -1180,7 +1180,7 @@ against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter 
 [maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
 
 **N-gram copies beside DFlash2** (`--ngram-draft-tokens 15`, the launcher's default with the drafter; 2026-12-06).
-When the answer repeats text the request already holds, a round verifies up to 7 copied tokens instead of the
+When the answer repeats text the request already holds, a round verifies up to 15 copied tokens (7 before the volta-revival-35B port) instead of the
 drafter's proposal. Greedy, 200 W, no thermal throttling (sampled every 5 s), A B B A, the warm run of two, 764-1,200
 tokens; the two edit prompts return a ~1,000-token source file with one change. Answers are byte-identical with and
 without copies on every prompt.
@@ -1196,7 +1196,8 @@ without copies on every prompt.
 4-bit one (262,144). 97-99% of copied tokens are accepted. Code and prose copy almost nothing and stay within 0.5%.
 Copy rounds of 15 tokens (16 columns) were faster still on the 4-bit build (352-356 tok/s on both edits once the
 Q8_0 projections ran as two 8-column passes instead of the MMQ GEMM), but above 8 columns several ops take routes
-that are not column-exact, and one edit's answer changed by a line wrap; so a copy is verified 7 tokens a round.
+that are not column-exact, and one edit's answer changed by a line wrap; so a copy was verified 7 tokens a round.
+On the Tesla V100 the volta-revival-35B port (2026-12-16) made every op on the verify path column-exact up to 16, so a copy round now verifies up to 15 copied tokens; `ninfer_qwen4_exp_ngram_copy_test` passes at 15 with ids identical to plain decoding. Q5_K/Q6_K requant, router flags (DFlash2 + MTP + copies), greedy, 1,024 tokens, A B B A, byte-identical answers: an edited Python file **437-439 tok/s** against 280-297 with 7-token rounds, an edited shell script **532-537** against 330-344. The table above is the earlier 7-token build.
 
 **Q8_0 linears at verify widths on the tensor cores** (2026-12-07). From 5 columns (7 at K = 4096) to 16, the
 Q8_0 attention, GDN and output projections run on `mma.m8n8k4` instead of the dp4a GEMV, with the GEMV's bits
