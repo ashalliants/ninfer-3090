@@ -144,25 +144,27 @@ constexpr std::uint32_t kMaxCopyDrafts =
 #else
     7;
 #endif
-inline std::uint32_t copy_drafts(const ProgramOptions& o) noexcept {
-    static const std::uint32_t cap = [] {
+// NINFER_MAX_COPY_DRAFTS when it holds 1..15; 0 when unset or invalid (the built-in caps apply).
+inline std::uint32_t copy_drafts_override() noexcept {
+    static const std::uint32_t value = [] {
         const char* env = std::getenv("NINFER_MAX_COPY_DRAFTS");
-        if (env == nullptr || *env == '\0') { return kMaxCopyDrafts; }
+        if (env == nullptr || *env == '\0') { return 0U; }
         const int parsed = std::atoi(env);
-        return parsed >= 1 && parsed <= 15 ? static_cast<std::uint32_t>(parsed) : kMaxCopyDrafts;
+        return parsed >= 1 && parsed <= 15 ? static_cast<std::uint32_t>(parsed) : 0U;
     }();
-    return std::min(o.ngram_draft_tokens, cap);
+    return value;
+}
+inline std::uint32_t copy_drafts(const ProgramOptions& o) noexcept {
+    const std::uint32_t override = copy_drafts_override();
+    return std::min(o.ngram_draft_tokens, override != 0 ? override : kMaxCopyDrafts);
 }
 // A copy round's width when the VRAM expert cache holds under 95% of the routed experts (Flash-Next's
 // IQ3 build on a Tesla V100): a 16-column round routes to several times the experts a 4-column MTP round
 // does, and the misses cost more than the longer copy saves. Measured 2026-12-16 (Flash-Next, MTP3, 200 W,
 // greedy, the n-gram table loaded): copy windows 15 / 7 / 3 gave 55 / 76 / 79 tok/s on an edited Python
-// file and 88 / 122 / 99 on a shell script, against 71 and 87 without copies. NINFER_MAX_COPY_DRAFTS wins.
+// file and 88 / 122 / 99 on a shell script, against 71 and 87 without copies. A valid NINFER_MAX_COPY_DRAFTS
+// wins (Program::copy_window_cap).
 constexpr std::uint32_t kPartialCacheCopyDrafts = 7;
-inline bool copy_cap_overridden() noexcept {
-    const char* env = std::getenv("NINFER_MAX_COPY_DRAFTS");
-    return env != nullptr && *env != '\0';
-}
 namespace detail {
 
 using Clock = std::chrono::steady_clock;
@@ -6847,14 +6849,8 @@ private:
                     L().ngram->index_prompt(std::span<const TokenId>(L().history.data(), L().prompt_tokens), 0, {});
                 }
             }
-            std::uint32_t copy_cap = copy_drafts(options_);
-            if (!copy_cap_overridden() && residency_ != nullptr && c_.moe &&
-                std::uint64_t{residency_->frames()} * 100U <
-                    std::uint64_t{c_.num_hidden_layers} * static_cast<std::uint64_t>(c_.moe->experts) * 95U) {
-                copy_cap = std::min(copy_cap, kPartialCacheCopyDrafts);
-            }
             const auto copy_window = static_cast<std::uint32_t>(
-                std::min<std::int32_t>(room_limit, static_cast<std::int32_t>(copy_cap)));
+                std::min<std::int32_t>(room_limit, static_cast<std::int32_t>(copy_window_cap())));
             const auto neural = static_cast<std::uint32_t>(dflash2_ ? std::min(limit, dflash2_->max_drafts()) : limit);
             if (copy_window > 0) {
                 ngram_copy_ = L().ngram->propose_for_round(L().history, copy_window, neural,
@@ -7856,12 +7852,21 @@ private:
         return out;
     }
 
+    // The most tokens one copy round verifies on this load: copy_drafts(), narrowed to kPartialCacheCopyDrafts
+    // when the VRAM expert cache holds under 95% of the routed experts and NINFER_MAX_COPY_DRAFTS is not set.
+    std::uint32_t copy_window_cap() const noexcept {
+        const std::uint32_t cap = copy_drafts(options_);
+        if (copy_drafts_override() != 0 || residency_ == nullptr || !c_.moe) { return cap; }
+        const std::uint64_t experts = std::uint64_t{c_.num_hidden_layers} * static_cast<std::uint64_t>(c_.moe->experts);
+        return std::uint64_t{residency_->frames()} * 100U < experts * 95U ? std::min(cap, kPartialCacheCopyDrafts) : cap;
+    }
+
     SpeculativeStats speculative_stats() const {
         SpeculativeStats out = L().speculative;
         out.backend          = plan_.drafts > 0 ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
         out.enabled          = plan_.drafts > 0;
         out.draft_window     = static_cast<std::uint32_t>(plan_.neural_drafts);
-        out.ngram_draft_tokens = copy_drafts(options_); // the copy window a round verifies (0: off)
+        out.ngram_draft_tokens = copy_window_cap(); // the copy window a round verifies (0: off)
         return out;
     }
 
