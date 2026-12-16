@@ -17,9 +17,13 @@
 // loaded by a background thread in large sequential reads that pause while read_rows reads; a row
 // in a loaded block is copied from RAM, never read. Rows hash uniformly over the blocks, so holding
 // a fraction f of them serves about f of a cold prompt's rows.
+//
+// borrow: the blocks after that prefix load into RAM another owner lends (lent_ram.h: the expert RAM slots no
+// expert has used yet), and serve rows the same way until the owner takes a region's bytes back.
 
 #include "core/read_only_file.h"
 #include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/program/lent_ram.h"
 
 #include <algorithm>
 #include <atomic>
@@ -53,6 +57,12 @@ public:
     // Whether every row is in the host cache, so read_rows would read nothing from the volume.
     [[nodiscard]] bool cached(std::span<const std::uint32_t> rows) const noexcept;
 
+    // How many of the rows read_rows would have to read from the volume now: neither in the host cache nor in a
+    // RAM-held block. An estimate (several may share a block; a prefetch in flight may be filling the cache).
+    [[nodiscard]] std::size_t uncached(std::span<const std::uint32_t> rows) const noexcept;
+    // Blocks a second the volume has served read_rows so far (wall time of its reads); 100,000 until 20,000 were read.
+    [[nodiscard]] double read_rate() const noexcept;
+
     // Whether any read_rows call so far had to fall back to reading its missing blocks one at a
     // time (Linux: kernel AIO unavailable; forfeits the in-flight ring's overlap and leaves every
     // call's full read latency serialized). A caller checks this once, not per call, to warn.
@@ -73,9 +83,16 @@ public:
     [[nodiscard]] static std::uint64_t ram_bytes(const NgramTableConfig& table, std::uint64_t bytes) noexcept {
         return std::min<std::uint64_t>(bytes / table.block_bytes, table.blocks) * table.block_bytes;
     }
-    // Blocks held so far, and how many hold_in_ram asked for.
-    [[nodiscard]] std::uint64_t ram_blocks_loaded() const noexcept { return ram_loaded_.load(std::memory_order_acquire); }
-    [[nodiscard]] std::uint64_t ram_blocks_wanted() const noexcept { return ram_wanted_; }
+    // Keeps up to `blocks` of the blocks after hold_in_ram's prefix in the lent regions, in the regions' order,
+    // loading them on the same background thread; a region's blocks stop serving as its owner takes them back.
+    // Once per volume, after hold_in_ram (which may have held nothing). Returns the blocks placed.
+    std::uint64_t borrow(std::span<LentRam* const> regions, std::uint64_t blocks);
+    // Stops the background loading and every use of the lent regions: call before their owner frees them.
+    void return_borrowed();
+    // Blocks serving from RAM now (hold_in_ram's loaded so far, and the borrowed ones loaded and not taken
+    // back), and how many hold_in_ram and borrow placed.
+    [[nodiscard]] std::uint64_t ram_blocks_loaded() const noexcept;
+    [[nodiscard]] std::uint64_t ram_blocks_wanted() const noexcept { return ram_wanted_ + lent_blocks_; }
 
     // Row traffic since the volume was opened: rows requested, rows served by the host cache, 4 KiB
     // blocks read for rows, the wall time of the calls' volume reads, and keep-alive reads.
@@ -87,11 +104,14 @@ public:
 
     // Bytes of the host row cache a volume of this geometry allocates.
     [[nodiscard]] static std::uint64_t cache_bytes(const NgramTableConfig& table) noexcept {
-        return (std::uint64_t{1} << kCacheBits) * table.row_bytes;
+        return (std::uint64_t{1} << cache_bits()) * table.row_bytes;
     }
 
 private:
-    static constexpr unsigned kCacheBits             = 20; // 2^20 rows, ~94 MB with 90-byte rows
+    // log2 of the host row cache's slots: 20 (2^20 rows, ~94 MB with 90-byte rows) unless NINFER_NGRAM_CACHE_BITS
+    // (16..28) says otherwise. The cache is direct-mapped and keyed by row, so unlike the RAM-held prefix it keeps
+    // what the traffic actually reads: 2^26 slots of Qwen4's 136-byte rows are 8.5 GiB.
+    [[nodiscard]] static unsigned cache_bits() noexcept;
     static constexpr std::size_t kInFlight           = 64; // blocks read at once (one thread)
     static constexpr std::size_t kReadThreads        = 8;  // threads of a large call
     static constexpr std::size_t kParallelInFlight   = 16; // blocks in flight per thread of a large call
@@ -99,10 +119,14 @@ private:
 
     // The direct-mapped cache slot of a row.
     static std::size_t slot_of(std::uint32_t row) noexcept {
-        return static_cast<std::size_t>((row * 2654435761U) >> (32U - kCacheBits));
+        return static_cast<std::size_t>((row * 2654435761U) >> (32U - cache_bits()));
     }
     void keepalive_loop();
     void ram_loader();
+    void load_held();
+    void load_borrowed();
+    // Whether the loader should wait (a read_rows call is reading) or stop; sleeps a little when it waits.
+    [[nodiscard]] bool loader_paused() const;
     static std::int64_t now_ns() noexcept;
 
     ReadOnlyFile file_;
@@ -131,6 +155,36 @@ private:
     mutable std::atomic<bool> reading_{false};
     std::atomic<bool> ram_stop_{false};
     std::thread ram_thread_;
+    std::mutex ram_mutex_;     // ram_running_, borrowed_
+    bool ram_running_ = false; // the loader thread has work or is looking for it
+    bool borrowed_    = false; // borrow() published lent_
+
+    // borrow: blocks [ram_wanted_, ram_wanted_ + lent_blocks_) in the lent regions, kLentChunkBlocks-block
+    // chunks each inside one region, loaded in order up to lent_loaded_ (blocks). A chunk serves while its
+    // first byte is still lent; one whose region was taken back before its turn is skipped, not loaded.
+    static constexpr std::uint64_t kLentChunkBlocks = 512;
+    struct Lent {
+        LentRam* region           = nullptr;
+        std::byte* at             = nullptr; // the region's first block (4 KiB-aligned)
+        std::uint64_t first_block = 0, blocks = 0;
+    };
+    std::vector<Lent> lent_;
+    std::vector<std::uint16_t> lent_of_; // per chunk past ram_wanted_: its entry in lent_
+    std::uint64_t lent_blocks_ = 0;
+    std::atomic<std::uint64_t> lent_loaded_{0};
+    std::atomic<bool> lent_off_{false}; // return_borrowed: read_rows uses the regions no more
+    // The lent bytes holding `block` and the first byte of its chunk (whose region is `region`), or null when
+    // the block is not borrowed or not loaded yet. The caller checks region->lent(chunk).
+    [[nodiscard]] const std::byte* lent_block(std::uint64_t block, std::uint64_t loaded, const LentRam*& region,
+                                              const std::byte*& chunk) const noexcept {
+        const std::uint64_t past = block - ram_wanted_; // wraps for a held block: past >= loaded then
+        if (past >= loaded) { return nullptr; }
+        const Lent& lent         = lent_[lent_of_[past / kLentChunkBlocks]];
+        const std::uint64_t in   = block - lent.first_block;
+        region                   = lent.region;
+        chunk                    = lent.at + in / kLentChunkBlocks * kLentChunkBlocks * table_.block_bytes;
+        return lent.at + in * table_.block_bytes;
+    }
 
     // Keep-alive state: the thread reads these clocks (steady, ns) without the call's lock.
     mutable std::atomic<std::int64_t> last_request_ns_{0};

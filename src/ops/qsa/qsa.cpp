@@ -162,10 +162,11 @@ std::size_t qsa_select_blocks_workspace_capacity_bytes(const QsaIndexerGeometry&
 void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Tensor& block_table,
                        const Tensor& pooled_pages, const QsaIndexerGeometry& geometry,
                        QsaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& selected,
-                       Tensor& counts, DeviceExecutionView execution) {
+                       Tensor& counts, DeviceExecutionView execution, std::uint32_t positions_end) {
     require_geometry(geometry);
     require_envelope(envelope);
     require_execution(execution);
+    require(positions_end <= envelope.max_visible_keys, "positions_end must lie within the envelope");
     require(contiguous(index_q, DType::BF16) && index_q.ne[0] == kQsaIndexDim &&
                 index_q.ne[1] == kQsaIndexHeads && index_q.ne[2] >= 1 && index_q.ne[3] == 1,
             "index_q must be contiguous BF16 [128, 4, T]");
@@ -178,18 +179,34 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
     require(contiguous(counts, DType::I32) && counts.numel() == tokens,
             "counts must be contiguous I32 [T]");
 
-    auto scope        = workspace.scope();
-    const DeviceSpan span = workspace.alloc_bytes(select_scratch_bytes(envelope, tokens));
+    auto scope              = workspace.scope();
+    const std::size_t bytes = select_scratch_bytes(envelope, tokens);
+    const DeviceSpan span   = workspace.alloc_bytes(bytes);
     if (qsa_sliced_select(tokens, envelope)) {
         qsa_sliced_select_launch(index_q, positions, block_table, pooled_pages, tokens, envelope,
                                  span.data, selected, counts, execution);
         return;
     }
+    // The scratch holds a group's score rows, one of the bound's blocks a column. Under the caller's
+    // own bound the rows are shorter and the same scratch takes more columns a group: each score CTA
+    // then stages its 16 columns' queries once for many block tiles instead of one or two, and a
+    // 15,360-column call of a 30K prompt is 8 launches of each kernel instead of 120. Volta only
+    // (volta-revival port): other cards keep fixed kQsaSelectGroupColumns groups under the envelope.
+    QsaExecutionEnvelope bound = envelope;
+#if defined(NINFER_SM70)
+    if (positions_end != 0) { bound.max_visible_keys = positions_end; }
+    const std::size_t row = static_cast<std::size_t>(qsa_score_stride(bound)) * sizeof(float);
+    const auto fit        = static_cast<std::int32_t>(std::min<std::size_t>(bytes / row, static_cast<std::size_t>(tokens)));
+    const std::int32_t group = std::max(kQsaSelectGroupColumns, fit / kQsaSelectGroupColumns * kQsaSelectGroupColumns);
+#else
+    (void)bytes;
+    const std::int32_t group = kQsaSelectGroupColumns;
+#endif
     auto* scores = static_cast<float*>(span.data);
-    for (std::int32_t begin = 0; begin < tokens; begin += kQsaSelectGroupColumns) {
-        const std::int32_t columns = std::min(kQsaSelectGroupColumns, tokens - begin);
+    for (std::int32_t begin = 0; begin < tokens; begin += group) {
+        const std::int32_t columns = std::min(group, tokens - begin);
         qsa_select_group_launch(index_q, positions, block_table, pooled_pages, begin, columns,
-                                envelope, scores, selected, counts, execution);
+                                bound, scores, selected, counts, execution);
     }
 }
 

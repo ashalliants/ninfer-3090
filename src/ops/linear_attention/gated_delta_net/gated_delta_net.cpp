@@ -196,6 +196,14 @@ std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
         throw std::invalid_argument("gated_delta_net workspace: invalid profile or interval");
     }
     namespace chunked = detail::gated_delta_net::chunked;
+    if (chunked::volta_chunked_enabled() && max_tokens >= 64) {
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc_bytes(
+            chunked::volta_chunked_workspace_bytes(qk_heads, value_heads, max_tokens));
+        (void)layout.alloc(DType::FP32, {detail::gated_delta_net::kStateDim,
+                                         detail::gated_delta_net::kStateDim, value_heads});
+        return layout.peak_bytes(1);
+    }
     if (max_tokens < chunked::kPrefillMinTokens) { return 0; }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc_bytes(
@@ -241,6 +249,51 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         throw std::invalid_argument("gated_delta_net: invalid SM count");
     }
     namespace chunked = detail::gated_delta_net::chunked;
+    if (chunked::volta_chunked_enabled() && q.ne[2] >= 64) {
+        auto scope = ws.scope();
+        const std::size_t bytes =
+            chunked::volta_chunked_workspace_bytes(q.ne[1], v.ne[1], q.ne[2]);
+        const auto backing = ws.alloc_bytes(bytes);
+        Tensor state_fp32;
+        const Tensor* state_in = &ssm_state_in;
+        Tensor* state_out      = &ssm_state_out;
+        if (ssm_state_out.dtype == DType::FP16) {
+            state_fp32 = ws.alloc(DType::FP32, {detail::gated_delta_net::kStateDim,
+                                                detail::gated_delta_net::kStateDim, v.ne[1]});
+            detail::gated_delta_net::widen_state_fp16_to_fp32(ssm_state_in, state_fp32,
+                                                              execution.stream);
+            state_in  = &state_fp32;
+            state_out = &state_fp32;
+        }
+        const std::int32_t aligned = (q.ne[2] / 64) * 64;
+        const std::int32_t tail    = q.ne[2] - aligned;
+        const chunked::Arguments args{static_cast<const __nv_bfloat16*>(q.data),
+                                      static_cast<const __nv_bfloat16*>(k.data),
+                                      static_cast<const __nv_bfloat16*>(v.data),
+                                      static_cast<const float*>(g.data),
+                                      static_cast<const float*>(beta.data),
+                                      static_cast<const float*>(state_in->data),
+                                      static_cast<float*>(state_out->data),
+                                      static_cast<__nv_bfloat16*>(out.data),
+                                      q.ne[1],
+                                      v.ne[1],
+                                      aligned,
+                                      scale};
+        chunked::launch_volta_chunked(args, normalize_qk, map, backing.data, backing.bytes,
+                                      execution.stream);
+        if (tail > 0) {
+            Tensor out_tail = out.slice(2, aligned, tail);
+            detail::gated_delta_net::launch_recurrent_inout(
+                q.slice(2, aligned, tail), k.slice(2, aligned, tail), v.slice(2, aligned, tail),
+                g.slice(1, aligned, tail), beta.slice(1, aligned, tail), scale, normalize_qk,
+                *state_out, *state_out, out_tail, execution.stream, map);
+        }
+        if (ssm_state_out.dtype == DType::FP16) {
+            detail::gated_delta_net::narrow_state_fp32_to_fp16(state_fp32, ssm_state_out,
+                                                               execution.stream);
+        }
+        return;
+    }
     if (q.ne[2] < chunked::kPrefillMinTokens) {
         detail::gated_delta_net::launch_recurrent_inout(q, k, v, g, beta, scale, normalize_qk,
                                                         ssm_state_in, ssm_state_out, out,

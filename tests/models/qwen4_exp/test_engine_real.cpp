@@ -42,7 +42,8 @@
 // over K drafts; the two are refused together); each job also prints its acceptance.
 //
 // N-gram copy exactness mode (ngram_exact below): "return this file" from the prompt and from a numbered tool
-// result, with MTP 2 and --ngram-draft-tokens 15, gives plain greedy ids, with copies accepted, at most 7 a round.
+// result, with MTP 2 and --ngram-draft-tokens 15, gives plain greedy ids, with copies accepted, at most the
+// build's window a round (7; 15 on sm_70). NINFER_TEST_QWEN4EXP_LANES=N runs it on an N-lane Engine.
 //
 //   ninfer_qwen4_exp_engine_real_test --ngram-exact [--max-context N] [--generate N]
 //
@@ -264,6 +265,17 @@ EngineOptions base_options(const std::string& artifact, std::uint32_t max_contex
     // Flash-Next load with no way to raise it. Harmless where the real limit is high enough:
     // cudaHostAlloc is the real test either way.
     options.flash_next.allow_unlocked_host_memory = true;
+    // NINFER_TEST_QWEN4EXP_PARTIAL_RAM=1: --partial-ram-residency for every Engine of the test. A host whose free
+    // RAM is below the expert bank's pinned size (a 64 GiB machine beside another model server: 1.2 GiB short on
+    // 2026-12-11) cannot start the Engine otherwise, and the checks compare runs of the same placement.
+    if (const char* partial = std::getenv("NINFER_TEST_QWEN4EXP_PARTIAL_RAM"); partial != nullptr && partial[0] == '1') {
+        options.flash_next.partial_ram_residency = true;
+    }
+    // NINFER_TEST_QWEN4EXP_LANES=N: every Engine of the test serves N lanes (its requests still run one at a time):
+    // the single-sequence rounds of a multi-lane Engine, with --ngram-exact their copy rounds.
+    if (const char* lanes = std::getenv("NINFER_TEST_QWEN4EXP_LANES"); lanes != nullptr && lanes[0] != '\0') {
+        options.max_concurrency = static_cast<std::uint32_t>(std::max(1, std::atoi(lanes)));
+    }
     return options;
 }
 
@@ -899,8 +911,16 @@ int ngram_exact(const std::string& artifact, const std::vector<std::string>& arg
             ok = condition && ok;
         };
         check(s.ngram_rounds > 0 && s.ngram_accepted_tokens > 0, "no copy was accepted");
-        check(s.ngram_drafted_tokens <= 7 * s.ngram_rounds, "a copy round verified more than 7 copied tokens");
-        check(s.ngram_draft_tokens == 7, "the published copy window is not 7");
+        // The window is the build's cap: 7 (an 8-column pass), or 15 on sm_70 (program.cpp kMaxCopyDrafts);
+        // NINFER_MAX_COPY_DRAFTS overrides it.
+        std::uint32_t window_low = 7, window_high = 15;
+        if (const char* cap = std::getenv("NINFER_MAX_COPY_DRAFTS"); cap != nullptr && cap[0] != '\0') {
+            window_low = window_high = static_cast<std::uint32_t>(std::atoi(cap));
+        }
+        check(s.ngram_draft_tokens == window_low || s.ngram_draft_tokens == window_high,
+              "the published copy window is not the build's cap (7, or 15 on sm_70)");
+        check(s.ngram_drafted_tokens <= static_cast<std::uint64_t>(s.ngram_draft_tokens) * s.ngram_rounds,
+              "a copy round verified more copied tokens than the published window");
         const std::uint64_t per_position =
             std::accumulate(s.accepted_per_position.begin(), s.accepted_per_position.end(), std::uint64_t{0});
         check(per_position == s.accepted_tokens - s.ngram_accepted_tokens,

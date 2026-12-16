@@ -35,7 +35,7 @@ class DFlash2Drafter {
 public:
     // token_domain: the tokens a draft may be (the program's public tokens). The forward writes the taps from here on.
     DFlash2Drafter(const dflash2::Release& release, const TextConfig& config, std::int32_t token_domain,
-                   execution::Forward& forward, cudaStream_t stream);
+                   execution::Forward& forward, cudaStream_t stream, bool use_cuda_graph);
     ~DFlash2Drafter();
     DFlash2Drafter(const DFlash2Drafter&)            = delete;
     DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
@@ -47,6 +47,7 @@ public:
 
     // The most drafts one round proposes (7).
     [[nodiscard]] std::int32_t max_drafts() const noexcept { return program_->max_drafts(); }
+    [[nodiscard]] std::int32_t window() const noexcept { return window_; }
 
     // After a forward call over positions [begin, begin + width) of `history`: commits its first `count` of them
     // (count < width: a verification's accepted prefix). The taps hold the call's last min(width, window) columns.

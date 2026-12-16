@@ -122,6 +122,39 @@ __device__ __forceinline__ RawGatePair load_record_gate(const uint2* gate, std::
 __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane],
                                                      const float (&key)[kQkPerLane], float v_local,
                                                      float g, float beta) {
+#if defined(NINFER_SM70)
+    const float alpha = expf(g);
+    float p[kDvPerWarp];
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        float s = state[r][0] * key[0];
+        s       = fmaf(state[r][1], key[1], s);
+        s       = fmaf(state[r][2], key[2], s);
+        s       = fmaf(state[r][3], key[3], s);
+        p[r]    = s;
+    }
+    // 4-row reduce-scatter in 6 shuffles instead of 20 (bit-identical to warp_sum).
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int half    = (lane >> 4) & 1;
+    const int quarter = (lane >> 3) & 1;
+    const float send0 = half ? p[0] : p[2], send1 = half ? p[1] : p[3];
+    const float keep0 = half ? p[2] : p[0], keep1 = half ? p[3] : p[1];
+    const float pair0 = keep0 + __shfl_xor_sync(0xffffffff, send0, 16);
+    const float pair1 = keep1 + __shfl_xor_sync(0xffffffff, send1, 16);
+    const float send  = quarter ? pair0 : pair1;
+    float total       = (quarter ? pair1 : pair0) + __shfl_xor_sync(0xffffffff, send, 8);
+    total += __shfl_xor_sync(0xffffffff, total, 4);
+    total += __shfl_xor_sync(0xffffffff, total, 2);
+    total += __shfl_xor_sync(0xffffffff, total, 1);
+    const float v_lane     = __shfl_sync(0xffffffff, v_local, lane >> 3, kWarpSize);
+    const float delta_lane = beta * (v_lane - alpha * total);
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        const float delta = __shfl_sync(0xffffffff, delta_lane, 8 * r, kWarpSize);
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = fmaf(delta, key[c], alpha * state[r][c]); }
+    }
+#else
     const float alpha = expf(g);
 
 #pragma unroll
@@ -137,6 +170,7 @@ __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = alpha * state[r][c] + delta * key[c]; }
     }
+#endif
 }
 
 template <bool Normalize>
@@ -799,6 +833,32 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 
         RawQkLane query = staged_qk_lane(stage.query[token], coord.dqk_base);
         normalize_qk_lane<true>(query.value, coord.lane);
+#if defined(NINFER_SM70)
+        float qp[kDvPerWarp];
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            float s = state[r][0] * query.value[0];
+            s       = fmaf(state[r][1], query.value[1], s);
+            s       = fmaf(state[r][2], query.value[2], s);
+            s       = fmaf(state[r][3], query.value[3], s);
+            qp[r]   = s;
+        }
+        const int half    = (coord.lane >> 4) & 1;
+        const int quarter = (coord.lane >> 3) & 1;
+        const float send0 = half ? qp[0] : qp[2], send1 = half ? qp[1] : qp[3];
+        const float keep0 = half ? qp[2] : qp[0], keep1 = half ? qp[3] : qp[1];
+        const float pair0 = keep0 + __shfl_xor_sync(0xffffffff, send0, 16);
+        const float pair1 = keep1 + __shfl_xor_sync(0xffffffff, send1, 16);
+        const float send  = quarter ? pair0 : pair1;
+        float attn_s      = (quarter ? pair1 : pair0) + __shfl_xor_sync(0xffffffff, send, 8);
+        attn_s += __shfl_xor_sync(0xffffffff, attn_s, 4);
+        attn_s += __shfl_xor_sync(0xffffffff, attn_s, 2);
+        attn_s += __shfl_xor_sync(0xffffffff, attn_s, 1);
+        if ((coord.lane & 7) == 0) {
+            access.output_ptr(coord, token)[coord.dv_base + (coord.lane >> 3)] =
+                __float2bfloat16(attn_s * access.scale);
+        }
+#else
         float attn_val = 0.0f;
 #pragma unroll
         for (int r = 0; r < kDvPerWarp; ++r) {
@@ -812,6 +872,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             access.output_ptr(coord, token)[coord.dv_base + coord.lane] =
                 __float2bfloat16(attn_val * access.scale);
         }
+#endif
     }
     zero_output_suffix(access, coord, valid, access.width);
 }

@@ -34,7 +34,12 @@ Bf16Launch select_bf16_generic_columns(std::int32_t rows) {
 Bf16Launch select_bf16_generic(std::int32_t rows, std::int32_t tokens) {
     const bool whole_rows = rows % S0::kBlockRows == 0;
     if (whole_rows && tokens <= 1) return launch_bf16_gemv<S0>;
+#if defined(NINFER_SM70)
+    // Volta (volta-revival port): the GEMV-columns form also takes 9..16 tokens.
+    if (whole_rows && tokens <= 16) return launch_bf16_gemv_columns<S0>;
+#else
     if (whole_rows && tokens <= 8) return launch_bf16_gemv_columns<S0>;
+#endif
     if (tokens <= 48) return launch_bf16_sliced_k_mma<S1>;
     if (tokens <= 128) return launch_bf16_sliced_k_mma<S2>;
     return launch_bf16_tma_tile<S3>;

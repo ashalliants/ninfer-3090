@@ -147,6 +147,71 @@ __global__ void inject_kernel(const bf16* __restrict__ y, const float* __restric
     }
 }
 
+// Wide prefill inject (streams == 4, columns > 16): reads y once and updates all 4 residual
+// streams per thread with 256 threads/CTA (32x fewer CTAs and 4x fewer y reads; bit-identical).
+__global__ void __launch_bounds__(256)
+    inject_vec8_wide4_kernel(const bf16* __restrict__ y, const float* __restrict__ inject, int hidden,
+                             int columns, bf16* __restrict__ residual) {
+    const int d = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) * 8;
+    const int t = static_cast<int>(blockIdx.y);
+    if (d >= hidden || t >= columns) { return; }
+    const uint4 yv = __ldg(reinterpret_cast<const uint4*>(y + static_cast<std::size_t>(t) * hidden + d));
+    const std::uint32_t ybits[4] = {yv.x, yv.y, yv.z, yv.w};
+    float y_arr[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        y_arr[2 * i]     = __uint_as_float(ybits[i] << 16);
+        y_arr[2 * i + 1] = __uint_as_float(ybits[i] & 0xFFFF0000U);
+    }
+    const std::size_t rbase = static_cast<std::size_t>(t) * (4 * static_cast<std::size_t>(hidden)) + d;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float g = __ldg(inject + static_cast<std::size_t>(t) * 4 + s);
+        auto* rp      = reinterpret_cast<uint4*>(residual + rbase + static_cast<std::size_t>(s) * hidden);
+        const uint4 rv = *rp;
+        const std::uint32_t rbits[4] = {rv.x, rv.y, rv.z, rv.w};
+        bf16 out_r[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float r0   = __uint_as_float(rbits[i] << 16);
+            const float r1   = __uint_as_float(rbits[i] & 0xFFFF0000U);
+            out_r[2 * i]     = __float2bfloat16_rn(r0 + g * y_arr[2 * i]);
+            out_r[2 * i + 1] = __float2bfloat16_rn(r1 + g * y_arr[2 * i + 1]);
+        }
+        *rp = *reinterpret_cast<const uint4*>(out_r);
+    }
+}
+
+// Vectorized 8-BF16 (16-byte) inject_kernel: 32 threads/CTA and 1 stream/CTA (blockIdx.z = s)
+// spreads decode/verify calls across all 80 SMs (e.g. T=4 -> 128 CTAs vs 16), bit-for-bit identical.
+__global__ void __launch_bounds__(32)
+    inject_vec8_kernel(const bf16* __restrict__ y, const float* __restrict__ inject, int hidden,
+                       int streams, int columns, bf16* __restrict__ residual) {
+    const int d = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) * 8;
+    const int t = static_cast<int>(blockIdx.y);
+    const int s = static_cast<int>(blockIdx.z);
+    if (d >= hidden || t >= columns || s >= streams) { return; }
+    const float g  = inject[static_cast<std::size_t>(t) * streams + s];
+    const uint4 yv = __ldg(reinterpret_cast<const uint4*>(y + static_cast<std::size_t>(t) * hidden + d));
+    const std::size_t width = static_cast<std::size_t>(streams) * hidden;
+    auto* rp = reinterpret_cast<uint4*>(residual + static_cast<std::size_t>(t) * width +
+                                        static_cast<std::size_t>(s) * hidden + d);
+    const uint4 rv = *rp;
+    const std::uint32_t ybits[4] = {yv.x, yv.y, yv.z, yv.w};
+    const std::uint32_t rbits[4] = {rv.x, rv.y, rv.z, rv.w};
+    bf16 out_r[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float y0   = __uint_as_float(ybits[i] << 16);
+        const float y1   = __uint_as_float(ybits[i] & 0xFFFF0000U);
+        const float r0   = __uint_as_float(rbits[i] << 16);
+        const float r1   = __uint_as_float(rbits[i] & 0xFFFF0000U);
+        out_r[2 * i]     = __float2bfloat16_rn(r0 + g * y0);
+        out_r[2 * i + 1] = __float2bfloat16_rn(r1 + g * y1);
+    }
+    *rp = *reinterpret_cast<const uint4*>(out_r);
+}
+
 __global__ void expand_kernel(const bf16* __restrict__ x, int hidden, int streams, int columns,
                               bf16* __restrict__ residual) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -214,10 +279,14 @@ bool int8_weights(const HcInt8Weights& w) {
 
 } // namespace
 
-void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
-                          const Weight& up, LinearPolicy policy, std::int32_t streams,
-                          std::int32_t rank, float eps, Tensor& x, Tensor* inject,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
+namespace {
+
+// hyper_connection_mix, optionally after hyper_connection_inject(*inject_y, *inject_gates, residual): the route that
+// can applies the inject where it reads the residual, the others run it first.
+void mix_after_inject(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up,
+                      LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject,
+                      WorkspaceArena& workspace, cudaStream_t stream, const Tensor* inject_y,
+                      const Tensor* inject_gates) {
     require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
                 norm_weight.data != nullptr && norm_weight.dtype == DType::FP32 &&
                 norm_weight.is_contiguous() && streams > 0 && rank > 0,
@@ -244,18 +313,27 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     require(valid_dense_linear_policy(policy),
             "mix requires a valid LinearPolicy (not AllowA8GgmlDecodeMma, which is for GGML weights)");
     auto scope = workspace.scope();
-    if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T)) {
+    const bool fused = detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T);
+    const bool sm70  = !fused && detail::hc_mix_sm70_supported(down, up, norm_weight.data, hidden, streams, rank, T);
+    const bool inject_in_stats =
+        inject_y != nullptr && sm70 && detail::hc_mix_sm70_inject_supported(hidden, streams) &&
+        reinterpret_cast<std::uintptr_t>(inject_y->data) % 16 == 0;
+    if (inject_y != nullptr && !inject_in_stats) {
+        Tensor target = residual; // a view of the same storage
+        hyper_connection_inject(*inject_y, *inject_gates, target, stream);
+    }
+    if (fused) {
         const DeviceSpan partials =
             workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_mix_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject,
                              partials.data, stream);
         return;
     }
-    if (detail::hc_mix_sm70_supported(down, up, norm_weight.data, hidden, streams, rank, T)) {
+    if (sm70) {
         const DeviceSpan scratch =
             workspace.alloc_bytes(detail::hc_mix_sm70_workspace_bytes(down.n, streams, rank, T, hidden));
-        detail::hc_mix_sm70(residual, norm_weight, down, up, streams, rank, eps, x, inject,
-                            scratch.data, stream);
+        detail::hc_mix_sm70(residual, norm_weight, down, up, streams, rank, eps, x, inject, scratch.data, stream,
+                            inject_in_stats ? inject_y : nullptr, inject_in_stats ? inject_gates : nullptr);
         return;
     }
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
@@ -267,6 +345,28 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     Tensor u = workspace.alloc(DType::BF16, {up.n, T});
     linear(m, up, u, policy, workspace, stream);
     hyper_connection_collapse(u, normalized, streams, x, stream);
+}
+
+} // namespace
+
+void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
+                          const Weight& up, LinearPolicy policy, std::int32_t streams,
+                          std::int32_t rank, float eps, Tensor& x, Tensor* inject,
+                          WorkspaceArena& workspace, cudaStream_t stream) {
+    mix_after_inject(residual, norm_weight, down, up, policy, streams, rank, eps, x, inject, workspace, stream, nullptr,
+                     nullptr);
+}
+
+void hyper_connection_inject_mix(const Tensor& y, const Tensor& gates, Tensor& residual, const Tensor& norm_weight,
+                                 const Weight& down, const Weight& up, LinearPolicy policy, std::int32_t streams,
+                                 std::int32_t rank, float eps, Tensor& x, Tensor* inject, WorkspaceArena& workspace,
+                                 cudaStream_t stream) {
+    require(contiguous_2d(y, DType::BF16) && contiguous_2d(gates, DType::FP32) && contiguous_2d(residual, DType::BF16) &&
+                streams > 0 && residual.ne[0] == streams * y.ne[0] && y.ne[1] == residual.ne[1] &&
+                gates.ne[0] == streams && gates.ne[1] == residual.ne[1],
+            "inject_mix requires BF16 y [H, T], FP32 gates [S, T] and a BF16 residual [S*H, T]");
+    mix_after_inject(residual, norm_weight, down, up, policy, streams, rank, eps, x, inject, workspace, stream, &y,
+                     &gates);
 }
 
 std::size_t hyper_connection_mix_workspace_capacity_bytes(const Weight& down, const Weight& up,
@@ -343,6 +443,25 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& resi
     require(inject.ne[1] == columns && residual.ne[0] == streams * hidden &&
                 residual.ne[1] == columns && columns > 0,
             "inject shapes disagree");
+#if defined(NINFER_SM70)
+    // Volta (volta-revival port): the 16-byte forms. Other cards keep inject_kernel (same bits).
+    const auto aligned16 = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; };
+    if (hidden % 8 == 0 && aligned16(y.data) && aligned16(residual.data) && columns <= 65535 && streams <= 65535) {
+        const int vecs = hidden / 8;
+        if (columns > 16 && streams == 4) {
+            inject_vec8_wide4_kernel<<<dim3((vecs + 255) / 256, columns), 256, 0, stream>>>(
+                static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data), hidden, columns,
+                static_cast<bf16*>(residual.data));
+            check_launch("inject vec8 wide4");
+            return;
+        }
+        inject_vec8_kernel<<<dim3((vecs + 31) / 32, columns, streams), 32, 0, stream>>>(
+            static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data), hidden, streams,
+            columns, static_cast<bf16*>(residual.data));
+        check_launch("inject vec8");
+        return;
+    }
+#endif
     inject_kernel<<<dim3((hidden + kThreads - 1) / kThreads, columns), kThreads, 0, stream>>>(
         static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data), hidden, streams,
         columns, static_cast<bf16*>(residual.data));

@@ -219,6 +219,14 @@ endforeach()
 ninfer_add_op_test(ninfer_qsa_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa.cpp"
   LIBRARIES ninfer_ops)
+# sm_70: the same cases with NINFER_SM70_TENSOR_CORES=1, where attention calls of 16 Q heads over 2 KV heads take
+# the HMMA kernels (attention_wide_hmma.cu; its prefill-width instance from 256 queries: the three "prefill" cases).
+# Without the variable they run the plain wide kernel, so this variant is the only run that reaches them.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  ninfer_add_test_variant(ninfer_qsa_tensor_cores_test ninfer_qsa_test)
+  set_tests_properties(ninfer_qsa_tensor_cores_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
+endif()
 
 # Per-key softmax mass summed over query rows and heads (lossy-prefill scout) against FP64.
 ninfer_add_op_test(ninfer_attention_key_mass_test

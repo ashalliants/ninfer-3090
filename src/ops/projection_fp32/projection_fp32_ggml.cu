@@ -9,6 +9,7 @@
 
 #include "ninfer/ops/projection_fp32.h"
 
+#include "ops/linear/ggml/ggml_launch.h"
 #include "ops/linear/ggml/ggml_mmvq.cuh"
 #include "ops/linear/ggml/ggml_shapes.h"
 
@@ -37,6 +38,25 @@ template <QType F, int K>
 void run(const std::uint8_t* codes, const __nv_bfloat16* x, float* logits, std::int32_t rows, std::int32_t columns,
          cudaStream_t stream) {
     static_assert(detail::ggml_k_registered(F, K), "the decode route compiles this head format at this K");
+    if constexpr (F == QType::GGML_Q8_0) {
+        if (detail::ggml_q8_hmma_covers(K)) {
+            for (std::int32_t first = 0; first < columns;) {
+                const std::int32_t width = std::min(detail::kGgmlQ8HmmaMaxTokens, columns - first);
+                if (detail::ggml_q8_hmma_fp32_launch(codes, x + static_cast<std::size_t>(first) * K,
+                                                     logits + static_cast<std::size_t>(first) * rows, rows, K, width,
+                                                     stream)) {
+                    first += width;
+                    continue;
+                }
+                const std::int32_t dp4a_width = std::min(detail::kGgmlDecodeMaxTokens, columns - first);
+                ggml::launch_mmvq_k<F, K, false, float>(codes, x + static_cast<std::size_t>(first) * K,
+                                                        logits + static_cast<std::size_t>(first) * rows, rows,
+                                                        dp4a_width, stream);
+                first += dp4a_width;
+            }
+            return;
+        }
+    }
     for (std::int32_t first = 0; first < columns; first += detail::kGgmlDecodeMaxTokens) {
         const std::int32_t width = std::min(detail::kGgmlDecodeMaxTokens, columns - first);
         ggml::launch_mmvq_k<F, K, false, float>(codes, x + static_cast<std::size_t>(first) * K,

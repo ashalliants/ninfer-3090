@@ -51,12 +51,15 @@ public:
 
     [[nodiscard]] std::size_t slots() const noexcept { return slots_; }
     [[nodiscard]] std::size_t free_slots() const noexcept { return free_.size(); }
+    // One past the highest slot ever handed out: the slots from here up have never held an expert.
+    [[nodiscard]] std::size_t high_water() const noexcept { return high_; }
     [[nodiscard]] std::size_t stride() const noexcept { return stride_; }
     [[nodiscard]] std::uint64_t bytes() const noexcept { return static_cast<std::uint64_t>(slots_) * stride_; }
 
 private:
     std::size_t slots_  = 0;
     std::size_t stride_ = 0;
+    std::size_t high_   = 0;
     std::vector<std::uint32_t> free_; // the lowest free slot at the back
     std::unordered_map<ExpertKey, std::uint32_t> slot_;
 };
@@ -92,6 +95,8 @@ public:
 
     // A copy of the key into `frame` landed and is published (the RAM copy, if any, stays).
     void publish(ExpertKey key, std::uint32_t frame);
+    // Moves a resident key to `frame` during a pool shrink (keeps its RAM state unchanged).
+    void relocate(ExpertKey key, std::uint32_t frame);
 
     // The eviction gate (expert_cache::LfruPolicy's `evictable`): whether the key may leave VRAM now.
     // It may when it is not in VRAM or has a RAM copy, or when its layer has a slot for its write-back:
@@ -125,6 +130,10 @@ public:
     // Searches of a layer for a copy to reclaim (each O(experts)); tests bound them.
     [[nodiscard]] std::uint64_t reclaim_searches() const noexcept { return searches_; }
 
+    // Called with (layer, end) whenever a key gets a slot, before anything is written into it: the slot ends
+    // `end` bytes into its layer's slots. The owner of the pool uses it to take lent slots back (lent_ram.h).
+    void set_on_slot(std::function<void(std::uint32_t, std::uint64_t)> on_slot) { on_slot_ = std::move(on_slot); }
+
     // Throws std::logic_error when some key has no valid copy, or a layer holds more slots than it has.
     void check() const;
 
@@ -132,6 +141,9 @@ private:
     enum : std::uint8_t { kNone, kInRam, kWritingBack };
     [[nodiscard]] std::uint32_t layer_of(ExpertKey key) const;
     void mark(ExpertKey key);
+    // The key's slot in `layer`, as RamSlots::acquire, announced through on_slot_.
+    [[nodiscard]] bool acquire(std::uint32_t layer, ExpertKey key);
+    std::function<void(std::uint32_t, std::uint64_t)> on_slot_;
 
     std::uint32_t experts_ = 0;
     std::vector<RamSlots> slots_;

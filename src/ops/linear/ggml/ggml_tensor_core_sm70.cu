@@ -30,9 +30,34 @@ __device__ __forceinline__ void sub_values(const std::uint8_t* row, int s, const
     }
 }
 
-// v 2^e: the product with the exact power of two 2^e is ldexpf(v, e) whenever 2^e is a normal float.
-__device__ __forceinline__ float ldexp_or_scale(float v, int e, float scale) {
-    return e >= -126 && e <= 127 ? v * scale : ldexpf(v, e);
+// Exact IEEE-754 bit-math power-of-two scaling (avoids frexpf + 2x ldexpf on normal magnitudes).
+__device__ __forceinline__ void fast_pow2_scale(float m, int& e, float& scale, float& inv_scale, bool& fast_scale) {
+    e          = 0;
+    fast_scale = true;
+    scale      = 1.0F;
+    inv_scale  = 1.0F;
+    if (m > 0.0F && isfinite(m)) {
+        const unsigned bits = __float_as_uint(m);
+        const int exp_raw   = static_cast<int>((bits >> 23) & 0xFFU);
+        if (exp_raw >= 1 && exp_raw <= 254) {
+            e = 141 - exp_raw;
+            if (e >= -126 && e <= 126) {
+                scale     = __uint_as_float(static_cast<unsigned>(e + 127) << 23);
+                inv_scale = __uint_as_float(static_cast<unsigned>(-e + 127) << 23);
+                return;
+            }
+        }
+        int x = 0;
+        (void)frexpf(m, &x);
+        e          = 15 - x;
+        fast_scale = (e >= -126 && e <= 126);
+        scale      = fast_scale ? ldexpf(1.0F, e) : 0.0F;
+        inv_scale  = ldexpf(1.0F, -e);
+    }
+}
+
+__device__ __forceinline__ float scale_or_ldexp(float v, int e, float scale, bool fast_scale) {
+    return fast_scale ? (v * scale) : ldexpf(v, e);
 }
 
 // FP16(w 2^e) for every weight row, absmax(w) 2^e in [2^14, 2^15); inverse = 2^-e. A row is taken by a group of
@@ -78,46 +103,60 @@ __global__ void __launch_bounds__(kThreads)
         for (int i = 0; i < Warps; ++i) { m = fmaxf(m, red[lane_row][i]); }
     }
     if (!live) { return; }
-    int e = 0;
-    if (m > 0.0F && isfinite(m)) {
-        int x = 0;
-        (void)frexpf(m, &x);
-        e = 15 - x;
-    }
-    const float scale = ldexpf(1.0F, e); // 2^e (ldexp_or_scale falls back to ldexpf where it is not a normal float)
+    int e;
+    float scale, inv_scale;
+    bool fast_scale;
+    fast_pow2_scale(m, e, scale, inv_scale, fast_scale);
     for (int s = t; s < subs; s += G) {
         if (!one) { sub_values<F>(row, s, tables, v); }
         __half2 h[16];
 #pragma unroll
-        for (int l = 0; l < 16; ++l) { h[l] = __floats2half2_rn(ldexp_or_scale(v[2 * l], e, scale), ldexp_or_scale(v[2 * l + 1], e, scale)); }
+        for (int l = 0; l < 16; ++l) {
+            h[l] = __floats2half2_rn(scale_or_ldexp(v[2 * l], e, scale, fast_scale),
+                                     scale_or_ldexp(v[2 * l + 1], e, scale, fast_scale));
+        }
         auto* o4 = reinterpret_cast<uint4*>(out + kSubValues * s);
 #pragma unroll
         for (int q = 0; q < 4; ++q) { o4[q] = *reinterpret_cast<const uint4*>(&h[4 * q]); }
     }
-    if (t == 0) { inverse[row_index] = ldexpf(1.0F, -e); }
+    if (t == 0) { inverse[row_index] = inv_scale; }
 }
 
 template <QType F, int R>
-void launch_rows(const Weight& w, const Sm70Staging& st, cudaStream_t stream) {
+void launch_rows(const Weight& w, __half* dst, float* inv, cudaStream_t stream) {
     ggml_rows_to_f16<F, R><<<(w.n + R - 1) / R, kThreads, 0, stream>>>(static_cast<const std::uint8_t*>(w.qdata), w.n,
-                                                                         w.k, st.weight, st.weight_inverse);
+                                                                         w.k, dst, inv);
     CUDA_CHECK(cudaGetLastError());
 }
 
 // Rows a block: as many as leave each row's group at least its sub-blocks (one row a block from K = 8192).
 template <QType F>
-void run(const Weight& w, const Sm70Staging& st, cudaStream_t stream) {
+void run(const Weight& w, __half* dst, float* inv, cudaStream_t stream) {
     const int subs = w.k / kSubValues;
     if (subs <= 16) {
-        launch_rows<F, 16>(w, st, stream);
+        launch_rows<F, 16>(w, dst, inv, stream);
     } else if (subs <= 32) {
-        launch_rows<F, 8>(w, st, stream);
+        launch_rows<F, 8>(w, dst, inv, stream);
     } else if (subs <= 64) {
-        launch_rows<F, 4>(w, st, stream);
+        launch_rows<F, 4>(w, dst, inv, stream);
     } else if (subs <= 128) {
-        launch_rows<F, 2>(w, st, stream);
+        launch_rows<F, 2>(w, dst, inv, stream);
     } else {
-        launch_rows<F, 1>(w, st, stream);
+        launch_rows<F, 1>(w, dst, inv, stream);
+    }
+}
+
+bool dequant_weight(const Weight& w, __half* dst, float* inv, cudaStream_t stream) {
+    switch (w.qtype) {
+    case QType::GGML_IQ4_XS: run<QType::GGML_IQ4_XS>(w, dst, inv, stream); return true;
+    case QType::GGML_IQ3_S: run<QType::GGML_IQ3_S>(w, dst, inv, stream); return true;
+    case QType::GGML_Q6_K: run<QType::GGML_Q6_K>(w, dst, inv, stream); return true;
+    case QType::GGML_Q5_K: run<QType::GGML_Q5_K>(w, dst, inv, stream); return true;
+    case QType::GGML_Q4_K: run<QType::GGML_Q4_K>(w, dst, inv, stream); return true;
+    case QType::GGML_IQ4_NL: run<QType::GGML_IQ4_NL>(w, dst, inv, stream); return true;
+    case QType::GGML_Q8_0: run<QType::GGML_Q8_0>(w, dst, inv, stream); return true;
+    case QType::GGML_Q2_0: run<QType::GGML_Q2_0>(w, dst, inv, stream); return true;
+    default: return false;
     }
 }
 
@@ -130,19 +169,67 @@ bool ggml_tensor_core_linear(const Tensor& x, const Weight& w, Tensor& out, bool
     if (workspace == nullptr) { return sm70_staging(nullptr, w.n, w.k, x.ne[1], st); } // false, reported
     const auto scope = workspace->scope();
     if (!sm70_staging(workspace, w.n, w.k, x.ne[1], st)) { return false; }
-    switch (w.qtype) {
-    case QType::GGML_IQ4_XS: run<QType::GGML_IQ4_XS>(w, st, stream); break;
-    case QType::GGML_IQ3_S: run<QType::GGML_IQ3_S>(w, st, stream); break;
-    case QType::GGML_Q6_K: run<QType::GGML_Q6_K>(w, st, stream); break;
-    case QType::GGML_Q5_K: run<QType::GGML_Q5_K>(w, st, stream); break;
-    case QType::GGML_Q4_K: run<QType::GGML_Q4_K>(w, st, stream); break;
-    case QType::GGML_IQ4_NL: run<QType::GGML_IQ4_NL>(w, st, stream); break;
-    case QType::GGML_Q8_0: run<QType::GGML_Q8_0>(w, st, stream); break;
-    case QType::GGML_Q2_0: run<QType::GGML_Q2_0>(w, st, stream); break;
-    default: return false;
-    }
+    if (!dequant_weight(w, st.weight, st.weight_inverse, stream)) { return false; }
     sm70_tensor_core_gemm(st, w.n, w.k, x.data, x.ne[1], out.data, residual, stream);
     return true;
+}
+
+bool ggml_tensor_core_linear_pair(const Tensor& x, const Weight& a, const Weight& b, Tensor& out_a, Tensor& out_b,
+                                  WorkspaceArena* workspace, cudaStream_t stream) {
+    const int tokens = x.ne[1];
+    if (workspace == nullptr || a.k != b.k || !sm70_tensor_core_admits(a.n, a.k, tokens) ||
+        !sm70_tensor_core_admits(b.n, b.k, tokens)) {
+        return false;
+    }
+    const int k = a.k;
+    // Small pair (e.g. shared_gate+shared_up [512+512, 2048], key+value [512+512, 2048]):
+    // stack both weights into a single [a.n + b.n, k] FP16 matrix -> one wider GEMM + split epilogue!
+    if (a.n + b.n <= 2048 && (a.n % 8 == 0) && (b.n % 8 == 0) && sm70_tensor_core_admits(a.n + b.n, k, tokens)) {
+        const auto scope = workspace->scope();
+        Sm70Staging st{};
+        if (sm70_staging(workspace, a.n + b.n, k, tokens, st) && st.accum_f16) {
+            if (!dequant_weight(a, st.weight, st.weight_inverse, stream) ||
+                !dequant_weight(b, st.weight + static_cast<std::size_t>(a.n) * k, st.weight_inverse + a.n, stream)) {
+                return false;
+            }
+            sm70_tensor_core_gemm_split(st, a.n, b.n, k, x.data, tokens, out_a.data, out_b.data, stream);
+            return true;
+        }
+    }
+    // Larger pair (e.g. qkv [8192, 2048] + z [4096, 2048]): cast x to FP16 once and reuse across both GEMMs.
+    if (tokens <= kSm70TensorCoreMaxSliceTokens) {
+        const auto aligned        = [](std::size_t n) { return (n + 255) / 256 * 256; };
+        const std::size_t x_bytes = aligned(static_cast<std::size_t>(tokens) * k * 2) +
+                                    aligned(static_cast<std::size_t>(tokens) * 4) + 2 * 256;
+        const std::size_t max_w_need = std::max(sm70_tensor_core_workspace_bytes(a.n, k, tokens),
+                                                sm70_tensor_core_workspace_bytes(b.n, k, tokens));
+        if (workspace->capacity() - workspace->used() >= x_bytes + max_w_need) {
+            const auto outer    = workspace->scope();
+            auto* pre_acts      = static_cast<__half*>(workspace->alloc_bytes(static_cast<std::size_t>(tokens) * k * 2).data);
+            auto* pre_inv       = static_cast<float*>(workspace->alloc_bytes(static_cast<std::size_t>(tokens) * 4).data);
+            sm70_tensor_core_cast_x(x.data, k, tokens, pre_acts, pre_inv, stream);
+            {
+                const auto sa = workspace->scope();
+                Sm70Staging st{};
+                if (!sm70_staging_precast(workspace, a.n, k, tokens, st) ||
+                    !dequant_weight(a, st.weight, st.weight_inverse, stream)) {
+                    return false;
+                }
+                sm70_tensor_core_gemm_precast(st, a.n, k, pre_acts, pre_inv, tokens, out_a.data, false, stream);
+            }
+            {
+                const auto sb = workspace->scope();
+                Sm70Staging st{};
+                if (!sm70_staging_precast(workspace, b.n, k, tokens, st) ||
+                    !dequant_weight(b, st.weight, st.weight_inverse, stream)) {
+                    return false;
+                }
+                sm70_tensor_core_gemm_precast(st, b.n, k, pre_acts, pre_inv, tokens, out_b.data, false, stream);
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace ninfer::ops::detail

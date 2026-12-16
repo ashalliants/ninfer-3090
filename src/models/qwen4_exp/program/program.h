@@ -430,6 +430,9 @@ struct ProgramOptions {
     std::uint32_t ngram_keepalive_ms = 40;
     // FlashNextOptions::ngram_ram_bytes as the RAM ledger fitted it (0: off).
     std::uint64_t ngram_ram_bytes = 0;
+    // What --ngram-ram-mib asked for, at most the whole table (0: off). What the ledger did not fit of it is
+    // kept in the expert RAM slots partial RAM residency has not used yet (NgramVolume::borrow).
+    std::uint64_t ngram_ram_wanted = 0;
     // The expert cache's saved state: read at startup to fill the frames (warm start), written at
     // shutdown and, between requests, every 10 minutes. Empty: no warm start. The identity names
     // the artifact the state belongs to.
@@ -515,7 +518,9 @@ struct ProgramOptions {
     // its committed output) is searched for its last ngram_min_match or more tokens; when they occurred before, the
     // round verifies the tokens that followed there, at most min(N, 7) (an 8-column verification, which is exact:
     // greedy output stays plain greedy output), instead of the drafter's proposal. A request whose copies keep
-    // missing asks for a longer match (NgramCopyBackoff). Requires MTP (mtp_draft_tokens) and one lane; the
+    // missing asks for a longer match (NgramCopyBackoff). Requires MTP (mtp_draft_tokens). With several lanes a copy
+    // round runs when its row decodes alone (the single-sequence round), as MTP's own drafts do; the index, the
+    // history and the backoff are the lane's. The
     // verification is planned for max(mtp_draft_tokens, min(N, 7)) drafts, while MTP and DFlash2 keep their own.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
@@ -534,7 +539,8 @@ struct ProgramOptions {
     std::uint64_t context_cache_bytes = 0;
     // The context cache's NVMe tier (program/nvme_tier.h): a scratch file of this many bytes at
     // context_nvme_path holds every checkpoint, created at startup and removed at exit; 0: none.
-    // Its pinned bounce buffer (both halves) is context_bounce_bytes.
+    // Its pinned bounce buffer (both halves) is context_bounce_bytes; the drain of captures too large
+    // for its RAM frames has one of its own, half that size.
     std::uint64_t context_nvme_bytes = 0;
     std::filesystem::path context_nvme_path;
     // The tier's file, opened where the tier was planned (beside the RAM ledger, before the weights
@@ -643,7 +649,26 @@ struct ProgramOptions {
     // The saved expert state the startup already read for the placement (its counts seed the LFRU);
     // empty: the Program reads `expert_state` itself.
     std::shared_ptr<const expert_cache::SavedState> partial_state;
+    // Dedicated tail frames of the expert pool reserved for async copy-engine DMA prefill streaming
+    // under --partial-ram-residency (0 disables; even count).
+    std::uint32_t partial_stream_ring_frames = 0;
 };
+
+// Reads NINFER_PARTIAL_STREAM_RING_FRAMES (0 when unset/disabled), clamped to [0, 2 * experts] even.
+[[nodiscard]] std::uint32_t partial_stream_ring_frames(const TextConfig& config, bool partial) noexcept;
+// NINFER_PARTIAL_ELASTIC_KV (on in sm_70 builds, opt-in elsewhere; 0 or 1 overrides): elastic VMM KV growth and
+// shrink with --partial-ram-residency, so short prompts hold the extra KV headroom as VRAM expert frames while the
+// RAM slots are sized for the full KV.
+[[nodiscard]] bool partial_elastic_kv_enabled() noexcept;
+// NINFER_PARTIAL_WIDE_LEND (on in sm_70 builds, opt-in elsewhere; 0 or 1 overrides): wide prefill calls borrow
+// frames (workspace and DMA ring) under --partial-ram-residency, writing VRAM-only experts back to RAM, and return
+// them for decode at once.
+[[nodiscard]] bool partial_wide_lend_enabled() noexcept;
+// Reads NINFER_FULL_CACHE_WIDE_MIN (default 8192; 0 off): the prompt tokens from which a cache holding
+// every expert still lends frames for wide prefill calls.
+[[nodiscard]] std::int32_t full_cache_wide_min() noexcept;
+// Reads NINFER_WIDE_CHUNK (default 16384 in sm_70 builds, 8192 elsewhere; rounded down to a multiple of 128).
+[[nodiscard]] std::int32_t configured_wide_chunk() noexcept;
 
 // --ngram-flag-wait: whether a round runs as one graph that waits for its n-gram rows (true) or in
 // two parts around the host's row read, as off. Only with the option and CUDA graphs on, and once

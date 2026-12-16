@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -39,6 +41,7 @@ constexpr int kScoreStepBlocks  = 8;
 constexpr int kScoreHeadSlots   = 4;
 constexpr int kScoreTileColumns = 16;
 static_assert(kScoreStepBlocks * kScoreHeadSlots == 32);
+static_assert(kQsaSlicedSelectMaxColumns <= kScoreTileColumns);
 
 constexpr int kSelectThreads     = 512;
 constexpr int kSelectWarps       = kSelectThreads / 32;
@@ -89,7 +92,18 @@ __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
     sliced_score_kernel(const bf16* __restrict__ index_q, const bf16* __restrict__ pooled,
                     const std::int32_t* __restrict__ table, const std::int32_t* __restrict__ positions,
                     int group_begin, int group_columns, float* __restrict__ scores, int score_stride,
-                    std::uint32_t* __restrict__ clear, int clear_words) {
+                    std::uint32_t* __restrict__ clear, int clear_words, bool skip_dense_clear) {
+    __shared__ float4 qs[kScoreTileColumns][kScoreHeadSlots][32];
+    __shared__ int column_blocks[kScoreTileColumns];
+    const int c0 = static_cast<int>(blockIdx.y) * kScoreTileColumns;
+    const int nc = min(kScoreTileColumns, group_columns - c0);
+    const int t0 = group_begin + c0;
+    int tile_blocks = 0;
+    for (int c = 0; c < nc; ++c) {
+        tile_blocks = max(tile_blocks, (positions[t0 + c] + 1) / kRatio);
+    }
+    // Every CTA sees the same columns. Dense selection returns before accessing these buffers.
+    if (skip_dense_clear && tile_blocks <= kTopBlocks) { return; }
     {
         const std::int64_t ctas = static_cast<std::int64_t>(gridDim.x) * gridDim.y;
         const std::int64_t cta  = static_cast<std::int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
@@ -97,13 +111,6 @@ __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
         const int end           = static_cast<int>(clear_words * (cta + 1) / ctas);
         for (int i = begin + static_cast<int>(threadIdx.x); i < end; i += kScoreThreads) { clear[i] = 0; }
     }
-    __shared__ float4 qs[kScoreTileColumns][kScoreHeadSlots][32];
-    __shared__ int column_blocks[kScoreTileColumns];
-    const int c0 = static_cast<int>(blockIdx.y) * kScoreTileColumns;
-    const int nc = min(kScoreTileColumns, group_columns - c0);
-    const int t0 = group_begin + c0;
-    int tile_blocks = 0;
-    for (int c = 0; c < nc; ++c) { tile_blocks = max(tile_blocks, (positions[t0 + c] + 1) / kRatio); }
     const int steps      = (tile_blocks + kScoreStepBlocks - 1) / kScoreStepBlocks;
     const int first_step = static_cast<int>(blockIdx.x) * kScoreWarps;
     if (tile_blocks <= kTopBlocks || first_step >= steps) { return; }
@@ -528,8 +535,19 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions, co
     const int max_steps   = ceil_div(max_blocks + 1, kScoreStepBlocks);
     const int ctas = std::clamp(ceil_div(std::int64_t{kScoreCtasPerSm} * sms, tiles), 1,
                                 std::max(1, ceil_div(max_steps, kScoreWarps)));
+    // A call is one tile (kQsaSlicedSelectMaxColumns <= kScoreTileColumns), so when its columns are all dense no
+    // select reads the state and the clear is skipped. NINFER_QSA_SKIP_DENSE_HIST=0 clears it anyway,
+    // =1 skips it. Unset: skipped on Volta (volta-revival port), cleared elsewhere as before.
+    static const bool skip_dense_clear = [] {
+        const char* value = std::getenv("NINFER_QSA_SKIP_DENSE_HIST");
+#if defined(NINFER_SM70)
+        return value == nullptr || std::string_view(value) != "0";
+#else
+        return value != nullptr && std::string_view(value) != "0";
+#endif
+    }();
     sliced_score_kernel<<<dim3(ctas, tiles), kScoreThreads, 0, execution.stream>>>(
-        index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words);
+        index, pooled, table, pos, 0, columns, scores, stride, histograms, clear_words, skip_dense_clear);
     check_launch("sliced block scores");
     const std::size_t smem =
         kCandidateBytes + sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(max_blocks + 1, 128));

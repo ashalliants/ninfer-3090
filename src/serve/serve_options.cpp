@@ -410,7 +410,10 @@ std::string serve_usage_text(const char* argv0) {
            "0 turns it off, at most 60000); --ngram-ram-mib N|auto holds up to N MiB of the n-gram table in RAM "
            "(auto: all the RAM ledger spares after the experts, the context cache, the other planned "
            "allocations, the reserve and 2 GiB more), loaded in the background, so a prompt reads that "
-           "share of its rows from RAM instead of the drive (default 0, off; the same output); --expert-state FILE "
+           "share of its rows from RAM instead of the drive (default 0, off; the same output). With "
+           "--partial-ram-residency what was asked for beyond that is kept in the expert RAM slots no expert "
+           "uses yet, at no cost in RAM (on by default in Tesla V100 builds, NINFER_NGRAM_BORROW=0/1 overrides): each slot goes back to its expert the moment a long context or a "
+           "wide prefill needs it, and its rows are read from the drive again; --expert-state FILE "
            "keeps the VRAM expert cache's state across restarts (default <model>.expert-state; "
            "--no-expert-state starts it empty and saves nothing); --default-expert-state FILE is a state "
            "shipped for a fresh install, read only when the saved one does not load (missing, another "
@@ -467,7 +470,7 @@ std::string serve_usage_text(const char* argv0) {
            "--prefill-cpu-share) gives the CPU every uncached expert it can take (share 1) in prefill calls "
            "of at most N tokens, whose uncached experts see few tokens each: faster than copying them over "
            "a slow PCIe link (scripts/run-v100.sh sets 1024; the same output, bit for bit; 0, the default, "
-           "is off); --prefill-cpu-max-columns N (with --prefill-cpu-share, 1..64) lets the CPU take uncached "
+           "is off); --prefill-cpu-max-columns N (with --prefill-cpu-share, 1..64; 1..256 in Tesla V100 builds) lets the CPU take uncached "
            "experts routed up to N tokens, a wider one as several jobs of 8, so a cold expert routed many "
            "tokens is computed beside the GPU instead of copied over PCIe inside its layer (scripts/run-v100.sh "
            "sets 64; the same output, bit for bit; 8, the default, is the CPU job width); --gdn-async-commit "
@@ -1295,7 +1298,14 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.flash_next.prefill_cpu_share = parse_share(require_value("--prefill-cpu-share"));
         } else if (arg == "--prefill-cpu-max-columns") {
             const int columns = parse_nonnegative_int(require_value("--prefill-cpu-max-columns"), "prefill-cpu-max-columns");
-            if (columns < 1 || columns > 64) { throw std::invalid_argument("--prefill-cpu-max-columns must be 1..64"); }
+#if defined(NINFER_SM70)
+            constexpr int kMaxColumns = 256;  // ops::offloaded_moe::kMaxCpuSplitColumns on sm_70
+#else
+            constexpr int kMaxColumns = 64;
+#endif
+            if (columns < 1 || columns > kMaxColumns) {
+                throw std::invalid_argument("--prefill-cpu-max-columns must be 1.." + std::to_string(kMaxColumns));
+            }
             options.flash_next.prefill_cpu_max_columns     = static_cast<std::uint32_t>(columns);
             options.flash_next.prefill_cpu_max_columns_set = true;
         } else if (arg == "--prefill-cpu-all-columns") {

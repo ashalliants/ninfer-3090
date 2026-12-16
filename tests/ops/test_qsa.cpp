@@ -488,7 +488,7 @@ struct SelectResult {
 };
 
 SelectResult run_select(const SelectFixture& f, ops::QsaExecutionEnvelope envelope, cudaStream_t stream,
-                        const std::string& tag) {
+                        const std::string& tag, std::uint32_t positions_end = 0) {
     const auto exec = execution(stream);
     const std::size_t scratch =
         ops::qsa_select_blocks_workspace_capacity_bytes(geometry(true), envelope, f.columns, f.columns, exec);
@@ -506,7 +506,7 @@ SelectResult run_select(const SelectFixture& f, ops::QsaExecutionEnvelope envelo
                            Tensor(d_positions.p, DType::I32, {f.columns}),
                            Tensor(f.d_table.p, DType::I32, {f.pages}),
                            Tensor(f.d_pooled.p, DType::BF16, {kSlot, kPage, 1, f.pages}), geometry(true),
-                           envelope, arena, selected_tensor, counts_tensor, exec);
+                           envelope, arena, selected_tensor, counts_tensor, exec, positions_end);
     t::cuda_synchronize(stream);
     SelectResult r;
     r.selected.resize(static_cast<std::size_t>(kTop) * f.columns);
@@ -612,6 +612,17 @@ void test_select(const SelectCase& c, std::uint32_t seed) {
         } else {
             const int expected = std::min(n, kTop);
             expect(r.counts[column] == expected, c.name + ": count of column " + std::to_string(column));
+        }
+    }
+    // A wide call under the caller's own position bound takes wider groups in the same scratch: the same
+    // selection, at the case's envelope and under a 512K one (where a group without the bound is 128 columns).
+    if (f.columns > 16) {
+        const auto end = static_cast<std::uint32_t>(*std::max_element(c.positions.begin(), c.positions.end()) + 1);
+        for (const std::uint32_t wide : {envelope, std::uint32_t{524288}}) {
+            if (wide < end) { continue; }
+            const std::string tag  = c.name + " (positions_end, envelope " + std::to_string(wide) + ")";
+            const SelectResult bounded = run_select(f, {wide}, nullptr, tag, end);
+            expect(bounded.selected == r.selected && bounded.counts == r.counts, tag + ": same selection as without the bound");
         }
     }
     std::printf("  select %-44s %5d columns, %6d..%6d blocks\n", c.name.c_str(), f.columns,
@@ -1128,8 +1139,9 @@ int run(bool small) {
         {"near ties", {20000}, Keys::NearTies},
     };
     if (!small) {
-        std::vector<std::int32_t> straddle(300), wide(129), deep(64);
+        std::vector<std::int32_t> straddle(300), wide(129), deep(64), bounded(1000);
         std::iota(straddle.begin(), straddle.end(), 1900);
+        std::iota(bounded.begin(), bounded.end(), 1900);
         std::iota(wide.begin(), wide.end(), 20000);
         std::iota(deep.begin(), deep.end(), 131000);
         select_cases.push_back({"decode 8K blocks (32K keys)", {32767}});
@@ -1142,6 +1154,8 @@ int run(bool small) {
         select_cases.push_back({"prefill 300 across the budget", straddle});
         select_cases.push_back({"prefill 129 columns (two groups)", wide});
         select_cases.push_back({"prefill 64 at 32K blocks", deep});
+        // Under its position bound: groups of 896 and 104 columns (without it, eight of 128).
+        select_cases.push_back({"prefill 1000 columns, 64K envelope", bounded, Keys::Random, 0, 65536});
         select_cases.push_back({"ties period 701, 40K blocks", {160000}, Keys::Ties, 701});
         select_cases.push_back({"concentrated 30K blocks", {120000}, Keys::Concentrated});
     }
@@ -1205,6 +1219,15 @@ int run(bool small) {
             }
             cases.push_back({"prefill 96 straddling the budget" + pair, 2000, 96});
             cases.push_back({"prefill 48 short counts" + pair, 30000, 48, Selection::Short});
+            // Prefill-width calls (256 columns and more) take their own instance of the 8:1 kernel, which orders
+            // the union of four columns by membership and widens the codes with offsets: independent selections
+            // (a union near its 2,048-block cap), dense ones (neighbours share all but the newest block) and
+            // short ones.
+            if (hq == 16) {
+                cases.push_back({"prefill 320 at 20K" + pair, 20000, 320});
+                cases.push_back({"prefill 300 dense at 1700" + pair, 1700, 300, Selection::Dense});
+                cases.push_back({"prefill 280 short counts" + pair, 30000, 280, Selection::Short});
+            }
         }
         for (const auto& c : cases) { test_attention(c, seed++); }
         for (const int columns : {2, 8}) { test_attention_column_invariance(9000 + columns, columns, seed++); }

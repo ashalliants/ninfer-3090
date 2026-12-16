@@ -2399,6 +2399,58 @@ void test_rewritten_dialogue_outlives_its_abandoned_branch() {
             "Host pressure evicted the live branch before the abandoned one");
 }
 
+// Volta builds only: extended_demand is the volta-revival port's (resource_manager.h).
+#if defined(NINFER_SM70)
+// Questions after a document whose checkpoint was refused: each question's capture sits at its
+// own prompt's end, a position nobody asked for before, but its prompt extends the document's,
+// which an earlier request processed. That is demand: a tier full of older, longer one-offs must
+// not refuse it as one more one-off, or every question re-reads the document.
+void test_question_after_an_unkept_document_displaces_stale_one_offs() {
+    Fixture f(3 * 64);
+    std::vector<Handle> one_offs;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        one_offs.push_back(f.program.add(tokens(4000, 100'000 * (i + 1)), {f.program.host_block(64)},
+                                         Role::Continuation));
+        f.publish(one_offs.back());
+    }
+    const auto capture = [&](const Base& base, std::uint64_t request) {
+        const auto frontier = static_cast<std::uint32_t>(base.tokens.size());
+        const auto owner    = f.begin(base);
+        f.cache.observe_committed(base, request, 0, frontier);
+        const auto admission = f.cache.capture_admission(f.program, owner, base, frontier);
+        auto decision        = f.cache.begin_reclaim(f.program, admission);
+        auto victims = f.cache.host_victims(f.program, 64, std::nullopt, {}, {}, admission, &decision);
+        f.cache.abandon(f.program, owner);
+        return victims;
+    };
+    Base document{.tokens = tokens(2000, 900'000)};
+    document.captures = {2000};
+    require(!capture(document, 1), "fixture: a shorter one-off displaced a longer fresh one");
+
+    Base question{.tokens = concat(document.tokens, tokens(50, 950'000))};
+    question.captures = {2050};
+    const auto victims = capture(question, 2);
+    require(victims && victims->size() == 1 &&
+                std::find(one_offs.begin(), one_offs.end(), victims->front()) != one_offs.end(),
+            "a question extending an earlier request's document was refused as a one-off");
+
+    // A second, different question branches off the document: its capture would serve no later
+    // request, so it is priced as a one-off again.
+    Base sibling{.tokens = concat(document.tokens, tokens(50, 960'000))};
+    sibling.captures = {2050};
+    require(!capture(sibling, 3), "a sibling question was credited as the document's dialogue");
+
+    // A refinement of what a request resumed from is not new demand (see
+    // test_inherited_owner_heat_cannot_spend_a_full_other_continuation), nor is a short prompt.
+    Base short_doc{.tokens = tokens(600, 700'000)};
+    short_doc.captures = {600};
+    (void)capture(short_doc, 4);
+    Base short_question{.tokens = concat(short_doc.tokens, tokens(50, 750'000))};
+    short_question.captures = {650};
+    require(!capture(short_question, 5), "a 600-token prompt's continuation counted as demand");
+}
+#endif
+
 // A pause snapshot may also use the reserve, so its target (the snapshot's bytes less the free
 // reserve) can exceed the budget when later paused snapshots fill the reserve; releasing them is
 // part of reaching it (#398). Budget 100 full of history, reserve 40 full of one later snapshot.
@@ -3901,6 +3953,9 @@ int main() {
         test_proven_deep_progress_survives_a_shallow_fallback_and_fork();
         test_consuming_rewind_resets_proven_progress_to_the_adopted_prefix();
         test_rewritten_dialogue_outlives_its_abandoned_branch();
+#if defined(NINFER_SM70)
+        test_question_after_an_unkept_document_displaces_stale_one_offs();
+#endif
         test_delayed_older_rewrite_does_not_supersede_a_newer_owner();
         test_failed_demotion_releases_superseded_history_before_the_live_branch();
         test_demotion_quotes_only_placeable_host_bytes();

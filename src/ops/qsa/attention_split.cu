@@ -10,7 +10,10 @@
 // pre-scaled by the value group scales by exact FP16 value codes read with ldmatrix.trans.
 
 #include "core/device.h"
+#include "ops/common/math.cuh"
 #include "ops/common/smem_limit.h"
+#include "ops/common/warp.cuh"
+#include "ops/linear/common/sm70_tensor_core.h"
 #include "ops/qsa/launch.h"
 
 #include "ops/common/memory.cuh"
@@ -653,6 +656,440 @@ __global__ void __launch_bounds__(kD) merge_kernel(const float* __restrict__ par
         __float2bfloat16_rn(sum > 0.0F ? value / sum : 0.0F);
 }
 
+#if defined(NINFER_SM70)
+__device__ __forceinline__ int hmma8_swizzled(int row, int row_bytes, int chunk) {
+    return row * row_bytes + ((chunk ^ (row & 7)) << 4);
+}
+
+__device__ __forceinline__ void hmma8_widen_codes(unsigned codes, unsigned& lo, unsigned& hi) {
+    const unsigned biased = codes ^ 0x80808080U;
+    const unsigned e      = __byte_perm(biased, 0x64646464U, 0x5140U);
+    const unsigned o      = __byte_perm(biased, 0x64646464U, 0x7362U);
+    const __half2 offset  = __float2half2_rn(1152.0F);
+    const __half2 l       = __hsub2(load_vec<__half2>(&e), offset);
+    const __half2 h       = __hsub2(load_vec<__half2>(&o), offset);
+    lo                    = load_vec<unsigned>(&l);
+    hi                    = load_vec<unsigned>(&h);
+}
+
+template <bool BRowMajor>
+__device__ __forceinline__ void hmma8_m8n8k4(float (&d)[8], unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if constexpr (BRowMajor) {
+        asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+                     : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+    } else {
+        asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+                     : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+    }
+#endif
+}
+
+constexpr int kHmma8Rows       = 8;
+constexpr int kHmma8QRowBytes  = 2 * kD;                                    // 512 B
+constexpr int kHmma8Scratch    = (kHmma8Rows * kTile + kHmma8Rows) * 4;     // 544 B
+constexpr int kHmma8StageBytes = kTile * kD + kTile * 8 + kTile * 8;        // 4,352 B (shared K/V + scales)
+constexpr int kHmma8Stats      = 3;                                         // m, l, u per (warp, row)
+
+__host__ __device__ constexpr int hmma8_split_smem_bytes() {
+    constexpr int stages = kWarps * kHmma8StageBytes;                       // 17,408 B
+    constexpr int merge  = (kWarps * kHmma8Rows * kHmma8Stats + 2 * kHmma8Rows * kD) * 4; // 16,768 B
+    return kHmma8QRowBytes * kHmma8Rows + kWarps * kHmma8Scratch + (stages > merge ? stages : merge); // 23,680 B
+}
+
+// Native Volta mma.sync.m8n8k4 split QSA attention for GQA groups <= 8 (Qwen4-35B-A3B 16:2, Qwen4-27B 24:4).
+// All 4 quadpairs stay 100% live (no zero-padded rows 8..15):
+// - QK: quadpair (kh, dh) computes 8 rows x 8 keys over 128 dims (2 groups), combined via 1 shfl_xor(4).
+// - PV: quadpair qp owns scale group g = qp (64 dims -> o[8][8], half the regs, zero spills).
+// - K and V reuse one 4,352 B buffer per warp (23.1 KiB total SMEM -> 3 CTAs/SM at STACK:0); V global loads
+//   are issued before softmax so DRAM latency overlaps exp2_approx and accumulator rescaling.
+// Column-invariant for T = 1..16 (same splits and arithmetic as T = 1).
+template <int kHq, int kHkv>
+__global__ void __launch_bounds__(kThreads, 3)
+    attention_split_hmma8_kernel(const bf16* __restrict__ q, const std::int32_t* __restrict__ positions,
+                                 const std::int32_t* __restrict__ selected,
+                                 const std::int32_t* __restrict__ counts, Planes planes, float scale_log2,
+                                 int tiles_per_split, float* __restrict__ partial, bf16* __restrict__ out) {
+    constexpr int kGroup = kHq / kHkv;
+    static_assert(kGroup * kHkv == kHq && kGroup <= kHmma8Rows, "hmma8 split serves GQA group <= 8");
+    extern __shared__ __align__(16) unsigned char smem[];
+
+    const int split   = static_cast<int>(blockIdx.x);
+    const int kv_head = static_cast<int>(blockIdx.y);
+    const int column  = static_cast<int>(blockIdx.z);
+    const int splits  = static_cast<int>(gridDim.x);
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+
+    const int p          = positions[column];
+    const int n          = (p + 1) / kR;
+    const int count      = counts[column];
+    const int tail_begin = n * kR;
+    const int length     = count * kR + (p + 1 - tail_begin);
+    const int tiles      = (length + kTile - 1) / kTile;
+    const int tile_begin = split * tiles_per_split;
+    const int tile_end   = min(tiles, tile_begin + tiles_per_split);
+    const std::int32_t* ids = selected + static_cast<std::int64_t>(column) * kTop;
+
+    if (splits > 1 && tile_begin >= tiles) {
+        if (tid < kGroup) {
+            const std::int64_t row = (static_cast<std::int64_t>(column) * splits + split) * kHq +
+                                     kv_head * kGroup + tid;
+            const std::int64_t stats_offset = static_cast<std::int64_t>(gridDim.z) * splits * kHq * kD;
+            partial[stats_offset + 2 * row]     = -CUDART_INF_F;
+            partial[stats_offset + 2 * row + 1] = 0.0F;
+        }
+        return;
+    }
+
+    // 1. Load & Hadamard-rotate the kGroup <= 8 query rows into swizzled FP16 SMEM.
+    unsigned char* q_s = smem;
+    {
+        float values[2][8];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = warp + kWarps * i;
+            const bf16* row = q + (static_cast<std::int64_t>(column) * kHq + kv_head * kGroup + min(r, kGroup - 1)) * kD;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { values[i][j] = r < kGroup ? __bfloat162float(row[lane + 32 * j]) : 0.0F; }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = warp + kWarps * i;
+            if (r < kGroup) { normalized_hadamard_d256_inplace(values[i], lane); }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = lane + 32 * j;
+                *reinterpret_cast<__half*>(q_s + hmma8_swizzled(r, kHmma8QRowBytes, d >> 3) + 2 * (d & 7)) =
+                    __float2half_rn(r < kGroup ? values[i][j] : 0.0F);
+            }
+        }
+    }
+    __syncthreads();
+
+    float* sp              = reinterpret_cast<float*>(smem + kHmma8QRowBytes * kHmma8Rows + warp * kHmma8Scratch);
+    float* alpha_s         = sp + kHmma8Rows * kTile;
+    unsigned char* kv_s    = smem + kHmma8QRowBytes * kHmma8Rows + kWarps * kHmma8Scratch + warp * kHmma8StageBytes;
+    __half* ks             = reinterpret_cast<__half*>(kv_s + kTile * kD);
+    __half* vs             = reinterpret_cast<__half*>(kv_s + kTile * kD + kTile * 8);
+
+    const int qp    = (lane >> 2) & 3;
+    const int hi    = (lane >> 4) & 1;
+    const int pos   = (lane & 3) + 4 * hi;
+    const int dh    = qp & 1;
+    const int kh    = qp >> 1;
+    const int row_a = (lane & 1) | (4 * hi);
+    const int col_a = 2 * ((lane >> 1) & 1);
+    const int key_b = kh * 8 + pos;
+
+    float o[8][8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { o[b][e] = 0.0F; }
+    }
+    float m_run = -CUDART_INF_F, l_run = 0.0F;
+    int u_cur = 0;
+
+    for (int tile = tile_begin + warp; tile < tile_end; tile += kWarps) {
+        // Resolve this tile's 16 tokens once in lanes 0..15.
+        int row = 0, live = 0;
+        if (lane < kTile) {
+            const int position = attended_position(ids, count, tail_begin, length, tile * kTile + lane);
+            if (position >= 0) {
+                const int page = paged_kv_physical_page(planes.table, position);
+                row  = (page * kHkv + kv_head) * kPagedKVPageSize + (position & kPagedKVPageMask);
+                live = 1;
+            }
+        }
+        // Issue all 8 K loads + K/V scales together, then store into swizzled SMEM.
+        {
+            uint4 kc[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int chunk = lane + 32 * j;
+                const int tk = chunk >> 4, part = chunk & 15;
+                const int r  = __shfl_sync(kAll, row, tk);
+                const int ok = __shfl_sync(kAll, live, tk);
+                kc[j] = ok ? *reinterpret_cast<const uint4*>(planes.k + static_cast<std::int64_t>(r) * kD + part * 16)
+                           : make_uint4(0, 0, 0, 0);
+            }
+            const int token = lane & 15;
+            const int r     = __shfl_sync(kAll, row, token);
+            const int ok    = __shfl_sync(kAll, live, token);
+            const __half* scales = lane < 16 ? planes.k_scale : planes.v_scale;
+            const uint2 sc = ok ? *reinterpret_cast<const uint2*>(scales + static_cast<std::int64_t>(r) * kGroups)
+                                : make_uint2(0, 0);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int chunk = lane + 32 * j;
+                const int tk = chunk >> 4, part = chunk & 15;
+                *reinterpret_cast<uint4*>(kv_s + hmma8_swizzled(tk, kD, part)) = kc[j];
+            }
+            *reinterpret_cast<uint2*>(lane < 16 ? &ks[token * kGroups] : &vs[token * kGroups]) = sc;
+        }
+        __syncwarp();
+
+        // QK: all 4 quadpairs live — dh splits dims [0..127] vs [128..255], kh splits keys [0..7] vs [8..15].
+        float score[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { score[e] = 0.0F; }
+#pragma unroll
+        for (int gl = 0; gl < 2; ++gl) {
+            const int g = 2 * dh + gl;
+            float acc[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { acc[e] = 0.0F; }
+#pragma unroll
+            for (int c4 = 0; c4 < 4; ++c4) {
+                const int ch   = 4 * g + c4;
+                const uint4 kw = *reinterpret_cast<const uint4*>(kv_s + hmma8_swizzled(key_b, kD, ch));
+                const uint4 q0 = *reinterpret_cast<const uint4*>(q_s + hmma8_swizzled(pos, kHmma8QRowBytes, 2 * ch));
+                const uint4 q1 = *reinterpret_cast<const uint4*>(q_s + hmma8_swizzled(pos, kHmma8QRowBytes, 2 * ch + 1));
+                unsigned lo, hv;
+                hmma8_widen_codes(kw.x, lo, hv);
+                hmma8_m8n8k4<false>(acc, q0.x, q0.y, lo, hv);
+                hmma8_widen_codes(kw.y, lo, hv);
+                hmma8_m8n8k4<false>(acc, q0.z, q0.w, lo, hv);
+                hmma8_widen_codes(kw.z, lo, hv);
+                hmma8_m8n8k4<false>(acc, q1.x, q1.y, lo, hv);
+                hmma8_widen_codes(kw.w, lo, hv);
+                hmma8_m8n8k4<false>(acc, q1.z, q1.w, lo, hv);
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int key = kh * 8 + col_a + (e & 1) + 4 * (e >> 2);
+                score[e]      = __fmaf_rn(__half2float(ks[key * kGroups + g]), acc[e], score[e]);
+            }
+        }
+        // Issue global V loads now so DRAM latency overlaps score reduce, softmax, and O rescaling!
+        uint4 vc[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int chunk = lane + 32 * j;
+            const int tk = chunk >> 4, part = chunk & 15;
+            const int r  = __shfl_sync(kAll, row, tk);
+            const int ok = __shfl_sync(kAll, live, tk);
+            vc[j] = ok ? *reinterpret_cast<const uint4*>(planes.v + static_cast<std::int64_t>(r) * kD + part * 16)
+                       : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { score[e] += __shfl_xor_sync(kAll, score[e], 4); }
+        if (dh == 0) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                sp[(row_a + (e & 2)) * kTile + kh * 8 + col_a + (e & 1) + 4 * (e >> 2)] = score[e];
+            }
+        }
+
+        // Value-scale exponent for PV FP16 probabilities.
+        float own;
+        {
+            const __half2 pair = load_vec<__half2>(&vs[2 * lane]);
+            own                = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+        }
+        const float vmax = warp_max(own, kAll);
+        int u            = u_cur;
+        if (vmax > 0.0F && isfinite(vmax)) {
+            int x = 0;
+            (void)frexpf(vmax, &x);
+            u = 8 - x;
+        }
+        __syncwarp();
+        if (lane < kHmma8Rows) {
+            float* srow = sp + lane * kTile;
+            float bm    = -CUDART_INF_F;
+            float sc[kTile];
+#pragma unroll
+            for (int k = 0; k < kTile; ++k) {
+                sc[k] = tile * kTile + k < length ? srow[k] : -CUDART_INF_F;
+                bm    = fmaxf(bm, sc[k]);
+            }
+            const float nm    = fmaxf(m_run, bm);
+            const float alpha = m_run == -CUDART_INF_F ? 0.0F : exp2_approx((m_run - nm) * scale_log2);
+            const float base  = nm == -CUDART_INF_F ? 0.0F : nm * scale_log2;
+            float bl          = 0.0F;
+#pragma unroll
+            for (int k = 0; k < kTile; ++k) {
+                const float pk = exp2_approx(__fmaf_rn(sc[k], scale_log2, -base));
+                bl += pk;
+                srow[k] = pk;
+            }
+            l_run         = __fmaf_rn(l_run, alpha, bl);
+            m_run         = nm;
+            alpha_s[lane] = alpha * ldexpf(1.0F, u - u_cur);
+        }
+        u_cur = u;
+        __syncwarp();
+
+        // Store V into kv_s (all lanes finished QK before the barrier above).
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int chunk = lane + 32 * j;
+            const int tk = chunk >> 4, part = chunk & 15;
+            *reinterpret_cast<uint4*>(kv_s + hmma8_swizzled(tk, kD, part)) = vc[j];
+        }
+        const float al_a = alpha_s[row_a], al_b = alpha_s[row_a + 2];
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { o[b][e] *= (e & 2) ? al_b : al_a; }
+        }
+        const float up    = ldexpf(1.0F, u);
+        const float* prow = sp + pos * kTile;
+        unsigned a[4][2];
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            float pv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int key = 4 * st + j;
+                pv[j]         = prow[key] * __half2float(vs[key * kGroups + qp]) * up;
+            }
+            a[st][0] = pack_f16x2(pv[0], pv[1]);
+            a[st][1] = pack_f16x2(pv[2], pv[3]);
+        }
+        __syncwarp();
+
+        // PV: quadpair qp owns scale group qp (dims qp*64 .. qp*64+63), 8 blocks of 8 dims.
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int dim0 = qp * 64 + b * 8 + 4 * hi;
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const int key    = 4 * st + (lane & 3);
+                const unsigned w = *reinterpret_cast<const unsigned*>(kv_s + hmma8_swizzled(key, kD, dim0 >> 4) + (dim0 & 15));
+                unsigned lo, hv;
+                hmma8_widen_codes(w, lo, hv);
+                hmma8_m8n8k4<true>(o[b], a[st][0], a[st][1], lo, hv);
+            }
+        }
+        __syncwarp();
+    }
+
+    // Parallel 2-round warp merge in shared memory (fits inside the 17,408 B stage union):
+    // warps 0,1 write rows0/rows1, warps 2,3 add into rows0/rows1, then all 128 threads sum rows0 + rows1.
+    __syncthreads();
+    float* stats = reinterpret_cast<float*>(smem + kHmma8QRowBytes * kHmma8Rows + kWarps * kHmma8Scratch);
+    float* rows0 = stats + kWarps * kHmma8Rows * kHmma8Stats;
+    float* rows1 = rows0 + kHmma8Rows * kD;
+    if (lane < kHmma8Rows) {
+        stats[(warp * kHmma8Rows + lane) * kHmma8Stats]     = m_run;
+        stats[(warp * kHmma8Rows + lane) * kHmma8Stats + 1] = l_run;
+        stats[(warp * kHmma8Rows + lane) * kHmma8Stats + 2] = static_cast<float>(u_cur);
+    }
+    __syncthreads();
+    const auto cta_row_max = [&](int r) {
+        float m = -CUDART_INF_F;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) { m = fmaxf(m, stats[(w * kHmma8Rows + r) * kHmma8Stats]); }
+        return m;
+    };
+    {
+        const float mw_a = stats[(warp * kHmma8Rows + row_a) * kHmma8Stats];
+        const float mw_b = stats[(warp * kHmma8Rows + row_a + 2) * kHmma8Stats];
+        const float down = ldexpf(1.0F, -u_cur);
+        const float f_a  = mw_a == -CUDART_INF_F ? 0.0F : exp2_approx((mw_a - cta_row_max(row_a)) * scale_log2) * down;
+        const float f_b  = mw_b == -CUDART_INF_F ? 0.0F : exp2_approx((mw_b - cta_row_max(row_a + 2)) * scale_log2) * down;
+        if (warp < 2) {
+            float* dst = warp == 0 ? rows0 : rows1;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r   = row_a + (e & 2);
+                    const int d   = qp * 64 + b * 8 + col_a + (e & 1) + 4 * (e >> 2);
+                    const float f = (e & 2) ? f_b : f_a;
+                    dst[r * kD + d] = f * o[b][e];
+                }
+            }
+        }
+        __syncthreads();
+        if (warp >= 2) {
+            float* dst = warp == 2 ? rows0 : rows1;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r   = row_a + (e & 2);
+                    const int d   = qp * 64 + b * 8 + col_a + (e & 1) + 4 * (e >> 2);
+                    const float f = (e & 2) ? f_b : f_a;
+                    dst[r * kD + d] = __fmaf_rn(f, o[b][e], dst[r * kD + d]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (splits == 1) {
+        for (int e = tid; e < kGroup * kD; e += kThreads) {
+            const int r   = e / kD, d = e % kD;
+            const float m = cta_row_max(r);
+            float l       = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                const float mw = stats[(w * kHmma8Rows + r) * kHmma8Stats];
+                if (mw == -CUDART_INF_F) { continue; }
+                l = __fmaf_rn(exp2_approx((mw - m) * scale_log2), stats[(w * kHmma8Rows + r) * kHmma8Stats + 1], l);
+            }
+            const float sum_val = rows0[r * kD + d] + rows1[r * kD + d];
+            const float value   = l > 0.0F ? sum_val / l : 0.0F;
+            out[(static_cast<std::int64_t>(column) * kHq + kv_head * kGroup + r) * kD + d] = __float2bfloat16_rn(value);
+        }
+        return;
+    }
+
+    const std::int64_t rows_base =
+        (static_cast<std::int64_t>(column) * splits + split) * kHq + kv_head * kGroup;
+    for (int e = tid; e < kGroup * kD; e += kThreads) {
+        const int r = e / kD, d = e % kD;
+        partial[(rows_base + r) * kD + d] = rows0[r * kD + d] + rows1[r * kD + d];
+    }
+    if (tid < kGroup) {
+        const float m = cta_row_max(tid);
+        float l       = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            const float mw = stats[(w * kHmma8Rows + tid) * kHmma8Stats];
+            if (mw == -CUDART_INF_F) { continue; }
+            l = __fmaf_rn(exp2_approx((mw - m) * scale_log2), stats[(w * kHmma8Rows + tid) * kHmma8Stats + 1], l);
+        }
+        const std::int64_t stats_offset = static_cast<std::int64_t>(gridDim.z) * splits * kHq * kD;
+        partial[stats_offset + 2 * (rows_base + tid)]     = m == -CUDART_INF_F ? -CUDART_INF_F : m * scale_log2;
+        partial[stats_offset + 2 * (rows_base + tid) + 1] = l;
+    }
+}
+
+template <int kHq, int kHkv>
+void launch_attention_hmma8(const dim3& grid, const bf16* q, const std::int32_t* positions,
+                            const std::int32_t* selected, const std::int32_t* counts,
+                            const Planes& planes, float scale_log2, int tiles_per_split, float* partial,
+                            bf16* out, cudaStream_t stream) {
+    constexpr int kBytes = hmma8_split_smem_bytes();
+    static_assert(kBytes <= kMaxDynamicSharedBytes, "hmma8 split exceeds per-block shared memory");
+    const bool reserved = cuda_device_value_once([] {
+        cudaError_t e = cudaFuncSetAttribute(attention_split_hmma8_kernel<kHq, kHkv>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             kBytes);
+        if (e == cudaSuccess) {
+            // 3 * 23,680 B = 71,040 B > Volta's 48 KiB default carveout: ask for 96 KiB so 3 CTAs/SM activate.
+            e = cudaFuncSetAttribute(attention_split_hmma8_kernel<kHq, kHkv>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+        }
+        return e == cudaSuccess;
+    });
+    if (!reserved) { throw std::runtime_error("qsa attention hmma8: cannot reserve shared memory"); }
+    attention_split_hmma8_kernel<kHq, kHkv><<<grid, kThreads, kBytes, stream>>>(
+        q, positions, selected, counts, planes, scale_log2, tiles_per_split, partial, out);
+}
+#endif
+
 template <int Stages, int kHq, int kHkv>
 void launch_attention(const dim3& grid, const bf16* q, const std::int32_t* positions,
                       const std::int32_t* selected, const std::int32_t* counts,
@@ -678,6 +1115,25 @@ void launch_split(const Tensor& q, const Tensor& positions, const Tensor& select
                   cudaStream_t stream) {
     const int tokens = q.ne[2];
     const dim3 grid(static_cast<unsigned>(plan.splits), kHkv, static_cast<unsigned>(tokens));
+#if defined(NINFER_SM70)
+    if constexpr (kHq / kHkv <= kHmma8Rows) {
+        if (sm70_tensor_cores_enabled()) {
+            launch_attention_hmma8<kHq, kHkv>(grid, static_cast<const bf16*>(q.data),
+                                              static_cast<const std::int32_t*>(positions.data),
+                                              static_cast<const std::int32_t*>(selected.data),
+                                              static_cast<const std::int32_t*>(counts.data), planes,
+                                              scale * kLog2e, plan.tiles_per_split, partial,
+                                              static_cast<bf16*>(out.data), stream);
+            check_launch("attention hmma8");
+            if (plan.splits > 1) {
+                merge_kernel<kHq><<<dim3(kHq, tokens), kD, 0, stream>>>(partial, plan.splits, tokens,
+                                                                       static_cast<bf16*>(out.data));
+                check_launch("attention merge");
+            }
+            return;
+        }
+    }
+#endif
     launch_attention<kStages, kHq, kHkv>(grid, static_cast<const bf16*>(q.data),
                                          static_cast<const std::int32_t*>(positions.data),
                                          static_cast<const std::int32_t*>(selected.data),
@@ -702,7 +1158,15 @@ QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t kv_heads, 
     // columns reproduces plain decode exactly).
     QsaAttentionPlan plan;
     const std::int32_t ctas = (tokens <= kQsaColumnInvariantTokens ? 1 : tokens) * kv_heads;
+#if defined(NINFER_SM70)
+    // On Volta HMMA split (3 CTAs/SM), capping column-invariant splits at 16 (15 splits @ 9 tiles/split)
+    // aligns T=8 (240 CTAs = 1 wave) and T=16 (480 CTAs = 2 waves), halving partial HBM2 & merge work
+    // while keeping T=1..16 100% column-invariant.
+    const std::int32_t max_splits =
+        (tokens <= kQsaColumnInvariantTokens && sm70_tensor_cores_enabled()) ? 16 : (kMaxTiles + kWarps - 1) / kWarps;
+#else
     const std::int32_t max_splits = (kMaxTiles + kWarps - 1) / kWarps;
+#endif
     if (ctas >= multiprocessor_count) {
         plan.splits = 1;
     } else {

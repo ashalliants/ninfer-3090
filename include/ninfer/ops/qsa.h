@@ -168,11 +168,17 @@ void qsa_commit_tails(const Tensor& raw_keys, const Tensor& positions, const Ten
  * Effects: inputs unchanged; outputs and workspace are pairwise non-overlapping with the inputs.
  * Workspace: qsa_select_blocks_workspace_capacity_bytes for (envelope, T). Execution: the envelope
  * bounds every positions[t] + 1; stream-ordered and graph-capturable with new positions.
+ *
+ * positions_end, when not 0, is the caller's own tighter bound for this call: every positions[t] is
+ * below it. The scores of a wide call are computed a group of columns at a time into the scratch,
+ * one row of the bound's blocks a column, so a call far below the envelope (a 30K prompt in a 512K
+ * context) takes groups many times wider in the same scratch. The selection is the same either way.
+ * A bound that some position reaches is a caller error (rows would overlap).
  */
 void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Tensor& block_table,
                        const Tensor& pooled_pages, const QsaIndexerGeometry& geometry,
                        QsaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& selected,
-                       Tensor& counts, DeviceExecutionView execution);
+                       Tensor& counts, DeviceExecutionView execution, std::uint32_t positions_end = 0);
 
 /**
  * Minimum caller-owned scratch for every T in [min_tokens, max_tokens] at the envelope. Invalid

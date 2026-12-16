@@ -17,6 +17,7 @@
 // weights straight into mma.m8n8k4 fragments with no block barrier per K step (Marlin's approach, for sm_70's HMMA):
 // at a 340-token prefill a layer's experts took 2.1 ms on the WMMA block kernels and 1.5 ms on these.
 // NINFER_SM70_MOE_EXPERT_MARLIN=<columns> limits them to jobs of at most that many columns (0: off).
+// NINFER_SM70_MOE_EXPERT_Q8_WARP=1 enables the same warp schedule for Q8_0 blocks.
 //
 // On by default in sm_70 builds for calls of at least kMinColumns columns; NINFER_SM70_MOE_EXPERT_HMMA=0 keeps the
 // narrow kernels. Other architectures do not compile them.
@@ -35,9 +36,10 @@ namespace ninfer::ops::offloaded_moe::hmma {
 inline constexpr std::int32_t kMinColumns = 64;
 
 // Whether the kernels are built and enabled (false outside sm_70 builds, or with NINFER_SM70_MOE_EXPERT_HMMA=0).
-bool enabled();
-// Whether they serve a record of these gate/up and down formats: Q8_0, Q4_K or Q5_K gate/up with a Q8_0, Q5_K or
-// Q6_K down.
+// CPU-assisted prefill calls take them too unless NINFER_SM70_MOE_EXPERT_HMMA_CPU_PREFILL=0.
+bool enabled(bool cpu_assisted = false);
+// Whether they serve a record of these gate/up and down formats: Q8_0, Q4_K, Q5_K or Q6_K gate/up with a Q8_0, Q5_K
+// or Q6_K down. Q6_K gate/up always takes the warp kernels.
 bool serves(QType gate_up, QType down) noexcept;
 
 // Byte offsets and row sizes of a record (moe::RecordGeometry).
@@ -51,6 +53,7 @@ struct RecordLayout {
 void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const MoeDispatch& dispatch,
                        const MoeExpertSource& source, const RecordLayout& record, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
-                       int columns, float* h_rows, __nv_bfloat16* outputs, cudaStream_t stream);
+                       int columns, float* h_rows, __nv_bfloat16* outputs, cudaStream_t stream,
+                       bool single_pass = false);
 
 } // namespace ninfer::ops::offloaded_moe::hmma

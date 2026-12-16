@@ -37,7 +37,7 @@ inline constexpr long long kSm70TensorCoreMaxWeight = 33LL << 20;
 // sm70_staging widens it, up to kSm70TensorCoreMaxSliceTokens, into whatever more room the arena has (fewer, wider
 // GEMMs and conversions: a 9.1K-token Qwen4-35B-A3B prefill in 3.07 s instead of 3.37 at 4,096-token calls).
 inline constexpr int kSm70TensorCoreSliceTokens    = 512;
-inline constexpr int kSm70TensorCoreMaxSliceTokens = 4096;
+inline constexpr int kSm70TensorCoreMaxSliceTokens = 8192;
 // cuBLAS's workspace for one GEMM (set per call from the arena; its default pool is per handle,
 // which two streams would share).
 inline constexpr std::size_t kSm70CublasWorkspaceBytes = std::size_t{4} << 20;
@@ -55,10 +55,11 @@ inline bool sm70_tensor_core_admits(int rows, int k, int tokens) noexcept {
 // The arena bytes one call takes (0 when the route does not admit it); allocation padding included.
 inline std::size_t sm70_tensor_core_workspace_bytes(int rows, int k, int tokens) noexcept {
     if (!sm70_tensor_core_admits(rows, k, tokens)) { return 0; }
-    const auto aligned       = [](std::size_t n) { return (n + 255) / 256 * 256; };
-    const std::size_t r      = static_cast<std::size_t>(rows), kk = static_cast<std::size_t>(k);
-    const std::size_t slice  = static_cast<std::size_t>(std::min(tokens, kSm70TensorCoreSliceTokens));
-    return aligned(r * kk * 2) + aligned(r * 4) + aligned(slice * kk * 2) + aligned(slice * r * 4) +
+    const auto aligned          = [](std::size_t n) { return (n + 255) / 256 * 256; };
+    const std::size_t r         = static_cast<std::size_t>(rows), kk = static_cast<std::size_t>(k);
+    const std::size_t slice     = static_cast<std::size_t>(std::min(tokens, kSm70TensorCoreSliceTokens));
+    const std::size_t accum_b   = (rows % 8 == 0 && tokens >= 512) ? 2 : 4;
+    return aligned(r * kk * 2) + aligned(r * 4) + aligned(slice * kk * 2) + aligned(slice * r * accum_b) +
            aligned(slice * 4) + kSm70CublasWorkspaceBytes + 6 * 256;
 }
 
@@ -76,11 +77,12 @@ inline std::size_t sm70_tensor_core_workspace_bound(int max_dim, int tokens) noe
 struct Sm70Staging {
     __half* weight;         // rows x k
     float* weight_inverse;  // rows
-    __half* acts;           // slice x k
-    float* accum;           // slice x rows
-    float* token_inverse;   // slice
+    __half* acts;           // slice x k (may be null when precast acts are passed)
+    void* accum;            // slice x rows (__half when accum_f16, else float)
+    float* token_inverse;   // slice (may be null when precast acts are passed)
     void* cublas_workspace; // kSm70CublasWorkspaceBytes
     int slice;              // tokens per GEMM (at least min(tokens, kSm70TensorCoreSliceTokens))
+    bool accum_f16;         // true when accum holds FP16 scaled by 2^-p (rows % 8 == 0)
 };
 
 // Whether the route can launch on `stream` now: false only while the stream is capturing a graph
@@ -93,9 +95,33 @@ bool sm70_tensor_core_can_launch(cudaStream_t stream);
 // `arena` may be null (false).
 bool sm70_staging(WorkspaceArena* arena, int rows, int k, int tokens, Sm70Staging& out);
 
+// Staging for a call whose activations are already cast into external (acts, token_inverse) for all `tokens`.
+bool sm70_staging_precast(WorkspaceArena* arena, int rows, int k, int tokens, Sm70Staging& out);
+
+// Casts BF16 x[tokens][k] into FP16 acts[tokens][k] and per-token inverse scales[tokens].
+void sm70_tensor_core_cast_x(const void* x, int k, int tokens, __half* acts, float* token_inverse,
+                             cudaStream_t stream);
+
 // The GEMM and epilogue above, given the staged weight; x is BF16 [tokens][k], out BF16
 // [tokens][rows] (accumulated into when `residual`).
 void sm70_tensor_core_gemm(const Sm70Staging& s, int rows, int k, const void* x, int tokens, void* out,
                            bool residual, cudaStream_t stream);
+
+// Same GEMM and epilogue using pre-cast FP16 activations and per-token inverse scales.
+void sm70_tensor_core_gemm_precast(const Sm70Staging& s, int rows, int k, const __half* acts,
+                                   const float* token_inverse, int tokens, void* out, bool residual,
+                                   cudaStream_t stream);
+
+// Fused pair GEMM and split epilogue: staged weight has rows_a + rows_b rows; writes rows [0..rows_a) to out_a
+// and [rows_a..rows_a+rows_b) to out_b.
+void sm70_tensor_core_gemm_split(const Sm70Staging& s, int rows_a, int rows_b, int k, const void* x, int tokens,
+                                 void* out_a, void* out_b, cudaStream_t stream);
+
+// Raw FP16xFP16 -> FP32 cuBLAS tensor-op GEMM: C[n, m] (row-major, i.e. [m, n] col-major) = A[m, k] * B[n, k]^T.
+void sm70_gemm_f16_f32_tn(const __half* a, const __half* b, float* c, int m, int n, int k, cudaStream_t stream);
+
+// Raw FP16xFP16 -> FP16 cuBLAS tensor-op GEMM (FP32 accumulation) with scalar alpha: C = alpha * A * B^T.
+void sm70_gemm_f16_f16_tn(const __half* a, const __half* b, __half* c, int m, int n, int k, float alpha,
+                          cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

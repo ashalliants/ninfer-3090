@@ -44,6 +44,13 @@ struct CpuExpertTeam::Impl {
     std::vector<std::int8_t> hq; // [job][col][intermediate]
     std::vector<float> hd;       // [job][col][h_groups]
     std::vector<RecordGeometry> geometry; // [job]
+    struct JobGroup {
+        int first_job  = 0;
+        int count      = 0;
+        int total_cols = 0;
+        bool q8_many   = false;
+    };
+    std::vector<JobGroup> groups;
     std::span<const CpuExpertJob> jobs;
 
     alignas(64) std::atomic<std::uint64_t> epoch{0};
@@ -99,42 +106,82 @@ struct CpuExpertTeam::Impl {
         }
         barrier();
         // Phase A: gate/up units of 32 intermediates with SwiGLU and the A8 cast of their h group.
-        // Items run over the largest shape's units; a smaller job skips the ones it does not have.
+        // Consecutive jobs of the same Q8_0 expert are grouped so each weight row is read and
+        // decoded once across all columns instead of once per 8-column slice.
+        const int n_groups   = static_cast<int>(groups.size());
         const int max_units  = intermediate / detail::kUnitRows;
-        const int unit_items = n_jobs * max_units;
+        const int unit_items = n_groups * max_units;
         for (int i = next_unit.fetch_add(1, std::memory_order_relaxed); i < unit_items;
              i = next_unit.fetch_add(1, std::memory_order_relaxed)) {
             tick();
-            const int j = i / max_units, u = i % max_units;
-            const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
-            if (u >= geometry[static_cast<std::size_t>(j)].intermediate / detail::kUnitRows) { continue; }
-            detail::A8Act xa[kMaxColumns];
-            std::int8_t* hq_ptr[kMaxColumns];
-            float* hd_ptr[kMaxColumns];
-            for (int c = 0; c < job.ncols; ++c) {
-                xa[c]     = x_act(j, c);
-                hq_ptr[c] = hq.data() + column(j, c) * intermediate;
-                hd_ptr[c] = hd.data() + column(j, c) * h_groups;
+            const int g = i / max_units, u = i % max_units;
+            const JobGroup& group   = groups[static_cast<std::size_t>(g)];
+            const int j0            = group.first_job;
+            const auto& geom        = geometry[static_cast<std::size_t>(j0)];
+            if (u >= geom.intermediate / detail::kUnitRows) { continue; }
+            if (group.q8_many) {
+                detail::A8Act xa[kMaxCpuSplitColumns];
+                std::int8_t* hq_ptr[kMaxCpuSplitColumns];
+                float* hd_ptr[kMaxCpuSplitColumns];
+                int col = 0;
+                for (int k = 0; k < group.count; ++k) {
+                    const int j = j0 + k;
+                    const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
+                    for (int c = 0; c < job.ncols; ++c, ++col) {
+                        xa[col]     = x_act(j, c);
+                        hq_ptr[col] = hq.data() + column(j, c) * intermediate;
+                        hd_ptr[col] = hd.data() + column(j, c) * h_groups;
+                    }
+                }
+                detail::gate_up_unit_q8_many(geom, jobs[static_cast<std::size_t>(j0)].record, xa, col, u, hq_ptr,
+                                             hd_ptr);
+            } else {
+                const CpuExpertJob& job = jobs[static_cast<std::size_t>(j0)];
+                detail::A8Act xa[kMaxColumns];
+                std::int8_t* hq_ptr[kMaxColumns];
+                float* hd_ptr[kMaxColumns];
+                for (int c = 0; c < job.ncols; ++c) {
+                    xa[c]     = x_act(j0, c);
+                    hq_ptr[c] = hq.data() + column(j0, c) * intermediate;
+                    hd_ptr[c] = hd.data() + column(j0, c) * h_groups;
+                }
+                detail::gate_up_unit(isa, geom, job.record, xa, job.ncols, u, hq_ptr, hd_ptr);
             }
-            detail::gate_up_unit(isa, geometry[static_cast<std::size_t>(j)], job.record, xa, job.ncols, u, hq_ptr,
-                                 hd_ptr);
         }
         barrier();
         // Phase B: down items of 64 rows, reading all of A8(h).
         const int max_items = hidden / detail::kDownRowsPerItem;
-        const int row_items = n_jobs * max_items;
+        const int row_items = n_groups * max_items;
         for (int i = next_rows.fetch_add(1, std::memory_order_relaxed); i < row_items;
              i = next_rows.fetch_add(1, std::memory_order_relaxed)) {
             tick();
-            const int j = i / max_items, r0 = (i % max_items) * detail::kDownRowsPerItem;
-            const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
-            if (r0 >= geometry[static_cast<std::size_t>(j)].hidden) { continue; }
-            detail::A8Act ha[kMaxColumns];
-            for (int c = 0; c < job.ncols; ++c) {
-                ha[c] = {hq.data() + column(j, c) * intermediate, hd.data() + column(j, c) * h_groups};
+            const int g = i / max_items, r0 = (i % max_items) * detail::kDownRowsPerItem;
+            const JobGroup& group = groups[static_cast<std::size_t>(g)];
+            const int j0          = group.first_job;
+            const auto& geom      = geometry[static_cast<std::size_t>(j0)];
+            if (r0 >= geom.hidden) { continue; }
+            if (group.q8_many) {
+                detail::A8Act ha[kMaxCpuSplitColumns];
+                std::uint16_t* y_ptr[kMaxCpuSplitColumns];
+                int col = 0;
+                for (int k = 0; k < group.count; ++k) {
+                    const int j = j0 + k;
+                    const CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
+                    for (int c = 0; c < job.ncols; ++c, ++col) {
+                        ha[col]    = {hq.data() + column(j, c) * intermediate, hd.data() + column(j, c) * h_groups};
+                        y_ptr[col] = job.y[c];
+                    }
+                }
+                detail::down_rows_q8_many(geom, jobs[static_cast<std::size_t>(j0)].record, ha, col, r0,
+                                          r0 + detail::kDownRowsPerItem, y_ptr);
+            } else {
+                const CpuExpertJob& job = jobs[static_cast<std::size_t>(j0)];
+                detail::A8Act ha[kMaxColumns];
+                for (int c = 0; c < job.ncols; ++c) {
+                    ha[c] = {hq.data() + column(j0, c) * intermediate, hd.data() + column(j0, c) * h_groups};
+                }
+                detail::down_rows(isa, geom, job.record, ha, job.ncols, r0, r0 + detail::kDownRowsPerItem, job.y);
             }
-            detail::down_rows(isa, geometry[static_cast<std::size_t>(j)], job.record, ha, job.ncols, r0,
-                              r0 + detail::kDownRowsPerItem, job.y);
         }
     }
 
@@ -213,6 +260,29 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs) {
             throw std::invalid_argument("CpuExpertTeam: a job's shape exceeds the team's");
         }
         detail::require_cpu_shape(t.geometry[j]);
+    }
+    t.groups.clear();
+    t.groups.reserve(jobs.size());
+    for (int j = 0; j < static_cast<int>(jobs.size());) {
+        const auto& first  = jobs[static_cast<std::size_t>(j)];
+        const auto& geom   = t.geometry[static_cast<std::size_t>(j)];
+        const bool is_q8   = t.isa == CpuIsa::kAvx2 && geom.gate_up == QType::GGML_Q8_0 && geom.down == QType::GGML_Q8_0;
+        int count          = 1;
+        int total_cols     = first.ncols;
+        if (is_q8) {
+            while (j + count < static_cast<int>(jobs.size())) {
+                const auto& next = jobs[static_cast<std::size_t>(j + count)];
+                if (next.record != first.record || next.format != first.format ||
+                    next.shape.hidden != first.shape.hidden || next.shape.intermediate != first.shape.intermediate ||
+                    total_cols + next.ncols > kMaxCpuSplitColumns) {
+                    break;
+                }
+                total_cols += next.ncols;
+                ++count;
+            }
+        }
+        t.groups.push_back({j, count, total_cols, is_q8 && count > 1});
+        j += count;
     }
     t.jobs = jobs;
     t.finished.store(0, std::memory_order_relaxed);

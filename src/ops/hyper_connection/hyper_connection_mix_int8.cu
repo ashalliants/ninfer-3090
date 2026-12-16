@@ -346,6 +346,16 @@ void hc_mix_int8_fused(const Tensor& residual, const Tensor& norm_weight, const 
         throw std::invalid_argument(
             "hyper_connection_mix: injects need the down projection's injection rows");
     }
+#if defined(NINFER_SM70)
+    // Volta (volta-revival port): Qwen4's mixers take the 16-byte-chunk K1a and coalesced K1b of
+    // hyper_connection_mix_fused.cu; the fused read's routing kernel then casts x to A8. Other
+    // cards keep the int8 kernels below, whose K1b writes the cast.
+    if (x.ne[0] == kHiddenQwen4) {
+        hc_mix_int8_qwen4_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject,
+                                partials, stream, read);
+        return;
+    }
+#endif
     hc_mix_down_partials_int8(residual, norm_weight, down, streams, eps, partials, stream,
                               read != nullptr ? read->y : nullptr,
                               read != nullptr ? read->inject : nullptr);

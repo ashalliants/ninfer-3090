@@ -88,6 +88,19 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
             ggml_q8_hmma_launch(codes, xb, ob, w.n, w.k, t, residual, stream)) {
             return;
         }
+#if defined(NINFER_SM70)
+        // Column-exact fallback for Q8_0 shapes outside ggml_q8_hmma (e.g. K = 512 shared_down) at
+        // verify widths 9..16: chunk into slices of kGgmlDecodeMaxTokens using ggml_mmvq so every
+        // column matches T = 1 bit-for-bit without needing Q8_1 workspace.
+        if (!decode_mma && t > kGgmlDecodeMaxTokens && t <= kGgmlQ8HmmaMaxTokens) {
+            for (std::int32_t first = 0; first < t; first += kGgmlDecodeMaxTokens) {
+                const std::int32_t width = std::min(kGgmlDecodeMaxTokens, t - first);
+                ggml_mmvq_launch<F>(codes, xb + static_cast<std::size_t>(first) * w.k,
+                                    ob + static_cast<std::size_t>(first) * w.n, w.n, w.k, width, residual, stream);
+            }
+            return;
+        }
+#endif
     }
     if (t <= kGgmlDecodeMaxTokens) {
         if (decode_mma) {
@@ -190,10 +203,9 @@ void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool re
 }
 
 std::int32_t ggml_pair_max_tokens(const Weight& first, const Weight& second) noexcept {
-    const auto aligned = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; };
     if (first.qtype == QType::GGML_Q8_0 && second.qtype == QType::GGML_Q8_0 && first.k == second.k &&
-        ggml_q8_hmma_covers(first.k) && first.n % 16 == 0 && second.n % 16 == 0 && aligned(first.qdata) &&
-        aligned(second.qdata)) {
+        ggml_q8_hmma_covers(first.k) && first.n % 16 == 0 && second.n % 16 == 0 && aligned(first.qdata, 16) &&
+        aligned(second.qdata, 16)) {
         return kGgmlQ8HmmaMaxTokens;
     }
     return kGgmlDecodeMaxTokens;
@@ -215,7 +227,6 @@ void ggml_pair_dispatch(const Tensor& x, const Weight& first, const Weight& seco
         return; // sm_70's tensor-core route (ggml_q8_hmma.cuh), the decode GEMV's bits
     }
     if (t < 1 || t > kGgmlDecodeMaxTokens) {
-        // Above 8 only the tensor-core route serves a pair (ggml_pair_max_tokens), and it declined.
         throw std::invalid_argument(t > kGgmlDecodeMaxTokens && t <= ggml_pair_max_tokens(first, second)
                                         ? "linear_pair: 9 to 16 GGML columns need a 16-byte-aligned input"
                                         : "linear_pair: GGML weights take 1 to 8 columns (16 for Q8_0 on sm_70)");

@@ -385,12 +385,18 @@ namespace {
 // Q8_0: {fp16 d; int8 qs[32]} per 32 values. One thread per output value: d * q in FP32 (exact: an
 // 11-bit significand times a 7-bit integer), then one rounding to BF16 (ggml's dequantize_row_q8_0).
 constexpr int kQ80BlockBytes = 34;
+template <bool Split>
 __global__ void embed_gather_q8_0_kernel(const std::int32_t* __restrict__ ids, const std::uint8_t* __restrict__ table,
+                                         const std::uint8_t* __restrict__ hot, int hot_rows,
                                          std::int64_t row_bytes, int d, __nv_bfloat16* __restrict__ out) {
     const int v = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (v >= d) { return; }
-    const std::uint8_t* block = table + static_cast<std::int64_t>(ids[t]) * row_bytes +
+    const std::int32_t row = ids[t];
+    if constexpr (Split) {
+        if (row < hot_rows) { table = hot; }
+    }
+    const std::uint8_t* block = table + static_cast<std::int64_t>(row) * row_bytes +
                                 static_cast<std::int64_t>(v / 32) * kQ80BlockBytes;
     const auto d_bits = static_cast<unsigned short>(block[0] | (static_cast<unsigned>(block[1]) << 8));
     const int q       = static_cast<std::int8_t>(block[2 + v % 32]);
@@ -403,8 +409,19 @@ __global__ void embed_gather_q8_0_kernel(const std::int32_t* __restrict__ ids, c
 void embed_gather_ggml_q8_0_launch(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     const int d = out.ne[0];
     const std::int64_t row_bytes = static_cast<std::int64_t>(d / 32) * kQ80BlockBytes;
-    embed_gather_q8_0_kernel<<<dim3((d + 255) / 256, ids.ne[0]), 256, 0, stream>>>(
-        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata), row_bytes, d,
+    embed_gather_q8_0_kernel<false><<<dim3((d + 255) / 256, ids.ne[0]), 256, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata), nullptr, 0,
+        row_bytes, d, static_cast<__nv_bfloat16*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void embed_gather_ggml_q8_0_split_launch(const Tensor& ids, const Weight& hot, const Weight& cold,
+                                         std::int32_t hot_rows, Tensor& out, cudaStream_t stream) {
+    const int d = out.ne[0];
+    const std::int64_t row_bytes = static_cast<std::int64_t>(d / 32) * kQ80BlockBytes;
+    embed_gather_q8_0_kernel<true><<<dim3((d + 255) / 256, ids.ne[0]), 256, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(cold.qdata),
+        static_cast<const std::uint8_t*>(hot.qdata), hot_rows, row_bytes, d,
         static_cast<__nv_bfloat16*>(out.data));
     CUDA_CHECK(cudaGetLastError());
 }

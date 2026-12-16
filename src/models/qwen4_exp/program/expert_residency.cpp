@@ -35,6 +35,12 @@ constexpr std::uint32_t kSlackFrames = 0;
 // A chunk the driver placed in system memory is given back and retried this many times, the n-th
 // after n times this wait, before the pool stops growing.
 constexpr int kSpillRetries = 3;
+
+// Partial RAM residency: write-back slots a frame lend leaves unclaimed in every layer, and the slots
+// an Elastic KV demotion first tries to leave free in every layer so later lends are not capped by one
+// drained layer.
+constexpr std::int64_t kLendSlotMargin    = 2;
+constexpr std::int64_t kDemoteSlotReserve = 24;
 constexpr std::chrono::milliseconds kSpillRetryWait{100};
 
 // Partial RAM residency: records read from the artifact per batch while place_partial fills the
@@ -109,6 +115,8 @@ ExpertResidency::ExpertResidency(const TextConfig& config, std::vector<const std
         }
         homes_ = std::make_unique<partial::Residency>(experts_, partial->slots, strides_);
         read_  = std::move(partial->read);
+        requested_ring_frames_ = partial->stream_ring_frames & ~1U;
+        partial_lend_          = partial->allow_lend;
         try {
             ram_pool_.emplace(std::max<std::size_t>(1, homes_->pool_bytes()));
         } catch (const std::exception& error) {
@@ -159,12 +167,16 @@ std::uint64_t ExpertResidency::pool_bytes() const noexcept {
 ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram) {
     Resize out;
     frames = std::min(frames, limit_);
-    if (homes_ && frames < frames_) {
-        // A shrink evicts without a round to write VRAM-only experts back in.
+    if (homes_ && frames < frames_ && !arena_) {
+        // Without VMM the partial pool is one fixed allocation and cannot shrink.
         throw std::logic_error("expert residency: the partial RAM residency's frame pool does not shrink");
     }
-    CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
-    publish_landed();
+    if (homes_) {
+        drain(compute);
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+        publish_landed();
+    }
     commands_.clear();
     SpillGuard guard(vram);
     if (!arena_) {
@@ -184,6 +196,10 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
                 frames = attempt == 0 && frames > drop ? frames - static_cast<std::uint32_t>(drop) : 0U;
                 if (frames == 0) { break; }
             }
+            if (homes_ && requested_ring_frames_ >= 2 && frames > requested_ring_frames_ + 64) {
+                ring_frames_ = requested_ring_frames_;
+                frames -= ring_frames_;
+            }
             controller_->resize(frames, commands_);
             frames_ = frames;
         }
@@ -194,15 +210,137 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     auto* base  = static_cast<std::uint8_t*>(arena_->base());
     auto* table = static_cast<std::int32_t*>(table_host_.data());
     if (frames < frames_) {
-        controller_->resize(frames, commands_);
+        if (homes_) {
+            // Demote cold VRAM-only experts into free per-layer RAM slots before the controller
+            // picks shrink victims. Full startup VRAM (short-decode hit rate) otherwise over-subscribes
+            // a few layers' write-back slots when Elastic KV unmaps thousands of frames at once.
+            const std::uint32_t need_free = frames_ - frames;
+            const std::uint32_t have_free = controller_->free_frames();
+            if (need_free > have_free) {
+                const partial::Residency::Score score = [this](std::uint32_t key) {
+                    return controller_->policy().score(key);
+                };
+                std::vector<std::pair<double, std::uint32_t>> cands;
+                cands.reserve(controller_->policy().resident_count());
+                for (const std::uint32_t key : controller_->policy().residents()) {
+                    if (homes_->frame(key) >= 0 && !homes_->in_ram(key) && !homes_->writing_back(key)) {
+                        cands.emplace_back(controller_->policy().score(key), key);
+                    }
+                }
+                std::sort(cands.begin(), cands.end());
+                std::vector<std::uint32_t> written;
+                std::uint32_t demoted = 0;
+                const std::uint32_t want = need_free - have_free;
+                commands_.clear();
+                // Taking the globally coldest experts can drain every spare slot of a few layers, and a
+                // later frame lend is then capped by those layers. First pass keeps kDemoteSlotReserve
+                // slots free in each layer; the second pass takes what is still missing from anywhere.
+                std::vector<std::int64_t> spare(layers_);
+                for (std::uint32_t l = 0; l < layers_; ++l) {
+                    spare[l] = static_cast<std::int64_t>(homes_->slots(l).free_slots()) - kDemoteSlotReserve;
+                }
+                std::vector<std::uint8_t> taken(cands.size(), 0);
+                for (int pass = 0; pass < 2 && demoted < want; ++pass) {
+                    for (std::size_t i = 0; i < cands.size() && demoted < want; ++i) {
+                        const std::uint32_t key = cands[i].second;
+                        if (taken[i]) { continue; }
+                        if (pass == 0 && spare[key / experts_] <= 0) { continue; }
+                        if (!homes_->reserve_eviction(key, &score)) { continue; }
+                        taken[i] = 1;
+                        --spare[key / experts_];
+                        const std::int32_t old_frame = homes_->frame(key);
+                        const auto offset = homes_->evict(key);
+                        if (!offset) {
+                            throw std::logic_error("expert residency: demote found no write-back slot after reserve");
+                        }
+                        const std::uint32_t layer = key / experts_;
+                        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(ram_pool_->data()) + *offset,
+                                                   base + static_cast<std::size_t>(old_frame) * stride_, strides_[layer],
+                                                   cudaMemcpyDeviceToHost, copy_stream_));
+                        written.push_back(key);
+                        controller_->release_resident(key, commands_);
+                        if (table[key] >= 0) {
+                            table[key]   = -1;
+                            table_dirty_ = true;
+                        }
+                        ++demoted;
+                    }
+                }
+                homes_->clear_reservations();
+                if (!written.empty()) {
+                    CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+                    for (const std::uint32_t key : written) {
+                        homes_->complete_writeback(key);
+                        written_back_[key] = 1;
+                        ++stats_.write_backs;
+                        g_process_write_backs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    refresh_slot_tables();
+                    if (slots_dirty_) { upload_slot_table(compute); }
+                }
+                if (table_dirty_) { upload_table(compute); }
+                commands_.clear();
+            }
+        }
+        controller_->resize(frames, commands_, /*allow_writeback_evict=*/homes_ != nullptr);
+        if (homes_) {
+            // Write back any remaining evicted VRAM-only experts before relocating survivors.
+            std::vector<std::uint32_t> written;
+            const partial::Residency::Score score = [this](std::uint32_t key) {
+                return controller_->policy().score(key);
+            };
+            for (const auto& command : commands_) {
+                if (command.kind != CacheController::Command::Kind::kWriteEntry ||
+                    ResidencyEntry::decode(command.word).state == ResidencyState::kReady) {
+                    continue;
+                }
+                const std::uint32_t key = command.key;
+                if (homes_->frame(key) >= 0) {
+                    const std::int32_t old_frame = homes_->frame(key);
+                    if (!homes_->in_ram(key)) {
+                        if (!homes_->reserve_eviction(key, &score)) {
+                            throw std::runtime_error("expert residency: no RAM slot available for elastic KV write-back");
+                        }
+                        const auto offset = homes_->evict(key);
+                        if (!offset) {
+                            throw std::logic_error("expert residency: VRAM-only shrink victim produced no write-back slot");
+                        }
+                        const std::uint32_t layer = key / experts_;
+                        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(ram_pool_->data()) + *offset,
+                                                   base + static_cast<std::size_t>(old_frame) * stride_, strides_[layer],
+                                                   cudaMemcpyDeviceToHost, copy_stream_));
+                        written.push_back(key);
+                    } else {
+                        (void)homes_->evict(key);
+                    }
+                }
+                if (table[key] >= 0) {
+                    table[key]   = -1;
+                    table_dirty_ = true;
+                }
+            }
+            if (!written.empty()) {
+                CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+                for (const std::uint32_t key : written) {
+                    homes_->complete_writeback(key);
+                    written_back_[key] = 1;
+                    ++stats_.write_backs;
+                    g_process_write_backs.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            homes_->clear_reservations();
+            refresh_slot_tables();
+            if (slots_dirty_) { upload_slot_table(compute); }
+        }
         for (const auto& command : commands_) {
             if (command.kind == CacheController::Command::Kind::kRelocate) {
                 CUDA_CHECK(cudaMemcpyAsync(base + static_cast<std::size_t>(command.frame) * stride_,
                                            base + static_cast<std::size_t>(command.source) * stride_, stride_,
                                            cudaMemcpyDeviceToDevice, compute));
+                if (homes_) { homes_->relocate(command.key, command.frame); }
                 table[command.key] = static_cast<std::int32_t>(command.frame);
                 table_dirty_       = true;
-            } else if (command.kind == CacheController::Command::Kind::kWriteEntry &&
+            } else if (!homes_ && command.kind == CacheController::Command::Kind::kWriteEntry &&
                        ResidencyEntry::decode(command.word).state != ResidencyState::kReady && table[command.key] >= 0) {
                 table[command.key] = -1;
                 table_dirty_       = true;
@@ -211,11 +349,12 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
         if (table_dirty_) { upload_table(compute); }
         // The moves and the table must be complete before the top chunks lose their memory.
         CUDA_CHECK(cudaStreamSynchronize(compute));
-        const std::size_t keep = static_cast<std::size_t>(frames) * stride_;
+        const std::size_t keep = static_cast<std::size_t>(frames + ring_frames_) * stride_;
         while (arena_->mapped_bytes() >= keep + arena_->chunk_bytes()) { arena_->unmap_chunk(); }
         frames_ = frames;
     } else if (frames > frames_) {
-        const std::size_t need = static_cast<std::size_t>(frames) * stride_;
+        const std::uint32_t extra_ring = (homes_ && frames_ > 0) ? ring_frames_ : 0U;
+        const std::size_t need         = static_cast<std::size_t>(frames + extra_ring) * stride_;
         int retries = 0;
         while (arena_->mapped_bytes() < need) {
             guard.begin();
@@ -243,7 +382,12 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
             }
             retries = 0;
         }
-        const auto backed = static_cast<std::uint32_t>(std::min<std::uint64_t>(frames, arena_->mapped_bytes() / stride_));
+        const auto total_mapped = static_cast<std::uint32_t>(arena_->mapped_bytes() / stride_);
+        auto backed             = std::min(frames, total_mapped > extra_ring ? total_mapped - extra_ring : 0U);
+        if (homes_ && frames_ == 0 && requested_ring_frames_ >= 2 && backed > requested_ring_frames_ + 64) {
+            ring_frames_ = requested_ring_frames_;
+            backed -= ring_frames_;
+        }
         if (backed > frames_) {
             controller_->resize(backed, commands_);
             frames_ = backed;
@@ -430,11 +574,65 @@ std::uint32_t ExpertResidency::warm_start(const SavedState& state, std::uint32_t
 }
 
 std::uint32_t ExpertResidency::lendable() const noexcept {
-    // Partial RAM residency lends nothing: a lent run evicts without a round to write VRAM-only
-    // experts back in.
-    if (!controller_ || homes_) { return 0; }
+    if (!controller_ || (homes_ && !partial_lend_)) { return 0; }
     const std::uint32_t lent = controller_->loaned_frames(), floor = frames_ / 4;
-    return frames_ > lent + floor ? frames_ - lent - floor : 0;
+    std::uint32_t cap = frames_ > lent + floor ? frames_ - lent - floor : 0;
+    if (homes_ && cap > 0) {
+        // Every expert the run holds only in VRAM needs a write-back slot in its own layer (a free slot,
+        // or one reclaimed from a resident that also has a RAM copy). Check the run lend() would pick,
+        // layer by layer, and take the largest count whose run fits.
+        std::vector<std::int64_t> room(layers_, -kLendSlotMargin);
+        for (std::uint32_t l = 0; l < layers_; ++l) {
+            room[l] += static_cast<std::int64_t>(homes_->slots(l).free_slots());
+            for (std::uint32_t e = 0; e < experts_; ++e) {
+                const std::uint32_t k = l * experts_ + e;
+                if (homes_->frame(k) >= 0 && homes_->in_ram(k)) { ++room[l]; }
+            }
+        }
+        std::vector<std::int64_t> need(layers_);
+        const auto fits = [&](std::uint32_t count) {
+            const auto first = controller_->choose_run(count, {});
+            if (!first) { return false; }
+            std::fill(need.begin(), need.end(), 0);
+            for (std::uint32_t f = *first; f < *first + count; ++f) {
+                // A VRAM-only expert takes a slot; one with a RAM copy leaves its copy unreclaimable.
+                const auto key = controller_->frame_key(f);
+                if (!key || homes_->frame(*key) < 0) { continue; }
+                const std::uint32_t layer = *key / experts_;
+                if (++need[layer] > room[layer]) { return false; }
+            }
+            return true;
+        };
+        if (!fits(cap)) {
+            std::uint32_t lo = 0, hi = cap; // fits(lo), !fits(hi)
+            while (hi - lo > 1) {
+                const std::uint32_t mid = lo + (hi - lo) / 2;
+                (fits(mid) ? lo : hi) = mid;
+            }
+            cap = lo;
+        }
+    }
+    return cap;
+}
+
+std::string ExpertResidency::lend_room_summary() const {
+    if (!homes_) { return "no partial RAM residency"; }
+    std::vector<std::int64_t> free_slots(layers_), dual(layers_), vram_only(layers_);
+    for (std::uint32_t l = 0; l < layers_; ++l) {
+        free_slots[l] = static_cast<std::int64_t>(homes_->slots(l).free_slots());
+        for (std::uint32_t e = 0; e < experts_; ++e) {
+            const std::uint32_t k = l * experts_ + e;
+            if (homes_->frame(k) < 0) { continue; }
+            ++(homes_->in_ram(k) ? dual : vram_only)[l];
+        }
+    }
+    const auto stats = [](std::vector<std::int64_t> v) {
+        std::sort(v.begin(), v.end());
+        return std::to_string(v.front()) + "/" + std::to_string(v[v.size() / 2]) + "/" + std::to_string(v.back());
+    };
+    return "per layer min/median/max: free slots " + stats(free_slots) + ", reclaimable RAM copies " + stats(dual) +
+           ", VRAM-only experts " + stats(vram_only) + "; frames " + std::to_string(frames_) + ", lent " +
+           std::to_string(controller_->loaned_frames());
 }
 
 std::uint32_t ExpertResidency::lent_frames() const noexcept { return controller_ ? controller_->loaned_frames() : 0; }
@@ -443,8 +641,12 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint32_t count, cudaStrea
     if (count == 0 || count > lendable()) { throw std::logic_error("expert residency: cannot lend that many frames"); }
     // Promotions still landing could target the run: let them finish first (a lease is taken once
     // per prompt, so the wait is rare and short).
-    CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
-    publish_landed();
+    if (homes_) {
+        drain(compute);
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+        publish_landed();
+    }
     const auto first = controller_->choose_run(count, {});
     if (!first) { throw std::logic_error("expert residency: no run of frames to lend"); }
     commands_.clear();
@@ -452,14 +654,65 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint32_t count, cudaStrea
     // displaced experts of all of them come back as the last one returns.
     if (controller_->loaned_frames() == 0) { displaced_.clear(); }
     const std::size_t displaced_mark = displaced_.size();
-    controller_->lend(*first, count, commands_, &displaced_);
+    controller_->lend(*first, count, commands_, &displaced_, /*allow_writeback_evict=*/homes_ != nullptr);
     try {
+        auto* base  = const_cast<std::uint8_t*>(frame_base());
         auto* table = static_cast<std::int32_t*>(table_host_.data());
-        for (const auto& command : commands_) {
-            if (command.kind == CacheController::Command::Kind::kWriteEntry &&
-                ResidencyEntry::decode(command.word).state != ResidencyState::kReady && table[command.key] >= 0) {
-                table[command.key] = -1;
-                table_dirty_       = true;
+        if (homes_) {
+            // Write back any displaced VRAM-only experts before the caller overwrites the lent frames.
+            std::vector<std::uint32_t> written;
+            const partial::Residency::Score score = [this](std::uint32_t key) {
+                return controller_->policy().score(key);
+            };
+            for (const auto& command : commands_) {
+                if (command.kind != CacheController::Command::Kind::kWriteEntry ||
+                    ResidencyEntry::decode(command.word).state == ResidencyState::kReady) {
+                    continue;
+                }
+                const std::uint32_t key = command.key;
+                if (homes_->frame(key) >= 0) {
+                    const std::int32_t old_frame = homes_->frame(key);
+                    if (!homes_->in_ram(key)) {
+                        if (!homes_->reserve_eviction(key, &score)) {
+                            throw std::runtime_error("expert residency: no RAM slot available for frame-lend write-back");
+                        }
+                        const auto offset = homes_->evict(key);
+                        if (!offset) {
+                            throw std::logic_error("expert residency: VRAM-only lend victim produced no write-back slot");
+                        }
+                        const std::uint32_t layer = key / experts_;
+                        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(ram_pool_->data()) + *offset,
+                                                   base + static_cast<std::size_t>(old_frame) * stride_, strides_[layer],
+                                                   cudaMemcpyDeviceToHost, copy_stream_));
+                        written.push_back(key);
+                    } else {
+                        (void)homes_->evict(key);
+                    }
+                }
+                if (table[key] >= 0) {
+                    table[key]   = -1;
+                    table_dirty_ = true;
+                }
+            }
+            if (!written.empty()) {
+                CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+                for (const std::uint32_t key : written) {
+                    homes_->complete_writeback(key);
+                    written_back_[key] = 1;
+                    ++stats_.write_backs;
+                    g_process_write_backs.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            homes_->clear_reservations();
+            refresh_slot_tables();
+            if (slots_dirty_) { upload_slot_table(compute); }
+        } else {
+            for (const auto& command : commands_) {
+                if (command.kind == CacheController::Command::Kind::kWriteEntry &&
+                    ResidencyEntry::decode(command.word).state != ResidencyState::kReady && table[command.key] >= 0) {
+                    table[command.key] = -1;
+                    table_dirty_       = true;
+                }
             }
         }
         if (table_dirty_) { upload_table(compute); }
@@ -524,7 +777,14 @@ std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std:
     // `first` that is not resident, then the best other experts that are not resident, each by LFRU
     // score, best first (ties to the lower key), into the free frames: without it free frames would
     // fill only at the decode promotion rate. The best land first.
-    const auto keys = expert_cache::select_refill_keys(controller_->policy(), controller_->free_frames(), first, unused_too);
+    // With partial RAM residency only experts with a RAM home can load; filling the rest of the frames with
+    // unused ones then costs nothing extra (they are copies of RAM-resident records).
+    std::function<bool(std::uint32_t)> eligible;
+    if (homes_) {
+        eligible = [this](std::uint32_t key) { return homes_->in_ram(key); };
+    }
+    const auto keys = expert_cache::select_refill_keys(controller_->policy(), controller_->free_frames(), first,
+                                                       unused_too || homes_ != nullptr, eligible);
     const std::uint32_t loaded = keys.empty() ? 0 : controller_->seed(keys, {}, commands_);
     issue_loads(compute); // with any load commands_ already held (a give-back's queued experts)
     return loaded;
@@ -596,6 +856,21 @@ const std::uint8_t* ExpertResidency::ram_pool() const noexcept {
 }
 
 std::uint64_t ExpertResidency::ram_pool_bytes() const noexcept { return homes_ ? homes_->pool_bytes() : 0; }
+
+std::vector<LentRam*> ExpertResidency::lend_unused_slots() {
+    std::vector<LentRam*> out;
+    if (!homes_ || !lent_slots_.empty()) { return out; }
+    auto* pool = static_cast<std::byte*>(ram_pool_->data());
+    for (std::uint32_t layer = 0; layer < layers_; ++layer) {
+        const auto& slots = homes_->slots(layer);
+        lent_slots_.push_back(std::make_unique<LentRam>(pool + homes_->layer_base(layer), slots.bytes(),
+                                                        static_cast<std::uint64_t>(slots.high_water()) * slots.stride()));
+        out.push_back(lent_slots_.back().get());
+    }
+    // From here on a slot is taken back before its expert's record is written into it.
+    homes_->set_on_slot([this](std::uint32_t layer, std::uint64_t end) { lent_slots_[layer]->take(end); });
+    return out;
+}
 
 void ExpertResidency::refresh_slot_tables() {
     auto* device = static_cast<const std::uint8_t**>(slots_upload_->data());
@@ -728,9 +1003,25 @@ std::uint32_t ExpertResidency::place_partial(std::span<const std::uint32_t> vram
         counts = state->counts;
         for (auto& count : counts) { count = std::min(count, count_cap); }
     }
+    // Interleave VRAM frame assignment round-robin across layers so any contiguous frame slice
+    // evicted by Elastic KV shrink or wide-prefill frame lending removes experts evenly per layer
+    // (avoiding per-layer RAM slot exhaustion). Disk reads below still sort by key for sequential I/O.
+    std::vector<std::uint32_t> interleaved;
+    interleaved.reserve(vram_keys.size());
+    {
+        std::vector<std::vector<std::uint32_t>> by_layer(layers_);
+        for (const std::uint32_t key : vram_keys) { by_layer[key / experts_].push_back(key); }
+        std::size_t max_len = 0;
+        for (const auto& v : by_layer) { max_len = std::max(max_len, v.size()); }
+        for (std::size_t idx = 0; idx < max_len; ++idx) {
+            for (std::uint32_t l = 0; l < layers_; ++l) {
+                if (idx < by_layer[l].size()) { interleaved.push_back(by_layer[l][idx]); }
+            }
+        }
+    }
     commands_.clear();
-    const std::uint32_t loaded = controller_->seed(vram_keys, counts, commands_);
-    if (loaded != vram_keys.size()) {
+    const std::uint32_t loaded = controller_->seed(interleaved, counts, commands_);
+    if (loaded != interleaved.size()) {
         throw std::runtime_error(model_label(c_) + ": --partial-ram-residency planned " + std::to_string(vram_keys.size()) +
                                  " experts in VRAM but the expert cache holds " + std::to_string(loaded) +
                                  "; free VRAM or lower --vram-headroom-mib");
@@ -741,6 +1032,7 @@ std::uint32_t ExpertResidency::place_partial(std::span<const std::uint32_t> vram
     for (const auto& command : commands_) {
         if (command.kind == CacheController::Command::Kind::kCopy) { copies.push_back(command); }
     }
+    std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
     {
         PinnedHostBuffer bounce(partial_place_bounce_bytes(stride_));
         cudaEvent_t half_done[2] = {nullptr, nullptr};
