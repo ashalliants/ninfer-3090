@@ -44,6 +44,8 @@ void embed_gather_ggml_q5_k_launch(const Tensor& ids, const Weight& table, Tenso
 // GGML Q8_0 rows (ggml_blocks_v1, 32-value blocks): ggml's dequantize_row_q8_0 of each row, rounded to BF16.
 void embed_gather_ggml_q8_0_launch(const Tensor& ids, const Weight& table, Tensor& out,
                                    cudaStream_t stream);
+void embed_gather_ggml_q8_0_split_launch(const Tensor& ids, const Weight& hot, const Weight& cold,
+                                         std::int32_t hot_rows, Tensor& out, cudaStream_t stream);
 // GGML Q6_K rows (ggml_blocks_v1): ggml's dequantize_row_q6_K of each row, rounded to BF16.
 void embed_gather_ggml_q6_k_launch(const Tensor& ids, const Weight& table, Tensor& out,
                                    cudaStream_t stream);

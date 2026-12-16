@@ -26,6 +26,33 @@ void launch_bf16_a16_gemv(const Bf16A16Operands& p, Output output, Epilogue epil
     if constexpr (requires { Epilogue::kRowTokens; }) {
         static_assert(Epilogue::kRowTokens == 1, "BF16 GEMV row consumers require one token");
     }
+#if defined(NINFER_SM70)
+    // Volta (volta-revival port): the weight-stationary multi-column form. Other cards keep the
+    // per-column kernel below.
+    if constexpr (Schedule::kWarpsPerRow == 1 &&
+                  Schedule::kActivationAccess == Bf16ActivationAccess::Direct) {
+        if (columns && p.tokens >= 2) {
+            const int row_blocks = p.rows / Schedule::kBlockRows;
+            if (p.tokens <= 2 || row_blocks < 64) {
+                // Small-N projections (e.g. 64x2048 GDN control = 32 row blocks, fits in L2)
+                // need grid.y parallelism to keep all 80 V100 SMs busy while still halving weight reads.
+                bf16_a16_gemv_multicol_kernel<Schedule, 2, Output, Epilogue>
+                    <<<dim3(row_blocks, div_up(p.tokens, 2)), Schedule::kThreads, 0, stream>>>(
+                        p.x, p.weight, output, epilogue, p.k, p.tokens);
+            } else if (p.tokens <= 4) {
+                bf16_a16_gemv_multicol_kernel<Schedule, 4, Output, Epilogue>
+                    <<<dim3(row_blocks, 1), Schedule::kThreads, 0, stream>>>(
+                        p.x, p.weight, output, epilogue, p.k, p.tokens);
+            } else {
+                bf16_a16_gemv_multicol_kernel<Schedule, 8, Output, Epilogue>
+                    <<<dim3(row_blocks, div_up(p.tokens, 8)), Schedule::kThreads, 0, stream>>>(
+                        p.x, p.weight, output, epilogue, p.k, p.tokens);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+#endif
     constexpr auto kernel = bf16_a16_gemv_kernel<Schedule, Output, Epilogue>;
     int bytes             = 0;
     if constexpr (Schedule::kActivationAccess == Bf16ActivationAccess::Shared) {

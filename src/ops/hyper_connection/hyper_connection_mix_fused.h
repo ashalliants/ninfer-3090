@@ -47,9 +47,14 @@ void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weigh
 [[nodiscard]] std::size_t hc_mix_sm70_workspace_bytes(std::int32_t down_rows, std::int32_t streams,
                                                       std::int32_t rank, std::int32_t columns,
                                                       std::int32_t hidden) noexcept;
+// With `inject_y` (BF16 [hidden, T]) and `inject_gates` (FP32 [streams, T]): the stats launch first applies
+// hyper_connection_inject(inject_y, inject_gates, residual) to the columns it reads (the same bits) and writes the
+// residual back, so the residual is read once for the inject and the norm instead of once each. Only where
+// hc_mix_sm70_inject_supported.
 void hc_mix_sm70(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up,
                  std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject, void* workspace,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const Tensor* inject_y = nullptr, const Tensor* inject_gates = nullptr);
+[[nodiscard]] bool hc_mix_sm70_inject_supported(std::int32_t hidden, std::int32_t streams) noexcept;
 
 // The int8 form (--hc-int8; hyper_connection_mix_int8.cu): the same geometry with int8 copies
 // (rank a multiple of 32 up to 512) and 1..16 columns.
@@ -93,6 +98,12 @@ struct HcMixReadTail {
 // K1a then the int8 K1b (FP16 hi/lo mma.sync over the int8 up copy, then the collapse). With
 // `read` (hc_fused_read), both kernels read the residual as `read` folds it, K1b writes the folded
 // residual, x's A8 cast and zeroes the counters; `residual` must then be read->residual's tensor.
+void hc_mix_int8_qwen4_fused(const Tensor& residual, const Tensor& norm_weight,
+                             const HcInt8Weights& down, const HcInt8Weights& up,
+                             std::int32_t streams, std::int32_t rank, float eps, Tensor& x,
+                             Tensor* inject, void* partials, cudaStream_t stream,
+                             const HcMixReadTail* read = nullptr);
+
 void hc_mix_int8_fused(const Tensor& residual, const Tensor& norm_weight, const HcInt8Weights& down,
                        const HcInt8Weights& up, std::int32_t streams, std::int32_t rank, float eps,
                        Tensor& x, Tensor* inject, void* partials, cudaStream_t stream,

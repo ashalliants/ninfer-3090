@@ -137,6 +137,16 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
                           WorkspaceArena& workspace, cudaStream_t stream);
 
+/// hyper_connection_inject(y, gates, residual) followed by hyper_connection_mix of the updated residual: the same
+/// residual and the same mix outputs, bit for bit. `inject` (the mix's own output) may be `gates` itself: the gates
+/// are read before it is written. Where the mix's route supports it the inject is applied in the launch that reads
+/// the residual for the norm, so a prefill-width call reads each residual column once instead of twice.
+/// Workspace and execution as hyper_connection_mix.
+void hyper_connection_inject_mix(const Tensor& y, const Tensor& gates, Tensor& residual, const Tensor& norm_weight,
+                                 const Weight& down, const Weight& up, LinearPolicy policy, std::int32_t streams,
+                                 std::int32_t rank, float eps, Tensor& x, Tensor* inject, WorkspaceArena& workspace,
+                                 cudaStream_t stream);
+
 /// The workspace hyper_connection_mix needs for every T in [1, max_tokens] (the int8 form:
 /// max_tokens <= kHcInt8MaxColumns).
 [[nodiscard]] std::size_t hyper_connection_mix_workspace_capacity_bytes(

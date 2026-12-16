@@ -119,7 +119,12 @@ inline constexpr int kMaxColumns   = 8; // columns of one CPU-served expert (one
 // The widest job a channel may hand the CPU (MoeCpuChannel::max_job_columns): a job of w > 8
 // columns takes ceil(w / 8) consecutive request slots of the same expert, 8 columns each and the
 // last the rest. Every column's output is the same bits in any grouping.
+// Volta (volta-revival port, NINFER_SM70): 256; other cards 64.
+#if defined(NINFER_SM70)
+inline constexpr int kMaxCpuSplitColumns = 256;
+#else
 inline constexpr int kMaxCpuSplitColumns = 64;
+#endif
 
 inline constexpr int kMaxCpuJobs        = 512;  // CPU-served experts per layer call
 // Columns of a CPU-served call: a Qwen3.8-Flash-Next wide prefill call's 8192. cpu_plan_kernel holds
@@ -275,7 +280,12 @@ void moe_dispatch(const MoeRouting& routing, std::int32_t experts, MoeDispatch& 
                   std::int32_t* route_log, cudaStream_t stream);
 
 /// The widest call moe_route_dispatch routes and dispatches in one launch (decode, MTP rounds).
+/// Volta (volta-revival port, NINFER_SM70): 16; other cards 8.
+#if defined(NINFER_SM70)
+inline constexpr std::int32_t kMoeRouteDispatchColumns = 16;
+#else
 inline constexpr std::int32_t kMoeRouteDispatchColumns = 8;
+#endif
 
 /// moe_route(logits, top_k, routing) then moe_dispatch(routing, E, dispatch, route_log) with
 /// E = logits.ne[0] - 1, with the same requirements: the same routing bits (the same device code),
@@ -287,6 +297,13 @@ inline constexpr std::int32_t kMoeRouteDispatchColumns = 8;
 /// routes feed them): moe_experts and moe_combine give the same bits for any order.
 void moe_route_dispatch(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, MoeDispatch& dispatch,
                         std::int32_t* route_log, cudaStream_t stream);
+
+/// Same as moe_route_dispatch, and when route_dispatch_256_kernel is selected (E <= 256, T <= 16,
+/// k * T <= 128) fuses the A8 precast of `x` (BF16 [H, T]) onto idle SMs in the same launch.
+/// Returns true when `precast_codes` and `precast_scales` were filled by the fused launch.
+bool moe_route_dispatch_precast(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, MoeDispatch& dispatch,
+                                std::int32_t* route_log, const Tensor& x, std::int8_t* precast_codes,
+                                float* precast_scales, cudaStream_t stream);
 
 /// CPU-served misses. When enabled for a call (max_jobs > 0 and the call has at most max_columns
 /// columns), up to max_jobs of its non-resident experts with at most max_job_columns columns, the

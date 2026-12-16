@@ -94,6 +94,14 @@ void row_values_scalar(QType format, const std::uint8_t* matrix, std::size_t row
                        int r1, const A8Act* acts, int ncols, float* out);
 void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0,
                      int r1, const A8Act* acts, int ncols, float* out);
+// Multi-column Q8_0 AVX2 row dot (1 <= ncols <= kMaxCpuSplitColumns): decodes each weight row once
+// across all columns. Bit-identical to calling row_values_avx2 in <=8-column strips.
+void row_values_avx2_q8_many(const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0,
+                             int r1, const A8Act* acts, int ncols, float* out);
+void gate_up_unit_q8_many(const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* x,
+                          int ncols, int u, std::int8_t* const* hq, float* const* hd);
+void down_rows_q8_many(const RecordGeometry& geometry, const std::uint8_t* record, const A8Act* h,
+                       int ncols, int r0, int r1, std::uint16_t* const* y);
 
 // The A8 cast of a column of k values (k a multiple of 32).
 void quantize_bf16(const std::uint16_t* x, int k, std::int8_t* q, float* d);

@@ -7,6 +7,8 @@
 #include "ninfer/ops/cast.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -38,11 +40,13 @@ void DFlash2Drafter::check(const dflash2::Config& release, const TextConfig& con
 
 std::size_t DFlash2Drafter::device_bytes(const dflash2::Config& release, const TextConfig& config, std::int32_t token_domain) {
     const std::size_t taps = release.target_visits.size() * std::size_t(config.hidden_size) * release.sliding_window * 4;
-    return taps + dflash2::Program::device_bytes(release, target_of(config, token_domain), kExtendChunk, false, false);
+    const char* kv16_env   = std::getenv("NINFER_DFLASH2_KV_FP16");
+    const bool kv_fp16     = kv16_env != nullptr && std::strcmp(kv16_env, "1") == 0;
+    return taps + dflash2::Program::device_bytes(release, target_of(config, token_domain), kExtendChunk, kv_fp16, false);
 }
 
 DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig& config, std::int32_t token_domain,
-                               execution::Forward& forward, cudaStream_t stream)
+                               execution::Forward& forward, cudaStream_t stream, bool use_cuda_graph)
     : forward_(forward), hidden_(i32(config.hidden_size)), window_(i32(release.config().sliding_window)) {
     const dflash2::Config& c = release.config();
     check(c, config);
@@ -61,14 +65,30 @@ DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig
         forward_.embed_tokens(ids, bf16);
         ops::cast_bf16_to_fp32(bf16, out, s);
     };
-    // The head: the model's full Q8_0 head. MTP's reduced IQ4_XS draft head (--mtp-draft-vocab) reads a sixth of the
-    // bytes but accepted fewer drafts: 123.9 against 125.4 tok/s on the geometric mean (A B B A, 2026-12-04).
-    hooks.head = [this](const Tensor& x, Tensor& logits, DeviceArena& work, cudaStream_t s) {
-        Tensor xb = work.alloc(DType::BF16, {i32(x.ne[0]), i32(x.ne[1])});
-        ops::cast_fp32_to_bf16(x, xb, s);
-        forward_.head_logits(xb, logits);
-    };
-    program_ = std::make_unique<dflash2::Program>(release, target_of(config, token_domain), std::move(hooks), kExtendChunk, stream);
+    // The head: the model's full Q8_0 head by default, or the exact 90K Q8_0 draft-vocab head when
+    // NINFER_DFLASH2_DRAFT_HEAD_Q8=1 (avoids IQ4_XS quantization error while reading ~2.75x fewer bytes).
+    const char* q8_draft_env = std::getenv("NINFER_DFLASH2_DRAFT_HEAD_Q8");
+    const bool use_draft_head = q8_draft_env != nullptr && std::strcmp(q8_draft_env, "1") == 0 &&
+                                forward_.draft_head_vocab_size() > 0 && forward_.draft_head_id_map() != nullptr;
+    if (use_draft_head) {
+        hooks.head_vocab_size = forward_.draft_head_vocab_size();
+        hooks.head_id_map     = forward_.draft_head_id_map();
+        hooks.head            = [this](const Tensor& x, Tensor& logits, DeviceArena& work, cudaStream_t s) {
+            Tensor xb = work.alloc(DType::BF16, {i32(x.ne[0]), i32(x.ne[1])});
+            ops::cast_fp32_to_bf16(x, xb, s);
+            forward_.head_draft_logits(xb, logits);
+        };
+    } else {
+        hooks.head = [this](const Tensor& x, Tensor& logits, DeviceArena& work, cudaStream_t s) {
+            Tensor xb = work.alloc(DType::BF16, {i32(x.ne[0]), i32(x.ne[1])});
+            ops::cast_fp32_to_bf16(x, xb, s);
+            forward_.head_logits(xb, logits);
+        };
+    }
+    const char* kv16_env = std::getenv("NINFER_DFLASH2_KV_FP16");
+    const bool kv_fp16   = kv16_env != nullptr && std::strcmp(kv16_env, "1") == 0;
+    program_ = std::make_unique<dflash2::Program>(release, target_of(config, token_domain), std::move(hooks),
+                                                 kExtendChunk, stream, kv_fp16, DeviceSpan{}, use_cuda_graph);
     forward_.set_drafter_taps(&taps_);
 }
 

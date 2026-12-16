@@ -1196,7 +1196,14 @@ int main() {
     }
     failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "15"},
                                     "--spec dflash2"),
-                      "serve accepted n-gram copy drafting without DFlash2");
+                      "serve accepted n-gram copy drafting without a drafter");
+    failures += check([] {
+        try {
+            const auto parsed = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
+                                       "--ngram-draft-tokens", "15"});
+            return parsed.speculative.ngram_draft_tokens == 15;
+        } catch (const std::exception&) { return false; }
+    }(), "serve refused n-gram copy drafting beside MTP");
     const auto ngram_lanes =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
                "--ngram-draft-tokens", "15", "--max-concurrency", "2"});

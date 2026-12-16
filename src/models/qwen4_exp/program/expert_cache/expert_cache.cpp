@@ -537,7 +537,15 @@ void CacheController::on_quiescent(std::vector<Command>& out) {
     drain_queue(out);
 }
 
-void CacheController::resize(std::uint32_t frames, std::vector<Command>& out) {
+void CacheController::release_resident(std::uint32_t key, std::vector<Command>& out) {
+    if (key >= table_.size() || table_[key].state == ResidencyState::kAbsent) {
+        throw std::logic_error("expert cache: release_resident on a non-resident key");
+    }
+    policy_.evict(key);
+    frames_.release_now(make_absent(key, out));
+}
+
+void CacheController::resize(std::uint32_t frames, std::vector<Command>& out, bool allow_writeback_evict) {
     if (frames_.loaned_count() != 0) { throw std::logic_error("expert cache resized while frames are lent"); }
     frames_.on_quiescent();
     const std::uint32_t capacity = frames > slack_ ? frames - slack_ : 0;
@@ -548,7 +556,7 @@ void CacheController::resize(std::uint32_t frames, std::vector<Command>& out) {
         drain_queue(out);
         return;
     }
-    if (writeback_ && policy_.resident_count() > capacity) {
+    if (writeback_ && !allow_writeback_evict && policy_.resident_count() > capacity) {
         // The victims are known only once chosen; with write-backs none may be (nothing changed).
         throw std::logic_error("expert cache: a shrink that evicts cannot write experts held only in VRAM back");
     }
@@ -622,9 +630,9 @@ std::optional<std::uint32_t> CacheController::choose_run(std::uint32_t count, st
 }
 
 std::uint32_t CacheController::lend(std::uint32_t first, std::uint32_t count, std::vector<Command>& out,
-                                    std::vector<std::uint32_t>* evicted_keys) {
+                                    std::vector<std::uint32_t>* evicted_keys, bool allow_writeback_evict) {
     if (frames_.pending_count() != 0) { throw std::logic_error("frames lent while some still retire"); }
-    if (writeback_) {
+    if (writeback_ && !allow_writeback_evict) {
         // Lending evicts the run's experts and, past the capacity left, others the policy picks: with
         // write-backs, refuse a run holding an expert held only in VRAM or needing further victims.
         std::vector<std::uint32_t> held;
@@ -669,7 +677,9 @@ void CacheController::give_back(std::uint32_t first, std::uint32_t count, std::v
 }
 
 std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::size_t room,
-                                              std::span<const std::uint32_t> first, bool unused_too) {
+                                              std::span<const std::uint32_t> first, bool unused_too,
+                                              const std::function<bool(std::uint32_t)>& eligible) {
+    const auto ok = [&](std::uint32_t key) { return !eligible || eligible(key); };
     const auto order = [&](std::vector<std::pair<double, std::uint32_t>>& ranked, std::size_t take) {
         std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(take), ranked.end(),
                           [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
@@ -678,7 +688,7 @@ std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::siz
     std::vector<std::pair<double, std::uint32_t>> ranked;
     std::vector<std::uint8_t> chosen(policy.num_keys(), 0);
     for (const std::uint32_t key : first) {
-        if (key < policy.num_keys() && !policy.resident(key) && !chosen[key]) {
+        if (key < policy.num_keys() && !policy.resident(key) && !chosen[key] && ok(key)) {
             chosen[key] = 1;
             ranked.emplace_back(policy.score(key), key);
         }
@@ -693,7 +703,9 @@ std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::siz
     if (room != 0) {
         ranked.clear();
         for (std::uint32_t key = 0; key < policy.num_keys(); ++key) {
-            if (!chosen[key] && !policy.resident(key) && policy.count(key) > 0) { ranked.emplace_back(policy.score(key), key); }
+            if (!chosen[key] && !policy.resident(key) && policy.count(key) > 0 && ok(key)) {
+                ranked.emplace_back(policy.score(key), key);
+            }
         }
         take = std::min(room, ranked.size());
         order(ranked, take);
@@ -703,7 +715,7 @@ std::vector<std::uint32_t> select_refill_keys(const LfruPolicy& policy, std::siz
         }
         room -= take;
         for (std::uint32_t key = 0; unused_too && room != 0 && key < policy.num_keys(); ++key) {
-            if (!chosen[key] && !policy.resident(key)) {
+            if (!chosen[key] && !policy.resident(key) && ok(key)) {
                 keys.push_back(key);
                 --room;
             }

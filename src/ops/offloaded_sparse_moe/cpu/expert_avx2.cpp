@@ -528,6 +528,76 @@ void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_b
     }
 }
 
+NINFER_AVX2 void row_values_avx2_q8_many(const std::uint8_t* matrix, std::size_t row_bytes, int k, int r0, int r1,
+                                         const A8Act* acts, int ncols, float* out) {
+    if (ncols < 1 || ncols > kMaxCpuSplitColumns) {
+        throw std::invalid_argument("offloaded_sparse_moe: q8_many ncols out of range");
+    }
+    const int subs    = k / canon::kA8Values;
+    const int chunks  = (subs + 7) / 8;
+    const __m256i one = _mm256_set1_epi16(1);
+    alignas(32) __m256 partial[kMaxCpuSplitColumns][4];
+    for (int r = r0; r < r1; ++r) {
+        const std::uint8_t* row = matrix + static_cast<std::size_t>(r) * row_bytes;
+        if (r + 1 < r1) {
+            for (std::size_t at = 0; at < row_bytes; at += 64) {
+                _mm_prefetch(reinterpret_cast<const char*>(row + row_bytes + at), _MM_HINT_T0);
+            }
+        }
+        for (int c = 0; c < ncols; ++c) {
+            partial[c][0] = _mm256_setzero_ps();
+            partial[c][1] = _mm256_setzero_ps();
+            partial[c][2] = _mm256_setzero_ps();
+            partial[c][3] = _mm256_setzero_ps();
+        }
+        for (int ch = 0; ch < chunks; ++ch) {
+            const int n = subs - 8 * ch < 8 ? subs - 8 * ch : 8;
+            __m256i aw[8], sg[8];
+            alignas(32) float cs[8] = {};
+            for (int i = 0; i < n; ++i) {
+                const std::uint8_t* b = row + static_cast<std::size_t>(8 * ch + i) * 34;
+                const __m256i w       = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 2));
+                aw[i]                 = _mm256_abs_epi8(w);
+                sg[i]                 = w;
+                cs[i]                 = fp16_to_f32(load_u16(b));
+            }
+            const __m256 cvec = _mm256_load_ps(cs);
+            const int slot    = ch & 3;
+            for (int c = 0; c < ncols; ++c) {
+                const std::int8_t* q = acts[c].q + 256 * ch;
+                __m256i v[8];
+                if (n == 8) {
+                    for (int j = 0; j < 8; ++j) {
+                        const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32 * j));
+                        const __m256i pr = _mm256_maddubs_epi16(aw[j], _mm256_sign_epi8(qv, sg[j]));
+                        v[j]             = _mm256_madd_epi16(pr, one);
+                    }
+                    const __m256i p   = gather_sums(v);
+                    const __m256 dvec = _mm256_loadu_ps(acts[c].d + 8 * ch);
+                    partial[c][slot]  = _mm256_fmadd_ps(_mm256_mul_ps(cvec, dvec), _mm256_cvtepi32_ps(p), partial[c][slot]);
+                } else {
+                    for (int j = 0; j < 8; ++j) {
+                        if (j < n) {
+                            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32 * j));
+                            const __m256i pr = _mm256_maddubs_epi16(aw[j], _mm256_sign_epi8(qv, sg[j]));
+                            v[j]             = _mm256_madd_epi16(pr, one);
+                        } else {
+                            v[j] = _mm256_setzero_si256();
+                        }
+                    }
+                    const __m256i p = gather_sums(v);
+                    alignas(32) float ds[8] = {};
+                    for (int j = 0; j < n; ++j) { ds[j] = acts[c].d[8 * ch + j]; }
+                    const __m256 dvec = _mm256_load_ps(ds);
+                    partial[c][slot]  = _mm256_fmadd_ps(_mm256_mul_ps(cvec, dvec), _mm256_cvtepi32_ps(p), partial[c][slot]);
+                }
+            }
+        }
+        float* row_out = out + static_cast<std::size_t>(r - r0) * ncols;
+        for (int c = 0; c < ncols; ++c) { row_out[c] = reduce_lanes(partial[c]); }
+    }
+}
+
 } // namespace ninfer::ops::offloaded_moe::detail
 
 #else
@@ -537,6 +607,10 @@ void row_values_avx2(QType format, const std::uint8_t* matrix, std::size_t row_b
 namespace ninfer::ops::offloaded_moe::detail {
 
 void row_values_avx2(QType, const std::uint8_t*, std::size_t, int, int, int, const A8Act*, int, float*) {
+    throw std::invalid_argument("offloaded_sparse_moe: AVX2 is not available on this target");
+}
+
+void row_values_avx2_q8_many(const std::uint8_t*, std::size_t, int, int, int, const A8Act*, int, float*) {
     throw std::invalid_argument("offloaded_sparse_moe: AVX2 is not available on this target");
 }
 

@@ -634,7 +634,7 @@ struct SparseAcceptSuite {
                                           anchors, configs, history, {!general});
     }
 
-    // Regression for the gap CodePulse raised on PR #16: a greedy sparse round used to license
+    // Regression for the gap a review raised on PR #16: a greedy sparse round used to license
     // whatever token sat at the divergence column even when the verify pass had produced an
     // all-NaN row there, advancing the sequence with an arbitrary token instead of returning the
     // non-finite sentinel. `poison` selects which rows get the NaN column, so a mixed batch proves
@@ -1392,7 +1392,7 @@ int greedy_penalty_case(int token_domain) {
         bits, token_domain, drafts, 100, token_domain, config, counts, expected);
 }
 
-// Regression for the gap CodePulse raised on PR #18: the sparse suite below covers the sparse
+// Regression for the gap a review raised on PR #18: the sparse suite below covers the sparse
 // greedy non-finite guards, but nothing exercised the dense guards at
 // speculative_sampling_group_finalize_kernel<false> -- reachable only when token_domain exceeds
 // kSamplerTileItems, which routes execution off the single-block kernel above and onto the

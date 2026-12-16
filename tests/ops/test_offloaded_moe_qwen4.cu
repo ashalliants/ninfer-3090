@@ -9,7 +9,7 @@
 // place of the precast planes, bit for bit against the placements, at widths up to 16. Plus the refusals: an
 // incomplete CPU channel, the register gate/up variant, a caller's A8 input missing a plane, K-quant downs.
 //
-// --small: three formats and widths 1 and 9 (seconds).
+// --small: four formats and widths 1 and 9 (seconds), plus mixed Q8 prefill when enabled.
 // --only NAME: just the formats whose name contains NAME (for example q4_k+q5_k), for a profiler run.
 
 #include "core/arena.h"
@@ -19,6 +19,7 @@
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "offloaded_moe_fixtures.h"
 #include "ops/common/canonical_ggml.h"
+#include "ops/offloaded_sparse_moe/cpu_share.h"
 #include "ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.h"
 
 #include <cuda_runtime.h>
@@ -349,6 +350,67 @@ void check_combine(const Routed& r, const std::vector<std::uint16_t>& outputs, i
     }
 }
 
+void test_hybrid_prefill(const Bank& bank, std::mt19937& rng) {
+    constexpr int columns = 128;
+    constexpr int max_jobs = 64;
+    constexpr int max_job_columns = 16;
+    const Placement& placement = kPlacements[4];
+    const Routed routing(columns, rng);
+    const auto x = random_shape_x(columns, rng);
+    DeviceBuffer x_dev(x.size() * sizeof(x[0]));
+    x_dev.copy_from_host(x.data(), x.size() * sizeof(x[0]));
+
+    om::CpuMissService::Options options;
+    options.workers = 4;
+    options.max_jobs = max_jobs;
+    options.max_columns = columns;
+    options.max_job_columns = max_job_columns;
+    options.shape = kShape;
+    om::CpuMissService service({{bank.pinned->host, bank.stride, bank.format}}, options);
+    auto channel = service.channel(0);
+    channel.share_num = 3;
+    channel.share_den = 5;
+
+    const auto gpu = run(bank, placement, routing, x_dev, columns, true);
+    const auto hybrid = run(bank, placement, routing, x_dev, columns, true, &channel, true);
+    check(service.failure().empty(), "hybrid prefill: " + service.failure());
+    std::vector<std::int32_t> widths(kExperts, 0), jobs, rows;
+    std::vector<std::uint8_t> resident(kExperts), cpu(kExperts);
+    for (const int expert : routing.host_ids) { ++widths[expert]; }
+    for (int expert = 0; expert < kExperts; ++expert) {
+        resident[expert] = expert % placement.resident_every == 0;
+        if (widths[expert] == 0) { continue; }
+        jobs.push_back(expert);
+        rows.push_back(widths[expert]);
+    }
+    const auto chosen = om::select_prefill_cpu_jobs(jobs, rows, resident, 3, 5, max_job_columns, max_jobs);
+    check(!chosen.empty() && chosen.size() < jobs.size(), "hybrid prefill needs both CPU and GPU jobs");
+    std::uint64_t cpu_slots = 0;
+    for (const int job : chosen) {
+        cpu[jobs[job]] = 1;
+        cpu_slots += (rows[job] + om::kMaxColumns - 1) / om::kMaxColumns;
+    }
+    check(service.served_experts() == cpu_slots, "hybrid prefill CPU service missed its job count");
+    int gpu_entries = 0, cpu_entries = 0;
+    for (std::size_t entry = 0; entry < routing.host_ids.size(); ++entry) {
+        const int expert = routing.host_ids[entry];
+        const std::size_t offset = entry * kH;
+        const auto actual = std::span<const std::uint16_t>(hybrid).subspan(offset, kH);
+        if (cpu[expert]) {
+            const auto* xc = x.data() + (entry / kTopK) * kH;
+            const auto want = oracle(bank.format, bank.records[expert].data(), xc);
+            check(accept(measure(actual, want)), "hybrid prefill CPU entry differs from its A8 oracle");
+            ++cpu_entries;
+        } else {
+            check(std::equal(actual.begin(), actual.end(), gpu.begin() + offset),
+                  "hybrid prefill GPU entry differs from its tensor-core run");
+            ++gpu_entries;
+        }
+    }
+    std::printf("Q8 hybrid prefill T=%d: %d CPU entries vs FP64 A8, %d GPU entries bit-identical\n",
+                columns, cpu_entries, gpu_entries);
+}
+
 void test_format(QType format, std::mt19937& rng) {
     const Bank bank = make_bank(format, rng);
     // CPU-served misses (Qwen4-35B-A3B's --cpu-verify-misses): the miss service over this bank, every miss offered
@@ -474,6 +536,7 @@ void test_format(QType format, std::mt19937& rng) {
     check(service.served_experts() > served_before, std::string(format_name(format)) + ": the CPU served no expert");
     std::printf("%-16s CPU-served misses: %llu experts, bit-identical to the GPU\n", format_name(format),
                 static_cast<unsigned long long>(service.served_experts() - served_before));
+    if (format == QType::GGML_REC_Q8_0_Q8_0 && om::hmma::enabled(true)) { test_hybrid_prefill(bank, rng); }
 }
 
 template <class F>
@@ -560,7 +623,8 @@ int main(int argc, char** argv) {
     std::mt19937 rng(2048);
     test_refusals(rng);
     const std::vector<QType> formats =
-        g_small ? std::vector<QType>{QType::GGML_REC_IQ2_S_Q2_0, QType::GGML_REC_IQ3_S_IQ4_NL, QType::GGML_REC_Q2_0_Q2_0}
+        g_small ? std::vector<QType>{QType::GGML_REC_IQ2_S_Q2_0, QType::GGML_REC_IQ3_S_IQ4_NL, QType::GGML_REC_Q2_0_Q2_0,
+                                     QType::GGML_REC_Q8_0_Q8_0}
                 : kFormats;
     int tested = 0;
     for (const QType format : formats) {

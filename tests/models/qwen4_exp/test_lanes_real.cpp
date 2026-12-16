@@ -131,12 +131,24 @@ EngineOptions base_options(const std::string& artifact, std::uint32_t max_contex
     if (mtp > 0) {
         options.speculative.backend      = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = mtp;
+        // NINFER_TEST_QWEN4EXP_NGRAM_DRAFTS=N: the multi-lane Engine also drafts n-gram copies (--ngram-draft-tokens N)
+        // while a row decodes alone; the one-lane reference stays without them, so --exact also says that the copy
+        // rounds leave greedy output unchanged.
+        if (const char* copies = std::getenv("NINFER_TEST_QWEN4EXP_NGRAM_DRAFTS"); copies != nullptr && lanes > 1) {
+            options.speculative.ngram_draft_tokens = static_cast<std::uint32_t>(std::max(0, std::atoi(copies)));
+        }
         // Exercise the batched N-row verify path (mtp-multi-row-lanes-design.md), not just the
         // plain 2-lane fallback: without these two, a round with more than one active row never
         // reaches try_speculate_rows at all, so this test's own exactness check would prove
         // nothing about that code.
         options.flash_next.mtp_joint_acceptance = true;
         options.flash_next.mtp_rows_verify       = true;
+    }
+    // NINFER_TEST_QWEN4EXP_PARTIAL_RAM=1: --partial-ram-residency for every Engine of the test. A host whose free
+    // RAM is below the expert bank's pinned size (a 64 GiB machine beside another model server: 1.2 GiB short on
+    // 2026-12-11) cannot start the Engine otherwise, and the checks compare runs of the same placement.
+    if (const char* partial = std::getenv("NINFER_TEST_QWEN4EXP_PARTIAL_RAM"); partial != nullptr && partial[0] == '1') {
+        options.flash_next.partial_ram_residency = true;
     }
     return options;
 }

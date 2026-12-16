@@ -317,6 +317,35 @@ struct Format<QType::GGML_IQ3_XXS> {
     }
 };
 
+#if defined(NINFER_SM70)
+// Volta: a Q6_K sub-block's eight code words from ql and qh (both at the block's address mod 4, 0 or 2) in nine
+// aligned 4-byte loads each and a funnel shift, instead of sixteen 2-byte loads; the ninth word stays inside the
+// block either way (it ends at most at b + 132 or b + 196). Signed: codes less 32 by bits (x ^ 0x20 is x - 32 when
+// bit 5 is set, else x + 32, and the high bits 0xC0 make that x - 32 in two's complement), the bytes __vsubss4
+// gives, which sm_70 emulates. Unsigned: the codes 0..63 themselves.
+template <bool Signed>
+__device__ __forceinline__ void q6_k_words(const std::uint8_t* ql, const std::uint8_t* qh, int low_shift, int high_shift,
+                                           int (&v)[8]) {
+    const auto ql_addr   = reinterpret_cast<std::uintptr_t>(ql);
+    const auto* lw       = reinterpret_cast<const std::uint32_t*>(ql_addr & ~std::uintptr_t{3});
+    const auto* hw       = reinterpret_cast<const std::uint32_t*>(reinterpret_cast<std::uintptr_t>(qh) & ~std::uintptr_t{3});
+    const unsigned shift = static_cast<unsigned>(ql_addr & 2U) * 8U;
+    std::uint32_t lo[9], hi[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        lo[i] = lw[i];
+        hi[i] = hw[i];
+    }
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const std::uint32_t l = (__funnelshift_r(lo[w], lo[w + 1], shift) >> low_shift) & 0x0F0F0F0FU;
+        const std::uint32_t h = ((__funnelshift_r(hi[w], hi[w + 1], shift) >> high_shift) & 0x03030303U) << 4;
+        const std::uint32_t x = l | h;
+        v[w] = static_cast<int>(Signed ? (x ^ 0x20202020U) | ((~x & 0x20202020U) * 6U) : x);
+    }
+}
+#endif
+
 // Q6_K: {u8 ql[128]; u8 qh[64]; int8 scales[16]; fp16 d} per 256 values. Sub-block ib = 4 h + qd
 // reads ql[64 h + 32 (qd & 1) + l] (nibble qd >> 1) and qh[32 h + l] (bits 2 qd), values q - 32;
 // values 16 g .. 16 g + 15 of the block use scales[g].
@@ -332,16 +361,21 @@ struct Format<QType::GGML_Q6_K> {
         const std::uint8_t* ql = b + 64 * h + 32 * (qd & 1);
         const std::uint8_t* qh = b + 128 + 32 * h;
         const float d          = load_half(b + 208);
-        out.scale[0]           = d * static_cast<float>(static_cast<std::int8_t>(b[192 + 2 * ib]));
-        out.scale[1]           = d * static_cast<float>(static_cast<std::int8_t>(b[193 + 2 * ib]));
+        const std::uint32_t sc = load_u16(b + 192 + 2 * ib);
+        out.scale[0]           = d * static_cast<float>(static_cast<std::int8_t>(sc & 0xFFU));
+        out.scale[1]           = d * static_cast<float>(static_cast<std::int8_t>(sc >> 8));
         const int low_shift    = 4 * (qd >> 1);
         const int high_shift   = 2 * qd;
+#if defined(NINFER_SM70)
+        q6_k_words<true>(ql, qh, low_shift, high_shift, out.v);
+#else
 #pragma unroll
         for (int w = 0; w < 8; ++w) {
             const int vl = (load_i32_b2(ql + 4 * w) >> low_shift) & 0x0F0F0F0F;
             const int vh = ((load_i32_b2(qh + 4 * w) >> high_shift) & 0x03030303) << 4;
             out.v[w]     = static_cast<int>(__vsubss4(vl | vh, 0x20202020));
         }
+#endif
     }
 };
 

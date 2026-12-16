@@ -11,6 +11,7 @@
 // (models/qwen4_exp/program/program.cpp).
 
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/tensor.h"
 #include "models/dflash2/release.h"
 #include "ninfer/ops/dspark_fp32.h"
@@ -33,6 +34,10 @@ struct TargetHooks {
     // logits FP32 [vocab, n] of the drafter's final states x FP32 [hidden, n] (n <= block - 1), through the target's
     // head (or a copy of it), before any softcap. `work` is scratch the call may allocate from.
     std::function<void(const Tensor& x, Tensor& logits, DeviceArena& work, cudaStream_t stream)> head;
+    // Optional reduced draft-vocab head: if head_vocab_size > 0, `head` outputs [head_vocab_size, n] and
+    // head_id_map (device I32 [head_vocab_size]) remaps each top-K compact index back to its public token id.
+    std::int32_t head_vocab_size     = 0;
+    const std::int32_t* head_id_map  = nullptr;
 };
 
 class Program {
@@ -46,7 +51,7 @@ public:
     // the most positions one extend() takes (at most the sliding window). kv_fp16: FP16 context rings. workspace:
     // borrowed scratch of workspace_bytes() (empty: the Program allocates its own).
     Program(const Release& release, const Target& target, TargetHooks hooks, std::int32_t max_chunk, cudaStream_t stream,
-            bool kv_fp16 = false, DeviceSpan workspace = {});
+            bool kv_fp16 = false, DeviceSpan workspace = {}, bool allow_draft_graph = false);
     [[nodiscard]] static std::size_t workspace_bytes(const Config& config, const Target& target, std::int32_t max_chunk);
     // Every device byte the constructor allocates (its weights, state and, without a borrowed one, its workspace) at
     // its peak (with the staging buffer it re-encodes matrices through), rounded up per allocation.
@@ -118,11 +123,19 @@ private:
     Tensor tokens_; // I32 [block]: the anchor, then the drafts
     Tensor probs_;  // FP32 [block]
     Tensor draws_;  // FP64 [block] (as I32 [2 * block]): a sampled round's uniforms
+    Tensor graph_context_; // DSparkBlockContext updated before each replay
     State state_;
     // save_async: the copy's events and descriptors.
     PinnedHostBuffer copy_descriptors_;
     cudaEvent_t copy_done_ = nullptr;
     bool copy_pending_     = false;
+    DecodeGraphExecutable draft_graph_;
+    std::int32_t draft_graph_limit_ = 0;
+    bool draft_graph_enabled_ = false, draft_graph_warmed_ = false;
+    Tensor make_rope_table(std::int32_t columns, const std::int64_t* device_start = nullptr);
+    void submit_draft(std::int32_t n_drafts, const ops::DraftPick* pick, bool sampled, bool return_probs,
+                      int captured_context_limit = 0);
+    bool replay_draft_graph(std::int32_t n_drafts);
     void wait_copy();
     template <class F> void ring_rows(const Tensor& ring, F&& f) const;
 };

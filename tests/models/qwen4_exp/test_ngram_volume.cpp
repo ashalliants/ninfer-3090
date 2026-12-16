@@ -26,11 +26,13 @@
 #include "models/qwen4_exp/program/ngram_volume.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -454,6 +456,128 @@ int main() {
             check(volume.counters().ram - before.ram == in_ram, "every row of a held block is copied from RAM");
             check(volume.counters().reads - before.reads == on_disk.size(), "only the other blocks are read");
             check(rows_match(cold, read(volume, cold)), "the same rows again equal the oracle");
+        }
+
+        {
+            // borrow: the blocks after the held prefix live in RAM another owner lends (lent_ram.h). Two
+            // regions at odd addresses, the first with a part its owner uses already: rows in borrowed
+            // blocks are copied from RAM until the owner takes their chunk back, then read from the drive
+            // again. A taken part is overwritten here, as an owner would, so a row served from it fails
+            // the oracle.
+            q4::NgramVolume volume(path, table);
+            const std::uint64_t held = table.blocks / 8;
+            volume.hold_in_ram(held * kBlockBytes);
+            constexpr std::uint64_t kChunk = 512; // blocks, NgramVolume's borrowed chunk
+            std::vector<std::byte> first(20 * kChunk * kBlockBytes + 8192), second(9 * kChunk * kBlockBytes + 777);
+            q4::LentRam a(first.data() + 100, first.size() - 100, 3 * kBlockBytes + 5);
+            q4::LentRam b(second.data() + 1, second.size() - 1, 0);
+            q4::LentRam* const regions[] = {&a, nullptr, &b};
+            const std::uint64_t placed   = volume.borrow(regions, 26 * kChunk + 100);
+            // Region a holds 19 whole chunks above its taken part (20 chunks less a page or two), b the
+            // other 7 and the short one.
+            check(placed == 26 * kChunk + 100, "borrow places the blocks asked for when the regions have room");
+            check(volume.ram_blocks_wanted() == held + placed, "the borrowed blocks follow the held prefix");
+            bool threw = false;
+            try {
+                (void)volume.borrow(regions, kChunk);
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "borrow is called once");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (volume.ram_blocks_loaded() < held + placed && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(volume.ram_blocks_loaded() == held + placed, "the loader fills the held and the borrowed blocks");
+            std::mt19937 rng(20261210);
+            const auto draw = [&](std::size_t n) {
+                std::vector<std::uint32_t> rows(n);
+                for (auto& r : rows) { r = static_cast<std::uint32_t>(rng() % kRows); }
+                return rows;
+            };
+            auto rows = draw(6000);
+            std::uint64_t in_ram = 0;
+            for (const auto r : rows) { in_ram += r / kRowsPerBlock < held + placed; }
+            check(in_ram > 1500, "many rows lie in held or borrowed blocks");
+            auto before = volume.counters();
+            check(volume.uncached(rows) == rows.size() - in_ram, "uncached counts borrowed blocks as RAM");
+            check(rows_match(rows, read(volume, rows)), "rows from held, borrowed and drive blocks equal the oracle");
+            check(volume.counters().ram - before.ram == in_ram, "every row of a held or borrowed block is copied from RAM");
+
+            // The owner takes region a's first five chunks and a little more (the sixth chunk's first byte
+            // is then taken, so six chunks stop serving), and writes its own bytes there.
+            const std::uint64_t a_first = (reinterpret_cast<std::uintptr_t>(a.base) + a.taken.load() + 4095) / 4096 * 4096 -
+                                          reinterpret_cast<std::uintptr_t>(a.base);
+            const std::uint64_t end     = a_first + 5 * kChunk * kBlockBytes + 10;
+            a.take(end);
+            std::memset(a.base, 0xA5, end);
+            check(volume.ram_blocks_loaded() == held + placed - 6 * kChunk, "taken chunks no longer count as loaded");
+            rows = draw(6000);
+            in_ram = 0;
+            std::uint64_t taken_rows = 0;
+            for (const auto r : rows) {
+                const std::uint64_t block = r / kRowsPerBlock;
+                const bool taken          = block >= held && block < held + 6 * kChunk;
+                taken_rows += taken;
+                in_ram += block < held + placed && !taken;
+            }
+            check(taken_rows > 100, "rows lie in the chunks taken back");
+            before = volume.counters();
+            check(rows_match(rows, read(volume, rows)), "rows of chunks taken back are read from the drive again");
+            // Rows a previous call cached are hits, the others of RAM blocks are copies.
+            check(volume.counters().ram - before.ram <= in_ram && volume.counters().ram - before.ram > in_ram / 2,
+                  "only the blocks still lent serve from RAM");
+
+            // The owner keeps taking and overwriting while rows are read: every row still equals the oracle.
+            std::atomic<bool> stop{false};
+            std::thread owner([&] {
+                std::uint64_t at = end, b_at = 0;
+                while (!stop.load()) {
+                    at   = std::min<std::uint64_t>(at + 37 * 1024, a.bytes);
+                    b_at = std::min<std::uint64_t>(b_at + 11 * 1024, b.bytes / 2);
+                    const std::uint64_t a_was = a.taken.load(), b_was = b.taken.load();
+                    a.take(at);
+                    std::memset(a.base + a_was, 0x5A, at - a_was);
+                    b.take(b_at);
+                    std::memset(b.base + b_was, 0x3C, b_at - b_was);
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
+            });
+            bool all = true;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (int round = 0; round < 60 || (a.taken.load() < a.bytes && std::chrono::steady_clock::now() < limit); ++round) {
+                rows = draw(4000);
+                all  = all && rows_match(rows, read(volume, rows));
+            }
+            stop.store(true);
+            owner.join();
+            check(all, "rows read while the owner takes its RAM back equal the oracle");
+            check(a.taken.load() == a.bytes, "the owner took the whole first region during the reads");
+            volume.return_borrowed();
+            std::memset(b.base, 0x77, b.bytes);
+            rows = draw(3000);
+            check(rows_match(rows, read(volume, rows)), "after return_borrowed no row comes from the regions");
+        }
+
+        {
+            // A region its owner took back before the loader reached it is skipped, not loaded into.
+            q4::NgramVolume volume(path, table);
+            constexpr std::uint64_t kChunk = 512;
+            std::vector<std::byte> memory(6 * kChunk * kBlockBytes);
+            q4::LentRam region(memory.data(), memory.size(), 0);
+            std::unique_lock hold(region.writing); // the loader cannot start on the region yet
+            q4::LentRam* const regions[] = {&region};
+            const std::uint64_t placed   = volume.borrow(regions, ~std::uint64_t{0});
+            check(placed >= 4 * kChunk && placed <= 6 * kChunk, "borrow without hold_in_ram places whole chunks");
+            region.taken.store(memory.size()); // as take() would, which waits for `writing`
+            std::memset(memory.data(), 0xEE, memory.size());
+            hold.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            bool untouched = true;
+            for (const auto byte : memory) { untouched = untouched && byte == std::byte{0xEE}; }
+            check(untouched, "the loader writes nothing into a region taken back");
+            check(volume.ram_blocks_loaded() == 0, "no block of a taken region counts as loaded");
+            std::vector<std::uint32_t> rows(2000);
+            for (std::size_t i = 0; i < rows.size(); ++i) { rows[i] = static_cast<std::uint32_t>(i * 7); }
+            check(rows_match(rows, read(volume, rows)), "its rows are read from the drive");
         }
 
         {

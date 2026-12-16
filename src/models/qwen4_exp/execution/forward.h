@@ -107,6 +107,21 @@ struct ForwardVerify {
 
 // Cells of one drafter call inside a prefill chunk (bounds the drafter's share of the workspace).
 inline constexpr std::int32_t kMtpChunkColumns = 512;
+// Inside a wide prefill call the layers have already sized the workspace (72 KiB a column against the drafter's
+// 200 KiB a cell), so its drafter calls take four times the cells: at 512 the hyper-connection down product of a
+// sub-chunk is twelve blocks on eighty multiprocessors. The cells' keys and values are the same either way.
+inline constexpr std::int32_t kMtpWideChunkColumns    = 2048;
+inline constexpr std::int32_t kMtpWideChunkMinColumns = 8192;
+// The cells of one drafter call for a prefill call of `call_columns` columns. The wide sub-chunks are Volta's
+// (volta-revival port); other cards keep kMtpChunkColumns.
+constexpr std::int32_t mtp_chunk_columns(std::int32_t call_columns) noexcept {
+#if defined(NINFER_SM70)
+    return call_columns >= kMtpWideChunkMinColumns ? kMtpWideChunkColumns : kMtpChunkColumns;
+#else
+    (void)call_columns;
+    return kMtpChunkColumns;
+#endif
+}
 
 // Adapted from Infernix a3edb450 src/models/qwen4_exp/execution/forward.h (VisionInput).
 // Visual embeddings of a call's image columns: they replace those columns' token embeddings before
@@ -120,13 +135,14 @@ struct VisionInput {
 // written from the call's own residuals while they are live: cell c pairs the residual at position
 // c with the token at c + 1. The cells are `saved` (the residual of the position before the call)
 // when `prepend`, then the call's first `columns` columns; the call's last residual then replaces
-// `saved`. Sub-chunk k (kMtpChunkColumns cells) reads its RoPE positions [n_k, 3] at word
-// 3 * kMtpChunkColumns * k of `rope_positions` and its pooled-block start at word 3 * k of
+// `saved`. Sub-chunk k (`subchunk` cells) reads its RoPE positions [n_k, 3] at word
+// 3 * subchunk * k of `rope_positions` and its pooled-block start at word 3 * k of
 // `block_start_rope`.
 struct MtpChunk {
     Tensor saved;        // BF16 [S*H]
     bool prepend         = false;
     std::int32_t columns = 0;
+    std::int32_t subchunk = kMtpChunkColumns; // cells a drafter call: mtp_chunk_columns of the call staged for
     Tensor ids;          // I32 [prepend + columns]: the token after each cell
     Tensor positions;    // I32 [prepend + columns]: the cells
     std::int32_t* rope_positions   = nullptr;
@@ -156,6 +172,9 @@ struct ForwardBatch {
     // A prefill or forced-token call whose routed experts hand the CPU share of their misses to
     // ForwardExperts::prefill_cpu (ignored without those channels).
     bool cpu_share = false;
+    // When not 0: every position of the call is below this (the caller knows its positions; the forward only has
+    // them on the device). The QSA selection then sizes its score rows by it instead of by the context.
+    std::uint32_t positions_end = 0;
     Tensor residual_out;     // when set: BF16 [S*H, T] copy of the final residual (the drafter's input)
     const MtpChunk* mtp_chunk = nullptr; // when set: the call's drafter cells (run_back writes them)
     const VisionInput* vision = nullptr; // when set: the image columns of a prefill call
@@ -501,16 +520,41 @@ public:
 
     // The workspace later calls allocate from (a wide prefill call's lent arena, or the static one).
     // Not between run_front and run_back: the front's residual lives in the workspace.
-    void use_workspace(WorkspaceArena& work) noexcept { work_ = &work; }
+    // `residual_work`: an idle arena (the static one, during a wide call) that the call's residual is allocated
+    // from when it holds it (residual_outside), which leaves the lent arena 16 KiB a token more for the layers.
+    void use_workspace(WorkspaceArena& work, WorkspaceArena* residual_work = nullptr) noexcept {
+        work_          = &work;
+        residual_work_ = residual_work;
+    }
+    // Whether a call of `columns` columns takes its residual from `arena` (use_workspace's residual_work).
+    [[nodiscard]] bool residual_outside(const WorkspaceArena* arena, std::int32_t columns) const noexcept;
+    // The columns one launch of the GDN recurrence takes: a call wider than kGdnSliceColumns runs it in slices
+    // of that many columns (whole 64-token chunks, so the same chunks and the same bits as one launch), each
+    // continuing the FP32 state the one before left; its scratch (40 KiB a token: the chunk states, W and U)
+    // is then one slice's. Volta (volta-revival port) slices by default; other cards run one launch (0) unless
+    // NINFER_GDN_SLICE_COLUMNS asks for slices.
+#if defined(NINFER_SM70)
+    static constexpr std::int32_t kGdnSliceColumns = 8192;
+#else
+    static constexpr std::int32_t kGdnSliceColumns = 0;
+#endif
+    [[nodiscard]] std::int32_t gdn_slice_columns(std::int32_t columns) const noexcept;
     // The next prefill calls' CPU share (ForwardBatch::cpu_share) takes every miss of at most 8
     // columns, as a streamed call's does, instead of the channel's share (--prefill-cpu-all-columns).
     void set_prefill_cpu_all(bool all) noexcept { prefill_cpu_all_ = all; }
+    // Dynamic staging slot count (0 on full VRAM expert cache skips dead stage_kernel launches).
+    void set_expert_staging_slots(std::int32_t slots) noexcept { experts_.staging_slots = slots; }
     // The drafter's taps every later call writes (null: none). The caller keeps `taps` alive.
     void set_drafter_taps(const DrafterTaps* taps) noexcept { drafter_taps_ = taps; }
     // What a DFlash2 drafter borrows (models/dflash2/program.h), on the forward's stream: the token embedding of ids
     // I32 [n] as BF16 [H, n], and the output head's FP32 logits [V, n] of BF16 states [H, n].
     void embed_tokens(const Tensor& ids, Tensor& out) const { embed(ids, out, device_.stream); }
     void head_logits(const Tensor& x, Tensor& logits) const;
+    void head_draft_logits(const Tensor& x, Tensor& logits) const;
+    [[nodiscard]] std::int32_t draft_head_vocab_size() const noexcept {
+        return draft_head_.qdata != nullptr && draft_head_ids_ != nullptr ? static_cast<std::int32_t>(draft_head_.n) : 0;
+    }
+    [[nodiscard]] const std::int32_t* draft_head_id_map() const noexcept { return draft_head_ids_; }
 
     // The same call in two parts: run_front(batch, end) runs the embedding and layers [0, end), at
     // most up to rows_layer(), so it reads no batch.ngram_rows (a caller may still be writing them,
@@ -568,8 +612,9 @@ public:
     // (before the weights load); this is at most it. A call of fewer columns peaks no higher.
     // Calls of at most kHcInt8MaxColumns columns (the int8 mixers and the fused read) return
     // workspace_bytes and its additions.
+    // `residual_outside`: the call's residual lives in another arena (use_workspace's residual_work).
     [[nodiscard]] std::size_t call_workspace_bytes(std::int32_t columns, std::uint32_t max_visible_keys,
-                                                   DeviceExecutionView execution) const;
+                                                   DeviceExecutionView execution, bool residual_outside = false) const;
     // ForwardOptions::ggml_decode_mma: whether projection `p` can run as it would under the option.
     // The int8 tensor-core decode route stages a GGML weight from the 16-byte unit holding its first
     // byte, so a projection the option moves to it (a GGML weight whose policy admits A8) must start
@@ -621,7 +666,8 @@ private:
                            const ForwardRowsVerifyBatch& batch);
     Tensor attention_rows_verify(const AttentionParameters& p, const Tensor& x, std::uint32_t index,
                                  const ForwardRowsVerifyBatch& batch);
-    Tensor mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject);
+    // With `inject_y`: hyper_connection_inject(*inject_y, *inject, residual) first, in the same Op where it can.
+    Tensor mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, const Tensor* inject_y = nullptr);
     // ForwardOptions::hc_fused_read's view of a routed-expert block's input: the mixer's output and
     // inject, the routing and dispatch, and the A8 planes of x, all in the call's workspace.
     struct MoeRead {
@@ -640,8 +686,11 @@ private:
                      Tensor& residual, const Tensor& y, const Tensor& inject, std::int32_t* route_log);
     // ForwardExperts::route_log's rows of `layer` for `entries` routed ids (null without a log).
     [[nodiscard]] std::int32_t* route_log(std::uint32_t layer, std::size_t entries) const;
-    Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
-    Tensor attention(const AttentionParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
+    // The mixers write their BF16 [H, T] output to `y` (allocated by layer() before their temporaries, which it
+    // releases before the feed-forward) and return it.
+    Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch, Tensor y);
+    Tensor attention(const AttentionParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch,
+                     Tensor y);
     // The CPU channels a call of `batch` hands misses to: ForwardExperts::cpu for a verification,
     // prefill_cpu for a cpu_share call, else none (null).
     [[nodiscard]] const std::vector<ops::MoeCpuChannel>* cpu_channels(const ForwardBatch& batch) const noexcept;
@@ -657,9 +706,16 @@ private:
                                            const std::vector<ops::MoeCpuChannel>* cpu);
     // The dense SwiGLU of x, then R += inject * y.
     Tensor dense_ffn(const DenseFfnParameters& p, const Tensor& x, const Tensor& inject, Tensor& residual);
+    // `y_out`: a BF16 [H, T] buffer for the result (feed_forward passes the mixer's output, dead by then);
+    // allocated here without it.
     Tensor moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                const std::vector<ops::MoeCpuChannel>* cpu, const MoeRead* read = nullptr,
-               const Tensor* inject = nullptr, Tensor* residual = nullptr);
+               const Tensor* inject = nullptr, Tensor* residual = nullptr, const Tensor* y_out = nullptr);
+    // The routed experts' workspace of one call: the [E, 2048, 512] shape takes the narrow kernels' alone
+    // (ops::moe_experts sends it to moe_experts_narrow at every width), 18 KiB a token where the [E, 2560, 640]
+    // layout with its wide route's planes is 27.
+    [[nodiscard]] static std::size_t experts_workspace_bytes(std::int32_t hidden, std::int32_t max_jobs,
+                                                             std::int32_t entries, std::int32_t columns, bool precast);
     // A BF16 Linear of a verification call: one column at a time, so each column takes the
     // one-column route a decode call takes (their T > 1 routes sum in other orders).
     void project_verify(const Tensor& x, const LinearParameters& p, Tensor& out, bool columnwise);
@@ -706,6 +762,7 @@ private:
     const TextConfig& config_;
     DeviceContext& device_;
     WorkspaceArena* work_;
+    WorkspaceArena* residual_work_ = nullptr; // use_workspace
     ForwardState state_;
     ForwardKV kv_;
     ForwardExperts experts_;

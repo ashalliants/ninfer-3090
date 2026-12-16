@@ -23,11 +23,12 @@ __device__ __forceinline__ float negative_infinity() { return __int_as_float(sta
 // therefore every output bit are the unrolled form's: lane 0 sums the picks' exponentials in pick
 // order and lane k divides its own. route_kernel and route_dispatch_kernel (moe_layer.cu) and
 // hc_fused_read's routing kernel (ops/hyper_connection/hc_fused_read.cu) all run this code.
-__device__ __forceinline__ void route_column_shuffle(const float* __restrict__ logits, int experts, int top_k, int warp,
-                                             int lane, std::int32_t* __restrict__ ids, float* __restrict__ weights,
-                                             float* __restrict__ shared_gate) {
+// The sm_70 form (route_column dispatches here below sm_80). kPerLane values per lane cover 32 * kPerLane experts.
+template <int kPerLane = 16>
+__device__ __forceinline__ int route_column_shuffle(const float* __restrict__ logits, int experts, int top_k, int warp,
+                                                    int lane, std::int32_t* __restrict__ ids,
+                                                    float* __restrict__ weights, float* __restrict__ shared_gate) {
     const float* column = logits + static_cast<std::size_t>(warp) * (experts + 1);
-    constexpr int kPerLane = 16; // 512 experts: 16 per lane; top_k <= 16 (require_route)
     float values[kPerLane];
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) {
@@ -35,20 +36,26 @@ __device__ __forceinline__ void route_column_shuffle(const float* __restrict__ l
         values[i]   = e < experts ? column[e] : negative_infinity();
     }
     const float score = lane == 0 ? column[experts] : 0.0F;
-    float picked    = negative_infinity(); // lane k: the k-th selected logit
-    int picked_id   = 0;
+    // Lazy single-winner rescan: compute each lane's initial (local_best, local_id) once before
+    // the top_k loop; on each round only the 1 winning lane ((best_id & 31) == lane) masks out
+    // best_id and rescans its kPerLane registers while the other 31 lanes keep their cached max.
+    // 100% bit-for-bit identical (including -inf and exact ties).
+    float local_best = negative_infinity();
+    int local_id     = 0x7FFFFFFF;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+        const int e = lane + 32 * i;
+        if (e < experts && (values[i] > local_best || (values[i] == local_best && e < local_id))) {
+            local_best = values[i];
+            local_id   = e;
+        }
+    }
+    float picked  = negative_infinity(); // lane k: the k-th selected logit
+    int picked_id = 0;
 #pragma unroll 1
     for (int k = 0; k < top_k; ++k) {
-        float best  = negative_infinity();
-        int best_id = 0x7FFFFFFF;
-#pragma unroll
-        for (int i = 0; i < kPerLane; ++i) {
-            const int e = lane + 32 * i;
-            if (e < experts && (values[i] > best || (values[i] == best && e < best_id))) {
-                best    = values[i];
-                best_id = e;
-            }
-        }
+        float best  = local_best;
+        int best_id = local_id;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             const float other  = __shfl_xor_sync(0xFFFFFFFFU, best, offset);
@@ -62,23 +69,47 @@ __device__ __forceinline__ void route_column_shuffle(const float* __restrict__ l
             picked    = best;
             picked_id = best_id;
         }
+        if (k + 1 < top_k && (best_id & 31) == lane) {
+            local_best = negative_infinity();
+            local_id   = 0x7FFFFFFF;
 #pragma unroll
-        for (int i = 0; i < kPerLane; ++i) {
-            if (lane + 32 * i == best_id) { values[i] = negative_infinity(); }
+            for (int i = 0; i < kPerLane; ++i) {
+                const int e = lane + 32 * i;
+                if (e == best_id) { values[i] = negative_infinity(); }
+                if (e < experts && (values[i] > local_best || (values[i] == local_best && e < local_id))) {
+                    local_best = values[i];
+                    local_id   = e;
+                }
+            }
         }
     }
     // softmax over all experts then renormalized over the selected ones equals the softmax of the
     // selected logits.
     const float top = __shfl_sync(0xFFFFFFFFU, picked, 0);
-    const float ex  = lane < top_k ? expf(picked - top) : 0.0F;
-    float sum       = 0.0F;
+#if defined(NINFER_SM70)
+    const float ex = lane < top_k ? expf(picked - top) : 0.0F;
+#else
+    const float ex = lane < top_k ? expf(picked - top) : 0.0F;
+#endif
+    float sum = 0.0F;
 #pragma unroll 1
     for (int k = 0; k < top_k; ++k) { sum += __shfl_sync(0xFFFFFFFFU, ex, k); }
     if (lane < top_k) {
-        ids[static_cast<std::size_t>(warp) * top_k + lane]     = picked_id;
+        ids[static_cast<std::size_t>(warp) * top_k + lane] = picked_id;
+#if defined(NINFER_SM70)
         weights[static_cast<std::size_t>(warp) * top_k + lane] = ex / sum;
+#else
+        weights[static_cast<std::size_t>(warp) * top_k + lane] = ex / sum;
+#endif
     }
-    if (lane == 0) { shared_gate[warp] = 1.0F / (1.0F + expf(-score)); }
+    if (lane == 0) {
+#if defined(NINFER_SM70)
+        shared_gate[warp] = 1.0F / (1.0F + expf(-score));
+#else
+        shared_gate[warp] = 1.0F / (1.0F + expf(-score));
+#endif
+    }
+    return picked_id;
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -156,18 +187,20 @@ __device__ __forceinline__ void route_column_redux(const float* __restrict__ col
 #endif
 
 // One column's routing by one warp (the outputs as route_column_shuffle writes them; on sm_80 and newer the picks come
-// from route_column_redux, the same picks).
-__device__ __forceinline__ void route_column(const float* __restrict__ logits, int experts, int top_k, int warp,
-                                             int lane, std::int32_t* __restrict__ ids, float* __restrict__ weights,
-                                             float* __restrict__ shared_gate) {
+// from route_column_redux, the same picks). Returns this lane's pick (lanes below top_k). kPerLane bounds the experts
+// at 32 * kPerLane.
+template <int kPerLane = 16>
+__device__ __forceinline__ int route_column(const float* __restrict__ logits, int experts, int top_k, int warp,
+                                            int lane, std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                                            float* __restrict__ shared_gate) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    route_column_shuffle(logits, experts, top_k, warp, lane, ids, weights, shared_gate);
+    return route_column_shuffle<kPerLane>(logits, experts, top_k, warp, lane, ids, weights, shared_gate);
 #else
     const float* column = logits + static_cast<std::size_t>(warp) * (experts + 1);
     const float score   = lane == 0 ? column[experts] : 0.0F;
     float picked        = negative_infinity(); // lane k: the k-th selected logit
     int picked_id       = 0;
-    if (experts <= 256) {
+    if (kPerLane <= 8 || experts <= 256) {
         route_column_redux<8>(column, experts, top_k, lane, picked, picked_id);
     } else {
         route_column_redux<16>(column, experts, top_k, lane, picked, picked_id);
@@ -182,6 +215,7 @@ __device__ __forceinline__ void route_column(const float* __restrict__ logits, i
         weights[static_cast<std::size_t>(warp) * top_k + lane] = ex / sum;
     }
     if (lane == 0) { shared_gate[warp] = 1.0F / (1.0F + expf(-score)); }
+    return picked_id;
 #endif
 }
 

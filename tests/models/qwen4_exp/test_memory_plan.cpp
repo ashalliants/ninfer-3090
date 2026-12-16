@@ -512,6 +512,10 @@ void test_hot_embedding_ledgers() {
     require(q6.row_bytes == kQ6Row && q6.table == kVocab * kQ6Row && q6.table == 521'472'000ULL,
             "a Q6_K row is hidden / 256 blocks of 210 bytes and the table moves whole");
     require(q6.hot == 8192 * kQ6Row && q6.hot == 17'203'200ULL, "the Q6_K hot copy is the first 8192 rows");
+    constexpr std::uint64_t kQ8Row = 80 * 34;
+    const HotEmbeddingPlan q8 = plan_hot_embedding(kVocab, kHidden, 8192, ninfer::QType::GGML_Q8_0);
+    require(q8.row_bytes == kQ8Row && q8.table == kVocab * kQ8Row && q8.hot == 8192 * kQ8Row,
+            "a Q8_0 row is hidden / 32 blocks of 34 bytes");
     require(plan_hot_embedding(kVocab, kHidden, 8192, ninfer::QType::GGML_IQ4_XS).table == on.table,
             "IQ4_XS is the default format");
     bool format_refused = false;
@@ -521,7 +525,7 @@ void test_hot_embedding_ledgers() {
         format_refused = std::string(error.what()).find("--hot-embedding-rows") != std::string::npos;
     }
     require(format_refused, "an IQ3_S table has no hot-embedding plan");
-    // The two planes are IQ4_XS or Q6_K rows (embedding_split): an IQ3_S embedding (the GSQ-RCO IQ3_XXS
+    // The planes use a supported block format (embedding_split): an IQ3_S embedding (the GSQ-RCO IQ3_XXS
     // pack's) is refused with the flag, and accepted without it.
     refused = false;
     try {
@@ -534,6 +538,7 @@ void test_hot_embedding_ledgers() {
     require_hot_embedding_format(ninfer::QType::GGML_IQ3_S, 0);
     require_hot_embedding_format(ninfer::QType::GGML_IQ4_XS, 8192);
     require_hot_embedding_format(ninfer::QType::GGML_Q6_K, 8192);
+    require_hot_embedding_format(ninfer::QType::GGML_Q8_0, 8192);
 
     // Host: the pinned block holds the banks, and with the option the table too; the ledger plans
     // the table as other_pinned and the rest as the banks.
@@ -769,8 +774,8 @@ void test_context_store_start() {
         require(both.cause == ContextStoreOff::Ram && has(both.warning, "NVMe tier cannot be used either") && has(both.warning, item.words),
                 "a Host cause keeps its own remedy and adds the NVMe issue");
     }
-    // Only a usable NVMe tier charges its bounce buffer to the RAM ledger.
-    require(nvme_bounce_demand(NvmeTierStatus{.configured = true, .usable = true}, 128 * kMiB) == 128 * kMiB &&
+    // Only a usable NVMe tier charges its bounce buffers to the RAM ledger: the restores' and the drain's (half).
+    require(nvme_bounce_demand(NvmeTierStatus{.configured = true, .usable = true}, 128 * kMiB) == 192 * kMiB &&
                 nvme_bounce_demand(NvmeTierStatus{.configured = true, .usable = false, .issue = NvmeTierIssue::TooSmall}, 128 * kMiB) == 0 &&
                 nvme_bounce_demand(NvmeTierStatus{}, 128 * kMiB) == 0,
             "an unusable or absent NVMe tier charges no bounce buffer");

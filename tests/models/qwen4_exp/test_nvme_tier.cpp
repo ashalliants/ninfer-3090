@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 using namespace ninfer;
@@ -343,6 +344,119 @@ void test_no_frames(cudaStream_t stream) {
     std::printf("ok: no RAM frames\n");
 }
 
+// A capture too large for the frames drains in the background (write_async): it returns at once, a
+// restore of its slabs waits for it and reads its bytes, a later capture of one of its slabs (direct
+// or through a frame) lands after it, a failed drain makes its slabs unreadable until rewritten,
+// and a tier destroyed with drains queued does not hang.
+void test_background_drain(cudaStream_t stream) {
+    {
+        NvmeTier tier({.slabs = 256, .slab_bytes = kSlab, .frames = 16, .bounce_slabs = 4, .drain_slabs = 3},
+                      open_scratch_tier_file(scratch("d"), 256ULL * kSlab));
+        Harness h{tier, stream};
+        require(tier.framed(8) && !tier.framed(9), "framed() is the frames' half");
+        const auto big = range(20, 40);
+        const auto a   = pattern(region_bytes(big.size()), 21);
+        Device d(a.size());
+        cuda(cudaMemcpy(d.data, a.data(), a.size(), cudaMemcpyHostToDevice), "upload");
+        cuda(cudaDeviceSynchronize(), "upload");
+        const auto ticket = tier.write_async(copies_for(big, d.data), stream);
+        require(ticket != 0, "a drain has a ticket");
+        require(same(h.restore(big), a), "a restore right after a drain reads its bytes");
+        require(tier.drained(ticket) && tier.draining_bytes() == 0, "the restore waited for the drain");
+        // A direct capture of the same slabs queued behind a drain of them lands after it.
+        const auto again = pattern(region_bytes(big.size()), 22);
+        Device d2(again.size());
+        cuda(cudaMemcpy(d2.data, again.data(), again.size(), cudaMemcpyHostToDevice), "upload");
+        cuda(cudaDeviceSynchronize(), "upload");
+        (void)tier.write_async(copies_for(big, d.data), stream);
+        tier.copy(copies_for(big, d2.data), true, stream);
+        cuda(cudaStreamSynchronize(stream), "capture");
+        require(same(h.restore(big), again), "a capture after a drain of the same slabs wins");
+        // So does a framed capture of a few of them.
+        const auto few = range(30, 4);
+        (void)tier.write_async(copies_for(big, d.data), stream);
+        const auto e = pattern(region_bytes(few.size()), 23);
+        h.capture(few, e);
+        tier.flush();
+        require(same(h.restore(few), e), "a framed capture after a drain of its slabs wins");
+        // A capture larger than half the frames still goes to RAM when enough frames are free or clean now.
+        tier.flush();
+        require(tier.frames_ready() == 16, "every frame is free or clean once flushed");
+        const auto wide = range(200, 12);
+        const auto w    = pattern(region_bytes(wide.size()), 26);
+        Device dw(w.size());
+        cuda(cudaMemcpy(dw.data, w.data(), w.size(), cudaMemcpyHostToDevice), "upload");
+        cuda(cudaDeviceSynchronize(), "upload");
+        require(tier.copy_to_frames_now(copies_for(wide, dw.data), stream), "12 of 16 frames taken at once");
+        // A second one gets frames only as the writer cleans them: taken or refused, never waited for.
+        const bool second = tier.copy_to_frames_now(copies_for(range(220, 12), dw.data), stream);
+        tier.flush();
+        require(same(h.restore(wide), w), "a capture taken into frames restores its bytes");
+        require(!second || same(h.restore(range(220, 12)), w), "so does the second, when it was taken");
+        // While quiet the writer holds a large capture's staged frames, but writes an ordinary capture's at
+        // once; a flush (something that needs them) still gets the held ones.
+        tier.set_quiet(true);
+        const auto quiet = range(240, 4);
+        const auto q     = pattern(region_bytes(quiet.size()), 27);
+        Device dq(q.size());
+        cuda(cudaMemcpy(dq.data, q.data(), q.size(), cudaMemcpyHostToDevice), "upload");
+        cuda(cudaDeviceSynchronize(), "upload");
+        require(tier.copy_to_frames_now(copies_for(quiet, dq.data), stream), "staged into frames");
+        const auto plain = range(250, 2);
+        const auto p2    = pattern(region_bytes(plain.size()), 28);
+        h.capture(plain, p2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        require(tier.stats().dirty == 4, "a quiet tier holds the staged frames and writes the ordinary ones");
+        tier.flush();
+        require(tier.stats().dirty == 0, "a flush writes them anyway");
+        tier.set_quiet(false);
+        require(same(h.restore(quiet), q) && same(h.restore(plain), p2), "and the bytes are the captures'");
+        // Host reads wait for a drain too.
+        const auto t = tier.write_async(copies_for(range(100, 12), d.data), stream);
+        std::vector<std::byte> bytes(12 * kSlab);
+        tier.read(range(100, 12), bytes);
+        require(tier.drained(t), "a host read waited for the drain");
+        tier.flush();
+    }
+    {
+        auto flaky_owner = std::make_unique<FlakyFile>(open_scratch_tier_file(scratch("e"), 128ULL * kSlab));
+        FlakyFile& flaky = *flaky_owner;
+        NvmeTier tier({.slabs = 128, .slab_bytes = kSlab, .frames = 16, .bounce_slabs = 4}, std::move(flaky_owner));
+        Harness h{tier, stream};
+        const auto slabs = range(10, 12);
+        const auto a     = pattern(region_bytes(slabs.size()), 24);
+        Device d(a.size());
+        cuda(cudaMemcpy(d.data, a.data(), a.size(), cudaMemcpyHostToDevice), "upload");
+        cuda(cudaDeviceSynchronize(), "upload");
+        flaky.fail_writes = true;
+        tier.wait_drained(tier.write_async(copies_for(slabs, d.data), stream));
+        flaky.fail_writes = false;
+        bool threw = false;
+        try {
+            (void)h.restore(slabs);
+        } catch (const std::system_error&) { threw = true; }
+        require(threw, "a slab whose drain failed is not restored");
+        threw = false;
+        try {
+            std::vector<std::byte> bytes(slabs.size() * kSlab);
+            tier.read(slabs, bytes);
+        } catch (const std::system_error&) { threw = true; }
+        require(threw, "nor read");
+        const auto b = pattern(region_bytes(slabs.size()), 25);
+        h.capture(slabs, b);
+        require(same(h.restore(slabs), b), "a rewritten slab is readable again");
+    }
+    {
+        Device d(region_bytes(60));
+        cuda(cudaMemset(d.data, 0x11, d.bytes), "memset");
+        cuda(cudaDeviceSynchronize(), "memset");
+        NvmeTier tier({.slabs = 256, .slab_bytes = kSlab, .frames = 0, .bounce_slabs = 2, .drain_slabs = 1},
+                      open_scratch_tier_file(scratch("f"), 256ULL * kSlab));
+        for (int i = 0; i < 4; ++i) { (void)tier.write_async(copies_for(range(60 * (i % 4), 60), d.data), stream); }
+    } // destroyed with drains queued: the running one finishes, the rest are dropped
+    std::printf("ok: background drains\n");
+}
+
 double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
@@ -402,6 +516,7 @@ int main(int argc, char** argv) {
         test_frames_eviction_and_direct(stream);
         test_failing_disk(stream);
         test_no_frames(stream);
+        test_background_drain(stream);
         cudaStreamDestroy(stream);
         std::printf("qwen4_exp NVMe tier tests passed\n");
         return 0;

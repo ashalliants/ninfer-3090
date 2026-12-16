@@ -28,7 +28,8 @@ ExpertStream::ExpertStream(std::uint32_t layers, std::uint32_t experts, std::vec
         throw std::invalid_argument("expert stream: empty geometry");
     }
     for (const auto& bank : banks_) {
-        if (bank.records == nullptr || bank.stride == 0 || bank.stride > frame_stride_) {
+        if ((bank.records == nullptr && bank.host_slots == nullptr) || bank.stride == 0 ||
+            bank.stride > frame_stride_) {
             throw std::invalid_argument("expert stream: a bank's records do not fit a frame");
         }
     }
@@ -71,7 +72,8 @@ void ExpertStream::begin(const std::int32_t* residency, std::int32_t* tables, st
     tables_     = tables;
     // The previous chunk's table upload may still read the pinned copy rewritten below.
     if (uploading_) { CUDA_CHECK(cudaEventSynchronize(uploaded_)); }
-    left_cold_ = false;
+    left_cold_  = false;
+    chunk_left_ = 0;
     cold_.assign(experts_, 0);
     for (std::uint32_t l = 0; l < layers_; ++l) {
         std::int32_t* row          = tables_host_.data() + static_cast<std::size_t>(l) * experts_;
@@ -98,6 +100,7 @@ void ExpertStream::begin(const std::int32_t* residency, std::int32_t* tables, st
             } else {
                 row[e] = -1;
                 ++stats_.left;
+                ++chunk_left_;
             }
         }
         streams_[l] = taken > 0 ? 1 : 0;
@@ -125,21 +128,61 @@ void ExpertStream::enqueue(std::uint32_t layer) {
     const std::uint32_t lo  = ring_first_ + (layer % 2) * half_, hi = lo + half_;
     const Bank& bank        = banks_[layer];
     // Runs of consecutive streamed experts land in consecutive ring frames: one 2-D copy per run
-    // (records `stride` apart in the bank, frame_stride apart in the pool).
-    for (std::uint32_t e = 0; e < experts_;) {
-        const auto frame = static_cast<std::uint32_t>(row[e]);
-        if (row[e] < 0 || frame < lo || frame >= hi) {
-            ++e;
-            continue;
+    // (records `stride` apart in the bank or contiguous in the partial-RAM slot pool, frame_stride
+    // apart in the pool).
+    if (bank.host_slots != nullptr) {
+        const auto slot_ptr = [&](std::uint32_t expert) -> const std::uint8_t* {
+            return std::atomic_ref<const std::uint8_t*>(
+                       const_cast<const std::uint8_t*&>(bank.host_slots[expert]))
+                .load(std::memory_order_acquire);
+        };
+        for (std::uint32_t e = 0; e < experts_;) {
+            const auto frame = static_cast<std::uint32_t>(row[e]);
+            if (row[e] < 0 || frame < lo || frame >= hi) {
+                ++e;
+                continue;
+            }
+            const std::uint8_t* src0 = slot_ptr(e);
+            if (src0 == nullptr) {
+                throw std::logic_error("expert stream: non-resident expert has no RAM slot");
+            }
+            const std::uint8_t* prev = src0;
+            std::uint32_t end        = e + 1;
+            while (end < experts_ && row[end] == row[end - 1] + 1 && static_cast<std::uint32_t>(row[end]) < hi) {
+                const std::uint8_t* next = slot_ptr(end);
+                if (next != prev + bank.stride) { break; }
+                prev = next;
+                ++end;
+            }
+            const std::size_t count = end - e;
+            if (count == 1) {
+                CUDA_CHECK(cudaMemcpyAsync(frame_base_ + static_cast<std::size_t>(frame) * frame_stride_, src0,
+                                           bank.stride, cudaMemcpyHostToDevice, stream_));
+            } else {
+                CUDA_CHECK(cudaMemcpy2DAsync(frame_base_ + static_cast<std::size_t>(frame) * frame_stride_,
+                                             frame_stride_, src0, bank.stride, bank.stride, count,
+                                             cudaMemcpyHostToDevice, stream_));
+            }
+            stats_.streamed += count;
+            ++stats_.copies;
+            e = end;
         }
-        std::uint32_t end = e + 1;
-        while (end < experts_ && row[end] == row[end - 1] + 1 && static_cast<std::uint32_t>(row[end]) < hi) { ++end; }
-        CUDA_CHECK(cudaMemcpy2DAsync(frame_base_ + static_cast<std::size_t>(frame) * frame_stride_, frame_stride_,
-                                     bank.records + static_cast<std::size_t>(e) * bank.stride, bank.stride, bank.stride,
-                                     end - e, cudaMemcpyHostToDevice, stream_));
-        stats_.streamed += end - e;
-        ++stats_.copies;
-        e = end;
+    } else {
+        for (std::uint32_t e = 0; e < experts_;) {
+            const auto frame = static_cast<std::uint32_t>(row[e]);
+            if (row[e] < 0 || frame < lo || frame >= hi) {
+                ++e;
+                continue;
+            }
+            std::uint32_t end = e + 1;
+            while (end < experts_ && row[end] == row[end - 1] + 1 && static_cast<std::uint32_t>(row[end]) < hi) { ++end; }
+            CUDA_CHECK(cudaMemcpy2DAsync(frame_base_ + static_cast<std::size_t>(frame) * frame_stride_, frame_stride_,
+                                         bank.records + static_cast<std::size_t>(e) * bank.stride, bank.stride, bank.stride,
+                                         end - e, cudaMemcpyHostToDevice, stream_));
+            stats_.streamed += end - e;
+            ++stats_.copies;
+            e = end;
+        }
     }
     CUDA_CHECK(cudaEventRecord(landed_[layer], stream_));
 }

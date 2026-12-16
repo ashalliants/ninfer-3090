@@ -96,9 +96,15 @@ void dense_projection_a8q4_fp32(const A8Columns& x, const Q4Matrix& w, Tensor& o
  *
  * x FP32 [D * heads, T] contiguous, D even and at most 1024; weight FP32 [D]. `rope` false: the norm only. The
  * angle is FP64 (p w_i rounded once to FP32 is too coarse at long positions); oracle FP64.
+ * A matching table can be shared by heads and layers at the same positions and theta.
  */
 void head_rmsnorm_rope_fp32(Tensor& x, int head_dim, const Tensor& weight, float eps, bool rope, std::int64_t start,
-                            float theta, cudaStream_t stream);
+                            float theta, cudaStream_t stream, const Tensor* rope_table = nullptr);
+
+/// FP32 [D, T] with cosines followed by sines in each column, using the same FP64 phases as the head op.
+/// When supplied, device_start is a device pointer to the current start position for graph replay.
+void dspark_rope_table_fp32(Tensor& table, std::int64_t start, float theta, cudaStream_t stream,
+                            const std::int64_t* device_start = nullptr);
 
 /// Op: silu_mul_fp32: out = gate / (1 + exp(-gate)) * up, FP32 same-shaped contiguous tensors (out may alias up).
 void silu_mul_fp32(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream);
@@ -135,10 +141,18 @@ void dspark_fuse_taps_fp32(std::span<const Tensor* const> taps, const Tensor& fu
  * Workspace: `workspace` FP32 contiguous device storage (non-null, refused otherwise) of
  * dspark_block_attention_workspace_bytes(shape, W) bytes or more.
  */
+struct DSparkBlockContext {
+    std::int64_t anchor;
+    std::int32_t ring_start, context_size;
+};
+
 struct DSparkAttentionShape {
     int heads = 0, kv_heads = 0, head_dim = 0, window = 0;
     bool causal         = false; // block key j is seen only by query columns t >= j
     std::int64_t first  = 0;     // the earliest context position the rings hold
+    // Graph replay reads the current ring geometry here, bounded by the captured visible key count.
+    const DSparkBlockContext* device_context = nullptr;
+    int captured_context_limit = 0;
 };
 inline constexpr int kDSparkAttentionMaxSplits = 64;
 [[nodiscard]] std::size_t dspark_block_attention_workspace_bytes(const DSparkAttentionShape& shape, int w);
@@ -338,6 +352,7 @@ inline constexpr std::int32_t kDFlash2TopK = 16, kDFlash2Rank = 256;
 void dflash2_conv_fp32(const Tensor& x, const Tensor& base, const Tensor& delta, std::int32_t group, std::int32_t side, Tensor& out,
                        bool accumulate, cudaStream_t stream);
 void dflash2_top_candidates(const Tensor& cand, const Tensor& logits, Tensor& ids, Tensor& scores, cudaStream_t stream);
+void dflash2_remap_ids(Tensor& ids, const std::int32_t* id_map, cudaStream_t stream);
 void dflash2_select(const Tensor& ids, const Tensor& scores, const Tensor& g, const Tensor& predecessor, const Tensor& successor, float cap,
                     const DraftPick& pick, const double* canonical, std::int32_t* tokens, float* probs, cudaStream_t stream);
 

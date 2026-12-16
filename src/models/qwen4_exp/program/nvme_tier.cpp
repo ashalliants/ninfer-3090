@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace ninfer::models::qwen4_exp {
@@ -83,6 +85,25 @@ std::byte* batch_address(const void* context, std::uint32_t slab) {
     return lookup->base + static_cast<std::size_t>(it - lookup->slabs.begin()) * lookup->slab_bytes;
 }
 
+// The file requests that move sorted `slabs` from/to `base` (consecutive slabs are consecutive there
+// and in the file), at most kRequestBytes each.
+std::vector<TierFile::Request> file_requests(std::span<const std::uint32_t> slabs, std::byte* base, std::size_t sb) {
+    std::vector<TierFile::Request> out;
+    std::size_t i = 0;
+    while (i < slabs.size()) {
+        std::size_t j = i + 1;
+        while (j < slabs.size() && slabs[j] == slabs[j - 1] + 1) { ++j; }
+        const std::size_t bytes   = (j - i) * sb;
+        const std::uint64_t first = static_cast<std::uint64_t>(slabs[i]) * sb;
+        std::byte* buffer         = base + i * sb;
+        for (std::size_t done = 0; done < bytes; done += kRequestBytes) {
+            out.push_back({.offset = first + done, .data = buffer + done, .bytes = std::min(kRequestBytes, bytes - done)});
+        }
+        i = j;
+    }
+    return out;
+}
+
 } // namespace
 
 std::unique_ptr<TierFile> open_scratch_tier_file(const std::filesystem::path& path, std::uint64_t bytes) {
@@ -112,25 +133,47 @@ NvmeTier::NvmeTier(Options options, std::shared_ptr<TierFile> file) : options_(o
             throw std::runtime_error("context cache NVMe tier: pinned memory is not 4 KiB-aligned");
         }
     };
+    if (options_.drain_slabs == 0) { options_.drain_slabs = options_.bounce_slabs; }
+    const auto release = [&] {
+        for (auto* events : {&half_done_, &drain_half_}) {
+            for (auto& event : *events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+                event = nullptr;
+            }
+        }
+        if (drain_stream_ != nullptr) { cudaStreamDestroy(drain_stream_); }
+        drain_stream_ = nullptr;
+        for (Pinned* p : {&frames_memory_, &bounce_, &descriptors_[0], &descriptors_[1], &descriptors_[2], &drain_bounce_,
+                          &drain_descriptors_[0], &drain_descriptors_[1]}) {
+            if (p->p != nullptr) { cudaFreeHost(p->p); }
+            p->p = nullptr;
+        }
+    };
     try {
         pin(frames_memory_, static_cast<std::size_t>(options_.frames) * options_.slab_bytes, true);
         pin(bounce_, 2ULL * options_.bounce_slabs * options_.slab_bytes, true);
         for (auto& d : descriptors_) { pin(d, 4096 * sizeof(GatherCopy), false); }
         for (auto& event : half_done_) { check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "cudaEventCreate"); }
+        pin(drain_bounce_, 2ULL * options_.drain_slabs * options_.slab_bytes, true);
+        for (auto& d : drain_descriptors_) { pin(d, 4096 * sizeof(GatherCopy), false); }
+        for (auto& event : drain_half_) { check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "cudaEventCreate"); }
+        // The drain's copies run beside the rounds: the lowest priority, so a round's kernels go first.
+        int lowest = 0, highest = 0;
+        check(cudaDeviceGetStreamPriorityRange(&lowest, &highest), "cudaDeviceGetStreamPriorityRange");
+        check(cudaStreamCreateWithPriority(&drain_stream_, cudaStreamNonBlocking, lowest), "cudaStreamCreate");
+        check(cudaGetDevice(&device_), "cudaGetDevice");
     } catch (...) {
-        for (auto& event : half_done_) {
-            if (event != nullptr) { cudaEventDestroy(event); }
-        }
-        for (Pinned* p : {&frames_memory_, &bounce_, &descriptors_[0], &descriptors_[1], &descriptors_[2]}) {
-            if (p->p != nullptr) { cudaFreeHost(p->p); }
-        }
+        release();
         throw;
     }
     frame_of_.assign(options_.slabs, -1);
+    draining_.assign(options_.slabs, 0);
+    unreadable_.assign(options_.slabs, 0);
     frames_.resize(options_.frames);
     free_frames_.reserve(options_.frames);
     for (std::uint32_t f = options_.frames; f-- > 0;) { free_frames_.push_back(f); }
-    writer_ = std::thread([this] { writer_loop(); });
+    writer_  = std::thread([this] { writer_loop(); });
+    drainer_ = std::thread([this] { drain_loop(); });
 }
 
 NvmeTier::~NvmeTier() {
@@ -139,14 +182,28 @@ NvmeTier::~NvmeTier() {
         stop_ = true;
     }
     wake_.notify_all();
+    drain_wake_.notify_all();
+    // The drain thread finishes the drain it is running (its device bytes are still the owner's until
+    // the owner sees it drained) and drops the queued ones.
+    if (drainer_.joinable()) { drainer_.join(); }
     if (writer_.joinable()) { writer_.join(); }
-    for (auto& event : half_done_) {
-        if (event != nullptr) {
-            (void)cudaEventSynchronize(event);
-            cudaEventDestroy(event);
+    for (Drain& d : drains_) {
+        if (d.ready != nullptr) { cudaEventDestroy(d.ready); }
+    }
+    for (auto* events : {&half_done_, &drain_half_}) {
+        for (auto& event : *events) {
+            if (event != nullptr) {
+                (void)cudaEventSynchronize(event);
+                cudaEventDestroy(event);
+            }
         }
     }
-    for (Pinned* p : {&frames_memory_, &bounce_, &descriptors_[0], &descriptors_[1], &descriptors_[2]}) {
+    if (drain_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(drain_stream_);
+        cudaStreamDestroy(drain_stream_);
+    }
+    for (Pinned* p : {&frames_memory_, &bounce_, &descriptors_[0], &descriptors_[1], &descriptors_[2], &drain_bounce_,
+                      &drain_descriptors_[0], &drain_descriptors_[1]}) {
         if (p->p != nullptr) { cudaFreeHost(p->p); }
     }
 }
@@ -176,12 +233,18 @@ void NvmeTier::release_frame(std::uint32_t f) {
 std::int64_t NvmeTier::acquire(std::unique_lock<std::mutex>& lock, std::uint32_t slab, bool wait) {
     std::int64_t f = -1;
     for (;;) {
+        if (draining_[slab] != 0) {
+            // A drain still writes this slab's earlier bytes: the new ones must land after them.
+            if (!wait) { return -1; }
+            wait_urgent(lock);
+            continue;
+        }
         f = frame_of_[slab];
         if (f >= 0) {
             Frame& fr = frames_[static_cast<std::size_t>(f)];
             if (fr.state == State::Writing) {
                 if (!wait) { return -1; }
-                progress_.wait(lock);
+                wait_urgent(lock);
                 continue;
             }
             if (fr.state == State::Clean) { clean_.erase(fr.lru); }
@@ -199,8 +262,8 @@ std::int64_t NvmeTier::acquire(std::unique_lock<std::mutex>& lock, std::uint32_t
             frame_of_[frames_[static_cast<std::size_t>(f)].slab] = -1;
             break;
         }
-        if (!wait || (queue_.empty() && writing_.empty())) { return -1; } // every frame stuck
-        progress_.wait(lock);
+        if (!wait || (queue_.empty() && bulk_queue_.empty() && writing_.empty())) { return -1; } // every frame stuck
+        wait_urgent(lock);
     }
     Frame& fr           = frames_[static_cast<std::size_t>(f)];
     fr.slab             = slab;
@@ -211,9 +274,69 @@ std::int64_t NvmeTier::acquire(std::unique_lock<std::mutex>& lock, std::uint32_t
     return f;
 }
 
-void NvmeTier::forget(std::unique_lock<std::mutex>& lock, std::span<const std::uint32_t> slabs) {
+void NvmeTier::wait_urgent(std::unique_lock<std::mutex>& lock) {
+    ++urgent_;
+    wake_.notify_all();
+    drain_wake_.notify_all();
+    progress_.wait(lock);
+    --urgent_;
+}
+
+NvmeTier::Reading::Reading(NvmeTier& t) : tier(t) {
+    std::lock_guard lock(tier.mutex_);
+    ++tier.reading_;
+}
+
+NvmeTier::Reading::~Reading() {
+    {
+        std::lock_guard lock(tier.mutex_);
+        --tier.reading_;
+    }
+    tier.wake_.notify_all();
+    tier.drain_wake_.notify_all();
+}
+
+void NvmeTier::set_quiet(bool quiet) {
+    std::lock_guard lock(mutex_);
+    if (quiet_ == quiet) { return; }
+    quiet_ = quiet;
+    if (!quiet) {
+        wake_.notify_all();
+        drain_wake_.notify_all();
+    }
+}
+
+void NvmeTier::drain_gate() {
+    std::unique_lock lock(mutex_);
+    drain_wake_.wait(lock, [&] { return may_write(); });
+}
+
+void NvmeTier::copy_direct(std::span<const SlabCopy> copies, cudaStream_t stream) {
+    const std::vector<std::uint32_t> slabs = touched_slabs(copies, options_.slab_bytes, options_.slabs);
+    if (slabs.empty()) { return; }
+    direct_capture(copies, slabs, stream);
+}
+
+void NvmeTier::wait_undrained(std::unique_lock<std::mutex>& lock, std::span<const std::uint32_t> slabs) {
     for (const std::uint32_t slab : slabs) {
-        while (std::find(writing_.begin(), writing_.end(), slab) != writing_.end()) { progress_.wait(lock); }
+        while (draining_[slab] != 0) { wait_urgent(lock); }
+    }
+}
+
+void NvmeTier::check_readable(std::span<const std::uint32_t> slabs) const {
+    for (const std::uint32_t slab : slabs) {
+        if (unreadable_[slab] != 0) {
+            throw std::system_error(std::make_error_code(std::errc::io_error),
+                                    "context cache NVMe tier: a checkpoint's background write failed");
+        }
+    }
+}
+
+void NvmeTier::forget(std::unique_lock<std::mutex>& lock, std::span<const std::uint32_t> slabs) {
+    wait_undrained(lock, slabs);
+    for (const std::uint32_t slab : slabs) {
+        unreadable_[slab] = 0; // written again from here
+        while (std::find(writing_.begin(), writing_.end(), slab) != writing_.end()) { wait_urgent(lock); }
         const std::int64_t f = frame_of_[slab];
         if (f < 0) { continue; }
         frame_of_[slab] = -1;
@@ -237,7 +360,7 @@ void NvmeTier::discard(std::uint32_t slab) noexcept {
     release_frame(static_cast<std::uint32_t>(f));
 }
 
-void NvmeTier::gather(std::vector<GatherCopy>& copies, Pinned& descriptors, cudaStream_t stream) {
+void NvmeTier::gather(std::vector<GatherCopy>& copies, Pinned& descriptors, cudaStream_t stream, bool paced) {
     if (copies.empty()) { return; }
     split_gather_copies(copies, kGatherPiece);
     const std::size_t bytes = copies.size() * sizeof(GatherCopy);
@@ -251,25 +374,18 @@ void NvmeTier::gather(std::vector<GatherCopy>& copies, Pinned& descriptors, cuda
         descriptors.bytes = bytes + bytes / 2;
     }
     std::memcpy(descriptors.p, copies.data(), bytes);
-    gather_copies(std::span<const GatherCopy>(static_cast<const GatherCopy*>(descriptors.p), copies.size()), stream);
+    const std::span<const GatherCopy> list(static_cast<const GatherCopy*>(descriptors.p), copies.size());
+    if (paced) {
+        // About 2 GB/s, five times what the disk takes: the drain keeps up with its writes and the
+        // forward beside it is not stalled behind its device-to-host traffic.
+        gather_copies_paced(list, GatherPace{}, stream);
+    } else {
+        gather_copies(list, stream);
+    }
 }
 
 std::vector<TierFile::Request> NvmeTier::half_requests(std::span<const std::uint32_t> slabs, std::uint32_t h) const {
-    std::vector<TierFile::Request> out;
-    const std::size_t sb = options_.slab_bytes;
-    std::size_t i        = 0;
-    while (i < slabs.size()) {
-        std::size_t j = i + 1;
-        while (j < slabs.size() && slabs[j] == slabs[j - 1] + 1) { ++j; }
-        const std::size_t bytes   = (j - i) * sb;
-        const std::uint64_t first = static_cast<std::uint64_t>(slabs[i]) * sb;
-        std::byte* buffer         = half(h) + i * sb;
-        for (std::size_t done = 0; done < bytes; done += kRequestBytes) {
-            out.push_back({.offset = first + done, .data = buffer + done, .bytes = std::min(kRequestBytes, bytes - done)});
-        }
-        i = j;
-    }
-    return out;
+    return file_requests(slabs, half(h), options_.slab_bytes);
 }
 
 void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t stream) {
@@ -277,7 +393,7 @@ void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
     if (slabs.empty()) { return; }
     const std::size_t sb = options_.slab_bytes;
     if (to_tier) {
-        if (!frames_.empty() && slabs.size() <= frames_.size() / 2) {
+        if (framed(slabs.size())) {
             std::unique_lock lock(mutex_);
             std::vector<std::uint32_t> got;
             bool framed = true;
@@ -288,6 +404,7 @@ void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
                     break;
                 }
                 frames_[static_cast<std::size_t>(f)].state = State::Filling;
+                unreadable_[slab] = 0; // written again from here
                 got.push_back(static_cast<std::uint32_t>(f));
             }
             const auto unwind = [&] {
@@ -329,6 +446,8 @@ void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
     std::vector<std::uint32_t> missing;
     {
         std::unique_lock lock(mutex_);
+        wait_undrained(lock, slabs); // a slab still draining holds its bytes once the drain is done
+        check_readable(slabs);
         for (const std::uint32_t slab : slabs) {
             const std::int64_t f = frame_of_[slab];
             if (f < 0) {
@@ -351,6 +470,9 @@ void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
         }
     }
     const std::size_t batch = options_.bounce_slabs;
+    // A restore waits on these reads; nothing waits on the background writes they would share the disk with.
+    std::optional<Reading> reading;
+    if (!missing.empty()) { reading.emplace(*this); }
     try {
         for (std::size_t b = 0; b * batch < missing.size(); ++b) {
             const auto h = static_cast<std::uint32_t>(b % 2);
@@ -414,9 +536,13 @@ void NvmeTier::read(std::span<const std::uint32_t> slabs, std::span<std::byte> b
     if (bytes.size() != slabs.size() * sb) { throw std::logic_error("context cache: slab read size mismatch"); }
     std::vector<std::pair<std::uint32_t, std::size_t>> missing; // (slab, position)
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         for (std::size_t i = 0; i < slabs.size(); ++i) {
             if (slabs[i] >= options_.slabs) { throw std::logic_error("context cache: a slab outside the NVMe tier"); }
+        }
+        wait_undrained(lock, slabs);
+        check_readable(slabs);
+        for (std::size_t i = 0; i < slabs.size(); ++i) {
             const std::int64_t f = frame_of_[slabs[i]];
             if (f >= 0) {
                 std::memcpy(bytes.data() + i * sb, frame(static_cast<std::uint32_t>(f)), sb);
@@ -428,6 +554,7 @@ void NvmeTier::read(std::span<const std::uint32_t> slabs, std::span<std::byte> b
     if (missing.empty()) { return; }
     std::sort(missing.begin(), missing.end());
     for (auto& event : half_done_) { check(cudaEventSynchronize(event), "bounce"); }
+    const Reading reading(*this);
     const std::size_t batch = options_.bounce_slabs;
     std::size_t at          = 0;
     while (at < missing.size()) {
@@ -493,6 +620,176 @@ void NvmeTier::write(std::span<const std::uint32_t> slabs, std::span<const std::
     }
 }
 
+std::uint64_t NvmeTier::write_async(std::span<const SlabCopy> copies, cudaStream_t after) {
+    Drain d;
+    d.slabs = touched_slabs(copies, options_.slab_bytes, options_.slabs);
+    if (d.slabs.empty()) { return 0; }
+    d.copies.assign(copies.begin(), copies.end());
+    check(cudaEventCreateWithFlags(&d.ready, cudaEventDisableTiming), "cudaEventCreate");
+    if (const cudaError_t status = cudaEventRecord(d.ready, after); status != cudaSuccess) {
+        cudaEventDestroy(d.ready);
+        check(status, "cudaEventRecord");
+    }
+    std::unique_lock lock(mutex_);
+    for (const std::uint32_t slab : d.slabs) {
+        // A frame holds this slab's earlier bytes: dropped (a write of them in flight lands first, and
+        // a queued one is cancelled). An earlier drain of it runs first: drains run in order.
+        while (std::find(writing_.begin(), writing_.end(), slab) != writing_.end()) { wait_urgent(lock); }
+        if (const std::int64_t f = frame_of_[slab]; f >= 0) {
+            frame_of_[slab] = -1;
+            release_frame(static_cast<std::uint32_t>(f));
+        }
+        ++draining_[slab];
+    }
+    d.ticket = next_ticket_++;
+    draining_slabs_ += d.slabs.size();
+    const std::uint64_t ticket = d.ticket;
+    drains_.push_back(std::move(d));
+    lock.unlock();
+    drain_wake_.notify_one();
+    return ticket;
+}
+
+bool NvmeTier::drained(std::uint64_t ticket) const {
+    std::lock_guard lock(mutex_);
+    return ticket <= drained_through_;
+}
+
+void NvmeTier::wait_drained(std::uint64_t ticket) {
+    std::unique_lock lock(mutex_);
+    while (ticket > drained_through_ && !stop_) { wait_urgent(lock); }
+}
+
+std::uint32_t NvmeTier::frames_ready() const {
+    std::lock_guard lock(mutex_);
+    return static_cast<std::uint32_t>(free_frames_.size() + clean_.size());
+}
+
+bool NvmeTier::copy_to_frames_now(std::span<const SlabCopy> copies, cudaStream_t stream) {
+    const std::vector<std::uint32_t> slabs = touched_slabs(copies, options_.slab_bytes, options_.slabs);
+    if (slabs.empty()) { return true; }
+    if (frames_.empty()) { return false; }
+    const std::size_t sb = options_.slab_bytes;
+    std::unique_lock lock(mutex_);
+    if (slabs.size() > free_frames_.size() + clean_.size()) { return false; }
+    std::vector<std::uint32_t> got;
+    const auto unwind = [&] {
+        for (const std::uint32_t f : got) {
+            if (frames_[f].state == State::Filling) {
+                frame_of_[frames_[f].slab] = -1;
+                release_frame(f);
+            }
+        }
+    };
+    for (const std::uint32_t slab : slabs) {
+        const std::int64_t f = acquire(lock, slab, false);
+        if (f < 0) {
+            unwind();
+            return false;
+        }
+        frames_[static_cast<std::size_t>(f)].state = State::Filling;
+        unreadable_[slab] = 0; // written again from here
+        got.push_back(static_cast<std::uint32_t>(f));
+    }
+    std::vector<GatherCopy> gathers;
+    const FrameLookup lookup{&frame_of_, frame(0), sb};
+    translate_slab_copies(copies, sb, true, &frame_address, &lookup, gathers);
+    lock.unlock();
+    try {
+        gather(gathers, descriptors_[0], stream);
+        check(cudaStreamSynchronize(stream), "capture");
+    } catch (...) {
+        lock.lock();
+        unwind();
+        throw;
+    }
+    lock.lock();
+    for (const std::uint32_t f : got) {
+        frames_[f].state = State::Dirty;
+        bulk_queue_.emplace_back(f, frames_[f].generation);
+    }
+    lock.unlock();
+    wake_.notify_one();
+    return true;
+}
+
+bool NvmeTier::draining(std::span<const std::uint32_t> slabs) const {
+    std::lock_guard lock(mutex_);
+    if (draining_slabs_ == 0) { return false; }
+    return std::any_of(slabs.begin(), slabs.end(),
+                       [&](std::uint32_t slab) { return slab < draining_.size() && draining_[slab] != 0; });
+}
+
+std::uint64_t NvmeTier::draining_bytes() const {
+    std::lock_guard lock(mutex_);
+    return draining_slabs_ * options_.slab_bytes;
+}
+
+void NvmeTier::drain(const std::vector<SlabCopy>& copies, const std::vector<std::uint32_t>& slabs, cudaEvent_t ready) {
+    check(cudaStreamWaitEvent(drain_stream_, ready, 0), "drain");
+    const std::size_t sb    = options_.slab_bytes;
+    const std::size_t batch = options_.drain_slabs;
+    const std::size_t count = (slabs.size() + batch - 1) / batch;
+    const std::span<const std::uint32_t> all(slabs);
+    const auto slice = [&](std::size_t b) { return all.subspan(b * batch, std::min(batch, slabs.size() - b * batch)); };
+    const auto base  = [&](std::size_t h) { return static_cast<std::byte*>(drain_bounce_.p) + h * batch * sb; };
+    const auto write_batch = [&](std::size_t b) {
+        check(cudaEventSynchronize(drain_half_[b % 2]), "drain");
+        file_->write(file_requests(slice(b), base(b % 2), sb));
+    };
+    try {
+        for (std::size_t b = 0; b < count; ++b) {
+            const std::size_t h = b % 2;
+            drain_gate(); // a prefill reads the disk: held until it is done, unless something waits for it
+            // Half h's previous batch (b - 2) was written in the previous pass.
+            check(cudaEventSynchronize(drain_half_[h]), "drain");
+            std::vector<GatherCopy> gathers;
+            const BatchLookup lookup{slice(b), base(h), sb};
+            translate_slab_copies(copies, sb, true, &batch_address, &lookup, gathers);
+            gather(gathers, drain_descriptors_[h], drain_stream_, true);
+            check(cudaEventRecord(drain_half_[h], drain_stream_), "event");
+            if (b > 0) { write_batch(b - 1); }
+        }
+        write_batch(count - 1);
+    } catch (...) {
+        (void)cudaStreamSynchronize(drain_stream_);
+        throw;
+    }
+}
+
+void NvmeTier::drain_loop() noexcept {
+    (void)cudaSetDevice(device_);
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        drain_wake_.wait(lock, [&] { return stop_ || (!drains_.empty() && may_write()); });
+        if (stop_) { return; } // the queued drains are dropped with the tier
+        // The front stays queued until it is done (flush() waits for it); only this thread pops.
+        Drain& d = drains_.front();
+        lock.unlock();
+        bool failed = false;
+        try {
+            drain(d.copies, d.slabs, d.ready);
+        } catch (...) { failed = true; }
+        cudaEventDestroy(d.ready);
+        d.ready = nullptr;
+        lock.lock();
+        for (const std::uint32_t slab : d.slabs) {
+            --draining_[slab];
+            // The last drain of a slab decides: a later write clears it again (forget, acquire).
+            unreadable_[slab] = failed ? 1 : 0;
+        }
+        if (failed) {
+            ++stats_.write_failures;
+        } else {
+            stats_.slabs_written += d.slabs.size();
+        }
+        draining_slabs_ -= d.slabs.size();
+        drained_through_ = d.ticket;
+        drains_.pop_front();
+        progress_.notify_all();
+    }
+}
+
 NvmeTier::Stats NvmeTier::stats() const {
     std::lock_guard lock(mutex_);
     Stats out  = stats_;
@@ -507,24 +804,30 @@ NvmeTier::Stats NvmeTier::stats() const {
 
 void NvmeTier::flush() {
     std::unique_lock lock(mutex_);
-    progress_.wait(lock, [&] {
-        if (!writing_.empty()) { return false; }
-        return std::none_of(queue_.begin(), queue_.end(), [&](const auto& entry) {
+    const auto done = [&] {
+        if (!writing_.empty() || !drains_.empty()) { return false; }
+        const auto dirty = [&](const auto& entry) {
             return frames_[entry.first].generation == entry.second && frames_[entry.first].state == State::Dirty;
-        });
-    });
+        };
+        return std::none_of(queue_.begin(), queue_.end(), dirty) && std::none_of(bulk_queue_.begin(), bulk_queue_.end(), dirty);
+    };
+    while (!done()) { wait_urgent(lock); }
 }
 
 void NvmeTier::writer_loop() noexcept {
     std::unique_lock lock(mutex_);
     for (;;) {
-        wake_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+        // A capture's own frames are written at once, as they always were; a large capture's staged frames
+        // (bulk) only when nothing is running, or something waits for them.
+        wake_.wait(lock, [&] { return stop_ || !queue_.empty() || (!bulk_queue_.empty() && may_write()); });
         if (stop_) { return; }
         std::vector<std::uint32_t> taken;
         std::vector<TierFile::Request> requests;
-        while (!queue_.empty() && taken.size() < kWriteBatch) {
-            const auto [f, generation] = queue_.front();
-            queue_.pop_front();
+        const bool bulk = queue_.empty();
+        auto& from      = bulk ? bulk_queue_ : queue_;
+        while (!from.empty() && taken.size() < kWriteBatch) {
+            const auto [f, generation] = from.front();
+            from.pop_front();
             Frame& fr = frames_[f];
             if (fr.generation != generation || fr.state != State::Dirty) { continue; }
             fr.state = State::Writing;

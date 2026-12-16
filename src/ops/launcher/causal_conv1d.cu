@@ -19,6 +19,14 @@ static_assert(kCausalConvChannelTile * kCausalConvParallelMaxTokens <= 1024,
               "small-T block would exceed 1024 threads");
 namespace {
 
+// Volta (volta-revival port): the 16-byte prefill and the small-T pairs routes. Other cards keep
+// the routes they had before the port.
+#if defined(NINFER_SM70)
+constexpr bool kVoltaRoutes = true;
+#else
+constexpr bool kVoltaRoutes = false;
+#endif
+
 int grid_for(std::int64_t n, int block, const char* label) {
     const std::int64_t grid = div_up(n, static_cast<std::int64_t>(block));
     if (grid > std::numeric_limits<int>::max()) {
@@ -54,9 +62,18 @@ void causal_conv1d_prefill_launch(const Tensor& x, const Tensor& weight,
     const auto out_state_addr   = reinterpret_cast<std::uintptr_t>(conv_state_out.data);
     const auto out_addr         = reinterpret_cast<std::uintptr_t>(out.data);
 
-    if (((x_addr | w_addr | in_addr | out_state_addr | out_addr) & (alignof(__nv_bfloat162) - 1)) ==
-            0 &&
-        (C & 1) == 0) {
+    if (kVoltaRoutes && ((x_addr | w_addr | in_addr | out_state_addr | out_addr) & 15U) == 0 && (C & 7) == 0 &&
+        T >= 16) {
+        const CausalConvContiguousOutput<uint4> out_map{reinterpret_cast<uint4*>(out.data), C / 8};
+        const dim3 grid(grid_for(C / 8, kPairBlock, "prefill vec8"),
+                        grid_for(T, kCausalConvPrefillTokenTile, "prefill vec8 tokens"));
+        causal_conv1d_prefill_vec8_kernel<<<grid, kPairBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (((x_addr | w_addr | in_addr | out_state_addr | out_addr) & (alignof(__nv_bfloat162) - 1)) ==
+                   0 &&
+               (C & 1) == 0) {
         const CausalConvContiguousOutput<__nv_bfloat162> out_map{
             reinterpret_cast<__nv_bfloat162*>(out.data), C / 2};
         causal_conv1d_prefill_pairs_kernel<<<prefill_output_grid_for(C / 2, T, kPairBlock),
@@ -110,6 +127,26 @@ void smallt_split_launch(const Tensor& x, const Tensor& weight, const Tensor& co
         throw std::invalid_argument("causal_conv1d: split geometry does not cover the channels");
     }
     const dim3 block(kCausalConvChannelTile, static_cast<unsigned int>(T));
+    const auto align_mask = reinterpret_cast<std::uintptr_t>(x.data) |
+                            reinterpret_cast<std::uintptr_t>(weight.data) |
+                            reinterpret_cast<std::uintptr_t>(conv_state_in.data) |
+                            reinterpret_cast<std::uintptr_t>(conv_state_out.data) |
+                            reinterpret_cast<std::uintptr_t>(out0.data) |
+                            reinterpret_cast<std::uintptr_t>(out1.data) |
+                            reinterpret_cast<std::uintptr_t>(out2.data);
+    if (kVoltaRoutes && (align_mask & (alignof(__nv_bfloat162) - 1)) == 0 && (Rows0 % 2) == 0 &&
+        (Rows1 % 2) == 0 && (Rows2 % 2) == 0) {
+        const int grid = grid_for(C / 2, kCausalConvChannelTile, "small-T pairs") + (gate.n > 0 ? 1 : 0);
+        const CausalConvSplitOutput3<__nv_bfloat162, Rows0 / 2, Rows1 / 2, Rows2 / 2> out_map{
+            reinterpret_cast<__nv_bfloat162*>(out0.data), reinterpret_cast<__nv_bfloat162*>(out1.data),
+            reinterpret_cast<__nv_bfloat162*>(out2.data)};
+        causal_conv1d_smallt_pairs_kernel<<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<const __nv_bfloat16*>(conv_state_in.data),
+            static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, gate);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const int grid = grid_for(C, kCausalConvChannelTile, "small-T") + (gate.n > 0 ? 1 : 0);
 
     const CausalConvSplitOutput3<__nv_bfloat16, Rows0, Rows1, Rows2> out_map{
@@ -155,14 +192,33 @@ void prefill_split_launch(const Tensor& x, const Tensor& weight, const Tensor& c
         throw std::invalid_argument("causal_conv1d: split geometry does not cover the channels");
     }
 
-    const CausalConvSplitOutput3<__nv_bfloat162, Rows0 / 2, Rows1 / 2, Rows2 / 2> out_map{
-        reinterpret_cast<__nv_bfloat162*>(out0.data), reinterpret_cast<__nv_bfloat162*>(out1.data),
-        reinterpret_cast<__nv_bfloat162*>(out2.data)};
-    causal_conv1d_prefill_pairs_kernel<<<prefill_output_grid_for(C / 2, T, kPairBlock), kPairBlock,
-                                         0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
-        static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T);
-    CUDA_CHECK(cudaGetLastError());
+    const auto align_mask = reinterpret_cast<std::uintptr_t>(x.data) |
+                            reinterpret_cast<std::uintptr_t>(weight.data) |
+                            reinterpret_cast<std::uintptr_t>(conv_state_in.data) |
+                            reinterpret_cast<std::uintptr_t>(out0.data) |
+                            reinterpret_cast<std::uintptr_t>(out1.data) |
+                            reinterpret_cast<std::uintptr_t>(out2.data);
+    if (kVoltaRoutes && (align_mask & 15U) == 0 && (Rows0 % 8) == 0 && (Rows1 % 8) == 0 && (Rows2 % 8) == 0 &&
+        T >= 16) {
+        const CausalConvSplitOutput3<uint4, Rows0 / 8, Rows1 / 8, Rows2 / 8> out_map{
+            reinterpret_cast<uint4*>(out0.data), reinterpret_cast<uint4*>(out1.data),
+            reinterpret_cast<uint4*>(out2.data)};
+        const dim3 grid(grid_for(C / 8, kPairBlock, "prefill split vec8"),
+                        grid_for(T, kCausalConvPrefillTokenTile, "prefill split vec8 tokens"));
+        causal_conv1d_prefill_vec8_kernel<<<grid, kPairBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        const CausalConvSplitOutput3<__nv_bfloat162, Rows0 / 2, Rows1 / 2, Rows2 / 2> out_map{
+            reinterpret_cast<__nv_bfloat162*>(out0.data), reinterpret_cast<__nv_bfloat162*>(out1.data),
+            reinterpret_cast<__nv_bfloat162*>(out2.data)};
+        causal_conv1d_prefill_pairs_kernel<<<prefill_output_grid_for(C / 2, T, kPairBlock), kPairBlock,
+                                             0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     causal_conv1d_prefill_state_kernel<<<grid_for(C, kChannelBlock, "prefill state"), kChannelBlock,
                                          0, stream>>>(

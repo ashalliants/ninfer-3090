@@ -607,8 +607,13 @@ public:
 
     [[nodiscard]] Admission capture_admission(Program&, OwnerToken owner, const Base& base,
                                               std::uint32_t frontier,
-                                              bool inherit_private = true) const {
-        const auto demand = demand_priority(base.prefix_shortlist_key(frontier));
+                                              bool inherit_private = true) {
+        auto demand = demand_priority(base.prefix_shortlist_key(frontier));
+        // extended_demand: Volta builds only (volta-revival port); other cards price a capture by its own
+        // position's demand, as before the port.
+#if defined(NINFER_SM70)
+        if (!demand.reused) { demand = extended_demand(owner, base, frontier); }
+#endif
         // A recurrent continuation's heat can rank its owner, but a new optional point
         // has not itself demonstrated repeat demand. Its added coverage remains bounded.
         auto priority = demand;
@@ -1220,6 +1225,8 @@ private:
         std::uint64_t request_id;
         CacheRetentionPriority priority;
         std::uint64_t observed_at;
+        // The dialogue extended_demand() credited for extending this prompt (0: none yet).
+        OwnerToken extended_by = 0;
     };
 
     void remember_demand(const DemandKey& key, std::uint64_t request_id,
@@ -1243,6 +1250,55 @@ private:
             demand_.erase(oldest);
         }
         demand_.push_back({key, request_id, adopted.value_or(CacheRetentionPriority{}), ++clock_});
+    }
+
+    // The position a demand key ends at, when the key type records one.
+    [[nodiscard]] static std::optional<std::uint32_t> key_frontier(const DemandKey& key) {
+        if constexpr (requires { key.frontier; }) {
+            return static_cast<std::uint32_t>(key.frontier);
+        } else if constexpr (requires { key.size(); }) {
+            return static_cast<std::uint32_t>(key.size());
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    // Demand a capture at `frontier` has because its prompt extends a prompt an earlier request
+    // processed, which no checkpoint this request resumed from covers: another question after a
+    // document whose checkpoint was not kept, or a dialogue's next turn after its last one was
+    // refused. Such a prompt is in use, not a one-off. Without this, those captures each sat at
+    // a position nobody had asked for before (their own prompt's end), so they were priced as
+    // one-offs, and a Host tier holding older, longer one-offs refused them every turn: each
+    // turn re-read the whole document. A prompt extending what it resumed from (a refinement of
+    // a kept dialogue) gains no demand here, nor do positions this request itself captures.
+    //
+    // One dialogue per earlier prompt: a capture sits at its own prompt's end, so it serves the
+    // dialogue that extends it, not a sibling that branches off the earlier prompt (a different
+    // question after the same document). Crediting every sibling would write a checkpoint per
+    // question that no later request resumes from.
+    [[nodiscard]] CacheRetentionPriority extended_demand(OwnerToken owner, const Base& base,
+                                                         std::uint32_t frontier) {
+        CacheRetentionPriority out;
+        Demand* credited = nullptr;
+        const auto* holder   = find_owner(owner);
+        const auto covered   = holder ? holder->proven_frontier : 0U;
+        const auto& own      = base.capture_frontiers();
+        for (auto& entry : demand_) {
+            const auto at = key_frontier(entry.key);
+            if (!at || *at >= frontier || *at < covered + kExtendedDemandTokens ||
+                std::find(own.begin(), own.end(), *at) != own.end()) {
+                continue;
+            }
+            if (entry.extended_by != 0 && entry.extended_by != owner) { continue; }
+            const auto mine = base.prefix_shortlist_key(*at);
+            if (!mine || !(*mine == entry.key)) { continue; }
+            if (!out.reused || entry.observed_at > out.last_demand) {
+                out      = {.reused = true, .last_demand = entry.observed_at};
+                credited = &entry;
+            }
+        }
+        if (credited && owner != 0) { credited->extended_by = owner; }
+        return out;
     }
 
     [[nodiscard]] CacheRetentionPriority demand_priority(std::optional<DemandKey> key) const {
@@ -2807,6 +2863,9 @@ private:
     // Shared anchors whose retirement a waiting request's hold refused; retried when a hold ends.
     std::vector<Handle> retire_deferred_;
     static constexpr std::size_t kDemandCapacity = 256;
+    // Uncovered tokens an earlier prompt must add for a later one extending it to count as
+    // demand: chat framing and a common system prompt are shorter.
+    static constexpr std::uint32_t kExtendedDemandTokens = 1024;
     std::vector<Demand> demand_;
     std::uint64_t clock_   = 0;
     std::uint64_t ordinal_ = 0;

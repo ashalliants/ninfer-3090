@@ -21,6 +21,7 @@ std::optional<std::uint32_t> RamSlots::acquire(ExpertKey key) {
     const std::uint32_t slot = free_.back();
     free_.pop_back();
     slot_.emplace(key, slot);
+    high_ = std::max<std::size_t>(high_, std::size_t{slot} + 1);
     return slot;
 }
 
@@ -68,6 +69,13 @@ std::uint32_t Residency::layer_of(ExpertKey key) const {
     return key / experts_;
 }
 
+bool Residency::acquire(std::uint32_t layer, ExpertKey key) {
+    const auto slot = slots_[layer].acquire(key);
+    if (!slot) { return false; }
+    if (on_slot_) { on_slot_(layer, (static_cast<std::uint64_t>(*slot) + 1) * slots_[layer].stride()); }
+    return true;
+}
+
 void Residency::mark(ExpertKey key) {
     if (!changed_[key]) {
         changed_[key] = 1;
@@ -90,7 +98,7 @@ void Residency::place_vram(ExpertKey key, std::uint32_t frame) {
 std::uint64_t Residency::place_ram(ExpertKey key) {
     const std::uint32_t layer = layer_of(key);
     if (frame_[key] >= 0 || state_[key] != kNone) { throw std::logic_error("partial residency: key placed twice"); }
-    if (!slots_[layer].acquire(key)) {
+    if (!acquire(layer, key)) {
         throw std::logic_error("partial residency: layer " + std::to_string(layer) + " has no free RAM slot");
     }
     state_[key] = kInRam;
@@ -105,6 +113,12 @@ void Residency::publish(ExpertKey key, std::uint32_t frame) {
     if (state_[key] != kInRam) { throw std::logic_error("partial residency: published without a RAM copy"); }
     frame_[key] = static_cast<std::int32_t>(frame);
     touch(key / experts_); // a new copy to reclaim
+}
+
+void Residency::relocate(ExpertKey key, std::uint32_t frame) {
+    (void)layer_of(key);
+    if (frame_[key] < 0) { throw std::logic_error("partial residency: relocated a non-resident key"); }
+    frame_[key] = static_cast<std::int32_t>(frame);
 }
 
 bool Residency::reserve_eviction(ExpertKey key, const Score* score) {
@@ -169,7 +183,7 @@ std::optional<std::uint64_t> Residency::evict(ExpertKey key) {
         touch(layer);
         return std::nullopt;
     }
-    if (!slots_[layer].acquire(key)) {
+    if (!acquire(layer, key)) {
         throw std::logic_error("partial residency: an eviction found no RAM slot for its write-back");
     }
     if (leaving_[key] && reserved_[layer] > 0) { --reserved_[layer]; }

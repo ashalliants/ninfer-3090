@@ -217,8 +217,7 @@ void require_fp8_metadata(const Weight& table, const Tensor& out) {
     (void)detail::validate_fp8_weight(table, "embedding");
 }
 
-// A ggml_blocks_v1 table of 256-value blocks (`name`, `block_bytes` each): rows of D/256 blocks,
-// codes only (scales live in the blocks).
+// A ggml_blocks_v1 table stores its codes and scales together in each block.
 void require_ggml_metadata(const Weight& table, const Tensor& out, const std::string& name, std::uint64_t block_bytes,
                            std::int64_t block_values = 256) {
     require_weight_2d(table);
@@ -340,14 +339,19 @@ void embedding_split(const Tensor& ids, const Weight& hot, const Weight& cold, s
     require_ids_shape(ids);
     require_out_shape(ids, out);
     if (hot.qtype != cold.qtype ||
-        (cold.qtype != QType::GGML_IQ4_XS && cold.qtype != QType::GGML_Q6_K && cold.qtype != QType::Q4_G64_FP16)) {
+        (cold.qtype != QType::GGML_IQ4_XS && cold.qtype != QType::GGML_Q6_K &&
+         cold.qtype != QType::GGML_Q8_0 && cold.qtype != QType::Q4_G64_FP16)) {
         throw std::invalid_argument(
-            "embedding_split: both planes must be GGML IQ4_XS, both GGML Q6_K or both Q4_G64_FP16");
+            "embedding_split: both planes must share format GGML IQ4_XS, GGML Q6_K, GGML Q8_0 or Q4_G64_FP16");
     }
     switch (cold.qtype) {
     case QType::GGML_Q6_K:
         require_ggml_metadata(hot, out, "Q6_K", 210);
         require_ggml_metadata(cold, out, "Q6_K", 210);
+        break;
+    case QType::GGML_Q8_0:
+        require_ggml_metadata(hot, out, "Q8_0", 34, 32);
+        require_ggml_metadata(cold, out, "Q8_0", 34, 32);
         break;
     case QType::Q4_G64_FP16:
         require_q4_metadata(hot, out);
@@ -369,6 +373,9 @@ void embedding_split(const Tensor& ids, const Weight& hot, const Weight& cold, s
     switch (cold.qtype) {
     case QType::GGML_Q6_K:
         detail::embed_gather_ggml_q6_k_split_launch(ids, hot, cold, hot_rows, out, stream);
+        break;
+    case QType::GGML_Q8_0:
+        detail::embed_gather_ggml_q8_0_split_launch(ids, hot, cold, hot_rows, out, stream);
         break;
     case QType::Q4_G64_FP16:
         detail::embed_gather_q4_split_launch(ids, hot, cold, hot_rows, out, stream);

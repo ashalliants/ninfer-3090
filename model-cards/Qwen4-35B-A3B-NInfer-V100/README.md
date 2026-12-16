@@ -188,16 +188,23 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
   156.4 against 157.2 (unchanged). The files here carry the new drafter since 2026-12-07 (see
   [Files](#files)); the launcher's MTP-alone default is now 3 drafts. The other figures on this card were measured
   with the earlier drafter.
-- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter; `NINFER_NGRAM=off` drops them): when the
-  text being written already appears in the request, a round verifies up to 7 copied tokens instead of the
-  drafter's guess. Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s
+- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter, and since 2026-12-16 beside MTP alone; `NINFER_NGRAM=off` drops them): when the
+  text being written already appears in the request, a round verifies up to 15 copied tokens instead of the
+  drafter's guess (7 before the 2026-12-16 build; on the router's Q5_K/Q6_K requant an edited Python file now decodes at
+  437-439 tok/s and a shell script at 532-537, against 280-297 and 330-344 with 7-token rounds). Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s
   against 293.2 (+18%), a shell script 308.9 against 239.5 (+29%); code 193.1 against 194.1 and story 111.0
-  against 110.9. Answers byte-identical with and without copies.
+  against 110.9. Answers byte-identical with and without copies. Beside MTP alone (`--spec mtp --draft-tokens 3
+  --ngram-draft-tokens 15`, Q5_K/Q6_K requant, 2026-12-16): edited Python file 494-511 tok/s and shell script 543-547
+  against 217 and 221 with MTP3 alone; code 195-197 against 201, story 121 both ways.
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
 - **Prefill**, real text (2026-12-07): 1.55k tok/s at 24.7K tokens and 1.62k at 99K (24.7K in 15.9 s, 99K in 61.4 s,
   `NINFER_SM70_TENSOR_CORES=1` as the launcher sets); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+  Builds whose experts all fit in VRAM prefill faster with the prompt kernels ported from
+  [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (2026-12-16, 200 W, A B B A): a Q5_K/Q6_K-expert
+  requant of this build (`tools/convert/requant_experts.py`) **4,821 tok/s** at 37.6K and 4,738 at 72.8K, against
+  2,846 and 2,700 before; Unsloth's UD-Q4_K_XL 4,840 at 7.9K. This Q8_0 build was not re-measured on the port.
 - **Follow-up turns** (2026-12-07): with one lane the next turn of a conversation continues from the state
   left on the GPU instead of restoring it from RAM. On a 144K-token agentic chat each follow-up reached its
   first token in 0.79-0.98 s, against 1.3-1.5 s with the restore (A B B A, identical replies, measured on a

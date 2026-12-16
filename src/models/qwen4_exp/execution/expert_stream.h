@@ -42,9 +42,12 @@ struct ExpertStreamShare {
 class ExpertStream {
 public:
     // Layer l's pinned host bank (device-copyable by DMA) and its record stride.
+    // With partial RAM residency, `records` is null and `host_slots` points to the host [experts]
+    // slot table whose non-null entries are pinned host records of `stride` bytes.
     struct Bank {
-        const std::uint8_t* records = nullptr;
-        std::uint64_t stride        = 0;
+        const std::uint8_t* records           = nullptr;
+        std::uint64_t stride                  = 0;
+        const std::uint8_t* const* host_slots = nullptr;
     };
 
     // frame_base / frame_stride: the expert cache's frame pool, which holds the ring.
@@ -68,9 +71,9 @@ public:
     void begin(const std::int32_t* residency, std::int32_t* tables, std::uint32_t ring_first, std::uint32_t ring_frames,
                cudaStream_t compute, Share share = {});
     [[nodiscard]] bool active() const noexcept { return active_; }
-    // Whether every non-resident expert of every layer streams this chunk: a half holds a layer's
-    // every expert and no cold set was left out.
-    [[nodiscard]] bool covers_all() const noexcept { return half_ >= experts_ && !left_cold_; }
+    // Whether every non-resident expert of every layer streams this chunk: none exceeded the ring
+    // half and no cold set was left out.
+    [[nodiscard]] bool covers_all() const noexcept { return chunk_left_ == 0 && !left_cold_; }
     // Layer l's frame table for the chunk (device).
     [[nodiscard]] const std::int32_t* table(std::uint32_t layer) const noexcept;
     // Before layer `layer`'s experts: `compute` waits for the layer's copies.
@@ -113,6 +116,7 @@ private:
     bool active_    = false;
     bool uploading_ = false;
     bool left_cold_ = false; // this chunk left a cold set out of some layer
+    std::uint64_t chunk_left_ = 0; // non-resident experts beyond a half's capacity in this chunk
     std::vector<std::uint8_t> cold_; // scratch: one layer's cold mask
     Stats stats_;
 };
