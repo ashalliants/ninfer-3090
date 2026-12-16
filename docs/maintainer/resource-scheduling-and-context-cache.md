@@ -205,6 +205,8 @@ import 时才确定，碎片化的 Host tier 会拆成更多次复制。未实�
   指定位置解释，不改成内容边界。
 - Responses 展开存储历史并规范化本次输入后应用策略；原始存储输入不携带新增自动 marker。
 - 允许模型自动结构位置的其他输入，Frontend 可提供 leading instructions、tools 等有限机会。
+- Qwen3.5 系列：最后一条 user 消息之前的历史末端也是结构机会（同一文档的不同问题、重新生成、并行请求共享它）；
+  若某次请求从更近的检查点恢复、该边界只多省不到 512 token（普通的下一轮对话），binding 不为它做 capture。
 
 Source provenance、tokenizer 的精确 frontier 和完整媒体范围共同决定位置是否有效。字符串追加
 可能改变 BPE 尾 token，因此 source-part 位置仍须通过真实前缀匹配。协议参数见 [Serving](../serving.md)。
