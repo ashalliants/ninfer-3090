@@ -1290,7 +1290,7 @@ tok/s against master's 193 / 117 / 144, the UD-Q4_K_XL build 179 / 127 / 158 aga
 Quality, on the router's Q5_K/Q6_K requant with the router flags: against a reference with FP32 math (master with `NINFER_SM70_TENSOR_CORES=0`), over 28 prompts
 and the top 20 logprobs, the port's mean KL is **0.0100** and master's with the tensor cores 0.0153 (lower
 is closer). On a 190-item task set (GSM8K 148, AIME25 19, tool calls 9) the port scores 176/190 and
-master 175/190. Flash-Next's prefill did not change (900-938 tok/s at 8K on both builds).
+master 175/190. Flash-Next's prefill did not change (900-938 tok/s at 8K on both builds). Returning an edited file is faster too: a copy round now verifies up to 15 copied tokens instead of 7 (every op on the `sm_70` verify path is column-exact to 16; `ninfer_qwen4_exp_ngram_copy_test` passes at 15 with ids identical to plain decoding). Q5_K/Q6_K, router flags (DFlash2 + MTP + n-gram copies), greedy, 1,024 tokens, A B B A: an edited Python file **437-439 tok/s** against 280-297 and an edited shell script **532-537** against 330-344, byte-identical output.
 
 RTX 3090: NOT RUN (every change is `sm_70` only; an RTX 3090 build takes master's code).
 
