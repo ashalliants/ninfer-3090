@@ -39,6 +39,7 @@ re-measured. Decode is unchanged to slightly better, following the drafts accept
 Q5_K/Q6_K 204-205 / 118 / 159 against 193 / 117 / 144; UD-Q4_K_XL 179 / 127 / 158 against 167 / 122.5 / 145).
 Quality on Qwen4-35B-A3B (the router's Q5_K/Q6_K requant): KL to an FP32-math reference (master, `NINFER_SM70_TENSOR_CORES=0`; 28 prompts, top 20
 logprobs) 0.0100 against master's 0.0153; a 190-item task set (GSM8K, AIME25, tool calls) 176/190 against 175/190.
+Returning an edited file is faster too: a copy round now verifies up to 15 copied tokens instead of 7 (every op on the `sm_70` verify path is column-exact to 16; `ninfer_qwen4_exp_ngram_copy_test` passes at 15 with ids identical to plain decoding). Q5_K/Q6_K, router flags (DFlash2 + MTP + n-gram copies), greedy, 1,024 tokens, A B B A: an edited Python file **437-439 tok/s** against 280-297 and an edited shell script **532-537** against 330-344, byte-identical output.
 Details in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an RTX 3090 build takes master's code).
 
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B with Qwen's updated MTP weights (2026-12-07)
