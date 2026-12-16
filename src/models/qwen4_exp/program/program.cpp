@@ -153,6 +153,16 @@ inline std::uint32_t copy_drafts(const ProgramOptions& o) noexcept {
     }();
     return std::min(o.ngram_draft_tokens, cap);
 }
+// A copy round's width when the VRAM expert cache holds under 95% of the routed experts (Flash-Next's
+// IQ3 build on a Tesla V100): a 16-column round routes to several times the experts a 4-column MTP round
+// does, and the misses cost more than the longer copy saves. Measured 2026-12-16 (Flash-Next, MTP3, 200 W,
+// greedy, the n-gram table loaded): copy windows 15 / 7 / 3 gave 55 / 76 / 79 tok/s on an edited Python
+// file and 88 / 122 / 99 on a shell script, against 71 and 87 without copies. NINFER_MAX_COPY_DRAFTS wins.
+constexpr std::uint32_t kPartialCacheCopyDrafts = 7;
+inline bool copy_cap_overridden() noexcept {
+    const char* env = std::getenv("NINFER_MAX_COPY_DRAFTS");
+    return env != nullptr && *env != '\0';
+}
 namespace detail {
 
 using Clock = std::chrono::steady_clock;
@@ -6837,8 +6847,14 @@ private:
                     L().ngram->index_prompt(std::span<const TokenId>(L().history.data(), L().prompt_tokens), 0, {});
                 }
             }
+            std::uint32_t copy_cap = copy_drafts(options_);
+            if (!copy_cap_overridden() && residency_ != nullptr && c_.moe &&
+                std::uint64_t{residency_->frames()} * 100U <
+                    std::uint64_t{c_.num_hidden_layers} * static_cast<std::uint64_t>(c_.moe->experts) * 95U) {
+                copy_cap = std::min(copy_cap, kPartialCacheCopyDrafts);
+            }
             const auto copy_window = static_cast<std::uint32_t>(
-                std::min<std::int32_t>(room_limit, static_cast<std::int32_t>(copy_drafts(options_))));
+                std::min<std::int32_t>(room_limit, static_cast<std::int32_t>(copy_cap)));
             const auto neural = static_cast<std::uint32_t>(dflash2_ ? std::min(limit, dflash2_->max_drafts()) : limit);
             if (copy_window > 0) {
                 ngram_copy_ = L().ngram->propose_for_round(L().history, copy_window, neural,
