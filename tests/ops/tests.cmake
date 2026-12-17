@@ -247,6 +247,16 @@ ninfer_add_op_test(ninfer_softmax_attention_test
 
 ninfer_add_test_variant(ninfer_softmax_attention_nvfp4_test
   ninfer_softmax_attention_test --nvfp4-only)
+# Causal grouped-query attention for the [D=128, Hq=48, Hkv=8] profile (Nanbeige). Self-contained
+# suite: builds a BF16 paged cache on the device and checks the append and cached paths against the
+# FP64 oracle. Kept separate so the D256 suite's kHeadDim stays untouched.
+ninfer_add_op_test(ninfer_causal_gqa_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_gqa.cpp"
+  LIBRARIES ninfer_ops)
+
+add_test(NAME ninfer_softmax_attention_nvfp4_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --nvfp4-only)
 
 ninfer_add_test_variant(ninfer_softmax_attention_k8v4_test
   ninfer_softmax_attention_test --k8v4-only)

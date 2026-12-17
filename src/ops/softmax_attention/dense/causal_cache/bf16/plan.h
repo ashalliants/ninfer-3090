@@ -21,13 +21,18 @@ struct Bf16KvCausalPlan {
 };
 
 // Registered BF16 head geometries, keyed by query heads: 24 -> [256,24,4], 16 -> [256,16,2],
-// 32 -> [128,32,2]. Returns 0 for any other count.
+// 32 -> [128,32,2], 48 -> [128,48,8]. Returns 0 for any other count.
 constexpr int bf16_kv_head_dim(int query_heads) {
-    return query_heads == 24 || query_heads == 16 ? 256 : query_heads == 32 ? 128 : 0;
+    return query_heads == 24 || query_heads == 16 ? 256
+           : query_heads == 32 || query_heads == 48 ? 128
+                                                     : 0;
 }
 
 constexpr int bf16_kv_kv_heads(int query_heads) {
-    return query_heads == 24 ? 4 : query_heads == 16 || query_heads == 32 ? 2 : 0;
+    return query_heads == 24 ? 4
+           : query_heads == 16 || query_heads == 32 ? 2
+           : query_heads == 48                       ? 8
+                                                     : 0;
 }
 
 // sliding_window: 0 for global causal attention, otherwise the window in keys (see
