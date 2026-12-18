@@ -35,6 +35,7 @@
 #include "ops/linear/common/sm70_tensor_core.h"
 #include "ninfer/ops/softmax_attention.h"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -96,17 +97,57 @@ void log_projection_decision(const char* name, int n, int k, int tokens, bool us
                  used_tc ? "tensor-core" : "fallback (FP32)");
 }
 
+// Whether the cuBLAS BF16 GEMM route is opted in for wide-K projections. Default on;
+// NINFER_NANBEIGE_CUBLAS_LINEAR=0 disables it (for A/B against the FP32 path). Read once.
+bool cublas_linear_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NANBEIGE_CUBLAS_LINEAR");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+// out[n, t] = sum_k W[n, k] * x[k, t] via cuBLAS BF16 GEMM (FP32 accumulate, BF16 out).
+// All tensors are BF16, dim0-fastest (= column-major): W is [K, N] (k fastest), so the product
+// is W^T * X in cuBLAS terms. Graph-capturable like the other routes.
+void cublas_bf16_linear(cublasHandle_t handle, const Tensor& x, const Tensor& w, Tensor& out, cudaStream_t stream) {
+    const int n = out.ne[0];
+    const int t = out.ne[1];
+    const int k = x.ne[0];
+    const float alpha = 1.f, beta = 0.f;
+    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS ||
+        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, t, k, &alpha,
+                     w.data, CUDA_R_16BF, k,
+                     x.data, CUDA_R_16BF, k,
+                     &beta, out.data, CUDA_R_16BF, n,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("nanbeige forward: cuBLAS BF16 projection failed");
+    }
+}
+
+// The K above which projection_fp32's wide mapping (no K-sized state) is measured much slower
+// than cuBLAS BF16 at decode shapes (NB-013 micro-benchmark: o-proj K=6144 and down K=5376
+// slices ran 3.3-3.8x slower via the wide mapping at T=1).
+constexpr int kCublasWideKThreshold = 5120;
+
 // Fills `out` (BF16 [N, T]) with `weight @ x` (x BF16 [K, T]). Tries the sm_70 tensor-core route first;
-// when it does not admit (or is disabled) it falls back to the FP32 project + cast path. Logs the route
-// chosen once per shape and records per-shape counts.
+// when it does not admit (or is disabled), wide-K projections (K > kCublasWideKThreshold) take the
+// cuBLAS BF16 GEMM, and the rest fall back to the FP32 project + cast path. Logs the route chosen
+// once per shape and records per-shape counts.
 void tc_or_fp32_linear(const char* name, const Tensor& x, const Weight& weight, const Tensor& weight_tensor,
-                       Tensor& out, DeviceArena* workspace, cudaStream_t stream) {
+                       Tensor& out, DeviceArena* workspace, cudaStream_t stream, cublasHandle_t cublas) {
     const int n = weight.n;
     const int k = weight.k;
     const int tokens = x.ne[1];
     if (tc_linear_enabled() && ops::detail::bf16_tensor_core_linear(x, weight, out, workspace, stream)) {
         g_projection_stats[name].tensor_core++;
         log_projection_decision(name, n, k, tokens, true);
+        return;
+    }
+    if (cublas != nullptr && cublas_linear_enabled() && k > kCublasWideKThreshold) {
+        cublas_bf16_linear(cublas, x, weight_tensor, out, stream);
+        g_projection_stats[name].fallback++;
+        log_projection_decision(name, n, k, tokens, false);
         return;
     }
     Tensor fp32 = workspace->alloc(DType::FP32, {n, tokens});
@@ -233,9 +274,13 @@ struct Forward::Impl {
     DeviceExecutionView capture_execution;
     cudaGraphExec_t decode_graph     = nullptr;
 
+    // cuBLAS handle for the wide-K BF16 projection route (NB-013); null when disabled.
+    cublasHandle_t cublas = nullptr;
+
     ~Impl() {
         if (decode_graph != nullptr) { cudaGraphExecDestroy(decode_graph); }
         if (capture_stream != nullptr) { cudaStreamDestroy(capture_stream); }
+        if (cublas != nullptr) { cublasDestroy(cublas); }
     }
 
     // Runs `body(stream)`: directly, or (when `use`) as the whole-step graph `exec`, captured from
@@ -287,6 +332,9 @@ struct Forward::Impl {
 Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream)
     : impl_(std::make_unique<Impl>(model, options, stream)) {
     Impl& impl = *impl_;
+    if (cublas_linear_enabled() && cublasCreate(&impl.cublas) != CUBLAS_STATUS_SUCCESS) {
+        impl.cublas = nullptr; // wide-K projections fall back to FP32
+    }
 
     const TextConfig& c = impl.model.config();
     const std::int32_t head_dim = c.head_dim;
@@ -435,13 +483,13 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             // NB-010: tensor-core route first (T>=64), FP32+cast fallback.
             Tensor qq = impl.workspace.alloc(DType::BF16, {head_dim, heads, T});
             Tensor qq_flat = qq.reshape({q, T});
-            tc_or_fp32_linear("query", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.query).view, {H, q}).data, q, H), weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), qq_flat, &impl.workspace, stream);
+            tc_or_fp32_linear("query", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.query).view, {H, q}).data, q, H), weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), qq_flat, &impl.workspace, stream, impl.cublas);
             Tensor kk = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor kk_flat = kk.reshape({kv, T});
-            tc_or_fp32_linear("key", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), kk_flat, &impl.workspace, stream);
+            tc_or_fp32_linear("key", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), kk_flat, &impl.workspace, stream, impl.cublas);
             Tensor vv = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor vv_flat = vv.reshape({kv, T});
-            tc_or_fp32_linear("value", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), vv_flat, &impl.workspace, stream);
+            tc_or_fp32_linear("value", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), vv_flat, &impl.workspace, stream, impl.cublas);
 
             ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, execution);
 
@@ -453,7 +501,7 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             // attn_out is [head_dim, heads, T]; view it as [q, T] for the output projection.
             Tensor attn_q(attn_out.data, DType::BF16, {q, T});
             Tensor o = impl.workspace.alloc(DType::BF16, {H, T});
-            tc_or_fp32_linear("output", attn_q, materialized_weight(weight_tensor(impl.model.weight(w.attention.output).view, {q, H}).data, H, q), weight_tensor(impl.model.weight(w.attention.output).view, {q, H}), o, &impl.workspace, stream);
+            tc_or_fp32_linear("output", attn_q, materialized_weight(weight_tensor(impl.model.weight(w.attention.output).view, {q, H}).data, H, q), weight_tensor(impl.model.weight(w.attention.output).view, {q, H}), o, &impl.workspace, stream, impl.cublas);
             ops::residual_add(o, hidden, stream);
 
             // --- MLP ---
@@ -461,15 +509,22 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             ops::rmsnorm(hidden, weight_tensor(impl.model.weight(w.attention.post_attention_norm).view, {H}),
                          c.rms_norm_eps, false, n2, stream);
             Tensor gate = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            tc_or_fp32_linear("gate", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate, &impl.workspace, stream);
+            tc_or_fp32_linear("gate", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate, &impl.workspace, stream, impl.cublas);
             Tensor up = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            tc_or_fp32_linear("up", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up, &impl.workspace, stream);
+            tc_or_fp32_linear("up", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up, &impl.workspace, stream, impl.cublas);
             Tensor mlp = impl.workspace.alloc(DType::BF16, {intermediate, T});
             ops::silu_mul(gate, up, mlp, stream);
-            // projection_fp32 caps K at 8192 and intermediate_size is 10752, so contract in two
-            // K-slices with FP32 accumulation. Sliced views are not contiguous by the op's check,
-            // so both slices are materialized into contiguous workspace buffers.
+            // Down-projection (K = intermediate = 10752): projection_fp32 caps K at 8192, so the
+            // FP32 route contracts in two K-slices with materialized contiguous buffers. Below the
+            // tensor-core token threshold the cuBLAS BF16 GEMM takes the whole K in one call
+            // (NB-013: the sliced FP32 path copies 66 MB of weights per visit and its wide mapping
+            // measured 3.4x slower than cuBLAS at T=1; the de-sliced call removes both costs).
             const Tensor down_w = weight_tensor(impl.model.weight(w.mlp.down).view, {intermediate, H});
+            if (impl.cublas != nullptr && cublas_linear_enabled() && T < 64) {
+                Tensor down = impl.workspace.alloc(DType::BF16, {H, T});
+                cublas_bf16_linear(impl.cublas, mlp, down_w, down, stream);
+                ops::residual_add(down, hidden, stream);
+            } else {
             const std::int32_t half_k = intermediate / 2;
             const std::int32_t tail_k = intermediate - half_k;
             Tensor head_in = impl.workspace.alloc(DType::BF16, {half_k, T});
@@ -505,6 +560,7 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             Tensor down = impl.workspace.alloc(DType::BF16, {H, T});
             ops::cast_fp32_to_bf16(down_fp32, down, stream);
             ops::residual_add(down, hidden, stream);
+            }
 
             // The final norm at the end of each pass (if not skipped).
             if (c.final_norm_at(v)) {
