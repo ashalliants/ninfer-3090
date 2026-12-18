@@ -27,6 +27,10 @@ constexpr std::uint32_t kNanbeigeMaxPrefillChunk = 2048;
 struct NanbeigePlan {
     std::uint32_t max_context = 0;
     std::uint32_t prefill_chunk = 0;
+    // N-gram copy drafting (NB-014): drafts per speculative round with backend None (the rounds
+    // run inside the Program; no draft model exists for this model). 0 disables.
+    std::uint32_t ngram_draft_tokens = 0;
+    std::uint32_t ngram_min_match = 12;
 };
 
 // Throws std::invalid_argument naming the flag to change for every option this release does not
@@ -37,7 +41,10 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
     };
     if (options.purpose != EnginePurpose::Generation) { refuse("serves generation only (perplexity scoring is not available for this model yet)"); }
     if (options.max_concurrency != 1) { refuse("serves one request at a time: use --max-concurrency 1"); }
-    if (options.speculative.backend != SpeculativeBackend::None) { refuse("has no speculation: remove --spec"); }
+    if (options.speculative.backend != SpeculativeBackend::None) { refuse("has no draft-model speculation: remove --spec (n-gram copy drafting via --ngram-draft-tokens needs no backend)"); }
+    if (options.speculative.ngram_min_match < 4 || options.speculative.ngram_min_match > 64) {
+        refuse("--ngram-min-match must be in [4, 64]");
+    }
     if (options.enable_vision) { refuse("serves text only: remove --vision"); }
     if (!options.grafts.empty()) { refuse("takes no prompt grafts: remove --graft"); }
     if (!options.loras.empty()) { refuse("takes no LoRA adapters: remove --lora"); }
@@ -127,6 +134,8 @@ inline NanbeigePlan plan_nanbeige_options(const EngineOptions& options) {
     plan.max_context = options.max_context;
     // A chunk is at most the context and at most the forward's largest call.
     plan.prefill_chunk = std::clamp<std::uint32_t>(options.prefill_chunk, 1U, std::min(kNanbeigeMaxPrefillChunk, options.max_context));
+    plan.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
+    plan.ngram_min_match    = options.speculative.ngram_min_match;
     return plan;
 }
 
