@@ -129,7 +129,6 @@ std::int32_t causal_small_t_launch_capacity(CausalAttentionExecutionEnvelope env
     return capacity;
 }
 
-#if !defined(NINFER_SM70)
 // The split count in [lower, upper] whose grid of `row_ctas` CTAs per split runs the most splits
 // per wave of `slots` resident CTAs, taking the smallest within 3% of the best (fewer partials to
 // merge, and less fixed work per CTA). A grid whose last wave holds only a few CTAs costs a whole
@@ -151,8 +150,52 @@ std::int32_t causal_small_t_wave_filled_splits(std::int32_t lower, std::int32_t 
     }
     return upper;
 }
-#endif
 
+} // namespace
+
+namespace {
+// NINFER_SM70_ATTN_WAVE_CAP=0 keeps the 3090-sized 41-split cap (same-binary A/B).
+bool sm70_attn_wave_cap() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_SM70_ATTN_WAVE_CAP");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+#if defined(NINFER_SM70)
+int sm70_device_sm_count() {
+    int device = 0;
+    int sms    = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        return 0;
+    }
+    return sms;
+}
+#endif
+// kVoltaVerifyHmmaSplits (20) is one wave of one CTA per SM on an 80-SM V100 with 4 KV heads. On a
+// 68-SM CMP 100-210 its 80 CTAs are 1.18 waves: 12 CTAs run a second, nearly empty wave that costs a
+// whole CTA duration. Take one wave of this device (SMs / 4 KV heads) instead: 20 on 80 SMs (no
+// change), 17 on 68. Prefer the caller's SM count when it passes one. NINFER_SM70_HMMA_SPLITS=N
+// forces N (measurement), NINFER_SM70_ATTN_WAVE_CAP=0 restores 20. Defined in every build so the
+// (always-compiled) split-capacity call below resolves off sm_70 too.
+int sm70_hmma_splits(int sms_hint = 0) {
+    static const int forced = [] {
+        if (const char* v = std::getenv("NINFER_SM70_HMMA_SPLITS")) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= 64) { return n; }
+        }
+        return 0;
+    }();
+    if (forced > 0) { return forced; }
+    if (!sm70_attn_wave_cap()) { return static_cast<int>(kVoltaVerifyHmmaSplits); }
+#if defined(NINFER_SM70)
+    const int sms = sms_hint > 0 ? sms_hint : sm70_device_sm_count();
+#else
+    const int sms = sms_hint;
+#endif
+    return sm70_hmma_splits_for_sm_count(sms);
+}
 } // namespace
 
 bool causal_sm70_verify_hmma_enabled() noexcept {
@@ -198,13 +241,46 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
         if (causal_sm70_verify_hmma(q_heads, tokens, cache_storage, envelope.max_visible_keys)) {
             // One CTA per SM: past one wave a grid of 41 splits x 4 heads would run a nearly empty
             // second one. The device policy takes min(its tier, this), as the reducer does.
-            return std::min(capacity, kVoltaVerifyHmmaSplits);
+            return std::min(capacity, sm70_hmma_splits(multiprocessor_count));
         }
+#if defined(NINFER_SM70)
+        if (batch_size == 1 && cache_storage == KvCacheStorage::Int8Group64 && sm70_attn_wave_cap()) {
+            // The 41-split cap is one two-CTA/SM wave on the 3090's 82 SMs (geometry.cuh). The sm_70
+            // INT8 partial kernels also run two CTAs per SM (128 registers x 256 threads), so on an
+            // 80-SM V100 the 164 CTAs are 1.03 waves and on a 68-SM CMP 100-210 1.21: a second wave
+            // of 4 / 28 CTAs that costs a whole CTA duration. Cap the splits at one wave of this
+            // device, but never below the page-table bound (no split above kCausalSmallTSplitKeys
+            // keys). The device policy takes min(its tier, this), as the reducer does.
+            const int sms = multiprocessor_count > 0 ? multiprocessor_count : sm70_device_sm_count();
+            if (sms > 0) {
+                const int wave  = sm70_one_sequence_wave_splits(sms);
+                const int pages = div_up(static_cast<int>(envelope.max_visible_keys),
+                                         kCausalSmallTSplitKeys);
+                return std::min(capacity, std::max(wave, pages));
+            }
+        }
+#endif
         if (batch_size > 1) {
             // Keep splits within 62 pages of keys while the capacity allows; the capacity itself
             // keeps them within kCausalSmallTSplitKeys (small_t.cuh) past the split cap.
             const int page_limit = div_up(static_cast<int>(envelope.max_visible_keys), 3968);
-#if !defined(NINFER_SM70)
+#if defined(NINFER_SM70)
+            // sm_70: the INT8 partial kernels run two CTAs per SM at every width (128 registers x
+            // 256 threads); fill this device's waves (68 or 80 SMs) instead of the 160/320-CTA
+            // targets below, which leave a 68-SM card's last wave part-empty (320 CTAs = 2.35 waves).
+            // Past 8198 keys only, as on the 3090 route below: below that the residency is not
+            // known (Bc = 64 runs one CTA per SM), and plain multi-lane decode on an 80-SM V100
+            // must keep its existing split counts and output bits.
+            if (cache_storage == KvCacheStorage::Int8Group64 && sm70_attn_wave_cap() &&
+                envelope.max_visible_keys > 8198) {
+                const int sms = multiprocessor_count > 0 ? multiprocessor_count : sm70_device_sm_count();
+                if (sms > 0) {
+                    const int lower = std::min(capacity, std::max(4, page_limit));
+                    return causal_small_t_wave_filled_splits(
+                        lower, capacity, CausalD256H24Kv4::KVHeads * batch_size, 2 * sms);
+                }
+            }
+#else
             // Past 8198 keys the grid's waves are known, so fill them. Every INT8-family partial
             // route runs two CTAs per SM there (launch_tc_partial_i8); the fp8, nvfp4 and k8v4
             // kernels report their own residency. The CTA targets below date from a 170-SM card
