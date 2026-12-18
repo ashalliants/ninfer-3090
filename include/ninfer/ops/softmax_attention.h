@@ -249,6 +249,51 @@ inline constexpr std::uint32_t kCausalAttentionNonMonotoneShapeKeys = 8198;
     DeviceExecutionView execution);
 
 /**
+ * Causal grouped-query attention for the fixed profile [D,Hq,Hkv]=[128,48,8], with
+ * scale=1/sqrt(128). q/out are contiguous BF16 [128,48,W,B], k/v are contiguous BF16 [128,8,W,B],
+ * positions is contiguous device I32 [W,B], kv_table_rows is contiguous device I32 [B], and the
+ * cache is BF16. valid_columns is either contiguous device I32 [B] or an empty Tensor meaning every
+ * row has W live columns. B=1 accepts every positive W; B=2..8 accepts W=1..16. The current k/v row
+ * is appended before it is observed, so the formula is the shared causal GQA oracle over J=[0,p].
+ * Attention consumes the paged cache directly. Caller-owned transient storage is bounded by the
+ * capacity query below. The caller guarantees the maximum p+1 over live rows lies within envelope.
+ * Inputs, output, every cache plane/table, and live workspace suballocations are pairwise
+ * non-overlapping. The Op overwrites every addressed cache row but owns no cache allocation,
+ * frontier, request identity, or commit authority. `execution` supplies the stream and positive
+ * physical SM count used for launch and workspace planning; capacity queries must use the same
+ * count as execution.
+ */
+void causal_gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                          const Tensor& positions, const Tensor& valid_columns,
+                          const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                          float scale, PagedKVBatchLayerView cache,
+                          CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                          Tensor& out, DeviceExecutionView execution);
+
+/**
+ * Read-only single-sequence causal grouped-query attention over an already populated cache for the
+ * same [128,48,8] profile. q/out are contiguous BF16 [128,48,T], positions is contiguous sequential
+ * device I32 [T], and cache geometry, visible rows, scale, numerical oracle, envelope, alias, and
+ * workspace rules are the same as causal_gqa_attention. The Op accepts no new K/V and leaves every
+ * cache byte unchanged; out is completely overwritten.
+ */
+void causal_gqa_attention_cached(const Tensor& q, const Tensor& positions,
+                                 AttentionHeadGeometry geometry, float scale,
+                                 const PagedKVLayerView& cache,
+                                 CausalAttentionExecutionEnvelope envelope,
+                                 WorkspaceArena& workspace, Tensor& out,
+                                 DeviceExecutionView execution);
+
+/**
+ * Return transient capacity for every W in the inclusive interval at one exact batch size for the
+ * [128,48,8] BF16 profile. Invalid profiles or intervals throw. The returned capacity may be zero.
+ */
+[[nodiscard]] std::size_t causal_gqa_attention_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, KvCacheStorage cache_storage,
+    CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t min_tokens,
+    std::int32_t max_tokens, DeviceExecutionView execution);
+
+/**
  * Non-causal grouped-query attention over persistent context plus one live query block.
  *
  * The registered profile is D=128, Hq=32, Hkv=8 (group 4), scale=1/sqrt(128), T=1..16, and
