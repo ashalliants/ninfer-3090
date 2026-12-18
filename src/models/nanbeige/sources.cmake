@@ -6,6 +6,7 @@ target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load.cpp"
 )
 target_sources(ninfer_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/program/dflash2_drafter.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/text_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"

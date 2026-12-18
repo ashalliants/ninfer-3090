@@ -330,6 +330,12 @@ struct Forward::Impl {
         PagedKVBatchLayerView batch_view;
     };
     std::vector<VisitCache> visits; // one paged cache per layer visit
+    // DFlash2 taps (NB-017): one FP32 [hidden, max_chunk] buffer per tapped visit.
+    KvCacheStorage kv_storage_cached = KvCacheStorage::BFloat16;
+    std::vector<std::uint32_t> options_tap_visits;
+    std::vector<DeviceBuffer> tap_buffers;
+    std::vector<Tensor> tap_views;
+    std::int32_t tap_width = 0;
 
     DeviceBuffer hidden_a, hidden_b;   // [H, max_context] BF16, ping-ponged across the final norm
     DeviceBuffer ids_buffer;           // [max_context] I32
@@ -461,6 +467,7 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
     const std::int32_t capacity = (max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     const std::int32_t pages = capacity / kPagedKVPageSize;
     const KvCacheStorage kv_storage    = options.kv_storage;
+    impl.kv_storage_cached             = kv_storage;
     const PagedKVStorageLayout layout  = paged_kv_storage_layout(kv_storage, head_dim);
     const auto plane_bytes = [&](const PagedKVVectorLayout& vec) {
         return static_cast<std::size_t>(vec.data_leading_extent) *
@@ -500,6 +507,25 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
             kv_heads,
             kv_storage};
         vc.batch_view = single_row_paged_kv_batch_view(vc.view);
+    }
+
+    impl.options_tap_visits = options.drafter_tap_visits;
+    if (!options.drafter_tap_visits.empty()) {
+        for (const std::uint32_t v : options.drafter_tap_visits) {
+            if (v >= c.num_layer_visits) {
+                throw std::invalid_argument("nanbeige forward: drafter tap visit out of range");
+            }
+        }
+        impl.tap_buffers.reserve(options.drafter_tap_visits.size());
+        impl.tap_views.reserve(options.drafter_tap_visits.size());
+        for (std::size_t i = 0; i < options.drafter_tap_visits.size(); ++i) {
+            impl.tap_buffers.emplace_back(static_cast<std::size_t>(c.hidden_size) *
+                                          static_cast<std::size_t>(options.limits.max_chunk) *
+                                          sizeof(float));
+            impl.tap_views.push_back(Tensor(impl.tap_buffers.back().p, DType::FP32,
+                                            {c.hidden_size,
+                                             static_cast<std::int32_t>(options.limits.max_chunk)}));
+        }
     }
 
     // The single KV table row (batch size 1, row 0).
@@ -713,6 +739,16 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
                 std::swap(active, other);
                 hidden = Tensor(active->p, DType::BF16, {H, T});
             }
+            // DFlash2 tap (NB-017): post-visit hidden state (after this visit's final-norm
+            // point, if any) as FP32 columns [0, T) of the tap buffer.
+            if (!impl.options_tap_visits.empty()) {
+                for (std::size_t ti = 0; ti < impl.options_tap_visits.size(); ++ti) {
+                    if (impl.options_tap_visits[ti] == v) {
+                        Tensor dst(impl.tap_buffers[ti].p, DType::FP32, {H, T});
+                        ops::cast_bf16_to_fp32(hidden, dst, stream);
+                    }
+                }
+            }
         }
     }
 
@@ -749,6 +785,7 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
     });
     if (T == 1 && !all_logits) { impl.graph_warmed = true; }
 
+    impl.tap_width = T;
     impl.position = start + T;
     if (all_logits) {
         impl.logits_multi_view = Tensor(impl.logits_multi.p, DType::FP32, {vocab, T});
@@ -780,6 +817,12 @@ void Forward::rewind_to(std::int32_t position) {
 }
 
 std::int32_t Forward::position() const noexcept { return impl_->position; }
+
+KvCacheStorage Forward::kv_storage() const noexcept { return impl_->kv_storage_cached; }
+
+const std::vector<Tensor>& Forward::drafter_taps() const noexcept { return impl_->tap_views; }
+
+std::int32_t Forward::drafter_tap_width() const noexcept { return impl_->tap_width; }
 
 struct ForwardCheckpoint::Impl {
     DeviceBuffer state; // concatenation of every visit's k + v + scale planes
@@ -865,6 +908,7 @@ std::size_t Forward::device_bytes() const noexcept {
                         impl_->kv_table_rows_buffer.bytes + impl_->logits.bytes + impl_->logits_multi.bytes +
                         impl_->q8_.bytes() + impl_->workspace.capacity();
     for (const auto& vc : impl_->visits) { total += vc.k.bytes + vc.v.bytes + vc.k_scale.bytes + vc.v_scale.bytes + vc.block_table.bytes; }
+    for (const auto& tb : impl_->tap_buffers) { total += tb.bytes; }
     return total;
 }
 

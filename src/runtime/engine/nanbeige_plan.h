@@ -33,6 +33,10 @@ struct NanbeigePlan {
     std::uint32_t ngram_min_match = 12;
     // KV cache storage from --kv-dtype (NB-016): BF16 or Int8Group64.
     KvCacheStorage kv_storage = KvCacheStorage::BFloat16;
+    // DFlash2 neural drafting (NB-017): --spec dflash2 --draft-model DIR.
+    bool dflash2_enabled            = false;
+    std::string draft_model_dir;
+    std::uint32_t dflash2_draft_tokens = 0;
 };
 
 // Throws std::invalid_argument naming the flag to change for every option this release does not
@@ -43,7 +47,11 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
     };
     if (options.purpose != EnginePurpose::Generation) { refuse("serves generation only (perplexity scoring is not available for this model yet)"); }
     if (options.max_concurrency != 1) { refuse("serves one request at a time: use --max-concurrency 1"); }
-    if (options.speculative.backend != SpeculativeBackend::None) { refuse("has no draft-model speculation: remove --spec (n-gram copy drafting via --ngram-draft-tokens needs no backend)"); }
+    if (options.speculative.backend == SpeculativeBackend::DFlash2 && !options.speculative.draft_model.empty()) {
+        // NB-017: DFlash2 with a release directory is served (greedy rounds in the Program).
+    } else if (options.speculative.backend != SpeculativeBackend::None) {
+        refuse("has no draft-model speculation besides --spec dflash2 --draft-model DIR (n-gram copy drafting via --ngram-draft-tokens needs no backend)");
+    }
     if (options.speculative.ngram_min_match < 4 || options.speculative.ngram_min_match > 64) {
         refuse("--ngram-min-match must be in [4, 64]");
     }
@@ -141,6 +149,10 @@ inline NanbeigePlan plan_nanbeige_options(const EngineOptions& options) {
     plan.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
     plan.ngram_min_match    = options.speculative.ngram_min_match;
     plan.kv_storage         = options.kv_cache;
+    plan.dflash2_enabled    = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                              !options.speculative.draft_model.empty();
+    plan.draft_model_dir    = options.speculative.draft_model;
+    plan.dflash2_draft_tokens = options.speculative.draft_tokens;
     return plan;
 }
 

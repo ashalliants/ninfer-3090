@@ -65,6 +65,8 @@ namespace ninfer::models::nanbeige {
 constexpr std::uint32_t kMaximumConcurrency = 1;
 
 // The frontend types are aliased in runtime_types.h; the names used below come from there.
+class DFlash2Drafter;
+
 class Program;
 
 class RequestBasePlan {
@@ -293,6 +295,8 @@ class Program {
 public:
     // `forward` must outlive the Program. `device` supplies the stream the forward runs on.
     Program(Forward& forward, DeviceContext& device, ProgramOptions options);
+    // Borrows `drafter` (must outlive the Program): enables DFlash2 rounds in decode.
+    void set_drafter(DFlash2Drafter* drafter) noexcept { drafter_ = drafter; }
     ~Program() noexcept;
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -436,6 +440,9 @@ private:
     std::uint64_t spec_drafted_  = 0;
     std::uint64_t spec_accepted_ = 0;
     std::optional<qwen3_5::detail::NgramRequestIndex> ngram_index_;
+    // DFlash2 drafter (NB-017), borrowed: set by the instance after construction, outlives the
+    // Program. Null disables neural drafting rounds.
+    DFlash2Drafter* drafter_ = nullptr;
     bool binding_              = false;
     // Prefix reuse: the tokens of the sequence the forward's state holds, and checkpoints of positions of it.
     static constexpr std::size_t kMaxCheckpoints = 4;

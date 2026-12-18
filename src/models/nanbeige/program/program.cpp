@@ -2,6 +2,8 @@
 
 #include "models/nanbeige/program/program.h"
 
+#include "models/nanbeige/program/dflash2_drafter.h"
+
 #include "core/device.h"
 
 #include <cuda_runtime.h>
@@ -209,6 +211,10 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation
             throw;
         }
         held_.resize(lane_.reuse.tokens);
+        if (drafter_ != nullptr) {
+            drafter_->resume(std::span<const std::int32_t>(
+                lane_.history.data(), lane_.reuse.tokens + 1));
+        }
     }
     lane_.rng.seed(base.sampling.seed != 0 ? base.sampling.seed : entropy_seed());
     lane_.begin = {.prompt_tokens        = lane_.prompt_tokens,
@@ -261,6 +267,10 @@ void Program::run_forward(std::size_t from, std::size_t to) {
         while (at < to) {
             const std::size_t width = std::min<std::size_t>(to - at, options_.prefill_chunk);
             logits_ = &forward_.run(std::span<const std::int32_t>(lane_.history.data() + at, width), static_cast<std::int32_t>(at));
+            if (drafter_ != nullptr) {
+                drafter_->commit(lane_.history, static_cast<std::int64_t>(at),
+                                 static_cast<std::int32_t>(width), static_cast<std::int32_t>(width));
+            }
             held_.insert(held_.end(), lane_.history.begin() + static_cast<std::ptrdiff_t>(at),
                          lane_.history.begin() + static_cast<std::ptrdiff_t>(at + width));
             at += width;
@@ -375,6 +385,110 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
         const auto& sampling = lane_.base->sampling;
         const bool greedy    = sampling.temperature <= 0.0F && sampling.presence_penalty == 0.0F &&
                                sampling.frequency_penalty == 0.0F;
+        // DFlash2 speculative round (NB-017): greedy only, like the n-gram round below.
+        // The drafter proposes a block after the anchor; one multi-token forward verifies it
+        // (taps written by that call commit the accepted prefix); the bonus token at the first
+        // mismatch is licensed. Takes precedence over the n-gram round when both are enabled.
+        if (drafter_ != nullptr && masks == nullptr && greedy &&
+            drafter_->ready(std::span<const TokenId>(lane_.history))) {
+            const std::uint32_t pos = lane_.state_tokens;
+            std::uint32_t room      = pos + 1 < options_.max_context
+                                          ? options_.max_context - (pos + 1)
+                                          : 0;
+            std::uint32_t kmax      = std::min({static_cast<std::uint32_t>(drafter_->max_drafts()),
+                                                room,
+                                                budgets[0].generated_tokens_remaining > 0
+                                                    ? budgets[0].generated_tokens_remaining - 1
+                                                    : 0U,
+                                                options_.prefill_chunk > 0
+                                                    ? options_.prefill_chunk - 1
+                                                    : 0U,
+                                                static_cast<std::uint32_t>(
+                                                    Forward::kMaxMultiLogitsColumns) -
+                                                    1});
+            if (kmax > 0) {
+                std::vector<std::int32_t> drafts =
+                    drafter_->draft(std::span<const TokenId>(lane_.history),
+                                    static_cast<std::int32_t>(kmax));
+                if (!drafts.empty()) {
+                    std::vector<std::int32_t> verify;
+                    verify.reserve(drafts.size() + 1);
+                    verify.push_back(lane_.history.back());
+                    verify.insert(verify.end(), drafts.begin(), drafts.end());
+                    const Tensor& all = forward_.run_all_logits(
+                        verify, static_cast<std::int32_t>(pos));
+                    const std::size_t width = verify.size();
+                    host_logits_multi_.assign(
+                        static_cast<std::size_t>(options_.token_domain) * width, 0.0F);
+                    cuda_ok(cudaMemcpyAsync(host_logits_multi_.data(), all.data,
+                                            host_logits_multi_.size() * sizeof(float),
+                                            cudaMemcpyDeviceToHost, device_.stream),
+                            "dflash2 verify logits download");
+                    cuda_ok(cudaStreamSynchronize(device_.stream), "dflash2 verify logits sync");
+                    const auto column_argmax = [&](std::size_t col, bool& finite) {
+                        const float* column = host_logits_multi_.data() +
+                                              col * options_.token_domain;
+                        std::int32_t best   = 0;
+                        for (std::uint32_t v = 1; v < options_.token_domain; ++v) {
+                            if (column[v] > column[best]) { best = static_cast<std::int32_t>(v); }
+                        }
+                        finite = std::isfinite(column[best]);
+                        return best;
+                    };
+                    bool finite              = true;
+                    std::uint32_t accepted   = 0;
+                    while (accepted < drafts.size()) {
+                        bool col_finite = false;
+                        const std::int32_t best = column_argmax(accepted, col_finite);
+                        if (!col_finite) { finite = false; break; }
+                        if (best != drafts[accepted]) { break; }
+                        ++accepted;
+                    }
+                    bool bonus_finite        = false;
+                    const std::int32_t bonus = finite ? column_argmax(accepted, bonus_finite) : 0;
+                    if (finite && bonus_finite) {
+                        const std::uint32_t frontier = pos + accepted + 1;
+                        forward_.rewind_to(static_cast<std::int32_t>(frontier));
+                        std::erase_if(checkpoints_, [&](const HeldCheckpoint& checkpoint) {
+                            return checkpoint.position > frontier;
+                        });
+                        // Commit the settled positions (anchor + accepted drafts) to the drafter:
+                        // their taps are the verify call's first accepted+1 columns.
+                        std::vector<std::int32_t> ext_history = lane_.history;
+                        ext_history.insert(ext_history.end(), drafts.begin(),
+                                           drafts.begin() + static_cast<std::ptrdiff_t>(accepted));
+                        drafter_->commit(ext_history, static_cast<std::int64_t>(pos),
+                                         static_cast<std::int32_t>(width),
+                                         static_cast<std::int32_t>(accepted + 1));
+                        held_.push_back(lane_.history.back());
+                        held_.insert(held_.end(), drafts.begin(),
+                                     drafts.begin() + static_cast<std::ptrdiff_t>(accepted));
+                        lane_.state_tokens = frontier;
+                        pending_tokens_.assign(drafts.begin(),
+                                               drafts.begin() + static_cast<std::ptrdiff_t>(accepted));
+                        pending_tokens_.push_back(bonus);
+                        spec_rounds_   = 1;
+                        spec_drafted_  = drafts.size();
+                        spec_accepted_ = accepted;
+                        pending_       = ++transaction_;
+                        lane_.phase    = Phase::Pending;
+                        timing.submit_host_ns = elapsed_ns(start);
+                        lane_.decode_seconds += seconds_between(start, Clock::now());
+                        PendingBatch batch;
+                        batch.owner_              = this;
+                        batch.transaction_        = pending_;
+                        batch.tokens_             = pending_tokens_;
+                        batch.row_counts_         = {static_cast<std::int32_t>(pending_tokens_.size())};
+                        batch.row_stride_         = static_cast<std::uint32_t>(pending_tokens_.size());
+                        batch.constraint_failed_  = false;
+                        batch.token_domain_failed_ = false;
+                        batch.timing_             = timing;
+                        return batch;
+                    }
+                    forward_.rewind_to(static_cast<std::int32_t>(pos)); // fall through to plain/ngram
+                }
+            }
+        }
         if (options_.ngram_draft_tokens > 0 && ngram_index_.has_value() && masks == nullptr && greedy) {
             const std::uint32_t pos = lane_.state_tokens;
             std::uint32_t room      = pos + 1 < options_.max_context ? options_.max_context - (pos + 1) : 0;
@@ -634,7 +748,7 @@ MemorySummary Program::memory_summary() const noexcept {
     out.kv_capacity                 = options_.max_context;
     out.kv_capacity_page_groups     = (options_.max_context + kPageTokens - 1) / kPageTokens;
     out.kv_capacity_max_page_groups = out.kv_capacity_page_groups;
-    out.kv_cache                    = KvCacheStorage::BFloat16;
+    out.kv_cache                    = forward_.kv_storage();
     out.kv_payload_bytes            = forward_.device_bytes();
     for (const auto& checkpoint : checkpoints_) { out.kv_payload_bytes += checkpoint.state.device_bytes(); }
     return out;

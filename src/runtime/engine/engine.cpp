@@ -294,10 +294,12 @@ EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
         throw std::invalid_argument("--mtp-batch-drafts applies to generation with --spec mtp only");
     }
     // A DFlash2 release directory serves Inkling-2 and Qwen4 generation only (scoring would clear it below).
-    const bool dflash2_model = runtime::artifact_is_inkling2(options.artifact_path) || runtime::artifact_is_qwen4_exp(options.artifact_path);
+    const bool dflash2_model = runtime::artifact_is_inkling2(options.artifact_path) ||
+                               runtime::artifact_is_qwen4_exp(options.artifact_path) ||
+                               runtime::artifact_is_nanbeige(options.artifact_path);
     if (!spec.draft_model.empty() &&
         !(options.purpose == EnginePurpose::Generation && spec.backend == SpeculativeBackend::DFlash2 && dflash2_model)) {
-        throw std::invalid_argument("--draft-model applies to Inkling-2 or Qwen4 generation with --spec dflash2 only");
+        throw std::invalid_argument("--draft-model applies to Inkling-2, Qwen4 or Nanbeige generation with --spec dflash2 only");
     }
     if (!spec.dspark_window_explicit && spec.draft_min_p == 0.0F && !spec.dspark_adaptive) { return options; }
     const bool inkling2 = runtime::artifact_is_inkling2(options.artifact_path);
@@ -354,8 +356,9 @@ public:
             throw std::invalid_argument("--mxfp8-experts selects how Inkling-2 holds its BF16 experts; this model has its own weight options");
         }
         if (!options.speculative.draft_model.empty() && !runtime::artifact_is_inkling2(options.artifact_path) &&
-            !runtime::artifact_is_qwen4_exp(options.artifact_path)) {
-            throw std::invalid_argument("--draft-model is Inkling-2's or Qwen4's DFlash2 drafter; this model's DFlash2 drafter is in its artifact");
+            !runtime::artifact_is_qwen4_exp(options.artifact_path) &&
+            !runtime::artifact_is_nanbeige(options.artifact_path)) {
+            throw std::invalid_argument("--draft-model is Inkling-2's, Qwen4's or Nanbeige's DFlash2 drafter; this model's DFlash2 drafter is in its artifact");
         }
         if (!options.split_attention && !runtime::artifact_is_inkling2(options.artifact_path)) {
             throw std::invalid_argument("--no-split-attention selects Inkling-2's attention kernel; this model has its own");

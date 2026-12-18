@@ -9,6 +9,7 @@
 #include "artifact/reader.h"
 #include "models/nanbeige/execution/forward.h"
 #include "models/nanbeige/model.h"
+#include "models/nanbeige/program/dflash2_drafter.h"
 #include "models/nanbeige/program/program.h"
 #include "models/nanbeige/program/runtime_types.h"
 #include "ninfer/types.h"
@@ -35,6 +36,8 @@ struct NanbeigeInstance {
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
     std::unique_ptr<models::nanbeige::Forward> forward;
+    // DFlash2 drafter (NB-017), borrowed by the Program: declared before it so it dies after it.
+    std::unique_ptr<models::nanbeige::DFlash2Drafter> drafter;
     std::unique_ptr<models::nanbeige::Program> program;
     // No prompt grafts: the Engine installs none for this model.
     std::vector<models::nanbeige::CheckpointHandle> external_checkpoints;

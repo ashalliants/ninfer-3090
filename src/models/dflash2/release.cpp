@@ -55,6 +55,10 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
 
 } // namespace
 
+// Draft-context cap for full-attention releases (sliding_window: null): the drafter's rings are
+// sized by the window, and draft quality past it barely matters (verification stays exact).
+constexpr std::uint32_t kFullAttentionWindowCap = 8192;
+
 Config parse_config(const std::string& config_json, const Target& target) {
     Json v;
     try {
@@ -77,8 +81,20 @@ Config parse_config(const std::string& config_json, const Target& target) {
     require(v.contains("rope_parameters") && v.at("rope_parameters").is_object(), "config.json has no rope_parameters");
     require(v.at("rope_parameters").value("rope_type", std::string("default")) == "default", "only default RoPE");
     c.rope_theta          = real(v.at("rope_parameters"), "rope_theta");
-    c.sliding_window      = dimension(v, "sliding_window");
-    c.block_size          = dimension(d, "block_size");
+    // Full-attention releases (Nanbeige's) carry sliding_window: null and use_sliding_window:
+    // false. The kernels attend a window of positions; a full-attention drafter runs with the
+    // window capped (draft context only — verification is exact regardless), sized to the
+    // target's positions at most.
+    const bool full_attention = !flag(v, "use_sliding_window");
+    if (full_attention && v.contains("sliding_window") && v.at("sliding_window").is_null()) {
+        c.sliding_window = std::min<std::uint32_t>(
+            dimension(v, "max_position_embeddings"), kFullAttentionWindowCap);
+    } else {
+        c.sliding_window = dimension(v, "sliding_window");
+    }
+    // block_size lives in dflash_config for Qwen4/Inkling-2 releases, at the top level for
+    // Nanbeige's.
+    c.block_size = d.contains("block_size") ? dimension(d, "block_size") : dimension(v, "block_size");
     c.conv_group          = dimension(d, "conv_group_size");
     // null (Qwen4's): no softcap; a number (Inkling-2's 30): the selector's tanh cap.
     if (d.contains("final_logit_softcapping") && !d.at("final_logit_softcapping").is_null()) {
@@ -94,7 +110,10 @@ Config parse_config(const std::string& config_json, const Target& target) {
         c.target_visits.push_back(id.get<std::uint32_t>());
     }
     require(v.contains("layer_types") && v.at("layer_types").is_array() && v.at("layer_types").size() == c.layers, "config.json: layer_types");
-    for (const Json& t : v.at("layer_types")) { require(t == "sliding_attention", "every layer must be sliding attention"); }
+    for (const Json& t : v.at("layer_types")) {
+        require(t == "sliding_attention" || (full_attention && t == "full_attention"),
+                "every layer must be sliding attention (or, with use_sliding_window false, full attention)");
+    }
     require(d.value("selector_softcap_mode", std::string("after_correction")) == "after_correction", "selector_softcap_mode must be after_correction");
     // Variants of the release format these kernels do not run (absent, or their neutral values).
     require(!d.contains("attention_mode") || d.at("attention_mode") == "gqa", "attention_mode must be gqa");

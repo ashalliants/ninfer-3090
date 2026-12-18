@@ -42,6 +42,9 @@ struct ForwardOptions {
     // Per-visit KV cache storage (engine --kv-dtype): BF16, or Int8Group64 (NB-016: half the
     // KV bytes/token at D128). Kernels dequantize on read.
     KvCacheStorage kv_storage = KvCacheStorage::BFloat16;
+    // DFlash2 drafter taps (NB-017): visit indices whose post-visit hidden states (FP32,
+    // [hidden, max_chunk] per tap) the last run wrote, in order. Empty disables tap capture.
+    std::vector<std::uint32_t> drafter_tap_visits;
 };
 
 // The state of a sequence at one position, on the device: a copy of every visit's KV cache (44 caches,
@@ -98,6 +101,11 @@ public:
 
     // The number of tokens of the current sequence the state holds: the `start` the next call continues
     // from.
+    // DFlash2 taps written by the last run: FP32 [hidden, run-width] views, one per
+    // ForwardOptions.drafter_tap_visits entry, in order. Empty when taps are disabled.
+    [[nodiscard]] KvCacheStorage kv_storage() const noexcept;
+    [[nodiscard]] const std::vector<Tensor>& drafter_taps() const noexcept;
+    [[nodiscard]] std::int32_t drafter_tap_width() const noexcept;
     [[nodiscard]] std::int32_t position() const noexcept;
 
     // Saves the state at position() into `into` (stream-ordered; reuses its storage once allocated).

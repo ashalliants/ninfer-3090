@@ -79,9 +79,20 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     frontend.complete();
 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+    // DFlash2 (NB-017): load the release before the Forward so its taps can be configured.
+    std::unique_ptr<models::dflash2::Release> draft_release;
+    if (wanted.dflash2_enabled) {
+        const auto& mc = instance->model->config();
+        draft_release  = models::dflash2::Release::load(
+            wanted.draft_model_dir, {mc.hidden_size, mc.vocab_size, mc.vocab_size});
+        models::nanbeige::DFlash2Drafter::check(draft_release->config(), mc);
+    }
     models::nanbeige::ForwardOptions forward_options;
     forward_options.limits = {.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk};
     forward_options.kv_storage = wanted.kv_storage;
+    if (draft_release != nullptr) {
+        forward_options.drafter_tap_visits = draft_release->config().target_visits;
+    }
     try {
         instance->forward =
             std::make_unique<models::nanbeige::Forward>(*instance->model, forward_options, device.stream);
@@ -99,6 +110,13 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     program_options.ngram_draft_tokens = wanted.ngram_draft_tokens;
     program_options.ngram_min_match    = wanted.ngram_min_match;
     instance->program             = std::make_unique<models::nanbeige::Program>(*instance->forward, device, program_options);
+    if (draft_release != nullptr) {
+        const auto& mc = instance->model->config();
+        instance->drafter = std::make_unique<models::nanbeige::DFlash2Drafter>(
+            *draft_release, mc, static_cast<std::int32_t>(mc.vocab_size), *instance->forward,
+            *instance->model, device.stream, options.use_cuda_graph);
+        instance->program->set_drafter(instance->drafter.get());
+    }
     program.complete();
     device.synchronize();
 
