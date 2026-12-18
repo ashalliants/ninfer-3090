@@ -12,7 +12,8 @@ using namespace ninfer::test;
 
 namespace {
 
-int run_case(int k, const std::vector<std::int32_t>& accepted) {
+int run_case(int k, const std::vector<std::int32_t>& accepted, int proposal = -1) {
+    const int p               = proposal > 0 ? proposal : k;
     const int batch           = static_cast<int>(accepted.size());
     const int T               = k + 1;
     constexpr int max_context = 128;
@@ -25,7 +26,7 @@ int run_case(int k, const std::vector<std::int32_t>& accepted) {
     std::vector<std::int32_t> rope_deltas(static_cast<std::size_t>(batch));
     std::vector<std::int32_t> expected_alignment(static_cast<std::size_t>(T * batch));
     std::vector<std::int32_t> expected_extents(static_cast<std::size_t>(batch));
-    const int steps = std::max(k - 1, 1);
+    const int steps = std::max(p - 1, 1);
     std::vector<std::int32_t> expected_positions(static_cast<std::size_t>(batch * steps));
     std::vector<std::int32_t> expected_rope_positions(static_cast<std::size_t>(batch * steps));
     std::vector<std::int32_t> expected_valid(static_cast<std::size_t>(batch * steps));
@@ -51,7 +52,7 @@ int run_case(int k, const std::vector<std::int32_t>& accepted) {
         const int context_extent =
             std::max(max_context - frontiers[static_cast<std::size_t>(b)] - 1, 0);
         expected_extents[static_cast<std::size_t>(b)] =
-            std::min({k, budget_extent, context_extent});
+            std::min({p, budget_extent, context_extent});
         for (int s = 0; s < steps; ++s) {
             const std::size_t offset   = static_cast<std::size_t>(s * batch + b);
             expected_positions[offset] = frontiers[static_cast<std::size_t>(b)] + s;
@@ -93,11 +94,11 @@ int run_case(int k, const std::vector<std::int32_t>& accepted) {
     Tensor t_valid(d_valid.data(), DType::I32, {batch, steps});
     ops::mtp_prepare_next_round(t_verify, t_anchors, t_accepted, t_frontiers, t_budgets, t_licensed,
                                 t_rope_deltas, t_alignment, t_extents, t_positions,
-                                t_rope_positions, t_valid, k, max_context, nullptr);
+                                t_rope_positions, t_valid, p, max_context, nullptr);
     cuda_synchronize();
 
-    const std::string label =
-        "mtp next round K=" + std::to_string(k) + " B=" + std::to_string(batch);
+    const std::string label = "mtp next round K=" + std::to_string(k) + " P=" +
+                              std::to_string(p) + " B=" + std::to_string(batch);
     int failures =
         verify_exact((label + " alignment").c_str(),
                      from_device<std::int32_t>(d_alignment.data(), expected_alignment.size()),
@@ -136,6 +137,10 @@ int main() {
     failures += run_case(1, {0});
     failures += run_case(5, {0, 2, 5});
     failures += run_case(15, {0, 7, 15, 3});
+    // Independent widths: an n-gram copy round verifies K=15 while the next round proposes
+    // only P=3 drafts (AR outputs [B,P-1], next_extents <= P), and a narrow verify proposing wide.
+    failures += run_case(15, {0, 7, 15, 3}, 3);
+    failures += run_case(3, {0, 2, 3}, 15);
 
     if (failures != 0) {
         std::cerr << "mtp_round failures=" << failures << '\n';

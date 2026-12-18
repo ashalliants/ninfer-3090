@@ -16,14 +16,14 @@ namespace ninfer::ops {
  *     remaining_after = max(remaining_budgets[b]-L,0);
  *     context_after   = max(max_context-updated_frontiers[b]-1,0);
  *     next_extents[b] = min(K,max(remaining_after-1,0),context_after);
- *     For S=max(K-1,1) and 0<=s<S:
+ *     For S=max(P-1,1) and 0<=s<S:
  *       ar_positions[b,s]      = updated_frontiers[b]+s;
  *       ar_rope_positions[b,s] = ar_positions[b,s]+rope_deltas[b];
  *       ar_valid_columns[b,s]  = (s+1 < next_extents[b]).
  *
  * Logical shapes / effects:
  *   verify_ids/alignment_ids are distinct contiguous I32 [K+1,B]. ar_positions,
- *   ar_rope_positions, and ar_valid_columns are I32 [B,max(K-1,1)] with contiguous rows and one
+ *   ar_rope_positions, and ar_valid_columns are I32 [B,max(P-1,1)] with contiguous rows and one
  *   shared step stride at least B; this permits an exact-B prefix of a fixed-capacity frame. All
  *   other tensors are contiguous I32 [B]. K is the verification width (K+1 columns) and
  *   P = proposal_drafts the drafts the next round proposes (the AR outputs are [B,max(P-1,1)],

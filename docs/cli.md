@@ -415,8 +415,11 @@ With `--spec mtp` the same flag adds copy rounds at one lane (mixed speculation)
 heads and the copy rounds share the verify path: a copy round verifies the 15 copied tokens in one
 16-column pass, any other round is the ordinary MTP round of the batch's draft window, and the MTP
 heads still propose the next round's drafts at the end of a copy round, so an ordinary round can follow it. A copy is
-taken only when at least 4 tokens were proposed (`NINFER_MTP_COPY_MIN=n` changes that; a request
-whose copies keep missing asks for a longer match, as above). With two or more lanes in a round
+taken only when at least 4 tokens were proposed (`NINFER_MTP_COPY_MIN=n` changes that -- an unparseable value or `0` falls back to 4;
+a request whose copies keep missing asks for a longer match, as above). With the flag on,
+every MTP unit reserves the full 15-draft copy window past its frontier even in rounds that
+cannot copy (two or more lanes), about 12 extra positions per lane; copies themselves still
+run at one lane only. With two or more lanes in a round
 nothing is copied. `NINFER_MTP_COPY_OFF=1` keeps the flag accepted but never copies (same-binary
 A/B). The flag is off by default; without it nothing changes. It costs about 0.11 GiB of device
 memory for the wider verify graph (measured on an RTX 3090, Qwen3.8-27B: 958.9 MiB to 1.07 GiB).
