@@ -243,9 +243,16 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     std::string source(resources.chat_template_jinja);
     std::string name = "artifact:chat_template.jinja";
     if (override_path.empty()) {
-        if (auto bundled = bundled_template_for_stock(source)) {
+        // The bundled replacements are Qwen templates; other architectures' stock templates can
+        // carry the same fingerprint string (Nanbeige's does) and must render as shipped (NB-022).
+        const bool qwen_family = architecture == Architecture::Qwen3_5 ||
+                                 architecture == Architecture::Qwen3_5Moe ||
+                                 architecture == Architecture::Qwen4Exp;
+        if (qwen_family) {
+          if (auto bundled = bundled_template_for_stock(source)) {
             source = std::move(*bundled);
             name   = "bundled:chat_template.jinja (artifact carries the stock Qwen template)";
+          }
         }
     } else {
         name = override_path.string();

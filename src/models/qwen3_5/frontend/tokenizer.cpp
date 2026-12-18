@@ -1189,13 +1189,16 @@ std::string nanbeige_decoded_token(std::string_view token) {
 
 // Metaspace with prepend_scheme first and split false, as the reference library applies it: one
 // leading space is consumed by the prepend, every other space becomes the marker, and empty input
-// encodes to no tokens (the caller returns before transforming an empty piece).
-std::string nanbeige_transform(std::string_view text) {
+// encodes to no tokens (the caller returns before transforming an empty piece). The prepend applies
+// only to the first piece of the whole input: pieces following an added token get no marker
+// prepended (their leading space, if any, becomes a marker like any other) — matching HF tokenizers
+// on chat prompts, where role words follow <|im_start|> directly (NB-022).
+std::string nanbeige_transform(std::string_view text, bool first_piece) {
     std::string transformed;
     transformed.reserve(text.size() + kNanbeigeMetaspace.size());
     std::string_view rest = text;
-    if (!rest.empty() && rest.front() == ' ') { rest.remove_prefix(1); }
-    transformed.append(kNanbeigeMetaspace);
+    if (first_piece && !rest.empty() && rest.front() == ' ') { rest.remove_prefix(1); }
+    if (first_piece) { transformed.append(kNanbeigeMetaspace); }
     for (const char c : rest) {
         if (c == ' ') {
             transformed.append(kNanbeigeMetaspace);
@@ -1318,8 +1321,10 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
     };
     // A long run with no marker inside: its ids are the cached ones, cut where the encoder would
     // stop (it returns false once the ids reach max_tokens, even on the run's last id).
-    const bool cacheable = run_cache != nullptr && !has_internal_boundary &&
-                           text.size() >= OrdinaryRunCache::kMinimumBytes;
+    // The Nanbeige transform depends on piece position (prepend on the first piece only), so its
+    // runs are not cacheable under a text-only key.
+    const bool cacheable = run_cache != nullptr && pipeline != Pipeline::Nanbeige &&
+                           !has_internal_boundary && text.size() >= OrdinaryRunCache::kMinimumBytes;
     if (cacheable) {
         if (const auto cached = run_cache->find(text)) {
             auto& ids = encoded.input_ids;
@@ -1333,7 +1338,8 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
     }
 
     const std::string normalized =
-        pipeline == Pipeline::Nanbeige ? nanbeige_transform(text) : normalize_text(pipeline, text);
+        pipeline == Pipeline::Nanbeige ? nanbeige_transform(text, text_offset == 0)
+                                       : normalize_text(pipeline, text);
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }

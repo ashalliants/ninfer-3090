@@ -607,7 +607,12 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     // positions = [start, start + T); the visible-key interval is [1, start + T] (all keys so far).
-    const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(start + T)};
+    // Graphed decode steps must carry the full-context envelope: the launch capacity derived from
+    // the envelope is frozen into the captured graph, and a short-context envelope under-reads
+    // KV once the sequence grows past the capture-time page floor (NB-022).
+    const ops::CausalAttentionExecutionEnvelope envelope{
+        1, static_cast<std::uint32_t>(impl.graphs_enabled && T == 1 ? impl.limits.max_context
+                                                                    : start + T)};
     const ops::AttentionHeadGeometry geometry{head_dim, heads, kv_heads};
 
     std::vector<std::int32_t> positions(T);
