@@ -282,6 +282,8 @@ struct Forward::Impl {
     DeviceBuffer kv_table_rows_buffer; // [1] I32, value 0
     DeviceBuffer logits;               // [vocab, 1] FP32
     Tensor logits_view;                // persistent [vocab, 1] view of `logits`
+    DeviceBuffer logits_multi;         // [vocab, kMaxMultiLogitsColumns] FP32, lazily allocated
+    Tensor logits_multi_view;          // view of the last all-positions run
     WorkspaceArena workspace;
 
     // CUDA-graph decode (NB-009): whole T=1 step captured once after a warmed eager step.
@@ -426,9 +428,12 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
 
 Forward::~Forward() = default;
 
-const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t start) {
+const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32_t start, bool all_logits) {
     Impl& impl = *impl_;
     const TextConfig& c = impl.model.config();
+    if (all_logits && impl.logits_multi.bytes == 0) {
+        impl.logits_multi = DeviceBuffer(static_cast<std::size_t>(c.vocab_size) * kMaxMultiLogitsColumns * 4);
+    }
     const std::int32_t T = static_cast<std::int32_t>(tokens.size());
     if (T < 1 || T > static_cast<std::int32_t>(impl.limits.max_chunk)) {
         throw std::invalid_argument("nanbeige forward: chunk length outside [1, max_chunk]");
@@ -614,9 +619,16 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
         }
     }
 
-    // The logits: FP32 [vocab, 1] for the last position only. The last hidden column is a contiguous
-    // [H, 1] slice (K = H satisfies projection_fp32), so the workspace never grows a [vocab, T] buffer.
-    {
+    // The logits. Default: FP32 [vocab, 1] for the last position only -- the last hidden column is a
+    // contiguous [H, 1] slice (K = H satisfies projection_fp32), so the workspace never grows a
+    // [vocab, T] buffer. All-positions mode (speculative verification): project every column into
+    // the persistent multi buffer instead.
+    if (all_logits) {
+        Tensor logits_all(impl.logits_multi.p, DType::FP32, {vocab, T});
+        project_fp32(hidden, weight_tensor(impl.model.weight(impl.model.weights().output_head).view,
+                                           {H, vocab}),
+                     logits_all, stream);
+    } else {
         auto scope = impl.workspace.scope();
         auto* base = static_cast<std::uint8_t*>(hidden.data);
         Tensor hidden_last(base + static_cast<std::size_t>(T - 1) * static_cast<std::size_t>(H) * 2, DType::BF16,
@@ -633,14 +645,41 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
 
     // Decode graphs run only for the one-column steps, after one eager one-column step has initialised
     // the ops (so the captured arena addresses are stable): `graph_warmed` mirrors dsv4's `warmed`.
-    const bool use_graphs = impl.graphs_enabled && T == 1 && impl.graph_warmed;
+    // All-positions runs are never graphed (verification widths vary per round).
+    const bool use_graphs = impl.graphs_enabled && T == 1 && impl.graph_warmed && !all_logits;
     impl.segment(impl.decode_graph, use_graphs, [&](cudaStream_t stream, const DeviceExecutionView& execution) {
         step_body(stream, execution);
     });
-    if (T == 1) { impl.graph_warmed = true; }
+    if (T == 1 && !all_logits) { impl.graph_warmed = true; }
 
     impl.position = start + T;
+    if (all_logits) {
+        impl.logits_multi_view = Tensor(impl.logits_multi.p, DType::FP32, {vocab, T});
+        return impl.logits_multi_view;
+    }
     return impl.logits_view;
+}
+
+const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t start) {
+    return run_impl(tokens, start, false);
+}
+
+const Tensor& Forward::run_all_logits(std::span<const std::int32_t> tokens, std::int32_t start) {
+    if (static_cast<std::int32_t>(tokens.size()) > kMaxMultiLogitsColumns) {
+        throw std::invalid_argument("nanbeige forward: all-positions run wider than the multi-logits buffer");
+    }
+    return run_impl(tokens, start, true);
+}
+
+void Forward::rewind_to(std::int32_t position) {
+    Impl& impl = *impl_;
+    if (position < 0 || position > impl.position) {
+        throw std::invalid_argument("nanbeige forward: rewind target outside the run sequence");
+    }
+    // Rows at or after `position` are dead: the next run appends before it attends and its
+    // valid-columns bound (start + T) never reads them. Captured checkpoints at later positions
+    // are the caller's responsibility to drop (Program does).
+    impl.position = position;
 }
 
 std::int32_t Forward::position() const noexcept { return impl_->position; }
@@ -706,7 +745,8 @@ const Tensor& Forward::logits() const noexcept {
 std::size_t Forward::device_bytes() const noexcept {
     std::size_t total = impl_->hidden_a.bytes + impl_->hidden_b.bytes + impl_->ids_buffer.bytes +
                         impl_->positions_buffer.bytes + impl_->valid_columns_buffer.bytes +
-                        impl_->kv_table_rows_buffer.bytes + impl_->logits.bytes + impl_->workspace.capacity();
+                        impl_->kv_table_rows_buffer.bytes + impl_->logits.bytes + impl_->logits_multi.bytes +
+                        impl_->workspace.capacity();
     for (const auto& vc : impl_->visits) { total += vc.k.bytes + vc.v.bytes + vc.block_table.bytes; }
     return total;
 }

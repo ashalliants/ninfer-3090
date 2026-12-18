@@ -78,6 +78,20 @@ public:
     // 0.
     const Tensor& run(std::span<const std::int32_t> tokens, std::int32_t start);
 
+    // The widest all-positions run: the multi-logits buffer holds this many columns.
+    static constexpr std::int32_t kMaxMultiLogitsColumns = 64;
+
+    // Like run(), but returns FP32 logits [vocab, T] for EVERY position (column t is the
+    // distribution after the token at start + t). For speculative verification. Never graphed.
+    // Throws when T exceeds kMaxMultiLogitsColumns.
+    [[nodiscard]] const Tensor& run_all_logits(std::span<const std::int32_t> tokens, std::int32_t start);
+
+    // Moves the sequence frontier back to `position` (0 <= position <= position()) without copying
+    // KV state: rows at or after it are dead and the next run overwrites them before reading
+    // (valid-columns bounds reads to the run's own extent). Checkpoints captured at later
+    // positions are invalidated by this; dropping them is the caller's job.
+    void rewind_to(std::int32_t position);
+
     // The number of tokens of the current sequence the state holds: the `start` the next call continues
     // from.
     [[nodiscard]] std::int32_t position() const noexcept;
@@ -98,6 +112,8 @@ public:
     [[nodiscard]] std::size_t device_bytes() const noexcept;
 
 private:
+    [[nodiscard]] const Tensor& run_impl(std::span<const std::int32_t> tokens, std::int32_t start, bool all_logits);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
