@@ -49,9 +49,13 @@ def _fixed(config, key, value, label):
         raise ValueError(f"{label}.{key}: expected {value!r}, got {config[key]!r}")
 
 
-def _has_model_config(source: SafetensorsSource) -> bool:
+def _has_model_config(source) -> bool:
+    # GGUF sources carry metadata, not an HF config: no model.* name rewriting applies.
+    config = getattr(source, "config", None)
+    if config is None:
+        return False
     return bool(
-        source.config.keys()
+        config.keys()
         - {
             "quantization_config",
             "_name_or_path",
@@ -270,4 +274,130 @@ def build_model(
     builder.add("text/final_norm", base, text_prefix + "norm.weight", (h,))
     for i in range(config["num_hidden_layers"]):
         builder.block(f"text/layers/{i}/", text_prefix + f"layers.{i}.", base, config)
+    return model
+
+
+def _gguf_int(metadata, key):
+    value = metadata.get(key)
+    if type(value) is not int:
+        raise ValueError(f"GGUF metadata {key!r}: expected an integer, got {value!r}")
+    return value
+
+
+def text_config_gguf(metadata) -> dict:
+    """The Nanbeige text config (:func:`text_config`) from GGUF ``nanbeige.*`` metadata."""
+    if metadata.get("general.architecture") != "nanbeige":
+        raise ValueError(
+            f"general.architecture is {metadata.get('general.architecture')!r}, expected 'nanbeige'"
+        )
+    raw = {
+        "architectures": ["NanbeigeForCausalLM"],
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "hidden_size": _gguf_int(metadata, "nanbeige.embedding_length"),
+        "vocab_size": _gguf_int(metadata, "nanbeige.vocab_size"),
+        "num_hidden_layers": _gguf_int(metadata, "nanbeige.block_count"),
+        "max_position_embeddings": _gguf_int(metadata, "nanbeige.context_length"),
+        "tie_word_embeddings": False,
+        "rms_norm_eps": metadata.get("nanbeige.attention.layer_norm_rms_epsilon"),
+        "num_attention_heads": _gguf_int(metadata, "nanbeige.attention.head_count"),
+        "num_key_value_heads": _gguf_int(metadata, "nanbeige.attention.head_count_kv"),
+        "head_dim": _gguf_int(metadata, "nanbeige.attention.key_length"),
+        "rope_theta": metadata.get("nanbeige.rope.freq_base"),
+        "intermediate_size": _gguf_int(metadata, "nanbeige.feed_forward_length"),
+        "num_loops": _gguf_int(metadata, "nanbeige.num_loops"),
+        "skip_loop_final_norm": bool(metadata.get("nanbeige.skip_loop_final_norm", False)),
+    }
+    return text_config(raw, mtp=False)
+
+
+def build_model_gguf(base, *, resource_overrides=None) -> Model:
+    """Nanbeige from its GGUF (NB-018): GGUF tensor names, config from ``nanbeige.*`` metadata.
+
+    The GGUF carries no tokenizer files, so every text resource must come through
+    ``resource_overrides`` (``--resource NAME=PATH``), as with the dsv4 GGUF path.
+    """
+    from .resources import TEXT_RESOURCES
+
+    overrides = {} if resource_overrides is None else dict(resource_overrides)
+    missing = sorted(set(TEXT_RESOURCES) - overrides.keys())
+    if missing:
+        raise ValueError(
+            f"a nanbeige GGUF needs the checkpoint's {missing} via --resource NAME=PATH "
+            "(the GGUF alone does not carry the tokenizer/chat resources)"
+        )
+    config = text_config_gguf(base.metadata)
+    refs, resources, count, special = load_resources(
+        Path("."), vocab_size=config["vocab_size"], overrides=overrides
+    )
+    config["unpadded_vocab_size"] = count
+    model = Model(
+        {"text": {"config": config, "resources": refs["text"]}},
+        resources=resources,
+        token_count=count,
+        special_token_ids=special,
+    )
+    from .sources.gguf import tensor_source as gguf_tensor_source
+
+    def add(name, gguf_name, shape, inputs=()):
+        source = gguf_tensor_source(base, gguf_name, shape=tuple(shape))
+        model.add(
+            Parameter(
+                name,
+                tuple(shape),
+                source,
+                None,
+                tuple(inputs),
+                "bf16",
+                name.split("/", 1)[0],
+            )
+        )
+
+    def group(*names):
+        model.packing_groups.append(tuple(names))
+
+    h, r = config["hidden_size"], config["vocab_size"]
+    q = config["num_attention_heads"] * config["head_dim"]
+    kv = config["num_key_value_heads"] * config["head_dim"]
+    inter = config["intermediate_size"]
+    add("text/token_embedding", "token_embd.weight", (r, h))
+    add("text/output_head", "output.weight", (r, h), inputs=("text/final_hidden",))
+    add("text/final_norm", "output_norm.weight", (h,))
+    for i in range(config["num_hidden_layers"]):
+        prefix, src = f"text/layers/{i}/", f"blk.{i}."
+        add(prefix + "input_norm", src + "attn_norm.weight", (h,))
+        for role, gguf_name, n in (
+            ("query", "attn_q", q),
+            ("key", "attn_k", kv),
+            ("value", "attn_v", kv),
+        ):
+            add(
+                prefix + "attention/" + role,
+                f"{src}{gguf_name}.weight",
+                (n, h),
+                inputs=(prefix + "mixer_input",),
+            )
+        add(
+            prefix + "attention/output",
+            src + "attn_output.weight",
+            (h, q),
+            inputs=(prefix + "attention_output_input",),
+        )
+        group(prefix + "attention/query", prefix + "attention/key")
+        group(prefix + "attention/value")
+        add(prefix + "post_attention_norm", src + "ffn_norm.weight", (h,))
+        for role in ("gate", "up"):
+            add(
+                prefix + "mlp/" + role,
+                f"{src}ffn_{role}.weight",
+                (inter, h),
+                inputs=(prefix + "ffn_input",),
+            )
+        add(
+            prefix + "mlp/down",
+            src + "ffn_down.weight",
+            (h, inter),
+            inputs=(prefix + "mlp/product",),
+        )
+        group(prefix + "mlp/gate", prefix + "mlp/up")
     return model

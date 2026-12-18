@@ -365,6 +365,25 @@ def nanbeige_bf16(model, recipe, sources):
             recipe.assign(name, format="bf16", method=cast_direct)
 
 
+def nanbeige_gguf(model, recipe, sources):
+    """Nanbeige from its GGUF, with every tensor stored exactly as in the GGUF (NB-018).
+
+    Block tensors keep their GGML blocks through ``import_encoded`` (no requantization): the
+    imatrix IQ4_XS mix (projections IQ4_XS, attn_v Q5_K, lm_head Q6_K, token embedding IQ4_XS).
+    Direct tensors (the F32 norms) keep their words.
+    """
+    for name, parameter in model.parameters.items():
+        format = encoded_format(parameter)
+        if format is None:
+            continue
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            activation_policy="AllowA8" if parameter.projection else None,
+        )
+
+
 def nanbeige(model, recipe, sources):
     """Nanbeige for serving on one GPU: Q8 groupwise over every dense projection, with the
     embedding and head also in Q8. The non-projection norms stay direct BF16.
@@ -386,6 +405,7 @@ RECIPES = {
     "qwen4_exp_gguf": qwen4_exp_gguf,
     "dsv4_gguf": dsv4_gguf,
     "inkling2_gguf": inkling2_gguf,
+    "nanbeige_gguf": nanbeige_gguf,
     "nanbeige": nanbeige,
     "nanbeige_bf16": nanbeige_bf16,
 }

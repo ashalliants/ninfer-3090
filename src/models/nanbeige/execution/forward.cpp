@@ -193,6 +193,12 @@ void tc_or_fp32_linear(const char* name, const Tensor& x, const Weight& weight, 
     const int n = weight.n;
     const int k = weight.k;
     const int tokens = x.ne[1];
+    if (weight.layout == QuantLayout::GgmlBlocks) {
+        // Encoded artifact (NB-018): the GGML blocks are the weights; dispatch covers every T.
+        ops::linear(x, weight, out, ops::LinearPolicy::AllowA8, *workspace, stream);
+        g_projection_stats[name].fallback++;
+        return;
+    }
     if (q8_store != nullptr && q8_linear_enabled()) {
         if (const Weight* qw = q8_store->find(weight_tensor.data); qw != nullptr) {
             ops::linear(x, *qw, out, ops::LinearPolicy::AllowA8, *workspace, stream);
@@ -233,6 +239,26 @@ Weight materialized_weight(void* data, int rows, int k) {
     w.padded_shape[0] = rows;
     w.padded_shape[1] = k;
     return w;
+}
+
+// The projection Weight for one artifact tensor (NB-018): the encoded GGML-block descriptor when
+// the artifact stores the tensor encoded (imatrix GGUF import), else the BF16 materialized one.
+Weight projection_weight(const WeightView& view, int n, int k) {
+    Weight native = native_weight(view);
+    if (native.layout == QuantLayout::GgmlBlocks) {
+        return native;
+    }
+    return materialized_weight(weight_tensor(view, {k, n}).data, n, k);
+}
+
+// The BF16 Tensor view for a projection weight, or an empty Tensor when the artifact stores it
+// encoded (weight_tensor throws on encoded tensors; the BF16 routes never read this argument then).
+Tensor projection_tensor(const WeightView& view, int n, int k) {
+    return native_weight(view).layout == QuantLayout::GgmlBlocks ? Tensor{} : weight_tensor(view, {k, n});
+}
+
+[[nodiscard]] bool encoded_projection(const WeightView& view) {
+    return native_weight(view).layout == QuantLayout::GgmlBlocks;
 }
 
 
@@ -360,6 +386,7 @@ struct Forward::Impl {
 
     // Load-time Q8_0 copies of the projection weights (NB-015); empty when disabled.
     Q8WeightStore q8_;
+    bool encoded_ = false;  // artifact stores projections as GGML blocks (NB-018)
 
     ~Impl() {
         if (decode_graph != nullptr) { cudaGraphExecDestroy(decode_graph); }
@@ -420,7 +447,9 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
         impl.cublas = nullptr; // wide-K projections fall back to FP32
     }
     const TextConfig& c = impl.model.config();
-    if (q8_linear_enabled()) {
+    impl.encoded_ = encoded_projection(
+        impl.model.weight(impl.model.weights().layers.front().attention.query).view);
+    if (q8_linear_enabled() && !impl.encoded_) {
         const int H = static_cast<int>(c.hidden_size);
         const int qq = static_cast<int>(c.heads) * static_cast<int>(c.head_dim);
         const int kv = static_cast<int>(c.kv_heads) * static_cast<int>(c.head_dim);
@@ -631,19 +660,19 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
             // ninfer tensors do not express). q keeps the per-projection route.
             Tensor qq = impl.workspace.alloc(DType::BF16, {head_dim, heads, T});
             Tensor qq_flat = qq.reshape({q, T});
-            tc_or_fp32_linear("query", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.query).view, {H, q}).data, q, H), weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), qq_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
+            tc_or_fp32_linear("query", nq, projection_weight(impl.model.weight(w.attention.query).view, q, H), projection_tensor(impl.model.weight(w.attention.query).view, q, H), qq_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
             Tensor kk = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor kk_flat = kk.reshape({kv, T});
             Tensor vv = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor vv_flat = vv.reshape({kv, T});
-            if (split_route(T, H)) {
+            if (!impl.encoded_ && split_route(T, H)) {
                 const Tensor kw = weight_tensor(impl.model.weight(w.attention.key).view, {H, kv});
                 const Tensor vw = weight_tensor(impl.model.weight(w.attention.value).view, {H, kv});
                 const Tensor* kv_weights[] = {&kw, &vw};
                 ops::projection_bf16_split(nq, std::span<const Tensor* const>(kv_weights, 2), kk_flat, vv_flat, stream);
             } else {
-                tc_or_fp32_linear("key", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), kk_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
-                tc_or_fp32_linear("value", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), vv_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
+                tc_or_fp32_linear("key", nq, projection_weight(impl.model.weight(w.attention.key).view, kv, H), projection_tensor(impl.model.weight(w.attention.key).view, kv, H), kk_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
+                tc_or_fp32_linear("value", nq, projection_weight(impl.model.weight(w.attention.value).view, kv, H), projection_tensor(impl.model.weight(w.attention.value).view, kv, H), vv_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
             }
 
             ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, execution);
@@ -656,7 +685,7 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
             // attn_out is [head_dim, heads, T]; view it as [q, T] for the output projection.
             Tensor attn_q(attn_out.data, DType::BF16, {q, T});
             Tensor o = impl.workspace.alloc(DType::BF16, {H, T});
-            tc_or_fp32_linear("output", attn_q, materialized_weight(weight_tensor(impl.model.weight(w.attention.output).view, {q, H}).data, H, q), weight_tensor(impl.model.weight(w.attention.output).view, {q, H}), o, &impl.workspace, stream, impl.cublas, &impl.q8_);
+            tc_or_fp32_linear("output", attn_q, projection_weight(impl.model.weight(w.attention.output).view, H, q), projection_tensor(impl.model.weight(w.attention.output).view, H, q), o, &impl.workspace, stream, impl.cublas, &impl.q8_);
             ops::residual_add(o, hidden, stream);
 
             // --- MLP ---
@@ -665,15 +694,15 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
                          c.rms_norm_eps, false, n2, stream);
             Tensor gate = impl.workspace.alloc(DType::BF16, {intermediate, T});
             Tensor up = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            if (split_route(T, H)) {
+            if (!impl.encoded_ && split_route(T, H)) {
                 // NB-013 slice 2: gate+up fuse into one projection_bf16_split launch.
                 const Tensor gw = weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate});
                 const Tensor uw = weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate});
                 const Tensor* gateup_weights[] = {&gw, &uw};
                 ops::projection_bf16_split(n2, std::span<const Tensor* const>(gateup_weights, 2), gate, up, stream);
             } else {
-                tc_or_fp32_linear("gate", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate, &impl.workspace, stream, impl.cublas, &impl.q8_);
-                tc_or_fp32_linear("up", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up, &impl.workspace, stream, impl.cublas, &impl.q8_);
+                tc_or_fp32_linear("gate", n2, projection_weight(impl.model.weight(w.mlp.gate).view, intermediate, H), projection_tensor(impl.model.weight(w.mlp.gate).view, intermediate, H), gate, &impl.workspace, stream, impl.cublas, &impl.q8_);
+                tc_or_fp32_linear("up", n2, projection_weight(impl.model.weight(w.mlp.up).view, intermediate, H), projection_tensor(impl.model.weight(w.mlp.up).view, intermediate, H), up, &impl.workspace, stream, impl.cublas, &impl.q8_);
             }
             Tensor mlp = impl.workspace.alloc(DType::BF16, {intermediate, T});
             ops::silu_mul(gate, up, mlp, stream);
@@ -682,9 +711,16 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
             // tensor-core token threshold the cuBLAS BF16 GEMM takes the whole K in one call
             // (NB-013: the sliced FP32 path copies 66 MB of weights per visit and its wide mapping
             // measured 3.4x slower than cuBLAS at T=1; the de-sliced call removes both costs).
-            const Tensor down_w = weight_tensor(impl.model.weight(w.mlp.down).view, {intermediate, H});
+            const Weight down_native = native_weight(impl.model.weight(w.mlp.down).view);
+            const Tensor down_w = down_native.layout == QuantLayout::GgmlBlocks
+                                      ? Tensor{}
+                                      : weight_tensor(impl.model.weight(w.mlp.down).view, {intermediate, H});
             const Weight* down_q8 = impl.q8_.find(down_w.data);
-            if (down_q8 != nullptr && q8_linear_enabled()) {
+            if (down_native.layout == QuantLayout::GgmlBlocks) {
+                Tensor down = impl.workspace.alloc(DType::BF16, {H, T});
+                ops::linear(mlp, down_native, down, ops::LinearPolicy::AllowA8, impl.workspace, stream);
+                ops::residual_add(down, hidden, stream);
+            } else if (down_q8 != nullptr && q8_linear_enabled()) {
                 Tensor down = impl.workspace.alloc(DType::BF16, {H, T});
                 ops::linear(mlp, *down_q8, down, ops::LinearPolicy::AllowA8, impl.workspace, stream);
                 ops::residual_add(down, hidden, stream);
@@ -756,11 +792,30 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
     // contiguous [H, 1] slice (K = H satisfies projection_fp32), so the workspace never grows a
     // [vocab, T] buffer. All-positions mode (speculative verification): project every column into
     // the persistent multi buffer instead.
-    if (all_logits) {
+    const Weight head_weight =
+        native_weight(impl.model.weight(impl.model.weights().output_head).view);
+    if (all_logits && head_weight.layout == QuantLayout::GgmlBlocks) {
+        auto scope = impl.workspace.scope();
+        Tensor logits_bf16 = impl.workspace.alloc(DType::BF16, {vocab, T});
+        ops::linear(hidden, head_weight, logits_bf16, ops::LinearPolicy::AllowA8, impl.workspace, stream);
+        Tensor logits_all(impl.logits_multi.p, DType::FP32, {vocab, T});
+        ops::cast_bf16_to_fp32(logits_bf16, logits_all, stream);
+    } else if (all_logits) {
         Tensor logits_all(impl.logits_multi.p, DType::FP32, {vocab, T});
         project_fp32(hidden, weight_tensor(impl.model.weight(impl.model.weights().output_head).view,
                                            {H, vocab}),
                      logits_all, stream);
+    } else if (head_weight.layout == QuantLayout::GgmlBlocks) {
+        auto scope = impl.workspace.scope();
+        auto* base = static_cast<std::uint8_t*>(hidden.data);
+        Tensor hidden_last(base + static_cast<std::size_t>(T - 1) * static_cast<std::size_t>(H) * 2, DType::BF16,
+                           {H, 1});
+        Tensor logits_bf16 = impl.workspace.alloc(DType::BF16, {vocab, 1});
+        ops::linear(hidden_last, head_weight, logits_bf16, ops::LinearPolicy::AllowA8, impl.workspace, stream);
+        Tensor logits_fp32 = impl.workspace.alloc(DType::FP32, {vocab, 1});
+        ops::cast_bf16_to_fp32(logits_bf16, logits_fp32, stream);
+        CUDA_CHECK(cudaMemcpyAsync(impl.logits.p, logits_fp32.data, static_cast<std::size_t>(vocab) * 4,
+                                  cudaMemcpyDeviceToDevice, stream));
     } else {
         auto scope = impl.workspace.scope();
         auto* base = static_cast<std::uint8_t*>(hidden.data);

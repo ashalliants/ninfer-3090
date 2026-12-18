@@ -177,6 +177,30 @@ inline constexpr GgmlLinearShape kGgmlLinearShapes[] = {
     {QType::GGML_Q8_0, 10752, 3072, false},
     {QType::GGML_Q8_0, 3072, 10752, false},
     {QType::GGML_Q8_0, 166144, 3072, false},
+    // Nanbeige imatrix IQ4_XS GGUF (NB-018): dense projections IQ4_XS, attn_v Q5_K and the
+    // lm head Q6_K (llama.cpp's per-tensor mix at IQ4_XS). The IQ4_XS token embedding rides
+    // the embedding dispatch, not this linear registry.
+    {QType::GGML_IQ4_XS, 6144, 3072, false},
+    {QType::GGML_IQ4_XS, 1024, 3072, false},
+    {QType::GGML_IQ4_XS, 3072, 6144, false},
+    {QType::GGML_IQ4_XS, 10752, 3072, false},
+    {QType::GGML_IQ4_XS, 3072, 10752, false},
+    {QType::GGML_Q5_K, 1024, 3072, false},
+    {QType::GGML_Q6_K, 166144, 3072, false},
+    // Nanbeige WSP v2 Q4_K_M GGUF (NB-021): llama.cpp per-tensor importance mix — Q4_K
+    // gate/up/down, Q5_K/Q6_K attention projections, Q8_0 outlier attn_k + head (registered above).
+    {QType::GGML_Q4_K, 6144, 3072, false},
+    {QType::GGML_Q4_K, 1024, 3072, false},
+    {QType::GGML_Q4_K, 3072, 6144, false},
+    {QType::GGML_Q4_K, 10752, 3072, false},
+    {QType::GGML_Q4_K, 3072, 10752, false},
+    {QType::GGML_Q5_K, 6144, 3072, false},
+    {QType::GGML_Q5_K, 3072, 6144, false},
+    {QType::GGML_Q5_K, 3072, 10752, false},
+    {QType::GGML_Q6_K, 6144, 3072, false},
+    {QType::GGML_Q6_K, 1024, 3072, false},
+    {QType::GGML_Q6_K, 3072, 6144, false},
+    {QType::GGML_Q8_0, 3072, 6144, false},
 };
 
 // The K values the decode kernels (ggml_mmvq_launch, ggml_mma_decode_launch) compile instances for:

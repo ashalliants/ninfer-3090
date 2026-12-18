@@ -214,6 +214,28 @@ const Pack kNanbeigeQ8Pack{"Nanbeige Q8_0",
                            {},
                            {},
                            false};
+// Nanbeige imatrix IQ4_XS GGUF (NB-018): projections IQ4_XS, attn_v Q5_K, lm_head Q6_K.
+constexpr Family kNbV{"attn_v", 1024, 3072, false};
+const Pack kNanbeigeIqPack{"Nanbeige IQ4_XS imatrix",
+                           {{&kNbQ, {IQ4XS}}, {&kNbKv, {IQ4XS}}, {&kNbV, {Q5K}}, {&kNbOut, {IQ4XS}},
+                            {&kNbGateUp, {IQ4XS}}, {&kNbDown, {IQ4XS}}, {&kNbHead, {Q6K}}},
+                           {},
+                           {},
+                           false};
+
+
+// Nanbeige WSP v2 Q4_K_M (NB-021): llama.cpp per-block importance mix.
+const Pack kNanbeigeWspPack{"Nanbeige WSP Q4_K_M",
+                            {{&kNbQ, {Q4K, Q5K, Q6K, Q80}},
+                             {&kNbKv, {Q4K, Q6K, Q80}},
+                             {&kNbV, {Q4K, Q5K, Q6K, Q80}},
+                             {&kNbOut, {Q4K, Q5K, Q6K, Q80}},
+                             {&kNbGateUp, {Q4K}},
+                             {&kNbDown, {Q4K, Q5K, Q80}},
+                             {&kNbHead, {Q80}}},
+                            {},
+                            {},
+                            false};
 
 const Pack kQwen4Q8Pack{"Qwen4-35B-A3B Q8_0",
                         {{&kQ35QkvQ, {Q80}}, {&kQ35Gate, {Q80}}, {&kQ35Narrow, {Q80}}, {&kQ35Out, {Q80}}, {&kQ35Down, {Q80}}},
@@ -249,6 +271,9 @@ int run() {
     packs.push_back(kQwen4RoutedPack);
     packs.push_back(kQwen4Q8Pack);
     packs.push_back(kNanbeigeQ8Pack);
+    packs.push_back(kNanbeigeIqPack);
+    // Nanbeige WSP v2 Q4_K_M (NB-021): per-tensor importance mix incl. Q8_0 outlier attn_k.
+    packs.push_back(kNanbeigeWspPack);
     // The Q8_0 pack's pairs, head and embedding (its pairs are not kPairs' Flash-Next families).
     for (const auto& [n1, n2] : {std::pair{8192, 4096}, std::pair{512, 512}}) {
         if (!d::ggml_pair_registered(Q80, Q80, n1, n2, 2048)) { fail("Qwen4-35B-A3B Q8_0 pair: no linear_pair"); }

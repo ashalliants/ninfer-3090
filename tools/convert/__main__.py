@@ -237,6 +237,12 @@ def main(argv=None):
                 dspark = stack.enter_context(GgufModel(args.mtp_gguf)) if args.mtp_gguf else None
                 mmproj = stack.enter_context(GgufModel(args.mmproj)) if args.mmproj else None
                 model = inkling2_model.build_model(base, resource_overrides=overrides, dspark=dspark, vision=mmproj)
+            elif architecture == "nanbeige":
+                # Nanbeige (NB-018): the GGUF's own encoded mix is imported verbatim by the
+                # nanbeige_gguf recipe; tokenizer resources come from --resource overrides.
+                if args.subset or args.mtp_gguf or args.mmproj or args.ngram_out or args.ngram_reuse:
+                    raise ValueError("a nanbeige GGUF takes none of --subset, --mtp-gguf, --mmproj and --ngram-*")
+                model = nanbeige.build_model_gguf(base, resource_overrides=overrides)
             else:
                 mtp = stack.enter_context(GgufModel(args.mtp_gguf)) if args.mtp_gguf else None
                 mmproj = stack.enter_context(GgufModel(args.mmproj)) if args.mmproj else None
