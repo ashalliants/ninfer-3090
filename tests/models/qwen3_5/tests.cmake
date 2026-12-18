@@ -54,6 +54,11 @@ ninfer_add_test(ninfer_glimmer_output_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_grammar ninfer_text ninfer::json)
 
+ninfer_add_test(ninfer_qwen3_5_nanbeige_tokenizer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nanbeige_tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading ninfer::json)
+
 ninfer_add_test(ninfer_qwen3_5_graft_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graft_loader.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
