@@ -17,9 +17,13 @@
 // prompt tokens as reused and runs only the rest of the prefill. A request with allow_prefix_reuse off runs from
 // position 0 and takes no checkpoint.
 //
+// N-gram copy speculation (NB-014): greedy decode rounds may verify proposer copies from the
+// committed history in one multi-token forward and license the accepted prefix plus its bonus
+// token; sampled or grammar-masked rounds decode one token at a time.
+//
 // Not here, each refused or reported as absent the way qwen3_5's Program does for what it lacks: the context cache
-// and the context store (a stored or shared prefix, several held sequences), pausing, speculation, vision, prompt
-// grafts, log-probabilities.
+// and the context store (a stored or shared prefix, several held sequences), pausing, draft-model
+// speculation, vision, prompt grafts, log-probabilities.
 
 #include "models/nanbeige/execution/forward.h"
 #include "models/nanbeige/model.h"
@@ -27,6 +31,7 @@
 #include "models/nanbeige/program/host_sampling.h"
 #include "models/nanbeige/program/runtime_types.h"
 #include "models/qwen3_5/frontend/frontend.h"
+#include "models/qwen3_5/program/speculative/ngram_proposer.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -145,23 +150,24 @@ struct ExecutionUnit {
     std::uint32_t tokens = 0;
 };
 
-// The token one model unit sampled, awaiting the Engine's commit decision.
+// The tokens one model unit sampled (one, or a verified speculative round's accepted prefix plus
+// its bonus token), awaiting the Engine's commit decision.
 class PendingBatch {
 public:
     PendingBatch() noexcept = default;
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), transaction_(std::exchange(other.transaction_, 0)),
-          token_(other.token_), timing_(std::exchange(other.timing_, {})),
+          tokens_(std::move(other.tokens_)), row_counts_(std::move(other.row_counts_)),
+          row_stride_(std::exchange(other.row_stride_, 0)), timing_(std::exchange(other.timing_, {})),
           constraint_failed_(other.constraint_failed_), token_domain_failed_(other.token_domain_failed_) {}
     PendingBatch& operator=(PendingBatch&&)      = delete;
     PendingBatch(const PendingBatch&)            = delete;
     PendingBatch& operator=(const PendingBatch&) = delete;
 
     [[nodiscard]] std::size_t row_count() const noexcept { return owner_ != nullptr ? 1 : 0; }
-    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {&token_, owner_ != nullptr ? std::size_t{1} : 0}; }
-    // No speculation: one token per row.
-    [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept { return {}; }
-    [[nodiscard]] std::uint32_t row_stride() const noexcept { return 1; }
+    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return tokens_; }
+    [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept { return row_counts_; }
+    [[nodiscard]] std::uint32_t row_stride() const noexcept { return row_stride_; }
     [[nodiscard]] bool constraint_failed(std::size_t) const noexcept { return constraint_failed_; }
     [[nodiscard]] bool token_domain_failed(std::size_t) const noexcept { return token_domain_failed_; }
     [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
@@ -169,7 +175,9 @@ public:
 private:
     const void* owner_         = nullptr;
     std::uint64_t transaction_ = 0;
-    TokenId token_             = 0;
+    std::vector<TokenId> tokens_;
+    std::vector<std::int32_t> row_counts_;
+    std::uint32_t row_stride_ = 0;
     runtime::ExecutionTiming timing_;
     bool constraint_failed_   = false;
     bool token_domain_failed_ = false; // a licensed logit was not finite: the request fails numerically
@@ -274,6 +282,11 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk = 512;
     // The public vocabulary: sampled tokens and grammar masks cover [0, token_domain).
     std::uint32_t token_domain = 0;
+    // N-gram copy drafting (NB-014): drafts per speculative round, 0 disables. Greedy rounds
+    // only (temperature 0, no penalties, no grammar mask); verification licenses every token.
+    std::uint32_t ngram_draft_tokens = 0;
+    // Tail tokens a copy must match before it is proposed.
+    std::uint32_t ngram_min_match = 12;
 };
 
 class Program {
@@ -416,7 +429,13 @@ private:
     std::uint64_t epoch_       = 0;
     std::uint64_t transaction_ = 0;
     std::uint64_t pending_     = 0; // the open pending batch's transaction, or 0
-    TokenId pending_token_     = 0;
+    std::vector<TokenId> pending_tokens_;
+    // Speculative (n-gram) round counters for the open pending batch; copied into the commit
+    // result and reset when a batch is created.
+    std::uint64_t spec_rounds_   = 0;
+    std::uint64_t spec_drafted_  = 0;
+    std::uint64_t spec_accepted_ = 0;
+    std::optional<qwen3_5::detail::NgramRequestIndex> ngram_index_;
     bool binding_              = false;
     // Prefix reuse: the tokens of the sequence the forward's state holds, and checkpoints of positions of it.
     static constexpr std::size_t kMaxCheckpoints = 4;
@@ -428,6 +447,7 @@ private:
     std::vector<HeldCheckpoint> checkpoints_;
     const Tensor* logits_ = nullptr;
     std::vector<float> host_logits_;
+    std::vector<float> host_logits_multi_; // [vocab, T] scratch for verification rounds
     std::vector<std::uint32_t> mask_words_;
 };
 

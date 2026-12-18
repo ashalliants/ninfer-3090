@@ -189,6 +189,15 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation
     }
     const auto& base   = *lane_.base;
     lane_.history      = base.prompt;
+    // N-gram copy index for this request (NB-014): built over the prompt, caught up lazily with
+    // committed tokens at each proposal. No boundary tokens (verification licenses every token,
+    // so a copy spanning a special token costs throughput only, never correctness).
+    ngram_index_.reset();
+    if (options_.ngram_draft_tokens > 0) {
+        ngram_index_.emplace(qwen3_5::detail::ngram_index_capacity(options_.max_context),
+                             std::vector<TokenId>{});
+        ngram_index_->index_prompt(lane_.history, 0, {});
+    }
     lane_.prompt_tokens = base.summary.prompt_tokens;
     lane_.state_tokens = lane_.reuse.tokens;
     if (lane_.reuse.tokens != 0) { // the forward's state is brought to the reused position
@@ -318,13 +327,16 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
         if (keep_last && lane_.state_tokens == last) { capture_checkpoint(last); }
         if (out.complete) {
             bool failed = false, numerical = false;
-            pending_token_    = sample_next(masks, failed, numerical);
+            spec_rounds_ = spec_drafted_ = spec_accepted_ = 0;
+            pending_tokens_.assign(1, sample_next(masks, failed, numerical));
             pending_          = ++transaction_;
             lane_.phase       = Phase::Pending;
             PendingBatch batch;
             batch.owner_              = this;
             batch.transaction_        = pending_;
-            batch.token_              = pending_token_;
+            batch.tokens_             = pending_tokens_;
+            batch.row_counts_         = {1};
+            batch.row_stride_         = 1;
             batch.constraint_failed_  = failed;
             batch.token_domain_failed_ = numerical;
             batch.timing_             = out.timing;
@@ -354,11 +366,100 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
     }
     try {
         runtime::ExecutionTiming timing;
+        spec_rounds_ = spec_drafted_ = spec_accepted_ = 0;
+        // N-gram speculative round (NB-014): greedy requests only (temperature 0, no penalties,
+        // no grammar mask -- the conditions under which sample_host is a plain argmax, which is
+        // what verification compares drafts against). The proposer copies from committed
+        // history; one multi-token forward verifies every draft; the accepted prefix plus the
+        // bonus token at the first mismatch is licensed. Rejected rows are dead KV (rewound).
+        const auto& sampling = lane_.base->sampling;
+        const bool greedy    = sampling.temperature <= 0.0F && sampling.presence_penalty == 0.0F &&
+                               sampling.frequency_penalty == 0.0F;
+        if (options_.ngram_draft_tokens > 0 && ngram_index_.has_value() && masks == nullptr && greedy) {
+            const std::uint32_t pos = lane_.state_tokens;
+            std::uint32_t room      = pos + 1 < options_.max_context ? options_.max_context - (pos + 1) : 0;
+            std::uint32_t kmax      = std::min({options_.ngram_draft_tokens, room,
+                                                budgets[0].generated_tokens_remaining > 0
+                                                    ? budgets[0].generated_tokens_remaining - 1
+                                                    : 0U,
+                                                options_.prefill_chunk > 0 ? options_.prefill_chunk - 1 : 0U,
+                                                static_cast<std::uint32_t>(Forward::kMaxMultiLogitsColumns) - 1});
+            if (kmax > 0) {
+                auto match = ngram_index_->propose_for_round(std::span<const TokenId>(lane_.history), kmax, 0,
+                                                             options_.ngram_min_match);
+                if (!match.tokens.empty()) {
+                    std::vector<std::int32_t> verify;
+                    verify.reserve(match.tokens.size() + 1);
+                    verify.push_back(lane_.history.back());
+                    verify.insert(verify.end(), match.tokens.begin(), match.tokens.end());
+                    const Tensor& all = forward_.run_all_logits(verify, static_cast<std::int32_t>(pos));
+                    const std::size_t width = static_cast<std::size_t>(verify.size());
+                    host_logits_multi_.assign(static_cast<std::size_t>(options_.token_domain) * width, 0.0F);
+                    cuda_ok(cudaMemcpyAsync(host_logits_multi_.data(), all.data,
+                                            host_logits_multi_.size() * sizeof(float),
+                                            cudaMemcpyDeviceToHost, device_.stream),
+                            "verify logits download");
+                    cuda_ok(cudaStreamSynchronize(device_.stream), "verify logits sync");
+                    const auto column_argmax = [&](std::size_t col, bool& finite) {
+                        const float* column = host_logits_multi_.data() + col * options_.token_domain;
+                        std::int32_t best   = 0;
+                        for (std::uint32_t v = 1; v < options_.token_domain; ++v) {
+                            if (column[v] > column[best]) { best = static_cast<std::int32_t>(v); }
+                        }
+                        finite = std::isfinite(column[best]);
+                        return best;
+                    };
+                    bool finite = true;
+                    std::uint32_t accepted = 0;
+                    while (accepted < match.tokens.size()) {
+                        bool col_finite = false;
+                        const std::int32_t best = column_argmax(accepted, col_finite);
+                        if (!col_finite) { finite = false; break; }
+                        if (best != match.tokens[accepted]) { break; }
+                        ++accepted;
+                    }
+                    bool bonus_finite = false;
+                    const std::int32_t bonus = finite ? column_argmax(accepted, bonus_finite) : 0;
+                    if (finite && bonus_finite) {
+                        const std::uint32_t frontier = pos + accepted + 1;
+                        forward_.rewind_to(static_cast<std::int32_t>(frontier));
+                        std::erase_if(checkpoints_, [&](const HeldCheckpoint& checkpoint) {
+                            return checkpoint.position > frontier;
+                        });
+                        held_.push_back(lane_.history.back());
+                        held_.insert(held_.end(), match.tokens.begin(),
+                                     match.tokens.begin() + static_cast<std::ptrdiff_t>(accepted));
+                        lane_.state_tokens = frontier;
+                        pending_tokens_.assign(match.tokens.begin(),
+                                               match.tokens.begin() + static_cast<std::ptrdiff_t>(accepted));
+                        pending_tokens_.push_back(bonus);
+                        spec_rounds_   = 1;
+                        spec_drafted_  = match.tokens.size();
+                        spec_accepted_ = accepted;
+                        pending_       = ++transaction_;
+                        lane_.phase    = Phase::Pending;
+                        timing.submit_host_ns = elapsed_ns(start);
+                        lane_.decode_seconds += seconds_between(start, Clock::now());
+                        PendingBatch batch;
+                        batch.owner_              = this;
+                        batch.transaction_        = pending_;
+                        batch.tokens_             = pending_tokens_;
+                        batch.row_counts_         = {static_cast<std::int32_t>(pending_tokens_.size())};
+                        batch.row_stride_         = static_cast<std::uint32_t>(pending_tokens_.size());
+                        batch.constraint_failed_  = false;
+                        batch.token_domain_failed_ = false;
+                        batch.timing_             = timing;
+                        return batch;
+                    }
+                    forward_.rewind_to(static_cast<std::int32_t>(pos)); // fall through to the plain step
+                }
+            }
+        }
         const auto wait = Clock::now();
         run_forward(lane_.state_tokens, lane_.state_tokens + 1); // the last committed token is the input
         timing.device_wait_ns = elapsed_ns(wait);
         bool failed = false, numerical = false;
-        pending_token_        = sample_next(masks, failed, numerical);
+        pending_tokens_.assign(1, sample_next(masks, failed, numerical));
         pending_              = ++transaction_;
         lane_.phase           = Phase::Pending;
         timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
@@ -366,7 +467,9 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
         PendingBatch batch;
         batch.owner_             = this;
         batch.transaction_       = pending_;
-        batch.token_             = pending_token_;
+        batch.tokens_            = pending_tokens_;
+        batch.row_counts_        = {1};
+        batch.row_stride_        = 1;
         batch.constraint_failed_ = failed;
         batch.token_domain_failed_ = numerical;
         batch.timing_            = timing;
@@ -440,13 +543,34 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         out.rows[0].disposition = d.failed ? runtime::CommitDisposition::FailedReleased : runtime::CommitDisposition::CancelledReleased;
         release_lane();
     } else {
-        if (d.accepted_tokens != 1) {
+        const std::size_t count = pending.tokens_.size();
+        if (d.accepted_tokens == 0 || d.accepted_tokens > count) {
             release_lane();
-            throw std::logic_error("Nanbeige: a row commits exactly one token");
+            throw std::logic_error("Nanbeige: commit decision outside the pending row");
         }
         if (lane_.history.size() == lane_.prompt_tokens) { lane_.first_token_seconds = seconds_between(lane_.admitted, Clock::now()); }
-        lane_.history.push_back(pending_token_);
-        ++lane_.generated[pending_token_];
+        for (std::size_t i = 0; i < d.accepted_tokens; ++i) {
+            lane_.history.push_back(pending.tokens_[i]);
+            ++lane_.generated[pending.tokens_[i]];
+        }
+        if (static_cast<std::size_t>(d.accepted_tokens) < count) {
+            // The licensed prefix is shorter than the verified round (budget or stop cut in):
+            // rewind the forward frontier to the committed history's last unrun token.
+            const std::uint32_t target = lane_.state_tokens - static_cast<std::uint32_t>(count - d.accepted_tokens);
+            forward_.rewind_to(static_cast<std::int32_t>(target));
+            lane_.state_tokens = target;
+            held_.resize(target);
+            std::erase_if(checkpoints_, [&](const HeldCheckpoint& checkpoint) {
+                return checkpoint.position > target;
+            });
+        }
+        auto& counters                 = out.rows[0].speculative_counters;
+        counters.rounds                = spec_rounds_;
+        counters.drafted_tokens        = spec_drafted_;
+        counters.accepted_tokens       = spec_accepted_;
+        counters.ngram_rounds          = spec_rounds_;
+        counters.ngram_drafted_tokens  = spec_drafted_;
+        counters.ngram_accepted_tokens = spec_accepted_;
         lane_.phase             = d.terminal ? Phase::Finishable : Phase::Decode;
         out.rows[0].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
         out.rows[0].timings     = timings();
