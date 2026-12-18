@@ -36,6 +36,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,12 @@
 
 namespace ninfer::models::nanbeige {
 namespace {
+
+void cuda_ok(cudaError_t error, const char* what) {
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("nanbeige forward: ") + what + ": " + cudaGetErrorString(error));
+    }
+}
 
 // The page size the paged KV cache uses (src/core/paged_kv_cache.h).
 constexpr std::int32_t kPagedKVPageSize = 64;
@@ -133,6 +140,54 @@ struct Forward::Impl {
     Tensor logits_view;                // persistent [vocab, 1] view of `logits`
     WorkspaceArena workspace;
 
+    // CUDA-graph decode (NB-009): whole T=1 step captured once after a warmed eager step.
+    bool graphs_enabled = false;
+    bool graph_warmed   = false;
+    cudaStream_t capture_stream      = nullptr;
+    DeviceExecutionView capture_execution;
+    cudaGraphExec_t decode_graph     = nullptr;
+
+    ~Impl() {
+        if (decode_graph != nullptr) { cudaGraphExecDestroy(decode_graph); }
+        if (capture_stream != nullptr) { cudaStreamDestroy(capture_stream); }
+    }
+
+    // Runs `body(stream)`: directly, or (when `use`) as the whole-step graph `exec`, captured from
+    // `body(capture_stream)` the first time. A capture that fails throws (a decode must not silently
+    // change how it runs), mirroring dsv4's segment().
+    template <class Body>
+    void segment(cudaGraphExec_t& exec, bool use, Body&& body) {
+        if (!use || !graphs_enabled) {
+            body(stream, execution);
+            return;
+        }
+        if (exec == nullptr) {
+            cudaGraph_t graph = nullptr;
+            cudaError_t status = cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeRelaxed);
+            if (status == cudaSuccess) {
+                try {
+                    body(capture_stream, capture_execution);
+                } catch (...) {
+                    cudaGraph_t partial = nullptr;
+                    cudaStreamEndCapture(capture_stream, &partial);
+                    if (partial != nullptr) { cudaGraphDestroy(partial); }
+                    throw;
+                }
+                status = cudaStreamEndCapture(capture_stream, &graph);
+            }
+            if (status == cudaSuccess) { status = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0); }
+            if (graph != nullptr) { cudaGraphDestroy(graph); }
+            if (status != cudaSuccess) {
+                cudaGetLastError();
+                exec = nullptr;
+                throw std::runtime_error(std::string("nanbeige forward: CUDA graph capture failed: ") +
+                                         cudaGetErrorString(status) +
+                                         " (NINFER_NANBEIGE_GRAPHS=0 decodes without graphs)");
+            }
+        }
+        cuda_ok(cudaGraphLaunch(exec, stream), "launch decode graph");
+    }
+
     Impl(const Model& m, const ForwardOptions& options, cudaStream_t s)
         : model(m),
           limits(options.limits),
@@ -206,6 +261,16 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
     // scratch (sized for the full context, which can be visible at any chunk).
     impl.workspace = WorkspaceArena(workspace_capacity_bytes(c, max_context, options.limits.max_chunk,
                                                              impl.execution));
+
+    // NB-009: graphs on unless NINFER_NANBEIGE_GRAPHS=0. Dedicated capture stream so capture
+    // never disturbs the caller's stream.
+    const char* graphs_env = std::getenv("NINFER_NANBEIGE_GRAPHS");
+    impl.graphs_enabled    = !(graphs_env != nullptr && std::string(graphs_env) == "0");
+    if (impl.graphs_enabled) {
+        cuda_ok(cudaStreamCreateWithFlags(&impl.capture_stream, cudaStreamNonBlocking),
+                "create decode graph capture stream");
+        impl.capture_execution = impl.execution.on_stream(impl.capture_stream);
+    }
 }
 
 Forward::~Forward() = default;
@@ -254,11 +319,16 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
     DeviceBuffer* other = &impl.hidden_b;
     Tensor hidden(active->p, DType::BF16, {H, T});
 
+    // NB-009: whole-step CUDA graph for T=1 decode. Buffer staging above (sync copies into
+    // fixed buffers) stays outside the graph; the step body (embedding .. logits copy) is
+    // captured once after a warmed eager step and replayed per token. Capture-or-throw:
+    // a capture failure is fatal (no silent eager fallback), mirroring dsv4's segment().
+    auto step_body = [&](cudaStream_t stream, const DeviceExecutionView& execution) {
     // The embedding (row gather) writes directly into the active hidden buffer.
     impl.ids_buffer.copy_from_host(tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
     const Tensor ids(impl.ids_buffer.p, DType::I32, {T});
     ops::embedding(ids, native_weight(impl.model.weight(impl.model.weights().token_embedding).view), hidden,
-                   impl.stream);
+                   stream);
 
     for (std::uint32_t v = 0; v < c.num_layer_visits; ++v) {
         const LayerWeights& w = impl.model.weights().layers[c.physical(v)];
@@ -268,59 +338,59 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             // --- Attention ---
             Tensor nq = impl.workspace.alloc(DType::BF16, {H, T});
             ops::rmsnorm(hidden, weight_tensor(impl.model.weight(w.attention.input_norm).view, {H}), c.rms_norm_eps,
-                         false, nq, impl.stream);
+                         false, nq, stream);
 
             Tensor q_fp32 = impl.workspace.alloc(DType::FP32, {q, T});
-            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), q_fp32, impl.stream);
+            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), q_fp32, stream);
             Tensor k_fp32 = impl.workspace.alloc(DType::FP32, {kv, T});
-            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), k_fp32, impl.stream);
+            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), k_fp32, stream);
             Tensor v_fp32 = impl.workspace.alloc(DType::FP32, {kv, T});
-            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), v_fp32, impl.stream);
+            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), v_fp32, stream);
 
             // The flat [rows, T] projection is the [head_dim, heads, T] view the attention op
             // reads; the cast requires identical shapes, so cast through flat views.
             Tensor qq = impl.workspace.alloc(DType::BF16, {head_dim, heads, T});
             Tensor qq_flat = qq.reshape({q, T});
-            ops::cast_fp32_to_bf16(q_fp32, qq_flat, impl.stream);
+            ops::cast_fp32_to_bf16(q_fp32, qq_flat, stream);
             Tensor kk = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor kk_flat = kk.reshape({kv, T});
-            ops::cast_fp32_to_bf16(k_fp32, kk_flat, impl.stream);
+            ops::cast_fp32_to_bf16(k_fp32, kk_flat, stream);
             Tensor vv = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor vv_flat = vv.reshape({kv, T});
-            ops::cast_fp32_to_bf16(v_fp32, vv_flat, impl.stream);
+            ops::cast_fp32_to_bf16(v_fp32, vv_flat, stream);
 
-            ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, impl.execution);
+            ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, execution);
 
             Tensor attn_out = impl.workspace.alloc(DType::BF16, {head_dim, heads, T});
             ops::causal_gqa_attention(qq, kk, vv, positions_tensor, valid_columns_tensor,
                                       Tensor(impl.kv_table_rows_buffer.p, DType::I32, {1}), geometry, scale,
-                                      cache.batch_view, envelope, impl.workspace, attn_out, impl.execution);
+                                      cache.batch_view, envelope, impl.workspace, attn_out, execution);
 
             // attn_out is [head_dim, heads, T]; view it as [q, T] for the output projection.
             Tensor attn_q(attn_out.data, DType::BF16, {q, T});
             Tensor o_fp32 = impl.workspace.alloc(DType::FP32, {H, T});
             project_fp32(attn_q, weight_tensor(impl.model.weight(w.attention.output).view, {q, H}), o_fp32,
-                         impl.stream);
+                         stream);
             Tensor o = impl.workspace.alloc(DType::BF16, {H, T});
-            ops::cast_fp32_to_bf16(o_fp32, o, impl.stream);
-            ops::residual_add(o, hidden, impl.stream);
+            ops::cast_fp32_to_bf16(o_fp32, o, stream);
+            ops::residual_add(o, hidden, stream);
 
             // --- MLP ---
             Tensor n2 = impl.workspace.alloc(DType::BF16, {H, T});
             ops::rmsnorm(hidden, weight_tensor(impl.model.weight(w.attention.post_attention_norm).view, {H}),
-                         c.rms_norm_eps, false, n2, impl.stream);
+                         c.rms_norm_eps, false, n2, stream);
             Tensor gate_fp32 = impl.workspace.alloc(DType::FP32, {intermediate, T});
             project_fp32(n2, weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate_fp32,
-                         impl.stream);
+                         stream);
             Tensor up_fp32 = impl.workspace.alloc(DType::FP32, {intermediate, T});
             project_fp32(n2, weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up_fp32,
-                         impl.stream);
+                         stream);
             Tensor gate = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            ops::cast_fp32_to_bf16(gate_fp32, gate, impl.stream);
+            ops::cast_fp32_to_bf16(gate_fp32, gate, stream);
             Tensor up = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            ops::cast_fp32_to_bf16(up_fp32, up, impl.stream);
+            ops::cast_fp32_to_bf16(up_fp32, up, stream);
             Tensor mlp = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            ops::silu_mul(gate, up, mlp, impl.stream);
+            ops::silu_mul(gate, up, mlp, stream);
             // projection_fp32 caps K at 8192 and intermediate_size is 10752, so contract in two
             // K-slices with FP32 accumulation. Sliced views are not contiguous by the op's check,
             // so both slices are materialized into contiguous workspace buffers.
@@ -331,42 +401,42 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             CUDA_CHECK(cudaMemcpy2DAsync(head_in.data, static_cast<std::size_t>(half_k) * 2, mlp.data,
                                          static_cast<std::size_t>(intermediate) * 2,
                                          static_cast<std::size_t>(half_k) * 2, static_cast<std::size_t>(T),
-                                         cudaMemcpyDeviceToDevice, impl.stream));
+                                         cudaMemcpyDeviceToDevice, stream));
             Tensor head_w = impl.workspace.alloc(DType::BF16, {half_k, H});
             CUDA_CHECK(cudaMemcpy2DAsync(head_w.data, static_cast<std::size_t>(half_k) * 2, down_w.data,
                                          static_cast<std::size_t>(intermediate) * 2,
                                          static_cast<std::size_t>(half_k) * 2, static_cast<std::size_t>(H),
-                                         cudaMemcpyDeviceToDevice, impl.stream));
+                                         cudaMemcpyDeviceToDevice, stream));
             Tensor head_fp32 = impl.workspace.alloc(DType::FP32, {H, T});
-            project_fp32(head_in, head_w, head_fp32, impl.stream);
+            project_fp32(head_in, head_w, head_fp32, stream);
             Tensor tail_in = impl.workspace.alloc(DType::BF16, {tail_k, T});
             CUDA_CHECK(cudaMemcpy2DAsync(tail_in.data, static_cast<std::size_t>(tail_k) * 2,
                                          static_cast<const std::uint8_t*>(mlp.data) +
                                              static_cast<std::size_t>(half_k) * 2,
                                          static_cast<std::size_t>(intermediate) * 2,
                                          static_cast<std::size_t>(tail_k) * 2, static_cast<std::size_t>(T),
-                                         cudaMemcpyDeviceToDevice, impl.stream));
+                                         cudaMemcpyDeviceToDevice, stream));
             Tensor tail_w = impl.workspace.alloc(DType::BF16, {tail_k, H});
             CUDA_CHECK(cudaMemcpy2DAsync(tail_w.data, static_cast<std::size_t>(tail_k) * 2,
                                          static_cast<const std::uint8_t*>(down_w.data) +
                                              static_cast<std::size_t>(half_k) * 2,
                                          static_cast<std::size_t>(intermediate) * 2,
                                          static_cast<std::size_t>(tail_k) * 2, static_cast<std::size_t>(H),
-                                         cudaMemcpyDeviceToDevice, impl.stream));
+                                         cudaMemcpyDeviceToDevice, stream));
             Tensor tail_fp32 = impl.workspace.alloc(DType::FP32, {H, T});
-            project_fp32(tail_in, tail_w, tail_fp32, impl.stream);
+            project_fp32(tail_in, tail_w, tail_fp32, stream);
             Tensor down_fp32 = impl.workspace.alloc(DType::FP32, {H, T});
-            ops::add_fp32(head_fp32, tail_fp32, down_fp32, impl.stream);
+            ops::add_fp32(head_fp32, tail_fp32, down_fp32, stream);
             Tensor down = impl.workspace.alloc(DType::BF16, {H, T});
-            ops::cast_fp32_to_bf16(down_fp32, down, impl.stream);
-            ops::residual_add(down, hidden, impl.stream);
+            ops::cast_fp32_to_bf16(down_fp32, down, stream);
+            ops::residual_add(down, hidden, stream);
 
             // The final norm at the end of each pass (if not skipped).
             if (c.final_norm_at(v)) {
                 Tensor normed(other->p, DType::BF16, {H, T});
                 ops::rmsnorm(hidden,
                              weight_tensor(impl.model.weight(impl.model.weights().final_norm).view, {H}),
-                             c.rms_norm_eps, false, normed, impl.stream);
+                             c.rms_norm_eps, false, normed, stream);
                 std::swap(active, other);
                 hidden = Tensor(active->p, DType::BF16, {H, T});
             }
@@ -383,10 +453,20 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
         Tensor logits_fp32 = impl.workspace.alloc(DType::FP32, {vocab, 1});
         project_fp32(hidden_last, weight_tensor(impl.model.weight(impl.model.weights().output_head).view,
                                                 {H, vocab}),
-                     logits_fp32, impl.stream);
+                     logits_fp32, stream);
         CUDA_CHECK(cudaMemcpyAsync(impl.logits.p, logits_fp32.data, static_cast<std::size_t>(vocab) * 4,
-                                  cudaMemcpyDeviceToDevice, impl.stream));
+                                  cudaMemcpyDeviceToDevice, stream));
     }
+
+    };
+
+    // Decode graphs run only for the one-column steps, after one eager one-column step has initialised
+    // the ops (so the captured arena addresses are stable): `graph_warmed` mirrors dsv4's `warmed`.
+    const bool use_graphs = impl.graphs_enabled && T == 1 && impl.graph_warmed;
+    impl.segment(impl.decode_graph, use_graphs, [&](cudaStream_t stream, const DeviceExecutionView& execution) {
+        step_body(stream, execution);
+    });
+    if (T == 1) { impl.graph_warmed = true; }
 
     impl.position = start + T;
     return impl.logits_view;
