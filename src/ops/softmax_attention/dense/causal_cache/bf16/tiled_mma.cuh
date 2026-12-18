@@ -10,11 +10,15 @@ namespace ninfer::ops::detail {
 
 // Online attention, one CTA per (query tile, query head), with
 // bottom-right causal alignment (query row i sees keys [0, base_pos + i]).
-template <typename Geometry, class Schedule, typename Metadata>
+template <typename Geometry, class Schedule, bool Quantized, typename Metadata>
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     void bf16_kv_tiled_mma_kernel(const __nv_bfloat16* __restrict__ q,
                                   const __nv_bfloat16* __restrict__ cache_k,
-                                  const __nv_bfloat16* __restrict__ cache_v, Metadata metadata,
+                                  const __nv_bfloat16* __restrict__ cache_v,
+                                  const std::int8_t* __restrict__ cache_k_i8,
+                                  const std::int8_t* __restrict__ cache_v_i8,
+                                  const __half* __restrict__ cache_k_scales,
+                                  const __half* __restrict__ cache_v_scales, Metadata metadata,
                                   const std::int32_t* __restrict__ positions, float scale,
                                   __nv_bfloat16* __restrict__ out, std::int32_t width) {
     constexpr int D             = Geometry::kHeadDim;   // 256
@@ -129,10 +133,24 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     const float scale_l2 = scale * kLog2E;
     int physical_page    = block_table[0];
 
+
+    const auto stage_i8_or_bf16 = [&]<typename Element>(Element* dst, const Element* bf16_src,
+                                                        const std::int8_t* i8_src,
+                                                        const __half* scales, int kv_head, int k0,
+                                                        int max_query_abs, int physical_page,
+                                                        int tid) {
+        if constexpr (Quantized) {
+            bf16_kv_stage_tile_i8<Geometry, Schedule>(dst, i8_src, scales, kv_head, k0,
+                                                      max_query_abs, physical_page, tid);
+        } else {
+            bf16_kv_stage_tile<Geometry, Schedule>(dst, bf16_src, kv_head, k0, max_query_abs,
+                                                   physical_page, tid);
+        }
+    };
+
     // Prologue: commit Q, then kick off K(0). The loop's wait<0> below drains both.
     ninfer::ops::cp_commit();
-    bf16_kv_stage_tile<Geometry, Schedule>(k_s, cache_k, kv_head, 0, max_query_abs, physical_page,
-                                           tid);
+    stage_i8_or_bf16(k_s, cache_k, cache_k_i8, cache_k_scales, kv_head, 0, max_query_abs, physical_page, tid);
     ninfer::ops::cp_commit();
 
     const auto step = [&]<bool FullTile>(int kb) {
@@ -146,8 +164,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
         // Overlap V(kb) load against the QK MMA below. V is pure BF16 in the cache
         // (this fork's KV-plane typing), not the mixed-precision FP16 V upstream ships.
-        bf16_kv_stage_tile<Geometry, Schedule>(v_s, cache_v, kv_head, k0, max_query_abs,
-                                               physical_page, tid);
+        stage_i8_or_bf16(v_s, cache_v, cache_v_i8, cache_v_scales, kv_head, k0, max_query_abs, physical_page, tid);
         ninfer::ops::cp_commit();
 
         // S = Q Kᵀ for this warp's 16 rows over all Bc keys, in registers.
@@ -202,8 +219,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         // Prefetch K(kb+1) into the (now-free) K buffer, overlapping the PV MMA.
         if (kb + 1 < n_block_max) {
             physical_page = next_physical_page;
-            bf16_kv_stage_tile<Geometry, Schedule>(k_s, cache_k, kv_head, (kb + 1) * Bc,
-                                                   max_query_abs, physical_page, tid);
+            stage_i8_or_bf16(k_s, cache_k, cache_k_i8, cache_k_scales, kv_head, (kb + 1) * Bc, max_query_abs, physical_page, tid);
             ninfer::ops::cp_commit();
         }
 

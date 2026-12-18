@@ -52,6 +52,26 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
+
+// Scale planes must match the storage layout exactly: present with the layout's dtype/extent for
+// scaled storages (Int8Group64 today), absent for BF16.
+void validate_scale_planes(const PagedKVStorageLayout& layout, const Tensor& scales,
+                           std::int32_t kv_heads, std::int32_t physical_pages, const char* op,
+                           const char* name) {
+    if (!layout.key.has_scale()) {
+        if (scales.data != nullptr) {
+            throw std::invalid_argument(std::string(op) + ": unscaled KV cache must not have scales");
+        }
+        return;
+    }
+    if (scales.dtype != layout.key.scale_dtype) {
+        throw std::invalid_argument(std::string(op) + ": invalid KV scale dtype for " + name);
+    }
+    require_shape(scales, layout.key.scale_leading_extent, kPagedKVPageSize, kv_heads,
+                  physical_pages, op, name);
+    require_contiguous_nonnull(scales, op, name);
+}
+
 // Validate the paged cache for the fixed (128, 8) BF16 profile; returns its logical capacity.
 std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_heads, const char* op) {
     PagedKVStorageLayout layout{};
@@ -59,6 +79,10 @@ std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_head
         layout = paged_kv_storage_layout(cache.storage, kHeadDim);
     } catch (const std::invalid_argument&) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or storage");
+    }
+    if (cache.storage != KvCacheStorage::BFloat16 &&
+        cache.storage != KvCacheStorage::Int8Group64) {
+        throw std::invalid_argument(std::string(op) + ": unsupported KV cache storage");
     }
     if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or storage");
@@ -88,9 +112,8 @@ std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_head
     require_shape(cache.block_table, logical_pages, 1, 1, 1, op, "block table");
     require_contiguous_nonnull(cache.block_table, op, "block table");
 
-    if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-        throw std::invalid_argument(std::string(op) + ": unscaled KV cache must not have scales");
-    }
+    validate_scale_planes(layout, cache.k_scale_pages, kv_heads, physical_pages, op, "k");
+    validate_scale_planes(layout, cache.v_scale_pages, kv_heads, physical_pages, op, "v");
     return static_cast<std::uint32_t>(capacity);
 }
 
@@ -104,6 +127,10 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
         layout = paged_kv_storage_layout(cache.storage, kHeadDim);
     } catch (const std::invalid_argument&) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or storage");
+    }
+    if (cache.storage != KvCacheStorage::BFloat16 &&
+        cache.storage != KvCacheStorage::Int8Group64) {
+        throw std::invalid_argument(std::string(op) + ": unsupported KV cache storage");
     }
     if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or storage");
@@ -134,9 +161,8 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
     require_shape(cache.block_tables, logical_pages, table_rows, 1, 1, op, "block tables");
     require_contiguous_nonnull(cache.block_tables, op, "block tables");
 
-    if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-        throw std::invalid_argument(std::string(op) + ": unscaled KV cache must not have scales");
-    }
+    validate_scale_planes(layout, cache.k_scale_pages, kv_heads, physical_pages, op, "k");
+    validate_scale_planes(layout, cache.v_scale_pages, kv_heads, physical_pages, op, "v");
     return static_cast<std::uint32_t>(capacity);
 }
 
@@ -277,7 +303,8 @@ std::size_t causal_gqa_attention_workspace_capacity_bytes(
     std::int32_t max_tokens, DeviceExecutionView execution) {
     constexpr const char* op = "causal_gqa_attention workspace";
     require_causal_geometry(geometry, op);
-    if (execution.multiprocessor_count <= 0 || cache_storage != KvCacheStorage::BFloat16 ||
+    if (execution.multiprocessor_count <= 0 ||
+        (cache_storage != KvCacheStorage::BFloat16 && cache_storage != KvCacheStorage::Int8Group64) ||
         batch_size <= 0 || batch_size > kMaximumBatchSize || min_tokens <= 0 ||
         max_tokens < min_tokens || (batch_size > 1 && max_tokens > kMaximumVerifyTokens) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||

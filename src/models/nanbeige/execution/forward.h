@@ -19,6 +19,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "models/nanbeige/model.h"
+#include "ninfer/types.h"
 
 #include <cuda_runtime.h>
 
@@ -38,6 +39,9 @@ struct ForwardLimits {
 
 struct ForwardOptions {
     ForwardLimits limits;
+    // Per-visit KV cache storage (engine --kv-dtype): BF16, or Int8Group64 (NB-016: half the
+    // KV bytes/token at D128). Kernels dequantize on read.
+    KvCacheStorage kv_storage = KvCacheStorage::BFloat16;
 };
 
 // The state of a sequence at one position, on the device: a copy of every visit's KV cache (44 caches,

@@ -18,10 +18,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#include <cuda_fp16.h>
 
 using namespace ninfer;
 using namespace ninfer::test;
@@ -78,20 +81,49 @@ inline std::size_t kv_new_index(std::int32_t d, std::int32_t head, std::int32_t 
 struct CacheBuild {
     std::vector<std::uint16_t> k_bits;
     std::vector<std::uint16_t> v_bits;
+    std::vector<std::int8_t> k_codes_host;
+    std::vector<std::int8_t> v_codes_host;
+    std::vector<std::uint16_t> k_scales_host;
+    std::vector<std::uint16_t> v_scales_host;
     GuardedDeviceBuffer dk;
     GuardedDeviceBuffer dv;
+    GuardedDeviceBuffer dks;
+    GuardedDeviceBuffer dvs;
     GuardedDeviceBuffer dtable;
     PagedKVLayerView view;
 
     // GuardedDeviceBuffer has no default constructor (it allocates a device buffer), so the cache
     // struct must be constructed with the plane sizes up front.
-    explicit CacheBuild(std::size_t plane_elems, std::int32_t logical_pages)
-        : dk(plane_elems * sizeof(std::uint16_t)),
-          dv(plane_elems * sizeof(std::uint16_t)),
+    CacheBuild(std::size_t code_bytes, std::size_t scale_bytes, std::int32_t logical_pages)
+        : dk(code_bytes),
+          dv(code_bytes),
+          dks(std::max<std::size_t>(scale_bytes, 64)),
+          dvs(std::max<std::size_t>(scale_bytes, 64)),
           dtable(static_cast<std::size_t>(logical_pages) * sizeof(std::int32_t)) {}
 };
 
-CacheBuild build_cache(std::int32_t capacity, std::uint32_t seed) {
+// Host mirror of the Int8Group64 append quantizer: per 128-wide vector, two group-64 amax
+// scales. Writes codes/scales and replaces `values` (one vector of 128) with the dequantized
+// BF16-rounded values the kernel will read back.
+inline void host_quantize_vector(const float* src, std::int8_t* codes, std::uint16_t* scales,
+                                 float* dequantized) {
+    for (int g = 0; g < 2; ++g) {
+        float amax = 0.0f;
+        for (int j = 0; j < 64; ++j) amax = std::max(amax, std::fabs(src[g * 64 + j]));
+        const float scale = __half2float(__float2half(amax * (1.0f / 127.0f)));
+        const float inv   = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const __half stored = __float2half(amax * (1.0f / 127.0f));
+        std::memcpy(&scales[g], &stored, sizeof(stored));
+        for (int j = 0; j < 64; ++j) {
+            const int code = std::max(-127, std::min(127, static_cast<int>(std::rint(src[g * 64 + j] * inv))));
+            codes[g * 64 + j] = static_cast<std::int8_t>(code);
+            dequantized[g * 64 + j] = bf16_to_f32(f32_to_bf16(static_cast<float>(code) * scale));
+        }
+    }
+}
+
+CacheBuild build_cache(std::int32_t capacity, std::uint32_t seed,
+                         KvCacheStorage storage = KvCacheStorage::BFloat16) {
     const std::int32_t logical_pages  = capacity / kPagedKVPageSize;
     const std::int32_t physical_pages = logical_pages;  // identity mapping
     const std::size_t plane_elems = static_cast<std::size_t>(kHeadDim) * kPagedKVPageSize *
@@ -104,39 +136,70 @@ CacheBuild build_cache(std::int32_t capacity, std::uint32_t seed) {
     round_to_bf16(k_host);
     round_to_bf16(v_host);
 
-    CacheBuild cache(plane_elems, logical_pages);
+    const bool quant = storage == KvCacheStorage::Int8Group64;
+    const std::size_t code_bytes  = quant ? plane_elems : plane_elems * sizeof(std::uint16_t);
+    const std::size_t scale_bytes = quant ? (plane_elems / 64) * sizeof(std::uint16_t) : 0;
+    CacheBuild cache(code_bytes, scale_bytes, logical_pages);
     cache.k_bits.resize(plane_elems);
     cache.v_bits.resize(plane_elems);
-    for (std::size_t i = 0; i < plane_elems; ++i) {
-        cache.k_bits[i] = f32_to_bf16(k_host[i]);
-        cache.v_bits[i] = f32_to_bf16(v_host[i]);
+    if (quant) {
+        std::vector<std::int8_t> k_codes(plane_elems), v_codes(plane_elems);
+        std::vector<std::uint16_t> k_scales(plane_elems / 64), v_scales(plane_elems / 64);
+        const std::size_t vecs = plane_elems / kHeadDim;
+        for (std::size_t vec = 0; vec < vecs; ++vec) {
+            const std::size_t base = vec * kHeadDim;
+            host_quantize_vector(&k_host[base], &k_codes[base], &k_scales[vec * 2], &k_host[base]);
+            host_quantize_vector(&v_host[base], &v_codes[base], &v_scales[vec * 2], &v_host[base]);
+        }
+        for (std::size_t i = 0; i < plane_elems; ++i) {
+            cache.k_bits[i] = f32_to_bf16(k_host[i]);
+            cache.v_bits[i] = f32_to_bf16(v_host[i]);
+        }
+        cache.k_codes_host = k_codes; cache.v_codes_host = v_codes;
+        cache.k_scales_host = k_scales; cache.v_scales_host = v_scales;
+        cache.dk.copy_from_host(k_codes.data(), code_bytes);
+        cache.dv.copy_from_host(v_codes.data(), code_bytes);
+        cache.dks.copy_from_host(k_scales.data(), scale_bytes);
+        cache.dvs.copy_from_host(v_scales.data(), scale_bytes);
+    } else {
+        for (std::size_t i = 0; i < plane_elems; ++i) {
+            cache.k_bits[i] = f32_to_bf16(k_host[i]);
+            cache.v_bits[i] = f32_to_bf16(v_host[i]);
+        }
+        cache.dk.copy_from_host(cache.k_bits.data(), code_bytes);
+        cache.dv.copy_from_host(cache.v_bits.data(), code_bytes);
     }
-
-    cache.dk = GuardedDeviceBuffer(plane_elems * sizeof(std::uint16_t));
-    cache.dv = GuardedDeviceBuffer(plane_elems * sizeof(std::uint16_t));
-    cache.dk.copy_from_host(cache.k_bits.data(), plane_elems * sizeof(std::uint16_t));
-    cache.dv.copy_from_host(cache.v_bits.data(), plane_elems * sizeof(std::uint16_t));
 
     std::vector<std::int32_t> block_table(logical_pages);
     for (std::int32_t i = 0; i < logical_pages; ++i) block_table[i] = i;
     cache.dtable = GuardedDeviceBuffer(logical_pages * sizeof(std::int32_t));
     cache.dtable.copy_from_host(block_table.data(), logical_pages * sizeof(std::int32_t));
 
-    cache.view = PagedKVLayerView{
-        Tensor(cache.dk.data(), DType::BF16, {kHeadDim, kPagedKVPageSize, kKvHeads, physical_pages}),
-        Tensor(cache.dv.data(), DType::BF16, {kHeadDim, kPagedKVPageSize, kKvHeads, physical_pages}),
-        Tensor{}, Tensor{},
-        Tensor(cache.dtable.data(), DType::I32, {logical_pages}),
-        kHeadDim, kKvHeads, KvCacheStorage::BFloat16};
+    if (quant) {
+        cache.view = PagedKVLayerView{
+            Tensor(cache.dk.data(), DType::I8, {kHeadDim, kPagedKVPageSize, kKvHeads, physical_pages}),
+            Tensor(cache.dv.data(), DType::I8, {kHeadDim, kPagedKVPageSize, kKvHeads, physical_pages}),
+            Tensor(cache.dks.data(), DType::FP16, {2, kPagedKVPageSize, kKvHeads, physical_pages}),
+            Tensor(cache.dvs.data(), DType::FP16, {2, kPagedKVPageSize, kKvHeads, physical_pages}),
+            Tensor(cache.dtable.data(), DType::I32, {logical_pages}),
+            kHeadDim, kKvHeads, KvCacheStorage::Int8Group64};
+    } else {
+        cache.view = PagedKVLayerView{
+            Tensor(cache.dk.data(), DType::BF16, {kHeadDim, kPagedKVPageSize, kKvHeads, physical_pages}),
+            Tensor(cache.dv.data(), DType::BF16, {kHeadDim, kPagedKVPageSize, kKvHeads, physical_pages}),
+            Tensor{}, Tensor{},
+            Tensor(cache.dtable.data(), DType::I32, {logical_pages}),
+            kHeadDim, kKvHeads, KvCacheStorage::BFloat16};
+    }
     return cache;
 }
 
 // --- cached path (read-only) ----------------------------------------------------------
 
-int run_cached_case() {
+int run_cached_case(KvCacheStorage storage = KvCacheStorage::BFloat16) {
     const std::int32_t T = 8;   // query tokens, positions [0, T-1]
     const std::int32_t N = 256; // keys in the cache (multiple of the page size)
-    CacheBuild cache = build_cache(N, 1000u);
+    CacheBuild cache = build_cache(N, 1000u, storage);
 
     // Q: [head_dim, q_heads, T]
     const std::size_t q_elems = static_cast<std::size_t>(kHeadDim) * static_cast<std::size_t>(kQHeads) *
@@ -186,7 +249,7 @@ int run_cached_case() {
     Tensor tout(dout.data(), DType::BF16, {kHeadDim, kQHeads, T});
 
     const std::size_t workspace_bytes = ops::causal_gqa_attention_workspace_capacity_bytes(
-        geometry(), KvCacheStorage::BFloat16, envelope, 1, T, T, test_execution());
+        geometry(), storage, envelope, 1, T, T, test_execution());
     GuardedDeviceBuffer workspace_buffer(std::max<std::size_t>(workspace_bytes, 256));
     WorkspaceArena workspace(DeviceSpan{workspace_buffer.data(), workspace_buffer.bytes()});
 
@@ -204,7 +267,7 @@ int run_cached_case() {
 
 // --- append path ----------------------------------------------------------------------
 
-int run_append_case() {
+int run_append_case(KvCacheStorage storage = KvCacheStorage::BFloat16) {
     const std::int32_t T    = 8;    // new (appended) tokens
     const std::int32_t base = 128;  // keys already in the cache
     const std::int32_t total = base + T;  // keys visible to the last query
@@ -212,7 +275,7 @@ int run_append_case() {
     // capacity is rounded up to a page multiple.
     const std::int32_t capacity = (total + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
 
-    CacheBuild cache = build_cache(capacity, 3000u);
+    CacheBuild cache = build_cache(capacity, 3000u, storage);
 
     // Q: [head_dim, q_heads, T]
     const std::size_t q_elems = static_cast<std::size_t>(kHeadDim) * static_cast<std::size_t>(kQHeads) *
@@ -239,6 +302,23 @@ int run_append_case() {
     const ops::CausalAttentionExecutionEnvelope envelope{static_cast<std::uint32_t>(base + 1),
                                                          static_cast<std::uint32_t>(total)};
 
+    // For Int8Group64 the oracle's appended values are the host quantize->dequantize round trip
+    // (the device append kernel performs the same quantization); device inputs below stay the
+    // original BF16 values.
+    std::vector<float> k_oracle = k, v_oracle = v;
+    if (storage == KvCacheStorage::Int8Group64) {
+        std::vector<std::int8_t> codes(kHeadDim);
+        std::uint16_t scales[2];
+        for (std::int32_t t = 0; t < T; ++t) {
+            for (std::int32_t h = 0; h < kKvHeads; ++h) {
+                host_quantize_vector(&k[kv_new_index(0, h, t)], codes.data(), scales,
+                                     &k_oracle[kv_new_index(0, h, t)]);
+                host_quantize_vector(&v[kv_new_index(0, h, t)], codes.data(), scales,
+                                     &v_oracle[kv_new_index(0, h, t)]);
+            }
+        }
+    }
+
     // Reference (FP64 oracle). Keys [0, base) come from the cache random data; keys [base, base+T)
     // are the appended k/v.
     std::vector<double> reference(q_elems, 0.0);
@@ -252,14 +332,14 @@ int run_append_case() {
                 return static_cast<double>(bf16_to_f32(cache.k_bits[paged_plane_index(d, kvh, key)]));
             }
             const std::int32_t t = key - base;
-            return static_cast<double>(k[kv_new_index(d, kvh, t)]);
+            return static_cast<double>(k_oracle[kv_new_index(d, kvh, t)]);
         },
         [&](std::int32_t d, std::int32_t kvh, std::int32_t key) -> double {
             if (key < base) {
                 return static_cast<double>(bf16_to_f32(cache.v_bits[paged_plane_index(d, kvh, key)]));
             }
             const std::int32_t t = key - base;
-            return static_cast<double>(v[kv_new_index(d, kvh, t)]);
+            return static_cast<double>(v_oracle[kv_new_index(d, kvh, t)]);
         },
         [&](std::int32_t query, std::int32_t key) -> bool { return key <= base + query; },
         [&](std::int32_t d, std::int32_t qh, std::int32_t query, double value) {
@@ -297,7 +377,7 @@ int run_append_case() {
     Tensor tout(dout.data(), DType::BF16, {kHeadDim, kQHeads, T});
 
     const std::size_t workspace_bytes = ops::causal_gqa_attention_workspace_capacity_bytes(
-        geometry(), KvCacheStorage::BFloat16, envelope, 1, T, T, test_execution());
+        geometry(), storage, envelope, 1, T, T, test_execution());
     GuardedDeviceBuffer workspace_buffer(std::max<std::size_t>(workspace_bytes, 256));
     WorkspaceArena workspace(DeviceSpan{workspace_buffer.data(), workspace_buffer.bytes()});
 
@@ -324,6 +404,8 @@ int main() {
     int failures = 0;
     failures += run_cached_case();
     failures += run_append_case();
+    failures += run_cached_case(KvCacheStorage::Int8Group64);
+    failures += run_append_case(KvCacheStorage::Int8Group64);
     if (failures == 0) {
         std::cout << "causal_gqa: all cases passed\n";
     } else {

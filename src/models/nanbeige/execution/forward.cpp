@@ -22,6 +22,7 @@
 
 #include "models/nanbeige/execution/forward.h"
 
+#include "core/paged_kv_storage.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/embedding.h"
@@ -324,7 +325,7 @@ struct Forward::Impl {
     std::int32_t position = 0;
 
     struct VisitCache {
-        DeviceBuffer k, v, block_table;
+        DeviceBuffer k, v, k_scale, v_scale, block_table;
         PagedKVLayerView view;
         PagedKVBatchLayerView batch_view;
     };
@@ -459,26 +460,45 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
     // land in the right pages and cached keys are read back across calls.
     const std::int32_t capacity = (max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     const std::int32_t pages = capacity / kPagedKVPageSize;
-    const std::size_t plane_elems =
-        static_cast<std::size_t>(head_dim) * static_cast<std::size_t>(kPagedKVPageSize) *
-        static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(pages);
+    const KvCacheStorage kv_storage    = options.kv_storage;
+    const PagedKVStorageLayout layout  = paged_kv_storage_layout(kv_storage, head_dim);
+    const auto plane_bytes = [&](const PagedKVVectorLayout& vec) {
+        return static_cast<std::size_t>(vec.data_leading_extent) *
+               static_cast<std::size_t>(kPagedKVPageSize) * static_cast<std::size_t>(kv_heads) *
+               static_cast<std::size_t>(pages) * dtype_size(vec.data_dtype);
+    };
+    const auto scale_bytes = [&](const PagedKVVectorLayout& vec) {
+        return static_cast<std::size_t>(vec.scale_leading_extent) *
+               static_cast<std::size_t>(kPagedKVPageSize) * static_cast<std::size_t>(kv_heads) *
+               static_cast<std::size_t>(pages) * dtype_size(vec.scale_dtype);
+    };
     impl.visits.resize(static_cast<std::size_t>(c.num_layer_visits));
     for (auto& vc : impl.visits) {
-        vc.k = DeviceBuffer(plane_elems * sizeof(std::uint16_t));
-        vc.v = DeviceBuffer(plane_elems * sizeof(std::uint16_t));
+        vc.k = DeviceBuffer(plane_bytes(layout.key));
+        vc.v = DeviceBuffer(plane_bytes(layout.value));
+        if (layout.key.has_scale()) vc.k_scale = DeviceBuffer(scale_bytes(layout.key));
+        if (layout.value.has_scale()) vc.v_scale = DeviceBuffer(scale_bytes(layout.value));
         vc.block_table = DeviceBuffer(static_cast<std::size_t>(pages) * sizeof(std::int32_t));
         std::vector<std::int32_t> block_table(pages);
         for (std::int32_t i = 0; i < pages; ++i) { block_table[i] = i; }
         vc.block_table.copy_from_host(block_table.data(), static_cast<std::size_t>(pages) * sizeof(std::int32_t));
         vc.view = PagedKVLayerView{
-            Tensor(vc.k.p, DType::BF16, {head_dim, kPagedKVPageSize, kv_heads, pages}),
-            Tensor(vc.v.p, DType::BF16, {head_dim, kPagedKVPageSize, kv_heads, pages}),
-            Tensor{},
-            Tensor{},
+            Tensor(vc.k.p, layout.key.data_dtype,
+                   {layout.key.data_leading_extent, kPagedKVPageSize, kv_heads, pages}),
+            Tensor(vc.v.p, layout.value.data_dtype,
+                   {layout.value.data_leading_extent, kPagedKVPageSize, kv_heads, pages}),
+            layout.key.has_scale()
+                ? Tensor(vc.k_scale.p, layout.key.scale_dtype,
+                         {layout.key.scale_leading_extent, kPagedKVPageSize, kv_heads, pages})
+                : Tensor{},
+            layout.value.has_scale()
+                ? Tensor(vc.v_scale.p, layout.value.scale_dtype,
+                         {layout.value.scale_leading_extent, kPagedKVPageSize, kv_heads, pages})
+                : Tensor{},
             Tensor(vc.block_table.p, DType::I32, {pages}),
             head_dim,
             kv_heads,
-            KvCacheStorage::BFloat16};
+            kv_storage};
         vc.batch_view = single_row_paged_kv_batch_view(vc.view);
     }
 
@@ -762,7 +782,7 @@ void Forward::rewind_to(std::int32_t position) {
 std::int32_t Forward::position() const noexcept { return impl_->position; }
 
 struct ForwardCheckpoint::Impl {
-    DeviceBuffer state; // concatenation of every visit's k + v plane
+    DeviceBuffer state; // concatenation of every visit's k + v + scale planes
     std::int32_t position = 0;
     const Forward* owner = nullptr;
 };
@@ -772,10 +792,12 @@ void Forward::capture(ForwardCheckpoint& into) {
     if (into.impl_ == nullptr) {
         into.impl_ = std::make_unique<ForwardCheckpoint::Impl>();
     }
-    // Total device bytes: every visit's k + v plane (the block tables are the identity table, fixed, and
-    // need not be copied).
+    // Total device bytes: every visit's k/v/scale planes (the block tables are the identity
+    // table, fixed, and need not be copied).
     std::size_t total = 0;
-    for (const auto& vc : impl.visits) { total += vc.k.bytes + vc.v.bytes; }
+    for (const auto& vc : impl.visits) {
+        total += vc.k.bytes + vc.v.bytes + vc.k_scale.bytes + vc.v_scale.bytes;
+    }
     if (into.impl_->state.bytes != total) {
         into.impl_->state = DeviceBuffer(total);
     }
@@ -788,6 +810,14 @@ void Forward::capture(ForwardCheckpoint& into) {
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(into.impl_->state.p) + offset, vc.v.p,
                                   vc.v.bytes, cudaMemcpyDeviceToDevice, impl.stream));
         offset += vc.v.bytes;
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(into.impl_->state.p) + offset,
+                                  vc.k_scale.p, vc.k_scale.bytes, cudaMemcpyDeviceToDevice,
+                                  impl.stream));
+        offset += vc.k_scale.bytes;
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(into.impl_->state.p) + offset,
+                                  vc.v_scale.p, vc.v_scale.bytes, cudaMemcpyDeviceToDevice,
+                                  impl.stream));
+        offset += vc.v_scale.bytes;
     }
     into.impl_->position = impl.position;
     into.impl_->owner = this;
@@ -798,7 +828,9 @@ void Forward::restore(const ForwardCheckpoint& from) {
     // The checkpoint's byte count must match this forward's total cache bytes (the block tables are the
     // identity table, fixed, and are not part of the copied state).
     std::size_t total = 0;
-    for (const auto& vc : impl.visits) { total += vc.k.bytes + vc.v.bytes; }
+    for (const auto& vc : impl.visits) {
+        total += vc.k.bytes + vc.v.bytes + vc.k_scale.bytes + vc.v_scale.bytes;
+    }
     if (from.impl_ == nullptr || from.impl_->state.bytes != total || from.impl_->position < 1 ||
         from.impl_->owner != this) {
         throw std::invalid_argument("nanbeige forward: invalid checkpoint");
@@ -811,6 +843,14 @@ void Forward::restore(const ForwardCheckpoint& from) {
         CUDA_CHECK(cudaMemcpyAsync(vc.v.p, static_cast<const std::uint8_t*>(from.impl_->state.p) + offset,
                                   vc.v.bytes, cudaMemcpyDeviceToDevice, impl.stream));
         offset += vc.v.bytes;
+        CUDA_CHECK(cudaMemcpyAsync(vc.k_scale.p,
+                                  static_cast<const std::uint8_t*>(from.impl_->state.p) + offset,
+                                  vc.k_scale.bytes, cudaMemcpyDeviceToDevice, impl.stream));
+        offset += vc.k_scale.bytes;
+        CUDA_CHECK(cudaMemcpyAsync(vc.v_scale.p,
+                                  static_cast<const std::uint8_t*>(from.impl_->state.p) + offset,
+                                  vc.v_scale.bytes, cudaMemcpyDeviceToDevice, impl.stream));
+        offset += vc.v_scale.bytes;
     }
     impl.position = from.impl_->position;
 }
@@ -824,7 +864,7 @@ std::size_t Forward::device_bytes() const noexcept {
                         impl_->positions_buffer.bytes + impl_->valid_columns_buffer.bytes +
                         impl_->kv_table_rows_buffer.bytes + impl_->logits.bytes + impl_->logits_multi.bytes +
                         impl_->q8_.bytes() + impl_->workspace.capacity();
-    for (const auto& vc : impl_->visits) { total += vc.k.bytes + vc.v.bytes + vc.block_table.bytes; }
+    for (const auto& vc : impl_->visits) { total += vc.k.bytes + vc.v.bytes + vc.k_scale.bytes + vc.v_scale.bytes + vc.block_table.bytes; }
     return total;
 }
 

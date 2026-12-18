@@ -76,7 +76,8 @@ void options_refusals() {
     // Options the route would silently ignore are refused, by the flag.
     EngineOptions dtype = valid();
     dtype.kv_cache = KvCacheStorage::Int8Group64;
-    check(names(refusal([&] { (void)plan_nanbeige_options(dtype); }), "--kv-dtype"), "a KV dtype is refused");
+    check(plan_nanbeige_options(dtype).kv_storage == KvCacheStorage::Int8Group64,
+          "the int8 KV dtype is carried into the plan (NB-016)");
     EngineOptions host = valid();
     host.context_cache.host_capacity_bytes = 1ULL << 30;
     check(names(refusal([&] { (void)plan_nanbeige_options(host); }), "--host-context-mib"), "a host context cache is refused");

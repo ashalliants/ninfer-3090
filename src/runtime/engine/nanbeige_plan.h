@@ -31,6 +31,8 @@ struct NanbeigePlan {
     // run inside the Program; no draft model exists for this model). 0 disables.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match = 12;
+    // KV cache storage from --kv-dtype (NB-016): BF16 or Int8Group64.
+    KvCacheStorage kv_storage = KvCacheStorage::BFloat16;
 };
 
 // Throws std::invalid_argument naming the flag to change for every option this release does not
@@ -79,7 +81,9 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
     note(options.scoring_decode_window != 0, "--scoring-decode-window");
     note(options.vision_residency != defaults.vision_residency || options.vision_max_merged_tokens != defaults.vision_max_merged_tokens,
          "the vision options");
-    note(options.kv_cache != KvCacheStorage::BFloat16, "--kv-dtype");
+    note(options.kv_cache != KvCacheStorage::BFloat16 &&
+             options.kv_cache != KvCacheStorage::Int8Group64,
+         "--kv-dtype");
     note(options.kv_capacity.mode != KvCapacityMode::Explicit || options.kv_capacity.explicit_tokens != options.max_context,
          "--kv-capacity (the context is --max-context)");
     note(!options.use_cuda_graph, "--no-cuda-graph");
@@ -136,6 +140,7 @@ inline NanbeigePlan plan_nanbeige_options(const EngineOptions& options) {
     plan.prefill_chunk = std::clamp<std::uint32_t>(options.prefill_chunk, 1U, std::min(kNanbeigeMaxPrefillChunk, options.max_context));
     plan.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
     plan.ngram_min_match    = options.speculative.ngram_min_match;
+    plan.kv_storage         = options.kv_cache;
     return plan;
 }
 

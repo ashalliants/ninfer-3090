@@ -81,6 +81,7 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::nanbeige::ForwardOptions forward_options;
     forward_options.limits = {.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk};
+    forward_options.kv_storage = wanted.kv_storage;
     try {
         instance->forward =
             std::make_unique<models::nanbeige::Forward>(*instance->model, forward_options, device.stream);
