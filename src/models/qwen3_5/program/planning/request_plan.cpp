@@ -312,7 +312,10 @@ UnitDemand ProgramImpl::next_unit(const SequenceState& sequence, const RequestCo
         // reserves that window; without copies it is the draft window.
         const auto extent = speculative_backend == SpeculativeBackend::None ? 0U
                             : speculative_backend == SpeculativeBackend::Mtp
-                                ? std::min({available, draft_window, sequence.mtp_draft_count})
+                                ? (ngram_draft_tokens != 0
+                                       // A copy round may verify the copy window's drafts.
+                                       ? std::min(available, max_verify_drafts)
+                                       : std::min({available, draft_window, sequence.mtp_draft_count}))
                                 : std::min(available, max_verify_drafts);
         demand.main_frontier    = frontier + extent + 1U;
         demand.backend_frontier = speculative_backend == SpeculativeBackend::Mtp

@@ -248,12 +248,14 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
 // different current and next proposal extent while the model traversal remains batched.
 enum class SpeculativePhase { Forward, Finish };
 
+// `k` drafts are verified (state.frame is viewed at k, MtpDecodeState::verification_view) and
+// `proposal_k` proposed for the next round; they differ in an n-gram copy round.
 void capture_mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k,
-                              MtpCausalAttentionEnvelopes envelopes,
+                              std::uint32_t proposal_k, MtpCausalAttentionEnvelopes envelopes,
                               DecodeGraphDefinition& definition, SpeculativePhase phase);
 void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k,
-                      MtpCausalAttentionEnvelopes envelopes, DecodeGraphExecutable* executable,
-                      SpeculativePhase phase);
+                      std::uint32_t proposal_k, MtpCausalAttentionEnvelopes envelopes,
+                      DecodeGraphExecutable* executable, SpeculativePhase phase);
 
 void capture_mtp_plain_decode_batch(MtpPlainBatchContext& state, std::int32_t batch_size,
                                     ops::CausalAttentionExecutionEnvelope envelope,
