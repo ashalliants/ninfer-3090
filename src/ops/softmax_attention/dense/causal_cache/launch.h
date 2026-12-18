@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -57,6 +58,17 @@ inline constexpr std::int32_t kVoltaVerifyHmmaTwoTokenKeys = 6144;
 inline constexpr std::int32_t kVoltaVerifyHmmaTwoChunkKeys = 1024;
 // Its split capacity per KV head: one wave of one CTA per SM on an 80-SM V100 (4 KV heads).
 inline constexpr std::int32_t kVoltaVerifyHmmaSplits = 20;
+// KV heads of CausalD256H24Kv4, the geometry the wave caps below are sized for.
+inline constexpr std::int32_t kVoltaWaveCapKvHeads = 4;
+// One wave of one CTA per SM on a card with `sms` SMs (17 on a 68-SM CMP 100-210, 20 on an
+// 80-SM V100). Falls back to kVoltaVerifyHmmaSplits when the SM count is unknown.
+inline std::int32_t sm70_hmma_splits_for_sm_count(std::int32_t sms) noexcept {
+    return sms >= kVoltaWaveCapKvHeads ? sms / kVoltaWaveCapKvHeads : kVoltaVerifyHmmaSplits;
+}
+// One wave of two CTAs per SM (34 on 68 SMs, 40 on 80), the one-sequence CUDA-core cap.
+inline std::int32_t sm70_one_sequence_wave_splits(std::int32_t sms) noexcept {
+    return sms > 0 ? std::max(4, (2 * sms) / kVoltaWaveCapKvHeads) : 2 * kVoltaVerifyHmmaSplits;
+}
 bool causal_sm70_verify_hmma_enabled() noexcept;
 bool causal_sm70_verify_hmma(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage,
                              std::uint32_t keys) noexcept;

@@ -7,6 +7,7 @@
 #include "ops/kv_cache/d256_profile.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
 #include "ops/op_tester.h"
+#include "ops/softmax_attention/dense/causal_cache/launch.h"
 #include "ops/softmax_attention/oracle.h"
 
 #include <algorithm>
@@ -3981,6 +3982,25 @@ int run_int8_verify_route_boundary_cases(KvCacheStorage storage) {
 // A plan at an envelope's maximum must bound the scratch of every launch inside it: the capacity
 // at fewer visible keys never exceeds the capacity at more. The split partials also stay inside
 // the internal budget.
+// Pure wave-cap arithmetic for the sm_70 small-T route (#719): one CTA per SM per KV head on the
+// tensor-core route, two CTAs per SM on the one-sequence CUDA-core cap. 68 SMs is a CMP 100-210,
+// 80 a Tesla V100.
+int verify_sm70_wave_cap_helpers() {
+    int failures = 0;
+    const auto check = [&](const char* what, std::int32_t got, std::int32_t want) {
+        if (got != want) {
+            std::cerr << "sm70 wave cap " << what << ": got " << got << ", want " << want << '\n';
+            ++failures;
+        }
+    };
+    check("hmma splits 68 SMs", ops::detail::sm70_hmma_splits_for_sm_count(68), 17);
+    check("hmma splits 80 SMs", ops::detail::sm70_hmma_splits_for_sm_count(80), 20);
+    check("hmma splits unknown SMs", ops::detail::sm70_hmma_splits_for_sm_count(0), 20);
+    check("one-sequence wave 68 SMs", ops::detail::sm70_one_sequence_wave_splits(68), 34);
+    check("one-sequence wave 80 SMs", ops::detail::sm70_one_sequence_wave_splits(80), 40);
+    return failures;
+}
+
 int verify_int8_prompt_split_capacity() {
     int failures = 0;
     for (const KvCacheStorage storage : kInt8FamilyStorages) {
@@ -4280,7 +4300,7 @@ int run_batch_profile_validation_cases() {
 }
 
 int run_softmax_attention_int8_prompt_tests() {
-    int failures = verify_int8_prompt_split_capacity();
+    int failures = verify_sm70_wave_cap_helpers() + verify_int8_prompt_split_capacity();
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
