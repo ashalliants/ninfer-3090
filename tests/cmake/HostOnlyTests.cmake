@@ -28,6 +28,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_dashboard_page_test
   ninfer_effective_thinking_budget_test
   ninfer_dsv4_engine_plan_test
+  ninfer_nanbeige_engine_plan_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
   ninfer_inkling2_reasoning_loop_test
