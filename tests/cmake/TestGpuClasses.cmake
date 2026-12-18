@@ -36,6 +36,8 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_effective_thinking_budget_test
   ninfer_engine_scheduling_test
   ninfer_dsv4_engine_plan_test
+  ninfer_nanbeige_engine_plan_test
+  ninfer_nanbeige_artifact_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
   ninfer_inkling2_reasoning_loop_test
