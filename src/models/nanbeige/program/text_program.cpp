@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -89,9 +90,13 @@ std::size_t workspace_capacity_bytes(const TextConfig& c, std::int32_t max_conte
     const ops::AttentionHeadGeometry geometry{c.head_dim, c.heads, c.kv_heads};
     const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(max_context)};
     const std::size_t op_bytes = ops::causal_gqa_attention_workspace_capacity_bytes(
-        geometry, KvCacheStorage::BFloat16, envelope, 1, max_context, max_context, execution);
+        geometry, KvCacheStorage::BFloat16, envelope, 1, 1, max_context, execution);
+    // The arena resets per scope, so capacity must cover the largest single scope: a layer
+    // visit (temporaries + attention scratch) or the logits projection (FP32 [vocab, T]),
+    // which at large T exceeds the visit peak.
+    const std::size_t logits_bytes = static_cast<std::size_t>(c.vocab_size) * T * sizeof(float);
     // +1 MiB margin for the arena's 256-byte alignment padding.
-    return temp_bytes + op_bytes + (1 << 20);
+    return std::max(temp_bytes + op_bytes, logits_bytes) + (1 << 20);
 }
 
 } // namespace
@@ -151,43 +156,8 @@ TextProgram::TextProgram(const Model& model, ProgramLimits limits, cudaStream_t 
     kv_table_rows_.copy_from_host(row.data(), sizeof(std::int32_t));
     kv_table_rows_tensor_ = Tensor(kv_table_rows_.p, DType::I32, {1});
 
-    // The workspace arena: sized for one visit's temporaries plus the attention op's scratch at max_context.
-    const std::size_t H = c.hidden_size;
-    const std::size_t q = static_cast<std::size_t>(c.heads) * static_cast<std::size_t>(head_dim);
-    const std::size_t kv = static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(head_dim);
-    const std::size_t inter = c.intermediate_size;
-    const std::size_t T = static_cast<std::size_t>(max_context);
-    const std::size_t temp_bytes =
-        H * T * 2 +           // nq
-        q * T * 4 +           // q_fp32
-        kv * T * 4 +          // k_fp32
-        kv * T * 4 +          // v_fp32
-        q * T * 2 +           // q (bf16)
-        kv * T * 2 +          // k (bf16)
-        kv * T * 2 +          // v (bf16)
-        q * T * 2 +           // attn_out
-        H * T * 4 +           // o_fp32
-        H * T * 2 +           // o
-        H * T * 2 +           // n2
-        inter * T * 4 +       // gate_fp32
-        inter * T * 4 +       // up_fp32
-        inter * T * 2 +       // gate
-        inter * T * 2 +       // up
-        inter * T * 2 +       // mlp
-        inter * T * 2 +       // down-projection slice inputs (head + tail) and weights
-        inter * H * 2 +       // down-projection slice weights (head + tail)
-        H * T * 4 +           // head_fp32
-        H * T * 4 +           // tail_fp32
-        H * T * 4 +           // down_fp32
-        H * T * 2 +           // down
-        H * T * 2;            // normed (final-norm visit)
-
-    const ops::AttentionHeadGeometry geometry{head_dim, c.heads, kv_heads};
-    const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(max_context)};
-    const std::size_t op_bytes = ops::causal_gqa_attention_workspace_capacity_bytes(
-        geometry, KvCacheStorage::BFloat16, envelope, 1, max_context, max_context, execution_);
-    // +1 MiB margin for the arena's 256-byte alignment padding.
-    workspace_ = WorkspaceArena(temp_bytes + op_bytes + (1 << 20));
+    // The workspace arena is sized in the member initializer (workspace_capacity_bytes);
+    // re-sizing it here would free the first arena only after building the second (2x peak).
 }
 
 TextProgram::~TextProgram() = default;
