@@ -87,19 +87,6 @@ struct ProjectionStats {
     std::uint64_t fallback = 0;
 };
 std::unordered_map<std::string, ProjectionStats> g_projection_stats;
-// The (name, tokens) pairs whose route decision has already been logged, so each is reported once.
-std::unordered_set<std::string> g_projection_logged;
-
-// Log the route chosen for one projection shape, at most once per (shape, token count) pair.
-void log_projection_decision(const char* name, int n, int k, int tokens, const char* route) {
-    const std::string key = std::string(name) + "@" + std::to_string(tokens);
-    if (g_projection_logged.count(key)) { return; }
-    g_projection_logged.insert(key);
-    std::fprintf(stderr, "TC: %-8s n=%-6d k=%-6d T=%-4d -> %s\n", name, n, k, tokens, route);
-}
-
-// Whether load-time Q8_0 requantization + the GGML Q8 linear route is opted in (NB-015).
-// Default on; NINFER_NANBEIGE_Q8=0 keeps every projection on its BF16 route.
 bool q8_linear_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("NINFER_NANBEIGE_Q8");
@@ -209,26 +196,22 @@ void tc_or_fp32_linear(const char* name, const Tensor& x, const Weight& weight, 
         if (const Weight* qw = q8_store->find(weight_tensor.data); qw != nullptr) {
             ops::linear(x, *qw, out, ops::LinearPolicy::AllowA8, *workspace, stream);
             g_projection_stats[name].fallback++;
-            log_projection_decision(name, n, k, tokens, "q8_0 (ggml)");
             return;
         }
     }
     if (tc_linear_enabled() && ops::detail::bf16_tensor_core_linear(x, weight, out, workspace, stream)) {
         g_projection_stats[name].tensor_core++;
-        log_projection_decision(name, n, k, tokens, "tensor-core");
         return;
     }
     if (cublas != nullptr && cublas_linear_enabled() && k > kCublasWideKThreshold) {
         cublas_bf16_linear(cublas, x, weight_tensor, out, stream);
         g_projection_stats[name].fallback++;
-        log_projection_decision(name, n, k, tokens, "cublas (BF16)");
         return;
     }
     Tensor fp32 = workspace->alloc(DType::FP32, {n, tokens});
     project_fp32(x, weight_tensor, fp32, stream);
     ops::cast_fp32_to_bf16(fp32, out, stream);
     g_projection_stats[name].fallback++;
-    log_projection_decision(name, n, k, tokens, "fallback (FP32)");
 }
 
 // A `Weight` over a materialized BF16 buffer already in [output, input] layout (for the down-proj K
@@ -612,8 +595,6 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
                 const Tensor vw = weight_tensor(impl.model.weight(w.attention.value).view, {H, kv});
                 const Tensor* kv_weights[] = {&kw, &vw};
                 ops::projection_bf16_split(nq, std::span<const Tensor* const>(kv_weights, 2), kk_flat, vv_flat, stream);
-                log_projection_decision("key", kv, H, T, "split-bf16 (fused k/v)");
-                log_projection_decision("value", kv, H, T, "split-bf16 (fused k/v)");
             } else {
                 tc_or_fp32_linear("key", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), kk_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
                 tc_or_fp32_linear("value", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), vv_flat, &impl.workspace, stream, impl.cublas, &impl.q8_);
@@ -644,8 +625,6 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
                 const Tensor uw = weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate});
                 const Tensor* gateup_weights[] = {&gw, &uw};
                 ops::projection_bf16_split(n2, std::span<const Tensor* const>(gateup_weights, 2), gate, up, stream);
-                log_projection_decision("gate", intermediate, H, T, "split-bf16 (fused gate/up)");
-                log_projection_decision("up", intermediate, H, T, "split-bf16 (fused gate/up)");
             } else {
                 tc_or_fp32_linear("gate", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate, &impl.workspace, stream, impl.cublas, &impl.q8_);
                 tc_or_fp32_linear("up", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up, &impl.workspace, stream, impl.cublas, &impl.q8_);
