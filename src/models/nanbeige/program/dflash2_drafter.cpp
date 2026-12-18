@@ -145,6 +145,13 @@ std::vector<std::int32_t> DFlash2Drafter::draft(std::span<const std::int32_t> hi
     if (!ready(history)) {
         throw std::logic_error("nanbeige dflash2: drafting past the drafter's history");
     }
+    // The draft CUDA graph (NINFER_DFLASH2_GRAPH=1) only captures with a probs sink; lend a
+    // scratch buffer when the caller does not want the probabilities.
+    std::vector<float> scratch;
+    if (probs == nullptr) {
+        scratch.assign(static_cast<std::size_t>(n), 0.0F);
+        probs = &scratch;
+    }
     return program_->draft(history.back(), n, nullptr, {}, probs);
 }
 
