@@ -31,11 +31,17 @@
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/silu_mul.h"
+#include "ops/linear/bf16/bf16_tensor_core_sm70.h"
+#include "ops/linear/common/sm70_tensor_core.h"
 #include "ninfer/ops/softmax_attention.h"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <utility>
+#include <unordered_set>
+#include <unordered_map>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
@@ -59,6 +65,77 @@ inline void project_fp32(const Tensor& x, const Tensor& w, Tensor& out, cudaStre
     const Tensor* weights[] = {&w};
     ops::projection_fp32(x, std::span<const Tensor* const>(weights, 1), out, stream);
 }
+
+// Whether the sm_70 tensor-core linear route is opted in for the forward's projections. Default on;
+// NINFER_NANBEIGE_TC_LINEAR=0 disables it (for A/B against the FP32 path). Read once.
+bool tc_linear_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NANBEIGE_TC_LINEAR");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+// Per-projection-shape statistics for the tensor-core linear route: how many times each shape took the
+// tensor-core route and how many fell back to the FP32 path. Shared across every Forward instance and
+// every run call in the process (so the A/B experiment reports process-wide totals).
+struct ProjectionStats {
+    std::uint64_t tensor_core = 0;
+    std::uint64_t fallback = 0;
+};
+std::unordered_map<std::string, ProjectionStats> g_projection_stats;
+// The (name, tokens) pairs whose route decision has already been logged, so each is reported once.
+std::unordered_set<std::string> g_projection_logged;
+
+// Log the route chosen for one projection shape, at most once per (shape, token count) pair.
+void log_projection_decision(const char* name, int n, int k, int tokens, bool used_tc) {
+    const std::string key = std::string(name) + "@" + std::to_string(tokens);
+    if (g_projection_logged.count(key)) { return; }
+    g_projection_logged.insert(key);
+    std::fprintf(stderr, "TC: %-8s n=%-6d k=%-6d T=%-4d -> %s\n", name, n, k, tokens,
+                 used_tc ? "tensor-core" : "fallback (FP32)");
+}
+
+// Fills `out` (BF16 [N, T]) with `weight @ x` (x BF16 [K, T]). Tries the sm_70 tensor-core route first;
+// when it does not admit (or is disabled) it falls back to the FP32 project + cast path. Logs the route
+// chosen once per shape and records per-shape counts.
+void tc_or_fp32_linear(const char* name, const Tensor& x, const Weight& weight, const Tensor& weight_tensor,
+                       Tensor& out, DeviceArena* workspace, cudaStream_t stream) {
+    const int n = weight.n;
+    const int k = weight.k;
+    const int tokens = x.ne[1];
+    if (tc_linear_enabled() && ops::detail::bf16_tensor_core_linear(x, weight, out, workspace, stream)) {
+        g_projection_stats[name].tensor_core++;
+        log_projection_decision(name, n, k, tokens, true);
+        return;
+    }
+    Tensor fp32 = workspace->alloc(DType::FP32, {n, tokens});
+    project_fp32(x, weight_tensor, fp32, stream);
+    ops::cast_fp32_to_bf16(fp32, out, stream);
+    g_projection_stats[name].fallback++;
+    log_projection_decision(name, n, k, tokens, false);
+}
+
+// A `Weight` over a materialized BF16 buffer already in [output, input] layout (for the down-proj K
+// slices, whose data was copied row-wise from the down weight). `rows` is the output size, `k` the
+// input size.
+Weight materialized_weight(void* data, int rows, int k) {
+    Weight w{};
+    w.qtype = QType::BF16;
+    w.layout = QuantLayout::Contiguous;
+    w.ndim = 2;
+    w.n = rows;
+    w.k = k;
+    w.qdata = data;
+    w.payload = data;
+    w.payload_bytes = static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(k) * 2;
+    w.shape[0] = rows;
+    w.shape[1] = k;
+    w.padded_shape[0] = rows;
+    w.padded_shape[1] = k;
+    return w;
+}
+
 
 // The multiprocessor count of the device the stream runs on (needed for the execution view).
 std::int32_t multiprocessor_count_of(cudaStream_t stream) {
@@ -111,8 +188,17 @@ std::size_t workspace_capacity_bytes(const TextConfig& c, std::int32_t max_conte
     const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(max_context)};
     const std::size_t op_bytes = ops::causal_gqa_attention_workspace_capacity_bytes(
         geometry, KvCacheStorage::BFloat16, envelope, 1, 1, max_chunk, execution);
+    // NB-010: tensor-core staging (per-call, nested scope) peaks on top of the visit
+    // temporaries; reserve the largest single projection's TC workspace.
+    std::size_t tc_bytes = 0;
+    for (const auto& [rows, kk] : std::vector<std::pair<int, int>>{
+             {static_cast<int>(q), static_cast<int>(H)}, {static_cast<int>(kv), static_cast<int>(H)},
+             {static_cast<int>(H), static_cast<int>(q)},
+             {static_cast<int>(inter), static_cast<int>(H)}}) {
+        tc_bytes = std::max(tc_bytes, ops::detail::sm70_tensor_core_workspace_bytes(rows, kk, max_chunk));
+    }
     // +1 MiB margin for the arena's 256-byte alignment padding.
-    return temp_bytes + op_bytes + (1 << 20);
+    return temp_bytes + op_bytes + tc_bytes + (1 << 20);
 }
 
 } // namespace
@@ -340,24 +426,18 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
             ops::rmsnorm(hidden, weight_tensor(impl.model.weight(w.attention.input_norm).view, {H}), c.rms_norm_eps,
                          false, nq, stream);
 
-            Tensor q_fp32 = impl.workspace.alloc(DType::FP32, {q, T});
-            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), q_fp32, stream);
-            Tensor k_fp32 = impl.workspace.alloc(DType::FP32, {kv, T});
-            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), k_fp32, stream);
-            Tensor v_fp32 = impl.workspace.alloc(DType::FP32, {kv, T});
-            project_fp32(nq, weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), v_fp32, stream);
-
             // The flat [rows, T] projection is the [head_dim, heads, T] view the attention op
             // reads; the cast requires identical shapes, so cast through flat views.
+            // NB-010: tensor-core route first (T>=64), FP32+cast fallback.
             Tensor qq = impl.workspace.alloc(DType::BF16, {head_dim, heads, T});
             Tensor qq_flat = qq.reshape({q, T});
-            ops::cast_fp32_to_bf16(q_fp32, qq_flat, stream);
+            tc_or_fp32_linear("query", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.query).view, {H, q}).data, q, H), weight_tensor(impl.model.weight(w.attention.query).view, {H, q}), qq_flat, &impl.workspace, stream);
             Tensor kk = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor kk_flat = kk.reshape({kv, T});
-            ops::cast_fp32_to_bf16(k_fp32, kk_flat, stream);
+            tc_or_fp32_linear("key", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.key).view, {H, kv}), kk_flat, &impl.workspace, stream);
             Tensor vv = impl.workspace.alloc(DType::BF16, {head_dim, kv_heads, T});
             Tensor vv_flat = vv.reshape({kv, T});
-            ops::cast_fp32_to_bf16(v_fp32, vv_flat, stream);
+            tc_or_fp32_linear("value", nq, materialized_weight(weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}).data, kv, H), weight_tensor(impl.model.weight(w.attention.value).view, {H, kv}), vv_flat, &impl.workspace, stream);
 
             ops::rope(positions_tensor, head_dim, c.rope_theta, qq, kk, execution);
 
@@ -368,27 +448,18 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
 
             // attn_out is [head_dim, heads, T]; view it as [q, T] for the output projection.
             Tensor attn_q(attn_out.data, DType::BF16, {q, T});
-            Tensor o_fp32 = impl.workspace.alloc(DType::FP32, {H, T});
-            project_fp32(attn_q, weight_tensor(impl.model.weight(w.attention.output).view, {q, H}), o_fp32,
-                         stream);
             Tensor o = impl.workspace.alloc(DType::BF16, {H, T});
-            ops::cast_fp32_to_bf16(o_fp32, o, stream);
+            tc_or_fp32_linear("output", attn_q, materialized_weight(weight_tensor(impl.model.weight(w.attention.output).view, {q, H}).data, H, q), weight_tensor(impl.model.weight(w.attention.output).view, {q, H}), o, &impl.workspace, stream);
             ops::residual_add(o, hidden, stream);
 
             // --- MLP ---
             Tensor n2 = impl.workspace.alloc(DType::BF16, {H, T});
             ops::rmsnorm(hidden, weight_tensor(impl.model.weight(w.attention.post_attention_norm).view, {H}),
                          c.rms_norm_eps, false, n2, stream);
-            Tensor gate_fp32 = impl.workspace.alloc(DType::FP32, {intermediate, T});
-            project_fp32(n2, weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate_fp32,
-                         stream);
-            Tensor up_fp32 = impl.workspace.alloc(DType::FP32, {intermediate, T});
-            project_fp32(n2, weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up_fp32,
-                         stream);
             Tensor gate = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            ops::cast_fp32_to_bf16(gate_fp32, gate, stream);
+            tc_or_fp32_linear("gate", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.gate).view, {H, intermediate}), gate, &impl.workspace, stream);
             Tensor up = impl.workspace.alloc(DType::BF16, {intermediate, T});
-            ops::cast_fp32_to_bf16(up_fp32, up, stream);
+            tc_or_fp32_linear("up", n2, materialized_weight(weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}).data, intermediate, H), weight_tensor(impl.model.weight(w.mlp.up).view, {H, intermediate}), up, &impl.workspace, stream);
             Tensor mlp = impl.workspace.alloc(DType::BF16, {intermediate, T});
             ops::silu_mul(gate, up, mlp, stream);
             // projection_fp32 caps K at 8192 and intermediate_size is 10752, so contract in two
