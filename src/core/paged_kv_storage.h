@@ -66,7 +66,9 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::BFloat16:
         return symmetric({DType::BF16, head_dim, DType::U8, 0});
     case KvCacheStorage::Int8Group64:
-        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::I8, 256, DType::FP16, 4}); }
+        // Group-64 scales: head_dim/64 FP16 scales per vector. Generalized from the D256-only
+        // gate for D128 profiles (e.g. Nanbeige); kernel support is tracked separately per model.
+        if (head_dim % 64 == 0) { return symmetric({DType::I8, head_dim, DType::FP16, head_dim / 64}); }
         break;
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
         // RotorQuant rk8v4 (this fork only): the key plane is the same rotated INT8 coding as
@@ -90,10 +92,8 @@ struct PagedKVStorageLayout {
         }
         break;
     case KvCacheStorage::Fp8E4M3Row256:
-        if (head_dim == kD256KVCacheHeadDim) {
-            return symmetric({DType::FP8_E4M3FN, 256, DType::FP16, 1});
-        }
-        break;
+        // Row-scaled FP8: one FP16 scale per vector, any head dim.
+        return symmetric({DType::FP8_E4M3FN, head_dim, DType::FP16, 1});
     case KvCacheStorage::Nvfp4Group16:
         if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 128, DType::U8, 16}); }
         break;
