@@ -12,4 +12,5 @@ struct CausalGeometry : AttentionHeadMapping<QueryHeads, KVHeads> {
 
 using CausalD256H24Kv4 = CausalGeometry<256, 24, 4>;
 using CausalD256H16Kv2 = CausalGeometry<256, 16, 2>;
+using CausalD128H48Kv8 = CausalGeometry<128, 48, 8>;
 } // namespace ninfer::ops::detail
