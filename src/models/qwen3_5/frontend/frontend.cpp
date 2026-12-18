@@ -202,6 +202,16 @@ void validate_tokenizer_config(const FrontendResources& resources, Architecture 
         }
         return;
     }
+    if (architecture == Architecture::Nanbeige) {
+        // Nanbeige: Metaspace pipeline (prepend_scheme=first) with byte fallback; the HF
+        // add_bos_token/add_prefix_space flags do not describe ninfer's native tokenizer
+        // semantics. The invariant is the <unk> pad token.
+        if (!tokenizer_config.contains("pad_token") || !tokenizer_config.at("pad_token").is_string() ||
+            tokenizer_config.at("pad_token").get<std::string>() != "<unk>") {
+            throw std::invalid_argument("tokenizer_config.json does not use the <unk> pad token");
+        }
+        return;
+    }
     if (tokenizer_config.value("add_bos_token", true) ||
         tokenizer_config.value("add_prefix_space", true)) {
         throw std::invalid_argument(
@@ -761,6 +771,10 @@ public:
             }
             defaults.token_ids.push_back(token);
         }
+        // Nanbeige carries no canonical Qwen thinking-control suffix (its own chat template
+        // owns reasoning markup); thinking_control_tokens stays null, which consumers already
+        // tolerate (the token-count query returns 0).
+        if (options.architecture != Architecture::Nanbeige) {
         const std::string_view control =
             tokenizer->pipeline() == fi::Pipeline::Qwen4 ? kThinkingControlBare : kThinkingControl;
         std::vector<TokenId> encoded = tokenizer->encode(control);
@@ -784,6 +798,7 @@ public:
             }
         }
         thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
+        }
         for (const PromptGraft& graft : grafts) {
             const std::uint32_t slots = graft_context_slots(graft);
             if (slots == 0 || slots >= options.max_context) {
