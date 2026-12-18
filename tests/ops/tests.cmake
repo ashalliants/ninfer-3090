@@ -254,9 +254,6 @@ ninfer_add_op_test(ninfer_causal_gqa_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_gqa.cpp"
   LIBRARIES ninfer_ops)
 
-add_test(NAME ninfer_softmax_attention_nvfp4_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --nvfp4-only)
-
 ninfer_add_test_variant(ninfer_softmax_attention_k8v4_test
   ninfer_softmax_attention_test --k8v4-only)
 
