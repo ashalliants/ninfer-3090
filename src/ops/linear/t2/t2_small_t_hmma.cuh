@@ -26,8 +26,10 @@
 // (|sum| <= 64 * 2 * 127), then rescaled by (row scale of its 128-k group) x (column scale of its
 // 64-k group) x 1/2 into the FP32 accumulator, group after group in k order inside a warp; a tile's
 // KSplit warps (each taking every KSplit-th 128-k step) are summed in warp order through shared
-// memory. A column's result therefore depends only on K and the shape's KSplit, never on T or on
-// which columns share the launch: every verify width reproduces the same per-column bits.
+// memory. Inside this kernel a column's result therefore depends only on K and the shape's
+// KSplit, never on T or on which columns share the launch. Callers route per 8-column tile
+// against a per-shape minimum width, so a column's kernel (and bits) can still depend on the
+// call width where tiles straddle that minimum.
 
 #include "ops/linear/t2/t2_rowsplit_storage.cuh"
 #include "ops/linear/t2/t2_small_t_i8.cuh"
@@ -255,46 +257,8 @@ __global__ __launch_bounds__(Schedule::kThreads) void t2_small_t_hmma_kernel(
     }
 }
 
-// t2_small_t_i8_quantize_kernel plus the FP16 plane of t2_small_t_hmma_kernel: the same codes and
-// scales bit for bit, and each code also as a binary16 at its plane position (columns from `tokens`
-// up to the next multiple of 8 written as zeros; the grid covers them).
-__global__ void t2_small_t_hmma_quantize_kernel(const __nv_bfloat16* __restrict__ x, std::int32_t k,
-                                                std::int32_t tokens, std::int8_t* __restrict__ codes,
-                                                __half* __restrict__ scales,
-                                                __half* __restrict__ plane) {
-    const int lane   = static_cast<int>(threadIdx.x) & 31;
-    const int group  = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) +
-                       (static_cast<int>(threadIdx.x) >> 5);
-    const int token  = static_cast<int>(blockIdx.y);
-    const int groups = k / kT2I8ActivationK;
-    if (group >= groups) { return; }
-    __half* tile = plane + static_cast<std::int64_t>(token / kT2HmmaColumns) *
-                               t2_hmma_plane_tile_halves(k);
-    const int kk = group * kT2I8ActivationK + 2 * lane;
-    const int c  = token % kT2HmmaColumns;
-    __half* scale = scales + group * kT2I8MaxColumns + token;
-    if (token >= tokens) {
-        if (lane == 0) { *scale = __float2half(0.0F); }
-        tile[t2_hmma_plane_index(c, kk)]     = __float2half(0.0F);
-        tile[t2_hmma_plane_index(c, kk + 1)] = __float2half(0.0F);
-        return;
-    }
-    const std::int64_t offset = static_cast<std::int64_t>(token) * k + kk;
-    const float2 value = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + offset));
-    float amax         = fmaxf(fabsf(value.x), fabsf(value.y));
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
-    }
-    amax            = fmaxf(amax, 1.0e-20F);
-    const float inv = 127.0F / amax;
-    const int low   = max(-127, min(127, __float2int_rn(value.x * inv)));
-    const int high  = max(-127, min(127, __float2int_rn(value.y * inv)));
-    *reinterpret_cast<std::uint16_t*>(codes + offset) =
-        static_cast<std::uint16_t>((low & 0xFF) | ((high & 0xFF) << 8));
-    tile[t2_hmma_plane_index(c, kk)]     = __int2half_rn(low);
-    tile[t2_hmma_plane_index(c, kk + 1)] = __int2half_rn(high);
-    if (lane == 0) { *scale = __float2half(amax / 127.0F); }
-}
+// t2_small_t_hmma_quantize_kernel (the FP16-plane quantiser) lives in t2_a8.cu beside its
+// launch: a non-template __global__ defined in this header would duplicate its symbol in
+// every TU that includes it.
 
 } // namespace ninfer::ops::detail

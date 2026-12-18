@@ -346,8 +346,9 @@ against the {0, +1, -2, -1} byte table, and reuses them for every column of the 
 wider T in 8-column launches); each column's 32 activation bytes are reused for the warp's 4 rows
 (`NINFER_SM70_T2_DP4A_ROWS=1|2|4|8`). The int32 chunk sum is converted by riding on the bit pattern
 of 1.5 x 2^23 (one FADD instead of a quarter-rate I2F) and scaled by row x column group scale in
-FP32. A column's result depends only on K, so a verify round reproduces decode bit for bit
-(decode-path KLD at T = 1 and T = 3 identical). Operator, CMP 100-210, random weights against an
+FP32. A column's result depends only on K, so a dp4a verify round reproduces dp4a decode bit for
+bit (decode-path KLD at T = 1 and T = 3 identical). The tensor-core route below sums in a
+different order and does not reproduce these bits. Operator, CMP 100-210, random weights against an
 FP64 oracle (max relative error 1.1e-5), T = 1: 34,816 x 5,120 693 GB/s, 5,120 x 17,408 619,
 12,288 x 5,120 616, vocabulary head 248,320 x 5,120 794 GB/s; T = 2 470-670, T = 4 300-460, T = 8
 130-240 on the large shapes (latency-bound at ~120 registers, 16 warps per SM). Serve (Ternary Bonsai 2.5 27B,

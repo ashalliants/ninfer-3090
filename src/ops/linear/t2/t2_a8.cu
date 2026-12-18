@@ -588,10 +588,14 @@ std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
         std::size_t small = round(tokens * static_cast<std::size_t>(input_rows)) +
                             round(static_cast<std::size_t>(kT2I8MaxColumns) *
                                   static_cast<std::size_t>(input_rows / a8::kGroup) * sizeof(__half));
-        if (t2_a8_small_t_hmma(2)) {
-            // The FP16 plane of the widest call that quantises one (2..kT2HmmaMaxTokens).
-            const std::size_t widest = static_cast<std::size_t>(std::min<std::int32_t>(
-                static_cast<std::int32_t>(tokens), kT2HmmaMaxTokens));
+        // The FP16 plane is written by any hmma-routed call in the band, so reserve it when the
+        // widest routed width (band.lo clamped into 2..kT2HmmaMaxTokens, at most `tokens`) exists —
+        // asking about width 2 alone under-reserves when NINFER_T2_I8_SMALL sets lo above 2.
+        const std::int32_t routed_lo = std::max(band.lo, 2);
+        const std::int32_t routed_hi =
+            std::min({band.hi, kT2HmmaMaxTokens, static_cast<std::int32_t>(tokens)});
+        if (routed_lo <= routed_hi && t2_a8_small_t_hmma(routed_lo)) {
+            const std::size_t widest = static_cast<std::size_t>(routed_hi);
             small += round((widest + 7) / 8 * 8 * static_cast<std::size_t>(input_rows) *
                            sizeof(__half));
         }
@@ -625,6 +629,49 @@ bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input
     }
     return true;
 }
+
+// t2_small_t_i8_quantize_kernel plus the FP16 plane of t2_small_t_hmma_kernel: the same codes and
+// scales bit for bit, and each code also as a binary16 at its plane position (columns from `tokens`
+// up to the next multiple of 8 written as zeros; the grid covers them).
+__global__ void t2_small_t_hmma_quantize_kernel(const __nv_bfloat16* __restrict__ x, std::int32_t k,
+                                                std::int32_t tokens, std::int8_t* __restrict__ codes,
+                                                __half* __restrict__ scales,
+                                                __half* __restrict__ plane) {
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int group  = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) +
+                       (static_cast<int>(threadIdx.x) >> 5);
+    const int token  = static_cast<int>(blockIdx.y);
+    const int groups = k / kT2I8ActivationK;
+    if (group >= groups) { return; }
+    __half* tile = plane + static_cast<std::int64_t>(token / kT2HmmaColumns) *
+                               t2_hmma_plane_tile_halves(k);
+    const int kk = group * kT2I8ActivationK + 2 * lane;
+    const int c  = token % kT2HmmaColumns;
+    __half* scale = scales + group * kT2I8MaxColumns + token;
+    if (token >= tokens) {
+        if (lane == 0) { *scale = __float2half(0.0F); }
+        tile[t2_hmma_plane_index(c, kk)]     = __float2half(0.0F);
+        tile[t2_hmma_plane_index(c, kk + 1)] = __float2half(0.0F);
+        return;
+    }
+    const std::int64_t offset = static_cast<std::int64_t>(token) * k + kk;
+    const float2 value = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + offset));
+    float amax         = fmaxf(fabsf(value.x), fabsf(value.y));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+    }
+    amax            = fmaxf(amax, 1.0e-20F);
+    const float inv = 127.0F / amax;
+    const int low   = max(-127, min(127, __float2int_rn(value.x * inv)));
+    const int high  = max(-127, min(127, __float2int_rn(value.y * inv)));
+    *reinterpret_cast<std::uint16_t*>(codes + offset) =
+        static_cast<std::uint16_t>((low & 0xFF) | ((high & 0xFF) << 8));
+    tile[t2_hmma_plane_index(c, kk)]     = __int2half_rn(low);
+    tile[t2_hmma_plane_index(c, kk + 1)] = __int2half_rn(high);
+    if (lane == 0) { *scale = __float2half(amax / 127.0F); }
+}
+
 
 T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t input_rows = x.ne[0];
