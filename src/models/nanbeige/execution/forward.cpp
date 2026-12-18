@@ -409,10 +409,14 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
     // fixed buffers) stays outside the graph; the step body (embedding .. logits copy) is
     // captured once after a warmed eager step and replayed per token. Capture-or-throw:
     // a capture failure is fatal (no silent eager fallback), mirroring dsv4's segment().
-    auto step_body = [&](cudaStream_t stream, const DeviceExecutionView& execution) {
-    // The embedding (row gather) writes directly into the active hidden buffer.
+    // Token ids are staged with the other per-call buffers, outside the captured body: a
+    // host->device copy inside the capture would freeze the capture-time token into every
+    // replay (and read a freed host pointer). The captured embedding reads this fixed buffer.
     impl.ids_buffer.copy_from_host(tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
     const Tensor ids(impl.ids_buffer.p, DType::I32, {T});
+
+    auto step_body = [&](cudaStream_t stream, const DeviceExecutionView& execution) {
+    // The embedding (row gather) writes directly into the active hidden buffer.
     ops::embedding(ids, native_weight(impl.model.weight(impl.model.weights().token_embedding).view), hidden,
                    stream);
 
