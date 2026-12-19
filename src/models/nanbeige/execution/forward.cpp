@@ -910,7 +910,6 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
                 cudaGraphExecDestroy(impl.verify_graphs[T]);
                 impl.verify_graphs[T] = nullptr;
             }
-            std::fprintf(stderr, "nanbeige forward: verify graph capture failed; verifying eagerly\n");
             run_body(impl.stream, impl.execution);
         }
     } else {
