@@ -117,8 +117,10 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
             const int row  = item >> 2;
             const int sub  = item & 3;
             SubBlockOf<F> sb;
-            Fmt::decode(w + static_cast<std::size_t>(n0 + row) * row_bytes, kt * kSubTile + sub,
-                        tables, sb);
+            // A last partial tile (N not a multiple of 128) re-reads the final row for its missing
+            // rows, whose results are never stored; every stored row's arithmetic is unchanged.
+            const int wrow = min(n0 + row, n - 1);
+            Fmt::decode(w + static_cast<std::size_t>(wrow) * row_bytes, kt * kSubTile + sub, tables, sb);
             auto* dst = reinterpret_cast<int4*>(wq_s + row * kMmqStride + kSubValues * sub);
             dst[0]    = make_int4(sb.v[0], sb.v[1], sb.v[2], sb.v[3]);
             dst[1]    = make_int4(sb.v[4], sb.v[5], sb.v[6], sb.v[7]);
@@ -337,7 +339,7 @@ __global__ void __launch_bounds__(kMmqThreads, 2)
     for (int item = tid; item < kMmqTokens * (kMmqRows / 8); item += kMmqThreads) {
         const int tok = item / (kMmqRows / 8);
         const int r8  = (item % (kMmqRows / 8)) * 8;
-        if (t0 + tok >= t_count) continue;
+        if (t0 + tok >= t_count || n0 + r8 >= n) continue;
         const float* src = c_s + tok * kMmqOutStride + r8;
         auto* dst = reinterpret_cast<uint4*>(out + static_cast<std::size_t>(t0 + tok) * n + n0 + r8);
         float y[8];
@@ -379,7 +381,7 @@ void launch_mmq_instance(const std::uint8_t* w, const std::int8_t* xq, const flo
         return true;
     });
     (void)configured;
-    const dim3 grid(static_cast<unsigned>(n / kMmqRows),
+    const dim3 grid(static_cast<unsigned>((n + kMmqRows - 1) / kMmqRows),
                     static_cast<unsigned>((t + kMmqTokens - 1) / kMmqTokens));
     ggml_mmq_kernel<F, Residual><<<grid, kMmqThreads, kShared, stream>>>(w, xq, xd, out, n, k, t);
     const cudaError_t error = cudaGetLastError();

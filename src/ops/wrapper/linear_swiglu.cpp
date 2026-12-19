@@ -6,6 +6,7 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/ggml/ggml_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/q4/q4_scout_a4.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
@@ -71,6 +72,17 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     validate_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens || (gate_up_rows % 2) != 0) {
         throw std::invalid_argument("linear_swiglu workspace: invalid profile or token interval");
+    }
+    if (is_ggml_block(qtype)) {
+        if (!detail::ggml_swiglu_registered(qtype, gate_up_rows, input_rows)) {
+            throw std::invalid_argument("linear_swiglu workspace: unregistered GGML gate/up parent");
+        }
+        // The gate/up plane, then the Linear's own scratch above it (see ggml_swiglu).
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
+        (void)layout.alloc_bytes(linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows, policy,
+                                                                 min_tokens, max_tokens));
+        return layout.peak_bytes(1);
     }
     if (qtype == QType::T2_G128_FP16) {
         (void)linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows,
@@ -173,11 +185,41 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
                                                   LinearPolicy::A16Only, min_tokens, max_tokens);
 }
 
+namespace {
+
+// A GGML block gate/up parent (detail::kGgmlSwigluShapes): no fused GGML SwiGLU kernel exists, so
+// the parent runs as one Linear (Q8_1 activations; the Linear validates the weight and admits the
+// policy) into a workspace plane, and SwiGLU is a separate elementwise pass over its two halves.
+void ggml_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
+                 WorkspaceArena& ws, cudaStream_t stream) {
+    const std::int32_t t = x.ne[1];
+    if (!detail::ggml_swiglu_registered(gate_up_weight.qtype, gate_up_weight.n, gate_up_weight.k) ||
+        x.ne[0] != gate_up_weight.k || out.ne[0] != gate_up_weight.n / 2 || t <= 0 || x.ne[2] != 1 ||
+        x.ne[3] != 1 || out.ne[1] != t || out.ne[2] != 1 || out.ne[3] != 1) {
+        throw std::invalid_argument("linear_swiglu: unregistered GGML gate/up parent or shape");
+    }
+    if (!x.is_contiguous() || !out.is_contiguous()) {
+        throw std::invalid_argument("linear_swiglu: x/out must be contiguous");
+    }
+    auto scope     = ws.scope();
+    Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});
+    linear(x, gate_up_weight, gate_up, policy, ws, stream);
+    const Tensor gate = gate_up.slice(0, 0, out.ne[0]);
+    const Tensor up   = gate_up.slice(0, out.ne[0], out.ne[0]);
+    silu_mul(gate, up, out, stream);
+}
+
+} // namespace
+
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                    WorkspaceArena& ws, cudaStream_t stream) {
     validate_policy(policy);
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
+    }
+    if (is_ggml_block(gate_up_weight.qtype)) {
+        ggml_swiglu(x, gate_up_weight, out, policy, ws, stream);
+        return;
     }
     const std::int32_t t   = x.ne[1];
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&

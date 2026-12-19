@@ -1,5 +1,7 @@
 #include "ninfer/ops/weight_input.h"
 
+#include "ops/linear/ggml/ggml_shapes.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -138,13 +140,24 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                         k == std::vector<std::uint64_t>{512, 2048} && third == q && fourth == k
                   : q == std::vector<std::uint64_t>{2048, 2048} && k == q &&
                         third == std::vector<std::uint64_t>{4096, 2048} && fourth == third;
-    require(dense || moe, "input projection: unsupported logical projection geometry");
+    // Any other attention geometry with q/gate and k/v of one shape is a candidate for a GGML block
+    // parent, which is admitted below only at a registered shape (detail::kGgmlAttentionInputShapes).
+    const bool ggml_candidate = attention && !dense && !moe && third == q && fourth == k &&
+                                q[1] == k[1] && q[0] <= std::numeric_limits<std::int32_t>::max() &&
+                                k[0] <= std::numeric_limits<std::int32_t>::max() &&
+                                q[1] <= std::numeric_limits<std::int32_t>::max();
+    require(dense || moe || ggml_candidate, "input projection: unsupported logical projection geometry");
     const auto joined = concatenate_rows(inputs);
     if (contiguous(joined)) {
         auto result       = single(inputs);
         const auto format = result.weight.qtype;
+        const bool ggml =
+            ggml_candidate && is_ggml_block(format) &&
+            detail::ggml_attention_input_registered(format, static_cast<std::int32_t>(q[0]),
+                                                    static_cast<std::int32_t>(k[0]),
+                                                    static_cast<std::int32_t>(q[1]));
         const bool supported =
-            (moe && format == QType::Q8_G32_FP16) ||
+            ggml || (moe && format == QType::Q8_G32_FP16) ||
             (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
                        (attention && format == QType::BF16)));
         require(supported, "input projection: unsupported single-parent format");
