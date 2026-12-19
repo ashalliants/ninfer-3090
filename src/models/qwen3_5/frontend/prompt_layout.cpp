@@ -13,6 +13,12 @@ constexpr std::string_view kVisionEnd   = "<|vision_end|>";
 // DeepSeek-V4 templates open the model's turn with the assistant marker and, in thinking mode, `<think>`
 // (no ChatML markers anywhere), so the opener is the last bytes of the prompt.
 constexpr std::string_view kDeepseekAssistant = "<｜Assistant｜><think>";
+// Muse Glimmer 1.5's message markers (`<|eom|>` and `<|eot|>` have the same length).
+constexpr std::string_view kGlimmerStart      = "<|start|>";
+constexpr std::string_view kGlimmerMessage    = "<|message|>";
+constexpr std::string_view kGlimmerEndMessage = "<|eom|>";
+constexpr std::string_view kGlimmerEndTurn    = "<|eot|>";
+static_assert(kGlimmerEndMessage.size() == kGlimmerEndTurn.size());
 
 bool template_bytes(const text::TemplateOutput& output, std::size_t begin, std::size_t end) {
     return !text::overlaps(output.literal_spans, begin, end);
@@ -25,6 +31,58 @@ std::size_t find_marker(const text::TemplateOutput& output, std::string_view mar
         if (template_bytes(output, pos, pos + marker.size())) return pos;
     }
     return std::string::npos;
+}
+
+std::optional<ChatRole> parse_role(std::string_view role) {
+    if (role == "assistant") return ChatRole::Assistant;
+    if (role == "user") return ChatRole::User;
+    if (role == "system") return ChatRole::System;
+    if (role == "developer") return ChatRole::Developer;
+    if (role == "tool") return ChatRole::Tool;
+    return std::nullopt;
+}
+
+// Muse Glimmer 1.5 (glimmer_output.h): `<|start|>ROLE[ HEADER]<|message|>BODY` closed by `<|eom|>` or
+// `<|eot|>`; an assistant turn is several such messages. The generation prompt is a bare
+// `<|start|>assistant`: the model writes its header, and its first message is usually its reasoning, so the
+// reply starts in reasoning. A continued message (its body open at the end) starts in reasoning only when it is
+// addressed to self.
+void inspect_glimmer_messages(const text::TemplateOutput& output, PromptLayout& result) {
+    const std::string_view source = output.text;
+    for (auto pos = find_marker(output, kGlimmerStart, 0); pos != std::string::npos;) {
+        const auto header_begin = pos + kGlimmerStart.size();
+        const auto next         = find_marker(output, kGlimmerStart, header_begin);
+        const auto limit        = next == std::string::npos ? source.size() : next;
+        const auto message      = find_marker(output, kGlimmerMessage, header_begin);
+        const auto header_end   = message == std::string::npos || message > limit ? limit : message;
+        const auto header       = source.substr(header_begin, header_end - header_begin);
+        const auto role         = parse_role(header.substr(0, std::min(header.find(' '), header.size())));
+        if (!role) {
+            pos = next;
+            continue;
+        }
+        if (header_end == limit) {
+            // An open header: only the generation prompt ends this way.
+            if (next == std::string::npos && *role == ChatRole::Assistant) result.starts_in_reasoning = true;
+            pos = next;
+            continue;
+        }
+        const auto content_begin = header_end + kGlimmerMessage.size();
+        auto close               = find_marker(output, kGlimmerEndMessage, content_begin);
+        const auto end_turn      = find_marker(output, kGlimmerEndTurn, content_begin);
+        if (end_turn != std::string::npos && (close == std::string::npos || end_turn < close)) close = end_turn;
+        const bool closed      = close != std::string::npos && close < limit;
+        const auto content_end = closed ? close : limit;
+        const auto end         = closed ? close + kGlimmerEndTurn.size() : content_end;
+        result.messages.push_back({*role, pos, content_begin, content_end, end, closed});
+        if (*role == ChatRole::Assistant) {
+            result.execution_boundaries.push_back(content_begin);
+            if (!closed && next == std::string::npos) {
+                result.starts_in_reasoning = header.find(" to=self") != std::string_view::npos;
+            }
+        }
+        pos = next;
+    }
 }
 
 } // namespace
@@ -126,6 +184,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         template_bytes(output, source.size() - kDeepseekAssistant.size(), source.size())) {
         result.starts_in_reasoning = true;
     }
+    if (result.messages.empty()) inspect_glimmer_messages(output, result);
 
     // Each media input contributes one complete Qwen placeholder in input order.
     for (std::size_t pos = 0; pos < source.size();) {

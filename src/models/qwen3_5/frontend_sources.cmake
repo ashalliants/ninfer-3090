@@ -3,6 +3,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_session.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/reasoning_loop.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_template.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/preparation_control.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/bundled_templates.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/prompt_layout.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/digest.cpp"
