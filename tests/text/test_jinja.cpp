@@ -38,6 +38,15 @@ int language_semantics() {
          {{"text", "北京🌏"}},
          "3|🌏|🌏京北||"},
         {"{% for c in text %}[{{ c }}]{% endfor %}", {{"text", "北京🌏"}}, "[北][京][🌏]"},
+        // Jinja2's unparenthesised test argument and `sameas` (Python's `is`), as Muse Glimmer's
+        // template writes them: an undefined flag is not the same as false.
+        {"{{ f is sameas false }}|{{ t is not sameas false }}|{{ missing is not sameas false }}|"
+         "{{ n is sameas none }}|{{ 7 is divisibleby 7 }}|{{ f is sameas(false) and t }}",
+         {{"f", false}, {"t", true}, {"n", nullptr}},
+         "True|True|True|True|True|True"},
+        {"{{ names|unique|join(',') }}|{{ names|unique(case_sensitive=true)|sort(case_sensitive=true)|join(',') }}",
+         {{"names", {"b", "B", "a", "b", "c.*"}}},
+         "b,a,c.*|B,a,b,c.*"},
         {"{{ text|upper }}|{{ text|lower }}|{{ text|capitalize }}",
          {{"text", "straße ΟΣ İ"}},
          "STRASSE ΟΣ İ|straße ος i̇|Straße ος i̇"},

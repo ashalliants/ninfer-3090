@@ -461,9 +461,15 @@ const func_builtins& global_builtins() {
          }},
         {"test_is_sameas",
          [](const func_args& args) -> value {
-             // Check if an object points to the same memory address as another object
-             (void)args;
-             throw not_implemented_exception("sameas test not implemented");
+             // NInfer-3090: Python's `is`. Template values are rebuilt per access, so the
+             // singletons (booleans, none) compare by value and everything else by identity.
+             args.ensure_count(2, 2);
+             const value lhs = args.get_pos(0);
+             const value rhs = args.get_pos(1);
+             if (lhs.get() == rhs.get()) return mk_val<value_bool>(true);
+             if (is_val<value_bool>(lhs) && is_val<value_bool>(rhs))
+                 return mk_val<value_bool>(lhs->as_bool() == rhs->as_bool());
+             return mk_val<value_bool>(is_val<value_none>(lhs) && is_val<value_none>(rhs));
          }},
         {"test_is_escaped",
          [](const func_args& args) -> value {
@@ -804,8 +810,42 @@ const func_builtins& value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args&) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+// NInfer-3090: Jinja2's unique filter. Keeps each item's first occurrence in order; strings compare
+// ASCII-case-insensitively unless case_sensitive is true (Jinja2's default is false). The attribute
+// form is not supported.
+static value array_unique(const func_args& args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique: first argument must be an array");
+    }
+    if (!args.get_kwarg_or_pos("attribute", 2)->is_undefined()) {
+        throw not_implemented_exception("unique: attribute is not supported");
+    }
+    const bool case_sensitive = args.get_kwarg_or_pos("case_sensitive", 1)->as_bool();
+    const auto folded = [&](const value& item) -> value {
+        if (case_sensitive || !is_val<value_string>(item)) return item;
+        std::string text = item->as_string().str();
+        for (char& c : text) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return mk_val<value_string>(text);
+    };
+    std::vector<value> kept;
+    std::vector<value> keys;
+    for (const value& item : args.get_pos(0)->as_array()) {
+        const value key = folded(item);
+        bool seen = false;
+        for (const value& other : keys) {
+            if (value_compare(key, other, value_compare_op::eq)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        keys.push_back(key);
+        kept.push_back(item);
+    }
+    return mk_val<value_array>(std::move(kept));
 }
 
 const func_builtins& value_array_t::get_builtins() const {
@@ -1026,7 +1066,7 @@ const func_builtins& value_array_t::get_builtins() const {
              }
              return result;
          }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }
