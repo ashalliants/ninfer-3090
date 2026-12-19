@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .dsv4_model import dsv4_gguf
+from . import glimmer
 from .inkling2_model import inkling2_gguf
 from .methods import cast_direct, fp8_row_maxabs, grouped_absmax, import_encoded
 from .qwen4_exp import (
@@ -353,6 +354,31 @@ def qwen4_exp_gguf(model, recipe, sources):
         )
 
 
+def glimmer_1_5_int4(model, recipe, sources):
+    """Muse Glimmer 1.5 from Meta's INT4 QAT checkpoint, every trained text weight kept exactly.
+
+    Each text matrix's fractional_q4 rows become ``ggml_q4_k`` blocks with the stored codes unchanged
+    (tools/convert/glimmer.py ``fq4_q4k_blocks``), run on the GGML linears' A8 (Q8_1) activations, the
+    arithmetic the model was trained for (dynamic INT8 activations). The token embedding is BF16, which
+    holds every trained value exactly. The DFlash2 drafter (BF16 source) takes Q8 like the Qwen3.8-27B one.
+    """
+    if model.config.get("model_type") != glimmer.MODEL_TYPE:
+        raise ValueError("this official recipe requires the Muse Glimmer model")
+    _optional(model, recipe)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/") or name == "text/token_embedding":
+            continue
+        format = glimmer.encoded_format(parameter)
+        if format is None:
+            continue
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            activation_policy="AllowA8" if parameter.projection else None,
+        )
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -363,4 +389,5 @@ RECIPES = {
     "qwen4_exp_gguf": qwen4_exp_gguf,
     "dsv4_gguf": dsv4_gguf,
     "inkling2_gguf": inkling2_gguf,
+    "glimmer_1_5_int4": glimmer_1_5_int4,
 }
