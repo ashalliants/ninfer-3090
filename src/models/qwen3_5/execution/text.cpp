@@ -1009,7 +1009,7 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
-            attention_scale(),
+            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)},
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
@@ -1018,7 +1018,7 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
-            attention_scale(),
+            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)},
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
             ctx_.execution_view());
     }
@@ -1327,6 +1327,7 @@ float TextContext::attention_scale() const {
     return static_cast<float>(config_.glimmer ? scale * config_.glimmer->qk_scale_factor : scale);
 }
 
+// `layer` is the compact attention index; every Glimmer layer is an attention layer, so it is the text layer.
 std::uint32_t TextContext::attention_window(int layer) const {
     return config_.glimmer && config_.glimmer->sliding.at(static_cast<std::size_t>(layer))
                ? config_.glimmer->sliding_window

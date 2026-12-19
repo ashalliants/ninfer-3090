@@ -11,6 +11,7 @@ set(ninfer_op_tests
   sigmoid_gated_add
   rmsnorm
   rmsnorm_pack_tail
+  glimmer
   gated_rmsnorm
   l2norm
   gated_delta_net

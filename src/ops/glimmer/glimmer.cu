@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -107,7 +108,7 @@ void rms_normalize(const Tensor& x, float eps, Tensor& out, cudaStream_t stream)
     const auto element = static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     require(x.nb[0] == element && out.nb[0] == element, op, "rows must be contiguous");
     // Rows ne[0] apart, or a padded row stride nb[1] with the higher dimensions packed after it.
-    for (const Tensor* t : {&x, &out}) {
+    for (const Tensor* t : std::initializer_list<const Tensor*>{&x, &out}) {
         require(t->nb[2] == t->nb[1] * t->ne[1] && t->nb[3] == t->nb[2] * t->ne[2], op,
                 "only the row stride may be padded");
         require(t->nb[1] % element == 0 && t->nb[1] >= t->ne[0] * element, op, "invalid row stride");
