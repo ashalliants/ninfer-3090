@@ -7,6 +7,7 @@
 
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/embedding.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/projection_fp32.h"
 
 #include <algorithm>
@@ -82,16 +83,24 @@ DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig
                        native_weight(model_.weight(model_.weights().token_embedding).view), bf16, s);
         ops::cast_bf16_to_fp32(bf16, out, s);
     };
-    // The head: the model's full output head.
+    // The head: the model's full output head. Encoded artifacts (NB-018) store it as GGML blocks:
+    // route through ops::linear + cast, since weight_tensor throws on encoded tensors.
     hooks.head = [this](const Tensor& x, Tensor& logits, DeviceArena& work, cudaStream_t s) {
         Tensor xb = work.alloc(DType::BF16, {i32(x.ne[0]), i32(x.ne[1])});
         ops::cast_fp32_to_bf16(x, xb, s);
         const TextConfig& mc = model_.config();
-        project_fp32(
-            xb,
-            weight_tensor(model_.weight(model_.weights().output_head).view,
-                          {i32(mc.hidden_size), i32(mc.vocab_size)}),
-            logits, s);
+        const Weight head = native_weight(model_.weight(model_.weights().output_head).view);
+        if (head.layout == QuantLayout::GgmlBlocks) {
+            Tensor lb = work.alloc(DType::BF16, {i32(mc.vocab_size), i32(x.ne[1])});
+            ops::linear(xb, head, lb, ops::LinearPolicy::AllowA8, work, s);
+            ops::cast_bf16_to_fp32(lb, logits, s);
+        } else {
+            project_fp32(
+                xb,
+                weight_tensor(model_.weight(model_.weights().output_head).view,
+                              {i32(mc.hidden_size), i32(mc.vocab_size)}),
+                logits, s);
+        }
     };
     program_ = std::make_unique<dflash2::Program>(release, target_of(config, token_domain),
                                                   std::move(hooks), kExtendChunk, stream,
