@@ -88,8 +88,10 @@ __launch_bounds__(Schedule::kThreads) __global__
         partial_l += partial_stat_row;
     }
 
-    const int window             = positions[live_columns - 1] + 1;
-    const int active_split_count = partition.live(window).splits;
+    // The producer's partition of this row (a sliding window moves its start, not its rule).
+    const int active_split_count =
+        partition.live(partition.row_range(positions[0], positions[live_columns - 1]).length)
+            .splits;
 
     __shared__ float weights[Schedule::kThreads], warp_sums[Schedule::kWarps], scalars[2];
     const float head_l = bf16_kv_merge_statistics<Geometry, Schedule>(

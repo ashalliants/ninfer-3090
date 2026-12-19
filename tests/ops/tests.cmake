@@ -270,6 +270,12 @@ set_tests_properties(
   ninfer_softmax_attention_int8_prompt_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
+# causal_softmax_attention's [128,32,2] profile (Muse Glimmer 1.5): BF16 cache, caller scale,
+# global and sliding-window layers, against the FP64 oracle. GPU (default class).
+ninfer_add_op_test(ninfer_softmax_attention_glimmer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/glimmer_causal.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
   LIBRARIES ninfer_ops)

@@ -654,6 +654,14 @@ Wrapper 验证 Tensor dtype、geometry、closed strides、table shape和executio
 - writable K/V code 与 scale 在 frontier publication 前全部完成；
 - selected table rows 在 GPU unit 内稳定。
 
+Sliding-window layers (`CausalAttentionWindow`, registered only for the causal
+`[D,Hq,Hkv]=[128,32,2]` BF16 profile, Muse Glimmer 1.5): a query at position `p` reads only
+`[max(0, p-window+1), p]`. The BF16 routes skip whole key tiles before a window instead of masking
+them and zero-stage the rows of a straddling tile that lie outside it, so a call reads no row
+outside the union of its live queries' windows, and only the logical blocks intersecting that union
+need to be materialized. The split partition and workspace are planned from the windowed key range
+(at most `W + window + one key tile`), not the context.
+
 ### 10.4 Direct paged execution
 
 Growing-cache Ops 直接消费 paged views。Page translation在 page/tile 粒度计算并复用，inner loop不解释

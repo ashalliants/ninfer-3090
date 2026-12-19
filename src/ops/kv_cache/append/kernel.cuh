@@ -78,11 +78,11 @@ __global__ void kv_cache_append_full_bf16_kernel(const __nv_bfloat16* __restrict
     const int tokens       = metadata.valid_tokens(width);
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t n   = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
-                           (kKVCacheAppendFullHeadDim / VecElems);
+                           (Geometry::kHeadDim / VecElems);
     if (idx >= n) return;
 
-    const int vec      = static_cast<int>(idx % (kKVCacheAppendFullHeadDim / VecElems));
-    const int tmp      = static_cast<int>(idx / (kKVCacheAppendFullHeadDim / VecElems));
+    const int vec      = static_cast<int>(idx % (Geometry::kHeadDim / VecElems));
+    const int tmp      = static_cast<int>(idx / (Geometry::kHeadDim / VecElems));
     const int kv_head  = tmp % Geometry::KVHeads;
     const int token    = tmp / Geometry::KVHeads;
     const int d        = vec * VecElems;
@@ -91,13 +91,13 @@ __global__ void kv_cache_append_full_bf16_kernel(const __nv_bfloat16* __restrict
     const std::int32_t* block_table = metadata.block_table();
     int physical_page               = lane == 0 ? paged_kv_physical_page(block_table, position) : 0;
     const std::int64_t src_off =
-        static_cast<std::int64_t>(d) + static_cast<std::int64_t>(kKVCacheAppendFullHeadDim) *
+        static_cast<std::int64_t>(d) + static_cast<std::int64_t>(Geometry::kHeadDim) *
                                            (kv_head + Geometry::KVHeads * token);
     const int4 k_value = load_vec<int4>(&k[src_off]);
     const int4 v_value = load_vec<int4>(&v[src_off]);
     physical_page      = __shfl_sync(0xffffffffu, physical_page, 0);
     const std::int64_t cache_off =
-        paged_kv_element_offset<kKVCacheAppendFullHeadDim, Geometry::KVHeads>(
+        paged_kv_element_offset<Geometry::kHeadDim, Geometry::KVHeads>(
             physical_page, kv_head, position & kPagedKVPageMask, d);
     store_vec(&cache_k[cache_off], k_value);
     store_vec(&cache_v[cache_off], v_value);
