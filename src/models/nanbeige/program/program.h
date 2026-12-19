@@ -62,7 +62,7 @@ namespace ninfer::models::nanbeige {
 
 // Nanbeige serves one request at a time: a single lane. The arrays that size over the concurrency are sized to one,
 // shadowing ninfer::kMaximumConcurrency (8).
-constexpr std::uint32_t kMaximumConcurrency = 1;
+constexpr std::uint32_t kMaximumConcurrency = 8; // NB-026 multi-lane
 
 // The frontend types are aliased in runtime_types.h; the names used below come from there.
 class DFlash2Drafter;
@@ -166,7 +166,7 @@ public:
     PendingBatch(const PendingBatch&)            = delete;
     PendingBatch& operator=(const PendingBatch&) = delete;
 
-    [[nodiscard]] std::size_t row_count() const noexcept { return owner_ != nullptr ? 1 : 0; }
+    [[nodiscard]] std::size_t row_count() const noexcept { return row_counts_.size(); }
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return tokens_; }
     [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept { return row_counts_; }
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return row_stride_; }
@@ -289,6 +289,8 @@ struct ProgramOptions {
     std::uint32_t ngram_draft_tokens = 0;
     // Tail tokens a copy must match before it is proposed.
     std::uint32_t ngram_min_match = 12;
+    // Concurrent lanes sharing the forward's KV slots (NB-026), 1..kMaximumConcurrency.
+    std::uint32_t max_concurrency = 1;
 };
 
 class Program {
@@ -296,7 +298,9 @@ public:
     // `forward` must outlive the Program. `device` supplies the stream the forward runs on.
     Program(Forward& forward, DeviceContext& device, ProgramOptions options);
     // Borrows `drafter` (must outlive the Program): enables DFlash2 rounds in decode.
-    void set_drafter(DFlash2Drafter* drafter) noexcept { drafter_ = drafter; }
+    void set_drafter(DFlash2Drafter* drafter, std::uint32_t lane = 0) noexcept {
+        if (lane < lanes_.size()) { lanes_[lane].drafter = drafter; }
+    }
     ~Program() noexcept;
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -403,7 +407,6 @@ private:
     void require_sequence(SequenceHandle sequence) const;
     [[nodiscard]] SequenceHandle handle() const noexcept;
     [[nodiscard]] bool valid(SequenceHandle sequence) const noexcept;
-    void release_lane() noexcept;
     // Runs history[from, to) through the forward from position `from` and waits for it; the last
     // position's logits are then in `logits_`. `held_` follows the forward's state.
     void run_forward(std::size_t from, std::size_t to);
@@ -416,14 +419,15 @@ private:
     // Best effort: a device without room for the copy just has no checkpoint.
     void capture_checkpoint(std::uint32_t position) noexcept;
     // Downloads the logits and picks the next token under the lane's sampling and the grammar mask.
-    TokenId sample_next(runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure);
+    TokenId sample_next(runtime::TokenMaskProvider* masks, std::uint32_t row, bool& constraint_failed, bool& numerical_failure);
     [[nodiscard]] GenerationTimings timings() const;
 
     Forward& forward_;
     DeviceContext& device_;
     ProgramOptions options_;
 
-    // The single lane.
+    // Per-lane state (NB-026): lanes share one Forward (KV slot per lane) and run their decode
+    // rounds as one batched pass. `cur_` points at the lane the current method serves.
     struct Lane {
         Phase phase = Phase::Free;
         std::shared_ptr<RequestBasePlan::Impl> base;
@@ -439,38 +443,39 @@ private:
         double first_token_seconds = 0.0;
         double prefill_seconds     = 0.0;
         double decode_seconds      = 0.0;
-    } lane_;
-    std::uint64_t epoch_       = 0;
-    std::uint64_t transaction_ = 0;
-    std::uint64_t pending_     = 0; // the open pending batch's transaction, or 0
-    std::vector<TokenId> pending_tokens_;
-    // Cumulative speculative counters for the current sequence (NB-024): the engine treats
-    // commit counters as cumulative (observed = counters), so these accumulate across rounds
-    // and reset when the lane is released. N-gram rounds are a subset, mirrored in ngram_*.
-    std::uint64_t spec_rounds_   = 0;
-    std::uint64_t spec_drafted_  = 0;
-    std::uint64_t spec_accepted_ = 0;
-    std::uint64_t spec_fallback_ = 0;
-    std::uint64_t ngram_rounds_          = 0;
-    std::uint64_t ngram_drafted_         = 0;
-    std::uint64_t ngram_accepted_        = 0;
-    std::vector<std::uint64_t> spec_accepted_per_position_; // draft-model rounds only
-    std::optional<qwen3_5::detail::NgramRequestIndex> ngram_index_;
-    // DFlash2 drafter (NB-017), borrowed: set by the instance after construction, outlives the
-    // Program. Null disables neural drafting rounds.
-    DFlash2Drafter* drafter_ = nullptr;
-    bool binding_              = false;
-    // Prefix reuse: the tokens of the sequence the forward's state holds, and checkpoints of positions of it.
+    };
     static constexpr std::size_t kMaxCheckpoints = 4;
     struct HeldCheckpoint {
         std::uint32_t position = 0;
         ForwardCheckpoint state;
     };
-    std::vector<TokenId> held_;
-    std::vector<HeldCheckpoint> checkpoints_;
-    const Tensor* logits_ = nullptr;
+    struct LaneState {
+        Lane lane;
+        std::uint32_t slot = 0;
+        std::uint64_t epoch = 0;
+        std::vector<TokenId> held; // prefix-reuse state (slot 0, single-lane mode only)
+        std::vector<HeldCheckpoint> checkpoints;
+        std::optional<qwen3_5::detail::NgramRequestIndex> ngram_index;
+        DFlash2Drafter* drafter = nullptr; // borrowed, outlives the Program
+        // Cumulative speculative counters (NB-024 semantics, per lane).
+        std::uint64_t spec_rounds = 0, spec_drafted = 0, spec_accepted = 0, spec_fallback = 0;
+        std::uint64_t ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
+        std::vector<std::uint64_t> spec_accepted_per_position;
+        Tensor logits_slice; // batched plain-step logits column for this lane
+        const Tensor* logits = nullptr;
+    };
+    mutable std::vector<LaneState> lanes_; // mutable: const entry points select the serving lane
+    mutable LaneState* cur_ = nullptr;
+    std::uint32_t binding_lane_ = 0;
+    [[nodiscard]] LaneState& lane_state(SequenceHandle sequence) const;
+    void reset_lane(LaneState& state) noexcept;
+    void release_lane(LaneState& state) noexcept;
+    std::uint64_t epoch_       = 0;
+    std::uint64_t transaction_ = 0;
+    std::uint64_t pending_     = 0; // the open pending batch's transaction, or 0
+    std::vector<std::uint32_t> pending_lanes_; // lane index per pending row, in row order
+    bool binding_              = false;
     std::vector<float> host_logits_;
-    std::vector<float> host_logits_multi_; // [vocab, T] scratch for verification rounds
     // NB-025: device-side verify argmax outputs (ids + finite flags per column).
     DeviceBuffer verify_ids_;
     DeviceBuffer verify_finite_;

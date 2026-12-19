@@ -60,7 +60,10 @@ void options_refusals() {
     const auto names = [](const std::string& message, const char* flag) { return message.find(flag) != std::string::npos; };
     EngineOptions lanes = valid();
     lanes.max_concurrency = 2;
-    check(names(refusal([&] { (void)plan_nanbeige_options(lanes); }), "--max-concurrency 1"), "two lanes are refused with the flag");
+    check(refusal([&] { (void)plan_nanbeige_options(lanes); }).empty(), "two lanes are accepted (NB-026)");
+    EngineOptions too_many = valid();
+    too_many.max_concurrency = 99;
+    check(names(refusal([&] { (void)plan_nanbeige_options(too_many); }), "--max-concurrency"), "lanes above the cap are refused");
     EngineOptions spec = valid();
     spec.speculative.backend = SpeculativeBackend::Mtp;
     check(names(refusal([&] { (void)plan_nanbeige_options(spec); }), "--spec"), "speculation is refused");

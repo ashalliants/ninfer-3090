@@ -64,14 +64,15 @@ std::size_t DFlash2Drafter::device_bytes(const dflash2::Config& release,
 
 DFlash2Drafter::DFlash2Drafter(const dflash2::Release& release, const TextConfig& config,
                                std::int32_t token_domain, Forward& forward, const Model& model,
-                               cudaStream_t stream, bool use_cuda_graph)
+                               cudaStream_t stream, bool use_cuda_graph, std::uint32_t slot)
     : forward_(forward),
+      slot_(slot),
       model_(model),
       hidden_(i32(config.hidden_size)),
       window_(i32(release.config().sliding_window)) {
     const dflash2::Config& c = release.config();
     check(c, config);
-    if (forward_.drafter_taps().size() != c.target_visits.size()) {
+    if (forward_.drafter_taps_slot(slot_).size() != c.target_visits.size()) {
         throw std::invalid_argument(
             "--draft-model: the forward's taps do not match the release's target_layer_ids");
     }
@@ -123,7 +124,7 @@ void DFlash2Drafter::commit(std::span<const std::int32_t> history, std::int64_t 
         program_->restart(begin);
     }
     tokens_.resize(static_cast<std::size_t>(begin));
-    std::vector<Tensor> taps(forward_.drafter_taps().begin(), forward_.drafter_taps().end());
+    std::vector<Tensor> taps(forward_.drafter_taps_slot(slot_).begin(), forward_.drafter_taps_slot(slot_).end());
     const std::int64_t from    = std::max(begin, first_tapped);
     const auto offset          = static_cast<std::int32_t>(from - first_tapped);
     const auto n               = static_cast<std::int32_t>(begin + count - from);

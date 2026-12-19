@@ -46,7 +46,9 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
         throw std::invalid_argument("Nanbeige: " + why);
     };
     if (options.purpose != EnginePurpose::Generation) { refuse("serves generation only (perplexity scoring is not available for this model yet)"); }
-    if (options.max_concurrency != 1) { refuse("serves one request at a time: use --max-concurrency 1"); }
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
+        refuse("--max-concurrency outside the supported lane range (1..8)");
+    }
     if (options.speculative.backend == SpeculativeBackend::DFlash2 && !options.speculative.draft_model.empty()) {
         // NB-017: DFlash2 with a release directory is served (greedy rounds in the Program).
     } else if (options.speculative.backend != SpeculativeBackend::None) {

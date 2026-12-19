@@ -33,8 +33,9 @@ namespace ninfer::models::nanbeige {
 
 // The sequence limits that size the per-visit KV caches and the workspace.
 struct ForwardLimits {
-    std::uint32_t max_context = 0; // positions per sequence (sizes the per-visit KV caches)
-    std::uint32_t max_chunk = 0;   // the most tokens of one call
+    std::uint32_t max_context = 0;    // positions per sequence (sizes the per-visit KV caches)
+    std::uint32_t max_chunk = 0;      // the most tokens of one call
+    std::uint32_t max_sequences = 1;  // KV slots for batched runs (NB-026); 1 = classic path
 };
 
 struct ForwardOptions {
@@ -88,6 +89,26 @@ public:
     // The widest all-positions run: the multi-logits buffer holds this many columns.
     static constexpr std::int32_t kMaxMultiLogitsColumns = 64;
 
+    // One sequence of a batched run (NB-026): tokens at absolute positions start.., in KV slot.
+    struct BatchedRun {
+        std::span<const std::int32_t> tokens;
+        std::int32_t start = 0;
+        std::uint32_t slot = 0;
+    };
+
+    // Batched run (NB-026): every sequence's tokens (uniform width W = tokens.size() of each, all
+    // equal) through one shared-projection pass; KV appends/attention/taps stay per sequence in
+    // their slots. all_logits: returns FP32 [vocab, nseq * W] (sequence s at columns [s*W,(s+1)*W));
+    // otherwise FP32 [vocab, nseq] with each sequence's last-position logits. Eager (no graphs).
+    const Tensor& run_batched(std::span<const BatchedRun> runs, bool all_logits);
+
+    // Single-sequence run in a KV slot other than 0 (prefill of batched lanes). Slot 0 is run().
+    const Tensor& run_in_slot(std::uint32_t slot, std::span<const std::int32_t> tokens, std::int32_t start);
+
+    // Slot position/rewind (slot 0 mirrors position()/rewind_to()).
+    [[nodiscard]] std::int32_t position_slot(std::uint32_t slot) const;
+    void rewind_slot(std::uint32_t slot, std::int32_t position);
+
     // Like run(), but returns FP32 logits [vocab, T] for EVERY position (column t is the
     // distribution after the token at start + t). For speculative verification. Never graphed.
     // Throws when T exceeds kMaxMultiLogitsColumns.
@@ -105,6 +126,8 @@ public:
     // ForwardOptions.drafter_tap_visits entry, in order. Empty when taps are disabled.
     [[nodiscard]] KvCacheStorage kv_storage() const noexcept;
     [[nodiscard]] const std::vector<Tensor>& drafter_taps() const noexcept;
+    [[nodiscard]] const std::vector<Tensor>& drafter_taps_slot(std::uint32_t slot) const noexcept;
+    [[nodiscard]] std::int32_t drafter_tap_width_slot(std::uint32_t slot) const noexcept;
     [[nodiscard]] std::int32_t drafter_tap_width() const noexcept;
     [[nodiscard]] std::int32_t position() const noexcept;
 
@@ -124,7 +147,8 @@ public:
     [[nodiscard]] std::size_t device_bytes() const noexcept;
 
 private:
-    [[nodiscard]] const Tensor& run_impl(std::span<const std::int32_t> tokens, std::int32_t start, bool all_logits);
+    [[nodiscard]] const Tensor& run_impl(std::span<const std::int32_t> tokens, std::int32_t start, bool all_logits,
+                                         std::uint32_t slot = 0);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

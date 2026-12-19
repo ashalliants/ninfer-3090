@@ -88,7 +88,9 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
         models::nanbeige::DFlash2Drafter::check(draft_release->config(), mc);
     }
     models::nanbeige::ForwardOptions forward_options;
-    forward_options.limits = {.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk};
+    forward_options.limits = {.max_context = wanted.max_context,
+                              .max_chunk = wanted.prefill_chunk,
+                              .max_sequences = std::max<std::uint32_t>(options.max_concurrency, 1)};
     forward_options.kv_storage = wanted.kv_storage;
     if (draft_release != nullptr) {
         forward_options.drafter_tap_visits = draft_release->config().target_visits;
@@ -109,13 +111,18 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     program_options.token_domain  = instance->model->config().vocab_size;
     program_options.ngram_draft_tokens = wanted.ngram_draft_tokens;
     program_options.ngram_min_match    = wanted.ngram_min_match;
+    program_options.max_concurrency    = std::max<std::uint32_t>(options.max_concurrency, 1);
     instance->program             = std::make_unique<models::nanbeige::Program>(*instance->forward, device, program_options);
     if (draft_release != nullptr) {
         const auto& mc = instance->model->config();
-        instance->drafter = std::make_unique<models::nanbeige::DFlash2Drafter>(
-            *draft_release, mc, static_cast<std::int32_t>(mc.vocab_size), *instance->forward,
-            *instance->model, device.stream, options.use_cuda_graph);
-        instance->program->set_drafter(instance->drafter.get());
+        const std::uint32_t n_lanes = std::max<std::uint32_t>(options.max_concurrency, 1);
+        instance->drafters.reserve(n_lanes);
+        for (std::uint32_t lane = 0; lane < n_lanes; ++lane) {
+            instance->drafters.push_back(std::make_unique<models::nanbeige::DFlash2Drafter>(
+                *draft_release, mc, static_cast<std::int32_t>(mc.vocab_size), *instance->forward,
+                *instance->model, device.stream, options.use_cuda_graph, lane));
+            instance->program->set_drafter(instance->drafters.back().get(), lane);
+        }
     }
     program.complete();
     device.synchronize();

@@ -37,7 +37,7 @@ struct NanbeigeInstance {
     const std::uint32_t capacity;
     std::unique_ptr<models::nanbeige::Forward> forward;
     // DFlash2 drafter (NB-017), borrowed by the Program: declared before it so it dies after it.
-    std::unique_ptr<models::nanbeige::DFlash2Drafter> drafter;
+    std::vector<std::unique_ptr<models::nanbeige::DFlash2Drafter>> drafters; // one per lane (NB-026)
     std::unique_ptr<models::nanbeige::Program> program;
     // No prompt grafts: the Engine installs none for this model.
     std::vector<models::nanbeige::CheckpointHandle> external_checkpoints;

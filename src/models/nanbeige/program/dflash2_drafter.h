@@ -32,7 +32,7 @@ public:
     // taps must already be configured (ForwardOptions.drafter_tap_visits = the release's).
     DFlash2Drafter(const dflash2::Release& release, const TextConfig& config,
                    std::int32_t token_domain, Forward& forward, const Model& model,
-                   cudaStream_t stream, bool use_cuda_graph);
+                   cudaStream_t stream, bool use_cuda_graph, std::uint32_t slot = 0);
     ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&)            = delete;
@@ -68,6 +68,7 @@ public:
 
 private:
     Forward& forward_;
+    std::uint32_t slot_ = 0; // KV slot whose taps this drafter commits (NB-026)
     const Model& model_;
     std::int32_t hidden_, window_;
     std::unique_ptr<dflash2::Program> program_;
