@@ -17,14 +17,18 @@ class GrammarSession;
 namespace ninfer::models::qwen3_5 {
 namespace frontend {
 class Tokenizer;
+class GlimmerOutputDecoder;
 struct ToolCallOutputContract;
 } // namespace frontend
 class Frontend;
 
+// One round's published text, in order: a delta per channel transition. Qwen's `</think>` makes at most
+// one transition a round; Muse Glimmer's messages can make several (a reasoning message, an update, more
+// reasoning) when a round accepts many tokens.
 class PublishedOutput {
 public:
-    using iterator       = std::array<OutputDelta, 2>::iterator;
-    using const_iterator = std::array<OutputDelta, 2>::const_iterator;
+    using iterator       = std::vector<OutputDelta>::iterator;
+    using const_iterator = std::vector<OutputDelta>::const_iterator;
 
     PublishedOutput()                                  = default;
     PublishedOutput(const PublishedOutput&)            = default;
@@ -32,28 +36,27 @@ public:
     PublishedOutput(PublishedOutput&& other) noexcept;
     PublishedOutput& operator=(PublishedOutput&& other) noexcept;
 
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] bool empty() const noexcept { return values_.empty(); }
 
-    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] std::size_t size() const noexcept { return values_.size(); }
 
     [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
 
     [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
 
-    [[nodiscard]] iterator end() noexcept { return values_.begin() + size_; }
+    [[nodiscard]] iterator end() noexcept { return values_.end(); }
 
-    [[nodiscard]] const_iterator end() const noexcept { return values_.begin() + size_; }
+    [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
 
-    [[nodiscard]] OutputDelta& back() noexcept { return values_[size_ - 1]; }
+    [[nodiscard]] OutputDelta& back() noexcept { return values_.back(); }
 
-    [[nodiscard]] const OutputDelta& back() const noexcept { return values_[size_ - 1]; }
+    [[nodiscard]] const OutputDelta& back() const noexcept { return values_.back(); }
 
     void clear() noexcept;
     void push_back(OutputDelta value);
 
 private:
-    std::array<OutputDelta, 2> values_{};
-    std::size_t size_ = 0;
+    std::vector<OutputDelta> values_;
 };
 
 class OutputSession {
@@ -96,10 +99,23 @@ private:
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
                   std::unique_ptr<text::GrammarSession> grammar = {},
-                  std::string_view continuation = {}, bool combined = false);
+                  std::string_view continuation = {}, bool combined = false,
+                  std::unique_ptr<frontend::GlimmerOutputDecoder> glimmer = {});
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;
+    friend class OutputSessionTestAccess;
+};
+
+// Tests only: an output session over a tokenizer without a Frontend. `glimmer` selects Muse Glimmer's
+// message decoder (glimmer_output.h), built over `prompt`, `tools` and `output`; otherwise the session is
+// Qwen's, with `tools` its tool-call contract.
+class OutputSessionTestAccess {
+public:
+    [[nodiscard]] static OutputSession
+    make(std::shared_ptr<const frontend::Tokenizer> tokenizer, StopPolicy policy, OutputOptions output,
+         std::span<const TokenId> prompt, std::shared_ptr<const frontend::ToolCallOutputContract> tools,
+         bool glimmer, ThinkingControlOptions thinking = {});
 };
 
 } // namespace ninfer::models::qwen3_5

@@ -108,6 +108,12 @@ public:
 private:
     class Impl;
     explicit Frontend(std::shared_ptr<const Impl> impl) noexcept;
+    // make_output_session for Muse Glimmer (Architecture::Glimmer): its message decoder, no constraints.
+    [[nodiscard]] OutputSession
+    make_glimmer_output_session(const PreparedPrompt& prompt, StopPolicy policy, const OutputOptions& output,
+                                const ThinkingControlOptions& thinking,
+                                const std::optional<OutputConstraint>& constraint,
+                                const ToolChoice& tool_choice) const;
     std::shared_ptr<const Impl> impl_;
 
     friend class FrontendTestAccess;
