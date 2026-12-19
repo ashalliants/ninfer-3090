@@ -378,6 +378,7 @@ public:
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     void fail_all_cleanup() noexcept;
+    [[nodiscard]] SpeculativeStats speculative_snapshot() const noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept {}
@@ -434,11 +435,17 @@ private:
     std::uint64_t transaction_ = 0;
     std::uint64_t pending_     = 0; // the open pending batch's transaction, or 0
     std::vector<TokenId> pending_tokens_;
-    // Speculative (n-gram) round counters for the open pending batch; copied into the commit
-    // result and reset when a batch is created.
+    // Cumulative speculative counters for the current sequence (NB-024): the engine treats
+    // commit counters as cumulative (observed = counters), so these accumulate across rounds
+    // and reset when the lane is released. N-gram rounds are a subset, mirrored in ngram_*.
     std::uint64_t spec_rounds_   = 0;
     std::uint64_t spec_drafted_  = 0;
     std::uint64_t spec_accepted_ = 0;
+    std::uint64_t spec_fallback_ = 0;
+    std::uint64_t ngram_rounds_          = 0;
+    std::uint64_t ngram_drafted_         = 0;
+    std::uint64_t ngram_accepted_        = 0;
+    std::vector<std::uint64_t> spec_accepted_per_position_; // draft-model rounds only
     std::optional<qwen3_5::detail::NgramRequestIndex> ngram_index_;
     // DFlash2 drafter (NB-017), borrowed: set by the instance after construction, outlives the
     // Program. Null disables neural drafting rounds.

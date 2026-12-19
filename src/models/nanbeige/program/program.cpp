@@ -253,6 +253,9 @@ void Program::require_sequence(SequenceHandle sequence) const {
 void Program::release_lane() noexcept {
     if (lane_.base && !lane_.base->reuse) { drop_held(); } // an opt-out request leaves nothing for a later one
     lane_ = Lane{};
+    spec_rounds_ = spec_drafted_ = spec_accepted_ = spec_fallback_ = 0;
+    ngram_rounds_ = ngram_drafted_ = ngram_accepted_ = 0;
+    spec_accepted_per_position_.clear();
     ++epoch_; // handles to the released request go stale
     binding_ = false;
 }
@@ -337,7 +340,6 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
         if (keep_last && lane_.state_tokens == last) { capture_checkpoint(last); }
         if (out.complete) {
             bool failed = false, numerical = false;
-            spec_rounds_ = spec_drafted_ = spec_accepted_ = 0;
             pending_tokens_.assign(1, sample_next(masks, failed, numerical));
             pending_          = ++transaction_;
             lane_.phase       = Phase::Pending;
@@ -376,7 +378,6 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
     }
     try {
         runtime::ExecutionTiming timing;
-        spec_rounds_ = spec_drafted_ = spec_accepted_ = 0;
         // N-gram speculative round (NB-014): greedy requests only (temperature 0, no penalties,
         // no grammar mask -- the conditions under which sample_host is a plain argmax, which is
         // what verification compares drafts against). The proposer copies from committed
@@ -467,9 +468,15 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                         pending_tokens_.assign(drafts.begin(),
                                                drafts.begin() + static_cast<std::ptrdiff_t>(accepted));
                         pending_tokens_.push_back(bonus);
-                        spec_rounds_   = 1;
-                        spec_drafted_  = drafts.size();
-                        spec_accepted_ = accepted;
+                        ++spec_rounds_;
+                        spec_drafted_  += drafts.size();
+                        spec_accepted_ += accepted;
+                        if (spec_accepted_per_position_.size() < drafts.size()) {
+                            spec_accepted_per_position_.resize(drafts.size(), 0);
+                        }
+                        for (std::uint32_t i = 0; i < accepted; ++i) {
+                            ++spec_accepted_per_position_[i];
+                        }
                         pending_       = ++transaction_;
                         lane_.phase    = Phase::Pending;
                         timing.submit_host_ns = elapsed_ns(start);
@@ -485,6 +492,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                         batch.timing_             = timing;
                         return batch;
                     }
+                    ++spec_fallback_;
                     forward_.rewind_to(static_cast<std::int32_t>(pos)); // fall through to plain/ngram
                 }
             }
@@ -547,9 +555,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                         pending_tokens_.assign(match.tokens.begin(),
                                                match.tokens.begin() + static_cast<std::ptrdiff_t>(accepted));
                         pending_tokens_.push_back(bonus);
-                        spec_rounds_   = 1;
-                        spec_drafted_  = match.tokens.size();
-                        spec_accepted_ = accepted;
+                        ++spec_rounds_;
+                        spec_drafted_  += match.tokens.size();
+                        spec_accepted_ += accepted;
+                        ++ngram_rounds_;
+                        ngram_drafted_  += match.tokens.size();
+                        ngram_accepted_ += accepted;
                         pending_       = ++transaction_;
                         lane_.phase    = Phase::Pending;
                         timing.submit_host_ns = elapsed_ns(start);
@@ -682,9 +693,10 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         counters.rounds                = spec_rounds_;
         counters.drafted_tokens        = spec_drafted_;
         counters.accepted_tokens       = spec_accepted_;
-        counters.ngram_rounds          = spec_rounds_;
-        counters.ngram_drafted_tokens  = spec_drafted_;
-        counters.ngram_accepted_tokens = spec_accepted_;
+        counters.fallback_steps        = spec_fallback_;
+        counters.ngram_rounds          = ngram_rounds_;
+        counters.ngram_drafted_tokens  = ngram_drafted_;
+        counters.ngram_accepted_tokens = ngram_accepted_;
         lane_.phase             = d.terminal ? Phase::Finishable : Phase::Decode;
         out.rows[0].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
         out.rows[0].timings     = timings();
@@ -704,10 +716,31 @@ DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
     return out;
 }
 
+SpeculativeStats Program::speculative_snapshot() const noexcept {
+    SpeculativeStats stats;
+    stats.enabled       = drafter_ != nullptr || options_.ngram_draft_tokens > 0;
+    stats.backend       = drafter_ != nullptr ? SpeculativeBackend::DFlash2
+                                              : SpeculativeBackend::None;
+    stats.draft_window  = drafter_ != nullptr
+                              ? static_cast<std::uint32_t>(drafter_->max_drafts())
+                              : options_.ngram_draft_tokens;
+    stats.rounds        = spec_rounds_;
+    stats.drafted_tokens  = spec_drafted_;
+    stats.accepted_tokens = spec_accepted_;
+    stats.fallback_steps  = spec_fallback_;
+    stats.accepted_per_position = spec_accepted_per_position_;
+    stats.ngram_draft_tokens    = options_.ngram_draft_tokens;
+    stats.ngram_rounds          = ngram_rounds_;
+    stats.ngram_drafted_tokens  = ngram_drafted_;
+    stats.ngram_accepted_tokens = ngram_accepted_;
+    return stats;
+}
+
 FinishResult Program::finish(SequenceHandle sequence) noexcept {
     FinishResult out;
     if (!valid(sequence) || lane_.phase != Phase::Finishable || pending_ != 0) { return out; }
     out.timings = timings();
+    out.speculative = speculative_snapshot();
     release_lane();
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
@@ -717,6 +750,7 @@ AbortResult Program::abort(SequenceHandle sequence) noexcept {
     AbortResult out;
     if (!valid(sequence) || pending_ != 0) { return out; }
     out.timings = timings();
+    out.speculative = speculative_snapshot();
     (void)cudaStreamSynchronize(device_.stream);
     release_lane();
     out.status = runtime::ConsumeStatus::Consumed;

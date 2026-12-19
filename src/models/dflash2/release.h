@@ -42,7 +42,9 @@ struct Config {
 
 class Release {
 public:
-    // Reads `directory`'s config.json and model.safetensors (every tensor BF16, each the shape the config gives).
+    // Reads a DFlash2 release: `directory`'s config.json + model.safetensors (every tensor BF16), or a
+    // GGUF draft file (`directory` is the .gguf file itself, or a directory holding exactly one .gguf),
+    // dequantized host-side to BF16 (NB-024: the official Q4_K_M draft).
     [[nodiscard]] static std::unique_ptr<Release> load(const std::filesystem::path& directory, const Target& target);
 
     [[nodiscard]] const Config& config() const noexcept { return config_; }
@@ -53,9 +55,11 @@ public:
     [[nodiscard]] const std::string& source() const noexcept { return source_; }
 
 private:
+    [[nodiscard]] static std::unique_ptr<Release> load_gguf_release(const std::filesystem::path& path, const Target& target);
     struct Entry {
         std::vector<std::uint64_t> shape;
-        std::size_t offset = 0, count = 0;
+        std::size_t offset = 0, count = 0; // safetensors path: byte offset into file_
+        std::vector<std::uint16_t> owned;  // GGUF path: dequantized BF16 words (NB-024)
     };
     Config config_;
     std::vector<std::uint8_t> file_;

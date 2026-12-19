@@ -99,7 +99,10 @@ inline void validate_nanbeige_options(const EngineOptions& options) {
     note(options.progress_anchor_tokens != 0, "--progress-anchor-tokens");
     note(options.relaxed_drafting.has_value(), "--relaxed-drafting");
     note(options.numeric_tripwire.enabled, "--numeric-tripwire");
-    note(options.context_cache.host_capacity_bytes.has_value(), "--host-context-mib");
+    // NB-024: an explicit zero is "no host cache", which this model (no context cache at all)
+    // satisfies trivially; the CLI sets it for every one-request invocation.
+    note(options.context_cache.host_capacity_bytes.has_value() && *options.context_cache.host_capacity_bytes != 0,
+         "--host-context-mib");
     note(options.context_cache.auto_host_cache, "--auto-host-cache");
     note(options.mlp_a8_decode || !options.prefill_a8 || options.prefill_cublas != EngineOptions{}.prefill_cublas ||
              !options.prefill_cublas_projections,

@@ -81,6 +81,10 @@ void options_refusals() {
     EngineOptions host = valid();
     host.context_cache.host_capacity_bytes = 1ULL << 30;
     check(names(refusal([&] { (void)plan_nanbeige_options(host); }), "--host-context-mib"), "a host context cache is refused");
+    EngineOptions host_zero = valid();
+    host_zero.context_cache.host_capacity_bytes = 0;
+    check(refusal([&] { (void)plan_nanbeige_options(host_zero); }).empty(),
+          "an explicit zero host capacity (the CLI's one-request shape, NB-024) is accepted");
     EngineOptions slices = valid();
     slices.prefill_schedule.layer_slices = 4;
     check(names(refusal([&] { (void)plan_nanbeige_options(slices); }), "--prefill-layer-slices"), "layer slices are refused");
