@@ -336,6 +336,12 @@ ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"
   LIBRARIES ninfer_ops)
 
+# attn_input_proj's and linear_swiglu's GGML block parents (Muse Glimmer 1.5's Q4_K), against the parent
+# GGML Linear they are defined by, at decode, verify and prefill widths; and their closed admission.
+ninfer_add_op_test(ninfer_ggml_fused_parents_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_fused_parents.cpp"
+  LIBRARIES ninfer_ops)
+
 # The lossy scout's int4 routes of the split attention and GDN input projections (ScoutA4Int), bit
 # for bit against AllowA8Int (Q5 parts) and q4_a4_linear (Q4 parts).
 ninfer_add_op_test(ninfer_scout_a4_input_proj_test

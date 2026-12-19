@@ -72,6 +72,11 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
  *   BF16.
  * - FP8_E4M3FN_ROW_BF16 RowScale `[14336,5120]`, with the same logical row and tensor shapes as
  *   BF16.
+ * - A GGML block parent of `detail::kGgmlAttentionInputShapes` (ggml_q4_k `[8704,6656]`, row
+ *   counts `[4096,256,4096,256]`, Muse Glimmer 1.5). The exception to "no packed parent output":
+ *   it runs as one Linear of the whole parent (Q8_1 activations, so the policy must admit A8) into
+ *   a caller-workspace plane, then one strided copy per destination; the workspace is required and
+ *   attn_input_proj_workspace_capacity_bytes() reports the plane plus the Linear's scratch.
  *
  * `T` is the positive token extent of the Op contract. All three policies permit the BF16
  * and Q8_G32_FP16 A16 implementations. NVFP4 uses A16 under A16Only/AllowA8; AllowA4 permits the

@@ -43,8 +43,10 @@ void ggml_mmvq_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat
                           ggml_mmvq_try_k<F, 4096>(w, x, out, n, k, t, residual, stream) ||
                           ggml_mmvq_try_k<F, 5120>(w, x, out, n, k, t, residual, stream) ||
                           ggml_mmvq_try_k<F, 6144>(w, x, out, n, k, t, residual, stream) ||
+                          ggml_mmvq_try_k<F, 6656>(w, x, out, n, k, t, residual, stream) ||
                           ggml_mmvq_try_k<F, 8192>(w, x, out, n, k, t, residual, stream) ||
-                          ggml_mmvq_try_k<F, 14336>(w, x, out, n, k, t, residual, stream);
+                          ggml_mmvq_try_k<F, 14336>(w, x, out, n, k, t, residual, stream) ||
+                          ggml_mmvq_try_k<F, 19968>(w, x, out, n, k, t, residual, stream);
     if (!launched) { throw std::invalid_argument("ggml mmvq: K has no compiled instance"); }
 }
 
@@ -87,8 +89,10 @@ template <QType F>
 void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
                      __nv_bfloat16* out, std::int32_t n, std::int32_t k, std::int32_t t,
                      bool residual, cudaStream_t stream) {
-    if (n % ggml::kMmqRows != 0 || k % ggml::kMmqK != 0) {
-        throw std::invalid_argument("ggml mmq: N and K must be multiples of 128");
+    // N in whole 16-row units (the epilogue stores eight rows at a time; a last partial 128-row tile
+    // computes and drops the rows past N), K in whole 128-value tiles.
+    if (n % 16 != 0 || k % ggml::kMmqK != 0) {
+        throw std::invalid_argument("ggml mmq: N must be a multiple of 16 and K of 128");
     }
     if (residual) {
         ggml::launch_mmq_instance<F, true>(w, xq, xd, out, n, k, t, stream);
