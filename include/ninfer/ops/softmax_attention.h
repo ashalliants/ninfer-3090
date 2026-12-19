@@ -21,6 +21,16 @@ struct CausalAttentionExecutionEnvelope {
     std::uint32_t max_visible_keys = 0;
 };
 
+/**
+ * Optional sliding window of a causal attention layer. keys == 0 is global causal attention.
+ * Otherwise a query at absolute position p attends keys [max(0, p - keys + 1), p]: itself and
+ * the keys - 1 positions before it. Registered only for the [128,32,2] profile (see
+ * causal_softmax_attention); every entry without this parameter is global.
+ */
+struct CausalAttentionWindow {
+    std::uint32_t keys = 0;
+};
+
 struct ContextAttentionExecutionEnvelope {
     std::uint32_t min_context = 0;
     std::uint32_t max_context = 0;
@@ -154,9 +164,13 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * Append K/V for B independent rows and compute causal grouped-query attention.
  *
  * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with
- * scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
+ * scale=1/sqrt(256) and a BF16, INT8-G64, row-scaled FP8-E4M3FN, NVFP4-G16, or K8V4 cache; and
+ * [128,32,2] (group 16, Muse Glimmer 1.5) with any finite positive caller-supplied scale, an
+ * optional sliding window (CausalAttentionWindow) and the BF16 cache only. Every other
+ * geometry/storage pairing, a window on a D256 profile, and a D256 scale other than 1/sqrt(256)
+ * throw. q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
  * [D,Hkv,W,B], positions are contiguous device I32 [W,B], kv_table_rows is contiguous device I32
- * [B], and the cache is BF16, INT8-G64, row-scaled FP8-E4M3FN, NVFP4-G16, or K8V4. valid_columns is
+ * [B], and the cache planes are [D,64,Hkv,Npages] in the storage's codes. valid_columns is
  * either contiguous device I32 [B] or an empty Tensor meaning every row has W live columns. This
  * dense/masked topology is chosen by the caller and never inferred by copying device metadata to
  * the host. B=1 accepts every positive W in the current prompt/decode domain; B=2..8 accepts
@@ -165,10 +179,13 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * Let Vb be W for dense input or valid_columns[b] otherwise. For live column j<Vb with absolute
  * position p=positions[j,b], query head h attends cache rows [0,p] through table row
  * kv_table_rows[b]. The current k/v row is appended before it is observed, so the formula is the
- * shared oracle above over J=[0,p]. Each masked row has a live prefix [0,Vb); its live positions
- * are sequential and address populated histories. A nonempty row repeats its last live position
- * through the inert tail; an empty row uses zero positions. Other tail values are safe dummies.
- * Tail columns do not mutate cache and produce exact BF16 zero.
+ * shared oracle above over J=[0,p], or J=[max(0,p-window+1),p] under a sliding window. A windowed
+ * call reads no cache row outside the union of its live queries' windows (whole key tiles before
+ * a window are skipped, not masked), so block-table entries are needed only for pages that
+ * intersect [max(0,p-window+1),p] for some live p. Each masked row has a live prefix [0,Vb); its
+ * live positions are sequential and address populated histories. A nonempty row repeats its last
+ * live position through the inert tail; an empty row uses zero positions. Other tail values are
+ * safe dummies. Tail columns do not mutate cache and produce exact BF16 zero.
  *
  * Attention consumes the paged cache directly. Caller-owned transient storage is bounded by the
  * capacity query below; implementations that need no partial state return zero capacity.
@@ -194,16 +211,37 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               Tensor& out, DeviceExecutionView execution);
 
 /**
+ * The same Op with an explicit sliding window (window.keys == 0 is the form above). The envelope
+ * keeps its meaning, the largest live p+1; the window only narrows the key set, and the launch
+ * and workspace planning derive the windowed key range from it, so the capacity query must be
+ * given the same window.
+ */
+void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Tensor& positions, const Tensor& valid_columns,
+                              const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                              float scale, CausalAttentionWindow window,
+                              PagedKVBatchLayerView cache,
+                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                              Tensor& out, DeviceExecutionView execution);
+
+/**
  * Read-only single-sequence causal attention over an already populated cache.
  *
- * q/out are contiguous BF16 [256,24|16,T], positions is contiguous sequential device I32 [T],
- * and cache geometry, visible rows, scale, numerical oracle, envelope, alias, and workspace rules
+ * q/out are contiguous BF16 [D,Hq,T] of a registered profile, positions is contiguous sequential
+ * device I32 [T], and cache geometry, visible rows (including the sliding window of the second
+ * form), scale, numerical oracle, envelope, alias, and workspace rules
  * are the same as causal_softmax_attention. The Op accepts no new K/V and leaves every cache byte
  * unchanged; out is completely overwritten.
  */
 void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
                                      AttentionHeadGeometry geometry, float scale,
                                      const PagedKVLayerView& cache,
+                                     CausalAttentionExecutionEnvelope envelope,
+                                     WorkspaceArena& workspace, Tensor& out,
+                                     DeviceExecutionView execution);
+void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
+                                     AttentionHeadGeometry geometry, float scale,
+                                     CausalAttentionWindow window, const PagedKVLayerView& cache,
                                      CausalAttentionExecutionEnvelope envelope,
                                      WorkspaceArena& workspace, Tensor& out,
                                      DeviceExecutionView execution);
@@ -216,6 +254,11 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
  */
 [[nodiscard]] std::size_t causal_softmax_attention_workspace_capacity_bytes(
     AttentionHeadGeometry geometry, KvCacheStorage cache_storage,
+    CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t min_tokens,
+    std::int32_t max_tokens, DeviceExecutionView execution);
+/** The capacity of windowed calls; a sliding window bounds it by the window, not the context. */
+[[nodiscard]] std::size_t causal_softmax_attention_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, KvCacheStorage cache_storage, CausalAttentionWindow window,
     CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t min_tokens,
     std::int32_t max_tokens, DeviceExecutionView execution);
 
@@ -245,6 +288,11 @@ inline constexpr std::uint32_t kCausalAttentionNonMonotoneShapeKeys = 8198;
 
 [[nodiscard]] CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
     AttentionHeadGeometry geometry, KvCacheStorage cache_storage,
+    CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t tokens,
+    DeviceExecutionView execution);
+/** The shape of a windowed call. A window does not change the BF16 kernel sequence or its count. */
+[[nodiscard]] CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
+    AttentionHeadGeometry geometry, KvCacheStorage cache_storage, CausalAttentionWindow window,
     CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t tokens,
     DeviceExecutionView execution);
 

@@ -37,7 +37,8 @@ int bf16_kv_dynamic_shared() {
     return Bytes;
 }
 
-template <class G, class S, bool MultiBatch, bool Masked, bool Writable, class Input>
+template <class G, class S, bool MultiBatch, bool Masked, bool Windowed, bool Writable,
+          class Input>
 void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                                 Input input, Bf16KvPartition partition, CausalPartialView partials,
                                 cudaStream_t stream) {
@@ -45,8 +46,11 @@ void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheVie
     validate_bf16_kv_operands<G>(p, cache);
     if ((S::kFixedWidth && p.width != S::kFixedWidth) || partition.capacity < 1 ||
         partition.capacity > 256 || partition.normal_target < 1 || partition.long_target < 1 ||
-        partition.key_rows != S::kKeyRows ||
-        partition.live(p.visible_capacity).splits > partition.capacity || !partials.acc ||
+        partition.key_rows != S::kKeyRows || partition.sliding_window < 0 ||
+        Windowed != (partition.sliding_window > 0) ||
+        partition.live(partition.max_range(p.visible_capacity, p.width)).splits >
+            partition.capacity ||
+        !partials.acc ||
         !partials.maximum || !partials.sum || MultiBatch != (p.batch > 1) ||
         Masked != (cache.valid_columns != nullptr))
         throw std::invalid_argument("BF16 grouped attention: invalid partition or metadata");
@@ -54,7 +58,8 @@ void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheVie
         if (!input.k || !input.v) throw std::invalid_argument("BF16 grouped append requires K/V");
     }
     {
-        constexpr auto kernel = bf16_kv_grouped_mma_kernel<G, S, MultiBatch, Masked, Input>;
+        constexpr auto kernel =
+            bf16_kv_grouped_mma_kernel<G, S, MultiBatch, Masked, Input, Windowed>;
         constexpr int bytes   = sizeof(Bf16KvGroupedStorage<G, S>);
         int dynamic           = 0;
         if constexpr (bytes > 48 * 1024) dynamic = bf16_kv_dynamic_shared<bytes, kernel>();
@@ -80,19 +85,22 @@ void launch_bf16_kv_merge(const CausalAttentionOperands& p, Bf16KvCacheView<Writ
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Geometry, class Schedule>
+template <class Geometry, class Schedule, bool Windowed>
 void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView cache,
-                              cudaStream_t stream) {
+                              int sliding_window, cudaStream_t stream) {
     validate_bf16_kv_operands<Geometry>(p, cache);
     if (p.batch != 1)
         throw std::invalid_argument("BF16 tiled attention requires a complete single-row query");
+    if (sliding_window < 0 || Windowed != (sliding_window > 0))
+        throw std::invalid_argument("BF16 tiled attention: window does not match its instance");
     const auto launch = [&]<class Metadata>(Metadata metadata) {
-        constexpr auto kernel = bf16_kv_tiled_mma_kernel<Geometry, Schedule, Metadata>;
+        constexpr auto kernel = bf16_kv_tiled_mma_kernel<Geometry, Schedule, Metadata, Windowed>;
         const int bytes =
             bf16_kv_dynamic_shared<bf16_kv_tiled_shared_bytes<Geometry, Schedule>, kernel>();
         const dim3 grid(div_up(p.width, Schedule::kQueryRows), Geometry::QHeads);
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(p.q, cache.keys, cache.values, metadata,
-                                                            p.positions, p.scale, p.out, p.width);
+                                                            p.positions, p.scale, p.out, p.width,
+                                                            sliding_window);
         CUDA_CHECK(cudaGetLastError());
     };
     if (!cache.table_rows) {
