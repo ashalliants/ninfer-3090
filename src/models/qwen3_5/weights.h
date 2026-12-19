@@ -78,7 +78,11 @@ struct MoeWeights {
 };
 
 struct BlockWeights {
+    // post_attention_norm is the norm before the FFN (Qwen's name; Glimmer's pre_feedforward_layernorm).
+    // Glimmer's sandwich norms also normalize the attention output and the FFN output before each joins the
+    // residual; the two are unset (invalid) for Qwen3.5.
     WeightId input_norm, post_attention_norm;
+    WeightId attention_output_norm, ffn_output_norm;
     std::variant<AttentionWeights, GdnWeights> mixer;
     std::variant<DenseWeights, MoeWeights> ffn;
 };

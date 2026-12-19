@@ -16,9 +16,7 @@ struct Directory;
 
 namespace ninfer::models::qwen3_5 {
 
-// SlidingAttention: a Glimmer layer's windowed softmax attention (GlimmerConfig::sliding_window), in the
-// place a Qwen3.5 model has a GDN (LinearAttention) layer.
-enum class MixerKind { FullAttention, LinearAttention, SlidingAttention };
+enum class MixerKind { FullAttention, LinearAttention };
 enum class DraftAttentionKind { FullAttention, SlidingAttention };
 
 struct AttentionConfig {
@@ -72,10 +70,13 @@ struct MoeConfig {
     std::uint32_t shared_expert_intermediate_size = 0;
 };
 
-// Muse Glimmer 1.5's own constants (docs/maintainer/glimmer-model.md). Its full-attention layers carry no
-// position encoding; its sliding layers rotate the whole head (rotate-half, rope_theta). Every norm is
-// centred, x * (1 + w), except the final one (x * w) and the weightless embedding and query/key norms.
+// Muse Glimmer 1.5's own constants (docs/maintainer/glimmer-model.md). Every Glimmer layer is a softmax
+// attention layer (MixerKind::FullAttention, with its own paged KV); `sliding[layer]` marks the ones that see
+// only the last sliding_window positions and rotate the whole head (rotate-half, rope_theta). The others
+// carry no position encoding. Every norm is centred, x * (1 + w), except the final one (x * w) and the
+// weightless embedding and query/key norms.
 struct GlimmerConfig {
+    std::vector<bool> sliding;
     std::uint32_t sliding_window  = 0;
     float rope_theta              = 0;
     float post_norm_eps           = 0; // the attention-output and FFN-output norms; the others rms_norm_eps
@@ -96,7 +97,6 @@ struct TextConfig {
     std::vector<std::uint32_t> compact_layer_indices;
     std::uint32_t full_attention_layers   = 0;
     std::uint32_t linear_attention_layers = 0;
-    std::uint32_t sliding_attention_layers = 0;
     std::optional<AttentionConfig> attention;
     std::optional<RopeConfig> rope_parameters;
     std::optional<GdnConfig> gdn;

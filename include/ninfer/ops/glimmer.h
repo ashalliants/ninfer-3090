@@ -1,0 +1,44 @@
+#pragma once
+
+// Muse Glimmer 1.5's elementwise and row ops (docs/maintainer/glimmer-model.md): the weightless RMS
+// normalization of its embedding and query/key heads, the sandwich post-norms that join the residual,
+// and the final logit softcap.
+
+#include "core/tensor.h"
+
+#include <cuda_runtime.h> // cudaStream_t
+
+namespace ninfer::ops {
+
+/**
+ * Weightless RMS normalization over the fastest dimension D = ne[0], for each row r:
+ *
+ *   ideal[d,r] = x[d,r] / sqrt((1/D) * sum_d x[d,r]^2 + eps).
+ *
+ * x and out are same-shaped BF16 tensors with contiguous rows (a padded row stride is allowed for x and out
+ * alike: rows are ne[0] values apart by stride nb[1]); out may be x itself (in place) but must not partially
+ * overlap it. D is at most 16384 and eps positive and finite. The sum of squares accumulates in FP32; the
+ * BF16 result is the round-to-nearest of the FP32 product. No workspace or state.
+ */
+void rms_normalize(const Tensor& x, float eps, Tensor& out, cudaStream_t stream);
+
+/**
+ * The sandwich post-norm joining the residual stream, for each row r of D = ne[0] values:
+ *
+ *   n[d,r]     = BF16(y[d,r] / sqrt((1/D) * sum_d y[d,r]^2 + eps) * (1 + weight[d]))
+ *   x[d,r]     = BF16(x[d,r] + n[d,r]).
+ *
+ * The normed value is rounded to BF16 before the add, as transformers' centred RMSNorm returns BF16 and the
+ * residual add is a BF16 add. y and x are same-shaped contiguous BF16 [D, rows] tensors that do not overlap;
+ * weight is contiguous BF16 [D]. D is at most 16384. x is updated in place; y is unchanged.
+ */
+void rmsnorm_residual_add(const Tensor& y, const Tensor& weight, float eps, Tensor& x, cudaStream_t stream);
+
+/**
+ * In place, every element z of the logits: z = cap * tanh(z * multiplier / cap). logits is contiguous FP32
+ * or BF16 (any shape); multiplier and cap are positive and finite. tanh runs in FP32 (tanhf); a BF16 result
+ * is rounded to nearest. A row's order is unchanged (tanh is increasing), so its argmax is the same token.
+ */
+void logit_softcap(Tensor& logits, float multiplier, float cap, cudaStream_t stream);
+
+} // namespace ninfer::ops

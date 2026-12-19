@@ -122,21 +122,18 @@ TextConfig glimmer_text(const Json& value, bool mtp) {
     if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
         throw ArtifactError("layer_types must cover every text block");
     }
+    GlimmerConfig glimmer;
     for (const auto& layer : layers) {
-        if (layer == "full_attention") {
-            out.layer_types.push_back(MixerKind::FullAttention);
-            out.compact_layer_indices.push_back(out.full_attention_layers++);
-        } else if (layer == "sliding_attention") {
-            out.layer_types.push_back(MixerKind::SlidingAttention);
-            out.compact_layer_indices.push_back(out.sliding_attention_layers++);
-        } else {
+        if (layer != "full_attention" && layer != "sliding_attention") {
             throw ArtifactError("unknown Glimmer layer_type");
         }
+        out.layer_types.push_back(MixerKind::FullAttention);
+        out.compact_layer_indices.push_back(out.full_attention_layers++);
+        glimmer.sliding.push_back(layer == "sliding_attention");
     }
     out.attention = attention(value);
     if (out.attention->head_dim % 2) { throw ArtifactError("head dimension must be even"); }
     out.ffn = DenseConfig{dimension(value, "intermediate_size")};
-    GlimmerConfig glimmer;
     glimmer.sliding_window          = dimension(value, "sliding_window");
     glimmer.rope_theta              = positive_float(value, "rope_theta");
     glimmer.post_norm_eps           = positive_float(value, "post_norm_eps");
@@ -376,6 +373,21 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (out.text.architecture == Architecture::Glimmer) {
+            // What the Glimmer path implements (docs/maintainer/glimmer-model.md): text, optionally DFlash2,
+            // the artifact's own head and table, one device.
+            if (options.vision) { throw ArtifactError("Muse Glimmer's vision tower is not supported yet"); }
+            if (options.speculative != SpeculativeBackend::None &&
+                options.speculative != SpeculativeBackend::DFlash2) {
+                throw ArtifactError("Muse Glimmer speculates with DFlash2 only");
+            }
+            if (options.lm_head_q4 || options.lm_head_q6 || options.embedding_q4 || options.embedding_q6 ||
+                options.hot_embedding_rows != 0) {
+                throw ArtifactError("Muse Glimmer keeps its stored head and token table (no --lm-head-q*, "
+                                    "--embedding-q* or --hot-embedding-rows)");
+            }
+            if (options.ranks > 1) { throw ArtifactError("Muse Glimmer runs on one device"); }
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;

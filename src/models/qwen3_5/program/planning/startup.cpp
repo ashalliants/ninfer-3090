@@ -518,6 +518,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             }
             auto stage = layout.scope();
             (void)workspace::post_mixer_hidden(layout, config, last);
+            (void)workspace::glimmer_ffn_output(layout, config, last);
             scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
                                                            phase == TextPhase::Verify, prefill));
             if (lora != nullptr) {
