@@ -169,12 +169,20 @@ inline constexpr GgmlLinearShape kGgmlLinearShapes[] = {
     {QType::GGML_Q4_K, 2048, 512, true},
     {QType::GGML_Q8_0, 2048, 512, true},
     {QType::GGML_Q2_0, 2048, 512, true},
+    // Nanbeige dense projections (NB-015: load-time BF16->Q8_0 requantization): query (and the
+    // lm head's K), key/value, output projection, gate/up, and the down projection (K=10752).
+    {QType::GGML_Q8_0, 6144, 3072, false},
+    {QType::GGML_Q8_0, 1024, 3072, false},
+    {QType::GGML_Q8_0, 3072, 6144, false},
+    {QType::GGML_Q8_0, 10752, 3072, false},
+    {QType::GGML_Q8_0, 3072, 10752, false},
+    {QType::GGML_Q8_0, 166144, 3072, false},
 };
 
 // The K values the decode kernels (ggml_mmvq_launch, ggml_mma_decode_launch) compile instances for:
 // both chains list exactly these. A registered shape whose K is missing is a compile error here
 // rather than a runtime refusal.
-inline constexpr std::int32_t kGgmlCompiledKs[] = {512, 640, 1280, 2048, 2304, 2560, 4096, 5120, 6144, 8192, 14336};
+inline constexpr std::int32_t kGgmlCompiledKs[] = {512, 640, 1280, 2048, 2304, 2560, 3072, 4096, 5120, 6144, 8192, 10752, 14336};
 
 [[nodiscard]] constexpr bool ggml_every_registered_k_is_compiled() {
     for (const auto& shape : kGgmlLinearShapes) {

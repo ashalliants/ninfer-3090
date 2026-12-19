@@ -13,7 +13,7 @@ void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, 
     const auto invoke = [&]<bool MultiBatch, bool Masked>() {
         launch_bf16_kv_grouped_mma<G, S, MultiBatch, Masked>(p, cache, input, plan.partition,
                                                              partial, stream);
-        launch_bf16_kv_merge<G, Bf16KvMergeSchedule<256>, MultiBatch, Masked>(
+        launch_bf16_kv_merge<G, Bf16KvMergeSchedule<G::kHeadDim>, MultiBatch, Masked>(
             p, cache, plan.partition, partial, stream);
     };
     if (p.batch == 1) {
@@ -57,7 +57,9 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
                 G, typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled64>::Schedule>(p, cache,
                                                                                      stream);
     };
-    if (p.query_heads == 24)
+    if (p.query_heads == 48)
+        invoke.template operator()<CausalD128H48Kv8>();
+    else if (p.query_heads == 24)
         invoke.template operator()<CausalD256H24Kv4>();
     else
         invoke.template operator()<CausalD256H16Kv2>();
@@ -74,7 +76,9 @@ void execute_grouped(const Tensor& q, Input input, const Tensor& positions, floa
     const auto p = make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys);
     const auto view    = bf16_kv_cache_view<Input::writes_cache>(cache, valid, rows);
     const auto partial = storage.view();
-    if (p.query_heads == 24)
+    if (p.query_heads == 48)
+        grouped_instance<CausalD128H48Kv8>(p, view, input, plan, partial, stream);
+    else if (p.query_heads == 24)
         grouped_instance<CausalD256H24Kv4>(p, view, input, plan, partial, stream);
     else
         grouped_instance<CausalD256H16Kv2>(p, view, input, plan, partial, stream);
