@@ -117,8 +117,24 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         }
     }
     if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
+    // Muse Glimmer 1.5 (Inkling-2's pipeline) describes a TemplateProcessing post-processor that puts one special
+    // token (its BOS) before a single sequence, for callers that ask for special tokens. Its chat template writes
+    // the BOS itself, and this tokenizer never runs a post-processor, so only that shape is accepted and ignored.
+    const auto special_token_then_sequence = [&](const Json& post) {
+        if (!type(post, "TemplateProcessing") || !post.contains("single") || !post["single"].is_array() ||
+            post["single"].size() != 2) {
+            return false;
+        }
+        const Json& first  = post["single"][0];
+        const Json& second = post["single"][1];
+        return first.is_object() && first.contains("SpecialToken") && second.is_object() &&
+               second.contains("Sequence") && second["Sequence"].is_object() &&
+               second["Sequence"].value("id", std::string{}) == "A";
+    };
     if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-        require(type(root["post_processor"], "ByteLevel"), "post_processor");
+        const Json& post = root["post_processor"];
+        require(type(post, "ByteLevel") || (pipeline == Pipeline::Inkling2 && special_token_then_sequence(post)),
+                "post_processor");
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
         require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");
@@ -1280,8 +1296,12 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
                                       vocab_metadata.occupied_ids, vocab_token_to_id_, pipeline_);
-    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_, pipeline_);
+    // transformers 5 writes the added tokens to tokenizer.json alone (Muse Glimmer's tokenizer_config.json has no
+    // added_tokens_decoder); then tokenizer.json's list is the whole set.
+    if (tokenizer_config.contains("added_tokens_decoder") || added_tokens_.empty()) {
+        merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
+                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_, pipeline_);
+    }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
         if (!content.empty()) {
