@@ -761,6 +761,18 @@ submission gaps. Reported times are normalized per Op, and the CSV records `grap
 append calls overwrite the same positions with identical values; this is a warm Op measurement,
 not 32 speculative rounds. Cold measurements require one call per graph.
 
+`--geometry d128-h32-kv2` and `d128-h32-kv2-swa2048` run Muse Glimmer 1.5's [128,32,2] profile
+(scale 3.87/sqrt(128), BF16 KV only, so they require `--kv-dtype bf16`): its global layers and its
+sliding-window layers (window 2048). `all` keeps the two D256 geometries. Under the window the
+modeled bytes, FLOPs and unique KV count only the keys inside each query's window.
+
+```bash
+./build/bench/ninfer_benches ninfer_causal_softmax_attention_bench \
+  --entry append --geometry d128-h32-kv2-swa2048 --kv-dtype bf16 --batch 1 \
+  --tokens 1,4,16 --context 1024,8192,131072 --mapping fragmented \
+  --execution graph --cache cold --warmup 10 --repeat 61
+```
+
 `--envelope-max N` uses a fixed `[1,N]` execution envelope while actual contexts vary; N must
 cover every visible row. The default uses the exact visible length. CSV rows record both bounds,
 so broad Graph-envelope measurements can be distinguished from exact-length measurements.
