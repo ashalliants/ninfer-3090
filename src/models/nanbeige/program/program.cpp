@@ -3,6 +3,7 @@
 #include "models/nanbeige/program/program.h"
 
 #include "models/nanbeige/program/dflash2_drafter.h"
+#include "models/nanbeige/execution/verify_argmax.h"
 
 #include "core/device.h"
 
@@ -368,6 +369,37 @@ ReplayProgress Program::advance_replay(SequenceHandle, runtime::ExecutionTiming*
     throw std::logic_error("Nanbeige does not pause, so it never replays");
 }
 
+Program::VerifyOutcome Program::verify_round(const Tensor& all_logits, std::size_t width,
+                                               std::span<const std::int32_t> drafts) {
+    if (verify_ids_.bytes == 0) {
+        verify_ids_   = DeviceBuffer(static_cast<std::size_t>(Forward::kMaxMultiLogitsColumns) * 4);
+        verify_finite_ = DeviceBuffer(static_cast<std::size_t>(Forward::kMaxMultiLogitsColumns) * 4);
+    }
+    Tensor ids(verify_ids_.p, DType::I32, {static_cast<std::int32_t>(width)});
+    Tensor finite_flags(verify_finite_.p, DType::I32, {static_cast<std::int32_t>(width)});
+    verify_argmax_launch(all_logits, ids, finite_flags, device_.stream);
+    host_verify_ids_.assign(width, 0);
+    host_verify_finite_.assign(width, 0);
+    cuda_ok(cudaMemcpyAsync(host_verify_ids_.data(), verify_ids_.p, width * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, device_.stream),
+            "verify argmax download");
+    cuda_ok(cudaMemcpyAsync(host_verify_finite_.data(), verify_finite_.p, width * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, device_.stream),
+            "verify finite download");
+    cuda_ok(cudaStreamSynchronize(device_.stream), "verify argmax sync");
+    VerifyOutcome out;
+    while (out.accepted < drafts.size()) {
+        if (host_verify_finite_[out.accepted] == 0) { out.finite = false; break; }
+        if (host_verify_ids_[out.accepted] != drafts[out.accepted]) { break; }
+        ++out.accepted;
+    }
+    if (out.finite) {
+        out.bonus        = host_verify_ids_[out.accepted];
+        out.bonus_finite = host_verify_finite_[out.accepted] != 0;
+    }
+    return out;
+}
+
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
     const auto start = Clock::now();
@@ -419,34 +451,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                     const Tensor& all = forward_.run_all_logits(
                         verify, static_cast<std::int32_t>(pos));
                     const std::size_t width = verify.size();
-                    host_logits_multi_.assign(
-                        static_cast<std::size_t>(options_.token_domain) * width, 0.0F);
-                    cuda_ok(cudaMemcpyAsync(host_logits_multi_.data(), all.data,
-                                            host_logits_multi_.size() * sizeof(float),
-                                            cudaMemcpyDeviceToHost, device_.stream),
-                            "dflash2 verify logits download");
-                    cuda_ok(cudaStreamSynchronize(device_.stream), "dflash2 verify logits sync");
-                    const auto column_argmax = [&](std::size_t col, bool& finite) {
-                        const float* column = host_logits_multi_.data() +
-                                              col * options_.token_domain;
-                        std::int32_t best   = 0;
-                        for (std::uint32_t v = 1; v < options_.token_domain; ++v) {
-                            if (column[v] > column[best]) { best = static_cast<std::int32_t>(v); }
-                        }
-                        finite = std::isfinite(column[best]);
-                        return best;
-                    };
-                    bool finite              = true;
-                    std::uint32_t accepted   = 0;
-                    while (accepted < drafts.size()) {
-                        bool col_finite = false;
-                        const std::int32_t best = column_argmax(accepted, col_finite);
-                        if (!col_finite) { finite = false; break; }
-                        if (best != drafts[accepted]) { break; }
-                        ++accepted;
-                    }
-                    bool bonus_finite        = false;
-                    const std::int32_t bonus = finite ? column_argmax(accepted, bonus_finite) : 0;
+                    const VerifyOutcome outcome = verify_round(all, width, drafts);
+                    const std::uint32_t accepted = outcome.accepted;
+                    const bool finite            = outcome.finite;
+                    const bool bonus_finite      = outcome.bonus_finite;
+                    const std::int32_t bonus     = outcome.bonus;
                     if (finite && bonus_finite) {
                         const std::uint32_t frontier = pos + accepted + 1;
                         forward_.rewind_to(static_cast<std::int32_t>(frontier));
@@ -516,32 +525,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                     verify.insert(verify.end(), match.tokens.begin(), match.tokens.end());
                     const Tensor& all = forward_.run_all_logits(verify, static_cast<std::int32_t>(pos));
                     const std::size_t width = static_cast<std::size_t>(verify.size());
-                    host_logits_multi_.assign(static_cast<std::size_t>(options_.token_domain) * width, 0.0F);
-                    cuda_ok(cudaMemcpyAsync(host_logits_multi_.data(), all.data,
-                                            host_logits_multi_.size() * sizeof(float),
-                                            cudaMemcpyDeviceToHost, device_.stream),
-                            "verify logits download");
-                    cuda_ok(cudaStreamSynchronize(device_.stream), "verify logits sync");
-                    const auto column_argmax = [&](std::size_t col, bool& finite) {
-                        const float* column = host_logits_multi_.data() + col * options_.token_domain;
-                        std::int32_t best   = 0;
-                        for (std::uint32_t v = 1; v < options_.token_domain; ++v) {
-                            if (column[v] > column[best]) { best = static_cast<std::int32_t>(v); }
-                        }
-                        finite = std::isfinite(column[best]);
-                        return best;
-                    };
-                    bool finite = true;
-                    std::uint32_t accepted = 0;
-                    while (accepted < match.tokens.size()) {
-                        bool col_finite = false;
-                        const std::int32_t best = column_argmax(accepted, col_finite);
-                        if (!col_finite) { finite = false; break; }
-                        if (best != match.tokens[accepted]) { break; }
-                        ++accepted;
-                    }
-                    bool bonus_finite = false;
-                    const std::int32_t bonus = finite ? column_argmax(accepted, bonus_finite) : 0;
+                    const VerifyOutcome outcome = verify_round(all, width, match.tokens);
+                    const std::uint32_t accepted = outcome.accepted;
+                    const bool finite            = outcome.finite;
+                    const bool bonus_finite      = outcome.bonus_finite;
+                    const std::int32_t bonus     = outcome.bonus;
                     if (finite && bonus_finite) {
                         const std::uint32_t frontier = pos + accepted + 1;
                         forward_.rewind_to(static_cast<std::int32_t>(frontier));

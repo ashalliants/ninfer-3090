@@ -379,6 +379,15 @@ public:
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     void fail_all_cleanup() noexcept;
     [[nodiscard]] SpeculativeStats speculative_snapshot() const noexcept;
+    // NB-025: device-side verify acceptance over an all-positions run's logits.
+    struct VerifyOutcome {
+        std::uint32_t accepted = 0;
+        std::int32_t bonus     = 0;
+        bool finite            = true;
+        bool bonus_finite      = false;
+    };
+    [[nodiscard]] VerifyOutcome verify_round(const Tensor& all_logits, std::size_t width,
+                                             std::span<const std::int32_t> drafts);
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept {}
@@ -462,6 +471,11 @@ private:
     const Tensor* logits_ = nullptr;
     std::vector<float> host_logits_;
     std::vector<float> host_logits_multi_; // [vocab, T] scratch for verification rounds
+    // NB-025: device-side verify argmax outputs (ids + finite flags per column).
+    DeviceBuffer verify_ids_;
+    DeviceBuffer verify_finite_;
+    std::vector<std::int32_t> host_verify_ids_;
+    std::vector<std::int32_t> host_verify_finite_;
     std::vector<std::uint32_t> mask_words_;
 };
 

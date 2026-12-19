@@ -11,4 +11,5 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/q8_weights.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/verify_argmax.cu"
 )

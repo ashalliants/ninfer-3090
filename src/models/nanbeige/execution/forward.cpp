@@ -380,6 +380,11 @@ struct Forward::Impl {
     cudaStream_t capture_stream      = nullptr;
     DeviceExecutionView capture_execution;
     cudaGraphExec_t decode_graph     = nullptr;
+    // Verify graphs (NB-025): per-width all-logits graphs for T in [2, kMaxMultiLogitsColumns],
+    // captured after one eager all-positions run. Capture failure disables them (eager verify).
+    cudaGraphExec_t verify_graphs[Forward::kMaxMultiLogitsColumns + 1] = {};
+    bool verify_warmed         = false;
+    bool verify_graphs_failed  = false;
 
     // cuBLAS handle for the wide-K BF16 projection route (NB-013); null when disabled.
     cublasHandle_t cublas = nullptr;
@@ -390,6 +395,9 @@ struct Forward::Impl {
 
     ~Impl() {
         if (decode_graph != nullptr) { cudaGraphExecDestroy(decode_graph); }
+        for (auto& graph : verify_graphs) {
+            if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+        }
         if (capture_stream != nullptr) { cudaStreamDestroy(capture_stream); }
         if (cublas != nullptr) { cublasDestroy(cublas); }
     }
@@ -611,8 +619,9 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
     // the envelope is frozen into the captured graph, and a short-context envelope under-reads
     // KV once the sequence grows past the capture-time page floor (NB-022).
     const ops::CausalAttentionExecutionEnvelope envelope{
-        1, static_cast<std::uint32_t>(impl.graphs_enabled && T == 1 ? impl.limits.max_context
-                                                                    : start + T)};
+        1, static_cast<std::uint32_t>(impl.graphs_enabled && (T == 1 || all_logits)
+                                          ? impl.limits.max_context
+                                          : start + T)};
     const ops::AttentionHeadGeometry geometry{head_dim, heads, kv_heads};
 
     std::vector<std::int32_t> positions(T);
@@ -838,12 +847,34 @@ const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32
 
     // Decode graphs run only for the one-column steps, after one eager one-column step has initialised
     // the ops (so the captured arena addresses are stable): `graph_warmed` mirrors dsv4's `warmed`.
-    // All-positions runs are never graphed (verification widths vary per round).
+    // NB-025: all-positions runs graph per width after one eager all-positions run (the envelope is
+    // the full context, so a graph captured at any start stays valid); capture failure disables
+    // verify graphs rather than failing the round (the eager path is right there).
     const bool use_graphs = impl.graphs_enabled && T == 1 && impl.graph_warmed && !all_logits;
-    impl.segment(impl.decode_graph, use_graphs, [&](cudaStream_t stream, const DeviceExecutionView& execution) {
+    const bool use_verify_graphs =
+        impl.graphs_enabled && all_logits && T >= 2 && impl.verify_warmed && !impl.verify_graphs_failed;
+    auto run_body = [&](cudaStream_t stream, const DeviceExecutionView& execution) {
         step_body(stream, execution);
-    });
+    };
+    if (use_graphs) {
+        impl.segment(impl.decode_graph, true, run_body);
+    } else if (use_verify_graphs) {
+        try {
+            impl.segment(impl.verify_graphs[T], true, run_body);
+        } catch (const std::exception&) {
+            impl.verify_graphs_failed = true;
+            if (impl.verify_graphs[T] != nullptr) {
+                cudaGraphExecDestroy(impl.verify_graphs[T]);
+                impl.verify_graphs[T] = nullptr;
+            }
+            std::fprintf(stderr, "nanbeige forward: verify graph capture failed; verifying eagerly\n");
+            run_body(impl.stream, impl.execution);
+        }
+    } else {
+        run_body(impl.stream, impl.execution);
+    }
     if (T == 1 && !all_logits) { impl.graph_warmed = true; }
+    if (all_logits && T >= 2) { impl.verify_warmed = true; }
 
     impl.tap_width = T;
     impl.position = start + T;
