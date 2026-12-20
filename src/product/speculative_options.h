@@ -76,24 +76,23 @@ inline void apply_speculative_defaults(SpeculativeOptions& options) noexcept {
 // verification Op supports today; 31 and 63 need those Ops extended first.
 inline constexpr std::uint32_t kProductNgramDraftTokens = 15;
 
-// The narrow window adaptive drafting captures beside the configured one. The cost of a round is
-// close to flat in the draft count, so two points take most of the spread (TODO.md, "Adaptive draft
-// window"); 3 is where the measured low-acceptance workload peaks.
+// The narrow window adaptive drafting captures beside the configured one when the flag gives no
+// other. The cost of a round is close to flat in the draft count, so two points take most of the
+// spread (TODO.md, "Adaptive draft window"); 3 is where the 27B's measured low-acceptance workload
+// peaks. A model whose verify cost steps up at a column count (Muse Glimmer's small-T linears take
+// 8 columns per tile) pairs its windows at the step instead, e.g. 15 and 7.
 inline constexpr std::uint32_t kProductAdaptiveDraftTokens = 3;
 
 inline void validate_adaptive_cli_options(const SpeculativeOptions& options) {
     if (options.adaptive_draft_tokens == 0) { return; }
-    if (options.adaptive_draft_tokens != kProductAdaptiveDraftTokens) {
-        throw std::invalid_argument("--adaptive-draft-tokens must be 0 (off) or 3");
-    }
     if (options.backend != SpeculativeBackend::DFlash2) {
         throw std::invalid_argument(
             "--adaptive-draft-tokens switches DFlash2 draft windows and requires --spec dflash2");
     }
     if (options.draft_tokens <= options.adaptive_draft_tokens) {
-        throw std::invalid_argument(
-            "--adaptive-draft-tokens 3 needs --draft-tokens above 3 (the wide window it falls "
-            "back from)");
+        throw std::invalid_argument("--adaptive-draft-tokens " +
+                                    std::to_string(options.adaptive_draft_tokens) +
+                                    " needs --draft-tokens above it (the wide window it falls back from)");
     }
 }
 

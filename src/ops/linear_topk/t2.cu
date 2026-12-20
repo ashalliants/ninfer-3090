@@ -1,5 +1,6 @@
-// T2G128_F16S head profiles (the full head, or the indexed proposal head): the ternary head is
-// projected through the public T2 Linear route into a dense BF16 logits tile, then a producer CTA
+// Dense-logits head profiles: the T2G128_F16S heads (the full head, or the indexed proposal head) and
+// the GGML block-format full heads (Muse Glimmer's Q4_K head). The head is projected through the
+// public Linear route into a dense BF16 logits tile, then a producer CTA
 // per 128 rows keeps the stable top sixteen of every column through the same warp merge sort the
 // fused W8 producer uses, keyed by global token id, and the shared merge kernels finish the
 // reduction.
@@ -58,16 +59,21 @@ __global__ __launch_bounds__(kThreads) void t2_logits_topk_kernel(
 
 } // namespace
 
-void linear_topk_t2_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                           const Tensor* row_to_global_ids, Tensor& logits,
-                           const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+void linear_topk_dense_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
+                              const Tensor* row_to_global_ids, Tensor& logits, LinearPolicy policy,
+                              WorkspaceArena& linear_workspace, const LinearTopKWorkspace& workspace,
+                              cudaStream_t stream) {
     const std::int32_t columns = hidden.ne[1];
     if (columns <= 0 || columns > kColumns ||
         workspace.rows_per_producer != kLinearTopKGroupedRows || workspace.tile_columns != 0 ||
         logits.dtype != DType::BF16 || logits.ne[0] != head.n || logits.ne[1] != columns) {
-        throw std::invalid_argument("linear_topk: invalid T2 head launch");
+        throw std::invalid_argument("linear_topk: invalid dense head launch");
     }
-    ops::linear(hidden, head, logits, stream);
+    if (policy == LinearPolicy::A16Only) {
+        ops::linear(hidden, head, logits, stream);
+    } else {
+        ops::linear(hidden, head, logits, policy, linear_workspace, stream);
+    }
     t2_logits_topk_kernel<<<workspace.producer_groups, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data), head.n, valid_rows, columns,
         static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,

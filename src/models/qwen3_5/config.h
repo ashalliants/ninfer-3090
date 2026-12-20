@@ -163,4 +163,12 @@ struct Config {
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
+// Whether the load binds the reduced proposal head. Selecting a speculative backend implies it
+// (product::apply_speculative_defaults), but Muse Glimmer ships none: its DFlash2 drafter reads the
+// Text output head, as the reference drafter does.
+[[nodiscard]] inline bool binds_proposal_head(const LoadOptions& options,
+                                              Architecture architecture) noexcept {
+    return options.proposal_enabled() && architecture != Architecture::Glimmer;
+}
+
 } // namespace ninfer::models::qwen3_5

@@ -75,6 +75,20 @@ bool staged_route_enabled() {
 #endif
 }
 
+// The small-T Q4_K route (ggml_q4k_small_t.cu) takes verify widths outside sm_70 builds (whose
+// staged and tensor-core routes are tuned there) when the call brings room for its activation cast.
+// The int8 tensor-core decode policy keeps its own route.
+bool q4k_small_t_route(std::int32_t n, std::int32_t k, std::int32_t t, bool decode_mma,
+                       const WorkspaceArena* workspace) {
+#if defined(NINFER_SM70)
+    (void)n, (void)k, (void)t, (void)decode_mma, (void)workspace;
+    return false;
+#else
+    return !decode_mma && workspace != nullptr && ggml_q4k_small_t_supported(n, k, t) &&
+           workspace->capacity() - workspace->used() >= ggml_q4k_small_t_workspace_bytes(n, k, t);
+#endif
+}
+
 template <QType F>
 void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma, WorkspaceArena* workspace,
          cudaStream_t stream) {
@@ -101,6 +115,13 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
             return;
         }
 #endif
+    }
+    if constexpr (F == QType::GGML_Q4_K) {
+        // Verify widths (2..16) on the int8 tensor cores; T = 1 keeps the dp4a GEMV.
+        if (q4k_small_t_route(w.n, w.k, t, decode_mma, workspace)) {
+            ggml_q4k_small_t_launch(codes, xb, ob, w.n, w.k, t, residual, *workspace, stream);
+            return;
+        }
     }
     if (t <= kGgmlDecodeMaxTokens) {
         if (decode_mma) {
@@ -169,11 +190,21 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("ggml linear workspace: invalid token interval");
     }
-    if (max_tokens <= kGgmlDecodeMaxTokens) { return ggml_decode_staging_bytes(format, k, max_tokens); }
+    // The small-T Q4_K route's activation cast at the widest verify width the interval reaches.
+    std::size_t small_t = 0;
+#if !defined(NINFER_SM70)
+    if (format == QType::GGML_Q4_K && max_tokens >= 2 &&
+        ggml_q4k_small_t_supported(n, k, std::min(max_tokens, kGgmlQ4kSmallTMaxTokens))) {
+        small_t = ggml_q4k_small_t_workspace_bytes(n, k, std::min(max_tokens, kGgmlQ4kSmallTMaxTokens));
+    }
+#endif
+    if (max_tokens <= kGgmlDecodeMaxTokens) {
+        return std::max(small_t, ggml_decode_staging_bytes(format, k, max_tokens));
+    }
     WorkspaceLayoutBuilder layout;
     (void)allocate_q81(layout, k, max_tokens);
     // The sm_70 tensor-core route's staging when it is on (the widest call needs the most).
-    return std::max(layout.peak_bytes(1), sm70_tensor_core_workspace_bytes(n, k, max_tokens));
+    return std::max({small_t, layout.peak_bytes(1), sm70_tensor_core_workspace_bytes(n, k, max_tokens)});
 }
 
 void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma,

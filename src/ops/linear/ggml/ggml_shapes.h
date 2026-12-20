@@ -187,6 +187,25 @@ inline constexpr GgmlLinearShape kGgmlLinearShapes[] = {
     {QType::GGML_Q4_K, 202048, 6656, false},
 };
 
+// The Q4_K shapes the small-T route (ggml_q4k_small_t.cu) takes at verify widths, 2 to
+// kGgmlQ4kSmallTMaxTokens columns: Muse Glimmer 1.5's, where it was measured (RTX 3090, a whole
+// verify layer at 8 columns 854 -> 432 us) and its KL divergence checked. Its sums run in another
+// order than the dp4a GEMV's, so another model's Q4_K linears join only once measured the same way;
+// until then they keep their routes and their numerics.
+struct GgmlQ4kSmallTShape {
+    std::int32_t n;
+    std::int32_t k;
+};
+inline constexpr GgmlQ4kSmallTShape kGgmlQ4kSmallTShapes[] = {
+    {8704, 6656}, {6656, 4096}, {39936, 6656}, {19968, 6656}, {6656, 19968}, {202048, 6656}};
+
+[[nodiscard]] constexpr bool ggml_q4k_small_t_registered(std::int32_t n, std::int32_t k) {
+    for (const auto& shape : kGgmlQ4kSmallTShapes) {
+        if (shape.n == n && shape.k == k) { return true; }
+    }
+    return false;
+}
+
 // The K values the decode kernels (ggml_mmvq_launch, ggml_mma_decode_launch) compile instances for:
 // both chains list exactly these. A registered shape whose K is missing is a compile error here
 // rather than a runtime refusal.

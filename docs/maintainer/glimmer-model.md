@@ -73,39 +73,127 @@ the decode path (BF16 KV, `ninfer-perplexity --kld-base ... --kv-dtype bf16`):
 The remaining divergence is BF16 activations and the A8 (Q8_1) activation cast of the GGML
 linears, against the reference's FP32 everywhere.
 
-## Performance
+## Speculative decoding (DFlash2)
 
-RTX 3090 (315 W cap, WSL), one request, BF16 KV, greedy, measured 2026-12-20 with no thermal throttling
-during the runs (the power cap only):
-
-| | |
-|---|---|
-| Decode | **48.1 tok/s** (47.97 in a second pass), syv-ai's eight thinking-off chat prompts, 1,024 tokens each (`tools/bench/run_chat_decode.py --spec none`; `none` effort maps to `low`) |
-| Prefill | **1.16k tok/s** at 4.5K tokens (served, time to first token) |
-| Context | **154,624 tokens** with `--fit-context 32768 --vram-headroom-mib 1024` |
-
-Use the 1 GiB headroom. With the default 256 MiB, `--fit-context` sizes the KV pool to 168,960 tokens and
-fills the card. Under WSL (and on Windows) the driver's per-process budget sits about 1 GiB below the
-card, so allocations past it move to system RAM, and prefill measured 265 tok/s, a quarter of its speed.
-The Qwen3.8 dense models never fill the card this way, because their context ceiling is reached
-first. Glimmer's KV is all attention at 52 KB per token, so it fills the card.
-
-Recommended command line:
+Meta ships a DFlash2 drafter beside the checkpoint (`Muse-Glimmer-1.5-30B-assistant`), the Qwen3-style
+`DFlash2DraftModel` the Qwen3.5 adapter already maps. Convert it into the same artifact:
 
 ```
+python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5_int4 \
+    --components text,dflash2 --source dflash2=<Muse-Glimmer-1.5-30B-assistant> \
+    --name Muse-Glimmer-1.5-30B-NInfer-3090 --out glimmer15.ninfer --device cpu
+```
+
+The drafter:
+
+- 5 sliding-window layers, 32 query heads, 8 KV heads, head size 128, eps 1e-5, theta 500,000;
+- taps target layers 1, 13, 25, 37 and 49; mask token 201818;
+- its projections are Q8 (`q8_g32`); its candidate selector has rank 256, top-k 16 and codebooks [202048, 256].
+
+The reference drafter (transformers' `DFlashTokenCandidateGenerator`) differs from the Qwen3.5 drafters in
+three ways, all now followed:
+
+- It embeds its tokens without Glimmer's embedding norm.
+- It reads candidate logits from the target's raw head, with no multiplier and no softcap. Glimmer ships
+  no reduced proposal head, so the drafter uses the Text output head (`binds_proposal_head`), and its
+  top-k comes from `linear_topk`'s GGML Q4_K full-head profile.
+- Its norm and RoPE constants are Glimmer's (eps 1e-5, theta 500,000): `DraftRopeProfile::Glimmer`
+  in `rmsnorm_rope` and `context_kv_materialize`, picked from the drafter's config.
+
+Verification needs no recurrent state, so verify, decode scoring at verify widths and the accepted-prefix
+fold skip their replay records (`ProgramImpl::has_linear_attention`).
+
+### The small-T route
+
+At verify widths the dp4a GEMV costs 1.9 to 3.3 times a one-column step on Glimmer's shapes. For
+K = 19968, the Q8_1 activation no longer fits its shared memory above a few columns, so the matrix is
+read once per column chunk. `ggml_q4k_small_t.cu` reads each code byte once for all 2 to 16 columns:
+
+- A CTA owns 32 rows, and its eight warps take consecutive 32-value sub-block pairs.
+- Each pair is one `mma.m16n8k32.s8` per row tile and column tile.
+- Long K streams the CTA's next blocks into shared memory with `cp.async`, two stages ahead.
+- The down projection (208 row tiles) also splits K, with a small reduce.
+
+Per call on an RTX 3090, against the dp4a route:
+
+| shape [N, K] | 8 columns | 16 columns |
+|---|---|---|
+| attention input [8704, 6656] | 100 -> 64 us | 74 us |
+| FFN gate/up [39936, 6656] | 350 -> 200 us | 485 -> 243 us |
+| FFN down [6656, 19968] | 352 -> 115 us | 435 -> 140 us |
+| attention output [6656, 4096] | 52 -> 33 us | 41 us |
+| head [202048, 6656] | 1635 -> 884 us | 1125 us |
+
+A verify layer at 8 columns drops from 854 us to about 411 us.
+
+- **Columns:** a column's sums do not depend on how many columns share the call, so the 2- to 15-column
+  calls give the 16-column call's bits (`ninfer_linear_ggml_test`). They are not the one-column GEMV's
+  bits: 0.02% of values differ, each by one BF16 rounding.
+- **Scope:** the route is registered for Glimmer's shapes only (`kGgmlQ4kSmallTShapes`). Other models'
+  Q4_K linears keep their routes and numerics until they are measured the same way.
+
+### Draft window
+
+The route's cost steps at 8 columns, since a 16-column call runs two column tiles. So Glimmer runs
+best with two captured windows: `--draft-tokens 15 --adaptive-draft-tokens 7`. The adaptive policy
+reads each request's recent acceptance and runs the 15-draft round when it pays and the 7-draft round
+when it does not.
+
+## Performance
+
+RTX 3090 (315 W cap, WSL), one request, BF16 KV, greedy, measured 2026-12-20 with the throttle state
+sampled every second (power cap only, no thermal slowdown during a timed run):
+
+| | plain | DFlash2 (`--draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`) |
+|---|---|---|
+| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **124.2 tok/s** (123.8), 31% of drafts accepted, 3.64 tokens a round |
+| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **192.4 tok/s** (192.0) |
+| Prose: a 300-word explanation, effort `low` | | **103.0 tok/s** (103.0) |
+| Prefill, served | 1.16k tok/s at 4.5K | 1.13k tok/s at 4.5K, 1.10k at 17K |
+| Context (`--fit-context 32768`) | 154,624 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
+
+Greedy DFlash2 output is the target's own: every token is verified. It can differ from a plain run at
+a near-tie, because a verify column's sums run in another order than the one-column GEMV's. The verify
+path's KL divergence against the FP32 reference is 0.000765 at 8 and 16 columns (the decode window of
+`ninfer-perplexity --kld-base`), against 0.000791 at one column.
+
+Where a round's time goes at 15 drafts (ncu, base clocks):
+
+- the verify forward's linears: about three quarters;
+- the drafter: about an eighth (Q8 projections 4.5 ms, the top-k head 0.25 ms);
+- the rest: norms, attention and the activation cast.
+
+Prefill is the weakest figure. The GGML MMQ route runs at about 64 TOP/s, a quarter of the card's int8
+peak. The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per row, which
+cannot hold Glimmer's per-group scales and offsets exactly, so it is not used here.
+
+Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context` sizes the KV pool to
+168,960 tokens and fills the card. Under WSL (and on Windows) the driver's per-process budget sits about
+1 GiB below the card, so allocations past it move to system RAM, and prefill measured 265 tok/s, a
+quarter of its speed. The Qwen3.8 dense models never fill the card this way, because their context
+ceiling is reached first. Glimmer's KV is all attention at 52 KB per token, so it fills the card.
+
+Recommended command lines:
+
+```
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 \
+    --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
 ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024
 ```
 
+The first is the fastest; the second has the longest context.
 
 ## Not supported yet
 
-- Speculative decoding: Glimmer has no MTP head. Meta's DFlash2 drafter comes in a follow-up.
+- MTP: Glimmer has none. DFlash2 is its speculative backend.
+- DFlash2 with more than one request at a time: not tested above `--max-concurrency 1`.
 - Quantized KV formats (the D128 attention kernels read BF16 only) and a sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Launcher profiles and a published artifact: convert from Meta's checkpoint as above.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
   attention inputs Glimmer needs (sliding RoPE, the folded query scale).
+- A faster prefill: an int8 Q4_K prefill kernel tuned for these shapes (see Performance).
 
 ## Frontend
 

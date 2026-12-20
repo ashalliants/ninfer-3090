@@ -33,11 +33,42 @@ static __device__ __constant__ double kDflashRopeInvFrequency[64] = {
     1.28639694493697462e-07,
 };
 
+// D128 full-head 1-D RoPE frequencies for theta=5e5 (Muse Glimmer's drafter).
+static __device__ __constant__ double kDflashRopeInvFrequencyGlimmer[64] = {
+    1.00000000000000000e+00, 8.14617233856544720e-01, 6.63601237696088475e-01,
+    5.40581004635766971e-01, 4.40366602671780460e-01, 3.58730223751289878e-01,
+    2.92227822573015106e-01, 2.38053820480350731e-01, 1.93922744748685760e-01,
+    1.57972809909043194e-01, 1.28687373432650520e-01, 1.04830952177969963e-01,
+    8.53971002857656092e-02, 6.95659496141603217e-02, 5.66696214452910504e-02,
+    4.61640502654605198e-02, 3.76060309308639332e-02, 3.06345208932240418e-02,
+    2.49554086705586937e-02, 2.03291059809701524e-02, 1.65604400809944464e-02,
+    1.34904198902267482e-02, 1.09895285345398257e-02, 8.95225933619439931e-03,
+    7.29266473721710932e-03, 5.94073037567496680e-03, 4.83942134571989282e-03,
+    3.94227603011665633e-03, 3.21144599475259090e-03, 2.61609925292503528e-03,
+    2.13111953691196530e-03, 1.73604670217686568e-03, 1.41421356237309503e-03,
+    1.15204274026278080e-03, 9.38473870357380241e-04, 7.64496988317174661e-04,
+    6.22772421914595986e-04, 5.07321147662209205e-04, 4.13272549985516503e-04,
+    3.36658941498042060e-04, 2.74248175676207299e-04, 2.23407290259555741e-04,
+    1.81991428814625464e-04, 1.48253354326570463e-04, 1.20769737411465043e-04,
+    9.83811094237089097e-05, 8.01429472224797935e-05, 6.52858259794875475e-05,
+    5.31829589694498832e-05, 4.33237549239993763e-05, 3.52922773964672333e-05,
+    2.87496973892079957e-05, 2.34199989614093415e-05, 1.90783347708664263e-05,
+    1.55415402976323441e-05, 1.26604065671272808e-05, 1.03133853772124596e-05,
+    8.40146146768134995e-06, 6.84397530115492753e-06, 5.57522022840933937e-06,
+    4.54167048060786952e-06, 3.69972304400070692e-06, 3.01385815213917120e-06,
+    2.45514079113160887e-06,
+};
+
+// `table` selects the frequencies: 0 for theta=1e7 (ops::DraftRopeProfile::Qwen3_5), 1 for theta=5e5
+// (ops::DraftRopeProfile::Glimmer).
 __device__ __forceinline__ void dflash_rope_sincos(const std::int32_t* positions, int token,
-                                                   int pair, float* sine, float* cosine) {
+                                                   int pair, float* sine, float* cosine,
+                                                   int table = 0) {
     constexpr double kInvTwoPi = 1.59154943091895336e-01;
     constexpr double kTwoPi    = 6.28318530717958648e+00;
-    const double angle  = static_cast<double>(positions[token]) * kDflashRopeInvFrequency[pair];
+    const double frequency =
+        table == 0 ? kDflashRopeInvFrequency[pair] : kDflashRopeInvFrequencyGlimmer[pair];
+    const double angle  = static_cast<double>(positions[token]) * frequency;
     const double turns  = angle * kInvTwoPi;
     const float reduced = static_cast<float>(angle - nearbyint(turns) * kTwoPi);
     sincosf(reduced, sine, cosine);

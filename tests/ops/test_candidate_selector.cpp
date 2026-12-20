@@ -24,8 +24,13 @@ namespace {
 constexpr std::int32_t kCandidates   = 16;
 int kSteps                           = 7;
 constexpr std::int32_t kRank         = 256;
-constexpr std::int32_t kCodebookRows = 248320;
-constexpr std::int32_t kTokenDomain  = 248077;
+// The registered vocabulary under test, set per run like kSteps: Qwen3.5's codebooks have 248320
+// rows and token domain 248077; Muse Glimmer's have 202048 rows, every row a token.
+std::int32_t kCodebookRows           = 248320;
+std::int32_t kTokenDomain            = 248077;
+constexpr std::int32_t kQwenCodebookRows    = 248320;
+constexpr std::int32_t kQwenTokenDomain     = 248077;
+constexpr std::int32_t kGlimmerCodebookRows = 202048;
 constexpr std::int32_t kMaxBatch     = 8;
 
 constexpr PointwiseCriterion kProbabilityCriterion{/*absolute=*/2.0e-6,
@@ -113,8 +118,12 @@ std::vector<std::uint16_t> make_projected_hidden() {
 
 std::vector<std::int32_t> make_anchors() {
     std::vector<std::int32_t> result(kMaxBatch);
+    // At Glimmer's vocabulary the anchors sit at the top of the domain, the last one on the
+    // codebooks' last column.
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
-        result[batch] = 220000 + batch * 101;
+        result[batch] = kCodebookRows == kGlimmerCodebookRows
+                            ? kTokenDomain - 1 - (kMaxBatch - 1 - batch) * 101
+                            : 220000 + batch * 101;
     }
     return result;
 }
@@ -442,6 +451,41 @@ int run(bool ties = false, bool dependent = false) {
     Tensor successor(successor_device.p, DType::BF16, {kRank, kCodebookRows});
 
     int failures = 0;
+    if (kCodebookRows == kGlimmerCodebookRows && !ties && !dependent) {
+        // Both codebooks name one vocabulary: a Glimmer predecessor with a successor view of any
+        // other row count, or a Glimmer-sized view one row short, is refused before any launch.
+        DeviceBuffer dd(kSteps * 4), dq(kSteps * kCandidates * 4);
+        auto dc = to_device(configs);
+        Tensor ids(candidate_device.p, DType::I32, {kCandidates, kSteps, 1});
+        Tensor unary(unary_device.p, DType::FP32, {kCandidates, kSteps, 1});
+        Tensor hidden(hidden_device.p, DType::BF16, {kRank, kSteps, 1});
+        Tensor anchor(anchor_device.p, DType::I32, {1});
+        Tensor positions(position_device.p, DType::I32, {1});
+        Tensor drafts(dd.p, DType::I32, {kSteps, 1});
+        Tensor q(dq.p, DType::FP32, {kCandidates, kSteps, 1});
+        const auto capacity =
+            ops::candidate_selector_path_workspace_capacity_bytes(kSteps, kSteps, 1, 1);
+        DeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+        WorkspaceArena workspace(DeviceSpan{scratch.p, scratch.bytes});
+        const Tensor wide_successor(successor_device.p, DType::BF16, {kRank, kQwenCodebookRows});
+        const Tensor short_predecessor(predecessor_device.p, DType::BF16,
+                                       {kRank, kGlimmerCodebookRows - 1});
+        const Tensor short_successor(successor_device.p, DType::BF16,
+                                     {kRank, kGlimmerCodebookRows - 1});
+        const auto refused = [&](const char* label, const Tensor& pre, const Tensor& post) {
+            try {
+                ops::candidate_selector_path(
+                    ids, unary, hidden, anchor, pre, post, positions,
+                    static_cast<const ops::SamplingConfig*>(dc.p), drafts, q, workspace, nullptr);
+            } catch (const std::invalid_argument&) { return 0; }
+            std::cerr << "candidate_selector_path admitted " << label << '\n';
+            return 1;
+        };
+        failures += refused("a 202048-row predecessor with a 248320-row successor", predecessor,
+                            wide_successor);
+        failures += refused("202047-row codebooks", short_predecessor, short_successor);
+        cuda_synchronize();
+    }
     for (int batch_size = 1; batch_size <= kMaxBatch; ++batch_size) {
         const std::size_t draft_count = static_cast<std::size_t>(batch_size) * kSteps;
         const std::size_t q_count     = draft_count * kCandidates;
@@ -469,7 +513,8 @@ int run(bool ties = false, bool dependent = false) {
         launch(nullptr);
         cuda_synchronize();
 
-        const std::string label = "candidate_selector_path K=" + std::to_string(kSteps) +
+        const std::string label = "candidate_selector_path V=" + std::to_string(kCodebookRows) +
+                                  " K=" + std::to_string(kSteps) +
                                   " B=" + std::to_string(batch_size);
         failures += verify_exact((label + " drafts").c_str(),
                                  from_device<std::int32_t>(draft_device.data(), draft_count),
@@ -626,6 +671,19 @@ int main() {
             failures += run(false, true);
             kSteps = 15;
             failures += run(false, true);
+        }
+        {
+            // Muse Glimmer's 202048-row codebooks, at the narrowest and widest K.
+            kCodebookRows = kGlimmerCodebookRows;
+            kTokenDomain  = kGlimmerCodebookRows;
+            for (const int steps : {1, 15}) {
+                kSteps = steps;
+                failures += run();
+            }
+            kSteps = 15;
+            failures += run(true);
+            kCodebookRows = kQwenCodebookRows;
+            kTokenDomain  = kQwenTokenDomain;
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " candidate_selector_path\n";
         return failures == 0 ? 0 : 1;

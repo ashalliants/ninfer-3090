@@ -496,7 +496,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.score_decode.has_value() != (plan.scoring_decode_window != 0) ||
-        (causal_scoring && replay_records.has_value() != (plan.scoring_decode_window >= 2))) {
+        (causal_scoring && replay_records.has_value() !=
+                               (plan.scoring_decode_window >= 2 && has_linear_attention()))) {
         throw std::logic_error("decode scoring storage does not match the sequence plan");
     }
     if (io.dflash_prefill.has_value() != is_masked_draft_backend(speculative_backend)) {

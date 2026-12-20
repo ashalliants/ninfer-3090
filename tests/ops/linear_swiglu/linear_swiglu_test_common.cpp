@@ -232,8 +232,11 @@ void validate_profile(const Profile& profile) {
     const bool q8_companion = profile.qtype == QType::Q8_G32_FP16 &&
                               profile.gate_up_rows == 12288 && profile.input_rows == 2048 &&
                               profile.output_rows == 6144;
-    const bool q8_dflash2 = profile.qtype == QType::Q8_G32_FP16 && profile.gate_up_rows == 34816 &&
-                            profile.input_rows == 5120 && profile.output_rows == 17408;
+    const bool q8_dflash2 = profile.qtype == QType::Q8_G32_FP16 &&
+                            ((profile.gate_up_rows == 34816 && profile.input_rows == 5120 &&
+                              profile.output_rows == 17408) ||
+                             (profile.gate_up_rows == 39936 && profile.input_rows == 6656 &&
+                              profile.output_rows == 19968));
     const bool nvfp4 = profile.qtype == QType::NVFP4 && profile.gate_up_rows == 34816 &&
                        profile.input_rows == 5120 && profile.output_rows == 17408;
     const bool fp8 = profile.qtype == QType::FP8_E4M3FN_ROW_BF16 && profile.gate_up_rows == 34816 &&

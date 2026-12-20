@@ -1030,6 +1030,23 @@ int main() {
     failures += check(make_engine_options(adaptive).speculative.adaptive_draft_tokens == 3 &&
                           default_engine.speculative.adaptive_draft_tokens == 0,
                       "the adaptive draft window did not reach the Engine options");
+    // Any narrow window below the wide one (Muse Glimmer pairs 15 with 7); not at or above it.
+    failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                                 "--draft-tokens", "15", "--adaptive-draft-tokens", "7"}))
+                              .speculative.adaptive_draft_tokens == 7,
+                      "--adaptive-draft-tokens 7 beside --draft-tokens 15 did not reach the Engine options");
+    {
+        bool at_wide = false, without_dflash2 = false;
+        try {
+            (void)make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",
+                                             "7", "--adaptive-draft-tokens", "7"}));
+        } catch (const std::invalid_argument&) { at_wide = true; }
+        try {
+            (void)make_engine_options(parse({"ninfer-serve", "model.ninfer", "--adaptive-draft-tokens", "3"}));
+        } catch (const std::invalid_argument&) { without_dflash2 = true; }
+        failures += check(at_wide && without_dflash2,
+                          "--adaptive-draft-tokens at the wide window or without --spec dflash2 was accepted");
+    }
     failures += check(kv_help.find("--adaptive-draft-tokens") != std::string::npos,
                       "serve help omits the adaptive draft control");
     // MTP drafts by batch width: auto (the measured table) unless asked, off, or a list.

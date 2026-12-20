@@ -11,8 +11,20 @@ namespace {
 
 constexpr std::int32_t kSparseMaxDrafts    = 15;
 constexpr std::int32_t kSparseCandidates   = 16;
-constexpr std::int32_t kSparsePhysicalRows = 248320;
-constexpr std::int32_t kSparseTokenDomain  = 248077;
+// The registered vocabularies: Qwen3.5's (248320 rows, domain 248077) and Muse Glimmer's (202048
+// rows; its public domain is the tokenizer's, at most every row).
+constexpr std::int32_t kSparsePhysicalRows        = 248320;
+constexpr std::int32_t kSparseTokenDomain         = 248077;
+constexpr std::int32_t kSparseGlimmerPhysicalRows = 202048;
+
+bool sparse_domain_registered(std::int32_t token_domain) {
+    return token_domain == kSparseTokenDomain ||
+           (token_domain >= 16 && token_domain <= kSparseGlimmerPhysicalRows);
+}
+
+std::int32_t sparse_physical_rows(std::int32_t token_domain) {
+    return token_domain == kSparseTokenDomain ? kSparsePhysicalRows : kSparseGlimmerPhysicalRows;
+}
 constexpr std::int32_t kSparseMaxBatch     = 8;
 
 void require_contiguous_nonnull(const Tensor& t, const char* op, const char* name) {
@@ -87,7 +99,7 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
 std::size_t speculative_accept_sparse_drafts_workspace_capacity_bytes(
     std::int32_t token_domain, SpeculativeAcceptExecutionEnvelope envelope, std::int32_t min_drafts,
     std::int32_t max_drafts, std::int32_t min_batch, std::int32_t max_batch) {
-    if (token_domain != kSparseTokenDomain || min_drafts < 1 || max_drafts < min_drafts ||
+    if (!sparse_domain_registered(token_domain) || min_drafts < 1 || max_drafts < min_drafts ||
         max_drafts > kSparseMaxDrafts || min_batch < 1 || max_batch < min_batch ||
         max_batch > kSparseMaxBatch) {
         throw std::invalid_argument("sparse speculative accept workspace: unsupported profile");
@@ -218,9 +230,9 @@ void speculative_accept_sparse_drafts(
     SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
     Tensor* relaxed_kept) {
     constexpr const char* op = "speculative_accept_sparse_drafts";
-    if (token_domain != kSparseTokenDomain) {
+    if (!sparse_domain_registered(token_domain)) {
         throw std::invalid_argument(
-            "speculative_accept_sparse_drafts: token_domain must be 248077");
+            "speculative_accept_sparse_drafts: token_domain must be 248077 or in [16,202048]");
     }
     const std::int32_t k = drafts.ne[0];
     if (k < 1 || k > kSparseMaxDrafts)
@@ -231,7 +243,8 @@ void speculative_accept_sparse_drafts(
         throw std::invalid_argument("speculative_accept_sparse_drafts: B must be 1..8");
     }
     require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
-    require_tensor3(logits, DType::BF16, kSparsePhysicalRows, columns, batch, op, "logits");
+    require_tensor3(logits, DType::BF16, sparse_physical_rows(token_domain), columns, batch, op,
+                    "logits");
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
     require_tensor3(candidate_ids, DType::I32, kSparseCandidates, k, batch, op, "candidate_ids");
     require_tensor3(proposal_q, DType::FP32, kSparseCandidates, k, batch, op, "proposal_q");

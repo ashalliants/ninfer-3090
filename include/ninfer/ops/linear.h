@@ -212,6 +212,9 @@ inline constexpr std::int32_t kCublasPrefillNarrowMinTokens = kCublasPrefillMinT
  * [512,2560], [2560,6144], [640,2560]}`, GGML_Q8_0 at `[10240,2560]`, `[6144,2560]`, `[640,2560]` and
  * `[2560,640]` (Unsloth's UD-IQ3_XXS pack stores one layer's GDN qkv and z and shared-expert gate and
  * up in Q8_0, and every shared-expert down), and GGML_IQ4_NL and GGML_Q2_0 at `[2560,640]`.
+ * Muse Glimmer 1.5's GGML_Q4_K projections are registered too: `[8704,6656]`, `[6656,4096]`,
+ * `[39936,6656]`, `[19968,6656]`, `[6656,19968]` and its head `[202048,6656]`; the full list,
+ * with the DeepSeek-V4.1-Flash and Qwen4 problems, is kGgmlLinearShapes (ops/linear/ggml/ggml_shapes.h).
  * The weight view is the codes-only native form (no scale or high plane); IQ4_XS rows are 8-byte
  * aligned, Q4_K and Q5_K rows 16-byte aligned, the others 2-byte aligned. Under
  * AllowA8GgmlDecodeMma the matrix (its first row) must also be 16-byte aligned for T <= 8.

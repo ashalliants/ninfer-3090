@@ -410,7 +410,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         return timing.finish();
     }
 
-    if (!replay_fold) {
+    if (has_linear_attention() && !replay_fold) {
         throw std::logic_error("speculative pending batch has no ReplaySSM records");
     }
 
@@ -465,7 +465,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         timing.resume_submit();
         const std::span<const ops::GdnReplayFoldRow> fold_span(fold_rows.data(), lanes.size());
         // Each StateImage shard folds its own layers on the stream of the device that holds it.
-        {
+        if (has_linear_attention()) {
             const RankBinding bind(device, state_images->shard(0).rank);
             round_replay_fold(verify_drafts)
                 .execute(fold_span, compute_streams[state_images->shard(0).rank]);

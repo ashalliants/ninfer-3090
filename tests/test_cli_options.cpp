@@ -329,10 +329,14 @@ int main() {
                "--draft-tokens", "7", "--adaptive-draft-tokens", "3"});
     failures += check(adaptive.speculative.adaptive_draft_tokens == 3,
                       "CLI did not parse the adaptive draft window");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2",
+                             "--draft-tokens", "15", "--adaptive-draft-tokens", "7"})
+                              .speculative.adaptive_draft_tokens == 7,
+                      "CLI refused a narrow window of 7 beside --draft-tokens 15");
     failures += check(rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
                                        "dflash2", "--draft-tokens", "7", "--adaptive-draft-tokens",
-                                       "4"});
+                                       "8"});
                       }) && rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
                                        "mtp", "--draft-tokens", "3", "--adaptive-draft-tokens",

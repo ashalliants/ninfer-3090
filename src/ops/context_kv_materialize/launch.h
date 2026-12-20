@@ -35,6 +35,6 @@ void context_kv_materialize_launch(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
     ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
-    const Tensor& key_scratch, cudaStream_t stream);
+    const Tensor& key_scratch, DraftRopeProfile profile, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

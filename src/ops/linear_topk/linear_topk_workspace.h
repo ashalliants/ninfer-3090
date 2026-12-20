@@ -16,7 +16,11 @@ inline constexpr std::int32_t kLinearTopKFullRows        = 248320;
 inline constexpr std::int32_t kLinearTopKFullValidRows   = 248077;
 inline constexpr std::int32_t kLinearTopKOptimizedRows   = 131072;
 inline constexpr std::int32_t kLinearTopKHidden          = 5120;
-// The T2 full head materializes BF16 logits per chunk, so its chunks stay small-T wide.
+// Muse Glimmer's GGML Q4_K full head [202048,6656]: every row participates.
+inline constexpr std::int32_t kLinearTopKGgmlFullRows = 202048;
+inline constexpr std::int32_t kLinearTopKGgmlHidden   = 6656;
+// The dense-logits heads (T2, GGML) materialize BF16 logits per chunk, so their chunks stay small-T
+// wide.
 inline constexpr std::int32_t kLinearTopKT2ChunkColumns = 16;
 
 struct LinearTopKWorkspace {

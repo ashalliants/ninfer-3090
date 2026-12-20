@@ -251,7 +251,8 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
                     pinned_table ? artifact::Residency::Pinned : artifact::Residency::Device);
     if (options.hot_embedding_rows != 0) { require_hot_embedding(b, out.token_embedding, config, options); }
     std::vector<std::string> head_inputs{"text/final_hidden"};
-    if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled()) {
+    if (options.speculative != SpeculativeBackend::None &&
+        !binds_proposal_head(options, config.architecture)) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");
     }
     out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},

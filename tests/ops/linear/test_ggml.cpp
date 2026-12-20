@@ -30,6 +30,13 @@
 // columns to 16): within the FP64 criterion like every route, and column for column the one-column
 // call's bits at every width 1..16 (the column-identity check below runs to 16 where it covers K).
 //
+// The small-T Q4_K route (ggml_q4k_small_t.cu) at Muse Glimmer 1.5's shapes (kGgmlQ4kSmallTShapes,
+// T = 2..16, not on sm_70): within the FP64 criterion at every width it takes (2..8 and 9 from the
+// list above, plus 12 and 16), its workspace in the capacity query, and column for column the
+// 16-column call's bits at every width 2..15 (its sums do not depend on the column count). It is
+// not the dp4a GEMV's order, so those shapes skip the T = 1 column identity and the emulation's
+// bits at T = 2..16; T = 1 and the wide route beyond 16 keep both.
+//
 // linear_pair over GGML weights (its decode route, T = 1..8): every ordered pair of IQ4_XS, IQ3_S,
 // Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and bit for
 // bit against linear() on its own weight; and its admission.
@@ -335,6 +342,16 @@ std::vector<T> gather_rows(const std::vector<T>& full, std::int32_t n, std::int3
     return out;
 }
 
+// The calls the small-T Q4_K route takes (2..16 columns at its registered shapes, not on sm_70).
+bool small_t_call(QType format, std::int32_t n, std::int32_t k, std::int32_t t) {
+#if defined(NINFER_SM70)
+    (void)format, (void)n, (void)k, (void)t;
+    return false;
+#else
+    return format == QType::GGML_Q4_K && ops::detail::ggml_q4k_small_t_supported(n, k, t);
+#endif
+}
+
 int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     const std::uint32_t seed = static_cast<std::uint32_t>(n * 131 + k * 7 + static_cast<int>(format));
     const auto blocks        = make_blocks(format, n, k, seed);
@@ -394,9 +411,14 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         const std::size_t capacity =
             add ? ops::linear_add_workspace_capacity_bytes(format, n, k, policy, t, t)
                 : ops::linear_workspace_capacity_bytes(format, n, k, policy, t, t);
-        // The decode route needs only the staged route's staging (zero where it does not run).
-        const bool decode = t <= ops::detail::kGgmlDecodeMaxTokens;
-        if (decode ? capacity != ops::detail::ggml_decode_staging_bytes(format, k, t) : capacity == 0) {
+        // The decode route needs only the staged route's staging (zero where it does not run), and
+        // the small-T route its own workspace.
+        const bool decode   = t <= ops::detail::kGgmlDecodeMaxTokens;
+        const bool small_t  = small_t_call(format, n, k, t);
+        const std::size_t decode_bytes =
+            std::max(ops::detail::ggml_decode_staging_bytes(format, k, t),
+                     small_t ? ops::detail::ggml_q4k_small_t_workspace_bytes(n, k, t) : std::size_t{0});
+        if (decode ? capacity != decode_bytes : capacity == 0) {
             std::cerr << label << " T=" << t << ": unexpected workspace " << capacity << '\n';
             ++failures;
         }
@@ -413,7 +435,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         }
         cuda_check(cudaDeviceSynchronize(), "linear");
         const auto got_bits = download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
-        if (decode && capacity != 0) {
+        if (decode && capacity != 0 && !small_t) {
             // The staged route ran: a workspace without room for its staging keeps the plain
             // kernel, which must give the same bits.
             DeviceArena small(256);
@@ -449,7 +471,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         const std::span<const double> ref(expected.data(), got.size());
         failures += test::verify_reduction(label + " T=" + std::to_string(t), got, ref,
                                            kGgmlQ81Criterion);
-        if (!emulated.empty()) {
+        if (!emulated.empty() && !small_t) {
             const auto& route = emulated[t <= ops::detail::kGgmlDecodeMaxTokens ? 0 : 1];
             std::size_t differ = 0;
             for (std::size_t i = 0; i < checked_bits.size(); ++i) differ += checked_bits[i] != route[i];
@@ -481,18 +503,44 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
             cuda_check(cudaDeviceSynchronize(), "linear (column identity)");
             return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
         };
-        // Q8_0 where sm_70's tensor-core route covers K (ggml_q8_hmma.cuh): every width up to 16.
-        const std::int32_t columns = format == QType::GGML_Q8_0 && ops::detail::ggml_q8_hmma_covers(k)
-                                         ? ops::detail::kGgmlQ8HmmaMaxTokens
-                                         : ops::detail::kGgmlDecodeMaxTokens;
-        std::vector<std::vector<std::uint16_t>> single;
-        for (std::int32_t c = 0; c < columns; ++c) single.push_back(one_column(c, 1));
-        for (std::int32_t t = 2; t <= columns; ++t) {
-            const auto wide = one_column(0, t);
-            for (std::int32_t c = 0; c < t; ++c) {
-                if (!std::equal(single[c].begin(), single[c].end(), wide.begin() + static_cast<std::size_t>(c) * n)) {
-                    std::cerr << label << " T=" << t << ": column " << c << " differs from the one-column call\n";
+        if (small_t_call(format, n, k, 2)) {
+            // The small-T route: the oracle at widths the list above skips, and every width's
+            // columns the 16-column call's bits.
+            const std::int32_t widest = ops::detail::kGgmlQ4kSmallTMaxTokens;
+            const auto reference      = one_column(0, widest);
+            for (const std::int32_t t : {12, widest}) {
+                const auto bits         = t == widest ? reference : one_column(0, t);
+                const auto checked_bits = checked(bits, t);
+                std::vector<double> got(checked_bits.size());
+                for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(checked_bits[i]);
+                failures += test::verify_reduction(label + " small-T T=" + std::to_string(t), got,
+                                                   std::span<const double>(expected.data(), got.size()),
+                                                   kGgmlQ81Criterion);
+            }
+            for (std::int32_t t = 2; t < widest; ++t) {
+                const auto bits = one_column(0, t);
+                if (!std::equal(bits.begin(), bits.end(), reference.begin())) {
+                    std::cerr << label << " small-T T=" << t << ": columns differ from the " << widest
+                              << "-column call\n";
                     ++failures;
+                }
+            }
+        } else {
+            // Q8_0 where sm_70's tensor-core route covers K (ggml_q8_hmma.cuh): every width up to 16.
+            const std::int32_t columns = format == QType::GGML_Q8_0 && ops::detail::ggml_q8_hmma_covers(k)
+                                             ? ops::detail::kGgmlQ8HmmaMaxTokens
+                                             : ops::detail::kGgmlDecodeMaxTokens;
+            std::vector<std::vector<std::uint16_t>> single;
+            for (std::int32_t c = 0; c < columns; ++c) single.push_back(one_column(c, 1));
+            for (std::int32_t t = 2; t <= columns; ++t) {
+                const auto wide = one_column(0, t);
+                for (std::int32_t c = 0; c < t; ++c) {
+                    if (!std::equal(single[c].begin(), single[c].end(),
+                                    wide.begin() + static_cast<std::size_t>(c) * n)) {
+                        std::cerr << label << " T=" << t << ": column " << c
+                                  << " differs from the one-column call\n";
+                        ++failures;
+                    }
                 }
             }
         }
@@ -529,7 +577,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         if (t <= ops::detail::kGgmlDecodeMaxTokens) {
             for (std::size_t i = 0; i < checked_bits.size(); ++i) differ += checked_bits[i] != mma_emulated[i];
             if (differ != 0) { std::cerr << what << ": " << differ << " outputs differ from the host emulation\n"; }
-        } else {
+        } else if (!small_t_call(format, n, k, t)) { // AllowA8 takes the small-T route there
             const auto wide = run(LinearPolicy::AllowA8, t);
             for (std::size_t i = 0; i < bits.size(); ++i) differ += bits[i] != wide[i];
             if (differ != 0) { std::cerr << what << ": " << differ << " outputs differ from AllowA8's wide route\n"; }
