@@ -90,8 +90,12 @@ bool is_companion_shape(const Q8LinearSwiGluProblem& problem) noexcept {
 }
 
 bool is_dflash2_shape(const Q8LinearSwiGluProblem& problem) noexcept {
-    return problem.gate_up_rows == 34816 && problem.output_rows == 17408 && problem.k == 5120 &&
-           problem.padded_k == 5120;
+    // Qwen3.8-27B's drafter (hidden 5120) or Muse Glimmer 1.5's (hidden 6656); same routes.
+    const bool qwen27b =
+        problem.gate_up_rows == 34816 && problem.output_rows == 17408 && problem.k == 5120;
+    const bool glimmer15 =
+        problem.gate_up_rows == 39936 && problem.output_rows == 19968 && problem.k == 6656;
+    return (qwen27b || glimmer15) && problem.padded_k == problem.k;
 }
 
 bool supported_shape(const Q8LinearSwiGluProblem& problem) noexcept {

@@ -49,6 +49,7 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *   - Q4_G64_FP16 weight [34816,5120], x [5120,T], out [17408,T];
  *   - Q8_G32_FP16 weight [12288,2048], x [2048,T], out [6144,T];
  *   - Q8_G32_FP16 weight [34816,5120], x [5120,T], out [17408,T];
+ *   - Q8_G32_FP16 weight [39936,6656], x [6656,T], out [19968,T] (Muse Glimmer 1.5's drafter);
  *   - NVFP4 BlockScaleK16M128x4 weight [34816,5120], x [5120,T], out [17408,T];
  *   - FP8_E4M3FN_ROW_BF16 RowScale weight [34816,5120], x [5120,T], out [17408,T];
  *   - a GGML block weight of detail::kGgmlSwigluShapes (ggml_q4_k [39936,6656], x [6656,T],

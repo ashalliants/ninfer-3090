@@ -92,8 +92,10 @@ bool is_companion_shape(const Q8AttnInputProblem& problem) noexcept {
 }
 
 bool is_dflash2_shape(const Q8AttnInputProblem& problem) noexcept {
-    return problem.input_rows == 5120 && problem.query_rows == 4096 && problem.kv_rows == 1024 &&
-           problem.parent_rows == 6144 && problem.padded_k == 5120;
+    // Hidden 5120 (Qwen3.8-27B) or 6656 (Muse Glimmer 1.5); both share the same routes.
+    const bool hidden = problem.input_rows == 5120 || problem.input_rows == 6656;
+    return hidden && problem.input_rows == problem.padded_k && problem.query_rows == 4096 &&
+           problem.kv_rows == 1024 && problem.parent_rows == 6144;
 }
 
 bool supported_shape(const Q8AttnInputProblem& problem) noexcept {

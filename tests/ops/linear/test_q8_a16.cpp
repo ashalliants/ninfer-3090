@@ -26,10 +26,10 @@ constexpr std::array kGeometries{
     Geometry{2048, 4608, 271U},  Geometry{2048, 16384, 283U}, Geometry{2560, 6144, 307U},
     Geometry{4608, 4608, 277U},  Geometry{5120, 4608, 281U},  Geometry{5120, 6144, 239U},
     Geometry{5120, 10240, 211U}, Geometry{5120, 17408, 241U}, Geometry{5120, 25600, 293U},
-    Geometry{6144, 2560, 347U},  Geometry{6144, 5120, 227U},  Geometry{9216, 2048, 263U},
-    Geometry{10240, 2560, 331U}, Geometry{12288, 2048, 269U}, Geometry{12288, 2560, 313U},
-    Geometry{14336, 5120, 229U}, Geometry{16384, 2560, 359U}, Geometry{34816, 5120, 233U},
-    Geometry{248320, 5120, 197U}};
+    Geometry{6144, 2560, 347U},  Geometry{6144, 5120, 227U},  Geometry{6656, 33280, 373U},
+    Geometry{9216, 2048, 263U},  Geometry{10240, 2560, 331U}, Geometry{12288, 2048, 269U},
+    Geometry{12288, 2560, 313U}, Geometry{14336, 5120, 229U}, Geometry{16384, 2560, 359U},
+    Geometry{34816, 5120, 233U}, Geometry{248320, 5120, 197U}};
 
 int q8_workspace_domain(std::int32_t n, std::int32_t k) {
     int failures = 0;
@@ -68,10 +68,9 @@ int q8_a16_conformance(std::int32_t selected_n = 0, std::int32_t selected_k = 0)
         if (selected_n != 0 && (shape.n != selected_n || shape.k != selected_k)) continue;
         std::vector<Invocation> calls;
         // Cover live-column tails and the transitions from K-split to tiled contractions.
-        for (int t : {1,  2,  3,  4,  5,  7,  8,  9,  15,  16,  17,  23,  24,  25,
-                      31, 32, 33, 39, 40, 41, 44, 47, 48,  49,  55,  56,  57,  63,
-                      64, 65, 79, 80, 81, 95, 96, 97, 127, 128, 129, 159, 160,
-                      161, 191, 192, 193, 256, 1024}) {
+        for (int t : {1,  2,  3,  4,  5,   7,   8,   9,   15,  16,  17,  23,  24,  25,  31,  32,
+                      33, 39, 40, 41, 44,  47,  48,  49,  55,  56,  57,  63,  64,  65,  79,  80,
+                      81, 95, 96, 97, 127, 128, 129, 159, 160, 161, 191, 192, 193, 256, 1024}) {
             calls.push_back({t});
         }
         if (shape.n == 2048 && shape.k == 4096) {
@@ -173,6 +172,7 @@ int q8_a16_conformance(std::int32_t selected_n = 0, std::int32_t selected_k = 0)
 //   [248320, 5120]  text/output_head, text/token_embedding -- the only ones on the target model's
 //                   own output path, so the only ones whose error is not absorbed by verification
 //   [5120, 25600]   dflash2/feature_projection
+//   [6656, 33280]   dflash2/feature_projection of Muse Glimmer 1.5 (hidden 6656)
 //   [5120, 17408]   dflash2/layers/{0..4}/mlp/down, mtp/layer/mlp/down
 //   [34816, 5120]   dflash2/layers/{0..4}/mlp/gate_up, mtp/layer/mlp/gate_up
 //   [6144, 5120]    dflash2/layers/{0..4}/attention/query_key_value
@@ -187,19 +187,18 @@ int q8_a16_conformance(std::int32_t selected_n = 0, std::int32_t selected_k = 0)
 // widths are each table's tiled bands plus the K-split rung below the first of them, so a step at a
 // route boundary shows up as a step rather than as a single number.
 constexpr std::array kBiasedGeometries{
-    Geometry{4608, 4608, 307U},   Geometry{5120, 4608, 311U},  Geometry{5120, 6144, 313U},
-    Geometry{5120, 10240, 317U},  Geometry{5120, 17408, 331U}, Geometry{5120, 25600, 337U},
-    Geometry{6144, 5120, 347U},   Geometry{14336, 5120, 349U}, Geometry{34816, 5120, 353U},
-    Geometry{248320, 5120, 359U}};
+    Geometry{4608, 4608, 307U},  Geometry{5120, 4608, 311U},  Geometry{5120, 6144, 313U},
+    Geometry{5120, 10240, 317U}, Geometry{5120, 17408, 331U}, Geometry{5120, 25600, 337U},
+    Geometry{6144, 5120, 347U},  Geometry{6656, 33280, 379U}, Geometry{14336, 5120, 349U},
+    Geometry{34816, 5120, 353U}, Geometry{248320, 5120, 359U}};
 
 int q8_a16_biased_activation(std::int32_t selected_n = 0, std::int32_t selected_k = 0) {
     int failures = 0;
     for (const auto& shape : kBiasedGeometries) {
         if (selected_n != 0 && (shape.n != selected_n || shape.k != selected_k)) continue;
         std::vector<Invocation> calls;
-        for (int t : {1,  8,   16,  24,  32,  40,  48,  49,  56,  64,
-                      65, 80,  96,  112, 128, 129, 160, 192, 193, 256,
-                      512, 1024}) {
+        for (int t : {1,  8,  16,  24,  32,  40,  48,  49,  56,  64,  65,
+                      80, 96, 112, 128, 129, 160, 192, 193, 256, 512, 1024}) {
             calls.push_back({t});
         }
         failures += run_shape("Q8_A16_biased", ActivationCompute::A16, make_q8_g32_fp16_weight,
