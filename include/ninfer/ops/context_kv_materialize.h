@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/ops/draft_rope_profile.h"
 
 #include <cuda_runtime.h>
 
@@ -47,11 +48,14 @@ struct ContextKVMaterializeExecutionEnvelope {
  *
  *   k_raw = linear(context[:,i,b], key_weight[l])
  *   v_raw = linear(context[:,i,b], value_weight[l])     // represented BF16
- *   inv   = 1 / sqrt(sum_d k_raw[h,d]^2 / 128 + 1e-6)
+ *   inv   = 1 / sqrt(sum_d k_raw[h,d]^2 / 128 + eps)
  *   n[d]  = k_raw[h,d] * inv * key_norm_weight[l][d]
- *   angle(j) = positions[i,b] * (1e7)^(-2*j/128), 0<=j<64
+ *   angle(j) = positions[i,b] * theta^(-2*j/128), 0<=j<64
  *   k[j]     = n[j]    * cos(angle(j)) - n[j+64] * sin(angle(j))
  *   k[j+64]  = n[j+64] * cos(angle(j)) + n[j]    * sin(angle(j))
+ *
+ * (eps, theta) are the registered `profile`'s (draft_rope_profile.h): (1e-6, 1e7) for Qwen3.5's
+ * drafters, (1e-5, 5e5) for Muse Glimmer's.
  *
  * K and V are both stored as BF16 (round-to-nearest-even) from represented BF16 v_raw at
  * absolute position positions[i,b] modulo 2048 in lane state_slots[b]. Columns i>=counts[b] have no
@@ -70,7 +74,8 @@ struct ContextKVMaterializeExecutionEnvelope {
 void context_kv_materialize(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
-    ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream);
+    ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
+    DraftRopeProfile profile = DraftRopeProfile::Qwen3_5);
 
 /**
  * Return transient capacity for every registered W in the inclusive interval at the exact batch

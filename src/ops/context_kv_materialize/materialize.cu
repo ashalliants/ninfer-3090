@@ -36,6 +36,10 @@ struct DeviceLayerView {
     static_assert(std::is_same_v<decltype(cache_v), KvValueCodeT<KvCacheStorage::BFloat16>*>,
                   "context KV cache V plane must match the BF16 storage: V is symmetric with K here");
     std::int32_t padded_capacity;
+    // The drafter's norm/RoPE profile (ops::DraftRopeProfile): key RMSNorm epsilon and the RoPE
+    // frequency table dflash_rope_sincos reads.
+    float key_epsilon;
+    std::int32_t rope_table;
 };
 
 struct DeviceLayers {
@@ -49,14 +53,14 @@ __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerVi
     const int j    = lane * 2;
     float x0 = input[j], x1 = input[j + 1], y0 = input[j + 64], y1 = input[j + 65];
     float sum           = warp_reduce_sum(x0 * x0 + x1 * x1 + y0 * y0 + y1 * y1);
-    const float inverse = rsqrtf(__shfl_sync(0xffffffffU, sum, 0) / 128.0f + 1.e-6f);
+    const float inverse = rsqrtf(__shfl_sync(0xffffffffU, sum, 0) / 128.0f + layer.key_epsilon);
     x0 *= inverse * __bfloat162float(layer.key_norm[j]);
     x1 *= inverse * __bfloat162float(layer.key_norm[j + 1]);
     y0 *= inverse * __bfloat162float(layer.key_norm[j + 64]);
     y1 *= inverse * __bfloat162float(layer.key_norm[j + 65]);
     float sin0, cos0, sin1, cos1;
-    dflash_rope_sincos(positions, column, j, &sin0, &cos0);
-    dflash_rope_sincos(positions, column, j + 1, &sin1, &cos1);
+    dflash_rope_sincos(positions, column, j, &sin0, &cos0, layer.rope_table);
+    dflash_rope_sincos(positions, column, j + 1, &sin1, &cos1, layer.rope_table);
     const auto dst = 128LL * ((positions[column] & 2047) + (long long)layer.padded_capacity *
                                                                (head + 8 * slots[column / width]));
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
@@ -434,7 +438,8 @@ __global__ __launch_bounds__(256) void context_kv_key_post_kernel(
 }
 
 DeviceLayers make_device_layers(
-    const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers) {
+    const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
+    DraftRopeProfile profile) {
     DeviceLayers result{};
     for (int index = 0; index < kLayers; ++index) {
         const ContextKVMaterializeLayerView& source = layers[static_cast<std::size_t>(index)];
@@ -447,6 +452,8 @@ DeviceLayers make_device_layers(
             static_cast<__nv_bfloat16*>(source.cache.k.data),
             static_cast<__nv_bfloat16*>(source.cache.v.data),
             static_cast<std::int32_t>(source.cache.padded_capacity),
+            draft_rope_constants(profile).epsilon,
+            static_cast<std::int32_t>(profile),
         };
     }
     return result;
@@ -498,8 +505,8 @@ void context_kv_materialize_launch(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
     ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
-    const Tensor& key_scratch, cudaStream_t stream) {
-    const DeviceLayers device_layers = make_device_layers(layers);
+    const Tensor& key_scratch, DraftRopeProfile profile, cudaStream_t stream) {
+    const DeviceLayers device_layers = make_device_layers(layers, profile);
     const bool scratch_keys =
         context.ne[0] == 6656
             ? launch_projection<6656>(context, positions, counts, state_slots, device_layers,

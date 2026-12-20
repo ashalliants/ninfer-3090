@@ -19,7 +19,7 @@ namespace ninfer::ops {
  */
 [[nodiscard]] std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
     std::int32_t min_width, std::int32_t max_width, std::int32_t min_batch_size,
-    std::int32_t max_batch_size, std::int32_t hidden = 5120);
+    std::int32_t max_batch_size, std::int32_t hidden);
 
 /**
  * Op: rmsnorm_dynamic_grouped_conv_prepare
@@ -77,7 +77,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  */
 [[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
-    std::int32_t min_batch_size, std::int32_t max_batch_size, std::int32_t hidden = 5120);
+    std::int32_t min_batch_size, std::int32_t max_batch_size, std::int32_t hidden);
 
 /**
  * Op: linear_dynamic_grouped_conv_add

@@ -133,7 +133,7 @@ void context_kv_materialize(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
     ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace,
-    cudaStream_t stream) {
+    cudaStream_t stream, DraftRopeProfile profile) {
     const std::int32_t hidden = context.ne[0];
     const std::int32_t width  = context.ne[1];
     const std::int32_t batch  = context.ne[2];
@@ -173,7 +173,7 @@ void context_kv_materialize(
     if (detail::context_kv_materialize_uses_scratch(route))
         key_scratch = allocate_key_scratch(workspace, columns);
     detail::context_kv_materialize_launch(context, positions, counts, state_slots, layers, envelope,
-                                          route, key_scratch, stream);
+                                          route, key_scratch, profile, stream);
 }
 
 } // namespace ninfer::ops
