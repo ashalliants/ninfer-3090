@@ -41,6 +41,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -49,8 +50,6 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kWarps        = 8;  // per row group
-constexpr int kRowsPerCta   = 32; // per row group
 constexpr int kBlockBytes   = 144;
 constexpr int kQuantThreads = 256;
 
@@ -99,91 +98,109 @@ __device__ __forceinline__ void pair_scales(uint4 header, int j, float (&scale)[
     }
 }
 
-// The activation codes and (d, d * sum) pairs of a sub-block pair, for every column tile.
-template <int NT>
-struct Activations {
-    int b[NT][2][2];     // [tile][sub-block][register]
-    float2 xs[NT][2][2]; // [tile][sub-block][column 2 l / 2 l + 1]
-};
+// An int32 product sum as FP32, exactly, on the integer and FP32 pipes rather than the conversion
+// unit (a quarter of their rate on sm_86, where it bounded the wide column tiles): for |v| < 2^22,
+// the float with bits 0x4B400000 + v is 1.5 * 2^23 + v. A sub-block's sum is at most 32 * 15 * 127
+// in magnitude, so the result equals static_cast<float>(v) bit for bit.
+__device__ __forceinline__ float exact_float(int v) {
+    return __int_as_float(0x4B400000 + v) - 12582912.0F;
+}
 
-// One sub-block pair of a lane's four rows: the stage's codes, the rows' d * sc and dmin * m
-// ([m tile][row half][sub-block]) and the activations, in the GEMV's FP32 order.
-template <int NT>
-__device__ __forceinline__ void compute_pair(const uint2 (&codes)[2][2], const float (&scale)[2][2][2],
-                                             const float (&offset)[2][2][2], const Activations<NT>& act,
-                                             float (&acc)[2][NT][4]) {
+// One sub-block pair of a lane's rows (g and g + 8 of each of its M m16 tiles) for one column tile:
+// the stage's codes (as A fragments), the rows' d * sc and dmin * m ([m tile][row half][sub-block])
+// and the tile's activations, in the GEMV's FP32 order.
+template <int M>
+__device__ __forceinline__ void compute_tile(const int (&a)[M][2][4], const float (&scale)[M][2][2],
+                                             const float (&offset)[M][2][2], const int (&b)[2][2],
+                                             const float2 (&xs)[2][2], float (&acc)[M][4]) {
 #pragma unroll
-    for (int m = 0; m < 2; ++m)
+    for (int m = 0; m < M; ++m)
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
-            const int shift = 4 * s;
-            const int a[4]  = {
-                static_cast<int>((codes[m][0].x >> shift) & 0x0F0F0F0FU),
-                static_cast<int>((codes[m][1].x >> shift) & 0x0F0F0F0FU),
-                static_cast<int>((codes[m][0].y >> shift) & 0x0F0F0F0FU),
-                static_cast<int>((codes[m][1].y >> shift) & 0x0F0F0F0FU),
-            };
+            int c[4];
+            mma_s8_fresh(c, a[m][s], b[s][0], b[s][1]);
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                int c[4];
-                mma_s8_fresh(c, a, act.b[nt][s][0], act.b[nt][s][1]);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int h      = i >> 1;
-                    const float2 col = act.xs[nt][s][i & 1];
-                    acc[m][nt][i] += scale[m][h][s] * (col.x * static_cast<float>(c[i]));
-                    acc[m][nt][i] -= offset[m][h][s] * col.y;
-                }
+            for (int i = 0; i < 4; ++i) {
+                const int h      = i >> 1;
+                const float2 col = xs[s][i & 1];
+                acc[m][i] += scale[m][h][s] * (col.x * exact_float(c[i]));
+                acc[m][i] -= offset[m][h][s] * col.y;
             }
         }
 }
 
-// A stage is two Q4_K blocks of K: the CTA's 64 rows of weights, and every column's activation
-// codes and (d, d * sum) pairs for those 512 values, all cp.async copies issued Stages - 1 stages
-// ahead. Measured on an RTX 3090 at Muse Glimmer's shapes, against a 32-row CTA that loaded the
-// activations from L2 into registers one stage ahead: with 32 rows a CTA reads as many activation
-// bytes per stage as weight bytes, and at 16 columns that wait (ncu's long scoreboard) left the
-// kernel latency-bound (gate_up 219 us, 682 GB/s; now 198 us, 757 GB/s; 8 columns 194 -> 186 us).
-constexpr int kStageBlocks   = 2;
-constexpr int kStageRowBytes = kStageBlocks * kBlockBytes; // 288
-constexpr int kTileGroups      = 2;
-constexpr int kTileRows        = kTileGroups * kRowsPerCta;       // 64
-constexpr int kTileWarps       = kTileGroups * kWarps;            // 16
-constexpr int kTileThreads     = kTileWarps * 32;                 // 512
-constexpr int kTileWeightBytes = kTileRows * kStageRowBytes;      // 18432
-constexpr int kTileSubBlocks   = 8 * kStageBlocks;                // 16 per stage
-// A column's codes for a stage are 512 bytes; 32 more of padding put the eight columns a quad
-// group reads (lane g takes column g) on different banks.
-constexpr int kTileCodeBytes   = 32 * kTileSubBlocks;             // 512
-constexpr int kTileCodeStride  = kTileCodeBytes + 32;             // 544
-constexpr int kTileScaleBytes  = kTileSubBlocks * 8;              // 128: one float2 per sub-block
-// 16 more put the four columns a lane quad reads (2 l, 2 l + 1 of each tile) on different banks.
-constexpr int kTileScaleStride = kTileScaleBytes + 16;            // 144
+// A CTA is 16 warps. Each owns 16 * MTiles rows (MTiles m16 tiles) and one 64-value sub-block pair
+// of every stage, for every column at once: a stage of StageBlocks Q4_K blocks has 4 * StageBlocks pairs, so
+// that many warps form a row group and 16 / (4 * StageBlocks) groups stack their rows. A stage is
+// the CTA's rows of weights and every column's activation codes and (d, d * sum) pairs for those
+// values, all cp.async copies issued Stages - 1 stages ahead.
+//
+// Two configurations, measured on an RTX 3090 at Muse Glimmer's shapes:
+// - up to 16 columns (NT <= 2): two-block stages, 64 rows. Against a 32-row CTA that loaded the
+//   activations from L2 into registers one stage ahead (with 32 rows a CTA reads as many activation
+//   bytes per stage as weight bytes, and at 16 columns that wait left it latency-bound): gate_up
+//   219 -> 198 us at 16 columns, 8 columns 194 -> 186 us.
+// - 17 to 32 columns (NT = 4): one-block stages, 128 rows, so a stage's activations (which grow
+//   with the columns, and are read by every CTA) stay within shared memory and are shared by twice
+//   the rows. The prefill GEMM these widths ran on before is tiled for 128 columns and cost the
+//   same at 17 as at 128 (gate_up 968 us; here 258-271 us).
+// - 33 to 64 columns (NT = 8): one-block stages and one m16 tile a warp (64 rows), whose
+//   accumulators fit the 128 registers a 512-thread CTA allows; with two m tiles they spilled.
+template <int StageBlocks, int MTiles>
+struct TileConfig {
+    static constexpr int kMTiles        = MTiles;
+    static constexpr int kPairs         = 4 * StageBlocks;         // warps per row group
+    static constexpr int kWarpsTotal    = 16;
+    static constexpr int kThreads       = kWarpsTotal * 32;        // 512
+    static constexpr int kGroups        = kWarpsTotal / kPairs;    // 2 or 4
+    static constexpr int kWarpRows      = 16 * MTiles;
+    static constexpr int kRows          = kGroups * kWarpRows;     // 64 or 128
+    static constexpr int kRowBytes      = StageBlocks * kBlockBytes;
+    // A row's stage in shared memory: two blocks (288 bytes, 72 words) put a quad group's rows on
+    // distinct banks; one block (36 words) would not, so it is padded to 40 words.
+    static constexpr int kRowStride     = StageBlocks == 2 ? kRowBytes : kRowBytes + 16;
+    static constexpr int kWeightBytes   = kRows * kRowStride;
+    static constexpr int kSubBlocks     = 8 * StageBlocks;
+    // A column's codes for a stage, plus 32 bytes of padding that put the eight columns a quad group
+    // reads (lane g takes column g) on different banks.
+    static constexpr int kCodeBytes     = 32 * kSubBlocks;
+    static constexpr int kCodeStride    = kCodeBytes + 32;
+    // One float2 per sub-block, plus 16 bytes that put the four columns a lane quad reads (2 l,
+    // 2 l + 1 of each tile) on different banks.
+    static constexpr int kScaleBytes    = 8 * kSubBlocks;
+    static constexpr int kScaleStride   = kScaleBytes + 16;
+    template <int NT>
+    static constexpr int kStageBytes = kWeightBytes + 8 * NT * (kCodeStride + kScaleStride);
+};
 
 template <int NT>
-inline constexpr int kTileStageBytes = kTileWeightBytes + 8 * NT * (kTileCodeStride + kTileScaleStride);
+using ConfigFor = TileConfig<NT <= 2 ? 2 : 1, NT <= 4 ? 2 : 1>;
 
 template <int NT, int Stages>
-__global__ void __launch_bounds__(kTileThreads, 1)
+__global__ void __launch_bounds__(512, 1)
     q4k_small_t_tile_kernel(const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
                             const float2* __restrict__ xs, __nv_bfloat16* __restrict__ out, int n,
                             int k, int t, bool residual, float* __restrict__ split_sums) {
+    using C                    = ConfigFor<NT>;
+    constexpr int kStageBlocks = C::kRowBytes / kBlockBytes;
+    constexpr int M            = C::kMTiles;
     constexpr int kCols        = 8 * NT;
-    constexpr int kStage       = kTileStageBytes<NT>;
-    constexpr int kCodesAt     = kTileWeightBytes;
-    constexpr int kScalesAt    = kCodesAt + kCols * kTileCodeStride;
-    constexpr int kWeightChunks = kTileWeightBytes / 16;          // 1152
-    constexpr int kCodeChunks   = kCols * kTileCodeBytes / 16;    // 32 per column
-    constexpr int kScaleChunks  = kCols * kTileScaleBytes / 16;   // 8 per column
+    constexpr int kStage       = C::template kStageBytes<NT>;
+    constexpr int kCodesAt     = C::kWeightBytes;
+    constexpr int kScalesAt    = kCodesAt + kCols * C::kCodeStride;
+    constexpr int kRowChunks   = C::kRowBytes / 16;
+    constexpr int kWeightChunks = C::kRows * kRowChunks;
+    constexpr int kCodeChunks   = kCols * C::kCodeBytes / 16;
+    constexpr int kScaleChunks  = kCols * C::kScaleBytes / 16;
     constexpr int kAllChunks    = kWeightChunks + kCodeChunks + kScaleChunks;
-    constexpr int kChunks       = (kAllChunks + kTileThreads - 1) / kTileThreads;
+    constexpr int kChunks       = (kAllChunks + C::kThreads - 1) / C::kThreads;
     extern __shared__ __align__(16) unsigned char tile_bytes[];
 
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, l = lane % 4;
-    const int group = warp / kWarps, gw = warp % kWarps;
-    const int row0   = static_cast<int>(blockIdx.x) * kTileRows;
+    const int group = warp / C::kPairs, gw = warp % C::kPairs;
+    const int row0   = static_cast<int>(blockIdx.x) * C::kRows;
     const int blocks = k / 256;
     const int all_stages = blocks / kStageBlocks;
     const int split      = static_cast<int>(blockIdx.z);
@@ -192,43 +209,43 @@ __global__ void __launch_bounds__(kTileThreads, 1)
     const int groups = k / 32;
     const std::size_t row_bytes = static_cast<std::size_t>(blocks) * kBlockBytes;
 
-    // This thread's chunks (chunk threadIdx.x + kTileThreads c), addressed once: a stage moves a
-    // weight chunk kStageRowBytes along its row, a code chunk kTileCodeBytes along its column and
-    // a scale chunk kTileSubBlocks pairs along its column. A column past t is zero-filled without
-    // a read (its sums are never stored): copying a live column there sent every CTA's dead
-    // columns to the same L2 lines, and 9 columns ran a third slower than 16.
+    // This thread's chunks (chunk threadIdx.x + kThreads c), addressed once: a stage moves a weight
+    // chunk kRowBytes along its row, a code chunk kCodeBytes along its column and a scale chunk
+    // kSubBlocks pairs along its column. A column past t is zero-filled without a read (its sums are
+    // never stored): copying a live column there sent every CTA's dead columns to the same L2 lines,
+    // and 9 columns ran a third slower than 16.
     const std::uint8_t* chunk_src[kChunks];
     int chunk_dst[kChunks], chunk_step[kChunks], chunk_bytes[kChunks];
     bool chunk_live[kChunks];
 #pragma unroll
     for (int c = 0; c < kChunks; ++c) {
-        int chunk     = static_cast<int>(threadIdx.x) + kTileThreads * c;
+        int chunk     = static_cast<int>(threadIdx.x) + C::kThreads * c;
         chunk_live[c] = chunk < kAllChunks;
         if (!chunk_live[c]) chunk = 0;
         if (chunk < kWeightChunks) {
-            const int r = chunk / (kStageRowBytes / 16), o = 16 * (chunk % (kStageRowBytes / 16));
+            const int r = chunk / kRowChunks, o = 16 * (chunk % kRowChunks);
             chunk_src[c]  = w + static_cast<std::size_t>(row0 + r) * row_bytes +
-                           static_cast<std::size_t>(first) * kStageRowBytes + o;
-            chunk_dst[c]   = r * kStageRowBytes + o;
-            chunk_step[c]  = kStageRowBytes;
+                           static_cast<std::size_t>(first) * C::kRowBytes + o;
+            chunk_dst[c]   = r * C::kRowStride + o;
+            chunk_step[c]  = C::kRowBytes;
             chunk_bytes[c] = 16;
         } else if (chunk < kWeightChunks + kCodeChunks) {
             const int e = chunk - kWeightChunks;
-            const int col = e / (kTileCodeBytes / 16), o = 16 * (e % (kTileCodeBytes / 16));
+            const int col = e / (C::kCodeBytes / 16), o = 16 * (e % (C::kCodeBytes / 16));
             const int live = min(col, t - 1);
             chunk_src[c]  = reinterpret_cast<const std::uint8_t*>(xq) + static_cast<std::size_t>(live) * k +
-                           static_cast<std::size_t>(first) * kTileCodeBytes + o;
-            chunk_dst[c]   = kCodesAt + col * kTileCodeStride + o;
-            chunk_step[c]  = kTileCodeBytes;
+                           static_cast<std::size_t>(first) * C::kCodeBytes + o;
+            chunk_dst[c]   = kCodesAt + col * C::kCodeStride + o;
+            chunk_step[c]  = C::kCodeBytes;
             chunk_bytes[c] = col < t ? 16 : 0;
         } else {
             const int e = chunk - kWeightChunks - kCodeChunks;
-            const int col = e / (kTileScaleBytes / 16), o = 16 * (e % (kTileScaleBytes / 16));
+            const int col = e / (C::kScaleBytes / 16), o = 16 * (e % (C::kScaleBytes / 16));
             const int live = min(col, t - 1);
             chunk_src[c]  = reinterpret_cast<const std::uint8_t*>(xs + static_cast<std::size_t>(live) * groups) +
-                           static_cast<std::size_t>(first) * kTileScaleBytes + o;
-            chunk_dst[c]   = kScalesAt + col * kTileScaleStride + o;
-            chunk_step[c]  = kTileScaleBytes;
+                           static_cast<std::size_t>(first) * C::kScaleBytes + o;
+            chunk_dst[c]   = kScalesAt + col * C::kScaleStride + o;
+            chunk_step[c]  = C::kScaleBytes;
             chunk_bytes[c] = col < t ? 16 : 0;
         }
     }
@@ -244,13 +261,13 @@ __global__ void __launch_bounds__(kTileThreads, 1)
         }
     };
 
-    float acc[2][NT][4];
+    float acc[NT][M][4];
 #pragma unroll
-    for (int m = 0; m < 2; ++m)
+    for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
+        for (int m = 0; m < M; ++m)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[m][nt][i] = 0.0F;
+            for (int i = 0; i < 4; ++i) acc[nt][m][i] = 0.0F;
 
 #pragma unroll
     for (int s = 0; s < Stages - 1; ++s) {
@@ -266,40 +283,36 @@ __global__ void __launch_bounds__(kTileThreads, 1)
         cp_commit();
 
         const unsigned char* stage = tile_bytes + (s % Stages) * kStage;
-        const unsigned char* base  = stage + group * kRowsPerCta * kStageRowBytes + local_block * kBlockBytes;
-        Activations<NT> act;
+        const unsigned char* base  = stage + group * C::kWarpRows * C::kRowStride + local_block * kBlockBytes;
+        // The pair's codes as A fragments (lane (g, l) reads eight code bytes of rows g, g + 8 of each
+        // m tile; low nibbles are sub-block 2 j, high nibbles 2 j + 1).
+        int a[M][2][4];
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
+        for (int m = 0; m < M; ++m) {
+            uint2 codes[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const uint2 v = *reinterpret_cast<const uint2*>(stage + kCodesAt + (8 * nt + g) * kTileCodeStride +
-                                                                32 * (sub_local + h) + 8 * l);
-                act.b[nt][h][0] = static_cast<int>(v.x);
-                act.b[nt][h][1] = static_cast<int>(v.y);
+                codes[h] = *reinterpret_cast<const uint2*>(base + (16 * m + 8 * h + g) * C::kRowStride + 16 +
+                                                           32 * j + 8 * l);
             }
 #pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const float4 v = *reinterpret_cast<const float4*>(
-                    stage + kScalesAt + (8 * nt + 2 * l + c) * kTileScaleStride + 8 * sub_local);
-                act.xs[nt][0][c] = make_float2(v.x, v.y);
-                act.xs[nt][1][c] = make_float2(v.z, v.w);
+            for (int sb = 0; sb < 2; ++sb) {
+                const int shift = 4 * sb;
+                a[m][sb][0]     = static_cast<int>((codes[0].x >> shift) & 0x0F0F0F0FU);
+                a[m][sb][1]     = static_cast<int>((codes[1].x >> shift) & 0x0F0F0F0FU);
+                a[m][sb][2]     = static_cast<int>((codes[0].y >> shift) & 0x0F0F0F0FU);
+                a[m][sb][3]     = static_cast<int>((codes[1].y >> shift) & 0x0F0F0F0FU);
             }
         }
-        uint2 codes[2][2];
-#pragma unroll
-        for (int m = 0; m < 2; ++m)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                codes[m][h] = *reinterpret_cast<const uint2*>(base + (16 * m + 8 * h + g) * kStageRowBytes +
-                                                              16 + 32 * j + 8 * l);
-            }
         float own_scale[2], own_offset[2];
         // Lane L decodes row L's header (rows L and L + 8 share banks, so a quad taking its own four
-        // rows conflicted four ways) and each lane fetches its four rows' scales from their lanes.
-        pair_scales(*reinterpret_cast<const uint4*>(base + lane * kStageRowBytes), j, own_scale, own_offset);
-        float scale[2][2][2], offset[2][2][2];
+        // rows conflicted four ways; with one m tile lanes L and L + 16 decode the same row) and each
+        // lane fetches its rows' scales from their lanes.
+        pair_scales(*reinterpret_cast<const uint4*>(base + (lane % C::kWarpRows) * C::kRowStride), j, own_scale,
+                    own_offset);
+        float scale[M][2][2], offset[M][2][2];
 #pragma unroll
-        for (int m = 0; m < 2; ++m)
+        for (int m = 0; m < M; ++m)
 #pragma unroll
             for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -307,36 +320,64 @@ __global__ void __launch_bounds__(kTileThreads, 1)
                     scale[m][h][sb]  = __shfl_sync(0xFFFFFFFFU, own_scale[sb], 16 * m + 8 * h + g);
                     offset[m][h][sb] = __shfl_sync(0xFFFFFFFFU, own_offset[sb], 16 * m + 8 * h + g);
                 }
-        compute_pair(codes, scale, offset, act, acc);
+        // Each column tile's activations are read just before its products, so the registers they
+        // take do not grow with the columns.
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            int b[2][2];
+            float2 cols[2][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint2 v = *reinterpret_cast<const uint2*>(stage + kCodesAt + (8 * nt + g) * C::kCodeStride +
+                                                                32 * (sub_local + h) + 8 * l);
+                b[h][0] = static_cast<int>(v.x);
+                b[h][1] = static_cast<int>(v.y);
+            }
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const float4 v = *reinterpret_cast<const float4*>(
+                    stage + kScalesAt + (8 * nt + 2 * l + c) * C::kScaleStride + 8 * sub_local);
+                cols[0][c] = make_float2(v.x, v.y);
+                cols[1][c] = make_float2(v.z, v.w);
+            }
+            compute_tile(a, scale, offset, b, cols, acc[nt]);
+        }
     }
     cp_wait<0>();
     __syncthreads();
 
-    // The stages are free: reduce each group's warps through the same shared memory, in
-    // warp order (the order of their K slices within a stage).
-    auto* partial = reinterpret_cast<float(*)[kWarps][kRowsPerCta][kCols]>(tile_bytes);
+    // The stages are free: reduce each group's warps through the same shared memory, in warp order
+    // (the order of their K slices within a stage), up to 16 columns at a time.
+    constexpr int kChunkTiles = NT < 2 ? NT : 2;
+    constexpr int kChunkCols  = 8 * kChunkTiles;
+    auto* partial = reinterpret_cast<float(*)[C::kPairs][C::kWarpRows][kChunkCols]>(tile_bytes);
 #pragma unroll
-    for (int m = 0; m < 2; ++m)
+    for (int chunk = 0; chunk < NT / kChunkTiles; ++chunk) {
+        if (chunk > 0) __syncthreads();
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
+        for (int ct = 0; ct < kChunkTiles; ++ct)
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                partial[group][gw][16 * m + 8 * (i >> 1) + g][8 * nt + 2 * l + (i & 1)] = acc[m][nt][i];
-    __syncthreads();
-    for (int e = static_cast<int>(threadIdx.x); e < kTileRows * kCols; e += kTileThreads) {
-        const int r = e / kCols, c = e % kCols;
-        if (c >= t) continue;
-        const int rg = r / kRowsPerCta, rr = r % kRowsPerCta;
-        float sum = 0.0F;
+            for (int m = 0; m < M; ++m)
 #pragma unroll
-        for (int v = 0; v < kWarps; ++v) sum += partial[rg][v][rr][c];
-        if (gridDim.z > 1) {
-            split_sums[(static_cast<std::size_t>(split) * t + c) * n + row0 + r] = sum;
-            continue;
+                for (int i = 0; i < 4; ++i)
+                    partial[group][gw][16 * m + 8 * (i >> 1) + g][8 * ct + 2 * l + (i & 1)] =
+                        acc[chunk * kChunkTiles + ct][m][i];
+        __syncthreads();
+        for (int e = static_cast<int>(threadIdx.x); e < C::kRows * kChunkCols; e += C::kThreads) {
+            const int r = e / kChunkCols, c = chunk * kChunkCols + e % kChunkCols;
+            if (c >= t) continue;
+            const int rg = r / C::kWarpRows, rr = r % C::kWarpRows;
+            float sum = 0.0F;
+#pragma unroll
+            for (int v = 0; v < C::kPairs; ++v) sum += partial[rg][v][rr][c - chunk * kChunkCols];
+            if (gridDim.z > 1) {
+                split_sums[(static_cast<std::size_t>(split) * t + c) * n + row0 + r] = sum;
+                continue;
+            }
+            __nv_bfloat16* dst = out + static_cast<std::size_t>(c) * n + row0 + r;
+            if (residual) sum += __bfloat162float(*dst);
+            *dst = __float2bfloat16_rn(sum);
         }
-        __nv_bfloat16* dst = out + static_cast<std::size_t>(c) * n + row0 + r;
-        if (residual) sum += __bfloat162float(*dst);
-        *dst = __float2bfloat16_rn(sum);
     }
 }
 
@@ -352,29 +393,41 @@ __global__ void __launch_bounds__(256)
     out[e] = __float2bfloat16_rn(sum);
 }
 
-// How a shape runs, measured on an RTX 3090 at Muse Glimmer's shapes. Long K over few row tiles
-// (down: 104 tiles of 39 stages) splits K for about four waves of CTAs, at least eight stages a
-// split (3 splits: 135 -> 115 us at 16 columns); a split of a shorter K costs more in its reduce
-// than it gains. Short K (the attention output's 8 stages) pipelines two stages, the rest three.
+// How a shape runs. Long K over few row tiles (down: 104 tiles of 39 stages) splits K for about
+// four waves of CTAs, at least eight stages a split (3 splits: 135 -> 115 us at 16 columns); a split
+// of a shorter K costs more in its reduce than it gains. Short K (the attention output's 8 stages)
+// pipelines two stages, the rest three. Measured on an RTX 3090 at 16 columns; the wide
+// configurations keep the rule in blocks.
 struct TilePlan {
     int splits;
     int stages;
 };
 
+template <int NT>
 TilePlan tile_plan(std::int32_t n, std::int32_t k) {
-    const int tiles  = n / kTileRows;
-    const int stages = k / 256 / kStageBlocks;
-    int splits       = 1;
-    if (stages >= 24) {
+    using C                = ConfigFor<NT>;
+    constexpr int kBlocks  = C::kRowBytes / kBlockBytes; // a stage's blocks
+    // Both wide configurations split K alike (by 128-row tiles), so a column's sums, and bits, are
+    // the same at every width from 17 to 64.
+    const int tiles        = n / (NT <= 2 ? C::kRows : ConfigFor<4>::kRows);
+    const int stages       = k / 256 / kBlocks;
+    int splits             = 1;
+    if (stages >= 48 / kBlocks) {
         while (tiles * (splits + 1) <= 4 * 82 && stages / (splits + 1) >= 8) ++splits;
     }
-    return {splits, stages < 12 ? 2 : 3};
+    // Two stages of the widest tile fill what one SM's shared memory allows.
+    const int pipeline = NT >= 8 ? 2 : (stages < 24 / kBlocks ? 2 : 3);
+    return {splits, pipeline};
 }
 
 template <int NT, int Stages>
 void launch_tile(dim3 grid, const std::uint8_t* w, const std::int8_t* xq, const float2* xs,
                  __nv_bfloat16* out, int n, int k, int t, bool residual, float* sums, cudaStream_t stream) {
-    constexpr int bytes = Stages * kTileStageBytes<NT>;
+    using C             = ConfigFor<NT>;
+    constexpr int bytes = Stages * C::template kStageBytes<NT>;
+    static_assert(bytes <= 99 * 1024, "a tile's stages fit one SM's shared memory");
+    static_assert(C::kGroups * C::kPairs * C::kWarpRows * 16 * sizeof(float) <= bytes,
+                  "the partial sums reuse the stage buffers");
     // Above 48 KB of dynamic shared memory a kernel must opt in, per function and device (the
     // lambda's type is this instantiation's own, so configure_cuda_device_once keys it per NT and
     // Stages as well).
@@ -383,32 +436,71 @@ void launch_tile(dim3 grid, const std::uint8_t* w, const std::int8_t* xq, const 
                                     bytes);
     });
     q4k_small_t_tile_kernel<NT, Stages>
-        <<<grid, kTileThreads, bytes, stream>>>(w, xq, xs, out, n, k, t, residual, sums);
+        <<<grid, C::kThreads, bytes, stream>>>(w, xq, xs, out, n, k, t, residual, sums);
 }
 
-static_assert(kTileGroups * kWarps * kRowsPerCta * 16 * sizeof(float) <= 2 * kTileStageBytes<1>,
-              "the partial sums reuse the stage buffers");
+template <int NT>
+void launch_planned(const std::uint8_t* w, const std::int8_t* xq, const float2* xs, __nv_bfloat16* out, int n,
+                    int k, int t, bool residual, WorkspaceArena& workspace, cudaStream_t stream) {
+    using C             = ConfigFor<NT>;
+    const TilePlan plan = tile_plan<NT>(n, k);
+    float* sums         = plan.splits > 1
+                              ? static_cast<float*>(workspace
+                                                        .alloc_bytes(static_cast<std::size_t>(plan.splits) * t *
+                                                                         n * sizeof(float),
+                                                                     256)
+                                                        .data)
+                              : nullptr;
+    const dim3 grid(static_cast<unsigned>(n / C::kRows), 1, static_cast<unsigned>(plan.splits));
+    if constexpr (NT >= 8) {
+        launch_tile<NT, 2>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
+    } else {
+        if (plan.stages == 2) launch_tile<NT, 2>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
+        else launch_tile<NT, 3>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
+    }
+    if (plan.splits > 1) {
+        q4k_small_t_reduce_kernel<<<(n * t + 255) / 256, 256, 0, stream>>>(sums, out, n, t, plan.splits,
+                                                                          residual);
+    }
+}
+
+int tile_columns(std::int32_t t) { return t <= 8 ? 1 : (t <= 16 ? 2 : (t <= 32 ? 4 : 8)); }
+
+int splits_for(std::int32_t n, std::int32_t k, std::int32_t t) {
+    switch (tile_columns(t)) {
+    case 1: return tile_plan<1>(n, k).splits;
+    case 2: return tile_plan<2>(n, k).splits;
+    case 4: return tile_plan<4>(n, k).splits;
+    default: return tile_plan<8>(n, k).splits;
+    }
+}
 
 } // namespace
 
 std::size_t ggml_q4k_small_t_workspace_bytes(std::int32_t n, std::int32_t k, std::int32_t t) {
     // The codes, the (d, d * sum) pairs and the K splits' FP32 sums, each from its own 256-byte
-    // aligned allocation (and its slack).
+    // aligned allocation (and its slack). The splits depend on the configuration, so the sums take
+    // the larger of the widest call and the widest narrow-configuration call.
     const std::size_t codes = static_cast<std::size_t>(t) * k;
     const std::size_t pairs = static_cast<std::size_t>(t) * (k / 32) * sizeof(float2);
-    const int splits        = tile_plan(n, k).splits;
-    const std::size_t sums  = splits > 1 ? static_cast<std::size_t>(splits) * t * n * sizeof(float) : 0;
+    std::size_t sums        = 0;
+    for (const std::int32_t width : {std::min<std::int32_t>(t, 16), t}) {
+        const int splits = splits_for(n, k, width);
+        if (splits > 1) sums = std::max(sums, static_cast<std::size_t>(splits) * width * n * sizeof(float));
+    }
     return (codes + 255) / 256 * 256 + (pairs + 255) / 256 * 256 + (sums + 255) / 256 * 256 + 768;
 }
 
 bool ggml_q4k_small_t_supported(std::int32_t n, std::int32_t k, std::int32_t t) {
     static_assert([] {
         for (const auto& shape : kGgmlQ4kSmallTShapes) {
-            if (shape.n % kTileRows != 0 || shape.k % (256 * kStageBlocks) != 0) { return false; }
+            if (shape.n % ConfigFor<2>::kRows != 0 || shape.k % 512 != 0) { return false; }
         }
         return true;
     }(), "every small-T shape is whole 64-row tiles of whole two-block stages");
-    return t >= 2 && t <= kGgmlQ4kSmallTMaxTokens && ggml_q4k_small_t_registered(n, k);
+    if (t < 2 || t > kGgmlQ4kSmallTMaxTokens || !ggml_q4k_small_t_registered(n, k)) { return false; }
+    // Beyond 16 columns the tiles are 128 rows: the vocabulary head (1578.5 of them) keeps MMQ there.
+    return t <= 16 || (n % ConfigFor<4>::kRows == 0 && n % ConfigFor<8>::kRows == 0);
 }
 
 void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
@@ -424,25 +516,11 @@ void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv
     const int groups = t * (k / 32);
     q4k_small_t_quantize_kernel<<<(groups + kQuantThreads - 1) / kQuantThreads, kQuantThreads, 0,
                                   stream>>>(x, groups, xq, xs);
-    const TilePlan plan = tile_plan(n, k);
-    float* sums         = plan.splits > 1
-                              ? static_cast<float*>(workspace
-                                                        .alloc_bytes(static_cast<std::size_t>(plan.splits) * t *
-                                                                         n * sizeof(float),
-                                                                     256)
-                                                        .data)
-                              : nullptr;
-    const dim3 grid(static_cast<unsigned>(n / kTileRows), 1, static_cast<unsigned>(plan.splits));
-    if (t <= 8) {
-        if (plan.stages == 2) launch_tile<1, 2>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
-        else launch_tile<1, 3>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
-    } else {
-        if (plan.stages == 2) launch_tile<2, 2>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
-        else launch_tile<2, 3>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
-    }
-    if (plan.splits > 1) {
-        q4k_small_t_reduce_kernel<<<(n * t + 255) / 256, 256, 0, stream>>>(sums, out, n, t, plan.splits,
-                                                                          residual);
+    switch (tile_columns(t)) {
+    case 1: launch_planned<1>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    case 2: launch_planned<2>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    case 4: launch_planned<4>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    default: launch_planned<8>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -32,14 +32,15 @@
 // call's bits at every width 1..16 (the column-identity check below runs to 16 where it covers K).
 //
 // The small-T Q4_K route (ggml_q4k_small_t.cu) at Muse Glimmer 1.5's shapes (kGgmlQ4kSmallTShapes,
-// T = 2..16, not on sm_70): within the FP64 criterion at every width it takes (2..8 and 9 from the
-// list above, plus 12 and 16), its workspace in the capacity query, and column for column the
-// 16-column call's bits at every width 2..15 (its sums do not depend on the column count). It is
-// not the dp4a GEMV's order, so those shapes skip the T = 1 column identity and the emulation's
-// bits at T = 2..16; T = 1 keeps both.
+// T = 2..16, and 17..64 where N is whole 128-row tiles; not on sm_70): within the FP64 criterion at
+// every width it takes from the list above (2..9, 63 and 64) plus 12, 16, 40 and 64, its workspace
+// in the capacity query, and column for column the widest call's bits within each of its two
+// configurations (2..15 against 16, 17..63 against 64: its sums do not depend on the column count
+// within one). It is not the dp4a GEMV's order, so those shapes skip the T = 1 column identity and
+// the emulation's bits at T = 2..16; T = 1 keeps both.
 //
-// The prefill Q4_K route (ggml_q4k_gemm.cu) at the same shapes beyond 16 columns: within the FP64
-// criterion at T = 63, 64, 65 and 300, and column for column the 300-column call's bits at the
+// The prefill Q4_K route (ggml_q4k_gemm.cu) at the same shapes beyond 64 columns: within the FP64
+// criterion at T = 65 and 300, and column for column the 300-column call's bits at the
 // others (a column's sums do not depend on the column count or the CTA it falls in). It is not
 // MMQ's order, so it skips the emulation's bits. Its warps take a fast path when every block header
 // of their rows has unit sub-block scales and mins (Muse Glimmer's re-encoded QAT codes), which the
@@ -360,7 +361,7 @@ std::vector<T> gather_rows(const std::vector<T>& full, std::int32_t n, std::int3
     return out;
 }
 
-// The calls the small-T Q4_K route takes (2..16 columns at its registered shapes, not on sm_70).
+// The calls the small-T Q4_K route takes (2..64 columns at its registered shapes, not on sm_70).
 bool small_t_call(QType format, std::int32_t n, std::int32_t k, std::int32_t t) {
 #if defined(NINFER_SM70)
     (void)format, (void)n, (void)k, (void)t;
@@ -370,7 +371,7 @@ bool small_t_call(QType format, std::int32_t n, std::int32_t k, std::int32_t t) 
 #endif
 }
 
-// The calls the prefill Q4_K route takes (beyond 16 columns at the small-T route's shapes, not on sm_70).
+// The calls the prefill Q4_K route takes (beyond 64 columns at the small-T route's shapes, not on sm_70).
 bool prefill_call(QType format, std::int32_t n, std::int32_t k, std::int32_t t) {
 #if defined(NINFER_SM70)
     (void)format, (void)n, (void)k, (void)t;
@@ -557,25 +558,31 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add, bool uni
             return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
         };
         if (small_t_call(format, n, k, 2)) {
-            // The small-T route: the oracle at widths the list above skips, and every width's
-            // columns the 16-column call's bits.
-            const std::int32_t widest = ops::detail::kGgmlQ4kSmallTMaxTokens;
-            const auto reference      = one_column(0, widest);
-            for (const std::int32_t t : {12, widest}) {
-                const auto bits         = t == widest ? reference : one_column(0, t);
-                const auto checked_bits = checked(bits, t);
-                std::vector<double> got(checked_bits.size());
-                for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(checked_bits[i]);
-                failures += test::verify_reduction(label + " small-T T=" + std::to_string(t), got,
-                                                   std::span<const double>(expected.data(), got.size()),
-                                                   kGgmlQ81Criterion);
-            }
-            for (std::int32_t t = 2; t < widest; ++t) {
-                const auto bits = one_column(0, t);
-                if (!std::equal(bits.begin(), bits.end(), reference.begin())) {
-                    std::cerr << label << " small-T T=" << t << ": columns differ from the " << widest
-                              << "-column call\n";
-                    ++failures;
+            // The small-T route: the oracle at widths the list above skips, and within each of its
+            // two configurations (two-block stages to 16 columns, one-block stages from 17 to 64,
+            // where the shape is whole 128-row tiles) every width's columns the widest call's bits.
+            struct Band {
+                std::int32_t first, widest, middle;
+            };
+            for (const Band band : {Band{2, 16, 12}, Band{17, ops::detail::kGgmlQ4kSmallTMaxTokens, 40}}) {
+                if (!small_t_call(format, n, k, band.first)) continue;
+                const auto reference = one_column(0, band.widest);
+                for (const std::int32_t t : {band.middle, band.widest}) {
+                    const auto bits         = t == band.widest ? reference : one_column(0, t);
+                    const auto checked_bits = checked(bits, t);
+                    std::vector<double> got(checked_bits.size());
+                    for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(checked_bits[i]);
+                    failures += test::verify_reduction(label + " small-T T=" + std::to_string(t), got,
+                                                       std::span<const double>(expected.data(), got.size()),
+                                                       kGgmlQ81Criterion);
+                }
+                for (std::int32_t t = band.first; t < band.widest; ++t) {
+                    const auto bits = one_column(0, t);
+                    if (!std::equal(bits.begin(), bits.end(), reference.begin())) {
+                        std::cerr << label << " small-T T=" << t << ": columns differ from the " << band.widest
+                                  << "-column call\n";
+                        ++failures;
+                    }
                 }
             }
         } else {
