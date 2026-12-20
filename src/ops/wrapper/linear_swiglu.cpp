@@ -183,11 +183,16 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
                              gate_up_weight.k == 5120 && gate_up_weight.padded_shape[0] == 34816 &&
                              gate_up_weight.padded_shape[1] == 5120;
+    // Muse Glimmer 1.5's DFlash2 drafter MLP. Q8 only: the other formats never see it.
+    const bool glimmer15_shape = x.ne[0] == 6656 && out.ne[0] == 19968 &&
+                                 gate_up_weight.n == 39936 && gate_up_weight.k == 6656 &&
+                                 gate_up_weight.padded_shape[0] == 39936 &&
+                                 gate_up_weight.padded_shape[1] == 6656;
     const bool q8_shape = x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.n == 12288 &&
                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 12288 &&
                           gate_up_weight.padded_shape[1] == 2048;
     if (t <= 0 || x.ne[2] != 1 || x.ne[3] != 1 || out.ne[1] != t || out.ne[2] != 1 ||
-        out.ne[3] != 1 || (!large_shape && !q8_shape)) {
+        out.ne[3] != 1 || (!large_shape && !q8_shape && !glimmer15_shape)) {
         throw std::invalid_argument("linear_swiglu: invalid tensor shape");
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
@@ -207,9 +212,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
                            gate_up_weight.group_size == 64 && gate_up_weight.group == 64 &&
                            common_row_split;
     const bool q8_weight =
-        (q8_shape || large_shape) && gate_up_weight.qtype == QType::Q8_G32_FP16 &&
-        gate_up_weight.group_size == 32 && gate_up_weight.group == 32 &&
-        gate_up_weight.qhigh == nullptr && gate_up_weight.high_plane_bytes == 0 && common_row_split;
+        (q8_shape || large_shape || glimmer15_shape) &&
+        gate_up_weight.qtype == QType::Q8_G32_FP16 && gate_up_weight.group_size == 32 &&
+        gate_up_weight.group == 32 && gate_up_weight.qhigh == nullptr &&
+        gate_up_weight.high_plane_bytes == 0 && common_row_split;
     const bool nvfp4_weight = large_shape && gate_up_weight.qtype == QType::NVFP4;
     const bool fp8_weight   = large_shape && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
     const bool t2_weight    = large_shape && gate_up_weight.qtype == QType::T2_G128_FP16 &&
