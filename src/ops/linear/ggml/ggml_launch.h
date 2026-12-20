@@ -86,6 +86,15 @@ void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv
                              std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
                              WorkspaceArena& workspace, cudaStream_t stream);
 
+// The prefill Q4_K route (ggml_q4k_gemm.cu): more than kGgmlQ4kSmallTMaxTokens columns at the small-T
+// route's shapes, with per-block int8 activations. Needs ggml_q4k_gemm_workspace_bytes(k, t) of the
+// call's workspace, which it takes in a scope of its own.
+[[nodiscard]] bool ggml_q4k_gemm_supported(std::int32_t n, std::int32_t k, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_gemm_workspace_bytes(std::int32_t k, std::int32_t t);
+void ggml_q4k_gemm_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
+                          std::int32_t k, std::int32_t t, bool residual, WorkspaceArena& workspace,
+                          cudaStream_t stream);
+
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.
 void ggml_quantize_q8_1_launch(const __nv_bfloat16* x, std::int32_t k, std::int32_t t,

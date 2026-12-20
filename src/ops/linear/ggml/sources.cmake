@@ -7,6 +7,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/ggml_q6_k.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_q5_k.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_q4_k.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/ggml_q4k_gemm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_q4k_small_t.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_iq4_nl.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_q8_0.cu"
