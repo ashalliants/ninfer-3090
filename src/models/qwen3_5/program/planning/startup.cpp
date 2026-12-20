@@ -1063,6 +1063,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         if (std::holds_alternative<MoeConfig>(parameters.model.config().text.ffn)) {
             throw std::invalid_argument("lossy prefill supports only the dense Qwen3.5 models");
         }
+        // Muse Glimmer is dense but not a Qwen3.5 model: its scout would need the per-layer
+        // attention inputs (sliding RoPE, the folded query scale) the select path does not pass.
+        if (parameters.model.config().text.architecture == Architecture::Glimmer) {
+            throw std::invalid_argument("lossy prefill does not support Muse Glimmer");
+        }
         if (parameters.text.split_execution()) {
             throw std::invalid_argument("lossy prefill does not support a pipeline-split model");
         }

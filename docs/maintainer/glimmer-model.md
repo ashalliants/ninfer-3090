@@ -191,6 +191,8 @@ The first is the fastest; the second has the longest context.
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Launcher profiles and a published artifact: convert from Meta's checkpoint as above.
+- Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
+  attention inputs Glimmer needs (sliding RoPE, the folded query scale).
 - A faster prefill: an int8 Q4_K prefill kernel tuned for these shapes (see Performance).
 
 ## Frontend
