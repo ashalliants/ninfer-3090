@@ -140,13 +140,8 @@ Caveats:
 
 ## Known limits
 
-- **NB-003 — `max_context > 32` → `std::bad_alloc`.** The `TextProgram` fails to allocate
-  when `max_context` exceeds 32. Root cause is under investigation (workspace/arena sizing
-  for the attention op and temporaries); not yet resolved. The verification numerics above
-  were therefore taken at `max_context = 32`.
 - **NB-004 — engine/serve wiring.** The Nanbeige `TextProgram` is not yet wired into the
   engine's serve/streaming path (registry → `plan_load` → `materialize_model` → engine
   program → serve). A read-only design for the wiring is in progress.
 
-Both are tracked in the backlog and are the remaining work before the model can be served
-end-to-end.
+Tracked in the backlog; remaining work before the model can be served end-to-end.
