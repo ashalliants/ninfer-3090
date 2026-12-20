@@ -31,6 +31,8 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
 #include "ops/linear/ggml/ggml_blocks.cuh"
 #include "ops/linear/ggml/ggml_launch.h"
 #include "ops/linear/ggml/ggml_shapes.h"
@@ -69,13 +71,12 @@ __global__ void __launch_bounds__(kQuantThreads)
     dst[1]    = make_int4(words[4], words[5], words[6], words[7]);
 }
 
-__device__ __forceinline__ void mma_s8(int (&c)[4], const int (&a)[4], int b0, int b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%10,%11,%12,%13};\n"
-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0),
-          "r"(0));
+// One m16n8k32 int8 product into a fresh accumulator, through the helper that has a Volta form.
+__device__ __forceinline__ void mma_s8_fresh(int (&c)[4], const int (&a)[4], int b0, int b1) {
+    c[0] = c[1] = c[2] = c[3] = 0;
+    ops::mma_s8(c[0], c[1], c[2], c[3], static_cast<unsigned>(a[0]), static_cast<unsigned>(a[1]),
+                static_cast<unsigned>(a[2]), static_cast<unsigned>(a[3]), static_cast<unsigned>(b0),
+                static_cast<unsigned>(b1));
 }
 
 // d * sc and dmin * m of sub-blocks 2 j and 2 j + 1 from a block's 16-byte header (get_scale_min_k4).
@@ -164,7 +165,7 @@ __device__ __forceinline__ void compute_stage(const Stage<NT>& st, int j, float 
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 int c[4];
-                mma_s8(c, a, st.b[nt][s][0], st.b[nt][s][1]);
+                mma_s8_fresh(c, a, st.b[nt][s][0], st.b[nt][s][1]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int h      = i >> 1; // row g (c0, c1) or g + 8 (c2, c3)
@@ -278,13 +279,6 @@ constexpr int kStageRowBytes = kStageBlocks * kBlockBytes;            // 288
 constexpr int kStageBytes    = kRowsPerCta * kStageRowBytes;          // 9216
 constexpr int kStageChunks   = kStageBytes / 16;                      // 576
 
-__device__ __forceinline__ void cp_async16(void* smem, const void* global) {
-    const auto address = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(address), "l"(global));
-}
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 template <int NT>
 __global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 2)
@@ -313,7 +307,7 @@ __global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 2)
         const std::size_t first = static_cast<std::size_t>(stage) * kStageRowBytes;
         for (int c = static_cast<int>(threadIdx.x); c < kStageChunks; c += kThreads) {
             const int r = c / (kStageRowBytes / 16), o = 16 * (c % (kStageRowBytes / 16));
-            cp_async16(dst + r * kStageRowBytes + o, cta_rows + r * row_bytes + first + o);
+            ops::cp_async<16, Cache::cg>(dst + r * kStageRowBytes + o, cta_rows + r * row_bytes + first + o);
         }
     };
 
@@ -335,14 +329,14 @@ __global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 2)
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
         if (s < stages) issue(s);
-        cp_async_commit();
+        cp_commit();
     }
     const int local_block = warp / 4, j = warp % 4; // this warp's pair within every stage
     for (int s = 0; s < stages; ++s) {
-        cp_async_wait<kStages - 2>();
+        cp_wait<kStages - 2>();
         __syncthreads();
         if (s + kStages - 1 < stages) issue(s + kStages - 1);
-        cp_async_commit();
+        cp_commit();
 
         const int sub0 = 8 * ((first + s) * kStageBlocks + local_block) + 2 * j;
         Stage<NT> st;
@@ -377,7 +371,7 @@ __global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 2)
             }
         compute_stage(st, j, acc);
     }
-    cp_async_wait<0>();
+    cp_wait<0>();
     __syncthreads();
 
     // The stages are free: reduce the warps' partial sums through the same shared memory.
