@@ -367,6 +367,8 @@ constexpr std::array kNewGeometries{
     Geometry{260, 8192, {1, 8, 12, 48}, ColumnDomain::Text, true},
     Geometry{8192, 256, {1, 8, 12, 48}, ColumnDomain::Text, true},
     Geometry{64, 2048, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    // Muse Glimmer 1.5's DFlash2 candidate selector [rank 256, H 6656].
+    Geometry{256, 6656, {1, 8, 12, 16, 48, 128}, ColumnDomain::Text, true},
 };
 
 ninfer::test::quantized_weight::PackedWeight cancellation_weight(int n, int k, std::uint32_t seed) {
