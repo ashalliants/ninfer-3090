@@ -820,10 +820,14 @@ const Tensor& Forward::logits() const noexcept {
 }
 
 std::size_t Forward::device_bytes() const noexcept {
+    // The whole-step decode graph is instantiated on the first warm decode step and its driver
+    // storage is not in any buffer above; allow 1 MiB per layer visit, as dsv4 does per layer.
+    const std::size_t graph_allowance =
+        impl_->graphs_enabled ? std::size_t(impl_->model.config().num_layer_visits) << 20 : 0;
     std::size_t total = impl_->hidden_a.bytes + impl_->hidden_b.bytes + impl_->ids_buffer.bytes +
                         impl_->positions_buffer.bytes + impl_->valid_columns_buffer.bytes +
                         impl_->kv_table_rows_buffer.bytes + impl_->logits.bytes + impl_->logits_multi.bytes +
-                        impl_->q8_.bytes() + impl_->workspace.capacity();
+                        impl_->q8_.bytes() + impl_->workspace.capacity() + graph_allowance;
     for (const auto& vc : impl_->visits) { total += vc.k.bytes + vc.v.bytes + vc.block_table.bytes; }
     return total;
 }

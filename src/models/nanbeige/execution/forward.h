@@ -108,7 +108,8 @@ public:
     // The last call's logits, FP32 [vocab, 1].
     [[nodiscard]] const Tensor& logits() const noexcept;
 
-    // The device bytes the forward holds (per-visit KV caches, hidden/logits buffers, workspace).
+    // The device bytes the forward holds (per-visit KV caches, hidden/logits buffers, workspace,
+    // plus a decode-graph allowance when graphs are enabled).
     [[nodiscard]] std::size_t device_bytes() const noexcept;
 
 private:
