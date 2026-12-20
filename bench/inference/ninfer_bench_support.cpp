@@ -452,7 +452,7 @@ std::string usage_text(std::string_view program) {
            "backend\n"
         << "  --ngram-draft-tokens <0|15> n-gram copy drafting beside DFlash2 (default: 0, off)\n"
         << "  --ngram-min-match <n>       tokens a copy must match first, 4..64 (default: 12)\n"
-        << "  --adaptive-draft-tokens <0|3> adaptive DFlash2 draft window (default: 0, off)\n"
+        << "  --adaptive-draft-tokens <0|N> adaptive DFlash2 draft window (default: 0, off)\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --no-prefill-a8             full prefill tiles keep their A16 routes\n"
