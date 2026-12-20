@@ -418,8 +418,8 @@ def nanbeige_bf16(model, recipe, sources):
 def nanbeige(model, recipe, sources):
     """Nanbeige for serving on one GPU: every projection stored BF16 direct.
 
-    Q8 quantization is a load-time requantization in the Nanbeige forward program, not a
-    stored representation: the stored tensors must stay resident BF16 because the program
+    Q8 quantization, where used, is a load-time requantization (#800), not a stored
+    representation: the stored tensors must stay resident BF16 because the program
     binds them through weight_tensor() (direct views only). The embedding and head are
     likewise BF16 direct; the non-projection norms stay direct BF16.
     """
