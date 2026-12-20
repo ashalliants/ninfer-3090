@@ -46,7 +46,8 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 ## Kernels
 
 - Linears: `ggml_q4_k` at Glimmer's shapes (`kGgmlLinearShapes`, plus `kGgmlAttentionInputShapes` and
-  `kGgmlSwigluShapes` for the fused parents): the dp4a GEMV at decode, MMQ in prefill.
+  `kGgmlSwigluShapes` for the fused parents): the dp4a GEMV at decode, the small-T route at 2-16 columns,
+  the prefill GEMM (`ggml_q4k_gemm.cu`) beyond.
 - Attention: causal BF16 attention at [128, 32, 2] with an optional sliding window
   (`softmax_attention`'s D128 geometry). Full layers use the whole context.
 - `ops/glimmer.h`:
@@ -162,7 +163,7 @@ sampled every second (power cap only, no thermal slowdown during a timed run):
 | Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **140.0 tok/s**, 28% of drafts accepted, 3.63 tokens a round |
 | Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **235.9 tok/s** (235.4) |
 | Prose: a 300-word explanation, effort `low` | | 215.8 tok/s (215.5), a different answer: see below |
-| Prefill, served | 1.16k tok/s at 4.5K | 1.13k tok/s at 4.5K, 1.10k at 17K |
+| Prefill, served | 1.65k tok/s at 4.5K, 1.61k at 17K | 1.60k tok/s at 4.5K, 1.55k at 17K |
 | Context (`--fit-context 32768`) | 154,624 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
 
 Greedy DFlash2 output is the target's own: every token is verified. It can differ from a plain run at
@@ -190,9 +191,26 @@ so only the proportions are kept):
 The GPU is busy 99-100% of a round, so host gaps are not where the time goes; at this power cap the card
 holds about 1,630 MHz.
 
-Prefill is the weakest figure. The GGML MMQ route runs at about 64 TOP/s, a quarter of the card's int8
-peak. The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per row, which
-cannot hold Glimmer's per-group scales and offsets exactly, so it is not used here.
+Prefill runs on its own Q4_K GEMM (`ggml_q4k_gemm.cu`), 1.15k -> 1.65k tok/s served at 4.5K tokens
+(an A B B A run, a prompt of docs/serving.md and one output token). MMQ, before it, ran Glimmer's shapes at
+60-80 TOP/s: it turns every 32-value integer product into FP32 and scales it, and was instruction-bound.
+The GEMM takes the same Q8_1 activations (the canonical cast's codes and scales), so the error is MMQ's
+(5.6e-3 relative against an FP64 oracle on random matrices), and spends less per product:
+
+- a 128 x 128 CTA of 16 warps, each 32 rows by 32 columns over all of K, so no reduction crosses warps;
+  half-block stages of codes, headers, activation codes and scales by `cp.async`, three deep, with the
+  16-byte chunks swizzled so fragment loads hit distinct banks;
+- a row's sum over a sub-block exact in int32, then one `d * xd` FMA; a block's mins from per-sub-block
+  `xd * sum(a)` the cast stores (their block total when every min is 1);
+- a warp whose rows' headers all have unit sub-block scales and mins (all of Glimmer's) accumulates the
+  tensor cores' sums directly; other blocks multiply by the 6-bit scale.
+
+At 1,024 columns gate/up runs at 105 TOP/s (MMQ 67), attention input at 256 columns at 84 (61). The
+KLD through the prefilled half of each `--kld-base` chunk is 0.000757 against MMQ's 0.000807. Tried and
+dropped: per-256 activation scales (133 TOP/s, KLD 0.000984), integer per-32 multipliers under one block
+scale (98 TOP/s: each product's sum then waits on its tensor-core op), and full-rate int-to-float
+conversion (slower). The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per
+row, which cannot hold Glimmer's per-group scales and offsets exactly, so it is not used here.
 
 Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context` sizes the KV pool to
 168,960 tokens and fills the card. Under WSL (and on Windows) the driver's per-process budget sits about
@@ -223,7 +241,8 @@ The first is the fastest; the second has the longest context. `scripts/run.sh gl
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
   attention inputs Glimmer needs (sliding RoPE, the folded query scale).
-- A faster prefill: an int8 Q4_K prefill kernel tuned for these shapes (see Performance).
+- A faster prefill still: the GEMM issues an FP32 FMA per output per 32 values and reaches about a third
+  of the card's int8 peak (284 TOP/s; see Performance).
 
 ## Frontend
 
