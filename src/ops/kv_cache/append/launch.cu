@@ -236,6 +236,32 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
         return;
     }
     const auto launch = [&]<bool Masked>() {
+        if (k.ne[0] == KVCacheAppendD128Kv8::kHeadDim && k.ne[1] == KVCacheAppendD128Kv8::KVHeads &&
+            cache.storage == KvCacheStorage::BFloat16) {
+            // Nanbeige geometry (D128, 8 KV heads): the D256 launches below would stride wrongly.
+            const PagedKVBatchMetadata<Masked> md{
+                .tables = static_cast<const std::int32_t*>(cache.block_tables.data),
+                .valid_columns =
+                    Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
+                .table_rows   = static_cast<const std::int32_t*>(table_rows.data),
+                .table_stride = cache.block_tables.ne[0],
+            };
+            constexpr int Block64 = 128;
+            const std::int64_t elements = static_cast<std::int64_t>(k.ne[2]) * k.ne[1] *
+                                          (KVCacheAppendD128Kv8::kHeadDim / 8);
+            using CacheKey   = KvKeyCodeT<KvCacheStorage::BFloat16>;
+            using CacheValue = KvValueCodeT<KvCacheStorage::BFloat16>;
+            kv_cache_append_full_bf16_kernel<KVCacheAppendD128Kv8, PagedKVBatchMetadata<Masked>>
+                <<<static_cast<int>(div_up(elements, static_cast<std::int64_t>(Block64))), Block64, 0,
+                   stream>>>(static_cast<const __nv_bfloat16*>(k.data),
+                             static_cast<const __nv_bfloat16*>(v.data),
+                             static_cast<const std::int32_t*>(positions.data), md,
+                             static_cast<CacheKey*>(cache.k_pages.data),
+                             static_cast<CacheValue*>(cache.v_pages.data),
+                             static_cast<std::int32_t>(k.ne[2]));
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         const PagedKVBatchMetadata<Masked> metadata{
             .tables = static_cast<const std::int32_t*>(cache.block_tables.data),
             .valid_columns =
@@ -258,8 +284,10 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
             };
             if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads)
                 append.template operator()<KVCacheAppendD256Kv4>();
-            else
+            else if (k.ne[1] == KVCacheAppendD256Kv2::KVHeads)
                 append.template operator()<KVCacheAppendD256Kv2>();
+            else
+                throw std::invalid_argument("kv_cache_append_batch_launch: unsupported KV append geometry");
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -280,8 +308,10 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
             };
             if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads)
                 append.template operator()<KVCacheAppendD256Kv4>();
-            else
+            else if (k.ne[1] == KVCacheAppendD256Kv2::KVHeads)
                 append.template operator()<KVCacheAppendD256Kv2>();
+            else
+                throw std::invalid_argument("kv_cache_append_batch_launch: unsupported KV append geometry");
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -293,7 +323,11 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
             launch_full<KVCacheAppendD256Kv4>(k, v, positions, cache, metadata, stream);
             return;
         }
-        launch_full<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+        if (k.ne[1] == KVCacheAppendD256Kv2::KVHeads) {
+            launch_full<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+            return;
+        }
+        throw std::invalid_argument("kv_cache_append_batch_launch: unsupported KV append geometry");
     };
     if (valid_columns.data == nullptr) {
         launch.template operator()<false>();
