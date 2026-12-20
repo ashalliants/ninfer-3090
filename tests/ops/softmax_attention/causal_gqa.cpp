@@ -314,6 +314,27 @@ int run_append_case() {
     return failures;
 }
 
+// Workspace sizing must cover tiled widths above the grouped-prefill cap (256): an
+// interval starting above the cap used to size to 0, so a max_context=1024 program
+// allocated no attention scratch (NB-003).
+int run_workspace_capacity_case() {
+    const ops::CausalAttentionExecutionEnvelope envelope{1, 1024};
+    const std::size_t tiled = ops::causal_gqa_attention_workspace_capacity_bytes(
+        geometry(), KvCacheStorage::BFloat16, envelope, 1, 1024, 1024, test_execution());
+    const std::size_t interval = ops::causal_gqa_attention_workspace_capacity_bytes(
+        geometry(), KvCacheStorage::BFloat16, envelope, 1, 1, 1024, test_execution());
+    int failures = 0;
+    if (tiled == 0) {
+        std::cerr << "causal_gqa workspace: width 1024 sized to 0\n";
+        ++failures;
+    }
+    if (interval < tiled) {
+        std::cerr << "causal_gqa workspace: interval [1,1024] smaller than width 1024\n";
+        ++failures;
+    }
+    return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -322,6 +343,7 @@ int main() {
         return 1;
     }
     int failures = 0;
+    failures += run_workspace_capacity_case();
     failures += run_cached_case();
     failures += run_append_case();
     if (failures == 0) {
