@@ -27,7 +27,8 @@ Meta's DFlash2 drafter beside the INT4 target, with these engine changes:
 - `--adaptive-draft-tokens` opened to any narrow window below `--draft-tokens`;
 - the drafter's attention-output and MLP projections at GGML Q4_K (ggml's own quantizer, byte for byte), so
   they run on the same small-T route instead of Q8;
-- a prefill Q4_K GEMM at the same shapes beyond 16 columns (`ggml_q4k_gemm.cu`): MMQ's Q8_1 activations,
+- a prefill Q4_K GEMM at the same shapes beyond 16 columns, all but the vocabulary head (`ggml_q4k_gemm.cu`;
+  its 202,048 rows are not whole 128-row tiles, so it keeps MMQ): MMQ's Q8_1 activations,
   each 32-value sub-block's sum exact in int32 and scaled once, and Glimmer's unit sub-block scales
   skipped, so the FFN gate/up runs at 105 TOP/s against MMQ's 67.
 

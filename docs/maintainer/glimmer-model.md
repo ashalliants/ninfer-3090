@@ -47,7 +47,7 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 
 - Linears: `ggml_q4_k` at Glimmer's shapes (`kGgmlLinearShapes`, plus `kGgmlAttentionInputShapes` and
   `kGgmlSwigluShapes` for the fused parents): the dp4a GEMV at decode, the small-T route at 2-16 columns,
-  the prefill GEMM (`ggml_q4k_gemm.cu`) beyond.
+  the prefill GEMM (`ggml_q4k_gemm.cu`) beyond (MMQ for the vocabulary head, not whole 128-row tiles).
 - Attention: causal BF16 attention at [128, 32, 2] with an optional sliding window
   (`softmax_attention`'s D128 geometry). Full layers use the whole context.
 - `ops/glimmer.h`:
