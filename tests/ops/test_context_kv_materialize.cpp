@@ -32,8 +32,23 @@ constexpr int kCapacity           = 2048;
 constexpr int kLaneCapacity       = 8;
 constexpr int kPaddedCapacity     = 2056;
 constexpr std::uint16_t kSentinel = 0xa5a5U;
-constexpr double kEpsilon         = 1.0e-6;
-constexpr double kTheta           = 1.0e7;
+
+// The key RMSNorm epsilon and RoPE theta the FP64 oracle evaluates. They are written out here, not
+// read from ops::draft_rope_constants, so a wrong registered constant cannot pass by agreeing with
+// itself: Qwen3.5's drafters use (1e-6, 1e7), Muse Glimmer's (1e-5, 5e5).
+struct OracleConstants {
+    double epsilon;
+    double theta;
+};
+constexpr OracleConstants kQwenOracle{1.0e-6, 1.0e7};
+constexpr OracleConstants kGlimmerOracle{1.0e-5, 5.0e5};
+
+// The profile under test and its oracle constants, set per case like g_hidden.
+ops::DraftRopeProfile g_profile = ops::DraftRopeProfile::Qwen3_5;
+OracleConstants g_oracle        = kQwenOracle;
+// Negative controls for the case under test: each must miss the oracle by far more than the key
+// criterion admits, which shows the case can tell the registered profile from the wrong constant.
+std::vector<OracleConstants> g_controls;
 
 constexpr ReductionCriterion kKeyCriterion{
     3.0e-3,
@@ -59,7 +74,8 @@ std::size_t cache_index(int lane, int head, int slot, int dim) {
                     (static_cast<std::size_t>(head) + static_cast<std::size_t>(kHeads) * lane));
 }
 
-std::vector<float> make_context(int columns, std::uint32_t seed) {
+// `scale` is a power of two, so scaled context values stay exactly representable in BF16.
+std::vector<float> make_context(int columns, std::uint32_t seed, float scale = 1.0F) {
     std::vector<float> result(static_cast<std::size_t>(g_hidden) * columns);
     for (int column = 0; column < columns; ++column) {
         for (int row = 0; row < g_hidden; ++row) {
@@ -67,7 +83,7 @@ std::vector<float> make_context(int columns, std::uint32_t seed) {
                                              static_cast<std::uint32_t>(column) * 47U + seed * 13U;
             const int centered = static_cast<int>(coordinate % 257U) - 128;
             result[static_cast<std::size_t>(column) * g_hidden + row] =
-                bf16_to_f32(f32_to_bf16(static_cast<float>(centered) * (1.0F / 192.0F)));
+                bf16_to_f32(f32_to_bf16(static_cast<float>(centered) * (1.0F / 192.0F))) * scale;
         }
     }
     return result;
@@ -174,7 +190,7 @@ float represented_projection(const quantized_weight::PackedWeight& weight, int r
 }
 
 void append_key_oracle(const LayerStorage& layer, const float* input, int head, int position,
-                       std::vector<double>& expected) {
+                       const OracleConstants& constants, std::vector<double>& expected) {
     std::array<double, kHeadDim> raw{};
     double square_sum = 0.0;
     for (int dim = 0; dim < kHeadDim; ++dim) {
@@ -183,14 +199,14 @@ void append_key_oracle(const LayerStorage& layer, const float* input, int head, 
             quantized_weight::dot_fp64(layer.key_host, row, input, g_hidden);
         square_sum += raw[static_cast<std::size_t>(dim)] * raw[static_cast<std::size_t>(dim)];
     }
-    const double inverse = 1.0 / std::sqrt(square_sum / kHeadDim + kEpsilon);
+    const double inverse = 1.0 / std::sqrt(square_sum / kHeadDim + constants.epsilon);
     for (int pair = 0; pair < kHeadDim / 2; ++pair) {
         const double first = raw[static_cast<std::size_t>(pair)] * inverse *
                              layer.norm_host[static_cast<std::size_t>(pair)];
         const double second = raw[static_cast<std::size_t>(pair + kHeadDim / 2)] * inverse *
                               layer.norm_host[static_cast<std::size_t>(pair + kHeadDim / 2)];
         const double angle = static_cast<double>(position) *
-                             std::pow(kTheta, -2.0 * static_cast<double>(pair) / kHeadDim);
+                             std::pow(constants.theta, -2.0 * static_cast<double>(pair) / kHeadDim);
         const double cosine = std::cos(angle);
         const double sine   = std::sin(angle);
         expected.push_back(first * cosine - second * sine);
@@ -266,6 +282,7 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
         std::vector<double> key_expected;
         std::vector<double> value_got;
         std::vector<double> value_expected;
+        std::vector<std::vector<double>> control_expected(g_controls.size());
         const std::vector<int> heads = (width == 1 || width == 8 || width == 16 || width > 16)
                                            ? std::vector<int>{0, 3, 7}
                                            : std::vector<int>{width % 8};
@@ -278,7 +295,18 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
             const float* input = context.data() + static_cast<std::size_t>(column) * g_hidden;
             for (const int head : heads) {
                 std::vector<double> head_expected;
-                append_key_oracle(source, input, head, position, head_expected);
+                append_key_oracle(source, input, head, position, g_oracle, head_expected);
+                for (std::size_t control = 0; control < g_controls.size(); ++control) {
+                    std::vector<double> control_head;
+                    append_key_oracle(source, input, head, position, g_controls[control],
+                                      control_head);
+                    for (int pair = 0; pair < kHeadDim / 2; ++pair) {
+                        control_expected[control].push_back(
+                            control_head[static_cast<std::size_t>(2 * pair)]);
+                        control_expected[control].push_back(
+                            control_head[static_cast<std::size_t>(2 * pair + 1)]);
+                    }
+                }
                 for (int pair = 0; pair < kHeadDim / 2; ++pair) {
                     const int first_dim  = pair;
                     const int second_dim = pair + kHeadDim / 2;
@@ -303,6 +331,23 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
         }
         failures += verify_reduction(label + " K layer=" + std::to_string(layer), key_got,
                                      key_expected, kKeyCriterion);
+        for (std::size_t control = 0; control < g_controls.size(); ++control) {
+            double error_square_sum = 0.0, reference_square_sum = 0.0;
+            for (std::size_t index = 0; index < key_expected.size(); ++index) {
+                const double error = control_expected[control][index] - key_expected[index];
+                error_square_sum += error * error;
+                reference_square_sum += key_expected[index] * key_expected[index];
+            }
+            const double distance = std::sqrt(error_square_sum / reference_square_sum);
+            if (!(distance > 10.0 * kKeyCriterion.relative_l2)) {
+                std::cerr << label << " K layer=" << layer << ": control (eps="
+                          << g_controls[control].epsilon
+                          << ", theta=" << g_controls[control].theta
+                          << ") is within relative L2 " << distance
+                          << " of the oracle, so the case cannot detect the wrong constant\n";
+                ++failures;
+            }
+        }
         failures += verify_reduction(label + " V layer=" + std::to_string(layer), value_got,
                                      value_expected, kValueCriterion);
     }
@@ -312,9 +357,9 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
 int run_case(Fixture& fixture, const std::string& label, int width, int batch,
              const std::vector<int>& counts, const std::vector<int>& state_slots,
              std::vector<int> positions, std::uint32_t input_seed, bool narrow = false,
-             bool zero_input = false) {
+             bool zero_input = false, float context_scale = 1.0F) {
     const int columns          = width * batch;
-    std::vector<float> context = make_context(columns, input_seed);
+    std::vector<float> context = make_context(columns, input_seed, context_scale);
     if (zero_input) std::fill(context.begin(), context.end(), 0.0f);
     DeviceBuffer context_device   = to_device_bf16(context);
     DeviceBuffer positions_device = to_device_i32(positions);
@@ -334,7 +379,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
                : static_cast<std::uint32_t>(width)};
     const auto launch = [&](cudaStream_t stream) {
         ops::context_kv_materialize(context_tensor, positions_tensor, counts_tensor, slots_tensor,
-                                    fixture.views, envelope, workspace, stream);
+                                    fixture.views, envelope, workspace, stream, g_profile);
     };
     launch(nullptr);
     cuda_synchronize();
@@ -399,6 +444,38 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
         failures += layer.cache_v.verify_guards(label + " V ring");
     }
 
+    return failures;
+}
+
+// Muse Glimmer's drafter profile (eps 1e-5, theta 5e5) at H=6656, on one shape per key-store path:
+// 3x3 (9 columns) takes a scratch route (KSplit16) and its key post kernel, prefill W=97 the
+// in-register Fused64 route plus its graph replays. Each case carries the negative controls it can
+// resolve: at the suite's context scale the keys' mean square is far above both epsilons, so only
+// theta is visible; at 2^-14 of that scale it is comparable to them, and the case is checked against
+// Qwen3.5's epsilon as well.
+int run_glimmer_cases(Fixture& fixture, const std::string& prefix) {
+    g_profile = ops::DraftRopeProfile::Glimmer;
+    g_oracle  = kGlimmerOracle;
+    const OracleConstants qwen_theta{kGlimmerOracle.epsilon, kQwenOracle.theta};
+    const OracleConstants qwen_epsilon{kQwenOracle.epsilon, kGlimmerOracle.theta};
+    int failures = 0;
+    for (const float scale : {1.0F, 1.0F / 16384.0F}) {
+        g_controls = scale == 1.0F ? std::vector<OracleConstants>{qwen_theta}
+                                   : std::vector<OracleConstants>{qwen_theta, qwen_epsilon};
+        const std::string tag = prefix + "Glimmer scale=" + std::to_string(scale) + " ";
+        fixture.reset_cache();
+        failures += run_case(fixture, tag + "W=3 B=3", 3, 3, {0, 1, 3}, {-1, 6, 2},
+                             {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0x706U, false,
+                             false, scale);
+        fixture.reset_cache();
+        std::vector<int> positions(97);
+        for (int i = 0; i < 97; ++i) positions[static_cast<std::size_t>(i)] = 131070 + i;
+        failures += run_case(fixture, tag + "prefill W=97", 97, 1, {97}, {5}, positions, 0x707U,
+                             false, false, scale);
+    }
+    g_profile = ops::DraftRopeProfile::Qwen3_5;
+    g_oracle  = kQwenOracle;
+    g_controls.clear();
     return failures;
 }
 
@@ -468,6 +545,7 @@ int run_suite(int hidden, bool full) {
             ++failures;
         }
     }
+    if (hidden == 6656) failures += run_glimmer_cases(fixture, prefix);
     for (const auto& layer : fixture.storage) {
         failures +=
             verify_exact((prefix + "QKV parent readonly").c_str(),
