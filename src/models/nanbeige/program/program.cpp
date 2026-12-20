@@ -394,10 +394,17 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                     verify.insert(verify.end(), match.tokens.begin(), match.tokens.end());
                     const Tensor& all = forward_.run_all_logits(verify, static_cast<std::int32_t>(pos));
                     const std::size_t width = static_cast<std::size_t>(verify.size());
+                    if (all.ne[0] < 0 || static_cast<std::uint32_t>(all.ne[0]) < options_.token_domain) {
+                        throw std::logic_error("nanbeige program: verify logits narrower than the token domain");
+                    }
                     host_logits_multi_.assign(static_cast<std::size_t>(options_.token_domain) * width, 0.0F);
-                    cuda_ok(cudaMemcpyAsync(host_logits_multi_.data(), all.data,
-                                            host_logits_multi_.size() * sizeof(float),
-                                            cudaMemcpyDeviceToHost, device_.stream),
+                    // Device columns are padded-vocab strided (all.nb[1]); host columns hold only
+                    // the unpadded token domain, so copy column-wise, dropping the padding rows.
+                    cuda_ok(cudaMemcpy2DAsync(host_logits_multi_.data(),
+                                              static_cast<std::size_t>(options_.token_domain) * sizeof(float),
+                                              all.data, static_cast<std::size_t>(all.nb[1]),
+                                              static_cast<std::size_t>(options_.token_domain) * sizeof(float),
+                                              width, cudaMemcpyDeviceToHost, device_.stream),
                             "verify logits download");
                     cuda_ok(cudaStreamSynchronize(device_.stream), "verify logits sync");
                     const auto column_argmax = [&](std::size_t col, bool& finite) {
