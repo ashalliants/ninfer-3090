@@ -416,14 +416,18 @@ def nanbeige_bf16(model, recipe, sources):
 
 
 def nanbeige(model, recipe, sources):
-    """Nanbeige for serving on one GPU: Q8 groupwise over every dense projection, with the
-    embedding and head also in Q8. The non-projection norms stay direct BF16.
+    """Nanbeige for serving on one GPU: every projection stored BF16 direct.
+
+    Q8 quantization is a load-time requantization in the Nanbeige forward program, not a
+    stored representation: the stored tensors must stay resident BF16 because the program
+    binds them through weight_tensor() (direct views only). The embedding and head are
+    likewise BF16 direct; the non-projection norms stay direct BF16.
     """
     if "num_experts" in model.config:
         raise ValueError("this official recipe requires Nanbeige dense mathematics")
     for name, parameter in model.parameters.items():
         if parameter.projection:
-            _assign(recipe, name, Q8)
+            recipe.assign(name, format="bf16", method=cast_direct)
 
 
 RECIPES = {
