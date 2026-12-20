@@ -27,6 +27,7 @@ from .methods import (
     grouped_absmax,
     grouped_search,
     fp8_row_maxabs,
+    ggml_q4_k_quantize,
     import_encoded,
 )
 from .model import Model
@@ -388,7 +389,14 @@ class Recipe:
                 )
             emit([(name, self.selections[name][0]) for name in names], chosen)
             used.update(names)
-        standard = (cast_direct, grouped_absmax, grouped_search, fp8_row_maxabs, import_encoded)
+        standard = (
+            cast_direct,
+            grouped_absmax,
+            grouped_search,
+            fp8_row_maxabs,
+            import_encoded,
+            ggml_q4_k_quantize,
+        )
         for names in self.model.packing_groups:
             if any(
                 name in used or name in self.aliases or name in self.separate_parameters
