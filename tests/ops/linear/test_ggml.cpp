@@ -35,7 +35,14 @@
 // list above, plus 12 and 16), its workspace in the capacity query, and column for column the
 // 16-column call's bits at every width 2..15 (its sums do not depend on the column count). It is
 // not the dp4a GEMV's order, so those shapes skip the T = 1 column identity and the emulation's
-// bits at T = 2..16; T = 1 and the wide route beyond 16 keep both.
+// bits at T = 2..16; T = 1 keeps both.
+//
+// The prefill Q4_K route (ggml_q4k_gemm.cu) at the same shapes beyond 16 columns: within the FP64
+// criterion at T = 63, 64, 65 and 300, and column for column the 300-column call's bits at the
+// others (a column's sums do not depend on the column count or the CTA it falls in). It is not
+// MMQ's order, so it skips the emulation's bits. Its warps take a fast path when every block header
+// of their rows has unit sub-block scales and mins (Muse Glimmer's re-encoded QAT codes), which the
+// random fixtures never reach, so those shapes also run with such headers.
 //
 // linear_pair over GGML weights (its decode route, T = 1..8): every ordered pair of IQ4_XS, IQ3_S,
 // Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and bit for
@@ -79,6 +86,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -352,9 +360,28 @@ bool small_t_call(QType format, std::int32_t n, std::int32_t k, std::int32_t t) 
 #endif
 }
 
-int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
+// The calls the prefill Q4_K route takes (beyond 16 columns at the small-T route's shapes, not on sm_70).
+bool prefill_call(QType format, std::int32_t n, std::int32_t k, std::int32_t t) {
+#if defined(NINFER_SM70)
+    (void)format, (void)n, (void)k, (void)t;
+    return false;
+#else
+    return format == QType::GGML_Q4_K && ops::detail::ggml_q4k_gemm_supported(n, k, t);
+#endif
+}
+
+// unit_headers: every Q4_K block's sub-block scales and mins 1 (bytes 4-11 one, 12-15 0x11), as in
+// Muse Glimmer's artifact; d and dmin stay random.
+int run_problem(QType format, std::int32_t n, std::int32_t k, bool add, bool unit_headers = false) {
     const std::uint32_t seed = static_cast<std::uint32_t>(n * 131 + k * 7 + static_cast<int>(format));
-    const auto blocks        = make_blocks(format, n, k, seed);
+    auto blocks              = make_blocks(format, n, k, seed);
+    if (unit_headers) {
+        const std::size_t bytes = ggml_block(format).bytes;
+        for (std::size_t b = 0; b < blocks.size() / bytes; ++b) {
+            std::memset(&blocks[b * bytes + 4], 0x01, 8);
+            std::memset(&blocks[b * bytes + 12], 0x11, 4);
+        }
+    }
     // The host references cover the checked rows (all of them but for the largest problems): their
     // blocks, decoded weights and residuals, `m` rows in that order.
     const auto rows             = checked_rows(n, k);
@@ -404,8 +431,10 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     const Weight weight = device_weight(format, n, k, d_w);
 
     const std::string label = std::string(add ? "linear_add " : "linear ") + format_name(format) +
-                              " [" + std::to_string(n) + "," + std::to_string(k) + "]";
+                              " [" + std::to_string(n) + "," + std::to_string(k) + "]" +
+                              (unit_headers ? " unit scales" : "");
     int failures = 0;
+    std::vector<std::pair<std::int32_t, std::vector<std::uint16_t>>> prefill_bits; // ascending T
     for (const std::int32_t t : kTokens) {
         const auto policy = LinearPolicy::AllowA8;
         const std::size_t capacity =
@@ -435,6 +464,8 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         }
         cuda_check(cudaDeviceSynchronize(), "linear");
         const auto got_bits = download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
+        const bool prefill  = prefill_call(format, n, k, t);
+        if (prefill) prefill_bits.emplace_back(t, got_bits);
         if (decode && capacity != 0 && !small_t) {
             // The staged route ran: a workspace without room for its staging keeps the plain
             // kernel, which must give the same bits.
@@ -471,12 +502,24 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         const std::span<const double> ref(expected.data(), got.size());
         failures += test::verify_reduction(label + " T=" + std::to_string(t), got, ref,
                                            kGgmlQ81Criterion);
-        if (!emulated.empty() && !small_t) {
+        if (!emulated.empty() && !small_t && !prefill) {
             const auto& route = emulated[t <= ops::detail::kGgmlDecodeMaxTokens ? 0 : 1];
             std::size_t differ = 0;
             for (std::size_t i = 0; i < checked_bits.size(); ++i) differ += checked_bits[i] != route[i];
             if (differ != 0) {
                 std::cerr << label << " T=" << t << ": " << differ << " outputs differ from the host emulation\n";
+                ++failures;
+            }
+        }
+    }
+
+    // The prefill route: every width's columns are the widest call's bits.
+    if (!prefill_bits.empty()) {
+        const auto& widest = prefill_bits.back().second;
+        for (const auto& [t, bits] : prefill_bits) {
+            if (!std::equal(bits.begin(), bits.end(), widest.begin())) {
+                std::cerr << label << " prefill T=" << t << ": columns differ from the " << prefill_bits.back().first
+                          << "-column call\n";
                 ++failures;
             }
         }
@@ -1039,6 +1082,10 @@ int main(int argc, char** argv) {
             if (n != 0 && (shape.n != n || shape.k != k)) continue;
             failures += run_problem(shape.format, shape.n, shape.k, false);
             if (shape.linear_add) failures += run_problem(shape.format, shape.n, shape.k, true);
+            if (prefill_call(shape.format, shape.n, shape.k, kMaxTokens)) {
+                failures += run_problem(shape.format, shape.n, shape.k, false, true);
+                if (shape.linear_add) failures += run_problem(shape.format, shape.n, shape.k, true, true);
+            }
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " GGML Linear/LinearAdd/LinearPair\n";
         return failures == 0 ? 0 : 1;

@@ -122,6 +122,14 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
             ggml_q4k_small_t_launch(codes, xb, ob, w.n, w.k, t, residual, *workspace, stream);
             return;
         }
+#if !defined(NINFER_SM70)
+        // Prefill widths (more than 16 columns) at the same shapes: MMQ's activations, fewer instructions per product.
+        if (!decode_mma && workspace != nullptr && ggml_q4k_gemm_supported(w.n, w.k, t) &&
+            workspace->capacity() - workspace->used() >= ggml_q4k_gemm_workspace_bytes(w.k, t)) {
+            ggml_q4k_gemm_launch(codes, xb, ob, w.n, w.k, t, residual, *workspace, stream);
+            return;
+        }
+#endif
     }
     if (t <= kGgmlDecodeMaxTokens) {
         if (decode_mma) {
@@ -201,6 +209,12 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
     if (max_tokens <= kGgmlDecodeMaxTokens) {
         return std::max(small_t, ggml_decode_staging_bytes(format, k, max_tokens));
     }
+#if !defined(NINFER_SM70)
+    // The prefill Q4_K route's activation cast at the widest call.
+    if (format == QType::GGML_Q4_K && ggml_q4k_gemm_supported(n, k, max_tokens)) {
+        small_t = std::max(small_t, ggml_q4k_gemm_workspace_bytes(k, max_tokens));
+    }
+#endif
     WorkspaceLayoutBuilder layout;
     (void)allocate_q81(layout, k, max_tokens);
     // The sm_70 tensor-core route's staging when it is on (the widest call needs the most).

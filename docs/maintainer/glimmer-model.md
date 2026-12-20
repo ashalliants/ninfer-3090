@@ -46,7 +46,8 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 ## Kernels
 
 - Linears: `ggml_q4_k` at Glimmer's shapes (`kGgmlLinearShapes`, plus `kGgmlAttentionInputShapes` and
-  `kGgmlSwigluShapes` for the fused parents): the dp4a GEMV at decode, MMQ in prefill.
+  `kGgmlSwigluShapes` for the fused parents): the dp4a GEMV at decode, the small-T route at 2-16 columns,
+  the prefill GEMM (`ggml_q4k_gemm.cu`) beyond (MMQ for the vocabulary head, not whole 128-row tiles).
 - Attention: causal BF16 attention at [128, 32, 2] with an optional sliding window
   (`softmax_attention`'s D128 geometry). Full layers use the whole context.
 - `ops/glimmer.h`:
@@ -113,22 +114,30 @@ At verify widths the dp4a GEMV costs 1.9 to 3.3 times a one-column step on Glimm
 K = 19968, the Q8_1 activation no longer fits its shared memory above a few columns, so the matrix is
 read once per column chunk. `ggml_q4k_small_t.cu` reads each code byte once for all 2 to 16 columns:
 
-- A CTA owns 32 rows, and its eight warps take consecutive 32-value sub-block pairs.
-- Each pair is one `mma.m16n8k32.s8` per row tile and column tile.
-- Long K streams the CTA's next blocks into shared memory with `cp.async`, two stages ahead.
-- The down projection (208 row tiles) also splits K, with a small reduce.
+- A CTA owns 64 rows as two groups of eight warps; a group's warps take a stage's eight 64-value
+  sub-block pairs (a stage is two Q4_K blocks of K).
+- Each pair is one `mma.m16n8k32.s8` per 16-row tile and 8-column tile.
+- Every stage's weights, activation codes and (d, d * sum) pairs reach shared memory by `cp.async`, two
+  stages ahead (one for the attention output's short K), the activations shared by both row groups.
+  With 32-row CTAs and activations loaded from L2 into registers, a CTA read as many activation bytes
+  per stage as weight bytes, and 16 columns were latency-bound at 16 warps per SM.
+- Lane L decodes row L's block header and the rows' scales travel by shuffle; padded strides keep a
+  warp's shared-memory reads on different banks.
+- The down projection (104 row tiles) also splits K three ways, with a small reduce.
 
 Per call on an RTX 3090, against the dp4a route:
 
 | shape [N, K] | 8 columns | 16 columns |
 |---|---|---|
-| attention input [8704, 6656] | 100 -> 64 us | 74 us |
-| FFN gate/up [39936, 6656] | 350 -> 200 us | 485 -> 243 us |
-| FFN down [6656, 19968] | 352 -> 115 us | 435 -> 140 us |
-| attention output [6656, 4096] | 52 -> 33 us | 41 us |
-| head [202048, 6656] | 1635 -> 884 us | 1125 us |
+| attention input [8704, 6656] | 100 -> 53 us | 58 us |
+| FFN gate/up [39936, 6656] | 350 -> 186 us | 485 -> 198 us |
+| FFN down [6656, 19968] | 352 -> 108 us | 435 -> 115 us |
+| attention output [6656, 4096] | 52 -> 36 us | 42 us |
+| head [202048, 6656] | 1635 -> 869 us | 892 us |
 
-A verify layer at 8 columns drops from 854 us to about 411 us.
+A verify layer at 8 columns drops from 854 us to 383 us, and at 16 columns costs 413 us. Before the
+64-row tiles with shared-memory activations they cost 414 and 461 us (gate/up 201 and 219 us at 8 and
+16 columns, the head 898 and 987).
 
 - **Columns:** a column's sums do not depend on how many columns share the call, so the 2- to 15-column
   calls give the 16-column call's bits (`ninfer_linear_ggml_test`). They are not the one-column GEMV's
@@ -138,8 +147,9 @@ A verify layer at 8 columns drops from 854 us to about 411 us.
 
 ### Draft window
 
-The route's cost steps at 8 columns, since a 16-column call runs two column tiles. So Glimmer runs
-best with two captured windows: `--draft-tokens 15 --adaptive-draft-tokens 7`. The adaptive policy
+The route's cost steps at 8 columns, since a 16-column call runs two column tiles (about 8% more per
+layer). Glimmer still runs best with two captured windows (on code 236 against 216 tok/s with a fixed
+15): `--draft-tokens 15 --adaptive-draft-tokens 7`. The adaptive policy
 reads each request's recent acceptance and runs the 15-draft round when it pays and the 7-draft round
 when it does not.
 
@@ -150,32 +160,57 @@ sampled every second (power cap only, no thermal slowdown during a timed run):
 
 | | plain | DFlash2 (`--draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`) |
 |---|---|---|
-| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **125.5 tok/s**, 29% of drafts accepted, 3.57 tokens a round |
-| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **203.8 tok/s** (203.4) |
-| Prose: a 300-word explanation, effort `low` | | **107.1 tok/s** (106.9) |
-| Prefill, served | 1.16k tok/s at 4.5K | 1.13k tok/s at 4.5K, 1.10k at 17K |
+| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **140.0 tok/s**, 28% of drafts accepted, 3.63 tokens a round |
+| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **235.9 tok/s** (235.4) |
+| Prose: a 300-word explanation, effort `low` | | 215.8 tok/s (215.5), a different answer: see below |
+| Prefill, served | 1.65k tok/s at 4.5K, 1.61k at 17K | 1.60k tok/s at 4.5K, 1.55k at 17K |
 | Context (`--fit-context 32768`) | 154,624 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
 
 Greedy DFlash2 output is the target's own: every token is verified. It can differ from a plain run at
 a near-tie, because a verify column's sums run in another order than the one-column GEMV's. The verify
-path's KL divergence against the FP32 reference is 0.000765 at 8 and 16 columns (the decode window of
-`ninfer-perplexity --kld-base`), against 0.000791 at one column.
+path's KL divergence against the FP32 reference is 0.000797 at 8 and 16 columns (the decode window of
+`ninfer-perplexity --kld-base`), against 0.000791 at one column. It was 0.000765 while the down
+projection split K four ways; split that way, the current kernel gives 0.000765 again, so the change is
+the same sums in another order.
 
-Where a round's time goes on the code prompt (about 6.1 tokens and 31.5 ms a round with the Q8 drafter;
-ncu at real clocks with a warm cache, so only the proportions are kept):
+The prose figure is not comparable with the 107.1 tok/s measured before the shared-memory tiles. The
+down projection's new sum order changed the greedy answer at a near-tie: the reasoning now counts the
+words and runs to the 1,536-token limit, text DFlash2 predicts well (720 tokens before). The eight chat
+prompts average over such changes: 126.0 -> 140.0 tok/s in one interleaved run, the same tokens a round.
 
-- the verify forward's small-T linears: about two thirds, near the card's practical bandwidth at 8 columns;
-- the drafter's projections: about a sixth with Q4 or Q8 weights on their A16 routes, which read a byte
-  about 2.5x slower than the small-T route. At GGML Q4_K they take that route, which is the 4% above
-  (196.8 to 203.8 tok/s on code);
+Where a round's time goes on the code prompt (about 6.4 tokens and 27 ms a round; ncu at base clocks,
+so only the proportions are kept):
+
+- the verify forward's small-T linears: about four fifths. Gate/up and the head read at 760-880 GB/s; the
+  small matrices (attention input and output, down) at 360-700 GB/s, where a call's fixed cost (the
+  activation cast, the pipeline's fill, the last partial wave of CTAs) is a large share;
+- the drafter: about a twentieth. Its attention-output and MLP projections are GGML Q4_K on the same route;
+  its QKV (Q8) and feature projection (Q4, K = 33280) read slower;
 - the rest: norms, attention, the dynamic convolutions and the activation casts.
 
 The GPU is busy 99-100% of a round, so host gaps are not where the time goes; at this power cap the card
 holds about 1,630 MHz.
 
-Prefill is the weakest figure. The GGML MMQ route runs at about 64 TOP/s, a quarter of the card's int8
-peak. The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per row, which
-cannot hold Glimmer's per-group scales and offsets exactly, so it is not used here.
+Prefill runs on its own Q4_K GEMM (`ggml_q4k_gemm.cu`), 1.15k -> 1.65k tok/s served at 4.5K tokens
+(an A B B A run, a prompt of docs/serving.md and one output token). MMQ, before it, ran Glimmer's shapes at
+60-80 TOP/s: it turns every 32-value integer product into FP32 and scales it, and was instruction-bound.
+The GEMM takes the same Q8_1 activations (the canonical cast's codes and scales), so the error is MMQ's
+(5.6e-3 relative against an FP64 oracle on random matrices), and spends less per product:
+
+- a 128 x 128 CTA of 16 warps, each 32 rows by 32 columns over all of K, so no reduction crosses warps;
+  half-block stages of codes, headers, activation codes and scales by `cp.async`, three deep, with the
+  16-byte chunks swizzled so fragment loads hit distinct banks;
+- a row's sum over a sub-block exact in int32, then one `d * xd` FMA; a block's mins from per-sub-block
+  `xd * sum(a)` the cast stores (their block total when every min is 1);
+- a warp whose rows' headers all have unit sub-block scales and mins (all of Glimmer's) accumulates the
+  tensor cores' sums directly; other blocks multiply by the 6-bit scale.
+
+At 1,024 columns gate/up runs at 105 TOP/s (MMQ 67), attention input at 256 columns at 84 (61). The
+KLD through the prefilled half of each `--kld-base` chunk is 0.000757 against MMQ's 0.000807. Tried and
+dropped: per-256 activation scales (133 TOP/s, KLD 0.000984), integer per-32 multipliers under one block
+scale (98 TOP/s: each product's sum then waits on its tensor-core op), and full-rate int-to-float
+conversion (slower). The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per
+row, which cannot hold Glimmer's per-group scales and offsets exactly, so it is not used here.
 
 Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context` sizes the KV pool to
 168,960 tokens and fills the card. Under WSL (and on Windows) the driver's per-process budget sits about
@@ -206,7 +241,8 @@ The first is the fastest; the second has the longest context. `scripts/run.sh gl
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
   attention inputs Glimmer needs (sliding RoPE, the folded query scale).
-- A faster prefill: an int8 Q4_K prefill kernel tuned for these shapes (see Performance).
+- A faster prefill still: the GEMM issues an FP32 FMA per output per 32 values and reaches about a third
+  of the card's int8 peak (284 TOP/s; see Performance).
 
 ## Frontend
 

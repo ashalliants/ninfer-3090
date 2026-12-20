@@ -189,7 +189,9 @@ inline constexpr GgmlLinearShape kGgmlLinearShapes[] = {
 
 // The Q4_K shapes the small-T route (ggml_q4k_small_t.cu) takes at verify widths, 2 to
 // kGgmlQ4kSmallTMaxTokens columns: Muse Glimmer 1.5's, where it was measured (RTX 3090, a whole
-// verify layer at 8 columns 854 -> 432 us) and its KL divergence checked. Its sums run in another
+// verify layer at 8 columns 854 -> 383 us) and its KL divergence checked. The prefill Q4_K GEMM
+// (ggml_q4k_gemm.cu) takes the same shapes beyond kGgmlQ4kSmallTMaxTokens columns, all but the
+// 202048-row head, which is not whole 128-row tiles and keeps MMQ there. Its sums run in another
 // order than the dp4a GEMV's, so another model's Q4_K linears join only once measured the same way;
 // until then they keep their routes and their numerics.
 struct GgmlQ4kSmallTShape {

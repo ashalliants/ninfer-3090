@@ -22,28 +22,44 @@
 Meta's DFlash2 drafter beside the INT4 target, with these engine changes:
 
 - a small-T Q4_K route for the verify linears (int8 tensor cores, every weight read once for all columns,
-  `ggml_q4k_small_t.cu`; Glimmer's shapes only), which prefetches each stage's activations one stage ahead;
+  `ggml_q4k_small_t.cu`; Glimmer's shapes only): 64-row CTAs, every stage's weights and activations
+  copied into shared memory two stages ahead;
 - `--adaptive-draft-tokens` opened to any narrow window below `--draft-tokens`;
 - the drafter's attention-output and MLP projections at GGML Q4_K (ggml's own quantizer, byte for byte), so
-  they run on the same small-T route instead of Q8.
+  they run on the same small-T route instead of Q8;
+- a prefill Q4_K GEMM at the same shapes beyond 16 columns, all but the vocabulary head (`ggml_q4k_gemm.cu`;
+  its 202,048 rows are not whole 128-row tiles, so it keeps MMQ): MMQ's Q8_1 activations,
+  each 32-value sub-block's sum exact in int32 and scaled once, and Glimmer's unit sub-block scales
+  skipped, so the FFN gate/up runs at 105 TOP/s against MMQ's 67.
 
 One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle sampled every second
 (power cap only in the timed runs).
 
 | | plain | DFlash2 15/7 + n-gram copies |
 |---|---|---|
-| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **125.53 tok/s** (29% accepted, 3.57 tokens a round) |
-| Code, an ISO 8601 parser with tests, 1,536 tokens | | **203.8 / 203.4 tok/s** |
-| Prose, a 300-word explanation | | **107.1 / 106.9 tok/s** |
-| Prefill at 4.5K / 17K (served) | 1.16k | 1.13k / 1.10k tok/s |
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **140.04 tok/s** (28% accepted, 3.63 tokens a round) |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | | **235.9 / 235.4 tok/s** |
+| Prose, a 300-word explanation | | 215.8 / 215.5 tok/s (a different answer, below) |
+| Prefill at 4.5K / 17K (served) | **1.65k / 1.61k** | **1.60k / 1.55k tok/s** |
 | Context, `--fit-context 32768` | 154,624 (`--vram-headroom-mib 1024`) | 65,536 |
 
 DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`
-(`scripts/run.sh glimmer15`). The chat passes are interleaved, plain first then reversed
-(`tools/bench/run_chat_decode.py --reps 2`); the other DFlash2 pass, 125.77, ended with one
-thermal-slowdown sample and is set aside. Code and prose are the B arms of an A B B A run against the Q8
-drafter (196.8 / 195.6 on code, 102.9 / 102.5 on prose), with no thermal slowdown sampled; acceptance is
-the same (1,284 tokens accepted on code either way).
+(`scripts/run.sh glimmer15`). The chat figure is the second of two interleaved passes against the build
+before the shared-memory tiles (`tools/bench/run_chat_decode.py --reps 2`: 125.96 / 124.98 before,
+140.20 / 140.04 after); the first, 140.20, ended with one thermal-slowdown sample as its server shut down.
+Prefill is the B1 arm of an A B B A run against the MMQ build, a prompt of docs/serving.md with one
+output token, `--max-context 65536`: 1.15k / 1.13k plain before, 1.12k / 1.10k with the drafter (B2
+matched B1; its last throttle sample, as its server shut down, showed thermal slowdown). Its KLD through
+the prefilled half of each chunk is 0.000757 against MMQ's 0.000807 (p99 0.0036 against 0.0040), the same
+activation codes summed in another order; 97.26% same top-1 against 98.04%.
+Code and prose are the B arms of an A B B A run against that build (203.5 / 201.5 on code), with no
+thermal slowdown sampled; acceptance is the same (1,284 and 1,293 tokens accepted on code).
+
+The prose answer changed. The down projection now splits K three ways rather than four, so its sums run
+in another order, and the greedy answer took another branch at a near-tie: its reasoning counts the
+words and runs to the 1,536-token limit, text DFlash2 predicts well (the earlier build answered in 720
+tokens at 107.1 / 106.9 tok/s). The figures are not comparable; the chat prompts, which average over
+such changes, gained 11%.
 
 How the speed was reached on the code prompt, 1,536 tokens, one run each (not throttle-sampled):
 
@@ -55,19 +71,21 @@ How the speed was reached on the code prompt, 1,536 tokens, one run each (not th
 | K = 15 with an adaptive window of 7 | 194 | 104 |
 | activation prefetch in the small-T route | 197 | 103 |
 | drafter projections at GGML Q4_K | 204 | 107 |
+| 64-row CTAs, activations staged in shared memory | 236 | 216 (another answer) |
 
 The small-T route per call, against the dp4a route at 8 columns:
 
 | shape | dp4a | small-T |
 |---|---|---|
-| gate/up [39936, 6656] | 350 us | 200 us |
-| down [6656, 19968] | 352 us | 115 us |
-| attention input [8704, 6656] | 100 us | 64 us |
-| head [202048, 6656] | 1,635 us | 884 us |
+| gate/up [39936, 6656] | 350 us | 186 us |
+| down [6656, 19968] | 352 us | 108 us |
+| attention input [8704, 6656] | 100 us | 53 us |
+| head [202048, 6656] | 1,635 us | 869 us |
 
-A verify layer at 8 columns drops from 854 us to 411 us. Its columns agree with the GEMV to within one
-BF16 rounding (0.02% of values differ). The decode-path KLD against the FP32 reference is 0.000765 at
-8 and 16 columns, against 0.000791 at one.
+A verify layer at 8 columns drops from 854 us to 383 us (16 columns: 413 us). Its columns agree with the
+GEMV to within one BF16 rounding (0.02% of values differ). The decode-path KLD against the FP32
+reference is 0.000797 at 8 and 16 columns, against 0.000791 at one (0.000765 with the down projection's
+K split four ways, as before: the same sums in another order).
 
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5 at first light (2026-12-20)
 
@@ -78,7 +96,7 @@ greedy; throttle state sampled every second through the runs, power cap only.
 | | |
 |---|---|
 | Decode, chat | 48.13 / 47.97 tok/s (two passes): syv-ai's eight thinking-off prompts, 1,024 tokens, `tools/bench/run_chat_decode.py --spec none --kv-dtype bf16` (Glimmer maps effort `none` to `low`) |
-| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token) |
+| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token), on MMQ; 1.65k with the prefill GEMM above |
 | Context | 154,624 tokens with `--fit-context 32768 --vram-headroom-mib 1024` |
 | Quality | KLD 0.000791 (p99 0.0037), 97.85% same top-1, PPL 8.2778 against 8.2729: the decode path (T = 1) against an FP32 NumPy forward of the same INT4 weights, 1,024 tokens of prose |
 
