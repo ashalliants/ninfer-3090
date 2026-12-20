@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/arena.h"
+
 // Private launchers of the GGML block-format linears (src/ops/linear/ggml). Not a contract: the
 // wrappers in linear.cpp and wrapper/linear_add.cpp validate and dispatch through ggml_dispatch.h.
 
@@ -71,6 +73,18 @@ template <QType F>
 void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
                      __nv_bfloat16* out, std::int32_t n, std::int32_t k, std::int32_t t,
                      bool residual, cudaStream_t stream);
+
+// The small-T Q4_K route (ggml_q4k_small_t.cu): T in [2, kGgmlQ4kSmallTMaxTokens] columns on the
+// int8 tensor cores, reading the matrix once, at the registered shapes (kGgmlQ4kSmallTShapes). Needs
+// ggml_q4k_small_t_workspace_bytes(n, k, t) of the call's workspace (the activation cast and, for
+// narrow matrices, K-split sums), which it takes in a scope of its own.
+inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 16;
+[[nodiscard]] bool ggml_q4k_small_t_supported(std::int32_t n, std::int32_t k, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_small_t_workspace_bytes(std::int32_t n, std::int32_t k,
+                                                           std::int32_t t);
+void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
+                             std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
+                             WorkspaceArena& workspace, cudaStream_t stream);
 
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.
