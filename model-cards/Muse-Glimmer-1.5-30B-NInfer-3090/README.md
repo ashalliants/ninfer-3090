@@ -84,12 +84,15 @@ The throttle state was sampled every second; the figures below are from runs wit
 |---|---:|---:|
 | Chat: eight thinking-off prompts, 1,024 tokens each | 48.2 tok/s | **140.0 tok/s** (28% of drafts accepted, 3.63 tokens a round) |
 | Code: an ISO 8601 parser with tests, 1,536 tokens | | **235.9 tok/s** (235.4 in a second pass) |
-| Prefill, served | **1.65k tok/s** at 4.5K tokens, 1.61k at 17K | 1.60k at 4.5K, 1.55k at 17K |
-| Context | 154,624 tokens (with 1 GiB of the card kept free) | 65,536 tokens |
+| Prefill, served | **2.61k tok/s** at 4.5K tokens, 2.61k at 17K | 2.52k at 4.5K, 2.55k at 17K |
+| Context | 134,144 tokens (with 1 GiB of the card kept free) | 65,536 tokens |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
-most, open-ended prose the least. These figures need an engine build from 2026-12-20 or later, with the
-shared-memory verify route and the Q4_K prefill GEMM; the artifact is unchanged.
+most, open-ended prose the least. Prefill runs in 4,096-token chunks through cuBLAS int8 with both sides
+rotated block by block (a Hadamard transform), which measured the same KL divergence from the BF16 model
+as the slower route before it (0.000757). These figures need an engine build from 2026-12-20 or later;
+the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context
+(146,432 tokens without DFlash2).
 
 ## Run it
 
@@ -105,7 +108,7 @@ OpenAI-compatible API on `http://127.0.0.1:8080/v1` with DFlash2 on. `NINFER_SPE
 context instead. Direct use:
 
 ```bash
-ninfer-serve models/glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 \
+ninfer-serve models/glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
   --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
 ```
 
@@ -127,7 +130,6 @@ sources. Converting the same sources again gives the same bytes apart from the a
 - One request at a time; DFlash2 has not been tested with more.
 - BF16 KV only: Glimmer's attention kernels read no quantized KV format yet, and every layer keeps the
   whole context, though 39 of the 52 only read the last 2,048 tokens.
-- Prefill runs at about a third of the card's int8 peak.
 - Text only, on one CUDA device. No CPU offload, and NInfer does not execute generated tool calls.
 
 ## License

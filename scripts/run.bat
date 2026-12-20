@@ -696,7 +696,9 @@ rem Muse Glimmer 1.5 (docs\maintainer\glimmer-model.md): one request at a time, 
 rem attention reads no other KV format), text only. DFlash2 with 15 drafts and an adaptive window of 7
 rem (the profile file) plus n-gram copies decodes fastest, at 65,536 tokens of context; NINFER_SPEC=none
 rem serves 262,144 as a ceiling, fitted to the card with 1 GiB of headroom (the file), since without it
-rem the KV pool fills the card and spills into system RAM. Meta's sampling presets stay unless
+rem the KV pool fills the card and spills into system RAM. Both files prefill in 4,096-token chunks
+rem (the cuBLAS prefill route: 2.6k tok/s, 1.97k at 1,024, for 20K tokens of the fitted context;
+rem NINFER_PREFILL_CHUNK overrides). Meta's sampling presets stay unless
 rem NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set. PROFILE is renamed so the tuned block's vision,
 rem host cache and sampling guard are not applied.
 set "PROFILE=glimmer"

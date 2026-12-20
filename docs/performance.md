@@ -30,7 +30,12 @@ Meta's DFlash2 drafter beside the INT4 target, with these engine changes:
 - a prefill Q4_K GEMM at the same shapes beyond 16 columns, all but the vocabulary head (`ggml_q4k_gemm.cu`;
   its 202,048 rows are not whole 128-row tiles, so it keeps MMQ): MMQ's Q8_1 activations,
   each 32-value sub-block's sum exact in int32 and scaled once, and Glimmer's unit sub-block scales
-  skipped, so the FFN gate/up runs at 105 TOP/s against MMQ's 67.
+  skipped, so the FFN gate/up runs at 105 TOP/s against MMQ's 67;
+- from 768 columns, cuBLAS int8 (`w4_cublas_prefill.cu`'s rotated form): the weight materialised as
+  int8 with one scale per row and the activations with one per token, both sides first multiplied
+  block by block by a 256-point Hadamard transform with fixed sign flips, so one scale holds a row's
+  outliers. Gate/up runs at 198 TOP/s at 4,096 columns (the GEMM 106), and the launchers prefill in
+  4,096-token chunks.
 
 One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle sampled every second
 (power cap only in the timed runs).
@@ -40,18 +45,28 @@ One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle 
 | Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **140.04 tok/s** (28% accepted, 3.63 tokens a round) |
 | Code, an ISO 8601 parser with tests, 1,536 tokens | | **235.9 / 235.4 tok/s** |
 | Prose, a 300-word explanation | | 215.8 / 215.5 tok/s (a different answer, below) |
-| Prefill at 4.5K / 17K (served) | **1.65k / 1.61k** | **1.60k / 1.55k tok/s** |
-| Context, `--fit-context 32768` | 154,624 (`--vram-headroom-mib 1024`) | 65,536 |
+| Prefill at 4.5K / 17K (served, `--prefill-chunk 4096`) | **2.61k / 2.61k** | **2.52k / 2.55k tok/s** |
+| Context, `--fit-context 32768` | 134,144 (`--vram-headroom-mib 1024`) | 65,536 |
 
 DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`
 (`scripts/run.sh glimmer15`). The chat figure is the second of two interleaved passes against the build
 before the shared-memory tiles (`tools/bench/run_chat_decode.py --reps 2`: 125.96 / 124.98 before,
 140.20 / 140.04 after); the first, 140.20, ended with one thermal-slowdown sample as its server shut down.
-Prefill is the B1 arm of an A B B A run against the MMQ build, a prompt of docs/serving.md with one
-output token, `--max-context 65536`: 1.15k / 1.13k plain before, 1.12k / 1.10k with the drafter (B2
-matched B1; its last throttle sample, as its server shut down, showed thermal slowdown). Its KLD through
-the prefilled half of each chunk is 0.000757 against MMQ's 0.000807 (p99 0.0036 against 0.0040), the same
-activation codes summed in another order; 97.26% same top-1 against 98.04%.
+Prefill is the B1 arm of an A B B A run against the build with only the prefill GEMM (chunk 1024), a
+prompt of docs/serving.md with one output token, each profile's own context fit, with no thermal slowdown
+sampled: 1.65k / 1.60k plain before, 1.61k / 1.56k with the drafter; B2 matched B1 (2.57k-2.61k plain
+over the four prompts). By chunk, plain at 65,536 tokens: 1.99k / 1.97k at 1,024, 2.33k / 2.35k at
+2,048, 2.56k / 2.60k at 4,096. The chunk costs context without DFlash2: 154,624 tokens on the GEMM,
+146,432 / 141,312 / 134,144 with the cuBLAS route at chunk 1,024 / 2,048 / 4,096
+(`NINFER_PREFILL_CHUNK` overrides the launchers' 4,096). KLD through the prefilled half of each
+`--kld-base` chunk, against the BF16 reference:
+
+| prefill route | KLD mean | p99 | same top-1 |
+|---|---:|---:|---:|
+| MMQ | 0.000807 | 0.0040 | 98.04% |
+| Q4_K GEMM | 0.000757 | 0.0036 | 97.26% |
+| cuBLAS int8, channel equalisation (the Qwen3.8 route's form) | 0.001284 | 0.0065 | 97.46% |
+| cuBLAS int8, rotated (shipped) | **0.000757** | 0.0036 | 97.26% |
 Code and prose are the B arms of an A B B A run against that build (203.5 / 201.5 on code), with no
 thermal slowdown sampled; acceptance is the same (1,284 and 1,293 tokens accepted on code).
 
@@ -96,8 +111,8 @@ greedy; throttle state sampled every second through the runs, power cap only.
 | | |
 |---|---|
 | Decode, chat | 48.13 / 47.97 tok/s (two passes): syv-ai's eight thinking-off prompts, 1,024 tokens, `tools/bench/run_chat_decode.py --spec none --kv-dtype bf16` (Glimmer maps effort `none` to `low`) |
-| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token), on MMQ; 1.65k with the prefill GEMM above |
-| Context | 154,624 tokens with `--fit-context 32768 --vram-headroom-mib 1024` |
+| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token), on MMQ; 1.65k with the prefill GEMM above; 2.61k with the cuBLAS route at chunk 4,096 |
+| Context | 134,144 tokens with `--fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096` (154,624 before the cuBLAS route) |
 | Quality | KLD 0.000791 (p99 0.0037), 97.85% same top-1, PPL 8.2778 against 8.2729: the decode path (T = 1) against an FP32 NumPy forward of the same INT4 weights, 1,024 tokens of prose |
 
 Decode started at 44.9 tok/s (`ninfer_bench` tg128). It reached 48.6 after two changes:
