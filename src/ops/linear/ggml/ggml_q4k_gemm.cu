@@ -450,11 +450,10 @@ void ggml_q4k_gemm_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bf
     const int warps       = tp * (k / 256);
     q4k_gemm_quantize_kernel<<<(warps + kQuantWarps - 1) / kQuantWarps, 32 * kQuantWarps, 0, stream>>>(
         x, k, t, tp, scratch.codes, scratch.scales, scratch.sub_sums, scratch.block_sums);
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(q4k_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        return true;
-    }();
-    (void)configured;
+    // Above 48 KB of dynamic shared memory a kernel must opt in, per function and device.
+    configure_cuda_device_once([] {
+        return cudaFuncSetAttribute(q4k_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+    });
     const dim3 grid(static_cast<unsigned>(n / kRows), static_cast<unsigned>(tp / kCols));
     q4k_gemm_kernel<<<grid, kThreads, kSmemBytes, stream>>>(w, scratch.codes, scratch.scales, scratch.sub_sums,
                                                             scratch.block_sums, out, n, k, t, tp, residual);

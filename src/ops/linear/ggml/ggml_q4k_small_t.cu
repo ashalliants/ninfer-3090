@@ -375,15 +375,13 @@ template <int NT, int Stages>
 void launch_tile(dim3 grid, const std::uint8_t* w, const std::int8_t* xq, const float2* xs,
                  __nv_bfloat16* out, int n, int k, int t, bool residual, float* sums, cudaStream_t stream) {
     constexpr int bytes = Stages * kTileStageBytes<NT>;
-    // Above 48 KB of dynamic shared memory a kernel must opt in, once per device. The
-    // attribute is per function and idempotent, so setting it on every call would also be
-    // correct; the flag only saves the driver call.
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(q4k_small_t_tile_kernel<NT, Stages>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        return true;
-    }();
-    (void)configured;
+    // Above 48 KB of dynamic shared memory a kernel must opt in, per function and device (the
+    // lambda's type is this instantiation's own, so configure_cuda_device_once keys it per NT and
+    // Stages as well).
+    configure_cuda_device_once([] {
+        return cudaFuncSetAttribute(q4k_small_t_tile_kernel<NT, Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    bytes);
+    });
     q4k_small_t_tile_kernel<NT, Stages>
         <<<grid, kTileThreads, bytes, stream>>>(w, xq, xs, out, n, k, t, residual, sums);
 }
