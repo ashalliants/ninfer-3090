@@ -389,6 +389,43 @@ def check_transformers() -> None:
     print("ok")
 
 
+def write_kld_base(model_dir: Path, text: Path, n_ctx: int, out: Path, act_int8: bool, kv_fq4: bool) -> None:
+    """ninfer-perplexity's KL-divergence base (apps/perplexity/evaluation.h): a 20-byte header (magic
+    "_logits_", n_ctx, n_vocab, n_chunk as int32), the chunk's int32 tokens, then one row per position
+    n_ctx/2 .. n_ctx-2: FP32 scale and FP32 floor (4 uint16 slots), then each log-probability as
+    uint16 round((lp - floor) / scale) with floor max(min lp, -20)."""
+    import struct
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+    ids = [200000] + tokenizer(text.read_text(), add_special_tokens=False).input_ids
+    if len(ids) < n_ctx:
+        raise SystemExit(f"{text} holds {len(ids)} tokens with BOS, fewer than --context {n_ctx}")
+    ids = ids[:n_ctx]
+    cfg = Config.from_hf(model_dir / "config.json")
+    model = Model(cfg, Weights(directory=model_dir), act_int8=act_int8, kv_fq4=kv_fq4)
+    logits, _ = model.forward(ids, model.new_state(), logits="all")
+    first, last = n_ctx // 2, n_ctx - 2
+    vocab = logits.shape[1]
+    with open(out, "wb") as f:
+        f.write(b"_logits_" + struct.pack("<iii", n_ctx, vocab, 1))
+        f.write(np.asarray(ids, dtype="<i4").tobytes())
+        padded = 2 * ((vocab + 1) // 2)
+        for position in range(first, last + 1):
+            z = logits[position].astype(np.float64)
+            m = z.max()
+            lp = z - (m + np.log(np.exp(z - m).sum()))
+            floor = np.float32(max(lp.min(), -20.0))
+            scale = np.float32(max((lp.max() - floor) / 65535.0, 1e-30))
+            q = np.clip(np.rint((lp - floor) / scale), 0, 65535).astype("<u2")
+            row = np.zeros(padded, dtype="<u2")
+            row[:vocab] = q
+            f.write(struct.pack("<ff", scale, floor))
+            f.write(row.tobytes())
+    print(json.dumps({"kld_base": str(out), "tokens": n_ctx, "rows": last - first + 1}), flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check-transformers", action="store_true")
@@ -399,9 +436,19 @@ def main() -> None:
     ap.add_argument("--top", type=int, default=5)
     ap.add_argument("--save", type=Path, help="write the last position's logits (float32 .npy)")
     ap.add_argument("--generate", type=int, default=0, help="greedy tokens to decode after the prompt")
+    ap.add_argument("--kld-write", type=Path,
+                    help="write a KL-divergence base for ninfer-perplexity --kld-base: BOS + --text tokens, "
+                         "one chunk of --context tokens")
+    ap.add_argument("--text", type=Path, help="the text --kld-write tokenizes (with the model's tokenizer)")
+    ap.add_argument("--context", type=int, default=1024)
     args = ap.parse_args()
     if args.check_transformers:
         check_transformers()
+        return
+    if args.kld_write:
+        if not args.model or not args.text:
+            ap.error("--kld-write needs --model and --text")
+        write_kld_base(args.model, args.text, args.context, args.kld_write, args.act_int8, args.kv_fq4)
         return
     if not args.model or not args.prompt_ids:
         ap.error("--model and --prompt-ids, or --check-transformers")
