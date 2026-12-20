@@ -403,10 +403,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
                     const auto column_argmax = [&](std::size_t col, bool& finite) {
                         const float* column = host_logits_multi_.data() + col * options_.token_domain;
                         std::int32_t best   = 0;
+                        finite = std::isfinite(column[0]);
                         for (std::uint32_t v = 1; v < options_.token_domain; ++v) {
+                            finite = finite && std::isfinite(column[v]);
                             if (column[v] > column[best]) { best = static_cast<std::int32_t>(v); }
                         }
-                        finite = std::isfinite(column[best]);
                         return best;
                     };
                     bool finite = true;
