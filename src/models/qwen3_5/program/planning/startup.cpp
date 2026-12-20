@@ -221,8 +221,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     // Every per-round buffer below holds the widest round family; a round views it at its own
     // width.
     const std::uint32_t verify_drafts = max_verify_drafts(plan.round_shapes);
-    const std::uint32_t record_width  = replay_record_width(
-        plan.speculative_backend, verify_drafts, plan.causal_scoring, plan.scoring_decode_window);
+    // Replay records hold Linear Attention state; a model without such layers (Muse Glimmer)
+    // verifies with nothing to record or fold.
+    const std::uint32_t record_width =
+        config.linear_attention_layers == 0
+            ? 0U
+            : replay_record_width(plan.speculative_backend, verify_drafts, plan.causal_scoring,
+                                  plan.scoring_decode_window);
     if (record_width != 0) {
         // A stage records only the GDN layers it holds, in its own device's memory.
         for (std::size_t shard = 0; shard < state_shards.size(); ++shard) {
@@ -803,7 +808,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         (void)workspace::dflash2_branch(layout, config, *draft, width, batch);
                         scratch(layout,
                                 ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                                    width, width, batch, batch));
+                                    width, width, batch, batch, dimension(config.hidden_size)));
                     };
                     {
                         auto attention = layout.scope();
@@ -825,7 +830,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         scratch(layout,
                                 ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
                                     dimension(draft->attention.query_width()), width, width, batch,
-                                    batch));
+                                    batch, dimension(config.hidden_size)));
                     }
                     {
                         auto mlp = layout.scope();
@@ -842,7 +847,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         scratch(
                             layout,
                             ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                dimension(draft->intermediate_size), width, width, batch, batch));
+                                dimension(draft->intermediate_size), width, width, batch, batch,
+                                dimension(config.hidden_size)));
                     }
                     const auto mask_columns = drafts * batch;
                     matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
@@ -1516,7 +1522,10 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .draft_context_rows   = options.draft_context_rows,
         .kv_storage           = options.kv_cache,
         .kv_layers            = options.kv_layers,
-        .proposal_head        = options.speculative.proposal_head,
+        // The head the load bound: a model without a reduced proposal head (Muse Glimmer) drafts
+        // with the full head whatever the options asked for.
+        .proposal_head        = parameters.proposal ? options.speculative.proposal_head
+                                                    : ProposalHead::Full,
         .features             = models::load_options(options),
         .numeric_tripwire     = options.numeric_tripwire,
         .use_cuda_graph       = options.use_cuda_graph,

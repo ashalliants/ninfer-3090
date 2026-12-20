@@ -46,7 +46,8 @@ std::vector<float> ProgramImpl::causal_score_decode(const PreparedPromptData& pr
         throw std::invalid_argument(
             "decode scoring window exceeds EngineOptions::scoring_decode_window");
     }
-    if (window >= 2 && (!replay_records || state_images->shard_count() != 1)) {
+    if (window >= 2 && has_linear_attention() &&
+        (!replay_records || state_images->shard_count() != 1)) {
         throw std::logic_error("decode scoring has no ReplaySSM records for its verify forward");
     }
     const std::size_t token_count_size = prompt.token_ids.size();
@@ -75,7 +76,7 @@ std::vector<float> ProgramImpl::causal_score_decode(const PreparedPromptData& pr
     // narrower speculative round family does.
     std::optional<GdnReplayRecords> records;
     std::optional<ops::GdnReplayFoldPlan> fold;
-    if (window >= 2) {
+    if (window >= 2 && has_linear_attention()) {
         records.emplace(window == planned ? *replay_records : replay_records->narrowed(width));
         fold.emplace(*records, state_images->linear(0).all_layers_view());
     }
@@ -210,11 +211,15 @@ std::vector<float> ProgramImpl::causal_score_decode(const PreparedPromptData& pr
                                          frame.valid_columns, frame.text_kv_table_row,
                                          frame.state_source_slot, envelope, hidden, logits,
                                          argmax);
-                // Every live column is accepted: fold the whole live prefix into the state.
-                const ops::GdnReplayFoldRow row{.source_state_slot      = state_slot,
-                                                .destination_state_slot = state_slot,
-                                                .commit_columns = static_cast<std::int32_t>(live)};
-                fold->execute(std::span<const ops::GdnReplayFoldRow>(&row, 1), device.stream);
+                // Every live column is accepted: fold the whole live prefix into the state (a
+                // model without Linear Attention layers has none).
+                if (fold) {
+                    const ops::GdnReplayFoldRow row{
+                        .source_state_slot      = state_slot,
+                        .destination_state_slot = state_slot,
+                        .commit_columns         = static_cast<std::int32_t>(live)};
+                    fold->execute(std::span<const ops::GdnReplayFoldRow>(&row, 1), device.stream);
+                }
             }
             text_kv_addresses->commit_frontier(*address, frontier + live);
 
