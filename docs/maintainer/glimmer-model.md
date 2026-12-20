@@ -113,7 +113,7 @@ fold skip their replay records (`ProgramImpl::has_linear_attention`).
 
 At verify widths the dp4a GEMV costs 1.9 to 3.3 times a one-column step on Glimmer's shapes. For
 K = 19968, the Q8_1 activation no longer fits its shared memory above a few columns, so the matrix is
-read once per column chunk. `ggml_q4k_small_t.cu` reads each code byte once for all 2 to 16 columns:
+read once per column chunk. `ggml_q4k_small_t.cu` reads each code byte once for all 2 to 64 columns (16 per call for one request; up to 64 when several requests verify together):
 
 - A CTA owns 64 rows as two groups of eight warps; a group's warps take a stage's eight 64-value
   sub-block pairs (a stage is two Q4_K blocks of K).
@@ -141,7 +141,14 @@ A verify layer at 8 columns drops from 854 us to 383 us, and at 16 columns costs
 16 columns, the head 898 and 987).
 
 - **Columns:** a column's sums do not depend on how many columns share the call, so the 2- to 15-column
-  calls give the 16-column call's bits (`ninfer_linear_ggml_test`). They are not the one-column GEMV's
+  calls give the 16-column call's bits, and the 17- to 63-column calls the 64-column call's
+  (`ninfer_linear_ggml_test`).
+- **Wide batches:** above 16 columns a CTA covers 128 rows with 32- or 64-column tiles (8 columns per
+  `mma`, up to 8 tiles a warp; at 64 one 16-row tile per warp keeps it within registers), and the K
+  split is planned from 128-row tiles at every width, so a column's bits match across 17-64. The head's
+  202048 rows are not whole 128-row tiles, so above 16 columns it stays on MMQ. Before, these widths
+  went to the prefill GEMM, which pads to 128 columns: gate/up 968 us at any width from 17, now 271 at
+  32 and 511 at 64 (down 640 -> 160 / 265, attention input 215 -> 78 / 137, output 134 -> 52 / 92). They are not the one-column GEMV's
   bits: 0.02% of values differ, each by one BF16 rounding.
 - **Scope:** the route is registered for Glimmer's shapes only (`kGgmlQ4kSmallTShapes`). Other models'
   Q4_K linears keep their routes and numerics until they are measured the same way.
@@ -230,6 +237,31 @@ Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context
 quarter of its speed. The Qwen3.8 dense models never fill the card this way, because their context
 ceiling is reached first. Glimmer's KV is all attention at 52 KB per token, so it fills the card.
 
+### Several requests
+
+`--max-concurrency N` serves N requests from one KV pool, through the engine's shared scheduler: their
+prefill chunks and decode or verify rounds are batched, with CUDA graphs per batch width. Through the
+launchers (`NINFER_CONCURRENCY=N`), sampled at temperature 1.0 on an LRU-with-tests prompt, 315 W, WSL:
+
+| lanes | DFlash2 | aggregate decode | plain | prefill, N prompts of 3.8K at once |
+|---:|---|---:|---:|---:|
+| 1 | 15/7 adaptive + n-gram copies | 323 tok/s | 49 | 2.76k tok/s |
+| 2 | 15/7 adaptive | 361 | 89 | |
+| 4 | 7 drafts | **446** | 166 | 2.78k |
+| 8 | 7 drafts, 1,024-token chunks | **486** | 292 | 1.93k |
+
+- At three or more lanes 7 drafts beat 15/7 (4 lanes: 424-437 against 363-424 tok/s): a batch's verify
+  costs its column count, and 4 x 8 columns cost less than 4 x 16 while acceptance falls little.
+  N-gram copies stay on at one lane only, as for the 27B.
+- DFlash2's graphs and per-lane buffers grow with the lanes. On a 24 GB card 5 lanes fit beside
+  4,096-token prefill chunks, 6 need 2,048, and 8 fit only with 1,024 and a 16,384-token fit floor
+  (18,432 tokens of pool). The launchers switch to 1,024 from 5 lanes.
+- The pool is one context shared by every lane, so the fitted context (39,936 tokens at 4 lanes with
+  DFlash2, 133,120 plain) is the sum of the live requests' KV.
+- Batched graphs needed the attention input's split to be a kernel (`ggml_attn_input_split.cu`):
+  graph updates cannot retarget the 2D strided copies that did it before.
+  `ninfer_ggml_fused_parents_test` captures the projection twice and checks that the update succeeds.
+
 Recommended command lines:
 
 ```
@@ -239,7 +271,9 @@ ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context
     --prefill-chunk 4096
 ```
 
-The first is the fastest; the second has the longest context. `scripts/run.sh glimmer15` and
+The first is the fastest for one request; the second has the longest context. Add `--max-concurrency N`
+for N requests, and at three or more lanes `--draft-tokens 7 --adaptive-draft-tokens 0` without
+`--ngram-draft-tokens` (the launchers do). `scripts/run.sh glimmer15` and
 `run.bat glimmer15` serve them (`NINFER_SPEC=none` for the second), from
 `scripts/profiles/glimmer15-tuned-{dflash2,none}.json` plus the context fit. The published artifact is
 [WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090)
@@ -248,7 +282,6 @@ The first is the fastest; the second has the longest context. `scripts/run.sh gl
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- DFlash2 with more than one request at a time: not tested above `--max-concurrency 1`.
 - Quantized KV formats (the D128 attention kernels read BF16 only) and a sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.

@@ -11,7 +11,7 @@ rem   qwen38-27b-qad    tuned (default)      <- NVIDIA's NVFP4 QAD build: higher
 rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
-rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): one request, text only
+rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): text only, one request (NINFER_CONCURRENCY=N: N)
 rem
 rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
 rem measured on a Tesla V100 under Linux only (scripts/run-v100.sh), never on Windows or an RTX 3090,
@@ -256,7 +256,7 @@ echo   2  Qwen3.6-35B-A3B
 echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINFER_CONCURRENCY=2 for two)
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
-echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: one request at a time, text only)
+echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=N for N requests)
 choice /c 123456 /n /m "Choose 1-6: "
 if errorlevel 255 exit /b 2
 if errorlevel 6 (
@@ -692,13 +692,16 @@ if defined FN_SAMPLING_ARGS set "PROFILE_ARGS=%PROFILE_ARGS% %FN_SAMPLING_ARGS%"
 goto :launch
 
 :profile_glimmer
-rem Muse Glimmer 1.5 (docs\maintainer\glimmer-model.md): one request at a time, BF16 KV (its D128
-rem attention reads no other KV format), text only. DFlash2 with 15 drafts and an adaptive window of 7
-rem (the profile file) plus n-gram copies decodes fastest, at 65,536 tokens of context; NINFER_SPEC=none
-rem serves 262,144 as a ceiling, fitted to the card with 1 GiB of headroom (the file), since without it
-rem the KV pool fills the card and spills into system RAM. Both files prefill in 4,096-token chunks
-rem (the cuBLAS prefill route: 2.6k tok/s, 1.97k at 1,024, for 20K tokens of the fitted context;
-rem NINFER_PREFILL_CHUNK overrides). Meta's sampling presets stay unless
+rem Muse Glimmer 1.5 (docs\maintainer\glimmer-model.md): BF16 KV (its D128 attention reads no other KV
+rem format), text only. One request by default; NINFER_CONCURRENCY=N serves N at once, sharing one KV
+rem pool (the context below) and batching their prefill and decode. DFlash2 with 15 drafts and an
+rem adaptive window of 7 (the profile file) plus n-gram copies decodes one request fastest, at 65,536
+rem tokens of context. Two requests keep 15/7 without copies; three or more draft 7 tokens a round,
+rem whose verify batch (N x 8 columns) costs less than N x 16 at no loss of throughput, and five or
+rem more prefill in 1,024-token chunks (below). NINFER_SPEC=none serves 262,144 as a ceiling, fitted to the card with 1 GiB of headroom (the
+rem file), since without it the KV pool fills the card and spills into system RAM. Both files prefill
+rem in 4,096-token chunks (the cuBLAS prefill route: 2.6k tok/s, 1.97k at 1,024, for 20K tokens of the
+rem fitted context; NINFER_PREFILL_CHUNK overrides). Meta's sampling presets stay unless
 rem NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set. PROFILE is renamed so the tuned block's vision,
 rem host cache and sampling guard are not applied.
 set "PROFILE=glimmer"
@@ -711,17 +714,24 @@ exit /b 2
 :glimmer_dflash2
 set "SPEC=dflash2"
 set "CONTEXT=65536"
-set "NGRAM=on"
 goto :glimmer_spec_done
 :glimmer_none
 set "SPEC=none"
 set "CONTEXT=262144"
-set "NGRAM=off"
 :glimmer_spec_done
-if not "%NINFER_CONCURRENCY%"=="" if not "%NINFER_CONCURRENCY%"=="1" (
-  echo glimmer15 serves one request at a time ^(NINFER_CONCURRENCY=1^), got %NINFER_CONCURRENCY% 1>&2
-  exit /b 2
-)
+set "CONCURRENCY=1"
+if not "%NINFER_CONCURRENCY%"=="" set "CONCURRENCY=%NINFER_CONCURRENCY%"
+set "GLIMMER_LANES="
+set /a "GLIMMER_LANES=%CONCURRENCY%" 2>nul
+if not "%GLIMMER_LANES%"=="%CONCURRENCY%" goto :glimmer_bad_lanes
+if %GLIMMER_LANES% LSS 1 goto :glimmer_bad_lanes
+goto :glimmer_lanes_done
+:glimmer_bad_lanes
+echo NINFER_CONCURRENCY must be a whole number of requests, 1 or more, for glimmer15, got %CONCURRENCY% 1>&2
+exit /b 2
+:glimmer_lanes_done
+set "NGRAM=off"
+if /i "%SPEC%"=="dflash2" if "%CONCURRENCY%"=="1" set "NGRAM=on"
 if "%NINFER_VISION%"=="" goto :glimmer_vision_done
 if /i "%NINFER_VISION%"=="off" goto :glimmer_vision_done
 if /i "%NINFER_VISION%"=="on" (
@@ -746,17 +756,31 @@ set "SPEC_ARGS= --ngram-draft-tokens 15"
 :glimmer_ngram_done
 set "PROFILE_FILE=%PROFILES_DIR%\glimmer15-tuned-%SPEC%.json"
 call :read_profile || exit /b 1
+set "GLIMMER_DRAFT_ARGS="
+set "ADAPTIVE_NOTE= (adaptive %ADAPTIVE_DRAFT_TOKENS%)"
+if /i not "%SPEC%"=="dflash2" goto :glimmer_drafts_done
+if %GLIMMER_LANES% LSS 3 goto :glimmer_drafts_done
+set "GLIMMER_DRAFT_ARGS= --draft-tokens 7 --adaptive-draft-tokens 0"
+set "DRAFT_TOKENS=7"
+set "ADAPTIVE_NOTE="
+if %GLIMMER_LANES% LSS 5 goto :glimmer_drafts_done
+rem DFlash2's per-lane graphs and buffers grow with the lanes: on a 24 GB card six lanes no longer fit
+rem beside 4,096-token prefill chunks, and eight fit only with 1,024-token chunks and a smaller context
+rem (18,432 tokens). NINFER_PREFILL_CHUNK still overrides, for a card with room to spare.
+if "%NINFER_PREFILL_CHUNK%"=="" set "GLIMMER_DRAFT_ARGS=%GLIMMER_DRAFT_ARGS% --prefill-chunk 1024"
+set "FIT_FLOOR=16384"
+:glimmer_drafts_done
 if not "%NINFER_DRAFT_TOKENS%"=="" set "DRAFT_TOKENS=%NINFER_DRAFT_TOKENS%"
 if not "%NINFER_CONTEXT%"=="" set "CONTEXT=%NINFER_CONTEXT%"
 if not "%NINFER_KV_DTYPE%"=="" set "KV_DTYPE=%NINFER_KV_DTYPE%"
 call :tuned_overrides
 set "SPEC_LABEL=no speculation"
-if /i "%SPEC%"=="dflash2" set "SPEC_LABEL=DFlash2 K=%DRAFT_TOKENS% (adaptive %ADAPTIVE_DRAFT_TOKENS%)"
+if /i "%SPEC%"=="dflash2" set "SPEC_LABEL=DFlash2 K=%DRAFT_TOKENS%%ADAPTIVE_NOTE%"
 if /i "%NGRAM%"=="on" set "SPEC_LABEL=%SPEC_LABEL% + n-gram copies"
 set "FIT_ARGS="
 if "%FIT%"=="1" set "FIT_ARGS= --fit-context %FIT_FLOOR%"
-set "PROFILE_ARGS=--max-concurrency 1 --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%%SPEC_ARGS%%FIT_ARGS%"
-set "LABEL=C1  ^|  %CONTEXT_WORD% %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%  ^|  text only"
+set "PROFILE_ARGS=--max-concurrency %CONCURRENCY% --max-context %CONTEXT% --kv-capacity %CONTEXT%%GLIMMER_DRAFT_ARGS%%OVERRIDE_ARGS%%SPEC_ARGS%%FIT_ARGS%"
+set "LABEL=C%CONCURRENCY%  ^|  %CONTEXT_WORD% %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%  ^|  text only"
 if /i "%SPEC%"=="dflash2" set "HINT=Longer context? Set NINFER_SPEC=none: 262,144 tokens, slower decode."
 call :reasoning_loop_guard || exit /b 2
 if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"
@@ -1208,7 +1232,7 @@ echo   qwen38-27b-qad   tuned (default)   (NVIDIA NVFP4 QAD: higher accuracy, sl
 echo   qwen36-35b-a3b   tuned (default)
 echo   qwen38-flash-next tuned (default)   (preview)
 echo   qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)
-echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: one request, text only)
+echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=N for N requests)
 exit /b 0
 
 :pass_value

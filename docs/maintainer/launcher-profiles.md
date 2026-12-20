@@ -10,7 +10,7 @@ run.sh <model> [profile]
 |---|---|---|---|
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, up to 262,144 tokens | DFlash2, one lane, up to 188,416 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
-| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane, up to 65,536 tokens, text only | the same |
+| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N), up to 65,536 tokens, text only | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and
 the `tuned` profiles set both to the same value. Any one request can use the whole context, but the
@@ -520,11 +520,11 @@ rung: 114688 / 98304 / 90112 / 81920.
 
 ## Muse Glimmer 1.5, `tuned`
 
-One request at a time, BF16 KV (Glimmer's D128 attention reads no other KV format), text only, and
+One request by default (`NINFER_CONCURRENCY=N` for N), BF16 KV (Glimmer's D128 attention reads no other KV format), text only, and
 Meta's sampling presets: the `tuned` block's vision, host context cache and sampling guard are not
 applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` and
-`NINFER_PRESENCE_PENALTY` still pass through when set. `NINFER_CONCURRENCY` other than 1,
-`NINFER_VISION=on` and `NINFER_SPEC` other than `dflash2` or `none` are refused.
+`NINFER_PRESENCE_PENALTY` still pass through when set. `NINFER_CONCURRENCY` that is not a whole number
+of at least 1, `NINFER_VISION=on` and `NINFER_SPEC` other than `dflash2` or `none` are refused.
 
 | `NINFER_SPEC` | profile file | flags the launcher adds | context |
 |---|---|---|---|
@@ -532,8 +532,21 @@ applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` an
 | `none` | `--kv-dtype bf16 --prefill-chunk 4096 --vram-headroom-mib 1024` | | 262,144 |
 
 Both also pass `--max-pending-requests 16 --pending-timeout-ms 600000` from the file, and the launcher
-adds `--max-concurrency 1`, `--kv-capacity` equal to the context, and `--fit-context 32768` unless the
-caller sets the context. The `none` profile's 1 GiB of headroom keeps the KV pool from filling the card:
+adds `--max-concurrency` (`NINFER_CONCURRENCY`, default 1), `--kv-capacity` equal to the context (one
+pool every lane shares), and `--fit-context 32768` unless the caller sets the context. With DFlash2 the
+lanes change the speculation:
+
+| lanes | DFlash2 flags | n-gram copies | prefill chunk, fit floor |
+|---:|---|---|---|
+| 1 | the file's 15/7 adaptive | on | 4,096, 32,768 |
+| 2 | the file's 15/7 adaptive | off | 4,096, 32,768 |
+| 3-4 | `--draft-tokens 7 --adaptive-draft-tokens 0` | off | 4,096, 32,768 |
+| 5+ | `--draft-tokens 7 --adaptive-draft-tokens 0` | off | `--prefill-chunk 1024`, `--fit-context 16384` |
+
+`NINFER_NGRAM`, `NINFER_DRAFT_TOKENS` and `NINFER_PREFILL_CHUNK` override each column. Seven drafts beat
+15/7 from three lanes (a batch's verify costs its column count). From five lanes DFlash2's per-lane
+graphs no longer fit beside 4,096-token chunks on a 24 GB card; eight lanes start at 18,432 tokens of
+pool. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performance.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)). The `none` profile's 1 GiB of headroom keeps the KV pool from filling the card:
 with the default 256 MiB the fit sizes it to 168,960 tokens, past the driver's per-process budget under
 WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. Both
 prefill in 4,096-token chunks: 2.6k tok/s against 1.97k at 1,024. With the
