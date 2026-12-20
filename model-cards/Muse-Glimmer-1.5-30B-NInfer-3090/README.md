@@ -82,15 +82,14 @@ The throttle state was sampled every second; the figures below are from runs wit
 
 | | Plain | DFlash2 (15 drafts, adaptive 7, n-gram copies) |
 |---|---:|---:|
-| Chat: eight thinking-off prompts, 1,024 tokens each | 48.2 tok/s | **125.5 tok/s** (29% of drafts accepted, 3.57 tokens a round) |
-| Code: an ISO 8601 parser with tests, 1,536 tokens | | **203.8 tok/s** (203.4 in a second pass) |
-| Prose: a 300-word explanation | | **107.1 tok/s** (106.9) |
+| Chat: eight thinking-off prompts, 1,024 tokens each | 48.2 tok/s | **140.0 tok/s** (28% of drafts accepted, 3.63 tokens a round) |
+| Code: an ISO 8601 parser with tests, 1,536 tokens | | **235.9 tok/s** (235.4 in a second pass) |
 | Prefill, served | 1.16k tok/s at 4.5K tokens | 1.13k at 4.5K, 1.10k at 17K |
 | Context | 154,624 tokens (with 1 GiB of the card kept free) | 65,536 tokens |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
-most, open-ended prose the least. The drafter's wide projections at Q4_K decode 3.6% faster on code and
-4.1% on prose than at Q8 (an A B B A run on the same build), with the same tokens accepted.
+most, open-ended prose the least. These figures need an engine build from 2026-12-20 or later, with the
+shared-memory verify route; the artifact is unchanged.
 
 ## Run it
 
