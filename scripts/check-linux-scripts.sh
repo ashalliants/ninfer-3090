@@ -710,6 +710,8 @@ expect_options 'Glimmer eight requests, own chunk' "$recorded" --host 127.0.0.1 
   --adaptive-draft-tokens 0
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=two' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=two "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_CONCURRENCY=08' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=08 "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \

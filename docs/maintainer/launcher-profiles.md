@@ -10,7 +10,7 @@ run.sh <model> [profile]
 |---|---|---|---|
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, up to 262,144 tokens | DFlash2, one lane, up to 188,416 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
-| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N), up to 65,536 tokens, text only | the same |
+| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), up to 65,536 tokens, text only | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and
 the `tuned` profiles set both to the same value. Any one request can use the whole context, but the

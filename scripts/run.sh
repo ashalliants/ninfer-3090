@@ -197,7 +197,7 @@ usage() {
   printf '  qwen38-flash-next tuned (default)      (preview)\n'
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
   printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
-  printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=N for N requests)\n'
+  printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)\n'
 }
 
 model_key="${1:-}"
@@ -679,8 +679,9 @@ case "$model_key/$profile" in
       *) printf 'NINFER_SPEC must be dflash2 or none for glimmer15, got %s\n' "$SPEC" >&2; exit 2 ;;
     esac
     CONCURRENCY="${NINFER_CONCURRENCY:-1}"
-    if ! [[ "$CONCURRENCY" =~ ^[1-9][0-9]*$ ]]; then
-      printf 'NINFER_CONCURRENCY must be a whole number of requests, 1 or more, for glimmer15, got %s\n' \
+    # A dense target takes up to eight lanes (the engine refuses more at startup).
+    if ! [[ "$CONCURRENCY" =~ ^[1-8]$ ]]; then
+      printf 'NINFER_CONCURRENCY must be a whole number of requests from 1 to 8 for glimmer15, got %s\n' \
         "$CONCURRENCY" >&2
       exit 2
     fi

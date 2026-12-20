@@ -11,7 +11,7 @@ rem   qwen38-27b-qad    tuned (default)      <- NVIDIA's NVFP4 QAD build: higher
 rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
-rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): text only, one request (NINFER_CONCURRENCY=N: N)
+rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): text only, one request (NINFER_CONCURRENCY=1-8: that many)
 rem
 rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
 rem measured on a Tesla V100 under Linux only (scripts/run-v100.sh), never on Windows or an RTX 3090,
@@ -256,7 +256,7 @@ echo   2  Qwen3.6-35B-A3B
 echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINFER_CONCURRENCY=2 for two)
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
-echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=N for N requests)
+echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
 choice /c 123456 /n /m "Choose 1-6: "
 if errorlevel 255 exit /b 2
 if errorlevel 6 (
@@ -725,9 +725,11 @@ set "GLIMMER_LANES="
 set /a "GLIMMER_LANES=%CONCURRENCY%" 2>nul
 if not "%GLIMMER_LANES%"=="%CONCURRENCY%" goto :glimmer_bad_lanes
 if %GLIMMER_LANES% LSS 1 goto :glimmer_bad_lanes
+if %GLIMMER_LANES% GTR 8 goto :glimmer_bad_lanes
 goto :glimmer_lanes_done
 :glimmer_bad_lanes
-echo NINFER_CONCURRENCY must be a whole number of requests, 1 or more, for glimmer15, got %CONCURRENCY% 1>&2
+rem A dense target takes up to eight lanes (the engine refuses more at startup).
+echo NINFER_CONCURRENCY must be a whole number of requests from 1 to 8 for glimmer15, got %CONCURRENCY% 1>&2
 exit /b 2
 :glimmer_lanes_done
 set "NGRAM=off"
@@ -1232,7 +1234,7 @@ echo   qwen38-27b-qad   tuned (default)   (NVIDIA NVFP4 QAD: higher accuracy, sl
 echo   qwen36-35b-a3b   tuned (default)
 echo   qwen38-flash-next tuned (default)   (preview)
 echo   qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)
-echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=N for N requests)
+echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
 exit /b 0
 
 :pass_value
