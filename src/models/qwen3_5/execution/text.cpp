@@ -243,7 +243,7 @@ void DFlashFeatureSink::consume_prefill_chunk(std::int32_t tokens, bool rewrite_
 
 TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weights,
                          WorkspaceArena& work, qwen3_5::PagedKVCacheView kv,
-                         LinearAttentionStatePool& state, qwen3_5::RoundState& io,
+                         LinearAttentionStatePool* state, qwen3_5::RoundState& io,
                          Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                          std::uint32_t text_kv_base, qwen3_5::PagedKVCacheView mtp_kv,
                          const qwen3_5::PagedKVCache* batch_text_kv,
@@ -278,8 +278,8 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
 TextContext::~TextContext() = default;
 
 void TextContext::set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot) {
-    if (source_slot < 0 || source_slot >= state_.slot_count() || destination_slot < 0 ||
-        destination_slot >= state_.slot_count()) {
+    const std::int32_t slots = state_ != nullptr ? state_->slot_count() : std::numeric_limits<std::int32_t>::max();
+    if (source_slot < 0 || source_slot >= slots || destination_slot < 0 || destination_slot >= slots) {
         throw std::invalid_argument("TextContext Linear Attention slots are invalid");
     }
     linear_state_source_slot_      = source_slot;
@@ -1412,7 +1412,10 @@ TextContext::GdnShard TextContext::gdn_shard(std::uint32_t layer) const {
 }
 
 TextContext::GdnStateRef TextContext::gdn_state(std::uint32_t layer) const {
-    if (stage_runtime_ == nullptr) { return {&state_, layer}; }
+    if (stage_runtime_ == nullptr) {
+        if (state_ == nullptr) { throw std::logic_error("TextContext has no Linear Attention state"); }
+        return {state_, layer};
+    }
     const GdnShard located = gdn_shard(layer);
     return {stage_runtime_->state[located.shard], located.local};
 }

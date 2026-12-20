@@ -111,7 +111,7 @@ public:
     };
 
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
-                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool& state,
+                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool* state,
                 qwen3_5::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                 std::uint32_t text_kv_base,
                 qwen3_5::PagedKVCacheView mtp_kv           = qwen3_5::PagedKVCacheView(),
@@ -447,7 +447,7 @@ private:
     qwen3_5::PagedKVCacheView mtp_kv_;
     const qwen3_5::PagedKVCache* batch_text_kv_ = nullptr;
     const qwen3_5::PagedKVCache* batch_mtp_kv_  = nullptr;
-    LinearAttentionStatePool& state_;
+    LinearAttentionStatePool* state_; // null without Linear Attention layers
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     // Borrowed from Program; every measured chunk retires before this pair is reused.

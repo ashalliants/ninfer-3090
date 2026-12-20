@@ -703,9 +703,11 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         return sampling;
     }
     if (architecture == Architecture::Glimmer) {
-        // Muse Glimmer 1.5's generation_config.json: temperature 1.0, top_p 0.95, top_k 64. Its effort only
+        // Muse Glimmer 1.5's generation_config.json: temperature 1.0, top_p 0.95, top_k 64. The sampling
+        // pipeline's candidate domain is the best 20 tokens (the runtime contract's top_k bound), so top_k is 20:
+        // the nucleus cut usually lands inside them, and the tail past rank 20 is what is lost. Its effort only
         // changes the system prompt, so both modes sample alike.
-        sampling.thinking     = {.temperature = 1.0F, .top_k = 64, .top_p = 0.95F};
+        sampling.thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F};
         sampling.non_thinking = sampling.thinking;
         return sampling;
     }

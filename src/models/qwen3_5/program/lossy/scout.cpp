@@ -131,7 +131,7 @@ ProgramImpl::ScoutStep ProgramImpl::advance_scout(SequenceHandle handle, std::ui
     execution::ExecutionCore core{device,
                                   parameters,
                                   work,
-                                  state_images->linear(0),
+                                  state_images->linear_or_null(0),
                                   replay_records ? &*replay_records : nullptr,
                                   io,
                                   prefill_hidden,
@@ -141,7 +141,7 @@ ProgramImpl::ScoutStep ProgramImpl::advance_scout(SequenceHandle handle, std::ui
                                   nullptr,
                                   lora_columns(sequence)};
     execution::TextContext card(device, parameters, work, text_kv_view(sequence),
-                                state_images->linear(0), io, prefill_hidden, prefill_chunk,
+                                state_images->linear_or_null(0), io, prefill_hidden, prefill_chunk,
                                 session.cursor, mtp_kv_view(sequence), &decoder->text_kv,
                                 decoder->mtp_cache());
     execution::configure_text_card(card, core, nullptr, slots.source, slots.destination, 0);

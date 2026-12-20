@@ -151,7 +151,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     std::vector<std::size_t> attention_layer_rank;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
-        state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
+        // A model without Linear Attention layers (Muse Glimmer) has no shard.
+        if (config.linear_attention_layers != 0) {
+            state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
+        }
     } else {
         std::uint32_t gdn_index = 0;
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {

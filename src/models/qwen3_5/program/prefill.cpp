@@ -975,7 +975,7 @@ execution::PrefillContext ProgramImpl::prefill_context(SequenceState& sequence,
                                                        Tensor* rewrite_capture_hidden_ptr) {
     RequestControl::Prefill& staged = *request.prefill;
     execution::PrefillContext schedule_state{
-        {device, parameters, work, state_images->linear(0),
+        {device, parameters, work, state_images->linear_or_null(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
          proposal_head, stage_runtime.get(), nullptr, lora_columns(sequence)},
         text_kv_view(sequence),

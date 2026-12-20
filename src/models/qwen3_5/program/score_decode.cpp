@@ -133,7 +133,7 @@ std::vector<float> ProgramImpl::causal_score_decode(const PreparedPromptData& pr
         while (cursor < prefill_count) {
             const std::uint32_t nominal = std::min(prefill_chunk, prefill_count - cursor);
             execution::PrefillContext schedule_state{
-                {device, parameters, work, state_images->linear(0), nullptr, io, prefill_hidden,
+                {device, parameters, work, state_images->linear_or_null(0), nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, stage_runtime.get()},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
@@ -160,7 +160,7 @@ std::vector<float> ProgramImpl::causal_score_decode(const PreparedPromptData& pr
             text_kv_addresses->commit_frontier(*address, cursor);
         }
 
-        execution::TextContext card(device, parameters, work, {}, state_images->linear(0), io,
+        execution::TextContext card(device, parameters, work, {}, state_images->linear_or_null(0), io,
                                     prefill_hidden, prefill_chunk, 0, {}, &decoder->text_kv);
         card.set_stage_runtime(stage_runtime.get());
         if (records) {

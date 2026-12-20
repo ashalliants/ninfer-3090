@@ -330,7 +330,7 @@ void ProgramImpl::prepare_graphs() {
         return execution::ExecutionCore{device,
                                         parameters,
                                         work,
-                                        state_images->linear(0),
+                                        state_images->linear_or_null(0),
                                         replay_records ? &*replay_records : nullptr,
                                         io,
                                         prefill_hidden,
