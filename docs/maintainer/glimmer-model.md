@@ -88,7 +88,11 @@ The drafter:
 
 - 5 sliding-window layers, 32 query heads, 8 KV heads, head size 128, eps 1e-5, theta 500,000;
 - taps target layers 1, 13, 25, 37 and 49; mask token 201818;
-- its projections are Q8 (`q8_g32`); its candidate selector has rank 256, top-k 16 and codebooks [202048, 256].
+- its attention-output and MLP projections are GGML Q4_K, quantized from the BF16 source by
+  `tools/convert/quantization/ggml_q4_k.py` (a port of ggml's `quantize_row_q4_K_ref`, byte for byte), so
+  they run on the target's small-T route; its feature projection is Q4 (`q4_g64`; K = 33,280 has no GGML
+  decode instance) and its query/key/value projections Q8 (`q8_g32`);
+- its candidate selector has rank 256, top-k 16 and codebooks [202048, 256].
 
 The reference drafter (transformers' `DFlashTokenCandidateGenerator`) differs from the Qwen3.5 drafters in
 three ways, all now followed:
@@ -146,9 +150,9 @@ sampled every second (power cap only, no thermal slowdown during a timed run):
 
 | | plain | DFlash2 (`--draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`) |
 |---|---|---|
-| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **124.2 tok/s** (123.8), 31% of drafts accepted, 3.64 tokens a round |
-| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **192.4 tok/s** (192.0) |
-| Prose: a 300-word explanation, effort `low` | | **103.0 tok/s** (103.0) |
+| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **125.5 tok/s**, 29% of drafts accepted, 3.57 tokens a round |
+| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **203.8 tok/s** (203.4) |
+| Prose: a 300-word explanation, effort `low` | | **107.1 tok/s** (106.9) |
 | Prefill, served | 1.16k tok/s at 4.5K | 1.13k tok/s at 4.5K, 1.10k at 17K |
 | Context (`--fit-context 32768`) | 154,624 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
 
@@ -157,11 +161,17 @@ a near-tie, because a verify column's sums run in another order than the one-col
 path's KL divergence against the FP32 reference is 0.000765 at 8 and 16 columns (the decode window of
 `ninfer-perplexity --kld-base`), against 0.000791 at one column.
 
-Where a round's time goes at 15 drafts (ncu, base clocks):
+Where a round's time goes on the code prompt (about 6.1 tokens and 31.5 ms a round with the Q8 drafter;
+ncu at real clocks with a warm cache, so only the proportions are kept):
 
-- the verify forward's linears: about three quarters;
-- the drafter: about an eighth (Q8 projections 4.5 ms, the top-k head 0.25 ms);
-- the rest: norms, attention and the activation cast.
+- the verify forward's small-T linears: about two thirds, near the card's practical bandwidth at 8 columns;
+- the drafter's projections: about a sixth with Q4 or Q8 weights on their A16 routes, which read a byte
+  about 2.5x slower than the small-T route. At GGML Q4_K they take that route, which is the 4% above
+  (196.8 to 203.8 tok/s on code);
+- the rest: norms, attention, the dynamic convolutions and the activation casts.
+
+The GPU is busy 99-100% of a round, so host gaps are not where the time goes; at this power cap the card
+holds about 1,630 MHz.
 
 Prefill is the weakest figure. The GGML MMQ route runs at about 64 TOP/s, a quarter of the card's int8
 peak. The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per row, which
@@ -181,7 +191,11 @@ ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 
 ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024
 ```
 
-The first is the fastest; the second has the longest context.
+The first is the fastest; the second has the longest context. `scripts/run.sh glimmer15` and
+`run.bat glimmer15` serve them (`NINFER_SPEC=none` for the second), from
+`scripts/profiles/glimmer15-tuned-{dflash2,none}.json` plus the context fit. The published artifact is
+[WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090)
+(`download-model glimmer15`), converted by the second command under Speculative decoding.
 
 ## Not supported yet
 
@@ -190,7 +204,6 @@ The first is the fastest; the second has the longest context.
 - Quantized KV formats (the D128 attention kernels read BF16 only) and a sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
-- Launcher profiles and a published artifact: convert from Meta's checkpoint as above.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
   attention inputs Glimmer needs (sliding RoPE, the folded query scale).
 - A faster prefill: an int8 Q4_K prefill kernel tuned for these shapes (see Performance).

@@ -19,25 +19,31 @@
 
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5 with DFlash2 (2026-12-20)
 
-Meta's DFlash2 drafter beside the INT4 target, with two engine changes:
+Meta's DFlash2 drafter beside the INT4 target, with these engine changes:
 
 - a small-T Q4_K route for the verify linears (int8 tensor cores, every weight read once for all columns,
-  `ggml_q4k_small_t.cu`; Glimmer's shapes only);
-- `--adaptive-draft-tokens` opened to any narrow window below `--draft-tokens`.
+  `ggml_q4k_small_t.cu`; Glimmer's shapes only), which prefetches each stage's activations one stage ahead;
+- `--adaptive-draft-tokens` opened to any narrow window below `--draft-tokens`;
+- the drafter's attention-output and MLP projections at GGML Q4_K (ggml's own quantizer, byte for byte), so
+  they run on the same small-T route instead of Q8.
 
 One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle sampled every second
 (power cap only in the timed runs).
 
 | | plain | DFlash2 15/7 + n-gram copies |
 |---|---|---|
-| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **124.24 / 123.84 tok/s** (31% accepted, 3.64 tokens a round) |
-| Code, an ISO 8601 parser with tests, 1,536 tokens | | **192.4 / 192.0 tok/s** |
-| Prose, a 300-word explanation | | **103.0 / 103.0 tok/s** |
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **125.53 tok/s** (29% accepted, 3.57 tokens a round) |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | | **203.8 / 203.4 tok/s** |
+| Prose, a 300-word explanation | | **107.1 / 106.9 tok/s** |
 | Prefill at 4.5K / 17K (served) | 1.16k | 1.13k / 1.10k tok/s |
 | Context, `--fit-context 32768` | 154,624 (`--vram-headroom-mib 1024`) | 65,536 |
 
-DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`.
-The two passes are interleaved, plain first then reversed (`tools/bench/run_chat_decode.py --reps 2`).
+DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`
+(`scripts/run.sh glimmer15`). The chat passes are interleaved, plain first then reversed
+(`tools/bench/run_chat_decode.py --reps 2`); the other DFlash2 pass, 125.77, ended with one
+thermal-slowdown sample and is set aside. Code and prose are the B arms of an A B B A run against the Q8
+drafter (196.8 / 195.6 on code, 102.9 / 102.5 on prose), with no thermal slowdown sampled; acceptance is
+the same (1,284 tokens accepted on code either way).
 
 How the speed was reached on the code prompt, 1,536 tokens, one run each (not throttle-sampled):
 
@@ -47,6 +53,8 @@ How the speed was reached on the code prompt, 1,536 tokens, one run each (not th
 | small-T verify route (first version) | 149 | 86 |
 | cp.async-staged small-T route, K = 7 / 10 / 15 | 168 / 172 / 180 | 101 / 86 / 82 |
 | K = 15 with an adaptive window of 7 | 194 | 104 |
+| activation prefetch in the small-T route | 197 | 103 |
+| drafter projections at GGML Q4_K | 204 | 107 |
 
 The small-T route per call, against the dp4a route at 8 columns:
 

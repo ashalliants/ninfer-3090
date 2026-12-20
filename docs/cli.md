@@ -442,8 +442,9 @@ use it where a byte-stable answer matters. Details in TODO.md.
 
 Muse Glimmer 1.5 (RTX 3090, greedy, n-gram copies at 15, `--reasoning-effort low`, one lane) gains
 more, because its verify cost steps at 8 columns: `--draft-tokens 15 --adaptive-draft-tokens 7`
-decodes a code prompt at 194 tok/s and a prose prompt at 104, against 180 and 82 at a fixed 15 and
-168 and 101 at a fixed 7. See [the Glimmer notes](maintainer/glimmer-model.md).
+decoded a code prompt at 194 tok/s and a prose prompt at 104, against 180 and 82 at a fixed 15 and
+168 and 101 at a fixed 7 (measured before the drafter moved to Q4_K; today's figures are in
+[performance](performance.md)). See [the Glimmer notes](maintainer/glimmer-model.md).
 
 ## CUDA synchronization
 

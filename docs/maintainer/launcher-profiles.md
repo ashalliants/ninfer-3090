@@ -10,6 +10,7 @@ run.sh <model> [profile]
 |---|---|---|---|
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, up to 262,144 tokens | DFlash2, one lane, up to 188,416 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
+| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane, up to 65,536 tokens, text only | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and
 the `tuned` profiles set both to the same value. Any one request can use the whole context, but the
@@ -516,6 +517,27 @@ Maximum context on this machine is not a fixed number: the engine sizes its runt
 from whatever VRAM is free after the weights land, and under WSL the Windows desktop is still
 holding part of the card. The default below is sized with margin. If it fails to start, drop one
 rung: 114688 / 98304 / 90112 / 81920.
+
+## Muse Glimmer 1.5, `tuned`
+
+One request at a time, BF16 KV (Glimmer's D128 attention reads no other KV format), text only, and
+Meta's sampling presets: the `tuned` block's vision, host context cache and sampling guard are not
+applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` and
+`NINFER_PRESENCE_PENALTY` still pass through when set. `NINFER_CONCURRENCY` other than 1,
+`NINFER_VISION=on` and `NINFER_SPEC` other than `dflash2` or `none` are refused.
+
+| `NINFER_SPEC` | profile file | flags the launcher adds | context |
+|---|---|---|---|
+| `dflash2` (default) | `--kv-dtype bf16 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7` | `--ngram-draft-tokens 15` (`NINFER_NGRAM=off` drops it) | 65,536 |
+| `none` | `--kv-dtype bf16 --vram-headroom-mib 1024` | | 262,144 |
+
+Both also pass `--max-pending-requests 16 --pending-timeout-ms 600000` from the file, and the launcher
+adds `--max-concurrency 1`, `--kv-capacity` equal to the context, and `--fit-context 32768` unless the
+caller sets the context. The `none` profile's 1 GiB of headroom keeps the KV pool from filling the card:
+with the default 256 MiB the fit sizes it to 168,960 tokens, past the driver's per-process budget under
+WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. With the
+headroom it starts at 154,624 tokens. DFlash2's 65,536 tokens fit on both systems with room to spare. The
+measurements are in [the Glimmer notes](glimmer-model.md#performance).
 
 ## Pinned Host context on Windows
 
