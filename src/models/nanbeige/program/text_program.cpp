@@ -167,6 +167,11 @@ Tensor TextProgram::forward(std::span<const std::int32_t> tokens) {
     const std::int32_t T = static_cast<std::int32_t>(tokens.size());
     if (T <= 0) { throw std::invalid_argument("nanbeige forward: empty token sequence"); }
     if (T > limits_.max_context) { throw std::out_of_range("nanbeige forward: exceeds max_context"); }
+    for (const std::int32_t id : tokens) {
+        if (id < 0 || static_cast<std::uint32_t>(id) >= c.unpadded_vocab_size) {
+            throw std::out_of_range("nanbeige forward: token id out of range");
+        }
+    }
 
     const std::int32_t H = c.hidden_size;
     const std::int32_t head_dim = c.head_dim;
