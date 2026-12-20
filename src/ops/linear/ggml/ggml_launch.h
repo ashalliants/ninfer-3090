@@ -87,7 +87,8 @@ void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv
                              WorkspaceArena& workspace, cudaStream_t stream);
 
 // The prefill Q4_K route (ggml_q4k_gemm.cu): more than kGgmlQ4kSmallTMaxTokens columns at the small-T
-// route's shapes, with per-block int8 activations. Needs ggml_q4k_gemm_workspace_bytes(k, t) of the
+// route's shapes whose N is whole 128-row tiles (all but the vocabulary head, which keeps MMQ), with
+// the Q8_1 cast's activations. Needs ggml_q4k_gemm_workspace_bytes(k, t) of the
 // call's workspace, which it takes in a scope of its own.
 [[nodiscard]] bool ggml_q4k_gemm_supported(std::int32_t n, std::int32_t k, std::int32_t t);
 [[nodiscard]] std::size_t ggml_q4k_gemm_workspace_bytes(std::int32_t k, std::int32_t t);
