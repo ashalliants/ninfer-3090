@@ -85,7 +85,8 @@ union alignas(16) MaterializeStorage {
     float scores[Columns][Rows];
 };
 
-template <int Rows, int Columns, int BlockK, int ColumnWarps>
+// Hidden is the context width: 5120 (Qwen3.8-27B's drafter) or 6656 (Muse Glimmer 1.5 30B's).
+template <int Hidden, int Rows, int Columns, int BlockK, int ColumnWarps>
 __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mma_kernel(
     const __nv_bfloat16* hidden, const int* positions, const int* counts, const int* slots,
     DeviceLayers layers, float* key_scratch, int width, int batch, int min_count, int max_count) {
@@ -94,9 +95,9 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
     constexpr int kColumnWarps  = ColumnWarps;
     constexpr int kWarps = Rows / 16 * kColumnWarps, kThreads = kWarps * 32;
     constexpr int kWarpColumns = Columns / kColumnWarps, kTokenMmas = kWarpColumns / 8;
-    constexpr int kKTiles = 5120 / kBlockK;
+    constexpr int kKTiles = Hidden / kBlockK;
     static_assert((Rows == 64 || Rows == 128) && Columns % (8 * ColumnWarps) == 0);
-    static_assert(5120 % kBlockK == 0 && kThreads <= 1024);
+    static_assert(Hidden % kBlockK == 0 && kThreads <= 1024);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int warp_row = warp / kColumnWarps, warp_col = warp % kColumnWarps;
     const int gid = lane >> 2, lid = lane & 3;
@@ -127,7 +128,7 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                                             hidden +
                                                 static_cast<std::int64_t>(context_column(
                                                     column_begin + column, width, max_count)) *
-                                                    5120 +
+                                                    Hidden +
                                                 k_begin + k8 * 8);
                 } else {
                     cp_async_zfill<16, Cache::ca>(destination, hidden + k_begin + k8 * 8, 0);
@@ -143,12 +144,12 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                 const int chunk     = item - local_row * (kBlockK / 16);
                 cp_async<16, Cache::cg>(
                     &mainloop.codes[local_row][chunk * 16],
-                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * 5120 +
+                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * Hidden +
                         k_begin + chunk * 16);
             }
             for (int local_row = tid; local_row < kBlockRows; local_row += kThreads) {
                 const std::int64_t group =
-                    static_cast<std::int64_t>(row_begin + local_row) * (5120 / 32) + k_begin / 32;
+                    static_cast<std::int64_t>(row_begin + local_row) * (Hidden / 32) + k_begin / 32;
                 cp_async<kBlockK / 32 * sizeof(std::uint16_t)>(
                     &mainloop.scales[local_row][0], weight_scales + group * sizeof(std::uint16_t));
             }
@@ -306,16 +307,17 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
     }
 }
 
-template <int Rows, int Columns, int BlockK, int ColumnWarps>
+template <int Hidden, int Rows, int Columns, int BlockK, int ColumnWarps>
 void launch_mma(const Tensor& x, const Tensor& positions, const Tensor& counts, const Tensor& slots,
                 DeviceLayers layers, ContextKVMaterializeExecutionEnvelope envelope,
                 const Tensor& scratch, cudaStream_t stream) {
     constexpr int bytes = sizeof(MaterializeStorage<Rows, Columns, BlockK>);
     static_assert(bytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     if constexpr (bytes > 48 * 1024)
-        CUDA_CHECK(cudaFuncSetAttribute(context_kv_mma_kernel<Rows, Columns, BlockK, ColumnWarps>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    context_kv_mma_kernel<Rows, Columns, BlockK, ColumnWarps>
+        CUDA_CHECK(
+            cudaFuncSetAttribute(context_kv_mma_kernel<Hidden, Rows, Columns, BlockK, ColumnWarps>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    context_kv_mma_kernel<Hidden, Rows, Columns, BlockK, ColumnWarps>
         <<<dim3(1024 / Rows, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10),
            Rows / 16 * ColumnWarps * 32, bytes, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), static_cast<const int*>(positions.data),
@@ -371,12 +373,13 @@ struct ContextPrefixColumns {
     }
 };
 
-template <int Columns, int KWarps = 8>
+// KWarps 8 gives block K 512, which divides both hidden sizes.
+template <int Hidden, int Columns, int KWarps = 8>
 using GroupedSchedule =
     Q8A16SlicedKMmaSchedule<Columns, KWarps, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
-                            Q8ActivationStage::ActiveOnly, 5120>;
+                            Q8ActivationStage::ActiveOnly, Hidden>;
 
-template <int Columns, int KWarps = 8>
+template <int Hidden, int Columns, int KWarps = 8>
 __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const __nv_bfloat16* x, const int* positions, const int* counts, const int* slots,
     DeviceLayers layers, float* scratch, int width, int batch, int min_count, int max_count) {
@@ -387,19 +390,20 @@ __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const auto* scales = value ? layer.value_scales : layer.key_scales;
     const MaterializeProjectionEpilogue epilogue{layer, positions, counts,    slots,     scratch, l,
                                                  width, batch,     min_count, max_count, value};
-    q8_a16_sliced_k_mma<GroupedSchedule<Columns, KWarps>, true>(
-        Q8LinearOperands{x, codes, scales, 1024, 5120, max_count * batch, 5120},
+    q8_a16_sliced_k_mma<GroupedSchedule<Hidden, Columns, KWarps>, true>(
+        Q8LinearOperands{x, codes, scales, 1024, Hidden, max_count * batch, Hidden},
         LinearBf16Output{nullptr, 0}, epilogue, Q8SlicedKIdentityRows{}, 0,
         ContextPrefixColumns{width, max_count});
 }
 
-template <int Columns, int KWarps = 8>
+template <int Hidden, int Columns, int KWarps = 8>
 void launch_grouped(const Tensor& x, const Tensor& positions, const Tensor& counts,
                     const Tensor& slots, DeviceLayers layers,
                     ContextKVMaterializeExecutionEnvelope envelope, const Tensor& scratch,
                     cudaStream_t stream) {
-    constexpr auto kernel = context_kv_grouped_kernel<Columns, KWarps>;
-    const int shared = q8_prepare_shared<GroupedSchedule<Columns, KWarps>::kSharedBytes, kernel>();
+    constexpr auto kernel = context_kv_grouped_kernel<Hidden, Columns, KWarps>;
+    const int shared =
+        q8_prepare_shared<GroupedSchedule<Hidden, Columns, KWarps>::kSharedBytes, kernel>();
     kernel<<<dim3(64, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10), KWarps * 32,
              shared, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const int*>(positions.data),
@@ -448,6 +452,46 @@ DeviceLayers make_device_layers(
     return result;
 }
 
+// Returns whether the route's projection left its keys in scratch for the post kernel.
+template <int Hidden>
+bool launch_projection(const Tensor& context, const Tensor& positions, const Tensor& counts,
+                       const Tensor& state_slots, const DeviceLayers& device_layers,
+                       ContextKVMaterializeExecutionEnvelope envelope,
+                       ContextKVMaterializeRoute route, const Tensor& key_scratch,
+                       cudaStream_t stream) {
+    using Route = ContextKVMaterializeRoute;
+    switch (route) {
+    case Route::KSplit16:
+        launch_grouped<Hidden, 16>(context, positions, counts, state_slots, device_layers, envelope,
+                                   key_scratch, stream);
+        break;
+    case Route::KSplit24:
+        launch_grouped<Hidden, 24>(context, positions, counts, state_slots, device_layers, envelope,
+                                   key_scratch, stream);
+        break;
+    case Route::Mma32:
+        launch_mma<Hidden, 64, 32, 128, 2>(context, positions, counts, state_slots, device_layers,
+                                           envelope, key_scratch, stream);
+        break;
+    case Route::Mma80:
+        launch_mma<Hidden, 64, 80, 128, 5>(context, positions, counts, state_slots, device_layers,
+                                           envelope, key_scratch, stream);
+        break;
+    case Route::Mma96:
+        launch_mma<Hidden, 64, 96, 128, 6>(context, positions, counts, state_slots, device_layers,
+                                           envelope, key_scratch, stream);
+        break;
+    case Route::Fused64:
+        launch_mma<Hidden, 128, 64, 128, 2>(context, positions, counts, state_slots, device_layers,
+                                            envelope, key_scratch, stream);
+        return false;
+    case Route::Mma64:
+        launch_mma<Hidden, 64, 64, 64, 2>(context, positions, counts, state_slots, device_layers,
+                                          envelope, key_scratch, stream);
+        break;
+    }
+    return true;
+}
 } // namespace
 
 void context_kv_materialize_launch(
@@ -456,37 +500,13 @@ void context_kv_materialize_launch(
     ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
     const Tensor& key_scratch, cudaStream_t stream) {
     const DeviceLayers device_layers = make_device_layers(layers);
-    using Route                      = ContextKVMaterializeRoute;
-    switch (route) {
-    case Route::KSplit16:
-        launch_grouped<16>(context, positions, counts, state_slots, device_layers, envelope,
-                           key_scratch, stream);
-        break;
-    case Route::KSplit24:
-        launch_grouped<24>(context, positions, counts, state_slots, device_layers, envelope,
-                           key_scratch, stream);
-        break;
-    case Route::Mma32:
-        launch_mma<64, 32, 128, 2>(context, positions, counts, state_slots, device_layers, envelope,
-                                   key_scratch, stream);
-        break;
-    case Route::Mma80:
-        launch_mma<64, 80, 128, 5>(context, positions, counts, state_slots, device_layers, envelope,
-                                   key_scratch, stream);
-        break;
-    case Route::Mma96:
-        launch_mma<64, 96, 128, 6>(context, positions, counts, state_slots, device_layers, envelope,
-                                   key_scratch, stream);
-        break;
-    case Route::Fused64:
-        launch_mma<128, 64, 128, 2>(context, positions, counts, state_slots, device_layers,
-                                    envelope, key_scratch, stream);
-        return;
-    case Route::Mma64:
-        launch_mma<64, 64, 64, 2>(context, positions, counts, state_slots, device_layers, envelope,
-                                  key_scratch, stream);
-        break;
-    }
+    const bool scratch_keys =
+        context.ne[0] == 6656
+            ? launch_projection<6656>(context, positions, counts, state_slots, device_layers,
+                                      envelope, route, key_scratch, stream)
+            : launch_projection<5120>(context, positions, counts, state_slots, device_layers,
+                                      envelope, route, key_scratch, stream);
+    if (!scratch_keys) return;
     context_kv_key_post_kernel<<<dim3(envelope.max_count * context.ne[2], kLayers), 256, 0,
                                  stream>>>(
         static_cast<const float*>(key_scratch.data), static_cast<const int*>(positions.data),
