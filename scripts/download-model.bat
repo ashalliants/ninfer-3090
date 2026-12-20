@@ -92,6 +92,7 @@ if /i "%~1"=="qwen4-35b-a3b-q4-k-xl" goto :model_qwen4_35b_a3b_q4_k_xl
 if /i "%~1"=="qwen4-35b-a3b-iq4-xs" goto :model_qwen4_35b_a3b_iq4_xs
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
+if /i "%~1"=="glimmer15" goto :model_glimmer15
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
 goto :usage_error
@@ -110,11 +111,13 @@ echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, s
 echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Linux only; needs 64 GB of RAM)
 echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo   A = Qwen4-35B-A3B UD-IQ4_XS        qwen4-35b-a3b-iq4-xs   (RTX 3090, needs 32 GB of RAM; smaller and faster)
+echo   B = Muse Glimmer 1.5 30B           glimmer15   (RTX 3090, text only)
 echo.
-choice /c 1234567890A /n /m "Choose 1-9, 0 or A: "
+choice /c 1234567890AB /n /m "Choose 1-9, 0, A or B: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 12 goto :model_glimmer15
 if errorlevel 11 goto :model_qwen4_35b_a3b_iq4_xs
 if errorlevel 10 goto :model_qwen4_35b_a3b_q4_k_xl
 if errorlevel 9 goto :model_qwen4_35b_a3b
@@ -150,6 +153,7 @@ echo   qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)
 echo   qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)
 echo   inkling2-mini
 echo   qwen4-35b-a3b (Tesla V100, Linux)
+echo   glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)
 exit /b 0
 
 :model_qwen38_27b
@@ -304,6 +308,19 @@ set "NGRAM_TITLE=Qwen4-35B-A3B"
 set "MODEL_KEY=qwen4-35b-a3b-iq4-xs"
 set "LABEL=the Qwen4-35B-A3B UD-IQ4_XS model (19.5 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
+goto :model_selected
+
+rem Meta's Muse Glimmer 1.5 30B (Apache-2.0) from its INT4 QAT checkpoint, with Meta's DFlash2 drafter
+rem converted in. Text only; served by run.bat glimmer15. Pinned to the revision that holds it.
+:model_glimmer15
+set "ARTIFACT=glimmer15.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=Muse-Glimmer-1.5-30B-NInfer-3090"
+set "REVISION=36da0f3a4783bcb8d763a2c7ba25631b739fd22f"
+set "EXPECTED_SIZE=19597438208"
+set "EXPECTED_SHA256=1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a"
+set "LABEL=the Muse Glimmer 1.5 30B model (18.3 GiB)"
+set "TESTS_VARIABLE="
 goto :model_selected
 
 rem Qwen4-35B-A3B from Unsloth's Q8_0 GGUF with the MTP drafter and the vision tower. Its volume is not

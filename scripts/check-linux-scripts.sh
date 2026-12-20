@@ -80,7 +80,7 @@ printf '%s\n' "$@" > "$NINFER_TEST_ARGS"
 SERVER
 chmod +x "$tmp/ninfer-serve"
 touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_8_27b_nvfp4_qad.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer" \
-  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram"
+  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram" "$tmp/glimmer15.ninfer"
 
 # Hermetic fixtures. A developer's shell may already export NINFER_MODEL, NINFER_HOST and friends
 # -- the machine this was written on exports both -- and inheriting them makes every assertion below
@@ -665,6 +665,27 @@ q4_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unu
   printf 'run.sh served Qwen4-35B-A3B without its n-gram volume\n' >&2; exit 1; }
 [[ "$q4_out" == *'download-model.sh qwen4-35b-a3b'* ]] || {
   printf 'run.sh did not say how to get the missing Qwen4-35B-A3B volume: %s\n' "$q4_out" >&2; exit 1; }
+# Muse Glimmer 1.5: one request, BF16 KV, text only, Meta's sampling presets. DFlash2 15/7 with n-gram
+# copies at 65,536 tokens by default; NINFER_SPEC=none at 262,144 with 1 GiB of headroom.
+glimmer_common=(--host 127.0.0.1 --port 8080 --kv-dtype bf16 --max-pending-requests 16
+  --pending-timeout-ms 600000 --max-concurrency 1 --fit-context 32768)
+recorded="$(record glimmer_default -- glimmer15)"
+expect_config 'Glimmer default' "$recorded" glimmer15-tuned-dflash2
+expect_options 'Glimmer default' "$recorded" "${glimmer_common[@]}" --max-context 65536 --kv-capacity 65536 \
+  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
+recorded="$(record glimmer_none NINFER_SPEC=none -- glimmer15)"
+expect_config 'Glimmer NINFER_SPEC=none' "$recorded" glimmer15-tuned-none
+expect_options 'Glimmer NINFER_SPEC=none' "$recorded" "${glimmer_common[@]}" --max-context 262144 \
+  --kv-capacity 262144 --vram-headroom-mib 1024
+recorded="$(record glimmer_own NINFER_CONTEXT=32768 NINFER_NGRAM=off NINFER_MIN_P=0.05 -- glimmer15)"
+expect_options 'Glimmer own context, no copies, min-p' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
+  --max-pending-requests 16 --pending-timeout-ms 600000 --max-concurrency 1 --max-context 32768 \
+  --kv-capacity 32768 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --min-p 0.05
+expect_exit 2 'Glimmer two lanes' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \
+  "$root/run.sh" glimmer15
 expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 
 # A desktop holding VRAM can leave too little for the default context, and the tuned profile is
@@ -950,9 +971,10 @@ chmod +x "$tmp/bin/sha256sum"
 # model's own expected_size and skip the hash, which proves the promotion path without needing a real
 # 19 GB payload.
 downloader="$root/download-model.sh"
-models=(qwen38-27b qwen38-27b-qad qwen36-27b qwen36-35b-a3b)
+models=(qwen38-27b qwen38-27b-qad qwen36-27b qwen36-35b-a3b glimmer15)
 artifact_of() {
   case "$1" in
+    glimmer15) printf 'glimmer15.ninfer' ;;
     qwen38-27b) printf 'qwen3_8_27b.ninfer' ;;
     qwen38-27b-qad) printf 'qwen3_8_27b_nvfp4_qad.ninfer' ;;
     qwen36-27b) printf 'qwen3_6_27b.ninfer' ;;

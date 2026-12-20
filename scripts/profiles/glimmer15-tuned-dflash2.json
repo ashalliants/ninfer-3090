@@ -1,0 +1,8 @@
+{
+  "kv-dtype": "bf16",
+  "spec": "dflash2",
+  "draft-tokens": 15,
+  "adaptive-draft-tokens": 7,
+  "max-pending-requests": 16,
+  "pending-timeout-ms": 600000
+}
