@@ -1,5 +1,5 @@
-// The small-T GGML Q4_K linear: 2..16 columns (speculative verify widths) on the int8 tensor cores,
-// reading every weight byte once.
+// The small-T GGML Q4_K linear: 2..64 columns (speculative verify widths, and several requests' rounds)
+// on the int8 tensor cores, reading every weight byte once.
 //
 // The dp4a GEMV (ggml_mmvq.cuh) is the decode route: at T=1 it streams the matrix near the
 // card's bandwidth, but its cost grows with the column count (every lane multiplies its codes by

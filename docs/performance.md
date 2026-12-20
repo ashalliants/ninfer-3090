@@ -94,16 +94,19 @@ One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle 
 
 | | plain | DFlash2 15/7 + n-gram copies |
 |---|---|---|
-| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **140.04 tok/s** (28% accepted, 3.63 tokens a round) |
-| Code, an ISO 8601 parser with tests, 1,536 tokens | | **235.9 / 235.4 tok/s** |
-| Prose, a 300-word explanation | | 215.8 / 215.5 tok/s (a different answer, below) |
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | **49.22** / 49.00 tok/s | **142.86** / 141.69 tok/s (28% accepted, 3.65 tokens a round) |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | | **218.1** / 217.9 tok/s (see below) |
+| Prose, a 300-word explanation | | 171.6 / 163.7 tok/s (1,354 tokens) |
 | Prefill at 4.5K / 17K (served, `--prefill-chunk 4096`) | **2.61k / 2.61k** | **2.52k / 2.55k tok/s** |
 | Context, `--fit-context 32768` | 134,144 (`--vram-headroom-mib 1024`) | 65,536 |
 
 DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`
-(`scripts/run.sh glimmer15`). The chat figure is the second of two interleaved passes against the build
-before the shared-memory tiles (`tools/bench/run_chat_decode.py --reps 2`: 125.96 / 124.98 before,
-140.20 / 140.04 after); the first, 140.20, ended with one thermal-slowdown sample as its server shut down.
+(`scripts/run.sh glimmer15`). Decode figures are the build with the fused residual norms
+(`ops::rmsnorm_residual_add_rmsnorm`, 2026-12-20), two passes each, interleaved with the build before it
+(`tools/bench/run_chat_decode.py --reps 2`; chat 48.40 / 48.22 plain and 141.05 / 141.05 with DFlash2
+before, the same tokens; code 216.1 / 215.1 in an A B B A run). The fusion's output is bit-identical.
+The code prompt runs greedy, so its answer, and with it how many drafts DFlash2 gets accepted, changes whenever a route sums in another order: on this prompt 41.8% of drafts were accepted since the prefill GEMM, against 50.4% for the 235.9 tok/s measured just before it (and 47.3% one build earlier). A round costs the same; the figure moves with the answer. The prose answer also changed since the 215.8 tok/s measured earlier: it now ends at
+1,354 tokens instead of running to the limit.
 Prefill is the B1 arm of an A B B A run against the build with only the prefill GEMM (chunk 1024), a
 prompt of docs/serving.md with one output token, each profile's own context fit, with no thermal slowdown
 sampled: 1.65k / 1.60k plain before, 1.61k / 1.56k with the drafter; B2 matched B1 (2.57k-2.61k plain

@@ -2,6 +2,7 @@
 #include "ninfer/ops/glimmer.h"
 
 #include "core/device.h" // CUDA_CHECK
+#include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
 
@@ -93,6 +94,68 @@ __global__ void __launch_bounds__(kBlock) rmsnorm_residual_add_kernel(const __nv
             const float2 n = __bfloat1622float2(
                 __floats2bfloat162_rn(values[k].x * inv * (1.0f + g.x), values[k].y * inv * (1.0f + g.y)));
             x[base + p] = __floats2bfloat162_rn(r.x + n.x, r.y + n.y);
+        }
+    }
+}
+
+// rmsnorm_residual_add_kernel, then the pre-norm of the updated row while it is still in registers. The second
+// sum is rmsnorm_cta_bf16x2_kernel's (Block 256): each thread's pairs in order, then block_reduce_sum, and its
+// epilogue the same x * inv * (1 + w), so at D = 6656 (where rmsnorm takes that route) the bits are the same.
+template <int MaxPairs>
+__global__ void __launch_bounds__(kBlock)
+    rmsnorm_residual_add_rmsnorm_kernel(const __nv_bfloat162* __restrict__ y, const __nv_bfloat162* __restrict__ post_w,
+                                        __nv_bfloat162* __restrict__ x, const __nv_bfloat162* __restrict__ pre_w,
+                                        __nv_bfloat162* __restrict__ out, int pairs, float post_eps, float pre_eps) {
+    __shared__ float shared[kBlock / 32];
+    __shared__ float warp_sums[kBlock / 32];
+    __shared__ float inv_shared;
+    const std::int64_t base = static_cast<std::int64_t>(blockIdx.x) * pairs;
+    // Both weights are loaded with the row, so neither trip to memory waits on a reduction.
+    float2 values[MaxPairs];
+    __nv_bfloat162 row[MaxPairs];
+    __nv_bfloat162 post[MaxPairs];
+    __nv_bfloat162 pre[MaxPairs];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        if (p < pairs) {
+            values[k] = __bfloat1622float2(y[base + p]);
+            row[k]    = x[base + p];
+            post[k]   = post_w[p];
+            pre[k]    = pre_w[p];
+        } else {
+            values[k] = make_float2(0.0f, 0.0f);
+        }
+        sum += values[k].x * values[k].x + values[k].y * values[k].y;
+    }
+    const float inv = rsqrtf(block_sum(sum, shared) / static_cast<float>(2 * pairs) + post_eps);
+    float squares   = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        if (p < pairs) {
+            const float2 g = __bfloat1622float2(post[k]);
+            const float2 r = __bfloat1622float2(row[k]);
+            const float2 n = __bfloat1622float2(
+                __floats2bfloat162_rn(values[k].x * inv * (1.0f + g.x), values[k].y * inv * (1.0f + g.y)));
+            row[k]      = __floats2bfloat162_rn(r.x + n.x, r.y + n.y);
+            x[base + p] = row[k];
+            const float2 u = __bfloat1622float2(row[k]);
+            squares += u.x * u.x + u.y * u.y;
+        }
+    }
+    const float total = block_reduce_sum<kBlock>(squares, warp_sums);
+    if (threadIdx.x == 0) { inv_shared = rsqrtf(total / static_cast<float>(2 * pairs) + pre_eps); }
+    __syncthreads();
+    const float pre_inv = inv_shared;
+#pragma unroll
+    for (int k = 0; k < MaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        if (p < pairs) {
+            const float2 u = __bfloat1622float2(row[k]);
+            const float2 w = __bfloat1622float2(pre[k]);
+            out[base + p]  = __floats2bfloat162_rn(u.x * pre_inv * (w.x + 1.0f), u.y * pre_inv * (w.y + 1.0f));
         }
     }
 }
@@ -210,6 +273,43 @@ void rmsnorm_residual_add(const Tensor& y, const Tensor& weight, float eps, Tens
     rmsnorm_residual_add_kernel<<<static_cast<unsigned>(rows), kBlock, 0, stream>>>(
         static_cast<const __nv_bfloat162*>(y.data), static_cast<const __nv_bfloat162*>(weight.data),
         static_cast<__nv_bfloat162*>(x.data), static_cast<int>(x.ne[0] / 2), eps);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_residual_add_rmsnorm(const Tensor& y, const Tensor& post_weight, float post_eps, Tensor& x,
+                                  const Tensor& pre_weight, float pre_eps, Tensor& out, cudaStream_t stream) {
+    constexpr const char* op = "rmsnorm_residual_add_rmsnorm";
+    for (const Tensor* t : std::initializer_list<const Tensor*>{&y, &post_weight, &x, &pre_weight, &out}) {
+        require(t->dtype == DType::BF16 && t->is_contiguous() && t->data != nullptr &&
+                    reinterpret_cast<std::uintptr_t>(t->data) % 4 == 0,
+                op, "every tensor must be contiguous, 4-byte-aligned BF16");
+    }
+    for (int i = 0; i < 4; ++i) { require(x.ne[i] == y.ne[i] && x.ne[i] == out.ne[i], op, "y/x/out shapes must match"); }
+    require(x.ne[0] > 0 && x.ne[0] <= kMaxRow && x.ne[0] % 2 == 0, op, "row width must be even and in [2, 16384]");
+    require(post_weight.numel() == x.ne[0] && pre_weight.numel() == x.ne[0], op, "weights must be [D]");
+    require(finite_positive(post_eps) && finite_positive(pre_eps), op, "eps must be positive and finite");
+    const auto bytes   = static_cast<std::size_t>(x.numel()) * 2;
+    const auto overlap = [bytes](const Tensor& a, const Tensor& b) {
+        const auto* pa = static_cast<const char*>(a.data);
+        const auto* pb = static_cast<const char*>(b.data);
+        return pa < pb + bytes && pb < pa + bytes;
+    };
+    require(!overlap(x, y) && !overlap(x, out) && !overlap(y, out), op, "y, x and out must not overlap");
+    const std::int64_t rows = rows_of(x);
+    if (rows == 0) { return; }
+    const int pairs = static_cast<int>(x.ne[0] / 2);
+    const auto* yp  = static_cast<const __nv_bfloat162*>(y.data);
+    const auto* gp  = static_cast<const __nv_bfloat162*>(post_weight.data);
+    auto* xp        = static_cast<__nv_bfloat162*>(x.data);
+    const auto* wp  = static_cast<const __nv_bfloat162*>(pre_weight.data);
+    auto* op_out    = static_cast<__nv_bfloat162*>(out.data);
+    if (pairs <= 16 * kBlock) {
+        rmsnorm_residual_add_rmsnorm_kernel<16><<<static_cast<unsigned>(rows), kBlock, 0, stream>>>(
+            yp, gp, xp, wp, op_out, pairs, post_eps, pre_eps);
+    } else {
+        rmsnorm_residual_add_rmsnorm_kernel<kMaxPairs><<<static_cast<unsigned>(rows), kBlock, 0, stream>>>(
+            yp, gp, xp, wp, op_out, pairs, post_eps, pre_eps);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

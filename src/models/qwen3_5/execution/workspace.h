@@ -65,11 +65,13 @@ struct TextAttentionProjectionRoots {
     Tensor value;
 };
 
+// Glimmer's normed hidden lives for the whole layer loop (glimmer_layer_hidden), so its projection roots
+// carry no hidden of their own.
 template <class Allocator>
 TextAttentionProjectionRoots
 text_attention_projection(Allocator& allocator, const TextConfig& config, std::int32_t tokens) {
     return {
-        matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens),
+        config.glimmer ? Tensor{} : matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->query_width()), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->query_width()), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->key_width()), tokens),
@@ -146,9 +148,19 @@ Tensor gdn_normalized_output(Allocator& allocator, const TextConfig& config, std
     return matrix(allocator, DType::BF16, dimension(config.gdn->value_width()), tokens);
 }
 
+// Empty for Glimmer, whose FFN reads glimmer_layer_hidden.
 template <class Allocator>
 Tensor post_mixer_hidden(Allocator& allocator, const TextConfig& config, std::int32_t tokens) {
-    return matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
+    return config.glimmer ? Tensor{} : matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
+}
+
+// Glimmer: the normed hidden every sublayer projects, taken once before the layer loop. Each post-norm
+// that joins the residual also writes the next sublayer's pre-norm here (ops::rmsnorm_residual_add_rmsnorm),
+// so it must outlive the attention and FFN scopes. It replaces the hidden those scopes would each take
+// first, so the loop's peak is unchanged. Empty for Qwen3.5.
+template <class Allocator>
+Tensor glimmer_layer_hidden(Allocator& allocator, const TextConfig& config, std::int32_t tokens) {
+    return config.glimmer ? matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens) : Tensor{};
 }
 
 // Glimmer: the FFN output, normed before it joins the residual; allocated right after post_mixer_hidden.

@@ -465,76 +465,80 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // sm_70): size their projections for the policy they run with, or a chunk of 65-128
         // columns would plan no route scratch and every such call would fall back.
         const bool prefill = phase == TextPhase::Prefill;
-        for (const auto& block : layers) {
-            {
-                auto stage = layout.scope();
-                if (const auto* attention =
-                        std::get_if<execution::AttentionParameters>(&block.mixer)) {
-                    (void)workspace::text_attention_projection(layout, config, last);
-                    scratch(layout, execution::attention_projection_workspace_bytes(
-                                        *attention, first, last, prefill));
-                    lora_scratch(layout, 3, config.hidden_size, last);
-                    (void)workspace::text_attention_results(layout, config, last);
-                    // A per-layer cache plans the largest of its text layers' workspaces; the
-                    // MTP layer's attention (base storage) is sized with the MTP rounds below.
-                    const std::vector<KvCacheStorage> text_storages =
-                        plan.kv_layers.empty() ? std::vector<KvCacheStorage>{plan.kv_storage}
-                                               : target_kv_storages(plan.kv_layers);
-                    std::size_t attention_bytes = 0;
-                    for (const KvCacheStorage storage : text_storages) {
-                        attention_bytes = std::max(
-                            attention_bytes,
-                            ops::causal_softmax_attention_workspace_capacity_bytes(
-                                {dimension(config.attention->head_dim),
-                                 dimension(config.attention->num_attention_heads),
-                                 dimension(config.attention->num_key_value_heads)},
-                                storage, envelope, batch_size, min_width, max_width,
-                                device_execution));
-                    }
-                    scratch(layout, attention_bytes);
-                    add_scratch(layout, attention->output, first, last, prefill);
-                    lora_scratch(layout, 1, config.attention->query_width(), last);
-                } else {
-                    const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
-                    (void)workspace::gdn_control(layout, config, last);
-                    scratch(layout, ops::gdn_norm_gating_proj_workspace_capacity_bytes(
-                                        dimension(config.gdn->linear_num_value_heads),
-                                        dimension(config.hidden_size), first, last));
-                    (void)workspace::gdn_projection(layout, config, last);
-                    if (path == GdnWorkspacePath::Snapshot) {
-                        scratch(layout, execution::gdn_snapshot_workspace_bytes(
-                                            gdn, *config.gdn, batch_size, min_width, max_width));
-                    } else if (path == GdnWorkspacePath::ReplayRecord) {
-                        scratch(layout, execution::gdn_record_workspace_bytes(
-                                            gdn, *config.gdn, batch_size, min_width, max_width));
+        {
+            auto loop = layout.scope();
+            (void)workspace::glimmer_layer_hidden(layout, config, last);
+            for (const auto& block : layers) {
+                {
+                    auto stage = layout.scope();
+                    if (const auto* attention =
+                            std::get_if<execution::AttentionParameters>(&block.mixer)) {
+                        (void)workspace::text_attention_projection(layout, config, last);
+                        scratch(layout, execution::attention_projection_workspace_bytes(
+                                            *attention, first, last, prefill));
+                        lora_scratch(layout, 3, config.hidden_size, last);
+                        (void)workspace::text_attention_results(layout, config, last);
+                        // A per-layer cache plans the largest of its text layers' workspaces; the
+                        // MTP layer's attention (base storage) is sized with the MTP rounds below.
+                        const std::vector<KvCacheStorage> text_storages =
+                            plan.kv_layers.empty() ? std::vector<KvCacheStorage>{plan.kv_storage}
+                                                   : target_kv_storages(plan.kv_layers);
+                        std::size_t attention_bytes = 0;
+                        for (const KvCacheStorage storage : text_storages) {
+                            attention_bytes = std::max(
+                                attention_bytes,
+                                ops::causal_softmax_attention_workspace_capacity_bytes(
+                                    {dimension(config.attention->head_dim),
+                                     dimension(config.attention->num_attention_heads),
+                                     dimension(config.attention->num_key_value_heads)},
+                                    storage, envelope, batch_size, min_width, max_width,
+                                    device_execution));
+                        }
+                        scratch(layout, attention_bytes);
+                        add_scratch(layout, attention->output, first, last, prefill);
+                        lora_scratch(layout, 1, config.attention->query_width(), last);
                     } else {
-                        (void)workspace::gdn_prefill_conv(layout, config, last);
-                        scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last,
-                                                                                  prefill));
+                        const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
+                        (void)workspace::gdn_control(layout, config, last);
+                        scratch(layout, ops::gdn_norm_gating_proj_workspace_capacity_bytes(
+                                            dimension(config.gdn->linear_num_value_heads),
+                                            dimension(config.hidden_size), first, last));
+                        (void)workspace::gdn_projection(layout, config, last);
+                        if (path == GdnWorkspacePath::Snapshot) {
+                            scratch(layout, execution::gdn_snapshot_workspace_bytes(
+                                                gdn, *config.gdn, batch_size, min_width, max_width));
+                        } else if (path == GdnWorkspacePath::ReplayRecord) {
+                            scratch(layout, execution::gdn_record_workspace_bytes(
+                                                gdn, *config.gdn, batch_size, min_width, max_width));
+                        } else {
+                            (void)workspace::gdn_prefill_conv(layout, config, last);
+                            scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last,
+                                                                                      prefill));
+                        }
+                        (void)workspace::gdn_recurrent_output(layout, config, last);
+                        if (path == GdnWorkspacePath::Prefill) {
+                            scratch(layout,
+                                    ops::gated_delta_net_workspace_capacity_bytes(
+                                        dimension(config.gdn->linear_num_key_heads),
+                                        dimension(config.gdn->linear_num_value_heads), first, last));
+                        }
+                        (void)workspace::gdn_normalized_output(layout, config, last);
+                        add_scratch(layout, gdn.output, first, last, prefill);
+                        lora_scratch(layout, 1, config.gdn->value_width(), last);
                     }
-                    (void)workspace::gdn_recurrent_output(layout, config, last);
-                    if (path == GdnWorkspacePath::Prefill) {
-                        scratch(layout,
-                                ops::gated_delta_net_workspace_capacity_bytes(
-                                    dimension(config.gdn->linear_num_key_heads),
-                                    dimension(config.gdn->linear_num_value_heads), first, last));
-                    }
-                    (void)workspace::gdn_normalized_output(layout, config, last);
-                    add_scratch(layout, gdn.output, first, last, prefill);
-                    lora_scratch(layout, 1, config.gdn->value_width(), last);
                 }
-            }
-            auto stage = layout.scope();
-            (void)workspace::post_mixer_hidden(layout, config, last);
-            (void)workspace::glimmer_ffn_output(layout, config, last);
-            scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                           phase == TextPhase::Verify, prefill));
-            if (lora != nullptr) {
-                if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
-                    scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
-                } else {
-                    scratch(layout, execution::moe_shared_lora_workspace_bytes(
-                                        std::get<ops::SparseMoeWeights>(block.ffn), *lora, first, last));
+                auto stage = layout.scope();
+                (void)workspace::post_mixer_hidden(layout, config, last);
+                (void)workspace::glimmer_ffn_output(layout, config, last);
+                scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
+                                                               phase == TextPhase::Verify, prefill));
+                if (lora != nullptr) {
+                    if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
+                        scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
+                    } else {
+                        scratch(layout, execution::moe_shared_lora_workspace_bytes(
+                                            std::get<ops::SparseMoeWeights>(block.ffn), *lora, first, last));
+                    }
                 }
             }
         }
