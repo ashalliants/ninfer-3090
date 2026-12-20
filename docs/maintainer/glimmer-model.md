@@ -54,6 +54,14 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 - `ops/glimmer.h`:
   - weightless `rms_normalize`;
   - `rmsnorm_residual_add`, the sandwich post-norm joining the residual;
+  - `rmsnorm_residual_add_rmsnorm`, the same with the next sublayer's pre-norm in one pass. Every post-norm
+    but the last layer's FFN uses it (and the FFN's of a stage's or a chunked run's last layer, or any
+    layer when control vectors steer the residual). It writes `workspace::glimmer_layer_hidden`, one
+    buffer for the layer loop that replaces the hidden each sublayer took, so the workspace is unchanged.
+    Its output is bit-identical to the two ops: the second sum runs in `ops::rmsnorm`'s order at 6656.
+    The norm and residual kernels were about 7% of a decode step and their launches most of that; one
+    launch for two gives 1.5% plain and 0.9% with DFlash2. Casting the result to Q8_1 in the same kernel,
+    for the next projection, was slower than the separate cast (16 row blocks do it serially);
   - `qk_rms_normalize_rope`, the q/k norms and the sliding layers' RoPE in one launch;
   - `logit_softcap`.
 - `ops::rmsnorm` has a 256-thread CTA route for widths in (3072, 8192] that are multiples of 512, which
@@ -168,11 +176,14 @@ sampled every second (power cap only, no thermal slowdown during a timed run):
 
 | | plain | DFlash2 (`--draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`) |
 |---|---|---|
-| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **140.0 tok/s**, 28% of drafts accepted, 3.63 tokens a round |
-| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **235.9 tok/s** (235.4) |
-| Prose: a 300-word explanation, effort `low` | | 215.8 tok/s (215.5), a different answer: see below |
+| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 49.2 tok/s (49.0 in a second pass) | **142.9 tok/s** (141.7), 28% of drafts accepted, 3.65 tokens a round |
+| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **218.1 tok/s** (217.9): see below |
+| Prose: a 300-word explanation, effort `low` | | 171.6 tok/s (163.7), 1,354 tokens |
 | Prefill, served (`--prefill-chunk 4096`) | 2.61k tok/s at 4.5K, 2.61k at 17K | 2.52k tok/s at 4.5K, 2.55k at 17K |
 | Context (`--fit-context 32768`) | 134,144 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
+
+The fused residual norms (below) took chat from 48.3 to 49.1 tok/s plain and 141.1 to 142.3 with DFlash2,
+code from 215.6 to 218.0, all with the same tokens. The code prompt runs greedy, so its answer, and with it how many drafts DFlash2 gets accepted, changes whenever a route sums in another order: on this prompt 41.8% of drafts were accepted since the prefill GEMM, against 50.4% for the 235.9 tok/s measured just before it (and 47.3% one build earlier). A round costs the same; the figure moves with the answer.
 
 Greedy DFlash2 output is the target's own: every token is verified. It can differ from a plain run at
 a near-tie, because a verify column's sums run in another order than the one-column GEMV's. The verify
@@ -184,7 +195,7 @@ the same sums in another order.
 The prose figure is not comparable with the 107.1 tok/s measured before the shared-memory tiles. The
 down projection's new sum order changed the greedy answer at a near-tie: the reasoning now counts the
 words and runs to the 1,536-token limit, text DFlash2 predicts well (720 tokens before). The eight chat
-prompts average over such changes: 126.0 -> 140.0 tok/s in one interleaved run, the same tokens a round.
+prompts average over such changes: 126.0 -> 140.0 tok/s in one interleaved run, the same tokens a round. The answer changed again with the prefill GEMM and now ends at 1,354 tokens, hence 171.6.
 
 Where a round's time goes on the code prompt (about 6.4 tokens and 27 ms a round; ncu at base clocks,
 so only the proportions are kept):

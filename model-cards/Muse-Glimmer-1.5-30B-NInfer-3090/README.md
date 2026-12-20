@@ -82,8 +82,8 @@ The throttle state was sampled every second; the figures below are from runs wit
 
 | | Plain | DFlash2 (15 drafts, adaptive 7, n-gram copies) |
 |---|---:|---:|
-| Chat: eight thinking-off prompts, 1,024 tokens each | 48.2 tok/s | **140.0 tok/s** (28% of drafts accepted, 3.63 tokens a round) |
-| Code: an ISO 8601 parser with tests, 1,536 tokens | | **235.9 tok/s** (235.4 in a second pass) |
+| Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **142.9 tok/s** (28% of drafts accepted, 3.65 tokens a round) |
+| Code: an ISO 8601 parser with tests, 1,536 tokens | | **218.1 tok/s** (217.9 in a second pass) |
 | Prefill, served | **2.61k tok/s** at 4.5K tokens, 2.61k at 17K | 2.52k at 4.5K, 2.55k at 17K |
 | Context | 134,144 tokens (with 1 GiB of the card kept free) | 65,536 tokens |
 
