@@ -72,8 +72,8 @@ printf '%s  %s\n' \
   'glimmer15.ninfer' | sha256sum --check
 ```
 
-The repository also holds `glimmer15.ninfer.conversion.json`, the converter's report (every object, its
-sources, format and method).
+The repository also holds [`glimmer15.ninfer.conversion.json`](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/36da0f3a4783bcb8d763a2c7ba25631b739fd22f/glimmer15.ninfer.conversion.json), the
+converter's report (every object, its sources, format and method).
 
 ## Measurements
 
@@ -120,7 +120,7 @@ Tool calls, reasoning effort (`low` to `xhigh`) and Meta's full chat template wo
 | DFlash2 drafter | `meta-models/Muse-Glimmer-1.5-30B-assistant` @ `f8417c127ef82fd30337acd210ea2a89c9f9f65c` |
 | Recipe | `glimmer_1_5_int4` in `tools/convert/official_recipes.py` |
 
-[`artifact-manifest.json`](artifact-manifest.json) has the object inventory, the converter command and both
+[`artifact-manifest.json`](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/36da0f3a4783bcb8d763a2c7ba25631b739fd22f/artifact-manifest.json) has the object inventory, the converter command and both
 sources. Converting the same sources again gives the same bytes apart from the artifact's random identifier.
 
 ## Limits
@@ -134,7 +134,7 @@ sources. Converting the same sources again gives the same bytes apart from the a
 ## License
 
 Apache License 2.0, matching Meta's [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
-checkpoints. Use is also subject to Meta's [Muse Glimmer Usage Policy](USAGE_POLICY.md), which Meta ships
+checkpoints. Use is also subject to Meta's [Muse Glimmer Usage Policy](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/36da0f3a4783bcb8d763a2c7ba25631b739fd22f/USAGE_POLICY.md), which Meta ships
 with the model.
 
 ---
