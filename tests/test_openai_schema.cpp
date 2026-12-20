@@ -1122,7 +1122,11 @@ int test_stops_and_ranges() {
         check(api_error([&] { (void)parse(body); }).param == "stop", "empty stop string rejected");
 
     body                                  = base_request();
-    body["top_k"]                         = 21;
+    body["top_k"]                         = 64;
+    const GenerationRequest widest_top_k  = parse(body).generation;
+    failures += check(options(widest_top_k).execution.sampling.top_k == 64,
+                      "the widest top_k (64) reaches the Engine");
+    body["top_k"]                         = 65;
     const GenerationRequest invalid_top_k = parse(body).generation;
     failures += check(api_error([&] { (void)options(invalid_top_k); }).param == "top_k",
                       "Engine translator owns sampler value range");

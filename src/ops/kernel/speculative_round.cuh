@@ -439,8 +439,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
-    __shared__ float merge_val[kSamplerBlock * kSamplerFastCandidates];
-    __shared__ int merge_idx[kSamplerBlock * kSamplerFastCandidates];
+    __shared__ unsigned long long merge_keys[kSamplerFallbackMergeKeys];
     __shared__ int n_support;
     __shared__ int a_sh;
     __shared__ int done_sh;
@@ -533,8 +532,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
             sampling_build_truncated_small(row_logits, base, token_domain, cfg, red_val, red_idx,
                                            cand_val, cand_idx, prob, &n_support, row_drafts, i);
         } else {
-            sampling_build_truncated_block_fast(row_logits, base, token_domain, cfg, merge_val,
-                                                merge_idx, cand_val, cand_idx, prob, &n_support,
+            sampling_build_truncated_block_fast(row_logits, base, token_domain, cfg, merge_keys, cand_val, cand_idx, prob, &n_support,
                                                 row_drafts, i);
         }
         if (tid == 0 && done_sh == 0) {
@@ -605,9 +603,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     const bool raw_scores    = sampling_uses_raw_logits(cfg);
     if ((greedy && raw_scores) || token_domain <= kSamplerTileItems) { return; }
     workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
-    if (partial == 0 && threadIdx.x == 0) {
-        workspace.group_done[col] = 0;
-        if (col == 0) { *workspace.speculative_finalize_count = 0; }
+    if (partial == 0 && threadIdx.x < kSamplerMergeCounters) {
+        *sampling_merge_counter(workspace, col, static_cast<int>(threadIdx.x)) = 0;
+        if (col == 0 && threadIdx.x == 0) { *workspace.speculative_finalize_count = 0; }
     }
 
     __shared__ SamplingPartialTopKStorage topk_storage;
@@ -627,8 +625,16 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
             keys[item] =
                 v < token_domain ? sampling_bf16_tile_sort_key(logits[base + v], tile_index) : 0u;
         }
-        sampling_store_bf16_tile_topk(keys, cap, tile_start, workspace, col, partial,
-                                      topk_storage.bf16);
+        if (cap <= kSamplerWarpSelectMaxCap) {
+            sampling_store_bf16_tile_topk(keys, cap, tile_start, workspace, col, partial, topk_storage.bf16);
+            return;
+        }
+        unsigned long long wide[kSamplerItemsPerThread];
+#pragma unroll
+        for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+            wide[item] = sampling_expand_bf16_tile_sort_key(keys[item], tile_start);
+        }
+        sampling_store_tile_wide(wide, cap, workspace, col, partial, topk_storage.fp32);
         return;
     }
 
@@ -660,7 +666,11 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         }
         return;
     }
-    sampling_store_tile_topk(keys, cap, workspace, col, partial, topk_storage.fp32);
+    if (cap <= kSamplerWarpSelectMaxCap) {
+        sampling_store_tile_topk(keys, cap, workspace, col, partial, topk_storage.fp32);
+    } else {
+        sampling_store_tile_wide(keys, cap, workspace, col, partial, topk_storage.fp32);
+    }
 }
 
 // Relaxed (relaxed drafting, see speculative_round.h) adds the threshold keep to the sampled rule
@@ -726,65 +736,24 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
 
     workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
 
-    __shared__ SamplingTileTopKStorage topk_storage;
+    __shared__ SamplingMergeStorage merge_storage;
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
     __shared__ int n_support;
-    __shared__ int is_last_group;
-    unsigned long long keys[kSamplerGroupItemsPerThread];
+    __shared__ int arrived;
 
     const int cap = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
     // The preceding partial launch initializes all caller-owned counters. CUDA
     // stream ordering makes those writes visible before this launch begins.
 
-    const int group_begin = group * kSamplerPartialsPerGroup;
-    int group_partials    = partial_blocks - group_begin;
-    if (group_partials < 0) { group_partials = 0; }
-    if (group_partials > kSamplerPartialsPerGroup) { group_partials = kSamplerPartialsPerGroup; }
-    const int group_n = group_partials * cap;
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int p = item * blockDim.x + tid;
-        if (p < group_n) {
-            const int partial = group_begin + p / cap;
-            const int j       = p - (p / cap) * cap;
-            const int off     = sampling_partial_offset(workspace, col, partial, j);
-            keys[item]        = workspace.partial_keys[off];
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    sampling_store_tile_topk(keys, cap, workspace, col, partial_blocks + group, topk_storage);
-    __syncthreads();
-
-    if (tid == 0) {
-        __threadfence();
-        const int done = atomicAdd(&workspace.group_done[col], 1) + 1;
-        is_last_group  = (done == group_count) ? 1 : 0;
-    }
-    __syncthreads();
-    if (!is_last_group) { return; }
-
-    const int final_n = group_count * cap;
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int p = item * blockDim.x + tid;
-        if (p < final_n) {
-            const int partial = partial_blocks + p / cap;
-            const int j       = p - (p / cap) * cap;
-            const int off     = sampling_partial_offset(workspace, col, partial, j);
-            keys[item]        = workspace.partial_keys[off];
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    sampling_store_tile_topk(keys, cap, workspace, col, partial_blocks + group, topk_storage);
-    __syncthreads();
-
+    // The launch holds the widest cap's level-1 nodes; a row of a smaller cap uses fewer.
+    if (group >= sampler_active_groups(partial_blocks, cap)) { return; }
+    (void)group_count; // the launch's widest-cap count; the row's own is computed just above
+    const int root = sampling_tree_merge(workspace, col, partial_blocks, cap, group, merge_storage, &arrived);
+    if (root < 0) { return; }
     if (tid < cap) {
-        const int off = sampling_partial_offset(workspace, col, partial_blocks + group, tid);
-        const unsigned long long key = workspace.partial_keys[off];
+        const unsigned long long key = workspace.partial_keys[sampling_partial_offset(workspace, col, root, tid)];
         cand_val[tid]                = sampling_key_float(key);
         cand_idx[tid]                = sampling_key_index(key);
     }
@@ -795,7 +764,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         if (greedy) {
             if (tid == 0) {
                 workspace.dist_idx[sampling_dist_offset(col, 0)] = cand_idx[0];
-                workspace.group_done[col]                        = 0;
+                sampling_clear_merge_counters(workspace, col);
                 __threadfence();
                 last_column = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
             }
@@ -816,7 +785,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 workspace.dist_idx[at]  = cand_idx[j];
                 workspace.dist_prob[at] = prob[j];
             }
-            workspace.group_done[col] = 0;
+            sampling_clear_merge_counters(workspace, col);
             __threadfence();
             last_column = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
         }
@@ -833,7 +802,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         if (greedy) {
             if (tid == 0) {
                 workspace.dist_idx[sampling_dist_offset(col, 0)] = cand_idx[0];
-                workspace.group_done[col]                        = 0;
+                sampling_clear_merge_counters(workspace, col);
                 __threadfence();
                 const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
                 if (done_cols == extent + 1) {
@@ -886,7 +855,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 workspace.dist_idx[off]  = cand_idx[j];
                 workspace.dist_prob[off] = prob[j];
             }
-            workspace.group_done[col] = 0;
+            sampling_clear_merge_counters(workspace, col);
             __threadfence();
             const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
             if (done_cols == extent + 1) {
@@ -965,7 +934,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             workspace.dist_idx[off]  = cand_idx[j];
             workspace.dist_prob[off] = prob[j];
         }
-        workspace.group_done[col] = 0;
+        sampling_clear_merge_counters(workspace, col);
         __threadfence();
         const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
         if (done_cols == extent + 1) {

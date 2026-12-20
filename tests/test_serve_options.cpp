@@ -1919,10 +1919,12 @@ int main() {
                       "server sampling flags did not preserve explicit values and zeros");
     bool oversized_top_k_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "21"});
+        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "65"});
     } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
     failures += check(oversized_top_k_rejected,
                       "server accepted top_k beyond the executable candidate domain");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--top-k", "64"}).sampling_overrides.top_k == 64,
+                      "server refused the widest top_k (64)");
 
     GenerationRequest request;
     request.max_tokens   = 1;

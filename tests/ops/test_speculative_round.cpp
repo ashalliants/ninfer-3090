@@ -1,4 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/types.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -102,7 +103,7 @@ constexpr int kSparseTokenDomain  = 248077;
 // tokens), so its registered domains are [16,202048] with no padding rows at the full domain.
 constexpr int kGlimmerPhysicalRows = 202048;
 constexpr int kSparseCandidates   = 16;
-constexpr int kTargetCandidateCap = 20;
+constexpr int kTargetCandidateCap = ninfer::kMaximumTopK;
 
 struct SparseAcceptSuite {
     const int kSparseDrafts;
@@ -784,7 +785,7 @@ struct SparseAcceptSuite {
             const int kind        = (row + kSparseDrafts) % 4;
             auto& cfg             = configs[row];
             cfg.temperature       = (kind == 1 || kind == 2) ? 0.0f : 0.75f;
-            cfg.top_k             = kind == 3 ? 13 : 20;
+            cfg.top_k             = kind == 3 ? 13 : kind == 0 ? ninfer::kMaximumTopK : 20;
             cfg.top_p             = kind == 3 ? 0.78f : 1.0f;
             cfg.min_p             = kind == 3 ? 0.3f : 0.0f;
             cfg.presence_penalty  = kind == 1 || kind == 3 ? 0.5f : 0.0f;

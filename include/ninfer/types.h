@@ -1224,6 +1224,10 @@ struct SamplingOverrides {
     std::optional<float> relaxed_drafting;
 };
 
+// The largest top_k the sampler keeps (the candidate domain of sampling and speculative
+// acceptance). A request's top_k 0 means no explicit limit and takes this many.
+inline constexpr std::int32_t kMaximumTopK = 64;
+
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
     float temperature       = 0.0F;

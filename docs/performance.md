@@ -45,7 +45,8 @@ against the one-column reference (2.7-3.9e-5 relative RMS) matches the 16-column
 
 Served through the launchers' defaults, under WSL at a 315 W limit, with the throttle state sampled
 every second (power cap only, peak 71 C). The request is an LRU cache with tests at temperature 1.0,
-top-p 0.95 and top-k 20 (Meta suggests 64; the API takes at most 20), effort `low`, up to 2,048
+top-p 0.95 and top-k 20 (the API's limit then; Meta's 64 is now the default, at a cost inside the noise:
+[glimmer-model.md](maintainer/glimmer-model.md)), effort `low`, up to 2,048
 tokens, with each request tagged so none shares a prefix. Aggregate is all completion tokens over the
 wall time of a wave of N requests, two waves each:
 
