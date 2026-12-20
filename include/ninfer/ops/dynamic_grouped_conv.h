@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/linear.h"
 
 #include <cuda_runtime.h>
 
@@ -80,6 +81,16 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     std::int32_t min_batch_size, std::int32_t max_batch_size, std::int32_t hidden);
 
 /**
+ * The same capacity for a projection of format `qtype` run under `policy`: a format other than
+ * Q8_G32_FP16 is projected through Linear, whose own transient storage (for instance the GGML
+ * small-T route's activation cast) sits above the projected plane. The overload above is the Q8 case.
+ */
+[[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+    QType qtype, LinearPolicy policy, std::int32_t input_rows, std::int32_t min_width,
+    std::int32_t max_width, std::int32_t min_batch_size, std::int32_t max_batch_size,
+    std::int32_t hidden);
+
+/**
  * Op: linear_dynamic_grouped_conv_add
  *
  * Math / indexing:
@@ -93,9 +104,10 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *       + I(i>0) * (base_kernel[h,1,1] + finish_delta[g,1,i,b]) * z[h,i-1,b].
  *
  * Logical shapes / supported domain:
- *   x is contiguous BF16 [C,W,B]; projection_weight is RowSplit [H,C] with unpadded C, either
- *   Q8_G32_FP16 (the fused routes) or a format Linear registers at that shape (projected through
- *   Linear into the same BF16 plane); base_kernel is contiguous BF16 [H,2,2] with axes
+ *   x is contiguous BF16 [C,W,B]; projection_weight is [H,C] with unpadded C, either RowSplit
+ *   Q8_G32_FP16 (the fused routes) or a RowSplit or GGML-block format Linear registers at that
+ *   shape (projected through Linear, under `policy`, into the same BF16 plane); base_kernel is
+ *   contiguous BF16 [H,2,2] with axes
  *   [channel,tap,side];
  *   finish_delta is contiguous BF16 [G,2,W,B]; and residual is contiguous BF16 [H,W,B].
  *   W is in [2,16] and B in [1,8]. Position zero has no previous-tap contribution: the Op never
@@ -113,9 +125,15 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *   non-overlapping. The Op has no persistent state side effect.
  *
  * Workspace:
- *   Caller-owned call-scoped storage sized by the capacity query above. The implementation does
- *   not allocate or retain device memory.
+ *   Caller-owned call-scoped storage sized by the capacity query above (the format-aware one for
+ *   a projection that is not Q8). The implementation does not allocate or retain device memory.
  */
+void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
+                                     LinearPolicy policy, const Tensor& base_kernel,
+                                     const Tensor& finish_delta, Tensor& residual,
+                                     WorkspaceArena& workspace, cudaStream_t stream);
+
+/** The Op above under LinearPolicy::A16Only (the Q8 routes take no policy). */
 void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
                                      const Tensor& base_kernel, const Tensor& finish_delta,
                                      Tensor& residual, WorkspaceArena& workspace,

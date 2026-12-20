@@ -10,6 +10,7 @@ namespace ninfer::ops::detail {
 [[nodiscard]] Q4Launch select_q4_n5120_k6144(std::int32_t tokens);
 [[nodiscard]] Q4Launch select_q4_n5120_k17408(std::int32_t tokens);
 [[nodiscard]] Q4Launch select_q4_n5120_k25600(std::int32_t tokens);
+[[nodiscard]] Q4Launch select_q4_n6656_k33280(std::int32_t tokens);
 [[nodiscard]] Q4Launch select_q4_n6144_k5120(std::int32_t tokens);
 [[nodiscard]] Q4Launch select_q4_n7168_k5120(std::int32_t tokens);
 [[nodiscard]] Q4Launch select_q4_n34816_k5120(std::int32_t tokens);

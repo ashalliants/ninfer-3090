@@ -29,21 +29,11 @@ import numpy as np
 import torch
 
 from .methods import AuxiliaryValue, cast_direct, grouped_absmax, import_encoded
-from .official_recipes import Q4, Q8, _optional
+from .official_recipes import DFLASH2_Q4_PROJECTIONS, Q4, Q8, _optional
 from .sources.gguf_ternary import GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
 
 T2 = "t2_g128_fp16"
-
-# The DFlash2 adapter projections a ternary artifact encodes as Q4. The fused query/key/value
-# projection, which the context key/value Uses share, stays Q8 for its Q8-only three-output op.
-DFLASH2_Q4_PROJECTIONS = (
-    "/feature_projection",
-    "/attention/output",
-    "/mlp/gate",
-    "/mlp/up",
-    "/mlp/down",
-)
 
 HIDDEN = 5120
 INTERMEDIATE = 17408

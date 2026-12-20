@@ -1,3 +1,4 @@
+#include "core/layout.h"
 #include "core/weight.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 
@@ -82,10 +83,11 @@ void require_finish_projection_weight(const Weight& weight, std::int32_t hidden,
     }
 }
 
-// A row-split projection of any other format goes through Linear, which validates its registered
-// format and shape; the fused routes are Q8's.
+// A row-split or GGML-block projection of any other format goes through Linear, which validates its
+// registered format and shape; the fused routes are Q8's.
 bool materialized_projection(const Weight& weight, std::int32_t hidden, std::int32_t input_rows) {
-    return weight.qtype != QType::Q8_G32_FP16 && weight.layout == QuantLayout::RowSplit &&
+    return weight.qtype != QType::Q8_G32_FP16 &&
+           (weight.layout == QuantLayout::RowSplit || weight.layout == QuantLayout::GgmlBlocks) &&
            weight.ndim == 2 && weight.n == hidden && weight.k == input_rows &&
            weight.qdata != nullptr && weight.payload != nullptr;
 }
@@ -218,10 +220,35 @@ std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
         input_rows, min_width, max_width, min_batch_size, max_batch_size, hidden);
 }
 
+std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+    QType qtype, LinearPolicy policy, std::int32_t input_rows, std::int32_t min_width,
+    std::int32_t max_width, std::int32_t min_batch_size, std::int32_t max_batch_size,
+    std::int32_t hidden) {
+    const std::size_t plane = detail::q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+        input_rows, min_width, max_width, min_batch_size, max_batch_size, hidden);
+    if (qtype == QType::Q8_G32_FP16) { return plane; }
+    // The projected plane, then Linear's own scratch above it (detail::
+    // materialized_linear_dynamic_grouped_conv_add_dispatch), for every W x B column count.
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(plane);
+    (void)layout.alloc_bytes(linear_workspace_capacity_bytes(qtype, hidden, input_rows, policy,
+                                                             min_width * min_batch_size,
+                                                             max_width * max_batch_size));
+    return layout.peak_bytes(1);
+}
+
 void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
                                      const Tensor& base_kernel, const Tensor& finish_delta,
                                      Tensor& residual, WorkspaceArena& workspace,
                                      cudaStream_t stream) {
+    linear_dynamic_grouped_conv_add(x, projection_weight, LinearPolicy::A16Only, base_kernel,
+                                    finish_delta, residual, workspace, stream);
+}
+
+void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
+                                     LinearPolicy policy, const Tensor& base_kernel,
+                                     const Tensor& finish_delta, Tensor& residual,
+                                     WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t hidden     = residual.ne[0];
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t batch_size = x.ne[2];
@@ -246,7 +273,7 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
         require_finish_nonoverlap(x, projection_weight, base_kernel, finish_delta, residual,
                                   workspace);
         detail::materialized_linear_dynamic_grouped_conv_add_dispatch(
-            x, projection_weight, base_kernel, finish_delta, residual, workspace, stream);
+            x, projection_weight, policy, base_kernel, finish_delta, residual, workspace, stream);
         return;
     }
     require_finish_projection_weight(projection_weight, hidden, input_rows);
