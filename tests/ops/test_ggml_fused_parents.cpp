@@ -18,7 +18,7 @@
 // unregistered format at the shape and a missing workspace are refused. attn_input_proj at two
 // columns, captured in a CUDA graph, also updates in place to a capture with other buffers (as a
 // decode graph installs its next profile at a batch width above one) and then writes the split
-// there.
+// there. The split itself also runs past grid y's 65,535 columns (a prefill chunk may be wider).
 
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/linear.h"
@@ -27,9 +27,11 @@
 
 #include "core/arena.h"
 #include "core/weight.h"
+#include "ops/attn_input_proj/ggml/ggml_attn_input_split.h"
 #include "core/weight_view.h"
 #include "ops/op_tester.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -230,6 +232,36 @@ void attention_input_graph_update(const Weight& weight) {
     cudaStreamDestroy(stream);
 }
 
+// The split at more columns than grid y holds (65,535), with small segments so the plane stays
+// small: every column's segments land bit for bit.
+void attention_input_split_wide() {
+    constexpr std::int32_t query = 16, kv = 8, rows = 2 * (query + kv), cols = 65600;
+    std::vector<std::uint16_t> plane(static_cast<std::size_t>(rows) * cols);
+    for (std::size_t i = 0; i < plane.size(); ++i) plane[i] = static_cast<std::uint16_t>(i * 2654435761u >> 16);
+    DeviceBuffer d_plane = to_device(plane);
+    DeviceBuffer q(static_cast<std::size_t>(query) * cols * 2), k(static_cast<std::size_t>(kv) * cols * 2),
+        gate(static_cast<std::size_t>(query) * cols * 2), v(static_cast<std::size_t>(kv) * cols * 2);
+    for (DeviceBuffer* b : {&q, &k, &gate, &v}) b->fill(0xFF);
+    ops::detail::ggml_attn_input_split(static_cast<const __nv_bfloat16*>(d_plane.p), query, kv, cols,
+                                       static_cast<__nv_bfloat16*>(q.p), static_cast<__nv_bfloat16*>(k.p),
+                                       static_cast<__nv_bfloat16*>(gate.p), static_cast<__nv_bfloat16*>(v.p),
+                                       nullptr);
+    check(cudaDeviceSynchronize() == cudaSuccess, "wide split: launch");
+    std::size_t differ = 0;
+    std::int32_t offset = 0;
+    for (const auto& [buffer, part_rows] : std::array<std::pair<const DeviceBuffer*, std::int32_t>, 4>{
+             {{&q, query}, {&k, kv}, {&gate, query}, {&v, kv}}}) {
+        const auto got = from_device<std::uint16_t>(*buffer, static_cast<std::size_t>(part_rows) * cols);
+        for (std::int32_t col = 0; col < cols; ++col)
+            for (std::int32_t r = 0; r < part_rows; ++r)
+                differ += got[static_cast<std::size_t>(col) * part_rows + r] !=
+                          plane[static_cast<std::size_t>(col) * rows + offset + r];
+        offset += part_rows;
+    }
+    check(differ == 0, "ggml attention-input split at 65,600 columns differs in " + std::to_string(differ) +
+                           " values");
+}
+
 void attention_input() {
     const auto blocks = make_q4k_blocks(kParentRows, kHidden, 0x6a11u);
     DeviceBuffer d_w(blocks.size());
@@ -287,6 +319,7 @@ void attention_input() {
     }
 
     attention_input_graph_update(weight);
+    attention_input_split_wide();
 
     // Closed admission.
     DeviceBuffer d_x(static_cast<std::size_t>(kHidden) * 2), d_out(static_cast<std::size_t>(kQRows) * 2 * 2 +
