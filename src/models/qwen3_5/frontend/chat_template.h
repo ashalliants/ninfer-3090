@@ -143,14 +143,25 @@ public:
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
 
+    // The reasoning efforts a template accepts, recognised from its text.
+    enum class EffortVocabulary : std::uint8_t {
+        // The protocol's seven (none, minimal, low, medium, high, xhigh, max), passed through.
+        Protocol,
+        // Qwen4: xhigh, high, low and off.
+        Qwen4,
+        // Muse Glimmer 1.5: low, medium, high and xhigh ("Reasoning strength" 8, 32, 256, 512; xhigh is its
+        // default). It always reasons: none and minimal map to low, as does enable_thinking false with no effort.
+        Glimmer,
+    };
+
 private:
-    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens, bool four_efforts)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), four_efforts_(four_efforts) {}
+    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens,
+                         EffortVocabulary efforts)
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), efforts_(efforts) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
-    // Qwen4's template takes only xhigh, high, low and off: the protocol's efforts are mapped onto those.
-    bool four_efforts_ = false;
+    EffortVocabulary efforts_ = EffortVocabulary::Protocol;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

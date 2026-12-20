@@ -14,7 +14,7 @@ from .official_recipes import RECIPES
 from .pipeline import convert, discard
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from .qwen3_5 import build_model
-from . import dsv4, dsv4_engram, dsv4_model, inkling2, inkling2_model, qwen4_exp
+from . import dsv4, dsv4_engram, dsv4_model, glimmer, inkling2, inkling2_model, qwen4_exp
 from .recipe import Recipe
 from .sources.gguf import GgufModel
 from .sources.gguf_ternary import GGUFFile
@@ -269,7 +269,9 @@ def main(argv=None):
             }
             if "mtp" in components and "mtp" in paths:
                 companions["mtp"] = sources["mtp"]
-            model = build_model(
+            # Muse Glimmer (Meta's INT4 checkpoint) has its own adapter; every other safetensors model is Qwen3.5's.
+            builder = glimmer.build_model if glimmer.is_glimmer(base.config) else build_model
+            model = builder(
                 base,
                 components=components,
                 companions=companions,

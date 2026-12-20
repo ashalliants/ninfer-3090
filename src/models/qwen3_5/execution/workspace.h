@@ -81,16 +81,21 @@ struct TextAttentionResultRoots {
     Tensor normalized_query;
     Tensor normalized_key;
     Tensor attention;
+    // Glimmer: the attention output projection, normed before it joins the residual (empty otherwise).
+    Tensor output;
 };
 
 template <class Allocator>
 TextAttentionResultRoots text_attention_results(Allocator& allocator, const TextConfig& config,
                                                 std::int32_t tokens) {
-    return {
+    TextAttentionResultRoots out{
         matrix(allocator, DType::BF16, dimension(config.attention->query_width()), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->key_width()), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->query_width()), tokens),
+        Tensor{},
     };
+    if (config.glimmer) { out.output = matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens); }
+    return out;
 }
 
 struct GdnControlRoots {
@@ -144,6 +149,13 @@ Tensor gdn_normalized_output(Allocator& allocator, const TextConfig& config, std
 template <class Allocator>
 Tensor post_mixer_hidden(Allocator& allocator, const TextConfig& config, std::int32_t tokens) {
     return matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
+}
+
+// Glimmer: the FFN output, normed before it joins the residual; allocated right after post_mixer_hidden.
+// Empty for Qwen3.5.
+template <class Allocator>
+Tensor glimmer_ffn_output(Allocator& allocator, const TextConfig& config, std::int32_t tokens) {
+    return config.glimmer ? matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens) : Tensor{};
 }
 
 struct MtpStemRoots {

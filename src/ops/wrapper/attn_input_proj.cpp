@@ -1,3 +1,5 @@
+#include "core/device.h"
+#include "core/layout.h"
 #include "core/weight.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/linear.h"
@@ -11,6 +13,7 @@
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.h"
 #include "ops/attn_input_proj/q8/q8_attn_input_plan.h"
 #include "ops/linear/fp8/fp8_geometry.h"
+#include "ops/linear/ggml/ggml_shapes.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -156,11 +159,54 @@ std::size_t fp_attention_with_cublas_bytes(std::size_t own, std::int32_t parent_
                              std::max(min_tokens, cublas_prefill_min_tokens(policy)), max_tokens));
 }
 
+// A GGML block parent (detail::kGgmlAttentionInputShapes): one Linear of the whole parent into a
+// workspace plane [rows, T], whose column segments are the q, k, gate and v rows in that order, then
+// one strided copy per destination. The Linear validates the weight and admits the policy (A8).
+void ggml_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
+                        Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
+                        cudaStream_t stream) {
+    const std::int32_t hidden = x.ne[0];
+    const std::int32_t cols   = x.ne[1];
+    const std::int32_t q_rows = q.ne[0];
+    const std::int32_t kv_rows = k.ne[0];
+    if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    if (!detail::ggml_attention_input_registered(weight.qtype, q_rows, kv_rows, hidden) ||
+        weight.n != 2 * (q_rows + kv_rows) || weight.k != hidden) {
+        throw std::invalid_argument("attn_input_proj: unregistered GGML parent");
+    }
+    require_matrix(x, hidden, cols, "x");
+    require_matrix(q, q_rows, cols, "q");
+    require_matrix(gate, q_rows, cols, "gate");
+    require_matrix(k, kv_rows, cols, "k");
+    require_matrix(v, kv_rows, cols, "v");
+    if (workspace == nullptr) {
+        throw std::invalid_argument("attn_input_proj: a GGML parent needs caller workspace");
+    }
+    auto scope   = workspace->scope();
+    Tensor plane = workspace->alloc(DType::BF16, {weight.n, cols});
+    linear(x, weight, plane, policy, *workspace, stream);
+    constexpr std::size_t kBytes = sizeof(std::uint16_t);
+    const auto* source           = static_cast<const unsigned char*>(plane.data);
+    const std::size_t pitch      = static_cast<std::size_t>(weight.n) * kBytes;
+    std::size_t offset           = 0;
+    for (Tensor* destination : {&q, &k, &gate, &v}) {
+        const std::size_t width = static_cast<std::size_t>(destination->ne[0]) * kBytes;
+        CUDA_CHECK(cudaMemcpy2DAsync(destination->data, width, source + offset, pitch, width,
+                                     static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
+                                     stream));
+        offset += width;
+    }
+}
+
 void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                             Tensor& k, Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
                             cudaStream_t stream) {
     validate_policy(policy);
     reject_scout_a4(policy);
+    if (is_ggml_block(weight.qtype)) {
+        ggml_single_parent(x, weight, q, gate, k, v, policy, workspace, stream);
+        return;
+    }
     // The Q8 cuBLAS prefill route below reads the policy as given.
     const LinearPolicy requested = policy;
     policy = without_integer(policy);
@@ -265,6 +311,17 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
     reject_scout_a4(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("attn_input_proj workspace: invalid token interval");
+    }
+    if (is_ggml_block(parent_qtype)) {
+        if (detail::ggml_attention_input_parent(parent_qtype, parent_rows, input_rows) == nullptr) {
+            throw std::invalid_argument("attn_input_proj workspace: unregistered GGML parent");
+        }
+        // The plane, then the Linear's own scratch above it (see ggml_single_parent).
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {parent_rows, max_tokens});
+        (void)layout.alloc_bytes(linear_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows,
+                                                                 policy, min_tokens, max_tokens));
+        return layout.peak_bytes(1);
     }
 
     switch (parent_qtype) {

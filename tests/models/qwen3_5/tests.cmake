@@ -21,6 +21,39 @@ ninfer_add_test(ninfer_qwen3_5_inkling2_tokenizer_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_loading ninfer::json)
 
+# Muse Glimmer 1.5's frontend (docs/maintainer/glimmer-model.md, "Frontend"), host only. STANDALONE: each compiles
+# the frontend sources it exercises, which the bundled ninfer_tests also links through the model runtime.
+# The tokenizer test compares with the real files only when NINFER_GLIMMER_TOKENIZER_DIR names them.
+ninfer_add_test(ninfer_glimmer_tokenizer_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/glimmer_output.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_glimmer_chat_template_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/prompt_layout.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/preparation_control.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_jinja ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_glimmer_output_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/glimmer_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/output_session.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tool_call_parser.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tool_contract.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_grammar ninfer_text ninfer::json)
+
 ninfer_add_test(ninfer_qwen3_5_graft_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graft_loader.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)

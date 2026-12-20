@@ -59,6 +59,8 @@ struct GdnParameters {
 
 struct BlockParameters {
     Tensor input_norm, post_attention_norm;
+    // Glimmer's sandwich post-norms (BlockWeights); empty for Qwen3.5.
+    Tensor attention_output_norm, ffn_output_norm;
     std::variant<AttentionParameters, GdnParameters> mixer;
     FfnParameters ffn;
     ops::SparseMoeHints projection_prefetch;

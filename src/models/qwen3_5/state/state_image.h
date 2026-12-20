@@ -164,7 +164,7 @@ public:
     StateImageDevicePool(StateImageDevicePool&&)                 = delete;
     StateImageDevicePool& operator=(StateImageDevicePool&&)      = delete;
 
-    [[nodiscard]] std::int32_t slot_count() const noexcept { return linear_.front()->slot_count(); }
+    [[nodiscard]] std::int32_t slot_count() const noexcept { return slot_count_; }
 
     [[nodiscard]] StateImageDeviceSlotView slot_view(std::int32_t slot) const;
     [[nodiscard]] Tensor continuation_hidden_slot(std::int32_t slot) const;
@@ -178,6 +178,10 @@ public:
     }
     [[nodiscard]] const LinearAttentionStatePool& linear(std::size_t shard_index) const {
         return *linear_.at(shard_index);
+    }
+    // The pool of shard `shard_index`, or null when the model has no Linear Attention layer (Muse Glimmer).
+    [[nodiscard]] LinearAttentionStatePool* linear_or_null(std::size_t shard_index) {
+        return linear_.empty() ? nullptr : &linear(shard_index);
     }
     [[nodiscard]] LinearAttentionStatePool& linear() { return *single_shard(); }
     [[nodiscard]] const LinearAttentionStatePool& linear() const { return *single_shard(); }
@@ -214,6 +218,7 @@ private:
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
     StateImageHostLayout host_layout_;
+    std::int32_t slot_count_ = 0; // every component's slots (a model may have no Linear Attention pool)
 };
 
 } // namespace ninfer::models::qwen3_5

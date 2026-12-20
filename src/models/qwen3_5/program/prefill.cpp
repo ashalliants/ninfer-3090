@@ -216,8 +216,9 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
     }
     state.execution.work.reset();
     Tensor logits = state.execution.io.logits.slice(1, 0, 1);
-    project(hidden, state.execution.parameters.text.output_head, logits, state.execution.work,
-            state.execution.device.stream);
+    project_logits(hidden, state.execution.parameters.text.output_head,
+                   state.execution.parameters.model.config().text, logits, state.execution.work,
+                   state.execution.device.stream);
     CUDA_CHECK(cudaMemcpyAsync(state.execution.io.pos.data, &absolute_position,
                                sizeof(absolute_position), cudaMemcpyHostToDevice,
                                state.execution.device.stream));
@@ -974,7 +975,7 @@ execution::PrefillContext ProgramImpl::prefill_context(SequenceState& sequence,
                                                        Tensor* rewrite_capture_hidden_ptr) {
     RequestControl::Prefill& staged = *request.prefill;
     execution::PrefillContext schedule_state{
-        {device, parameters, work, state_images->linear(0),
+        {device, parameters, work, state_images->linear_or_null(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
          proposal_head, stage_runtime.get(), nullptr, lora_columns(sequence)},
         text_kv_view(sequence),

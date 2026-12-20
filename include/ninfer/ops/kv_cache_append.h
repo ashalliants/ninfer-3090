@@ -22,8 +22,10 @@ struct KVCacheAppendPrefixExecutionEnvelope {
 /**
  * Append every K/V row to single-sequence paged growing-cache storage.
  *
- * k/v are contiguous BF16 [256,4|2,T] and positions is contiguous sequential device I32 [T].
- * BF16 cache mode copies K and V bit-for-bit; both planes are BF16. INT8-G64 cache rows
+ * k/v are contiguous BF16 [256,4|2,T] or [128,2,T] and positions is contiguous sequential device
+ * I32 [T]. BF16 cache mode copies K and V bit-for-bit; both planes are BF16. The [128,2] geometry
+ * (the KV side of causal_softmax_attention's [128,32,2] profile) accepts only the BF16 cache;
+ * every other storage below is D256 only. INT8-G64 cache rows
  * use one scale for each contiguous 64-value group. For codec input values x, the persistent
  * INT8 group encoding is
  *

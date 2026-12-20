@@ -100,7 +100,56 @@ RopeConfig rope(const Json& value, std::uint32_t head_dim) {
     return out;
 }
 
+// Muse Glimmer 1.5 (tools/convert/glimmer.py text_config): sliding and full attention layers, a Dense FFN.
+TextConfig glimmer_text(const Json& value, bool mtp) {
+    require_members(
+        value,
+        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+         "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "post_norm_eps", "layer_types",
+         "num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size", "sliding_window",
+         "rope_theta", "qk_scale_factor", "output_multiplier", "final_logit_softcapping"},
+        {}, "Glimmer text config");
+    if (mtp) { throw ArtifactError("Muse Glimmer has no MTP head"); }
+    TextConfig out;
+    out.architecture            = Architecture::Glimmer;
+    out.hidden_size             = dimension(value, "hidden_size");
+    out.vocab_size              = dimension(value, "vocab_size");
+    out.num_hidden_layers       = dimension(value, "num_hidden_layers");
+    out.max_position_embeddings = dimension(value, "max_position_embeddings");
+    out.rms_norm_eps            = positive_float(value, "rms_norm_eps");
+    if (value.at("tie_word_embeddings") != false) { throw ArtifactError("Glimmer embeddings are untied"); }
+    const auto& layers = value.at("layer_types");
+    if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
+        throw ArtifactError("layer_types must cover every text block");
+    }
+    GlimmerConfig glimmer;
+    for (const auto& layer : layers) {
+        if (layer != "full_attention" && layer != "sliding_attention") {
+            throw ArtifactError("unknown Glimmer layer_type");
+        }
+        out.layer_types.push_back(MixerKind::FullAttention);
+        out.compact_layer_indices.push_back(out.full_attention_layers++);
+        glimmer.sliding.push_back(layer == "sliding_attention");
+    }
+    out.attention = attention(value);
+    if (out.attention->head_dim % 2) { throw ArtifactError("head dimension must be even"); }
+    out.ffn = DenseConfig{dimension(value, "intermediate_size")};
+    glimmer.sliding_window          = dimension(value, "sliding_window");
+    glimmer.rope_theta              = positive_float(value, "rope_theta");
+    glimmer.post_norm_eps           = positive_float(value, "post_norm_eps");
+    glimmer.qk_scale_factor         = positive_float(value, "qk_scale_factor");
+    glimmer.output_multiplier       = positive_float(value, "output_multiplier");
+    glimmer.final_logit_softcapping = positive_float(value, "final_logit_softcapping");
+    out.glimmer = glimmer;
+    return out;
+}
+
 TextConfig text(const Json& value, bool mtp) {
+    if (value.contains("architectures") && value.contains("model_type") &&
+        resolve_architecture(architecture(value), artifact::require_id(value.at("model_type"), "model_type")) ==
+            Architecture::Glimmer) {
+        return glimmer_text(value, mtp);
+    }
     require_members(
         value,
         {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
@@ -324,6 +373,21 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (out.text.architecture == Architecture::Glimmer) {
+            // What the Glimmer path implements (docs/maintainer/glimmer-model.md): text, optionally DFlash2,
+            // the artifact's own head and table, one device.
+            if (options.vision) { throw ArtifactError("Muse Glimmer's vision tower is not supported yet"); }
+            if (options.speculative != SpeculativeBackend::None &&
+                options.speculative != SpeculativeBackend::DFlash2) {
+                throw ArtifactError("Muse Glimmer speculates with DFlash2 only");
+            }
+            if (options.lm_head_q4 || options.lm_head_q6 || options.embedding_q4 || options.embedding_q6 ||
+                options.hot_embedding_rows != 0) {
+                throw ArtifactError("Muse Glimmer keeps its stored head and token table (no --lm-head-q*, "
+                                    "--embedding-q* or --hot-embedding-rows)");
+            }
+            if (options.ranks > 1) { throw ArtifactError("Muse Glimmer runs on one device"); }
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;

@@ -11,6 +11,7 @@ set(ninfer_op_tests
   sigmoid_gated_add
   rmsnorm
   rmsnorm_pack_tail
+  glimmer
   gated_rmsnorm
   l2norm
   gated_delta_net
@@ -270,6 +271,12 @@ set_tests_properties(
   ninfer_softmax_attention_int8_prompt_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
+# causal_softmax_attention's [128,32,2] profile (Muse Glimmer 1.5): BF16 cache, caller scale,
+# global and sliding-window layers, against the FP64 oracle. GPU (default class).
+ninfer_add_op_test(ninfer_softmax_attention_glimmer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/glimmer_causal.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
   LIBRARIES ninfer_ops)
@@ -334,6 +341,12 @@ ninfer_add_op_test(ninfer_attn_input_proj_test
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"
+  LIBRARIES ninfer_ops)
+
+# attn_input_proj's and linear_swiglu's GGML block parents (Muse Glimmer 1.5's Q4_K), against the parent
+# GGML Linear they are defined by, at decode, verify and prefill widths; and their closed admission.
+ninfer_add_op_test(ninfer_ggml_fused_parents_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_fused_parents.cpp"
   LIBRARIES ninfer_ops)
 
 # The lossy scout's int4 routes of the split attention and GDN input projections (ScoutA4Int), bit

@@ -120,7 +120,10 @@ Host or Pinned memory unchanged. Linear and LinearAdd consume `ggml_iq4_xs`, `gg
 [`linear_add.h`](../../include/ninfer/ops/linear_add.h), through their Q8_1 activation profile
 (for the affine `ggml_q4_k` and `ggml_q5_k`, each 32-value sub-block's min term is formed from the
 sum of its Q8_1 codes, as llama.cpp's `vec_dot_q4_K_q8_1` does), and projection_fp32's GGML head
-form consumes `ggml_iq4_xs`, `ggml_q6_k` and `ggml_q5_k`.
+form consumes `ggml_iq4_xs`, `ggml_q6_k`, `ggml_q5_k` and `ggml_q8_0`. attn_input_proj (one
+query/key/gate/value parent) and linear_swiglu (one gate/up parent) consume a GGML block parent at
+the shapes `src/ops/linear/ggml/ggml_shapes.h` registers for them (Muse Glimmer 1.5's `ggml_q4_k`),
+as one GGML Linear of the parent into a workspace plane, then a split copy or a SwiGLU pass.
 `ggml_iq2_xs` and `ggml_iq3_xxs` have a device sub-block decoder in the GGML linears
 (`src/ops/linear/ggml/ggml_blocks.cuh`) but no registered problem, so no Op consumes them yet.
 offloaded_sparse_moe consumes the twelve text expert record formats through its canonical A8

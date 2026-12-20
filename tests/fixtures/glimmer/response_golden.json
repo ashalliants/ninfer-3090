@@ -1,0 +1,156 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Current weather for a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "days": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "description": "Search the web.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string"
+      },
+      "limit": {
+       "type": "number"
+      },
+      "filters": {
+       "type": "object"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "cases": [
+  {
+   "text": " to=self<|message|>The user greets me.<|eom|><|start|>assistant to=user<|message|>Hello! How can I help?<|eot|>",
+   "parsed": {
+    "role": "assistant",
+    "reasoning_content": "The user greets me.",
+    "content": "Hello! How can I help?"
+   }
+  },
+  {
+   "text": " to=user<|message|>Direct answer, no reasoning.<|eot|>",
+   "parsed": {
+    "role": "assistant",
+    "content": "Direct answer, no reasoning."
+   }
+  },
+  {
+   "text": " to=self<|message|>Need the weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+   "parsed": {
+    "role": "assistant",
+    "reasoning_content": "Need the weather.",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "city": "Paris",
+        "days": 3
+       },
+       "name": "get_weather"
+      },
+      "type": "function"
+     }
+    ]
+   }
+  },
+  {
+   "text": " to=web_search<|message|><atem:function_calls>\n<atem:invoke name=\"web_search\">\n<atem:parameter name=\"query\">  spaced query  </atem:parameter>\n<atem:parameter name=\"limit\">2.5</atem:parameter>\n<atem:parameter name=\"filters\">{\"site\": \"example.com\", \"n\": [1, 2]}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+   "parsed": {
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "query": "  spaced query  ",
+        "limit": 2.5,
+        "filters": {
+         "site": "example.com",
+         "n": [
+          1,
+          2
+         ]
+        }
+       },
+       "name": "web_search"
+      },
+      "type": "function"
+     }
+    ]
+   }
+  },
+  {
+   "text": " to=self<|message|>Two calls.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Rome</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"days\"> 7</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+   "parsed": {
+    "role": "assistant",
+    "reasoning_content": "Two calls.",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "city": "Rome"
+       },
+       "name": "get_weather"
+      },
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": {
+        "city": "Oslo",
+        "days": 7
+       },
+       "name": "get_weather"
+      },
+      "type": "function"
+     }
+    ]
+   }
+  },
+  {
+   "text": " to=web_search<|message|><atem:function_calls>\n<atem:invoke name=\"web_search\">\n<atem:parameter name=\"query\">true</atem:parameter>\n<atem:parameter name=\"extra\">null</atem:parameter>\n<atem:parameter name=\"multi\">line one\nline \"two\"\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+   "parsed": {
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "query": true,
+        "extra": null,
+        "multi": "line one\nline \"two\"\n"
+       },
+       "name": "web_search"
+      },
+      "type": "function"
+     }
+    ]
+   }
+  }
+ ]
+}

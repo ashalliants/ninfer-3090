@@ -17,6 +17,28 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5 at first light (2026-12-20)
+
+Meta's 30B dense model from its INT4 QAT checkpoint (Q4_K, codes unchanged; [maintainer
+doc](maintainer/glimmer-model.md)). One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request,
+greedy; throttle state sampled every second through the runs, power cap only.
+
+| | |
+|---|---|
+| Decode, chat | 48.13 / 47.97 tok/s (two passes): syv-ai's eight thinking-off prompts, 1,024 tokens, `tools/bench/run_chat_decode.py --spec none --kv-dtype bf16` (Glimmer maps effort `none` to `low`) |
+| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token) |
+| Context | 154,624 tokens with `--fit-context 32768 --vram-headroom-mib 1024` |
+| Quality | KLD 0.000791 (p99 0.0037), 97.85% same top-1, PPL 8.2778 against 8.2729: the decode path (T = 1) against an FP32 NumPy forward of the same INT4 weights, 1,024 tokens of prose |
+
+Decode started at 44.9 tok/s (`ninfer_bench` tg128). It reached 48.6 after two changes:
+
+- a 256-thread `ops::rmsnorm` route for the 6656-wide rows;
+- one kernel for the weightless q/k norms and the sliding layers' RoPE, which took three before.
+
+Under WSL, the default 256 MiB `--fit-context` headroom sizes the pool to 168,960 tokens. That fills
+the card past the driver's budget, and prefill falls to 265 tok/s (the lock helper's spill watch
+reports 11 GiB in system RAM), so the figures above use a 1 GiB headroom.
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B n-gram copies beside MTP alone (2026-12-16)
 
 `--spec mtp --ngram-draft-tokens 15` now runs copy rounds without the DFlash2 drafter (it was refused before). Greedy,

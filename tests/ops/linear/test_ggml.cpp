@@ -1,6 +1,7 @@
 // Linear and LinearAdd over GGML block-format weights (ggml_iq4_xs, ggml_iq3_s, ggml_q6_k,
-// ggml_q5_k, ggml_q4_k, ggml_iq4_nl, ggml_q8_0, ggml_q2_0) at every registered Qwen3.8-Flash-Next
-// problem.
+// ggml_q5_k, ggml_q4_k, ggml_iq4_nl, ggml_q8_0, ggml_q2_0) at every registered problem (Qwen3.8-Flash-Next,
+// DeepSeek-V4.1-Flash, the Qwen4 instances, Muse Glimmer 1.5). The largest (Glimmer's 202048-row head,
+// whose last 128-row wide-route tile is partial) are checked at a subset of rows (checked_rows).
 //
 // Oracle: the weight is decoded by the exact host decoder (ops/ggml_blocks_decode.h, itself
 // qualified bit-for-bit against ggml b11316), the activation passes through an independent host
@@ -59,6 +60,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -300,28 +302,81 @@ std::vector<std::uint16_t> emulate_mma(QType format, const std::vector<std::uint
 }
 
 // Runs every T on one (format, shape, op) and compares against the FP64 oracle.
+// The rows a problem's outputs are checked at against the host references: every row, except for a
+// weight above kFullCheckElements (Muse Glimmer's 202048-row vocabulary head), where the FP64 oracle
+// and the emulation over all rows and 300 columns would take minutes and gigabytes. A row's arithmetic
+// depends only on the format and K, so such a problem checks its first 2048 rows and its last 192: the
+// last full 128-row wide-route tile and the partial one after it when N is not a multiple of 128.
+constexpr std::size_t kFullCheckElements = std::size_t{1} << 28;
+
+std::vector<std::int32_t> checked_rows(std::int32_t n, std::int32_t k) {
+    std::vector<std::int32_t> rows;
+    if (static_cast<std::size_t>(n) * static_cast<std::size_t>(k) <= kFullCheckElements) {
+        rows.resize(static_cast<std::size_t>(n));
+        for (std::int32_t r = 0; r < n; ++r) rows[static_cast<std::size_t>(r)] = r;
+        return rows;
+    }
+    for (std::int32_t r = 0; r < 2048; ++r) rows.push_back(r);
+    for (std::int32_t r = n - 192; r < n; ++r) rows.push_back(r);
+    return rows;
+}
+
+// [t][rows.size()] from a [t][n] matrix (columns of n values).
+template <class T>
+std::vector<T> gather_rows(const std::vector<T>& full, std::int32_t n, std::int32_t t,
+                           const std::vector<std::int32_t>& rows) {
+    std::vector<T> out(static_cast<std::size_t>(t) * rows.size());
+    for (std::int32_t col = 0; col < t; ++col) {
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            out[static_cast<std::size_t>(col) * rows.size() + i] =
+                full[static_cast<std::size_t>(col) * n + static_cast<std::size_t>(rows[i])];
+        }
+    }
+    return out;
+}
+
 int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     const std::uint32_t seed = static_cast<std::uint32_t>(n * 131 + k * 7 + static_cast<int>(format));
     const auto blocks        = make_blocks(format, n, k, seed);
-    std::vector<float> w(static_cast<std::size_t>(n) * k);
-    test::ggml::decode_blocks(format, std::as_bytes(std::span(blocks)), w);
+    // The host references cover the checked rows (all of them but for the largest problems): their
+    // blocks, decoded weights and residuals, `m` rows in that order.
+    const auto rows             = checked_rows(n, k);
+    const auto m                = static_cast<std::int32_t>(rows.size());
+    const std::size_t row_bytes = static_cast<std::size_t>(k) / ggml_block(format).values * ggml_block(format).bytes;
+    std::vector<std::uint8_t> checked_blocks;
+    if (m == n) {
+        checked_blocks = blocks;
+    } else {
+        checked_blocks.reserve(rows.size() * row_bytes);
+        for (const std::int32_t r : rows) {
+            const auto first = blocks.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(r) * row_bytes);
+            checked_blocks.insert(checked_blocks.end(), first, first + static_cast<std::ptrdiff_t>(row_bytes));
+        }
+    }
+    std::vector<float> w(static_cast<std::size_t>(m) * k);
+    test::ggml::decode_blocks(format, std::as_bytes(std::span(checked_blocks)), w);
     const auto x_bits = make_activation(k, kMaxTokens, seed ^ 0x5bd1e995U);
     const Q81 xq      = cast_q81(x_bits, k, kMaxTokens);
-    std::vector<std::uint16_t> residual;
+    std::vector<std::uint16_t> residual, checked_residual;
     if (add) {
         std::mt19937 rng(seed + 1);
         std::uniform_real_distribution<float> unit(-4.0F, 4.0F);
         residual.resize(static_cast<std::size_t>(n) * kMaxTokens);
         for (auto& r : residual) r = f32_to_bf16(unit(rng));
+        checked_residual = m == n ? residual : gather_rows(residual, n, kMaxTokens, rows);
     }
-    const auto expected = oracle(w, xq, n, k, kMaxTokens, add ? &residual : nullptr);
-    const auto emulated = emulate(format, blocks, n, k, xq, add ? &residual : nullptr);
+    const auto* reference_residual = add ? &checked_residual : nullptr;
+    const auto checked = [&](const std::vector<std::uint16_t>& bits, std::int32_t t) {
+        return m == n ? bits : gather_rows(bits, n, t, rows);
+    };
+    const auto expected = oracle(w, xq, m, k, kMaxTokens, reference_residual);
+    const auto emulated = emulate(format, checked_blocks, m, k, xq, reference_residual);
     // NINFER_SM70_TENSOR_CORES=1 (sm_70): the calls sm70_tensor_core_admits takes the FP16 tensor-core
     // route, which skips the Q8_1 cast, so they are held to the oracle over the BF16 activations instead
     // (same criterion), and both routes' relative L2 against it is reported. Weights above
     // kSm70TensorCoreMaxWeight keep the A8 route at every width, and its oracle.
     const bool tensor_cores = ops::detail::sm70_tensor_cores_enabled();
-    const auto exact = tensor_cores ? oracle_bf16(w, x_bits, n, k, kMaxTokens, add ? &residual : nullptr)
+    const auto exact = tensor_cores ? oracle_bf16(w, x_bits, m, k, kMaxTokens, reference_residual)
                                     : std::vector<double>{};
 
     DeviceBuffer d_w(blocks.size());
@@ -378,8 +433,9 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
                 ++failures;
             }
         }
-        std::vector<double> got(got_bits.size());
-        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_bits[i]);
+        const auto checked_bits = checked(got_bits, t);
+        std::vector<double> got(checked_bits.size());
+        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(checked_bits[i]);
         if (tensor_cores && ops::detail::sm70_tensor_core_admits(n, k, t)) {
             const std::span<const double> ref(exact.data(), got.size());
             failures += test::verify_reduction(label + " T=" + std::to_string(t) + " (tensor cores)", got, ref,
@@ -396,7 +452,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
         if (!emulated.empty()) {
             const auto& route = emulated[t <= ops::detail::kGgmlDecodeMaxTokens ? 0 : 1];
             std::size_t differ = 0;
-            for (std::size_t i = 0; i < got_bits.size(); ++i) differ += got_bits[i] != route[i];
+            for (std::size_t i = 0; i < checked_bits.size(); ++i) differ += checked_bits[i] != route[i];
             if (differ != 0) {
                 std::cerr << label << " T=" << t << ": " << differ << " outputs differ from the host emulation\n";
                 ++failures;
@@ -443,7 +499,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     }
 
     // The int8 tensor-core decode route: T = 1..8 against its emulation, T = 9 the AllowA8 wide route.
-    const auto mma_emulated = emulate_mma(format, blocks, n, k, xq, add ? &residual : nullptr);
+    const auto mma_emulated = emulate_mma(format, checked_blocks, m, k, xq, reference_residual);
     const auto run          = [&](LinearPolicy policy, std::int32_t t) {
         const std::size_t capacity = add ? ops::linear_add_workspace_capacity_bytes(format, n, k, policy, t, t)
                                          : ops::linear_workspace_capacity_bytes(format, n, k, policy, t, t);
@@ -464,13 +520,14 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     for (std::int32_t t = 1; t <= ops::detail::kGgmlDecodeMaxTokens + 1; ++t) {
         const std::string what = label + " AllowA8GgmlDecodeMma T=" + std::to_string(t);
         const auto bits        = run(LinearPolicy::AllowA8GgmlDecodeMma, t);
-        std::vector<double> got(bits.size());
-        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(bits[i]);
+        const auto checked_bits = checked(bits, t);
+        std::vector<double> got(checked_bits.size());
+        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(checked_bits[i]);
         mma_failures += test::verify_reduction(what, got, std::span<const double>(expected.data(), got.size()),
                                                kGgmlQ81Criterion);
         std::size_t differ = 0;
         if (t <= ops::detail::kGgmlDecodeMaxTokens) {
-            for (std::size_t i = 0; i < bits.size(); ++i) differ += bits[i] != mma_emulated[i];
+            for (std::size_t i = 0; i < checked_bits.size(); ++i) differ += checked_bits[i] != mma_emulated[i];
             if (differ != 0) { std::cerr << what << ": " << differ << " outputs differ from the host emulation\n"; }
         } else {
             const auto wide = run(LinearPolicy::AllowA8, t);

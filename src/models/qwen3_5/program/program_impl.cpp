@@ -734,7 +734,8 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             Tensor target_ids = work.alloc(DType::I32, {columns});
             Tensor logprobs   = work.alloc(DType::FP32, {columns});
             Tensor hidden     = score_hidden->slice(1, 0, columns);
-            execution::project(hidden, parameters.text.output_head, logits, work, device.stream);
+            execution::project_logits(hidden, parameters.text.output_head, parameters.model.config().text,
+                                      logits, work, device.stream);
             CUDA_CHECK(cudaMemcpyAsync(target_ids.data, staged_targets.data(), target_ids.bytes(),
                                                     cudaMemcpyHostToDevice, device.stream));
             ops::target_logprobs(logits, target_ids,
@@ -754,7 +755,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
         while (cursor < predictor_count) {
             const std::uint32_t nominal = std::min(prefill_chunk, predictor_count - cursor);
             execution::PrefillContext schedule_state{
-                {device, parameters, work, state_images->linear(0), nullptr, io, prefill_hidden,
+                {device, parameters, work, state_images->linear_or_null(0), nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, stage_runtime.get()},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},

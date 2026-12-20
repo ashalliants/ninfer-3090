@@ -151,7 +151,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     std::vector<std::size_t> attention_layer_rank;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
-        state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
+        // A model without Linear Attention layers (Muse Glimmer) has no shard.
+        if (config.linear_attention_layers != 0) {
+            state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
+        }
     } else {
         std::uint32_t gdn_index = 0;
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
@@ -518,6 +521,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             }
             auto stage = layout.scope();
             (void)workspace::post_mixer_hidden(layout, config, last);
+            (void)workspace::glimmer_ffn_output(layout, config, last);
             scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
                                                            phase == TextPhase::Verify, prefill));
             if (lora != nullptr) {
@@ -1052,6 +1056,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         // refused here, before any scout scratch is planned.
         if (std::holds_alternative<MoeConfig>(parameters.model.config().text.ffn)) {
             throw std::invalid_argument("lossy prefill supports only the dense Qwen3.5 models");
+        }
+        // Muse Glimmer is dense but not a Qwen3.5 model: its scout would need the per-layer
+        // attention inputs (sliding RoPE, the folded query scale) the select path does not pass.
+        if (parameters.model.config().text.architecture == Architecture::Glimmer) {
+            throw std::invalid_argument("lossy prefill does not support Muse Glimmer");
         }
         if (parameters.text.split_execution()) {
             throw std::invalid_argument("lossy prefill does not support a pipeline-split model");

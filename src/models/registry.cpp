@@ -15,6 +15,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") {
         return Architecture::Qwen4Exp;
     }
+    if (architecture == "MuseGlimmerForCausalLM" && model_type == "muse_glimmer_text") {
+        return Architecture::Glimmer;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -29,6 +32,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen4ExpForCausalLM";
     case Architecture::Dsv4:
         return "deepseek41";
+    case Architecture::Glimmer:
+        return "MuseGlimmerForCausalLM";
     }
     return {};
 }

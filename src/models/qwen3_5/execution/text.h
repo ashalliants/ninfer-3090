@@ -111,7 +111,7 @@ public:
     };
 
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
-                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool& state,
+                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool* state,
                 qwen3_5::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                 std::uint32_t text_kv_base,
                 qwen3_5::PagedKVCacheView mtp_kv           = qwen3_5::PagedKVCacheView(),
@@ -315,10 +315,12 @@ private:
         Tensor query; // normalized, rotated [head_dim, q_heads, T]
         Tensor key;   // normalized, rotated [head_dim, kv_heads, T]
         Tensor attention; // the attention output's workspace root [query_width, T]
+        Tensor output;    // Glimmer: the output projection's root [hidden, T], normed before the residual
     };
     // `prefill` marks a prefill-phase call (ops::prefill_phase_policy for the input projection).
+    // `layer` is the text layer (Glimmer rotates only its sliding layers; Qwen3.5 ignores it).
     [[nodiscard]] AttentionInputs attention_inputs(const BlockParameters& weights, Tensor& x,
-                                                   bool prefill = false);
+                                                   bool prefill = false, int layer = -1);
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     void gdn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     // attn_mix in its three stages, which prefill_batch runs apart: the inputs and the output
@@ -329,7 +331,14 @@ private:
     // attention_core's causal attention over the cache, without value centring.
     void attention_core_cached(int index, Tensor query, Tensor key, Tensor value, Tensor a, int T);
     void attention_output(const BlockParameters& weights, Tensor gate, Tensor a, Tensor& x,
-                          Phase phase);
+                          Phase phase, Tensor output = Tensor{});
+    // Glimmer (docs/maintainer/glimmer-model.md): the weightless norm after the embedding gather, the
+    // attention scale (qk_scale_factor / sqrt(head_dim)) and window of a layer, and the FFN with its
+    // output norm joining the residual.
+    void glimmer_embedding_norm(Tensor& x, cudaStream_t stream) const;
+    [[nodiscard]] float attention_scale() const;
+    [[nodiscard]] std::uint32_t attention_window(int layer) const;
+    void glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase);
     // A prefill or decode gdn_mix in the same three stages: gdn_columns runs the input norm, the
     // gates and the projections over every column; gdn_sequence runs this card's convolution and
     // recurrence over its own columns (its state slots and checkpoint cuts); gdn_output runs the
@@ -438,7 +447,7 @@ private:
     qwen3_5::PagedKVCacheView mtp_kv_;
     const qwen3_5::PagedKVCache* batch_text_kv_ = nullptr;
     const qwen3_5::PagedKVCache* batch_mtp_kv_  = nullptr;
-    LinearAttentionStatePool& state_;
+    LinearAttentionStatePool* state_; // null without Linear Attention layers
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     // Borrowed from Program; every measured chunk retires before this pair is reused.

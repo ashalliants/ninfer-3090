@@ -244,6 +244,8 @@ public:
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
+        if (w.attention_output_norm != WeightId{}) { out.attention_output_norm = tensor(w.attention_output_norm); }
+        if (w.ffn_output_norm != WeightId{}) { out.ffn_output_norm = tensor(w.ffn_output_norm); }
         out.ffn                 = ffn(w);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             LinearParameters attention_output = rotated_linear(a->output);
@@ -259,8 +261,10 @@ public:
             fp_prefill_route(attention_output);
             fp_prefill_route(attention_projection);
             q8_prefill_route(attention_projection, 9216, 2048);
-            out.mixer = AttentionParameters{std::move(attention_projection), tensor(a->query_norm),
-                                            tensor(a->key_norm), std::move(attention_output)};
+            // Glimmer's weightless query/key norms leave both tensors empty.
+            const auto optional = [&](WeightId id) { return id == WeightId{} ? Tensor{} : tensor(id); };
+            out.mixer = AttentionParameters{std::move(attention_projection), optional(a->query_norm),
+                                            optional(a->key_norm), std::move(attention_output)};
             out.projection_prefetch =
                 prefetch(std::get<AttentionParameters>(out.mixer).projection, a->query);
         } else {

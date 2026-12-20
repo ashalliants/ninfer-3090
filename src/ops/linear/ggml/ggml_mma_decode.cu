@@ -41,8 +41,10 @@ void ggml_mma_decode_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_
                           ggml_mma_try_k<F, 4096>(w, x, out, n, k, t, residual, stream) ||
                           ggml_mma_try_k<F, 5120>(w, x, out, n, k, t, residual, stream) ||
                           ggml_mma_try_k<F, 6144>(w, x, out, n, k, t, residual, stream) ||
+                          ggml_mma_try_k<F, 6656>(w, x, out, n, k, t, residual, stream) ||
                           ggml_mma_try_k<F, 8192>(w, x, out, n, k, t, residual, stream) ||
-                          ggml_mma_try_k<F, 14336>(w, x, out, n, k, t, residual, stream);
+                          ggml_mma_try_k<F, 14336>(w, x, out, n, k, t, residual, stream) ||
+                          ggml_mma_try_k<F, 19968>(w, x, out, n, k, t, residual, stream);
     if (!launched) { throw std::invalid_argument("ggml mma decode: K has no compiled instance"); }
 }
 

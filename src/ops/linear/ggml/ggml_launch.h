@@ -66,7 +66,7 @@ bool ggml_q8_hmma_fp32_launch(const std::uint8_t* w, const __nv_bfloat16* x, flo
                               std::int32_t k, std::int32_t t, cudaStream_t stream);
 
 // Wide route: int8 tensor-core GEMM over the Q8_1 activation in (xq, xd), written by
-// ggml_quantize_q8_1_launch. Requires n % 128 == 0 and k % 128 == 0.
+// ggml_quantize_q8_1_launch. Requires n % 16 == 0 and k % 128 == 0.
 template <QType F>
 void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* xd,
                      __nv_bfloat16* out, std::int32_t n, std::int32_t k, std::int32_t t,
