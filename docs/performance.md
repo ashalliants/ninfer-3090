@@ -17,6 +17,50 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5 with DFlash2 (2026-12-20)
+
+Meta's DFlash2 drafter beside the INT4 target, with two engine changes:
+
+- a small-T Q4_K route for the verify linears (int8 tensor cores, every weight read once for all columns,
+  `ggml_q4k_small_t.cu`; Glimmer's shapes only);
+- `--adaptive-draft-tokens` opened to any narrow window below `--draft-tokens`.
+
+One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle sampled every second
+(power cap only in the timed runs).
+
+| | plain | DFlash2 15/7 + n-gram copies |
+|---|---|---|
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **124.24 / 123.84 tok/s** (31% accepted, 3.64 tokens a round) |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | | **192.4 / 192.0 tok/s** |
+| Prose, a 300-word explanation | | **103.0 / 103.0 tok/s** |
+| Prefill at 4.5K / 17K (served) | 1.16k | 1.13k / 1.10k tok/s |
+| Context, `--fit-context 32768` | 154,624 (`--vram-headroom-mib 1024`) | 65,536 |
+
+DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`.
+The two passes are interleaved, plain first then reversed (`tools/bench/run_chat_decode.py --reps 2`).
+
+How the speed was reached on the code prompt, 1,536 tokens, one run each (not throttle-sampled):
+
+| step | code | prose |
+|---|---|---|
+| DFlash2 K = 7 + copies, dp4a verify | 92 | 82 |
+| small-T verify route (first version) | 149 | 86 |
+| cp.async-staged small-T route, K = 7 / 10 / 15 | 168 / 172 / 180 | 101 / 86 / 82 |
+| K = 15 with an adaptive window of 7 | 194 | 104 |
+
+The small-T route per call, against the dp4a route at 8 columns:
+
+| shape | dp4a | small-T |
+|---|---|---|
+| gate/up [39936, 6656] | 350 us | 200 us |
+| down [6656, 19968] | 352 us | 115 us |
+| attention input [8704, 6656] | 100 us | 64 us |
+| head [202048, 6656] | 1,635 us | 884 us |
+
+A verify layer at 8 columns drops from 854 us to 411 us. Its columns agree with the GEMV to within one
+BF16 rounding (0.02% of values differ). The decode-path KLD against the FP32 reference is 0.000765 at
+8 and 16 columns, against 0.000791 at one.
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5 at first light (2026-12-20)
 
 Meta's 30B dense model from its INT4 QAT checkpoint (Q4_K, codes unchanged; [maintainer
