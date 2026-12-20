@@ -686,9 +686,10 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
     prefix reuse keeps its snapshot;
   - decodes with the decode graph.
 - Sampling runs on the host from the last column's FP32 logits (`unpadded_vocab_size`). It applies, in
-  order: presence and frequency penalties, temperature, top-k (at most 20, as everywhere in the Engine),
+  order: presence and frequency penalties, temperature, top-k (at most 64, as everywhere in the Engine),
   min-p, then top-p. Temperature 0 is argmax, lowest id first. A seed repeats its output.
-- The defaults follow `generation_config.json`: temperature 1, top-p 1. Top-k is 20.
+- The defaults follow `generation_config.json`: temperature 1, top-p 1. It sets no top-k; the default is 20,
+  and a request may ask for up to 64 (top_k 0 takes 64).
 - `max_pending_requests` bounds the queue, and `pending_timeout` refuses a request that waited too long.
 - `--max-concurrency N` (N > 1) decodes up to N requests together ([Batched decode](#batched-decode)). There is no context
   store or suspend.

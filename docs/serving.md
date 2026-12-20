@@ -1535,7 +1535,7 @@ The endpoint supports:
   processing without generation, and omitting both applies the
   [default output limit](#default-output-limit);
 - `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
-- the compatible `top_k` (`0..20`) and `min_p` (`0..1`) sampler extensions;
+- the compatible `top_k` (`0..64`; 0 means no limit, which is the 64-token cap) and `min_p` (`0..1`) sampler extensions;
 - the NInfer `relaxed_drafting` extension (a number in `[0,1]`, `true` for 0.5, `false` for
   exact), which CHANGES THE OUTPUT DISTRIBUTION; see [Relaxed drafting](#relaxed-drafting);
 - up to four non-empty stop strings, applied to both reasoning and answer output;
@@ -3379,7 +3379,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--cors` | permissive browser CORS headers | off |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (`0..20`; zero selects the top-20 cap) | unset |
+| `--top-k N` | process-level top-k override (`0..64`; zero selects the top-64 cap) | unset |
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |

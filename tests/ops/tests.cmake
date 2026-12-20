@@ -131,6 +131,11 @@ ninfer_add_op_test(ninfer_offloaded_moe_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"
   LIBRARIES ninfer_ops ninfer_artifact)
 
+# The sampler's sorted-run merges (sampling_device.cuh) against std::sort on adversarial runs.
+ninfer_add_op_test(ninfer_sampling_merge_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampling_merge.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES ninfer_ops)

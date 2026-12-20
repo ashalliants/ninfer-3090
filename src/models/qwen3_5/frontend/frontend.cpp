@@ -695,19 +695,18 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
     if (architecture == Architecture::Dsv4) {
-        // DeepSeek's recommendation for V4: temperature 1.0, no nucleus cut, no penalties. The sampling
-        // pipeline's candidate domain is the best 20 tokens (resolve_sampling turns top_k 0 into 20), so
-        // that is stated here rather than implied.
+        // DeepSeek's recommendation for V4: temperature 1.0, no nucleus cut, no penalties, and no top-k.
+        // The default keeps the best 20 (a speculative round accepts more drafts from a narrower target);
+        // a request's top_k 0 takes the whole candidate domain (kMaximumTopK).
         sampling.thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 1.0F};
         sampling.non_thinking = sampling.thinking;
         return sampling;
     }
     if (architecture == Architecture::Glimmer) {
-        // Muse Glimmer 1.5's generation_config.json: temperature 1.0, top_p 0.95, top_k 64. The sampling
-        // pipeline's candidate domain is the best 20 tokens (the runtime contract's top_k bound), so top_k is 20:
-        // the nucleus cut usually lands inside them, and the tail past rank 20 is what is lost. Its effort only
-        // changes the system prompt, so both modes sample alike.
-        sampling.thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F};
+        // Muse Glimmer 1.5's generation_config.json, exactly: temperature 1.0, top_p 0.95, top_k 64. Its
+        // effort only changes the system prompt, so both modes sample alike.
+        static_assert(kMaximumTopK >= 64, "Glimmer's published top_k is 64");
+        sampling.thinking     = {.temperature = 1.0F, .top_k = 64, .top_p = 0.95F};
         sampling.non_thinking = sampling.thinking;
         return sampling;
     }

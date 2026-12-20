@@ -314,7 +314,12 @@ ships `processor_config.json`, not `preprocessor_config.json`), and copy the che
   run. The chat template writes the BOS itself, so a raw `/v1/completions` prompt gets no BOS.
 - transformers 5 wrote no `added_tokens_decoder` into tokenizer_config.json. In that case the
   `added_tokens` in tokenizer.json are the whole set.
-- Sampling defaults are temperature 1.0, top_p 0.95, top_k 64, in both reasoning modes.
+- Sampling defaults are Meta's `generation_config.json`: temperature 1.0, top_p 0.95 and top_k 64, in both
+  reasoning modes. On the FP32 reference that sampler keeps more than 20 candidates at a third of positions,
+  so the old cap of 20 moved it by 5% (mean total variation). Its speed cost is inside the noise: on the
+  RTX 3090 with DFlash2, top_k 64 against 20 decoded the LRU prompt at 334 against 326 tok/s and short code
+  at 285 against 291, with the same draft acceptance on code (eight and nine requests a side, alternated on
+  one server, 2026-12-20).
 
 ### Prompt rendering
 
