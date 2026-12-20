@@ -34,42 +34,109 @@ __device__ float block_sum(float v, float* shared) {
     return total;
 }
 
-// One block per row. In place is safe: every thread reads its own values before the reduction's barrier and
-// writes only those values after it.
-__global__ void rms_normalize_kernel(const __nv_bfloat16* __restrict__ x, std::int64_t x_stride,
-                                     __nv_bfloat16* out, std::int64_t out_stride, int d, float eps) {
+// One block of kBlock threads per row; each thread keeps its kMaxPairs BF16 pairs (pair p = threadIdx.x + k *
+// kBlock) in registers across the reduction, so in place is safe: a thread writes only the pairs it read.
+constexpr int kMaxPairs = kMaxRow / 2 / kBlock;
+
+__global__ void __launch_bounds__(kBlock) rms_normalize_kernel(const __nv_bfloat162* __restrict__ x, std::int64_t x_stride,
+                                                               __nv_bfloat162* out, std::int64_t out_stride, int pairs,
+                                                               float eps) {
     __shared__ float shared[kBlock / 32];
-    const __nv_bfloat16* row = x + blockIdx.x * x_stride;
-    __nv_bfloat16* dst       = out + blockIdx.x * out_stride;
-    float values[kMaxRow / kBlock];
+    const __nv_bfloat162* row = x + blockIdx.x * x_stride;
+    __nv_bfloat162* dst       = out + blockIdx.x * out_stride;
+    float2 values[kMaxPairs];
     float sum = 0.0f;
-    int n     = 0;
-    for (int i = threadIdx.x; i < d; i += kBlock, ++n) {
-        values[n] = __bfloat162float(row[i]);
-        sum += values[n] * values[n];
+#pragma unroll
+    for (int k = 0; k < kMaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        values[k]   = p < pairs ? __bfloat1622float2(row[p]) : make_float2(0.0f, 0.0f);
+        sum += values[k].x * values[k].x + values[k].y * values[k].y;
     }
-    const float inv = rsqrtf(block_sum(sum, shared) / static_cast<float>(d) + eps);
-    n = 0;
-    for (int i = threadIdx.x; i < d; i += kBlock, ++n) { dst[i] = __float2bfloat16_rn(values[n] * inv); }
+    const float inv = rsqrtf(block_sum(sum, shared) / static_cast<float>(2 * pairs) + eps);
+#pragma unroll
+    for (int k = 0; k < kMaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        if (p < pairs) { dst[p] = __floats2bfloat162_rn(values[k].x * inv, values[k].y * inv); }
+    }
 }
 
-__global__ void rmsnorm_residual_add_kernel(const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ w,
-                                            __nv_bfloat16* __restrict__ x, int d, float eps) {
+__global__ void __launch_bounds__(kBlock) rmsnorm_residual_add_kernel(const __nv_bfloat162* __restrict__ y,
+                                                                      const __nv_bfloat162* __restrict__ w,
+                                                                      __nv_bfloat162* __restrict__ x, int pairs,
+                                                                      float eps) {
     __shared__ float shared[kBlock / 32];
-    const std::int64_t base = static_cast<std::int64_t>(blockIdx.x) * d;
-    float values[kMaxRow / kBlock];
+    const std::int64_t base = static_cast<std::int64_t>(blockIdx.x) * pairs;
+    float2 values[kMaxPairs];
+    __nv_bfloat162 residual[kMaxPairs];
+    __nv_bfloat162 weight[kMaxPairs];
     float sum = 0.0f;
-    int n     = 0;
-    for (int i = threadIdx.x; i < d; i += kBlock, ++n) {
-        values[n] = __bfloat162float(y[base + i]);
-        sum += values[n] * values[n];
+#pragma unroll
+    for (int k = 0; k < kMaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        if (p < pairs) {
+            values[k]   = __bfloat1622float2(y[base + p]);
+            residual[k] = x[base + p];
+            weight[k]   = w[p];
+        } else {
+            values[k] = make_float2(0.0f, 0.0f);
+        }
+        sum += values[k].x * values[k].x + values[k].y * values[k].y;
     }
-    const float inv = rsqrtf(block_sum(sum, shared) / static_cast<float>(d) + eps);
-    n = 0;
-    for (int i = threadIdx.x; i < d; i += kBlock, ++n) {
-        const float normed = __bfloat162float(__float2bfloat16_rn(values[n] * inv * (1.0f + __bfloat162float(w[i]))));
-        x[base + i]        = __float2bfloat16_rn(__bfloat162float(x[base + i]) + normed);
+    const float inv = rsqrtf(block_sum(sum, shared) / static_cast<float>(2 * pairs) + eps);
+#pragma unroll
+    for (int k = 0; k < kMaxPairs; ++k) {
+        const int p = static_cast<int>(threadIdx.x) + k * kBlock;
+        if (p < pairs) {
+            const float2 g = __bfloat1622float2(weight[k]);
+            const float2 r = __bfloat1622float2(residual[k]);
+            // The normed value rounds to BF16 before the BF16 residual add (the contract's two roundings).
+            const float2 n = __bfloat1622float2(
+                __floats2bfloat162_rn(values[k].x * inv * (1.0f + g.x), values[k].y * inv * (1.0f + g.y)));
+            x[base + p] = __floats2bfloat162_rn(r.x + n.x, r.y + n.y);
+        }
     }
+}
+
+// One warp per 128-wide head: lane l holds the pairs (2l, 2l+1) and (64+2l, 65+2l), so each rotate-half partner
+// (i, i+64) sits in the same thread. The normed values round to BF16 (as rms_normalize stores them), then
+// rotate in FP32 with the rope op's angle, frequency theta^(-2i/128).
+constexpr int kHeadDim      = 128;
+constexpr int kWarpsPerHead = 8; // warps (heads) per block
+
+__global__ void __launch_bounds__(32 * kWarpsPerHead)
+    qk_norm_rope_kernel(const __nv_bfloat162* __restrict__ q, const __nv_bfloat162* __restrict__ k,
+                        __nv_bfloat162* qn, __nv_bfloat162* kn, const std::int32_t* __restrict__ positions,
+                        int q_heads, int k_heads, int tokens, float theta, float eps) {
+    const int lane            = static_cast<int>(threadIdx.x) & 31;
+    const std::int64_t head   = static_cast<std::int64_t>(blockIdx.x) * kWarpsPerHead + (threadIdx.x >> 5);
+    const int heads_per_token = q_heads + k_heads;
+    if (head >= static_cast<std::int64_t>(heads_per_token) * tokens) { return; }
+    const int token = static_cast<int>(head / heads_per_token);
+    const int h     = static_cast<int>(head % heads_per_token);
+    const bool is_q = h < q_heads;
+    const std::int64_t row =
+        is_q ? (static_cast<std::int64_t>(token) * q_heads + h) : (static_cast<std::int64_t>(token) * k_heads + h - q_heads);
+    const __nv_bfloat162* src = (is_q ? q : k) + row * (kHeadDim / 2);
+    __nv_bfloat162* dst       = (is_q ? qn : kn) + row * (kHeadDim / 2);
+    float2 lo = __bfloat1622float2(src[lane]);
+    float2 hi = __bfloat1622float2(src[32 + lane]);
+    float sum = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+    for (int offset = 16; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, offset); }
+    const float inv = rsqrtf(sum / static_cast<float>(kHeadDim) + eps);
+    lo = __bfloat1622float2(__floats2bfloat162_rn(lo.x * inv, lo.y * inv));
+    hi = __bfloat1622float2(__floats2bfloat162_rn(hi.x * inv, hi.y * inv));
+    if (positions != nullptr) {
+        const float position = static_cast<float>(positions[token]);
+        float s0, c0, s1, c1;
+        sincosf(position * powf(theta, -2.0F * static_cast<float>(2 * lane) / static_cast<float>(kHeadDim)), &s0, &c0);
+        sincosf(position * powf(theta, -2.0F * static_cast<float>(2 * lane + 1) / static_cast<float>(kHeadDim)), &s1,
+                &c1);
+        const float2 a = lo, b = hi;
+        lo = make_float2(a.x * c0 - b.x * s0, a.y * c1 - b.y * s1);
+        hi = make_float2(b.x * c0 + a.x * s0, b.y * c1 + a.y * s1);
+    }
+    dst[lane]      = __floats2bfloat162_rn(lo.x, lo.y);
+    dst[32 + lane] = __floats2bfloat162_rn(hi.x, hi.y);
 }
 
 __device__ inline float load_logit(const float* z, std::int64_t i) { return z[i]; }
@@ -115,9 +182,12 @@ void rms_normalize(const Tensor& x, float eps, Tensor& out, cudaStream_t stream)
     }
     require(x.data != nullptr && out.data != nullptr, op, "data must be non-null");
     require(x.data == out.data ? x.nb[1] == out.nb[1] : true, op, "in place needs the same row stride");
+    require(x.ne[0] % 2 == 0 && x.nb[1] % 4 == 0 && out.nb[1] % 4 == 0 &&
+                reinterpret_cast<std::uintptr_t>(x.data) % 4 == 0 && reinterpret_cast<std::uintptr_t>(out.data) % 4 == 0,
+            op, "rows must be an even number of 4-byte-aligned BF16 values");
     rms_normalize_kernel<<<static_cast<unsigned>(rows), kBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), x.nb[1] / element, static_cast<__nv_bfloat16*>(out.data),
-        out.nb[1] / element, static_cast<int>(x.ne[0]), eps);
+        static_cast<const __nv_bfloat162*>(x.data), x.nb[1] / 4, static_cast<__nv_bfloat162*>(out.data),
+        out.nb[1] / 4, static_cast<int>(x.ne[0] / 2), eps);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -134,9 +204,45 @@ void rmsnorm_residual_add(const Tensor& y, const Tensor& weight, float eps, Tens
     require(x.data != y.data, op, "y and x must not overlap");
     const std::int64_t rows = rows_of(x);
     if (rows == 0) { return; }
+    require(x.ne[0] % 2 == 0 && reinterpret_cast<std::uintptr_t>(x.data) % 4 == 0 &&
+                reinterpret_cast<std::uintptr_t>(y.data) % 4 == 0 && reinterpret_cast<std::uintptr_t>(weight.data) % 4 == 0,
+            op, "rows must be an even number of 4-byte-aligned BF16 values");
     rmsnorm_residual_add_kernel<<<static_cast<unsigned>(rows), kBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(y.data), static_cast<const __nv_bfloat16*>(weight.data),
-        static_cast<__nv_bfloat16*>(x.data), static_cast<int>(x.ne[0]), eps);
+        static_cast<const __nv_bfloat162*>(y.data), static_cast<const __nv_bfloat162*>(weight.data),
+        static_cast<__nv_bfloat162*>(x.data), static_cast<int>(x.ne[0] / 2), eps);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qk_rms_normalize_rope(const Tensor& q, const Tensor& k, const Tensor* positions, float theta, float eps,
+                           Tensor& qn, Tensor& kn, cudaStream_t stream) {
+    constexpr const char* op = "qk_rms_normalize_rope";
+    for (const Tensor* t : std::initializer_list<const Tensor*>{&q, &k, &qn, &kn}) {
+        require(t->dtype == DType::BF16 && t->is_contiguous() && t->data != nullptr &&
+                    reinterpret_cast<std::uintptr_t>(t->data) % 4 == 0,
+                op, "q/k/qn/kn must be contiguous 4-byte-aligned BF16");
+        require(t->ne[0] == kHeadDim && t->ne[3] == 1, op, "heads must be [128, heads, T]");
+    }
+    for (int i = 0; i < 3; ++i) {
+        require(q.ne[i] == qn.ne[i] && k.ne[i] == kn.ne[i], op, "outputs must match their inputs");
+    }
+    require(q.ne[2] == k.ne[2] && q.ne[1] > 0 && k.ne[1] > 0, op, "q and k must cover the same tokens");
+    require(q.data != k.data && q.data != kn.data && k.data != qn.data, op, "q and k must not alias");
+    require(finite_positive(eps), op, "eps must be positive and finite");
+    const int tokens = q.ne[2];
+    if (positions != nullptr) {
+        require(positions->dtype == DType::I32 && positions->is_contiguous() && positions->numel() == tokens &&
+                    positions->data != nullptr,
+                op, "positions must be contiguous I32 [T]");
+        require(finite_positive(theta), op, "theta must be positive and finite");
+    }
+    if (tokens == 0) { return; }
+    const std::int64_t heads  = static_cast<std::int64_t>(q.ne[1] + k.ne[1]) * tokens;
+    const auto blocks         = static_cast<unsigned>((heads + kWarpsPerHead - 1) / kWarpsPerHead);
+    qk_norm_rope_kernel<<<blocks, 32 * kWarpsPerHead, 0, stream>>>(
+        static_cast<const __nv_bfloat162*>(q.data), static_cast<const __nv_bfloat162*>(k.data),
+        static_cast<__nv_bfloat162*>(qn.data), static_cast<__nv_bfloat162*>(kn.data),
+        positions != nullptr ? static_cast<const std::int32_t*>(positions->data) : nullptr, q.ne[1], k.ne[1], tokens,
+        theta, eps);
     CUDA_CHECK(cudaGetLastError());
 }
 

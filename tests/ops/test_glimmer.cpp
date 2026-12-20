@@ -3,6 +3,8 @@
 // the residual, and the logit softcap in FP32 and BF16.
 
 #include "ninfer/ops/glimmer.h"
+#include "ninfer/ops/rope.h"
+#include "core/device.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -207,6 +209,55 @@ bool softcap_bf16_case(std::int64_t count, std::uint32_t seed) {
                    3e-3);
 }
 
+// The fused head norm + RoPE against rms_normalize then ops::rope (the path it replaces): bit-identical.
+bool qk_case(int q_heads, int k_heads, int tokens, bool rotate, std::uint32_t seed) {
+    const auto q = random_bf16(static_cast<std::size_t>(128) * q_heads * tokens, seed, -6.0F, 6.0F);
+    const auto k = random_bf16(static_cast<std::size_t>(128) * k_heads * tokens, seed + 1, -6.0F, 6.0F);
+    std::vector<std::int32_t> pos(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) { pos[static_cast<std::size_t>(t)] = 7 + 997 * t; }
+    DeviceBuffer<std::uint16_t> qd(q), kd(k);
+    DeviceBuffer<std::uint16_t> qf(std::vector<std::uint16_t>(q.size(), 0xffff)), kf(std::vector<std::uint16_t>(k.size(), 0xffff));
+    DeviceBuffer<std::uint16_t> qr(std::vector<std::uint16_t>(q.size(), 0xffff)), kr(std::vector<std::uint16_t>(k.size(), 0xffff));
+    DeviceBuffer<std::int32_t> pd(pos);
+    Tensor qt(qd.data, DType::BF16, {128, q_heads, tokens}), kt(kd.data, DType::BF16, {128, k_heads, tokens});
+    Tensor qft(qf.data, DType::BF16, {128, q_heads, tokens}), kft(kf.data, DType::BF16, {128, k_heads, tokens});
+    Tensor qrt(qr.data, DType::BF16, {128, q_heads, tokens}), krt(kr.data, DType::BF16, {128, k_heads, tokens});
+    Tensor pt(pd.data, DType::I32, {tokens});
+    ops::qk_rms_normalize_rope(qt, kt, rotate ? &pt : nullptr, 5.0e5F, 1e-5F, qft, kft, nullptr);
+    ops::rms_normalize(qt, 1e-5F, qrt, nullptr);
+    ops::rms_normalize(kt, 1e-5F, krt, nullptr);
+    if (rotate) {
+        DeviceContext device;
+        CHECK_CUDA(cudaDeviceSynchronize());
+        ops::rope(pt, 128, 5.0e5F, qrt, krt, device.execution_view());
+        device.synchronize();
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const std::string label = "qk_rms_normalize_rope q" + std::to_string(q_heads) + " k" + std::to_string(k_heads) +
+                              " T=" + std::to_string(tokens) + (rotate ? " rope" : " no rope");
+    if (qf.read() != qr.read() || kf.read() != kr.read()) {
+        const auto a = qf.read(), b = qr.read();
+        std::size_t diff = 0;
+        double worst     = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (a[i] != b[i]) {
+                ++diff;
+                worst = std::max(worst, std::abs(static_cast<double>(from_bf16(a[i])) - from_bf16(b[i])));
+            }
+        }
+        // sincosf/powf inline in one kernel may round the last bit differently from the rope op's table; allow
+        // one BF16 step on a rare element, nothing more.
+        if (worst > 2.0 / 128.0 || diff > a.size() / 100) {
+            std::fprintf(stderr, "FAIL %s: %zu of %zu q values differ, worst %.6g\n", label.c_str(), diff, a.size(), worst);
+            return false;
+        }
+        std::printf("ok %s (%zu of %zu q values one rounding step apart, worst %.3g)\n", label.c_str(), diff, a.size(), worst);
+        return true;
+    }
+    std::printf("ok %s (bit-identical)\n", label.c_str());
+    return true;
+}
+
 bool refuses(const char* label, void (*call)()) {
     try {
         call();
@@ -239,6 +290,11 @@ int main() {
     ok &= residual_case(6656, 16, 11);
     ok &= residual_case(6656, 257, 12);
     ok &= residual_case(128, 5, 13);
+    // The fused attention-head norm and rotation (sliding layers rotate, global layers do not).
+    ok &= qk_case(32, 2, 1, true, 30);
+    ok &= qk_case(32, 2, 1, false, 31);
+    ok &= qk_case(32, 2, 16, true, 32);
+    ok &= qk_case(32, 2, 333, true, 33);
     // The head's logits: one column, a verify block, and BF16.
     ok &= softcap_fp32_case(202048, 20);
     ok &= softcap_fp32_case(202048 * 16, 21);

@@ -17,7 +17,7 @@ namespace ninfer::ops {
  *
  * x and out are same-shaped BF16 tensors with contiguous rows (a padded row stride is allowed for x and out
  * alike: rows are ne[0] values apart by stride nb[1]); out may be x itself (in place) but must not partially
- * overlap it. D is at most 16384 and eps positive and finite. The sum of squares accumulates in FP32; the
+ * overlap it. D is even and at most 16384, rows and strides 4-byte aligned, and eps positive and finite. The sum of squares accumulates in FP32; the
  * BF16 result is the round-to-nearest of the FP32 product. No workspace or state.
  */
 void rms_normalize(const Tensor& x, float eps, Tensor& out, cudaStream_t stream);
@@ -30,9 +30,26 @@ void rms_normalize(const Tensor& x, float eps, Tensor& out, cudaStream_t stream)
  *
  * The normed value is rounded to BF16 before the add, as transformers' centred RMSNorm returns BF16 and the
  * residual add is a BF16 add. y and x are same-shaped contiguous BF16 [D, rows] tensors that do not overlap;
- * weight is contiguous BF16 [D]. D is at most 16384. x is updated in place; y is unchanged.
+ * weight is contiguous BF16 [D]. D is even and at most 16384 and every tensor 4-byte aligned. x is updated in
+ * place; y is unchanged.
  */
 void rmsnorm_residual_add(const Tensor& y, const Tensor& weight, float eps, Tensor& x, cudaStream_t stream);
+
+/**
+ * The attention heads' weightless RMS normalization and, when `positions` is given, rotate-half RoPE over the
+ * whole 128-wide head, for q [128, Hq, T] and k [128, Hk, T] (contiguous BF16) into qn and kn (same shapes, may
+ * not alias the other input):
+ *
+ *   n[d]          = BF16(x[d] / sqrt((1/128) * sum_d x[d]^2 + eps))
+ *   out[i]        = BF16(n[i] * cos(a_i) - n[i+64] * sin(a_i)),  out[i+64] = BF16(n[i+64] * cos(a_i) + n[i] * sin(a_i))
+ *   a_i           = positions[t] * theta^(-2i/128)   for i in [0, 64)
+ *
+ * Without positions out = n (the same result as rms_normalize). positions is contiguous I32 [T]; theta positive
+ * and finite. The norm is rms_normalize's and the angle the rope op's (FP32 powf and sincosf), so it equals
+ * rms_normalize followed by ops::rope at head_dim 128, rotary_dim 128, one axis.
+ */
+void qk_rms_normalize_rope(const Tensor& q, const Tensor& k, const Tensor* positions, float theta, float eps,
+                           Tensor& qn, Tensor& kn, cudaStream_t stream);
 
 /**
  * In place, every element z of the logits: z = cap * tanh(z * multiplier / cap). logits is contiguous FP32

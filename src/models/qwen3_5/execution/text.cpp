@@ -934,14 +934,11 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     if (config_.glimmer) {
         // Weightless query/key norms; the query's 3.87 is in attention_scale(). Only sliding layers rotate,
         // the whole head, at the text positions (Glimmer has no Vision, so they are one plane of T).
-        ops::rms_normalize(q, config_.rms_norm_eps, qn, s);
-        ops::rms_normalize(k, config_.rms_norm_eps, kn, s);
         if (layer < 0) { throw std::logic_error("Glimmer attention inputs need their layer"); }
-        if (config_.glimmer->sliding.at(static_cast<std::size_t>(layer))) {
-            Tensor positions = rope_for_op.view({T});
-            ops::rope(positions, dimension(config_.attention->head_dim), config_.glimmer->rope_theta, qn, kn,
-                      ctx_.execution_view());
-        }
+        const Tensor positions = rope_for_op.view({T});
+        const bool rotate      = config_.glimmer->sliding.at(static_cast<std::size_t>(layer));
+        ops::qk_rms_normalize_rope(q, k, rotate ? &positions : nullptr, config_.glimmer->rope_theta,
+                                   config_.rms_norm_eps, qn, kn, s);
         return {.gate = gate, .value = v, .query = qn, .key = kn, .attention = results.attention,
                 .output = results.output};
     }
