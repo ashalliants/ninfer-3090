@@ -104,6 +104,8 @@ ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Launcher profiles and a published artifact: convert from Meta's checkpoint as above.
+- Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
+  attention inputs Glimmer needs (sliding RoPE, the folded query scale).
 
 ## Frontend
 
