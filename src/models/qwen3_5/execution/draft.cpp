@@ -162,9 +162,9 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
 
         if (config.dflash2) {
             std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeLayers> layers;
+            const auto rope_profile = ops::draft_rope_profile(config.rms_norm_eps, config.rope_theta);
             if (config.num_hidden_layers != layers.size() ||
-                config.local_layer_count() != layers.size() || config.rms_norm_eps != 1e-6F ||
-                config.rope_theta != 1e7F) {
+                config.local_layer_count() != layers.size() || !rope_profile) {
                 throw std::invalid_argument(
                     "masked draft context: config is outside the fused materialization contract");
             }
@@ -178,7 +178,7 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
             ops::context_kv_materialize(
                 context.view({dimension(target.hidden_size), local_width, batch}), local_positions,
                 local_counts, lanes, layers, {local_envelope.min_count, local_envelope.max_count},
-                state.execution.work, state.execution.device.stream);
+                state.execution.work, state.execution.device.stream, *rope_profile);
         } else {
             for (int layer = 0; layer < dimension(config.num_hidden_layers); ++layer) {
                 auto layer_scope = state.execution.work.scope();
@@ -246,8 +246,8 @@ void prepare_dynamic_branch(ExecutionCore& execution, const Tensor& residual, co
     auto scope      = execution.work.scope();
     const int width = residual.ne[1], batch = residual.ne[2];
     WorkspaceArena scratch(execution.work.alloc_bytes(
-        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(width, width, batch,
-                                                                           batch)));
+        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+            width, width, batch, batch, residual.ne[0])));
     ops::rmsnorm_dynamic_grouped_conv_prepare(
         residual, norm, eps, weights.base_kernel, weights.kernel_projection.weight, branch.prepared,
         branch.finish_delta, scratch, execution.device.stream);
@@ -260,7 +260,7 @@ void finish_dynamic_branch(ExecutionCore& execution, const Tensor& input,
     const int width = input.ne[1], batch = input.ne[2];
     WorkspaceArena scratch(
         execution.work.alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-            input.ne[0], width, width, batch, batch)));
+            input.ne[0], width, width, batch, batch, residual.ne[0])));
     ops::linear_dynamic_grouped_conv_add(input, projection.weight, weights.base_kernel,
                                          finish_delta, residual, scratch, execution.device.stream);
 }
@@ -283,9 +283,10 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
     if (state.execution.parameters.model.config().draft->dflash2) {
         const auto& target = state.execution.parameters.model.config().text;
         const auto& config = *state.execution.parameters.model.config().draft;
-        if (config.rms_norm_eps != 1e-6F || config.rope_theta != 1e7F) {
+        const auto rope_profile = ops::draft_rope_profile(config.rms_norm_eps, config.rope_theta);
+        if (!rope_profile) {
             throw std::invalid_argument(
-                "DFlash2: fused norm/RoPE requires epsilon=1e-6 and theta=1e7");
+                "DFlash2: fused norm/RoPE requires a registered (epsilon, theta) profile");
         }
 
         // The drafter's own linears on int8 activations where that is the faster route (sm_70 by
@@ -335,7 +336,8 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                 ops::attn_input_proj(branch.prepared.view({dimension(target.hidden_size), columns}),
                                      layer.query_key_value.weight, query_flat, key_flat, value_flat,
                                      stream);
-                ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, query, key, stream);
+                ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, query, key, stream,
+                                  *rope_profile);
                 Tensor attention = work.alloc(
                     DType::BF16, {dimension(config.attention.head_dim),
                                   dimension(config.attention.num_attention_heads), width, batch});

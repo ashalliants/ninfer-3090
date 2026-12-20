@@ -86,7 +86,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                                 std::string(options.speculative_component()));
         draft_parameters.second = bindings.weights.size();
     }
-    if (options.proposal_enabled()) {
+    if (binds_proposal_head(options, text.architecture)) {
         const auto& proposal = reader.directory().component("text").proposal;
         if (!proposal) {
             throw artifact::ArtifactError("selected proposal head is absent from artifact");
