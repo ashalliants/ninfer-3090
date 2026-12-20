@@ -94,6 +94,17 @@ as the slower route before it (0.000757). These figures need an engine build fro
 the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context
 (146,432 tokens without DFlash2).
 
+Several requests at once share one KV pool, with their prefill and decode batched. These figures are
+from the launcher's defaults, sampled at temperature 1.0 on a coding prompt:
+
+| Requests at once | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| DFlash2, all requests together | 323 tok/s | 361 | **446** | **486** |
+| Plain, all requests together | 49 | 89 | 166 | 292 |
+| Context shared by them, DFlash2 / plain | 65,536 / 134,144 | 43,008 / 134,144 | 39,936 / 133,120 | 18,432 / 132,096 |
+
+Four prompts arriving together prefill at 2.78k tok/s in all.
+
 ## Run it
 
 Build [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090), then:
@@ -105,7 +116,7 @@ scripts\run.bat glimmer15
 
 or on Linux `scripts/download-model.sh glimmer15` and `scripts/run.sh glimmer15`. The launcher serves an
 OpenAI-compatible API on `http://127.0.0.1:8080/v1` with DFlash2 on. `NINFER_SPEC=none` serves the longest
-context instead. Direct use:
+context instead, and `NINFER_CONCURRENCY=4` serves four requests at once. Direct use:
 
 ```bash
 ninfer-serve models/glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
@@ -127,7 +138,7 @@ sources. Converting the same sources again gives the same bytes apart from the a
 
 ## Limits
 
-- One request at a time; DFlash2 has not been tested with more.
+- On a 24 GB card, DFlash2 with eight requests at once leaves 18,432 tokens of context for all of them.
 - BF16 KV only: Glimmer's attention kernels read no quantized KV format yet, and every layer keeps the
   whole context, though 39 of the 52 only read the last 2,048 tokens.
 - Text only, on one CUDA device. No CPU offload, and NInfer does not execute generated tool calls.

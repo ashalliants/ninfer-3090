@@ -78,7 +78,7 @@ void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* 
 // int8 tensor cores, reading the matrix once, at the registered shapes (kGgmlQ4kSmallTShapes). Needs
 // ggml_q4k_small_t_workspace_bytes(n, k, t) of the call's workspace (the activation cast and, for
 // narrow matrices, K-split sums), which it takes in a scope of its own.
-inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 16;
+inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 64;
 [[nodiscard]] bool ggml_q4k_small_t_supported(std::int32_t n, std::int32_t k, std::int32_t t);
 [[nodiscard]] std::size_t ggml_q4k_small_t_workspace_bytes(std::int32_t n, std::int32_t k,
                                                            std::int32_t t);

@@ -17,6 +17,57 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5, several requests at once (2026-12-20)
+
+Glimmer now serves several requests at once, prefill and decode, through the same engine scheduler and
+shared KV pool as the other models. `NINFER_CONCURRENCY=N scripts/run.sh glimmer15` (or `run.bat`) sets
+the lanes. Two engine changes made it work and pay:
+
+- **CUDA graphs at batch widths.** The attention input's split into q, k, gate and v ran as four strided
+  2D copies, which `cudaGraphExecUpdate` cannot retarget, so `--max-concurrency` above 1 failed at
+  startup. A small split kernel replaces them (`ggml_attn_input_split.cu`, bit-exact).
+- **Verify batches of 17 to 64 columns on the small-T route.** Two or more requests verifying 8 or 16
+  drafts each made batches past the route's old 16 columns. Those went to the prefill GEMM, which pads
+  to 128-column tiles and so costs as much at 17 columns as at 128. The route now takes up to 64
+  columns (as 32- and 64-column tiles).
+
+| per call (us) | 16 columns | 17-128 columns before | 32 columns | 64 columns |
+|---|---:|---:|---:|---:|
+| FFN gate/up [39936, 6656] | 198 | 968 | 271 | 511 |
+| FFN down [6656, 19968] | 112 | 640 | 160 | 265 |
+| attention input [8704, 6656] | 54 | 215 | 78 | 137 |
+| attention output [6656, 4096] | 38 | 134 | 52 | 92 |
+
+A column's sums are the same at every width from 17 to 64 (`ninfer_linear_ggml_test`). Their error
+against the one-column reference (2.7-3.9e-5 relative RMS) matches the 16-column band's (2.7e-5), and the
+2- to 16-column calls are bit-identical to the previous kernel. The 202048-row head is not whole
+128-row tiles, so above 16 columns it stays on MMQ.
+
+Served through the launchers' defaults, under WSL at a 315 W limit, with the throttle state sampled
+every second (power cap only, peak 71 C). The request is an LRU cache with tests at temperature 1.0,
+top-p 0.95 and top-k 20 (Meta suggests 64; the API takes at most 20), effort `low`, up to 2,048
+tokens, with each request tagged so none shares a prefix. Aggregate is all completion tokens over the
+wall time of a wave of N requests, two waves each:
+
+| lanes | DFlash2 (launcher default) | aggregate | per request | plain (`NINFER_SPEC=none`) | context fitted |
+|---:|---|---:|---:|---:|---|
+| 1 | 15/7 adaptive + n-gram copies | 322.9 tok/s decode (median of 8) | | 49.1 | 65,536 / 134,144 |
+| 2 | 15/7 adaptive | 352-361 | 209-223 | 85-89 | 43,008 / 134,144 |
+| 4 | 7 drafts | **443-446** | 140-142 | 162-166 | 39,936 / 133,120 |
+| 8 | 7 drafts, 1,024-token prefill chunks | **483-486** | 80-82 | 257-292 | 18,432 / 132,096 |
+
+The context is one pool shared by the lanes (`--kv-capacity` equal to the context, fitted to the
+memory free at startup with `--fit-context`), so a single long request can still use all of it. At
+three or more lanes the launcher drafts 7 tokens a round: 4 lanes measured 424-437 with 7 against
+363-424 with 15/7, as a batch of 4 x 8 columns costs less than 4 x 16. DFlash2's per-lane graphs and
+buffers grow with the lanes. On a 24 GB card 5 lanes fit beside 4,096-token prefill chunks, 6 need
+2,048, and 8 fit only with 1,024 and a 16,384-token floor. From 5 lanes the launcher uses 1,024 unless
+`NINFER_PREFILL_CHUNK` is set.
+
+Prefill of simultaneous prompts (N prompts of about 3,800 tokens arriving together, one output token
+each): 2.76k tok/s for one, **2.78k aggregate for four** (2.64-2.69k plain), and 1.92-1.93k for eight
+at the 8-lane default's 1,024-token chunks.
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5 with DFlash2 (2026-12-20)
 
 Meta's DFlash2 drafter beside the INT4 target, with these engine changes:
