@@ -1,7 +1,8 @@
 // Linear and LinearAdd over GGML block-format weights (ggml_iq4_xs, ggml_iq3_s, ggml_q6_k,
-// ggml_q5_k, ggml_q4_k, ggml_iq4_nl, ggml_q8_0, ggml_q2_0) at every registered problem (Qwen3.8-Flash-Next,
-// DeepSeek-V4.1-Flash, the Qwen4 instances, Muse Glimmer 1.5). The largest (Glimmer's 202048-row head,
-// whose last 128-row wide-route tile is partial) are checked at a subset of rows (checked_rows).
+// ggml_q5_k, ggml_q4_k, ggml_iq4_nl, ggml_q8_0, ggml_q2_0) at every registered problem
+// (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, the Qwen4 instances, Muse Glimmer 1.5). The largest
+// (Glimmer's 202048-row head, whose last 128-row wide-route tile is partial) are checked at a
+// subset of rows (checked_rows).
 //
 // Oracle: the weight is decoded by the exact host decoder (ops/ggml_blocks_decode.h, itself
 // qualified bit-for-bit against ggml b11316), the activation passes through an independent host
@@ -44,9 +45,18 @@
 // of their rows has unit sub-block scales and mins (Muse Glimmer's re-encoded QAT codes), which the
 // random fixtures never reach, so those shapes also run with such headers.
 //
+// From kGgmlQ4kCublasMinTokens columns those shapes take the rotated int8 cuBLAS prefill route
+// (w4_cublas_prefill.cu) when the workspace holds its scratch: one int8 scale per weight row and
+// per token after a block-256 Hadamard rotation of both sides. It is held to the FP64 oracle over
+// the BF16 activations with the A8 activation allowance (test_w4_cublas_prefill.cpp's) on every n /
+// 256th row, at 1,700 columns (past gate/up's 1,664-column cuBLAS token tile) and at the threshold;
+// column for column the wider call's bits (its sums are exact int32, its scales per row and per
+// token); and different from the GEMM that a workspace without room for its scratch falls back to,
+// so the route is known to have run. Unit and random headers, plain and residual.
+//
 // linear_pair over GGML weights (its decode route, T = 1..8): every ordered pair of IQ4_XS, IQ3_S,
-// Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and bit for
-// bit against linear() on its own weight; and its admission.
+// Q6_K, Q5_K and Q4_K at both registered pair shapes, each output against the same FP64 oracle and
+// bit for bit against linear() on its own weight; and its admission.
 //
 // Usage: ninfer_linear_ggml_test [--time] [--format NAME] [--shape N K]
 //   --time: per-problem timing of the decode route against the tensor-core route (time_problem);
@@ -634,6 +644,104 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add, bool uni
     return failures + mma_failures;
 }
 
+constexpr test::ReductionCriterion kCublasCriterion{0.04, 1.0 / 256.0, 0.06};
+
+int run_cublas_route(std::int32_t n, std::int32_t k, bool add, bool unit_headers) {
+    const QType format       = QType::GGML_Q4_K;
+    const std::uint32_t seed = static_cast<std::uint32_t>(n * 131 + k * 7 + 977);
+    auto blocks              = make_blocks(format, n, k, seed);
+    if (unit_headers) {
+        const std::size_t bytes = ggml_block(format).bytes;
+        for (std::size_t b = 0; b < blocks.size() / bytes; ++b) {
+            std::memset(&blocks[b * bytes + 4], 0x01, 8);
+            std::memset(&blocks[b * bytes + 12], 0x11, 4);
+        }
+    }
+    constexpr std::int32_t kWidest = 1700;
+    std::vector<std::int32_t> rows;
+    for (std::int32_t r = 0; r < n; r += std::max(1, n / 256)) rows.push_back(r);
+    const auto m                = static_cast<std::int32_t>(rows.size());
+    const std::size_t row_bytes = static_cast<std::size_t>(k) / 256 * ggml_block(format).bytes;
+    std::vector<std::uint8_t> checked_blocks;
+    for (const std::int32_t r : rows) {
+        const auto first =
+            blocks.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(r) * row_bytes);
+        checked_blocks.insert(checked_blocks.end(), first,
+                              first + static_cast<std::ptrdiff_t>(row_bytes));
+    }
+    std::vector<float> w(static_cast<std::size_t>(m) * k);
+    test::ggml::decode_blocks(format, std::as_bytes(std::span(checked_blocks)), w);
+    const auto x_bits = make_activation(k, kWidest, seed ^ 0x5bd1e995U);
+    std::vector<double> xr(x_bits.size());
+    for (std::size_t i = 0; i < xr.size(); ++i) xr[i] = bf16_to_f32(x_bits[i]);
+    std::vector<std::uint16_t> residual;
+    if (add) {
+        std::mt19937 rng(seed + 1);
+        std::uniform_real_distribution<float> unit(-4.0F, 4.0F);
+        residual.resize(static_cast<std::size_t>(n) * kWidest);
+        for (auto& v : residual) v = f32_to_bf16(unit(rng));
+    }
+
+    DeviceBuffer d_w(blocks.size());
+    d_w.copy_from_host(blocks.data(), blocks.size());
+    DeviceBuffer d_x(x_bits.size() * 2);
+    d_x.copy_from_host(x_bits.data(), x_bits.size() * 2);
+    DeviceBuffer d_out(static_cast<std::size_t>(n) * kWidest * 2);
+    const Weight weight     = device_weight(format, n, k, d_w);
+    const std::string label = std::string(add ? "linear_add " : "linear ") + "ggml_q4_k [" +
+                              std::to_string(n) + "," + std::to_string(k) + "]" +
+                              (unit_headers ? " unit scales" : "") + " cuBLAS";
+    const auto policy = LinearPolicy::AllowA8;
+    const auto call   = [&](std::int32_t t, std::size_t capacity) {
+        DeviceArena workspace(std::max<std::size_t>(capacity, 256));
+        Tensor x(d_x.p, DType::BF16, {k, t});
+        Tensor out(d_out.p, DType::BF16, {n, t});
+        if (add) {
+            d_out.copy_from_host(residual.data(), static_cast<std::size_t>(n) * t * 2);
+            ops::linear_add(x, weight, out, policy, workspace, nullptr);
+        } else {
+            cuda_check(cudaMemset(d_out.p, 0xFF, static_cast<std::size_t>(n) * t * 2), "poison");
+            ops::linear(x, weight, out, policy, workspace, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize(), "linear (cuBLAS route)");
+        return download_bf16(d_out.p, static_cast<std::size_t>(n) * t);
+    };
+    int failures = 0;
+    std::vector<std::uint16_t> wide;
+    for (const std::int32_t t : {kWidest, ops::detail::kGgmlQ4kCublasMinTokens}) {
+        const std::size_t capacity =
+            add ? ops::linear_add_workspace_capacity_bytes(format, n, k, policy, t, t)
+                : ops::linear_workspace_capacity_bytes(format, n, k, policy, t, t);
+        const auto bits = call(t, capacity);
+        std::vector<std::uint16_t> checked_residual;
+        if (add) checked_residual = gather_rows(residual, n, t, rows);
+        const std::vector<double> xt(xr.begin(), xr.begin() + static_cast<std::ptrdiff_t>(k) * t);
+        const auto ref          = oracle_of(w, xt, m, k, t, add ? &checked_residual : nullptr);
+        const auto checked_bits = gather_rows(bits, n, t, rows);
+        std::vector<double> got(checked_bits.size());
+        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(checked_bits[i]);
+        failures +=
+            test::verify_reduction(label + " T=" + std::to_string(t), got, ref, kCublasCriterion);
+        std::printf("%s T=%d: relative L2 against FP64 over the BF16 activations %.3e\n",
+                    label.c_str(), static_cast<int>(t), relative_l2(got, ref));
+        if (t == kWidest) {
+            wide = bits;
+        } else if (!std::equal(bits.begin(), bits.end(), wide.begin())) {
+            std::cerr << label << " T=" << t << ": columns differ from the " << kWidest
+                      << "-column call\n";
+            ++failures;
+        }
+        // Without room for the route's scratch the call keeps the GEMM, whose sums differ.
+        const auto gemm = call(t, ops::detail::ggml_q4k_gemm_workspace_bytes(k, t));
+        if (std::equal(gemm.begin(), gemm.end(), bits.begin())) {
+            std::cerr << label << " T=" << t
+                      << ": the GEMM fallback gave the cuBLAS route's bits\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 // linear_pair on (first, second) at [n1, k] and [n2, k], T = 1..linear_pair_ggml_max_tokens (8, or 16 for Q8_0
 // pairs on sm_70): both outputs against the FP64 oracle and bit for bit against linear() of each weight alone.
 int run_pair(QType first, QType second, std::int32_t n1, std::int32_t n2, std::int32_t k) {
@@ -1085,6 +1193,11 @@ int main(int argc, char** argv) {
             if (prefill_call(shape.format, shape.n, shape.k, kMaxTokens)) {
                 failures += run_problem(shape.format, shape.n, shape.k, false, true);
                 if (shape.linear_add) failures += run_problem(shape.format, shape.n, shape.k, true, true);
+                for (const bool unit : {false, true}) {
+                    failures += run_cublas_route(shape.n, shape.k, false, unit);
+                    if (shape.linear_add)
+                        failures += run_cublas_route(shape.n, shape.k, true, unit);
+                }
             }
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " GGML Linear/LinearAdd/LinearPair\n";

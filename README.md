@@ -119,7 +119,7 @@ Decode is one stream unless the column says otherwise.
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | RTX 3090 | 32,768 tested | not measured | v0.24.0, the published build (newer builds measured 1-2% faster on this file with MTP2; [UD-IQ4_XS](docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06) is faster again): **220.3 tok/s** on code, 236.6 thinking, 199.7 story, 203.0 Chinese, 194.5 French (MTP2, 600 tokens, one request, WSL, 315 W; throttle sampled only at the end of each run, not yet validated as thermal-clean); 129 plain (one story run, measured before the in-place expert decode); **with RadixArk's DFlash2 drafter beside MTP, 223.6 tok/s against 206.2 with MTP2 alone** on a newer prompt set (greedy mean of five prompts, same sitting): 312.9 on a word problem (+34%), 271.7 on maths (+21%), 231.2 French (+10%), but 4-5% slower on code and story, output identical (315 W, throttle sampled through the run, power cap only); [conditions](model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#measurements), [DFlash2](model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp) | |
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | Tesla V100 32 GB | 262,144 tested | **4,840 tok/s** at 7.9K, 4,839 at 28.9K (`--prefill-chunk 4096 --prefill-batch-tokens 4096`, MTP2, 200 W; 3,165 and 2,989 before the volta-revival-35B port) | **305.6 tok/s** greedy returning an edited file (DFlash2 + MTP + n-gram copies, against 263.4 without), 193.2 code, 104.6 story (262,144 context, 200 W); the batch preset (MTP2 + n-gram copies, no drafter, one request) **509 tok/s** on an edited Python file and 513 on a shell script, against 195 and 194 without copies (2026-12-16); [conditions](docs/tesla-v100.md#qwen4-35b-a3b) | batch labelling: **7.79-8.21 requests/s** with 8 in flight (`--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto`, MTP2, 200 W), against 4.82-4.85 without batching and 6.67 for Qwen3.6-35B-A3B on the same job; 5.37-5.38 one at a time; [conditions](docs/tesla-v100.md#qwen4-35b-a3b) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **154,624** plain, 65,536 with DFlash2 (BF16 KV, `--fit-context 32768`; `--vram-headroom-mib 1024` plain) | 1.65k tok/s at 4.5K | **140.0 tok/s** on chat (8 prompts, 1,024 tokens), **235.9** on code (DFlash2 15/7 adaptive + n-gram copies, 315 W, WSL); 48.1 plain | one request at a time |
+| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **134,144** plain, 65,536 with DFlash2 (BF16 KV, `--fit-context 32768`, `--prefill-chunk 4096`; `--vram-headroom-mib 1024` plain) | **2.61k tok/s** at 4.5K and 17K (2.52k with DFlash2), cuBLAS int8 with rotated weights and activations, KLD unchanged | **140.0 tok/s** on chat (8 prompts, 1,024 tokens), **235.9** on code (DFlash2 15/7 adaptive + n-gram copies, 315 W, WSL); 48.1 plain | one request at a time |
 | **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 112.5 average over 12 chats, 79.8 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
 RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,
@@ -249,7 +249,7 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 | `NINFER_SPEC=mtp` + `run qwen38-27b` | Qwen3.8-27B at the full 262K with two lanes, MTP3 instead of DFlash2 |
 | `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
-| `run glimmer15` | Meta's Muse Glimmer 1.5 30B: one user, DFlash2 15/7 with n-gram copies, 64K context, text only (`NINFER_SPEC=none`: up to 154,624 tokens, slower decode) |
+| `run glimmer15` | Meta's Muse Glimmer 1.5 30B: one user, DFlash2 15/7 with n-gram copies, 64K context, text only (`NINFER_SPEC=none`: up to 134,144 tokens, slower decode) |
 | `run qwen38-27b int8` | Reference profile: one user, INT8 KV (the quality default), 64K context |
 | `run qwen38-27b c8` | Reference profile: eight lanes at 8K, highest aggregate throughput |
 | `run.bat qwen38-flash-next` | **Preview, Windows.** Qwen3.8-Flash-Next from the IQ2_XS GGUF: one user, 32K, MTP speculation with the drafter artifact, images with the vision artifact; needs ~38 GiB of free host RAM (~40 with images). See [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) |
@@ -733,12 +733,12 @@ That decodes 2.9x faster than without the drafter: 140.0 tok/s over eight chats 
 65,536 tokens of context. It is this command (the launcher adds the context fit):
 
 ```
-ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 \
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
     --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
 ```
 
-`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: 154,624 tokens at 48.1
-tok/s, with prefill at 1.65k tok/s. Its profile keeps 1 GiB of the card free, which matters under WSL
+`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: 134,144 tokens at 48.1
+tok/s, with prefill at 2.61k tok/s (`NINFER_PREFILL_CHUNK=1024`: 146,432 tokens, prefill 1.97k). Its profile keeps 1 GiB of the card free, which matters under WSL
 and Windows, where the default lets the KV pool spill into system RAM. To build the artifact yourself,
 convert Meta's checkpoint ([steps](docs/maintainer/glimmer-model.md#weights)).
 

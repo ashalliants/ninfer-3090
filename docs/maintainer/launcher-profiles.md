@@ -528,15 +528,17 @@ applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` an
 
 | `NINFER_SPEC` | profile file | flags the launcher adds | context |
 |---|---|---|---|
-| `dflash2` (default) | `--kv-dtype bf16 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7` | `--ngram-draft-tokens 15` (`NINFER_NGRAM=off` drops it) | 65,536 |
-| `none` | `--kv-dtype bf16 --vram-headroom-mib 1024` | | 262,144 |
+| `dflash2` (default) | `--kv-dtype bf16 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7` | `--ngram-draft-tokens 15` (`NINFER_NGRAM=off` drops it) | 65,536 |
+| `none` | `--kv-dtype bf16 --prefill-chunk 4096 --vram-headroom-mib 1024` | | 262,144 |
 
 Both also pass `--max-pending-requests 16 --pending-timeout-ms 600000` from the file, and the launcher
 adds `--max-concurrency 1`, `--kv-capacity` equal to the context, and `--fit-context 32768` unless the
 caller sets the context. The `none` profile's 1 GiB of headroom keeps the KV pool from filling the card:
 with the default 256 MiB the fit sizes it to 168,960 tokens, past the driver's per-process budget under
-WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. With the
-headroom it starts at 154,624 tokens. DFlash2's 65,536 tokens fit on both systems with room to spare. The
+WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. Both
+prefill in 4,096-token chunks: 2.6k tok/s against 1.97k at 1,024. With the
+headroom it starts at 134,144 tokens (146,432 with `NINFER_PREFILL_CHUNK=1024`: the cuBLAS prefill
+route's workspace grows with the chunk). DFlash2's 65,536 tokens fit on both systems with room to spare. The
 measurements are in [the Glimmer notes](glimmer-model.md#performance).
 
 ## Pinned Host context on Windows

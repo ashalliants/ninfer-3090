@@ -96,6 +96,14 @@ void ggml_q4k_gemm_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bf
                           std::int32_t k, std::int32_t t, bool residual, WorkspaceArena& workspace,
                           cudaStream_t stream);
 
+// The width from which the GGML dispatch hands the prefill GEMM's shapes to the rotated int8 cuBLAS
+// prefill route (ops/linear_swiglu/q4cublas/w4_cublas_prefill.h) when the call's workspace holds
+// its scratch. The route materialises the weight on every call, so narrow calls stay on the GEMM.
+// RTX 3090, Glimmer's shapes, us (GEMM / cuBLAS): gate/up 2,428 / 2,832 at 512 columns, 3,504 /
+// 3,396 at 768, 20,484 / 11,009 at 4,096; down 1,515 / 1,541 at 512, 2,019 / 1,568 at 768; the
+// attention output, the smallest, still 383 / 429 at 768 and 560 / 520 at 1,024.
+inline constexpr std::int32_t kGgmlQ4kCublasMinTokens = 768;
+
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.
 void ggml_quantize_q8_1_launch(const __nv_bfloat16* x, std::int32_t k, std::int32_t t,

@@ -664,7 +664,9 @@ case "$model_key/$profile" in
     # 7 (the profile file) plus n-gram copies decodes fastest, at 65,536 tokens of context;
     # NINFER_SPEC=none serves 262,144 as a ceiling, fitted to the card with 1 GiB of headroom (the
     # file), since without it the KV pool fills the card and spills into system RAM under WSL and
-    # Windows. Meta's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
+    # Windows. Both files prefill in 4,096-token chunks, which the cuBLAS prefill route turns into
+    # 2.6k tok/s (1.97k at 1,024) for 20K tokens of the fitted context; NINFER_PREFILL_CHUNK overrides.
+    # Meta's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
     SPEC="${NINFER_SPEC:-dflash2}"
     case "$SPEC" in
       dflash2) default_context=65536 ;;

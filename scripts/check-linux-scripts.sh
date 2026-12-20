@@ -665,10 +665,11 @@ q4_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unu
   printf 'run.sh served Qwen4-35B-A3B without its n-gram volume\n' >&2; exit 1; }
 [[ "$q4_out" == *'download-model.sh qwen4-35b-a3b'* ]] || {
   printf 'run.sh did not say how to get the missing Qwen4-35B-A3B volume: %s\n' "$q4_out" >&2; exit 1; }
-# Muse Glimmer 1.5: one request, BF16 KV, text only, Meta's sampling presets. DFlash2 15/7 with n-gram
-# copies at 65,536 tokens by default; NINFER_SPEC=none at 262,144 with 1 GiB of headroom.
+# Muse Glimmer 1.5: one request, BF16 KV, text only, Meta's sampling presets, 4,096-token prefill
+# chunks. DFlash2 15/7 with n-gram copies at 65,536 tokens by default; NINFER_SPEC=none at 262,144
+# with 1 GiB of headroom.
 glimmer_common=(--host 127.0.0.1 --port 8080 --kv-dtype bf16 --max-pending-requests 16
-  --pending-timeout-ms 600000 --max-concurrency 1 --fit-context 32768)
+  --pending-timeout-ms 600000 --max-concurrency 1 --fit-context 32768 --prefill-chunk 4096)
 recorded="$(record glimmer_default -- glimmer15)"
 expect_config 'Glimmer default' "$recorded" glimmer15-tuned-dflash2
 expect_options 'Glimmer default' "$recorded" "${glimmer_common[@]}" --max-context 65536 --kv-capacity 65536 \
@@ -680,7 +681,7 @@ expect_options 'Glimmer NINFER_SPEC=none' "$recorded" "${glimmer_common[@]}" --m
 recorded="$(record glimmer_own NINFER_CONTEXT=32768 NINFER_NGRAM=off NINFER_MIN_P=0.05 -- glimmer15)"
 expect_options 'Glimmer own context, no copies, min-p' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
   --max-pending-requests 16 --pending-timeout-ms 600000 --max-concurrency 1 --max-context 32768 \
-  --kv-capacity 32768 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --min-p 0.05
+  --kv-capacity 32768 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --min-p 0.05
 expect_exit 2 'Glimmer two lanes' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15

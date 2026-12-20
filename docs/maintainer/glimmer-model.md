@@ -47,7 +47,8 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 
 - Linears: `ggml_q4_k` at Glimmer's shapes (`kGgmlLinearShapes`, plus `kGgmlAttentionInputShapes` and
   `kGgmlSwigluShapes` for the fused parents): the dp4a GEMV at decode, the small-T route at 2-16 columns,
-  the prefill GEMM (`ggml_q4k_gemm.cu`) beyond (MMQ for the vocabulary head, not whole 128-row tiles).
+  the prefill GEMM (`ggml_q4k_gemm.cu`) beyond (MMQ for the vocabulary head, not whole 128-row tiles),
+  and from 768 columns cuBLAS int8 over rotated weights and activations (`w4_cublas_prefill.cu`).
 - Attention: causal BF16 attention at [128, 32, 2] with an optional sliding window
   (`softmax_attention`'s D128 geometry). Full layers use the whole context.
 - `ops/glimmer.h`:
@@ -163,8 +164,8 @@ sampled every second (power cap only, no thermal slowdown during a timed run):
 | Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 48.2 tok/s (47.96 in a second pass) | **140.0 tok/s**, 28% of drafts accepted, 3.63 tokens a round |
 | Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **235.9 tok/s** (235.4) |
 | Prose: a 300-word explanation, effort `low` | | 215.8 tok/s (215.5), a different answer: see below |
-| Prefill, served | 1.65k tok/s at 4.5K, 1.61k at 17K | 1.60k tok/s at 4.5K, 1.55k at 17K |
-| Context (`--fit-context 32768`) | 154,624 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
+| Prefill, served (`--prefill-chunk 4096`) | 2.61k tok/s at 4.5K, 2.61k at 17K | 2.52k tok/s at 4.5K, 2.55k at 17K |
+| Context (`--fit-context 32768`) | 134,144 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
 
 Greedy DFlash2 output is the target's own: every token is verified. It can differ from a plain run at
 a near-tie, because a verify column's sums run in another order than the one-column GEMV's. The verify
@@ -209,8 +210,19 @@ At 1,024 columns gate/up runs at 105 TOP/s (MMQ 67), attention input at 256 colu
 KLD through the prefilled half of each `--kld-base` chunk is 0.000757 against MMQ's 0.000807. Tried and
 dropped: per-256 activation scales (133 TOP/s, KLD 0.000984), integer per-32 multipliers under one block
 scale (98 TOP/s: each product's sum then waits on its tensor-core op), and full-rate int-to-float
-conversion (slower). The Qwen3.8 models' faster prefill comes from an int8 cuBLAS route with one scale per
-row, which cannot hold Glimmer's per-group scales and offsets exactly, so it is not used here.
+conversion (slower).
+
+From 768 columns prefill goes to cuBLAS int8 instead (`w4_cublas_prefill.cu`'s rotated form, from
+`ggml_dispatch.cpp`): 1.65k -> 2.61k tok/s served at 4.5K tokens in 4,096-token chunks, 1.97k at the
+default 1,024. The weight is materialised per call as int8 with one scale per row, the activations
+with one per token, and both are first multiplied, each 256-value block, by a Hadamard transform
+with fixed sign flips, which leaves the product unchanged and spreads the outliers one scale cannot
+hold. KLD 0.000757, p99 0.0036, as the GEMM's. The Qwen3.8 route's channel equalisation in place of
+the rotation measured 0.001284; without the signs, Q4_K's affine blocks put their offset into one
+coefficient (6.5% relative L2 on random blocks, against 2.0%). The materialise pass is weight-sized,
+so below 768 columns the GEMM is faster (gate/up 2,428 against 2,832 us at 512 columns; 20,484
+against 11,009 at 4,096), and the per-call int8 weight (up to 266 MB, gate/up) costs context: 154,624
+tokens on the GEMM, 134,144 at chunk 4,096 without DFlash2.
 
 Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context` sizes the KV pool to
 168,960 tokens and fills the card. Under WSL (and on Windows) the driver's per-process budget sits about
@@ -221,9 +233,10 @@ ceiling is reached first. Glimmer's KV is all attention at 52 KB per token, so i
 Recommended command lines:
 
 ```
-ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 \
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
     --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
-ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024 \
+    --prefill-chunk 4096
 ```
 
 The first is the fastest; the second has the longest context. `scripts/run.sh glimmer15` and
@@ -241,8 +254,8 @@ The first is the fastest; the second has the longest context. `scripts/run.sh gl
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
   attention inputs Glimmer needs (sliding RoPE, the folded query scale).
-- A faster prefill still: the GEMM issues an FP32 FMA per output per 32 values and reaches about a third
-  of the card's int8 peak (284 TOP/s; see Performance).
+- A faster prefill still: the cuBLAS route reaches about 200 of the card's 284 int8 TOP/s at 4,096
+  columns, and materialises each weight once per chunk (see Performance).
 
 ## Frontend
 
