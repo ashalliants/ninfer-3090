@@ -514,9 +514,9 @@ int run_fp8_target() {
 
     int failures = 0;
     for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
-        const std::string tag =
-            policy == ops::LinearPolicy::A16Only ? "attn_input_proj FP8 A16" : "attn_input_proj FP8 A8";
-        std::size_t peak = 0;
+        const std::string tag = policy == ops::LinearPolicy::A16Only ? "attn_input_proj FP8 A16"
+                                                                     : "attn_input_proj FP8 A8";
+        std::size_t peak      = 0;
         for (int t = 1; t <= 128; ++t) {
             peak = std::max(peak, ops::attn_input_proj_workspace_capacity_bytes(
                                       QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, policy, t, t));
@@ -663,18 +663,23 @@ int run_q8_companion() {
     return failures;
 }
 
-int run_q8_dflash2() {
-    constexpr int kHidden = 5120;
+// Hidden 5120 is Qwen3.8-27B's drafter, 6656 Muse Glimmer 1.5's; the two share every route.
+int run_q8_dflash2_hidden(int hidden, const char* profile, std::uint32_t seed) {
     DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 6144, kHidden, 313U));
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 6144, hidden, seed));
     int failures = 0;
     for (int tokens = 1; tokens <= 128; ++tokens)
-        failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens);
+        failures += run_q8_qkv_case(parent, hidden, profile, tokens);
     for (int tokens : {129, 192, 193, 1024})
-        failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens);
+        failures += run_q8_qkv_case(parent, hidden, profile, tokens);
     for (int tokens : {1, 8, 16, 48, 49, 53, 54, 63, 64, 65, 96, 97, 112, 127, 128, 129})
-        failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens, true, 31);
+        failures += run_q8_qkv_case(parent, hidden, profile, tokens, true, 31);
     return failures;
+}
+
+int run_q8_dflash2() {
+    return run_q8_dflash2_hidden(5120, "DFlash2", 313U) +
+           run_q8_dflash2_hidden(6656, "DFlash2 hidden 6656", 317U);
 }
 
 int run_weight_inputs() {
