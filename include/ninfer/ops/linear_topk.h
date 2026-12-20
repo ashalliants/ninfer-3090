@@ -26,7 +26,8 @@ namespace ninfer::ops {
  * the stable top sixteen scores and global token ids per column.
  *
  * @details For any positive column count `U`, `hidden` is contiguous BF16 `[5120,U]`, `head` is
- * Q8_G32_FP16, FP8_E4M3FN_ROW_BF16 or T2_G128_FP16 `[248320,5120]`, and `valid_rows` is 248077.
+ * Q8_G32_FP16, FP8_E4M3FN_ROW_BF16 or T2_G128_FP16 `[248320,5120]`, and `valid_rows` is 248077
+ * (the GGML profile below differs).
  * For every `t in [0,U)` and valid vocabulary row `v`, the ideal score is
  *
  * @f[
@@ -40,6 +41,13 @@ namespace ninfer::ops {
  * global token id. Physical rows `[valid_rows,248320)` never participate. Projection uses the
  * registered A16 arithmetic profile; candidate scores are returned directly in FP32 and no dense
  * vocabulary-logit tensor is an observable intermediate.
+ *
+ * Muse Glimmer's GGML profile: `hidden` is BF16 `[6656,U]`, `head` is GGML_Q4_K `[202048,6656]`
+ * in layout `ggml_blocks_v1` (codes-only, rows 16-byte aligned), and `valid_rows` is any value in
+ * `[16,202048]`; rows `[valid_rows,202048)` never participate. Its projection uses the GGML Q8_1
+ * (A8) profile of ops::linear, so the ideal score replaces `FP32(hidden)` with that cast (linear.h,
+ * numerical contract): `s_{v,t}=\sum_k FP32Dequant(head)_{v,k} q_{k,t} d_{k/32,t}`. The scores are
+ * reduced from a dense BF16 logit tile held in `workspace`, which is not observable.
  *
  * All tensors and every weight plane are preserved except that both output tensors are completely
  * overwritten. Inputs, outputs, weight planes, and workspace must not overlap. The Op has no
