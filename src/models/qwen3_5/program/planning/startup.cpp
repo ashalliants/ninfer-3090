@@ -827,10 +827,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                              dimension(draft->attention.num_key_value_heads)},
                                             dimension(draft->sliding_window.value_or(0)),
                                             {0, plan.capacity}, width, width, batch));
-                        scratch(layout,
-                                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                    dimension(draft->attention.query_width()), width, width, batch,
-                                    batch, dimension(config.hidden_size)));
+                        for (const auto& block : parameters.draft->layers) {
+                            scratch(layout,
+                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                        block.output.weight.qtype, block.output.policy,
+                                        dimension(draft->attention.query_width()), width, width,
+                                        batch, batch, dimension(config.hidden_size)));
+                        }
                     }
                     {
                         auto mlp = layout.scope();
@@ -844,11 +847,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                     p.weight.qtype, p.weight.n, p.weight.k,
                                                     p.policy, tokens, tokens)));
                         }
-                        scratch(
-                            layout,
-                            ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                dimension(draft->intermediate_size), width, width, batch, batch,
-                                dimension(config.hidden_size)));
+                        for (const auto& block : parameters.draft->layers) {
+                            scratch(layout,
+                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                        block.mlp.down.weight.qtype, block.mlp.down.policy,
+                                        dimension(draft->intermediate_size), width, width, batch,
+                                        batch, dimension(config.hidden_size)));
+                        }
                     }
                     const auto mask_columns = drafts * batch;
                     matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);

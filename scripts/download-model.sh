@@ -60,6 +60,10 @@ set -euo pipefail
 #                    qwen4-35b-a3b-dflash2/ beside it, which drafts beside MTP (V100: +22% on code and
 #                    thinking, +67% on greedy maths). NINFER_DFLASH2=off skips it.
 #                    Serve it with scripts/run-v100.sh qwen4-35b-a3b.
+#   glimmer15        Muse Glimmer 1.5 30B (RTX 3090), 18.3 GiB: Meta's INT4 QAT checkpoint, its codes
+#                    re-encoded as Q4_K unchanged, with Meta's DFlash2 drafter converted in
+#                    (WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090, recipe glimmer_1_5_int4). Text only, one
+#                    request at a time. Serve it with scripts/run.sh glimmer15.
 #
 # To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
 # the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
@@ -75,7 +79,7 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)\n  glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)\n' \
     "${0##*/}" >&2
 }
 
@@ -250,6 +254,18 @@ case "${1:-}" in
     label='the Qwen4-35B-A3B model for the Tesla V100 (36.8 GiB in two files)'
     tests_variable=''  # the qwen4_exp real-model tests are written against Flash-Next's artifact
     dflash2=qwen4
+    ;;
+  # Meta's Muse Glimmer 1.5 (Apache-2.0) with its DFlash2 drafter, pinned to the revision that holds it.
+  glimmer15)
+    artifact='glimmer15.ninfer'
+    owner='WarlaxZ'
+    repo='Muse-Glimmer-1.5-30B-NInfer-3090'
+    revision='36da0f3a4783bcb8d763a2c7ba25631b739fd22f'
+    expected_size=19597438208
+    expected_sha256='1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a'
+    serve_hint='scripts/run.sh glimmer15'
+    label='the Muse Glimmer 1.5 30B model (18.3 GiB)'
+    tests_variable=''  # no real-model test reads this artifact yet
     ;;
   -h|--help) usage; exit 0 ;;
   *) usage; exit 2 ;;

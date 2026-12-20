@@ -64,7 +64,7 @@ void q8_linear_dynamic_grouped_conv_add_dispatch(const Tensor& x, const Weight& 
 }
 
 void materialized_linear_dynamic_grouped_conv_add_dispatch(
-    const Tensor& x, const Weight& projection_weight, const Tensor& base_kernel,
+    const Tensor& x, const Weight& projection_weight, LinearPolicy policy, const Tensor& base_kernel,
     const Tensor& finish_delta, Tensor& residual, WorkspaceArena& workspace, cudaStream_t stream) {
     const int hidden          = residual.ne[0];
     const Plan plan           = resolve_plan(hidden, x.ne[0], x.ne[1], x.ne[2]);
@@ -72,7 +72,9 @@ void materialized_linear_dynamic_grouped_conv_add_dispatch(
     const DeviceSpan storage  = workspace.alloc_bytes(plan.workspace_bytes);
     const std::int32_t tokens = x.ne[1] * x.ne[2];
     Tensor projected(storage.data, DType::BF16, {hidden, tokens});
-    linear(x.view({x.ne[0], tokens}), projection_weight, projected, stream);
+    // Linear's own scratch (the GGML small-T route's activation cast) comes from the rest of the
+    // workspace, above the projected plane.
+    linear(x.view({x.ne[0], tokens}), projection_weight, projected, policy, workspace, stream);
     dynamic_grouped_conv_finish_launch(projected, base_kernel, finish_delta, residual, x.ne[1],
                                        stream);
 }

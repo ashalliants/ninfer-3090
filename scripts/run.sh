@@ -14,6 +14,8 @@
 #   qwen4-35b-a3b     tuned (default)      <- Qwen4-35B-A3B from Unsloth's Q8_0 GGUF. Measured on a Tesla
 #                                             V100 32 GB only (serve it with run-v100.sh); not run on the
 #                                             RTX 3090
+#   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B from its INT4 QAT weights: one
+#                                             request, text only, DFlash2 (NINFER_SPEC=none: longest context)
 #
 # `tuned` is the recommended profile: rk4v4 KV, speculation plus the draft head, the memory flags,
 # vision in overlay residency, and an 8 GiB pinned Host context budget for the cache. `int8` and
@@ -194,6 +196,7 @@ usage() {
   printf '  qwen38-flash-next tuned (default)      (preview)\n'
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
   printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
+  printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: one request, text only)\n'
 }
 
 model_key="${1:-}"
@@ -206,6 +209,7 @@ case "$model_key" in
   qwen38-flash-next)  artifact='qwen4exp-iq2xs.ninfer';  title='Qwen3.8-Flash-Next (IQ2_XS)' ;;
   qwen38-flash-next-iq3) artifact='qwen4exp-ud-iq3xxs-mtp-vision.ninfer'; title='Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)' ;;
   qwen4-35b-a3b)      artifact='qwen4_35b_a3b_q8_0_vision.ninfer'; title='Qwen4-35B-A3B (Q8_0)' ;;
+  glimmer15)          artifact='glimmer15.ninfer';       title='Muse Glimmer 1.5 30B' ;;
   '') usage >&2; exit 2 ;;
   *) printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2 ;;
 esac
@@ -653,6 +657,74 @@ case "$model_key/$profile" in
     # Not the shared tuned profile: no vision/host-cache/sampling-guard block below, no host-pin
     # retry at the bottom. Renamed so both skip it cleanly, same trick as run.bat's PROFILE rename.
     profile='flash-next' ;;
+
+  glimmer15/tuned)
+    # Muse Glimmer 1.5 (docs/maintainer/glimmer-model.md): one request at a time, BF16 KV (its D128
+    # attention reads no other KV format), text only. DFlash2 with 15 drafts and an adaptive window of
+    # 7 (the profile file) plus n-gram copies decodes fastest, at 65,536 tokens of context;
+    # NINFER_SPEC=none serves 262,144 as a ceiling, fitted to the card with 1 GiB of headroom (the
+    # file), since without it the KV pool fills the card and spills into system RAM under WSL and
+    # Windows. Meta's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
+    SPEC="${NINFER_SPEC:-dflash2}"
+    case "$SPEC" in
+      dflash2) default_context=65536 ;;
+      none) default_context=262144 ;;
+      *) printf 'NINFER_SPEC must be dflash2 or none for glimmer15, got %s\n' "$SPEC" >&2; exit 2 ;;
+    esac
+    if [[ "${NINFER_CONCURRENCY:-1}" != '1' ]]; then
+      printf 'glimmer15 serves one request at a time (NINFER_CONCURRENCY=1), got %s\n' "$NINFER_CONCURRENCY" >&2
+      exit 2
+    fi
+    case "${NINFER_VISION:-off}" in
+      off) ;;
+      on) printf 'glimmer15 is text only: this build has no vision tower for it (clear NINFER_VISION)\n' >&2; exit 2 ;;
+      *) printf 'NINFER_VISION must be on or off, got %s\n' "$NINFER_VISION" >&2; exit 2 ;;
+    esac
+    use_profile "glimmer15-tuned-$SPEC"
+    DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-$(profile_value draft-tokens)}"
+    CONCURRENCY=1
+    CONTEXT="${NINFER_CONTEXT:-$default_context}"
+    KV_CAPACITY="${NINFER_KV_CAPACITY:-$CONTEXT}"
+    KV_DTYPE="${NINFER_KV_DTYPE:-$(profile_value kv-dtype)}"
+    spec_args=()
+    case "$SPEC" in
+      dflash2) spec_label="DFlash2 K=$DRAFT_TOKENS (adaptive $(profile_value adaptive-draft-tokens))" ;;
+      none) spec_label='no speculation' ;;
+    esac
+    case "${NINFER_NGRAM:-$([[ "$SPEC" == 'dflash2' ]] && echo on || echo off)}" in
+      on)
+        [[ "$SPEC" == 'dflash2' ]] || { printf 'NINFER_NGRAM=on needs NINFER_SPEC=dflash2\n' >&2; exit 2; }
+        spec_args+=(--ngram-draft-tokens 15)
+        spec_label="$spec_label + n-gram copies" ;;
+      off) ;;
+      *) printf 'NINFER_NGRAM must be on or off, got %s\n' "$NINFER_NGRAM" >&2; exit 2 ;;
+    esac
+    profile_args=(
+      --max-concurrency 1 --max-context "$CONTEXT" --kv-capacity "$KV_CAPACITY"
+      ${spec_args[@]+"${spec_args[@]}"}
+    )
+    tuned_overrides
+    label="C1  |  context $CONTEXT  |  KV pool $KV_CAPACITY  |  $KV_DTYPE  |  $spec_label  |  text only"
+    # The context is a ceiling unless the caller chose it, as for the shared tuned profiles below.
+    if [[ "${NINFER_FALLBACK:-on}" != 'off' && -z "${NINFER_CONTEXT:-}${NINFER_KV_CAPACITY:-}" ]]; then
+      profile_args+=(--fit-context 32768)
+      label="${label/context $CONTEXT/context up to $CONTEXT}"
+    fi
+    reasoning_loop_guard
+    fn_sampling=()
+    [[ -z "${NINFER_MIN_P:-}" || "$NINFER_MIN_P" == 'default' ]] || fn_sampling+=(--min-p "$NINFER_MIN_P")
+    [[ -z "${NINFER_PRESENCE_PENALTY:-}" || "$NINFER_PRESENCE_PENALTY" == 'default' ]] ||
+      fn_sampling+=(--presence-penalty "$NINFER_PRESENCE_PENALTY")
+    if (( ${#fn_sampling[@]} > 0 )); then
+      profile_args+=("${fn_sampling[@]}")
+      fn_sampling_note="Sampling: ${fn_sampling[*]}  (NINFER_MIN_P, NINFER_PRESENCE_PENALTY)"
+    fi
+    if [[ "$SPEC" == 'dflash2' ]]; then
+      hint="Longer context?  NINFER_SPEC=none ${0##*/} $model_key  (262,144 tokens, slower decode)"
+    fi
+    # Not the shared tuned profile: no vision, host-cache or sampling-guard block below, no host-pin
+    # retry at the bottom (renamed as for Flash-Next).
+    profile='glimmer' ;;
 
   qwen4-35b-a3b/tuned)
     # The V100 router's flags for this model (measured there, ~119 tok/s geomean at 200 W with MTP2, 125.5 with

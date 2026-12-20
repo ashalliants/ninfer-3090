@@ -11,6 +11,7 @@ rem   qwen38-27b-qad    tuned (default)      <- NVIDIA's NVFP4 QAD build: higher
 rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
+rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): one request, text only
 rem
 rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
 rem measured on a Tesla V100 under Linux only (scripts/run-v100.sh), never on Windows or an RTX 3090,
@@ -230,6 +231,11 @@ if /i "%MODEL_KEY%"=="qwen38-flash-next-iq3" (
   set "TITLE=Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)"
   goto :model_known
 )
+if /i "%MODEL_KEY%"=="glimmer15" (
+  set "ARTIFACT=glimmer15.ninfer"
+  set "TITLE=Muse Glimmer 1.5 30B"
+  goto :model_known
+)
 if /i "%MODEL_KEY%"=="qwen4-35b-a3b" goto :model_v100_only
 echo Unknown model: %MODEL_KEY% 1>&2
 call :usage 1>&2
@@ -250,9 +256,12 @@ echo   2  Qwen3.6-35B-A3B
 echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINFER_CONCURRENCY=2 for two)
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
-choice /c 12345 /n /m "Choose 1-5: "
+echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: one request at a time, text only)
+choice /c 123456 /n /m "Choose 1-6: "
 if errorlevel 255 exit /b 2
-if errorlevel 5 (
+if errorlevel 6 (
+  set "MODEL_KEY=glimmer15"
+) else if errorlevel 5 (
   set "MODEL_KEY=qwen38-27b-qad"
 ) else if errorlevel 4 (
   set "MODEL_KEY=qwen38-flash-next-iq3"
@@ -341,6 +350,7 @@ if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b-qad/tuned" goto :profile_27b_qad_tune
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen36-35b-a3b/tuned" goto :profile_35b_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next/tuned" goto :profile_flash_next
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next-iq3/tuned" goto :profile_flash_next
+if /i "%MODEL_KEY%/%PROFILE%"=="glimmer15/tuned" goto :profile_glimmer
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/int8" goto :profile_27b_int8
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/c8" goto :profile_27b_c8
 echo Model %MODEL_KEY% has no profile %PROFILE% 1>&2
@@ -674,6 +684,78 @@ rem tuned profile defaults min-p and the presence penalty for its small quant; F
 rem registered presets unless one is set ("default" also leaves the preset). A presence penalty is
 rem what broke the reasoning loops seen with a refusal-steering graft at temperature 0
 rem (docs\tesla-v100.md, "Refusal steering").
+call :reasoning_loop_guard || exit /b 2
+if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"
+if not "%NINFER_MIN_P%"=="" if /i not "%NINFER_MIN_P%"=="default" set "FN_SAMPLING_ARGS=--min-p %NINFER_MIN_P%"
+if not "%NINFER_PRESENCE_PENALTY%"=="" if /i not "%NINFER_PRESENCE_PENALTY%"=="default" set "FN_SAMPLING_ARGS=%FN_SAMPLING_ARGS% --presence-penalty %NINFER_PRESENCE_PENALTY%"
+if defined FN_SAMPLING_ARGS set "PROFILE_ARGS=%PROFILE_ARGS% %FN_SAMPLING_ARGS%"
+goto :launch
+
+:profile_glimmer
+rem Muse Glimmer 1.5 (docs\maintainer\glimmer-model.md): one request at a time, BF16 KV (its D128
+rem attention reads no other KV format), text only. DFlash2 with 15 drafts and an adaptive window of 7
+rem (the profile file) plus n-gram copies decodes fastest, at 65,536 tokens of context; NINFER_SPEC=none
+rem serves 262,144 as a ceiling, fitted to the card with 1 GiB of headroom (the file), since without it
+rem the KV pool fills the card and spills into system RAM. Meta's sampling presets stay unless
+rem NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set. PROFILE is renamed so the tuned block's vision,
+rem host cache and sampling guard are not applied.
+set "PROFILE=glimmer"
+set "SPEC=dflash2"
+if not "%NINFER_SPEC%"=="" set "SPEC=%NINFER_SPEC%"
+if /i "%SPEC%"=="dflash2" goto :glimmer_dflash2
+if /i "%SPEC%"=="none" goto :glimmer_none
+echo NINFER_SPEC must be dflash2 or none for glimmer15, got %SPEC% 1>&2
+exit /b 2
+:glimmer_dflash2
+set "SPEC=dflash2"
+set "CONTEXT=65536"
+set "NGRAM=on"
+goto :glimmer_spec_done
+:glimmer_none
+set "SPEC=none"
+set "CONTEXT=262144"
+set "NGRAM=off"
+:glimmer_spec_done
+if not "%NINFER_CONCURRENCY%"=="" if not "%NINFER_CONCURRENCY%"=="1" (
+  echo glimmer15 serves one request at a time ^(NINFER_CONCURRENCY=1^), got %NINFER_CONCURRENCY% 1>&2
+  exit /b 2
+)
+if "%NINFER_VISION%"=="" goto :glimmer_vision_done
+if /i "%NINFER_VISION%"=="off" goto :glimmer_vision_done
+if /i "%NINFER_VISION%"=="on" (
+  echo glimmer15 is text only: this build has no vision tower for it ^(clear NINFER_VISION^) 1>&2
+  exit /b 2
+)
+echo NINFER_VISION must be on or off, got %NINFER_VISION% 1>&2
+exit /b 2
+:glimmer_vision_done
+if not "%NINFER_NGRAM%"=="" set "NGRAM=%NINFER_NGRAM%"
+set "SPEC_ARGS="
+if /i "%NGRAM%"=="off" goto :glimmer_ngram_done
+if /i not "%NGRAM%"=="on" (
+  echo NINFER_NGRAM must be on or off, got %NGRAM% 1>&2
+  exit /b 2
+)
+if /i not "%SPEC%"=="dflash2" (
+  echo NINFER_NGRAM=on needs NINFER_SPEC=dflash2 1>&2
+  exit /b 2
+)
+set "SPEC_ARGS= --ngram-draft-tokens 15"
+:glimmer_ngram_done
+set "PROFILE_FILE=%PROFILES_DIR%\glimmer15-tuned-%SPEC%.json"
+call :read_profile || exit /b 1
+if not "%NINFER_DRAFT_TOKENS%"=="" set "DRAFT_TOKENS=%NINFER_DRAFT_TOKENS%"
+if not "%NINFER_CONTEXT%"=="" set "CONTEXT=%NINFER_CONTEXT%"
+if not "%NINFER_KV_DTYPE%"=="" set "KV_DTYPE=%NINFER_KV_DTYPE%"
+call :tuned_overrides
+set "SPEC_LABEL=no speculation"
+if /i "%SPEC%"=="dflash2" set "SPEC_LABEL=DFlash2 K=%DRAFT_TOKENS% (adaptive %ADAPTIVE_DRAFT_TOKENS%)"
+if /i "%NGRAM%"=="on" set "SPEC_LABEL=%SPEC_LABEL% + n-gram copies"
+set "FIT_ARGS="
+if "%FIT%"=="1" set "FIT_ARGS= --fit-context %FIT_FLOOR%"
+set "PROFILE_ARGS=--max-concurrency 1 --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%%SPEC_ARGS%%FIT_ARGS%"
+set "LABEL=C1  ^|  %CONTEXT_WORD% %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%  ^|  text only"
+if /i "%SPEC%"=="dflash2" set "HINT=Longer context? Set NINFER_SPEC=none: 262,144 tokens, slower decode."
 call :reasoning_loop_guard || exit /b 2
 if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"
 if not "%NINFER_MIN_P%"=="" if /i not "%NINFER_MIN_P%"=="default" set "FN_SAMPLING_ARGS=--min-p %NINFER_MIN_P%"
@@ -1067,6 +1149,7 @@ rem split at the colon, the comma and spaces, and the tilde modifier drops the q
 rem only ever expanded inside quotes (it may contain ")"), and the existence check is not a
 rem parenthesised block.
 set "DRAFT_TOKENS="
+set "ADAPTIVE_DRAFT_TOKENS="
 set "PREFILL_CHUNK="
 set "KV_DTYPE="
 if exist "%PROFILE_FILE%" goto :read_profile_found
@@ -1075,6 +1158,7 @@ exit /b 1
 :read_profile_found
 for /f "usebackq tokens=1,2 delims=:, " %%A in ("%PROFILE_FILE%") do (
   if "%%~A"=="draft-tokens" set "DRAFT_TOKENS=%%~B"
+  if "%%~A"=="adaptive-draft-tokens" set "ADAPTIVE_DRAFT_TOKENS=%%~B"
   if "%%~A"=="prefill-chunk" set "PREFILL_CHUNK=%%~B"
   if "%%~A"=="kv-dtype" set "KV_DTYPE=%%~B"
 )
@@ -1122,6 +1206,7 @@ echo   qwen38-27b-qad   tuned (default)   (NVIDIA NVFP4 QAD: higher accuracy, sl
 echo   qwen36-35b-a3b   tuned (default)
 echo   qwen38-flash-next tuned (default)   (preview)
 echo   qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)
+echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: one request, text only)
 exit /b 0
 
 :pass_value

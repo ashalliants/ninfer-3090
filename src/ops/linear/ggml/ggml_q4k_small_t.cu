@@ -102,12 +102,44 @@ __device__ __forceinline__ void pair_scales(uint4 header, int j, float (&scale)[
 // One sub-block pair's operands for a lane: its four rows' codes and block headers, and the
 // activation codes and scales of both sub-blocks for every column tile.
 template <int NT>
+struct Activations {
+    int b[NT][2][2];     // [tile][sub-block][register]
+    float2 xs[NT][2][2]; // [tile][sub-block][column 2 l / 2 l + 1]
+};
+
+template <int NT>
 struct Stage {
     uint2 codes[2][2];  // [m tile][row half]
     uint4 header[2][2]; // [m tile][row half]
-    int b[NT][2][2];    // [tile][sub-block][register]
-    float2 xs[NT][2][2]; // [tile][sub-block][column 2 l / 2 l + 1]
+    Activations<NT> act;
 };
+
+// The activation codes and scales of sub-blocks sub0 and sub0 + 1 for every column tile.
+template <int NT>
+__device__ __forceinline__ void load_activations(Activations<NT>& act, const std::int8_t* __restrict__ xq,
+                                                 const float2* __restrict__ xs, int sub0, int k,
+                                                 int groups, int g, int l, const bool (&b_live)[NT],
+                                                 const bool (&c_live)[NT][2]) {
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if (b_live[nt]) {
+                const uint2 v = *reinterpret_cast<const uint2*>(
+                    xq + static_cast<std::size_t>(8 * nt + g) * k + 32 * (sub0 + h) + 8 * l);
+                act.b[nt][h][0] = static_cast<int>(v.x);
+                act.b[nt][h][1] = static_cast<int>(v.y);
+            } else {
+                act.b[nt][h][0] = act.b[nt][h][1] = 0;
+            }
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                act.xs[nt][h][c] = c_live[nt][c]
+                                       ? xs[static_cast<std::size_t>(8 * nt + 2 * l + c) * groups + sub0 + h]
+                                       : make_float2(0.0F, 0.0F);
+            }
+        }
+}
 
 template <int NT>
 __device__ __forceinline__ void load_stage(Stage<NT>& st, const std::uint8_t* const (&rows)[2][2],
@@ -125,25 +157,7 @@ __device__ __forceinline__ void load_stage(Stage<NT>& st, const std::uint8_t* co
             st.header[m][h]         = *reinterpret_cast<const uint4*>(blk);
             st.codes[m][h]          = *reinterpret_cast<const uint2*>(blk + 16 + 32 * j + 8 * l);
         }
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            if (b_live[nt]) {
-                const uint2 v = *reinterpret_cast<const uint2*>(
-                    xq + static_cast<std::size_t>(8 * nt + g) * k + 32 * (sub0 + h) + 8 * l);
-                st.b[nt][h][0] = static_cast<int>(v.x);
-                st.b[nt][h][1] = static_cast<int>(v.y);
-            } else {
-                st.b[nt][h][0] = st.b[nt][h][1] = 0;
-            }
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                st.xs[nt][h][c] =
-                    c_live[nt][c] ? xs[static_cast<std::size_t>(8 * nt + 2 * l + c) * groups + sub0 + h]
-                                  : make_float2(0.0F, 0.0F);
-            }
-        }
+    load_activations(st.act, xq, xs, sub0, k, groups, g, l, b_live, c_live);
 }
 
 template <int NT>
@@ -165,11 +179,11 @@ __device__ __forceinline__ void compute_stage(const Stage<NT>& st, int j, float 
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 int c[4];
-                mma_s8_fresh(c, a, st.b[nt][s][0], st.b[nt][s][1]);
+                mma_s8_fresh(c, a, st.act.b[nt][s][0], st.act.b[nt][s][1]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int h      = i >> 1; // row g (c0, c1) or g + 8 (c2, c3)
-                    const float2 col = st.xs[nt][s][i & 1];
+                    const float2 col = st.act.xs[nt][s][i & 1];
                     acc[m][nt][i] += scale[h][s] * (col.x * static_cast<float>(c[i]));
                     acc[m][nt][i] -= offset[h][s] * col.y;
                 }
@@ -332,14 +346,26 @@ __global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 2)
         cp_commit();
     }
     const int local_block = warp / 4, j = warp % 4; // this warp's pair within every stage
+    // The activations a stage needs depend only on its index, so they are loaded one stage ahead,
+    // into registers, while the stage before computes: loaded when needed, they were the
+    // kernel's main stall (an L2 round trip per stage, ncu's long scoreboard).
+    Activations<NT> next;
+    if (stages > 0) {
+        load_activations(next, xq, xs, 8 * (first * kStageBlocks + local_block) + 2 * j, k, groups, g, l,
+                         b_live, c_live);
+    }
     for (int s = 0; s < stages; ++s) {
         cp_wait<kStages - 2>();
         __syncthreads();
         if (s + kStages - 1 < stages) issue(s + kStages - 1);
         cp_commit();
 
-        const int sub0 = 8 * ((first + s) * kStageBlocks + local_block) + 2 * j;
         Stage<NT> st;
+        st.act = next;
+        if (s + 1 < stages) {
+            load_activations(next, xq, xs, 8 * ((first + s + 1) * kStageBlocks + local_block) + 2 * j, k,
+                             groups, g, l, b_live, c_live);
+        }
         const unsigned char* base = stage_bytes + (s % kStages) * kStageBytes + local_block * kBlockBytes;
 #pragma unroll
         for (int m = 0; m < 2; ++m)
@@ -348,26 +374,6 @@ __global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 2)
                 const unsigned char* blk = base + (16 * m + 8 * h + g) * kStageRowBytes;
                 st.header[m][h]          = *reinterpret_cast<const uint4*>(blk);
                 st.codes[m][h]           = *reinterpret_cast<const uint2*>(blk + 16 + 32 * j + 8 * l);
-            }
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                if (b_live[nt]) {
-                    const uint2 v = *reinterpret_cast<const uint2*>(
-                        xq + static_cast<std::size_t>(8 * nt + g) * k + 32 * (sub0 + h) + 8 * l);
-                    st.b[nt][h][0] = static_cast<int>(v.x);
-                    st.b[nt][h][1] = static_cast<int>(v.y);
-                } else {
-                    st.b[nt][h][0] = st.b[nt][h][1] = 0;
-                }
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    st.xs[nt][h][c] =
-                        c_live[nt][c]
-                            ? xs[static_cast<std::size_t>(8 * nt + 2 * l + c) * groups + sub0 + h]
-                            : make_float2(0.0F, 0.0F);
-                }
             }
         compute_stage(st, j, acc);
     }
