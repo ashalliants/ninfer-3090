@@ -93,6 +93,10 @@ def text_config(source: dict, *, mtp: bool) -> dict:
         result[key] = _positive(raw.get(key), "text." + key)
     if result["num_attention_heads"] % result["num_key_value_heads"]:
         raise ValueError("text attention heads must be divisible by KV heads")
+    if (result["head_dim"], result["num_attention_heads"], result["num_key_value_heads"]) != (128, 48, 8):
+        raise ValueError(
+            "nanbeige converter supports only head_dim=128, 48 attention heads, 8 KV heads"
+        )
     theta = _f32(raw.get("rope_theta", 10_000_000), "rope_theta")
     result["rope_parameters"] = {"rope_theta": theta}
     result["intermediate_size"] = _positive(
