@@ -1,18 +1,24 @@
-// The GGML block-format parents of attn_input_proj and linear_swiglu (detail::kGgmlAttentionInputShapes,
-// detail::kGgmlSwigluShapes: Muse Glimmer 1.5's ggml_q4_k query/key/gate/value [8704,6656] and gate/up
-// [39936,6656] parents), from the prepared weights the Qwen3.5 model code binds them through.
+// The GGML block-format parents of attn_input_proj and linear_swiglu
+// (detail::kGgmlAttentionInputShapes, detail::kGgmlSwigluShapes: Muse Glimmer 1.5's ggml_q4_k
+// query/key/gate/value [8704,6656] and gate/up [39936,6656] parents), from the prepared weights the
+// Qwen3.5 model code binds them through.
 //
-// Both forms are defined as a GGML Linear of the whole parent (whose arithmetic ninfer_linear_ggml_test
-// qualifies against the FP64 oracle at these registered problems) followed by an exact split or a SwiGLU:
+// Both forms are defined as a GGML Linear of the whole parent (whose arithmetic
+// ninfer_linear_ggml_test qualifies against the FP64 oracle at these registered problems) followed
+// by an exact split or a SwiGLU:
 //
 // - attn_input_proj: q, k, gate and v equal the parent Linear's rows [0,4096), [4096,4352),
 //   [4352,8448) and [8448,8704) bit for bit;
-// - linear_swiglu: out equals SiLU(gate) * up over that Linear's two halves, against the FP64 value of the
+// - linear_swiglu: out equals SiLU(gate) * up over that Linear's two halves, against the FP64 value
+// of the
 //   BF16 halves within one BF16 rounding.
 //
-// Each runs at decode (T = 1, 3, 8), verify (9, 16, 128) and prefill (300) widths in exactly the workspace its
-// capacity query reports, and the admission is closed: an A16Only policy, an unregistered format at the
-// shape and a missing workspace are refused.
+// Each runs at decode (T = 1, 3, 8), verify (9, 16, 128) and prefill (300) widths in exactly the
+// workspace its capacity query reports, and the admission is closed: an A16Only policy, an
+// unregistered format at the shape and a missing workspace are refused. attn_input_proj at two
+// columns, captured in a CUDA graph, also updates in place to a capture with other buffers (as a
+// decode graph installs its next profile at a batch width above one) and then writes the split
+// there.
 
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/linear.h"
@@ -134,6 +140,96 @@ std::vector<std::uint16_t> parent_linear(const Tensor& x, const Weight& weight, 
     return from_device<std::uint16_t>(out, static_cast<std::size_t>(weight.n) * t);
 }
 
+// A decode graph family captures each profile of a batch width and installs it in one executable by
+// cudaGraphExecUpdate. The split once ran as strided two-dimensional copies, which a graph cannot
+// update in place, so a second profile at two or more columns failed to install.
+void attention_input_graph_update(const Weight& weight) {
+    constexpr std::int32_t t = 2;
+    const auto policy        = ops::LinearPolicy::AllowA8;
+    const auto x_bits        = make_activation(kHidden, t, 0x77u);
+    DeviceBuffer d_x         = to_device(x_bits);
+    Tensor x(d_x.p, DType::BF16, {kHidden, t});
+    const auto expected        = parent_linear(x, weight, t);
+    const std::size_t capacity = ops::attn_input_proj_workspace_capacity_bytes(
+        weight.qtype, weight.n, weight.k, policy, t, t);
+
+    struct Outputs {
+        DeviceBuffer q, gate, k, v;
+        DeviceArena workspace;
+
+        explicit Outputs(std::size_t capacity)
+            : q(static_cast<std::size_t>(kQRows) * t * 2),
+              gate(static_cast<std::size_t>(kQRows) * t * 2),
+              k(static_cast<std::size_t>(kKvRows) * t * 2),
+              v(static_cast<std::size_t>(kKvRows) * t * 2), workspace(capacity) {
+            for (DeviceBuffer* b : {&q, &gate, &k, &v}) b->fill(0xFF);
+        }
+    };
+
+    Outputs first(capacity), second(capacity);
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+          "graph update: stream");
+    const auto capture = [&](Outputs& o) {
+        Tensor q(o.q.p, DType::BF16, {kQRows, t}), gate(o.gate.p, DType::BF16, {kQRows, t}),
+            k(o.k.p, DType::BF16, {kKvRows, t}), v(o.v.p, DType::BF16, {kKvRows, t});
+        cudaGraph_t graph = nullptr;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+              "graph update: begin capture");
+        ops::attn_input_proj(x, weight, q, gate, k, v, policy, o.workspace, stream);
+        check(cudaStreamEndCapture(stream, &graph) == cudaSuccess, "graph update: end capture");
+        return graph;
+    };
+    {
+        // Warm the one-time per-device setup outside the captures.
+        Tensor q(first.q.p, DType::BF16, {kQRows, t}), gate(first.gate.p, DType::BF16, {kQRows, t}),
+            k(first.k.p, DType::BF16, {kKvRows, t}), v(first.v.p, DType::BF16, {kKvRows, t});
+        ops::attn_input_proj(x, weight, q, gate, k, v, policy, first.workspace, stream);
+        check(cudaStreamSynchronize(stream) == cudaSuccess, "graph update: warm-up");
+        for (DeviceBuffer* b : {&first.q, &first.gate, &first.k, &first.v}) b->fill(0xFF);
+    }
+    cudaGraph_t installed = capture(first), next = capture(second);
+    cudaGraphExec_t exec = nullptr;
+    check(cudaGraphInstantiate(&exec, installed, 0) == cudaSuccess, "graph update: instantiate");
+    cudaGraphExecUpdateResultInfo info{};
+    const cudaError_t updated = cudaGraphExecUpdate(exec, next, &info);
+    check(updated == cudaSuccess && info.result == cudaGraphExecUpdateSuccess,
+          "attn_input_proj ggml_q4_k T=2: a captured graph updates in place to another capture "
+          "(result " +
+              std::to_string(static_cast<int>(info.result)) + ")");
+    if (updated == cudaSuccess) {
+        check(cudaGraphLaunch(exec, stream) == cudaSuccess &&
+                  cudaStreamSynchronize(stream) == cudaSuccess,
+              "graph update: launch");
+        std::int32_t offset = 0;
+        const std::array<std::pair<const DeviceBuffer*, std::int32_t>, 4> parts{
+            {{&second.q, kQRows},
+             {&second.k, kKvRows},
+             {&second.gate, kQRows},
+             {&second.v, kKvRows}}};
+        std::size_t differ = 0;
+        for (const auto& [buffer, part_rows] : parts) {
+            const auto got =
+                from_device<std::uint16_t>(*buffer, static_cast<std::size_t>(part_rows) * t);
+            for (std::int32_t col = 0; col < t; ++col)
+                for (std::int32_t r = 0; r < part_rows; ++r)
+                    differ += got[static_cast<std::size_t>(col) * part_rows + r] !=
+                              expected[static_cast<std::size_t>(col) * kParentRows + offset + r];
+            offset += part_rows;
+        }
+        check(differ == 0,
+              "attn_input_proj ggml_q4_k T=2: the updated graph's split differs from the parent "
+              "Linear in " +
+                  std::to_string(differ) + " outputs");
+    }
+    cudaGetLastError(); // a refused update leaves its error code behind; the checks above reported
+                        // it
+    if (exec != nullptr) cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(installed);
+    cudaGraphDestroy(next);
+    cudaStreamDestroy(stream);
+}
+
 void attention_input() {
     const auto blocks = make_q4k_blocks(kParentRows, kHidden, 0x6a11u);
     DeviceBuffer d_w(blocks.size());
@@ -189,6 +285,8 @@ void attention_input() {
             offset += part_rows;
         }
     }
+
+    attention_input_graph_update(weight);
 
     // Closed admission.
     DeviceBuffer d_x(static_cast<std::size_t>(kHidden) * 2), d_out(static_cast<std::size_t>(kQRows) * 2 * 2 +
