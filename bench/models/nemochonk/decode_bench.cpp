@@ -8,7 +8,7 @@
 //
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
-//                                 [--prompt-ids FILE] [--profile]
+//                                 [--prompt-ids FILE] [--moves M] [--admissions A] [--profile]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
@@ -47,7 +47,8 @@ struct Args {
     bool resident = false, profile = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
-    std::string prompt_ids; // a file of whitespace-separated token ids: every lane's prompt (random ids otherwise)
+    std::string prompt_ids;
+    std::uint32_t moves = 0, admissions = 0; // resident mode's move budgets per call (0: the defaults) // a file of whitespace-separated token ids: every lane's prompt (random ids otherwise)
     long long vram_cache_mib    = -1; // -1: what is free less 1.5 GiB
 };
 
@@ -71,6 +72,8 @@ Args parse(int argc, char** argv) {
         else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
         else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
         else if (arg == "--prompt-ids") { a.prompt_ids = next(); }
+        else if (arg == "--moves") { a.moves = std::stoul(next()); }
+        else if (arg == "--admissions") { a.admissions = std::stoul(next()); }
         else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
         else if (arg == "--profile") { a.profile = true; }
         else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
@@ -139,6 +142,8 @@ int main(int argc, char** argv) try {
         nc::ResidentExpertOptions options;
         options.top_k       = config.moe.top_k;
         options.max_columns = static_cast<std::int32_t>(limits.columns());
+        if (args.moves != 0) { options.moves_per_call = args.moves; }
+        if (args.admissions != 0) { options.admissions_per_call = args.admissions; }
         resident            = std::make_unique<nc::ResidentExperts>(reader, model->expert_banks(), config.moe.experts, options);
         forward             = std::make_unique<nc::Forward>(*model, *resident, limits, stream);
         const std::uint32_t frames = static_cast<std::uint32_t>(vram_budget(free_vram()) / resident->slot_bytes());
@@ -198,6 +203,7 @@ int main(int argc, char** argv) try {
     };
     for (std::uint32_t i = 0; i < args.warmup; ++i) { round(); }
     if (file) { file->reset_stats(); }
+    const nc::ResidentExperts::Stats before = resident ? resident->stats() : nc::ResidentExperts::Stats{};
     std::vector<double> ms;
     for (std::uint32_t i = 0; i < args.rounds; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -219,6 +225,13 @@ int main(int argc, char** argv) try {
                     double(s.vram_hits) / args.rounds, double(s.ram_hits) / args.rounds, double(s.misses) / args.rounds,
                     double(s.bytes_read) / args.rounds / double(1 << 20), 1000.0 * s.read_seconds / args.rounds,
                     1000.0 * s.sync_seconds / args.rounds);
+    }
+    if (resident) {
+        const auto s = resident->stats();
+        const double routed = double(s.routed - before.routed);
+        std::printf("resident: %.1f%% of routed records in VRAM frames, %.1f promotions and %.1f demotions a round\n",
+                    routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0,
+                    double(s.promotions - before.promotions) / args.rounds, double(s.demotions - before.demotions) / args.rounds);
     }
     std::fputs(forward->profile_report().c_str(), stdout);
     return 0;
