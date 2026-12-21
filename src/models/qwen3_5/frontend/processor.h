@@ -112,7 +112,8 @@ struct ProcessorOptions {
 void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens);
 
 struct ProcessedInput {
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning      = false;
+    bool thinking_off_unsupported = false;
     std::string continuation_content;
     std::vector<int> input_ids;
     std::vector<std::uint8_t> token_types;

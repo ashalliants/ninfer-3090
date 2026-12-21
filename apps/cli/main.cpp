@@ -384,6 +384,10 @@ int ninfer_cli_main(int argc, char** argv) {
         engine.reset_memory_peaks();
 
         ninfer::PreparedPrompt prompt = engine.prepare(std::move(input));
+        if (prompt.summary().thinking_off_unsupported) {
+            logger->warn("this model cannot turn thinking off, so it may still reason before it answers. "
+                         "Raise --max-new if the answer is cut off");
+        }
 
         StreamingSink sink;
         ninfer::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),

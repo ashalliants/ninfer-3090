@@ -732,9 +732,21 @@ expect_options 'NemoChonk own lanes, context, cache and min-p' "$recorded" "${ne
   --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --expert-cache-mib 12288 --min-p 0.05
 expect_exit 2 'NemoChonk NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_KV_CAPACITY not the context' clear_env "${serve_env[@]}" NINFER_KV_CAPACITY=1024 \
   "$root/run.sh" nemochonk
+# The shared tuned block's variables would otherwise be dropped without a word: each is refused, the
+# off-switches pass, and NINFER_MAX_OUTPUT_TOKENS (a server-level cap the route honours) is passed on.
+for unsupported in NINFER_CONTEXT_STORE=/tmp/store NINFER_CONTEXT_STORE_MAX_GIB=4 NINFER_HOST_CONTEXT_MIB=4096 \
+    NINFER_HOST_CACHE_PERCENT=50 NINFER_HOST_CACHE_RESERVE_MIB=1024 NINFER_HOST_CACHE_MAX_MIB=4096 \
+    NINFER_CONTEXT_NVME_MIB=4096 NINFER_AUTO_HOST_CACHE=on NINFER_MLP_A8_DECODE=on NINFER_NUMERIC_TRIPWIRE=on; do
+  expect_exit 2 "NemoChonk $unsupported" clear_env "${serve_env[@]}" "$unsupported" "$root/run.sh" nemochonk
+done
+recorded="$(record nemochonk_knobs NINFER_AUTO_HOST_CACHE=off NINFER_MLP_A8_DECODE=off NINFER_NUMERIC_TRIPWIRE=off \
+  NINFER_MAX_OUTPUT_TOKENS=4096 -- nemochonk)"
+expect_options 'NemoChonk off-switches and output cap' "$recorded" "${nemochonk_common[@]}" --max-concurrency 4 \
+  --max-context 32768 --kv-capacity 32768 --max-output-tokens 4096
 expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 
 # A desktop holding VRAM can leave too little for the default context, and the tuned profile is

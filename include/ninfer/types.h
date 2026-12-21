@@ -1664,6 +1664,9 @@ struct PromptSummary {
     // declarations could be located, so the end of the product prompt is unknown. Lossy prefill
     // does not take such a prompt (it would otherwise expose the tool schemas to selection).
     bool product_prompt_unbounded = false;
+    // The request disabled thinking, but the chat template has no way to say so (Muse Glimmer 1.5 always reasons;
+    // it runs at effort low instead), so the model may still reason (#816).
+    bool thinking_off_unsupported = false;
 };
 
 struct PromptPreparationStats {
