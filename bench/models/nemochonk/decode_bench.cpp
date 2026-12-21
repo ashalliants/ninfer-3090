@@ -8,7 +8,7 @@
 //
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
-//                                 [--prompt-ids FILE] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
+//                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
@@ -193,8 +193,17 @@ int main(int argc, char** argv) try {
         prompt[0] = 1;
         for (std::size_t i = 1; i < prompt.size(); ++i) { prompt[i] = token(rng.back()); }
         if (!args.prompt_ids.empty()) {
-            std::FILE* f = std::fopen(args.prompt_ids.c_str(), "r");
-            if (f == nullptr) { throw std::runtime_error("cannot read " + args.prompt_ids); }
+            // A comma-separated list gives lane i the (i mod n)-th file: different questions route as concurrent
+            // requests do, which one shared prompt (the lanes differing only by their sampling) does not.
+            std::vector<std::string> files;
+            for (std::size_t at = 0; at <= args.prompt_ids.size();) {
+                const std::size_t comma = std::min(args.prompt_ids.find(',', at), args.prompt_ids.size());
+                files.push_back(args.prompt_ids.substr(at, comma - at));
+                at = comma + 1;
+            }
+            const std::string& path = files[lane % files.size()];
+            std::FILE* f = std::fopen(path.c_str(), "r");
+            if (f == nullptr) { throw std::runtime_error("cannot read " + path); }
             prompt.clear();
             for (int id = 0; std::fscanf(f, "%d", &id) == 1;) { prompt.push_back(id); }
             std::fclose(f);
