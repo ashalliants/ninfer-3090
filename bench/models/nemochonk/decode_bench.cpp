@@ -102,7 +102,13 @@ double gib(std::uint64_t bytes) { return double(bytes) / double(1ULL << 30); }
 int main(int argc, char** argv) try {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const Args args = parse(argc, argv);
-    if (args.profile) { setenv("NINFER_NEMOCHONK_PROFILE", "1", 1); }
+    if (args.profile) {
+#ifdef _WIN32
+        _putenv_s("NINFER_NEMOCHONK_PROFILE", "1");
+#else
+        setenv("NINFER_NEMOCHONK_PROFILE", "1", 1);
+#endif
+    }
 
     ninfer::artifact::Reader reader(args.artifact);
     auto plan = nc::plan_load(reader);
