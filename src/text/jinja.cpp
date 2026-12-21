@@ -8,6 +8,7 @@
 #include <exception>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ninfer::text {
 namespace {
@@ -64,12 +65,50 @@ jinja::value convert(const nlohmann::ordered_json& input, const std::string& poi
     return result;
 }
 
+// The names of the variables the template's expressions read.
+std::unordered_set<std::string> variables_read(const jinja::program& program) {
+    std::unordered_set<std::string> names;
+    jinja::context context;
+    context.visitor = [&](bool, jinja::statement* node, std::vector<jinja::visitor_pair> children) {
+        if (const auto* name = dynamic_cast<const jinja::identifier*>(node)) {
+            names.insert(name->val);
+            return;
+        }
+        const auto* member    = dynamic_cast<const jinja::member_expression*>(node);
+        const bool filter     = dynamic_cast<const jinja::filter_expression*>(node) != nullptr ||
+                                dynamic_cast<const jinja::filter_statement*>(node) != nullptr;
+        const bool type_test  = dynamic_cast<const jinja::test_expression*>(node) != nullptr;
+        const bool definition = dynamic_cast<const jinja::macro_statement*>(node) != nullptr;
+        for (const auto& [label, nodes] : children) {
+            // Labels under which a bare identifier names something other than a variable being read.
+            const bool operation = (filter && label == "filter") || (type_test && label == "test");
+            const bool name_only = operation || label == "assignee" || label == "loopvar" || label == "key" ||
+                                   label == "caller_args" || (definition && label != "body") ||
+                                   (member != nullptr && !member->computed && label == "property");
+            for (auto* child : nodes) {
+                if (child == nullptr) continue;
+                if (name_only && dynamic_cast<const jinja::identifier*>(child) != nullptr) continue;
+                if (name_only && dynamic_cast<const jinja::tuple_literal*>(child) != nullptr) continue;
+                if (const auto* call = dynamic_cast<const jinja::call_expression*>(child); operation && call != nullptr) {
+                    // `value | default(x)`: the callee names the filter, and only its arguments are read.
+                    for (const auto& argument : call->args) argument->visit(context);
+                    continue;
+                }
+                child->visit(context);
+            }
+        }
+    };
+    for (const auto& statement : program.body) statement->visit(context);
+    return names;
+}
+
 } // namespace
 
 struct JinjaTemplate::Impl {
     std::string source_name;
     std::string source;
     jinja::program program;
+    std::unordered_set<std::string> variables;
 
     Impl(std::string text, std::string name) : source_name(std::move(name)) {
         try {
@@ -78,6 +117,7 @@ struct JinjaTemplate::Impl {
             source        = std::move(tokens.source);
             tokens.source = source;
             program       = jinja::parse_from_tokens(tokens);
+            variables     = variables_read(program);
         } catch (const std::exception& error) {
             throw std::invalid_argument(source_name + ": " + error.what());
         }
@@ -86,6 +126,8 @@ struct JinjaTemplate::Impl {
 
 JinjaTemplate::JinjaTemplate(std::string source, std::string source_name)
     : impl_(std::make_shared<Impl>(std::move(source), std::move(source_name))) {}
+
+bool JinjaTemplate::reads_variable(const std::string& name) const { return impl_->variables.contains(name); }
 
 TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                                      const TemplateRenderOptions& options) const {

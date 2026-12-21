@@ -215,9 +215,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
         efforts = EffortVocabulary::Mistral5;
     }
     return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens), efforts,
-                                source.find("enable_thinking") != std::string_view::npos,
-                                source.find("reasoning_effort") != std::string_view::npos);
+                                std::move(special_tokens), efforts);
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
@@ -237,11 +235,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                                         "assistant message and disabled thinking");
         }
     }
-    // Thinking was asked off, and nothing the template reads says so. An effort of none reaches a template with the
-    // protocol's vocabulary as "none"; Glimmer's gets "low" instead.
+    // Thinking was asked off, and nothing the template reads says so. An effort of none reaches the template as
+    // "none" (the protocol's vocabulary) or "off" (Qwen4's); Glimmer's and Mistral 5's get "low" instead.
+    const bool effort_has_off = efforts_ == EffortVocabulary::Protocol || efforts_ == EffortVocabulary::Qwen4;
     const bool thinking_off_unsupported =
         context.contains("enable_thinking") && context["enable_thinking"] == false && !reads_enable_thinking_ &&
-        !(efforts_ == EffortVocabulary::Protocol && reads_effort_ && context.contains("reasoning_effort"));
+        !(effort_has_off && reads_effort_ && context.contains("reasoning_effort"));
     context["continue_final_message"] = continuation;
     context["messages"]               = Json::array();
     context["add_generation_prompt"]  = !continuation && options.add_generation_prompt;

@@ -161,14 +161,15 @@ public:
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens,
-                         EffortVocabulary efforts, bool reads_enable_thinking, bool reads_effort)
+                         EffortVocabulary efforts)
         : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), efforts_(efforts),
-          reads_enable_thinking_(reads_enable_thinking), reads_effort_(reads_effort) {}
+          reads_enable_thinking_(compiled_.reads_variable("enable_thinking")),
+          reads_effort_(compiled_.reads_variable("reasoning_effort")) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
     EffortVocabulary efforts_ = EffortVocabulary::Protocol;
-    // Whether the template's text names enable_thinking and reasoning_effort at all.
+    // Whether the template's expressions read enable_thinking and reasoning_effort.
     bool reads_enable_thinking_ = false;
     bool reads_effort_          = false;
 };

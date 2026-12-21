@@ -192,6 +192,21 @@ void thinking_off_is_reported() {
     expect(!unsupported(effort, {}, Effort::None), "a template that reads the effort is given none");
     expect(unsupported(effort, false, {}), "a template that reads only the effort does not see enable_thinking");
     expect(unsupported(fi::CompiledChatTemplate::resolve(turn), false, {}), "a template with neither cannot turn thinking off");
+
+    // Qwen4's vocabulary spells none as off, so a template that reads only the effort can still honour it.
+    const auto qwen4 = fi::CompiledChatTemplate::resolve(
+        "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{ raise_exception('Supported efforts are xhigh, high, low and off.') }}{%- endif -%}" + turn);
+    expect(!unsupported(qwen4, {}, Effort::None), "Qwen4's vocabulary: effort none is supported as off");
+    // Mistral 5's has no off either.
+    const auto mistral5 = fi::CompiledChatTemplate::resolve(
+        "{%- if reasoning_effort not in ('low', 'high', 'max') -%}"
+        "{{ raise_exception('Expected one of: low, high, max.') }}{%- endif -%}" + turn);
+    expect(unsupported(mistral5, {}, Effort::None), "Mistral 5's vocabulary: effort none is unsupported");
+    // Naming the variables without reading them does not make them switches.
+    const auto named = fi::CompiledChatTemplate::resolve(
+        "{# enable_thinking and reasoning_effort #}{%- set note = 'enable_thinking reasoning_effort' -%}" + turn);
+    expect(unsupported(named, {}, Effort::None), "a comment or string that names the variables does not read them");
 }
 
 void history_boundaries_are_found(const fi::CompiledChatTemplate& chat_template) {
