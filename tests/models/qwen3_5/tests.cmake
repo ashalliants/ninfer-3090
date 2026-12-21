@@ -40,6 +40,16 @@ ninfer_add_test(ninfer_nemochonk_tokenizer_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_text ninfer::json)
 
+ninfer_add_test(ninfer_mistral5_chat_template_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mistral5_chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/prompt_layout.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/preparation_control.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_jinja ninfer_text ninfer::json)
+
 ninfer_add_test(ninfer_glimmer_chat_template_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_chat_template.cpp"

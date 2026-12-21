@@ -168,6 +168,26 @@ void real_tokenizer_matches_mistral_common() {
         ++checked;
     }
     expect(checked == encode.at("count").get<std::size_t>() && checked >= 150, "every encode case ran");
+
+    const Json chats = read_json(NINFER_SOURCE_DIR "/tests/fixtures/nemochonk/chat_template_golden.json");
+    for (const Json& item : chats.at("cases")) {
+        // Message text is literal, as the Frontend encodes it (the renderer's literal spans): a "[INST]" typed by
+        // the user stays text, as in mistral_common.
+        const std::string text = item.at("expected").get<std::string>();
+        std::vector<ninfer::text::ByteSpan> literal;
+        std::size_t from = 0;
+        for (const Json& message : item.at("messages")) {
+            if (!message.contains("content")) continue;
+            const std::string content = message.at("content").get<std::string>();
+            const std::size_t at      = text.find(content, from);
+            if (content.empty() || at == std::string::npos) continue;
+            literal.push_back({at, at + content.size()});
+            from = at + content.size();
+        }
+        const auto got = tokenizer.encode_with_boundaries(text, {}, {}, literal).input_ids;
+        expect(got == item.at("ids").get<std::vector<int>>(),
+               "chat '" + item.at("name").get<std::string>() + "' tokenizes unlike mistral_common");
+    }
 }
 
 } // namespace

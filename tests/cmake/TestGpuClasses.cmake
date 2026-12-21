@@ -23,6 +23,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_bench_support_test
   ninfer_chat_templates_test
   ninfer_glimmer_chat_template_test
+  ninfer_mistral5_chat_template_test
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
   ninfer_nemochonk_tokenizer_test
