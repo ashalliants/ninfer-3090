@@ -891,6 +891,11 @@ int main() {
     // draft nothing; startup refuses the rest), not 0 or 17.
     failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "16"}).max_concurrency == 16,
                       "--max-concurrency 16 was refused");
+    // Whether it was given decides if a model's own default (NemoChonk: 4 lanes) applies.
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "1"}).max_concurrency_given,
+                      "--max-concurrency 1 was not recorded as given");
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).max_concurrency_given,
+                      "--max-concurrency was recorded as given when it was not");
     for (const char* n : {"0", "17"}) {
         bool refused = false;
         try {
