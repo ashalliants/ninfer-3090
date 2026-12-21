@@ -107,13 +107,24 @@ int variable_reads() {
           "{% for i in flag %}{% endfor %}", "{% for i in x if flag %}{% endfor %}", "{% if a %}{% elif flag %}{% endif %}",
           "{% for i in x %}{% else %}{{ flag }}{% endfor %}", "{% macro m(a=flag) %}{% endmacro %}",
           "{% macro m() %}{{ flag }}{% endmacro %}", "{% set x %}{{ flag }}{% endset %}", "{{ x is sameas flag }}",
-          "{{ x[flag:] }}", "{% set flag.name = 1 %}"}) {
+          "{{ x[flag:] }}", "{% set flag.name = 1 %}",
+          // Bound only in one branch, only inside the loop or macro, or only after the read.
+          "{% if a %}{% set flag = 1 %}{% endif %}{{ flag }}", "{% for flag in flag %}{% endfor %}",
+          "{% for flag in x %}{% endfor %}{{ flag }}", "{% for flag in x %}{% else %}{{ flag }}{% endfor %}",
+          "{% for i in x %}{% set flag = 1 %}{% endfor %}{{ flag }}",
+          "{% macro m(flag) %}{% endmacro %}{{ flag }}", "{{ flag }}{% set flag = 1 %}"}) {
         failures += check(reads(source), source);
     }
     for (const char* source :
          {"flag", "{# flag #}", "{{ 'flag' }}", "{{ x.flag }}", "{{ x['flag'] }}", "{{ f(flag=1) }}", "{{ flags }}",
           "{% set flag = 1 %}", "{% for flag in x %}{% endfor %}", "{% for flag, i in x %}{% endfor %}",
-          "{% macro m(flag) %}{% endmacro %}", "{% macro m(flag=1) %}{% endmacro %}", "{{ {'flag': 1} }}"}) {
+          "{% macro m(flag) %}{% endmacro %}", "{% macro m(flag=1) %}{% endmacro %}", "{{ {'flag': 1} }}",
+          "{% for flag in [true] %}{{ flag }}{% endfor %}", "{% for i, flag in x %}{{ flag }}{% endfor %}",
+          "{% for flag in x if flag %}{% endfor %}", "{% macro m(flag) %}{{ flag }}{% endmacro %}",
+          "{% macro m(flag=1) %}{{ flag }}{% endmacro %}", "{% call(flag) m() %}{{ flag }}{% endcall %}",
+          "{% set flag = 1 %}{{ flag }}", "{% set flag, b = x %}{{ flag }}",
+          "{% set flag = 1 %}{% for i in x %}{{ flag }}{% endfor %}",
+          "{% if a %}{% set flag = 1 %}{% else %}{% set flag = 2 %}{% endif %}{{ flag }}"}) {
         failures += check(!reads(source), source);
     }
     return failures;
