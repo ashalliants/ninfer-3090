@@ -343,10 +343,10 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   32,768 tokens each; 3,157 records in VRAM, 35.6 GiB pinned): 32.2-32.4 tok/s for one stream (36.1-36.4 decode on a
   400-token answer) and 30.3 tok/s in total for four different questions (7.9 each), in two fresh sessions; TTFT
   0.35-0.8 s alone, 1.9-2.2 s for four arriving together. At 8,192 tokens a lane (3,430 records in VRAM) the four
-  served 32.8 in total. Bench, one lane, golden capital prompt: 18.6 ms a round fully resident (54 tok/s), 19.8 ms
-  with 20 GiB of slots (partial: 1.2 records a round from the file, 1.8 ms serving them), against 24.5 ms
+  served 32.8 in total. Bench, one lane, golden capital prompt: 18.1-18.6 ms a round fully resident (54-55 tok/s),
+  19.3 ms with 20 GiB of slots (partial: 1.2 records a round from the file, 1.5 ms serving them), against 24.5 ms
   file-backed. Four lanes with one prompt each (`--prompt-ids a,b,c,d`, the four smoke questions): 140 ms a round
-  at 64 moves, 108 ms at 128 (70% of routed records in VRAM). Pinning: Windows lets a process lock about its free
+  at 64 moves, 108 ms at 128 (70% of routed records in VRAM), 120 ms partial with 20 GiB of slots. Pinning: Windows lets a process lock about its free
   memory less 7 to 10 GB, so full residency needed about 47 GB free; with less the startup now pins what fits.
 - **Where four lanes lose.** A round of four different questions routes roughly 1,000 distinct records over the
   28 banks; with about 30% of them in RAM, the experts kernel reads about 1 GB over PCIe in place, and the moves

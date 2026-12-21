@@ -43,11 +43,12 @@ Four lanes do not yet add throughput over one: each lane's different question ro
 about 30% of a round's routed records then come from pinned RAM over PCIe. The move budget is what decides it.
 Below the engine (`ninfer_nemochonk_decode_bench`, one prompt per lane), 8, 64, 128 and 256 promotions a round
 give 36%, 56%, 70% and 73% of routed records in VRAM and 190, 140, 108 and 117 ms a round, so 128 is the
-default. One lane needs 32 to 40 a round: 18.6 ms a round (54 tok/s) on the capital prompt, 27 ms on a longer
+default. One lane needs 32 to 40 a round: 18.1-18.6 ms a round (54-55 tok/s) on the capital prompt, 27 ms on a longer
 explanation. At 8,192 tokens of context (more VRAM for experts) the four streams served 32.8 tok/s in total.
 
-Partial residency, measured below the engine (one lane, 20 GiB of slots, the rest from the file): 19.8 ms a round
-against 18.6 ms fully resident and 24.5 ms file-backed with the same 20 GiB cache; 1.2 records a round come from
+Partial residency, measured below the engine (one lane, 20 GiB of slots, the rest from the file): 19.3 ms a round
+against 18.1 ms fully resident and 24.5 ms file-backed with the same 20 GiB cache (four lanes asking different
+questions: 120 ms against 108 fully resident); 1.2 records a round come from
 the file. Windows lets a process pin only about its free memory less 7 to 10 GB, so on a 64 GB desktop full
 residency needs about 47 GB free at startup, and the startup logs which mode it chose and why
 ([nemochonk-model.md](maintainer/nemochonk-model.md)).
