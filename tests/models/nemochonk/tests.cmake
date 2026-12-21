@@ -84,4 +84,19 @@ else()
     set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED nemochonk_fixture)
     set_property(TEST ${test} APPEND PROPERTY ENVIRONMENT NINFER_NEMOCHONK_FIXTURE=${ninfer_nemochonk_fixture_dir})
   endforeach()
+
+  # Each sublayer of the forward against the reference fed the same streams (tools/nemochonk/check_streams.py): the
+  # forward test writes its prompt's streams after every sublayer, the check reads them on the CPU. The end-to-end
+  # logits only catch gross errors on this fixture (it amplifies rounding); this catches a sublayer off by 10%.
+  # Skips (77) when the forward test did not run on a GPU; the fixture step deletes a previous run's file.
+  set(ninfer_nemochonk_streams "${ninfer_nemochonk_fixture_dir}/streams.bin")
+  set_property(TEST ninfer_nemochonk_forward_test APPEND PROPERTY ENVIRONMENT NINFER_NEMOCHONK_DUMP_STREAMS=${ninfer_nemochonk_streams})
+  set_tests_properties(ninfer_nemochonk_forward_test PROPERTIES FIXTURES_SETUP nemochonk_streams)
+  add_test(NAME ninfer_nemochonk_streams_check
+    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1
+      ${NINFER_TORCH_PYTHON} -m tools.nemochonk.check_streams --fixture ${ninfer_nemochonk_fixture_dir}
+      --streams ${ninfer_nemochonk_streams}
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_tests_properties(ninfer_nemochonk_streams_check PROPERTIES
+    FIXTURES_REQUIRED "nemochonk_fixture;nemochonk_streams" SKIP_RETURN_CODE 77)
 endif()

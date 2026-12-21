@@ -20,8 +20,8 @@
 //   * twelve rounds over three slots with the row count changing (3, 2, 1, 3, ...) and positions growing, with records
 //     moving between frames and slots between rounds, equal the file-backed (eager) forward's rounds, each row count
 //     captured once and replayed after.
-// The tolerances are those of BF16 rounding at every projection the reference keeps in FP32; they were set before
-// the test first ran on a GPU and may need calibrating.
+// The reference bounds catch only gross errors (see kReferenceCosine); ninfer_nemochonk_streams_check, which reads the
+// prompt's streams this test writes with NINFER_NEMOCHONK_DUMP_STREAMS, checks each sublayer closely.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -60,8 +60,17 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+// The runtime against itself (batching, chunking, restores, placement, graphs): the same arithmetic, so equal logits.
 constexpr double kTolerance = 0.04; // absolute, on logits whose spread is about 0.4
-constexpr double kClearGap  = 0.08; // the reference's top-1 must match where it leads by this much
+constexpr double kClearGap  = 0.08; // the other run's top-1 must match where it leads by this much
+
+// The runtime against reference.py, end to end: only gross errors. The fixture amplifies rounding (a few BF16 steps
+// move an MXFP8-coded activation a whole E4M3 step), so the reference itself, with its linear outputs rounded to BF16
+// as the runtime serves them, moves its logits by up to 0.6, changes its top-1 and keeps a centred cosine of 0.89;
+// the runtime measured 0.84 to 0.996 and at most 0.91 (2026-12-21), and K and V swapped in the DSA block read 0.07 to
+// 0.37 and 2.0. ninfer_nemochonk_streams_check holds each sublayer to the reference closely instead.
+constexpr double kReferenceCosine  = 0.7;
+constexpr double kReferenceMaxDiff = 1.5;
 
 // Column `column` of a call's logits [vocab, B].
 std::vector<float> download(const ninfer::Tensor& logits, cudaStream_t stream, std::int32_t column = 0) {
@@ -97,7 +106,38 @@ void compare(const std::vector<float>& got, const std::vector<float>& want, doub
     std::printf("%-48s max |diff| %.5f, top-1 %d (reference %d)\n", what.c_str(), worst, argmax(got), argmax(want));
     check(finite, what + ": finite logits");
     check(worst <= tolerance, what + ": within tolerance");
-    if (clear) { check(argmax(got) == argmax(want), what + ": the reference's clear top-1"); }
+    if (clear) { check(argmax(got) == argmax(want), what + ": the other run's clear top-1"); }
+}
+
+void compare_reference(const std::vector<float>& got, const std::vector<float>& want, const std::string& what) {
+    if (got.size() != want.size()) {
+        check(false, what + ": vocabulary size");
+        return;
+    }
+    const std::size_t n = got.size();
+    double mean_got = 0, mean_want = 0, worst = 0;
+    bool finite = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        finite = finite && std::isfinite(got[i]);
+        mean_got += got[i];
+        mean_want += want[i];
+        worst = std::max(worst, std::abs(double(got[i]) - double(want[i])));
+    }
+    mean_got /= double(n);
+    mean_want /= double(n);
+    double dot = 0, norm_got = 0, norm_want = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double a = got[i] - mean_got, b = want[i] - mean_want;
+        dot += a * b;
+        norm_got += a * a;
+        norm_want += b * b;
+    }
+    const double cosine = dot / std::sqrt(norm_got * norm_want);
+    std::printf("%-48s centred cosine %.4f, max |diff| %.5f, top-1 %d (reference %d)\n", what.c_str(), cosine, worst,
+                argmax(got), argmax(want));
+    check(finite, what + ": finite logits");
+    check(cosine >= kReferenceCosine, what + ": centred cosine against the reference");
+    check(worst <= kReferenceMaxDiff, what + ": max |diff| against the reference");
 }
 
 std::vector<float> floats(const Json& row) {
@@ -143,12 +183,12 @@ int main() {
 
     // The reference: the prompt, then each decode token.
     const std::vector<float> prefill = download(run(forward, prompt, 0), stream);
-    compare(prefill, floats(golden.at("prefill_logits")), kTolerance, "prompt (one chunk)");
+    compare_reference(prefill, floats(golden.at("prefill_logits")), "prompt (one chunk)");
     std::vector<std::vector<float>> steps;
     for (std::size_t i = 0; i < decode.size(); ++i) {
         const std::int32_t token = decode[i];
         steps.push_back(download(run(forward, {&token, 1}, forward.position(0)), stream));
-        compare(steps.back(), floats(golden.at("decode_logits").at(i)), kTolerance, "decode step " + std::to_string(i + 1));
+        compare_reference(steps.back(), floats(golden.at("decode_logits").at(i)), "decode step " + std::to_string(i + 1));
     }
     check(forward.position(0) == static_cast<std::int32_t>(prompt.size() + decode.size()), "the position counts every token");
 

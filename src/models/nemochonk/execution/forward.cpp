@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -345,6 +346,13 @@ struct Forward::Impl {
         return v != nullptr && v[0] != '\0' && std::string(v) != "0";
     }();
     bool recording = false;
+    // NINFER_NEMOCHONK_DUMP_STREAMS=<file>: the first single-row prefill call writes its wide residual streams after
+    // the embedding and after every sublayer, for tools/nemochonk/check_streams.py (each sublayer against the
+    // reference fed the same streams). Eager only; it synchronises after every sublayer.
+    std::string dump_streams = [] {
+        const char* v = std::getenv("NINFER_NEMOCHONK_DUMP_STREAMS");
+        return std::string(v != nullptr ? v : "");
+    }();
     // Decode graphs (resident mode): one per row count B, captured on the second decode call of B and replayed after.
     bool graphs = false;
     struct DecodeGraph {
@@ -621,9 +629,10 @@ struct Forward::Impl {
         const Tensor xq = mxfp8(x);
         Tensor q        = linear(xq, a.query_w);
         const Tensor k  = linear(xq, a.key_w), v = linear(xq, a.value_w);
-        // The indexer's key and head weights (128 + 4 rows of x): one exact FP32 projection rounded to BF16.
-        Tensor kw       = project_bf16(x, {&a.index_key, &a.index_weights});
-        const Tensor ik = rows(kw, 0, i32(c.indexer.head_dim)), wi = rows(kw, i32(c.indexer.head_dim), i32(c.indexer.heads));
+        // The indexer's key and head weights (128 and 4 rows of x): exact FP32 projections rounded to BF16, separate so
+        // the key is contiguous for its LayerNorm (a row slice of one [132, T] output is strided once T > 1).
+        const Tensor ik = project_bf16(x, {&a.index_key});
+        const Tensor wi = project_bf16(x, {&a.index_weights});
         Tensor ki       = workspace.alloc(DType::BF16, {i32(c.indexer.head_dim), T});
         ops::layer_norm(ik, a.index_key_norm, a.index_key_norm_bias, eps, ki, stream);
         dsa::dsa_store(k, v, ki, meta.col_slot, meta.col_pos, a.cache, stream);
@@ -905,12 +914,31 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
     const auto body = [&] {
         cudaStream_t st = s.stream;
         Tensor streams(s.streams_buffer.p, DType::FP32, {D, S, T});
+        // The streams dump (see Impl::dump_streams): header D, S, T, then each snapshot [T][S][D] as FP32.
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump(nullptr, &std::fclose);
+        if (!s.dump_streams.empty() && !decode && B == 1 && T > 1) {
+            dump.reset(std::fopen(s.dump_streams.c_str(), "wb"));
+            if (dump == nullptr) { throw std::runtime_error("NINFER_NEMOCHONK_DUMP_STREAMS: cannot write " + s.dump_streams); }
+            s.dump_streams.clear(); // once
+            const std::int32_t header[3] = {D, S, T};
+            std::fwrite(header, sizeof(header), 1, dump.get());
+        }
+        std::vector<float> snapshot;
+        const auto write_streams = [&] {
+            if (dump == nullptr) { return; }
+            snapshot.resize(std::size_t(D) * S * T);
+            cuda_ok(cudaMemcpyAsync(snapshot.data(), streams.data, snapshot.size() * sizeof(float), cudaMemcpyDeviceToHost, st),
+                    "streams dump");
+            cuda_ok(cudaStreamSynchronize(st), "streams dump");
+            std::fwrite(snapshot.data(), sizeof(float), snapshot.size(), dump.get());
+        };
         {
             auto scope = s.workspace.scope();
             Tensor emb = s.workspace.alloc(DType::BF16, {D, T});
             ops::embedding(meta.tokens, s.embedding, emb, st);
             ops::nemochonk_wide_init(emb, streams, st);
         }
+        write_streams();
         for (Block& b : s.blocks) {
             auto scope         = s.workspace.scope();
             const Tensor xm    = s.read(streams, b.attention_read);
@@ -923,6 +951,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
                 ops::nemochonk_wide_write(streams, u, b.attention_write.write, b.attention_write.retention, c.max_forget, st);
             }
             s.end(b.gdp ? 1 : 2);
+            write_streams();
             if (!b.ffn_read) { continue; }
             s.begin();
             const Tensor xf = s.read(streams, *b.ffn_read);
@@ -932,6 +961,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
                 ops::nemochonk_wide_write(streams, y, b.ffn_write->write, b.ffn_write->retention, c.max_forget, st);
             }
             s.end(3);
+            write_streams();
         }
 
         s.begin();

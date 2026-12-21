@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     # Regenerate from scratch: the checkpoint writer and the converter refuse to overwrite what a previous run left.
     shutil.rmtree(out / "ckpt", ignore_errors=True)
-    for stale in out.glob("tiny.ninfer*"):
+    for stale in [*out.glob("tiny.ninfer*"), *out.glob("streams.bin")]:  # streams.bin: the forward test's dump
         stale.unlink()
     kernel_sizes()
     ckpt = fixture.write(out / "ckpt")
