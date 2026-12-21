@@ -23,4 +23,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n1152_k4304.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n4608_k4608.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k4608.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/nemochonk_k3072.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/nemochonk_n3072_short_k.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/nemochonk_n3072_long_k.cu"
 )

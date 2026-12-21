@@ -40,10 +40,24 @@ The files are in NInfer's native `.ninfer` format. It is not a Transformers chec
 distribution or GGUF file, and it needs NInfer's executables with NemoChonk support: builds without it refuse
 the artifact at startup.
 
-**Preview.** NemoChonk support is new: one request at a time, text only, no speculative decoding yet.
-Performance figures are coming; they will be published here and in the
-[repository's README](https://github.com/ashalliants/ninfer-3090#models) once they are measured on the
-released engine.
+**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only, no
+speculative decoding yet.
+
+## Performance
+
+One RTX 3090 (315 W limit, PCIe 4.0 x16), native Windows 11, 64 GB of RAM, the model on NVMe, served by
+`run.bat nemochonk` (four lanes, 32,768 tokens of context each). Greedy, 400-token answers, two fresh server
+sessions with matching results, no thermal throttling:
+
+| | tok/s |
+|---|---:|
+| one stream | **32.4** (36.5 decode on the 400-token answer) |
+| four different questions at once, total | **30.3-30.5** (7.9 each) |
+
+TTFT is 0.35-0.8 s for a short prompt. The routed experts were fully resident (3,157 in VRAM, the rest pinned in
+RAM). Four lanes do not add throughput over one yet: their different routes read about 30% of a round's experts
+from RAM over PCIe. Details and the measurements below the engine are in the
+[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21).
 
 ## A lossless conversion
 
@@ -65,14 +79,14 @@ encoder (this artifact is text only).
 ## Hardware
 
 - **GPU**: one RTX 3090 (24 GB, `sm_86`). About 10 GB of dense weights live on the card, with the attention
-  state and a working area; what is left becomes a VRAM tier for the most-used experts.
-- **Routed experts**: 44.6 GiB. They stay in the artifact and are read as tokens need them, through a pinned
-  RAM cache (8 GiB by default, `--expert-cache-mib`) and the VRAM tier. Keep the files on an NVMe drive:
-  a slower drive makes every cache miss slower.
-- **RAM**: the default cache pins 8 GiB, and the operating system's file cache helps beside it; a 32 GB
-  machine is enough. A resident mode, coming with the next engine update, holds
-  every expert in VRAM or pinned RAM instead of reading the file, when about 33 GiB of RAM can be pinned
-  (a 64 GB machine).
+  state and a working area; what is left holds the most-used experts.
+- **Routed experts**: 44.6 GiB, resident: the most-used in VRAM (about 10 GiB), the rest in pinned RAM read
+  over PCIe in place (about 35.6 GiB), moved between the two as routing shifts.
+- **RAM**: 64 GB for every expert to be resident. Windows lets a process pin only about its free memory less 7 to
+  10 GB, so that needs about 47 GB free at startup. With less, the server pins what fits and reads the rest from
+  the model file when they are routed (partial residency, a little slower); when it cannot pin even about
+  3.3 GiB beside its headroom it reads every expert through a pinned RAM cache (8 GiB by default, `--expert-cache-mib`), which a 32 GB machine can run.
+  The startup log says which mode it chose and why. Keep the files on an NVMe drive.
 - **Disk**: 55.7 GiB for the two artifact files.
 
 ## Artifact
@@ -122,11 +136,11 @@ scripts/run.sh nemochonk
 ```
 
 The downloader fetches both files, pinned to a revision, and checks their size and SHA-256. The launcher
-serves an OpenAI- and Anthropic-compatible API on `http://127.0.0.1:8080/v1` with 65,536 tokens of context
-(`NINFER_CONTEXT` changes it; `NINFER_EXPERT_CACHE_MIB` sizes the RAM cache). Direct use:
+serves an OpenAI- and Anthropic-compatible API on `http://127.0.0.1:8080/v1`, four requests at once with
+32,768 tokens of context each (`NINFER_CONCURRENCY` sets 1 to 8, `NINFER_CONTEXT` the context). Direct use:
 
 ```bash
-ninfer-serve models/nemochonk-mxfp4.ninfer --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --prefill-chunk 2048
+ninfer-serve models/nemochonk-mxfp4.ninfer --max-concurrency 4 --max-context 32768 --kv-capacity 32768 --prefill-chunk 2048
 ```
 
 Sampling follows Mistral's recommendation (temperature 1.0, top-p 1.0, min-p 0.005). Reasoning effort maps
@@ -134,7 +148,7 @@ onto the model's low, high and max.
 
 ## Limits
 
-- One request at a time; others wait in the queue.
+- Up to eight requests at once; more wait in the queue. Four at once share about the throughput of one.
 - Text only: the vision encoder is not converted.
 - No speculative decoding yet: the MTP layer is in the artifact but not used.
 - No constrained output (JSON schemas, grammars, a required or named `tool_choice`); such requests are refused

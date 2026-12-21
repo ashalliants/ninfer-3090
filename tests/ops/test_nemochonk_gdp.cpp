@@ -2,9 +2,13 @@
 // NemoChonk's wide-residual and Gated DeltaProduct kernels (include/ninfer/ops/nemochonk_residual.h,
 // nemochonk_gdp.h) against the FP64 oracles of nemochonk_gdp_ref.h (themselves checked against the Python reference
 // by ninfer_nemochonk_gdp_reference_test), at the model's shapes:
-//   * GDP (H = 24, dk = 128, dv = 64, n = 3, K = 4) from a nonzero state: 6 decode steps (T = 1, state carried),
-//     then a 37-token prefill chunk continuing it, with q/k/v and decay/beta as strided slices of fused
-//     projection outputs; FP32 and BF16 out; the state after a zeroing;
+//   * GDP (H = 24, dk = 128, dv = 64, n = 3, K = 4) through the batched API over 6 slots, each with its own
+//     sequence and nonzero start state: batched decode (B = 1..6, both recurrent shapes, slots out of order),
+//     short multi-token rows under a loose max_len bound, a 300-token prefill row continuing a decoded slot
+//     (chunked route, partial last chunk, two workspace superchunks), mixed calls (decode rows + prefill rows, a
+//     short multi-token row, an empty row, two long rows), FP32 vs BF16 out leaving the same state, a sequence
+//     split 1 + 40 + 5 + 54 across calls equal to the whole call, and zero_slot leaving other slots alone; q/k/v
+//     and decay/beta are strided slices of fused projection outputs;
 //   * the gated norm in front of Wo (FP32 o, and BF16 o in place, gate a strided slice);
 //   * the wide residual at D = 3072, S = 3 (init, read, write with BF16 and FP32 updates) and at other D / S.
 //
@@ -14,6 +18,9 @@
 //     the per-token map (decay <= 1, then I - b k k^T with b in (0, 1) and |k| = 1) is a contraction, so the
 //     error accumulates at most linearly over the 43 tokens x 4 state updates (~2e-5 of the scale worst case,
 //     ~2e-6 as a random walk). Element bound 2e-4 of the row's largest value (5-10x margin), relative L2 5e-5.
+//     The chunked route reorders the same FP32 sums (UT transform, chunk products; derivation and host replica in
+//     nemochonk_gdp_chunked_emu.h): its float replica stays within ~1e-7 of the scale of the FP64 oracle over 300
+//     tokens of the model's head shape, so the same bounds hold with a wide margin.
 //     A real bug (wrong tap, row, head, order or missing decay) is an O(1) error.
 //   * Conv state: values are copies of BF16 inputs, so it must be bit exact.
 //   * BF16 outputs (GDP BF16 out, gated norm, wide_read): one BF16 rounding, 2^-9 of the value, plus FP32 noise;
@@ -35,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -234,189 +242,285 @@ bool residual_case(std::int32_t d, std::int32_t s, std::int32_t t, std::uint32_t
 // ------------------------------------------------------------------------------------------- GDP
 
 constexpr int kH = 24, kDk = 128, kDv = 64, kN = 3, kK = 4;
+constexpr int kSlots = 6;
+constexpr int kSeq   = 420; // tokens available per slot
+constexpr int kPad   = 8;   // extra rows in the fused activations, so every input has a row stride > its rows
 
-struct GdpData {
+// One row of a call: `count` next tokens of slot `slot`'s sequence.
+struct RowSpec {
+    int slot, count;
+};
+
+// Every slot's token sequence and start state, the device state of all slots, and the FP64 oracle's per-slot
+// state, advanced call by call.
+struct GdpBench {
     ref::Dims dims{kH, kDk, kDv, kN, kK};
     std::int64_t cq = dims.cq(), ck = dims.ck(), cv = dims.cv(), c = dims.channels();
-    int tokens;
-    std::vector<std::uint16_t> q, k, v, wq, wk, wv, decay, beta, a_log, dt_bias, conv0;
-    std::vector<float> s0;
+    std::vector<std::uint16_t> wq, wk, wv, a_log, dt_bias;
+    std::vector<std::vector<std::uint16_t>> q, k, v, decay, beta; // per slot, [kSeq][rows]
+    std::vector<int> cursor;                                       // next token of each slot
+    std::vector<ref::State> oracle;                                // per slot
+    std::unique_ptr<DeviceBuffer<std::uint16_t>> wq_d, wk_d, wv_d, a_log_d, dt_bias_d, conv_d;
+    std::unique_ptr<DeviceBuffer<float>> state_d;
+    Tensor wq_t, wk_t, wv_t, a_log_t, dt_bias_t, conv_t, state_t;
 
-    GdpData(int t, std::uint32_t seed) : tokens(t) {
-        q       = random_bf16(t * cq, seed, -2.0F, 2.0F);
-        k       = random_bf16(t * ck, seed + 1, -2.0F, 2.0F);
-        v       = random_bf16(t * cv, seed + 2, -2.0F, 2.0F);
+    explicit GdpBench(std::uint32_t seed) {
         wq      = random_bf16(cq * kK, seed + 3, -0.6F, 0.6F);
         wk      = random_bf16(ck * kK, seed + 4, -0.6F, 0.6F);
         wv      = random_bf16(cv * kK, seed + 5, -0.6F, 0.6F);
-        decay   = random_bf16(static_cast<std::size_t>(t) * kH, seed + 6, -3.0F, 3.0F);
-        beta    = random_bf16(static_cast<std::size_t>(t) * kH * kN, seed + 7, -3.0F, 3.0F);
         a_log   = random_bf16(kH, seed + 8, -1.0F, 1.5F);
         dt_bias = random_bf16(kH, seed + 9, -1.0F, 1.0F);
-        conv0   = random_bf16((kK - 1) * c, seed + 10, -2.0F, 2.0F);
-        s0      = random_f32(static_cast<std::size_t>(kH) * kDv * kDk, seed + 11, -0.5F, 0.5F);
+        std::vector<std::uint16_t> conv_all;
+        std::vector<float> state_all;
+        for (int s = 0; s < kSlots; ++s) {
+            const std::uint32_t r = seed + 100 * (s + 1);
+            q.push_back(random_bf16(kSeq * cq, r, -2.0F, 2.0F));
+            k.push_back(random_bf16(kSeq * ck, r + 1, -2.0F, 2.0F));
+            v.push_back(random_bf16(kSeq * cv, r + 2, -2.0F, 2.0F));
+            decay.push_back(random_bf16(static_cast<std::size_t>(kSeq) * kH, r + 6, -3.0F, 3.0F));
+            beta.push_back(random_bf16(static_cast<std::size_t>(kSeq) * kH * kN, r + 7, -3.0F, 3.0F));
+            const auto conv0 = random_bf16((kK - 1) * c, r + 10, -2.0F, 2.0F);
+            const auto s0    = random_f32(static_cast<std::size_t>(kH) * kDv * kDk, r + 11, -0.5F, 0.5F);
+            conv_all.insert(conv_all.end(), conv0.begin(), conv0.end());
+            state_all.insert(state_all.end(), s0.begin(), s0.end());
+            oracle.push_back({widen(conv0), widen(s0)});
+        }
+        cursor.assign(kSlots, 0);
+        wq_d      = std::make_unique<DeviceBuffer<std::uint16_t>>(wq);
+        wk_d      = std::make_unique<DeviceBuffer<std::uint16_t>>(wk);
+        wv_d      = std::make_unique<DeviceBuffer<std::uint16_t>>(wv);
+        a_log_d   = std::make_unique<DeviceBuffer<std::uint16_t>>(a_log);
+        dt_bias_d = std::make_unique<DeviceBuffer<std::uint16_t>>(dt_bias);
+        conv_d    = std::make_unique<DeviceBuffer<std::uint16_t>>(conv_all);
+        state_d   = std::make_unique<DeviceBuffer<float>>(state_all);
+        wq_t      = Tensor(wq_d->data, DType::BF16, {kK, static_cast<std::int32_t>(cq)});
+        wk_t      = Tensor(wk_d->data, DType::BF16, {kK, static_cast<std::int32_t>(ck)});
+        wv_t      = Tensor(wv_d->data, DType::BF16, {kK, static_cast<std::int32_t>(cv)});
+        a_log_t   = Tensor(a_log_d->data, DType::BF16, {kH});
+        dt_bias_t = Tensor(dt_bias_d->data, DType::BF16, {kH});
+        conv_t    = Tensor(conv_d->data, DType::BF16, {static_cast<std::int32_t>(c), kK - 1, kSlots});
+        state_t   = Tensor(state_d->data, DType::FP32, {kDk, kDv, kH, kSlots});
     }
 
-    // The oracle over tokens [t0, t0 + count), continuing `st`.
-    ref::Vec oracle(ref::State& st, std::int64_t t0, std::int64_t count) const {
-        return ref::gdp(widen(rows(q, cq, t0, count)), widen(rows(k, ck, t0, count)), widen(rows(v, cv, t0, count)),
-                        widen(wq), widen(wk), widen(wv), widen(rows(decay, kH, t0, count)),
-                        widen(rows(beta, kH * kN, t0, count)), widen(a_log), widen(dt_bias), dims, st, count);
+    // Zeroes slot s on the device (nemochonk_gdp_zero_slot) and in the oracle, and restarts its sequence.
+    void zero_slot(int s) {
+        ops::nemochonk_gdp_zero_slot(conv_t, state_t, s, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        oracle[static_cast<std::size_t>(s)] = ref::zero_state(dims);
+        cursor[static_cast<std::size_t>(s)] = 0;
     }
-};
 
-// Device copies of the weights and the state; the activations are views made per call.
-struct GdpDevice {
-    DeviceBuffer<std::uint16_t> wq, wk, wv, a_log, dt_bias, conv;
-    DeviceBuffer<float> state;
-    Tensor wq_t, wk_t, wv_t, a_log_t, dt_bias_t, conv_t, state_t;
-
-    explicit GdpDevice(const GdpData& g)
-        : wq(g.wq), wk(g.wk), wv(g.wv), a_log(g.a_log), dt_bias(g.dt_bias), conv(g.conv0), state(g.s0),
-          wq_t(wq.data, DType::BF16, {kK, static_cast<std::int32_t>(g.cq)}),
-          wk_t(wk.data, DType::BF16, {kK, static_cast<std::int32_t>(g.ck)}),
-          wv_t(wv.data, DType::BF16, {kK, static_cast<std::int32_t>(g.cv)}), a_log_t(a_log.data, DType::BF16, {kH}),
-          dt_bias_t(dt_bias.data, DType::BF16, {kH}),
-          conv_t(conv.data, DType::BF16, {static_cast<std::int32_t>(g.c), kK - 1}),
-          state_t(state.data, DType::FP32, {kDk, kDv, kH}) {}
-
-    void run(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& decay, const Tensor& beta, Tensor& out) {
-        ops::NemochonkGdpDims dims; // the model's geometry is the default
-        ops::nemochonk_gdp(q, k, v, wq_t, wk_t, wv_t, decay, beta, a_log_t, dt_bias_t, dims, conv_t, state_t, out,
-                           nullptr);
+    // Runs one call of `rows` (max_len = the longest row, or `max_len` when larger: a graph-style bound) and
+    // compares its out with the oracle's. Advances every row's slot on both sides.
+    bool call(const std::string& label, const std::vector<RowSpec>& rows_, bool bf16_out = false, int max_len = 0) {
+        const int B = static_cast<int>(rows_.size());
+        int T = 0, longest = 1;
+        std::vector<std::int32_t> begin{0}, slot;
+        for (const RowSpec& r : rows_) {
+            T += r.count;
+            longest = std::max(longest, r.count);
+            begin.push_back(T);
+            slot.push_back(r.slot);
+        }
+        max_len = std::max(max_len, longest);
+        const std::int64_t width = c + kPad, small_width = kH + kH * kN + kPad;
+        std::vector<std::uint16_t> fused(static_cast<std::size_t>(width) * T, 0), small(static_cast<std::size_t>(small_width) * T, 0);
+        ref::Vec want(static_cast<std::size_t>(T) * kH * kDv, 0.0);
+        for (int r = 0; r < B; ++r) {
+            const auto s = static_cast<std::size_t>(rows_[r].slot);
+            const int t0 = cursor[s], count = rows_[r].count;
+            if (t0 + count > kSeq) { throw std::runtime_error("test bench: a slot ran out of tokens"); }
+            for (int i = 0; i < count; ++i) {
+                const std::int64_t col = begin[r] + i, src = t0 + i;
+                std::copy_n(q[s].begin() + src * cq, cq, fused.begin() + col * width);
+                std::copy_n(k[s].begin() + src * ck, ck, fused.begin() + col * width + cq);
+                std::copy_n(v[s].begin() + src * cv, cv, fused.begin() + col * width + cq + ck);
+                std::copy_n(decay[s].begin() + src * kH, kH, small.begin() + col * small_width);
+                std::copy_n(beta[s].begin() + src * kH * kN, kH * kN, small.begin() + col * small_width + kH);
+            }
+            if (count > 0) {
+                const ref::Vec o = ref::gdp(widen(rows(q[s], cq, t0, count)), widen(rows(k[s], ck, t0, count)),
+                                            widen(rows(v[s], cv, t0, count)), widen(wq), widen(wk), widen(wv),
+                                            widen(rows(decay[s], kH, t0, count)), widen(rows(beta[s], kH * kN, t0, count)),
+                                            widen(a_log), widen(dt_bias), dims, oracle[s], count);
+                std::copy(o.begin(), o.end(), want.begin() + static_cast<std::int64_t>(begin[r]) * kH * kDv);
+            }
+            cursor[s] += count;
+        }
+        DeviceBuffer<std::uint16_t> fused_d(fused), small_d(small);
+        DeviceBuffer<std::int32_t> begin_d(begin), slot_d(slot);
+        const Tensor fused_t = Tensor(fused_d.data, DType::BF16, {static_cast<std::int32_t>(width), T});
+        const Tensor small_t = Tensor(small_d.data, DType::BF16, {static_cast<std::int32_t>(small_width), T});
+        const Tensor qt  = fused_t.slice(0, 0, static_cast<std::int32_t>(cq));
+        const Tensor kt  = fused_t.slice(0, static_cast<std::int32_t>(cq), static_cast<std::int32_t>(ck));
+        const Tensor vt  = fused_t.slice(0, static_cast<std::int32_t>(cq + ck), static_cast<std::int32_t>(cv));
+        const Tensor dt  = small_t.slice(0, 0, kH);
+        const Tensor bt  = small_t.slice(0, kH, kH * kN);
+        const Tensor begin_t(begin_d.data, DType::I32, {B + 1});
+        const Tensor slot_t(slot_d.data, DType::I32, {B});
+        ops::NemochonkGdpDims gd; // the model's geometry is the default
+        const std::size_t ws_bytes = ops::nemochonk_gdp_workspace_bytes(gd, T, B, max_len);
+        DeviceBuffer<std::uint8_t> ws_d(std::vector<std::uint8_t>(std::max<std::size_t>(ws_bytes, 1), 0xff));
+        Tensor ws = ws_bytes > 0 ? Tensor(ws_d.data, DType::U8, {static_cast<std::int32_t>(ws_bytes)}) : Tensor{};
+        bool ok = true;
+        if (bf16_out) {
+            DeviceBuffer<std::uint16_t> out_d(std::vector<std::uint16_t>(static_cast<std::size_t>(T) * kH * kDv, 0xffff));
+            Tensor out(out_d.data, DType::BF16, {kH * kDv, T});
+            ops::nemochonk_gdp(qt, kt, vt, wq_t, wk_t, wv_t, dt, bt, a_log_t, dt_bias_t, gd, begin_t, slot_t, max_len,
+                               conv_t, state_t, out, ws, nullptr);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            ok &= compare(label + " o (BF16 out)", widen(out_d.read()), want, kH * kDv, kStepBf16, kL2Bf16);
+            last_bf16 = out_d.read();
+        } else {
+            DeviceBuffer<float> out_d(std::vector<float>(static_cast<std::size_t>(T) * kH * kDv, NAN));
+            Tensor out(out_d.data, DType::FP32, {kH * kDv, T});
+            ops::nemochonk_gdp(qt, kt, vt, wq_t, wk_t, wv_t, dt, bt, a_log_t, dt_bias_t, gd, begin_t, slot_t, max_len,
+                               conv_t, state_t, out, ws, nullptr);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            last_f32 = out_d.read();
+            ok &= compare(label + " o", widen(last_f32), want, kH * kDv, kStepGdp, kL2Gdp);
+        }
+        last_want = want;
+        return ok;
     }
+
+    // Every slot's device state against the oracle (FP32 state within tolerance, conv windows bit exact).
+    bool states(const std::string& label) {
+        const auto s_all = state_d->read();
+        const auto c_all = conv_d->read();
+        const std::size_t ss = static_cast<std::size_t>(kH) * kDv * kDk, cs = static_cast<std::size_t>(kK - 1) * c;
+        bool ok = true;
+        for (int s = 0; s < kSlots; ++s) {
+            const std::vector<float> st(s_all.begin() + s * ss, s_all.begin() + (s + 1) * ss);
+            const std::vector<std::uint16_t> cw(c_all.begin() + s * cs, c_all.begin() + (s + 1) * cs);
+            ok &= compare(label + " slot " + std::to_string(s) + " state", widen(st), oracle[static_cast<std::size_t>(s)].s,
+                          kDv * kDk, kStepGdp, kL2Gdp);
+            ok &= conv_state_exact(label + " slot " + std::to_string(s) + " conv", cw, oracle[static_cast<std::size_t>(s)].conv);
+        }
+        return ok;
+    }
+
+    std::vector<float> last_f32;
+    std::vector<std::uint16_t> last_bf16;
+    ref::Vec last_want;
 };
 
 bool gdp_case() {
-    constexpr int kDecode = 6, kPrefill = 37, kTotal = kDecode + kPrefill;
-    const GdpData g(kTotal, 100);
-    GdpDevice dev(g);
+    GdpBench g(100);
     bool ok = true;
 
-    // ---- decode: T = 1 per call; separate contiguous q/k/v/decay/beta, FP32 out.
-    DeviceBuffer<std::uint16_t> q_d(g.q), k_d(g.k), v_d(g.v), decay_d(g.decay), beta_d(g.beta);
-    DeviceBuffer<float> step_out(std::vector<float>(kH * kDv, NAN));
-    ref::State ost{widen(g.conv0), widen(g.s0)};
-    for (int t = 0; t < kDecode; ++t) {
-        Tensor q(q_d.data + t * g.cq, DType::BF16, {static_cast<std::int32_t>(g.cq), 1});
-        Tensor k(k_d.data + t * g.ck, DType::BF16, {static_cast<std::int32_t>(g.ck), 1});
-        Tensor v(v_d.data + t * g.cv, DType::BF16, {static_cast<std::int32_t>(g.cv), 1});
-        Tensor decay(decay_d.data + t * kH, DType::BF16, {kH, 1});
-        Tensor beta(beta_d.data + t * kH * kN, DType::BF16, {kH * kN, 1});
-        Tensor out(step_out.data, DType::FP32, {kH * kDv, 1});
-        dev.run(q, k, v, decay, beta, out);
-        CHECK_CUDA(cudaDeviceSynchronize());
-        ok &= compare("gdp decode step " + std::to_string(t) + " o", widen(step_out.read()), g.oracle(ost, t, 1), kH * kDv,
-                      kStepGdp, kL2Gdp);
-    }
-    ok &= compare("gdp state after decode", widen(dev.state.read()), ost.s, kDv * kDk, kStepGdp, kL2Gdp);
-    ok &= conv_state_exact("gdp conv state after decode", dev.conv.read(), ost.conv);
-    const auto saved_state = dev.state.read();
-    const auto saved_conv  = dev.conv.read();
+    // ---- batched decode: one token per slot per call, from each slot's own nonzero state. B = 6 and 4 take the
+    // whole-head recurrent shape (fused conv advance) on an 80+ SM card, B = 1..3 the 16-row shape + conv kernel.
+    ok &= g.call("decode B=6 step 0", {{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}});
+    ok &= g.call("decode B=6 step 1 (slots out of order)", {{5, 1}, {2, 1}, {0, 1}, {4, 1}, {1, 1}, {3, 1}});
+    ok &= g.call("decode B=4", {{0, 1}, {1, 1}, {2, 1}, {3, 1}});
+    ok &= g.call("decode B=3", {{3, 1}, {4, 1}, {5, 1}});
+    ok &= g.call("decode B=2", {{1, 1}, {4, 1}});
+    ok &= g.call("decode B=1", {{2, 1}});
+    // A loose host bound: max_len = T = 37 turns the chunked route on, but every row is shorter than the chunk
+    // threshold, so the recurrent kernel does all of them (rows of 1, 15 and 20 tokens) and the chunked kernels exit.
+    ok &= g.call("short rows with max_len = T", {{0, 1}, {2, 1}, {4, 20}, {5, 15}}, false, 37);
+    ok &= g.states("after decode");
 
-    // ---- prefill: 37 tokens continuing the decode state; q/k/v slices of one fused [C, T] output and decay/beta
-    // slices of one fused [H + H*n, T] output (row strides larger than the rows).
-    std::vector<std::uint16_t> fused(static_cast<std::size_t>(g.c) * kPrefill), small((kH + kH * kN) * kPrefill);
-    for (int t = 0; t < kPrefill; ++t) {
-        const int src = kDecode + t;
-        std::copy_n(g.q.begin() + src * g.cq, g.cq, fused.begin() + t * g.c);
-        std::copy_n(g.k.begin() + src * g.ck, g.ck, fused.begin() + t * g.c + g.cq);
-        std::copy_n(g.v.begin() + src * g.cv, g.cv, fused.begin() + t * g.c + g.cq + g.ck);
-        std::copy_n(g.decay.begin() + src * kH, kH, small.begin() + t * (kH + kH * kN));
-        std::copy_n(g.beta.begin() + src * kH * kN, kH * kN, small.begin() + t * (kH + kH * kN) + kH);
-    }
-    DeviceBuffer<std::uint16_t> fused_d(fused), small_d(small);
-    const Tensor fused_t(fused_d.data, DType::BF16, {static_cast<std::int32_t>(g.c), kPrefill});
-    const Tensor small_t(small_d.data, DType::BF16, {kH + kH * kN, kPrefill});
-    const Tensor q  = fused_t.slice(0, 0, static_cast<std::int32_t>(g.cq));
-    const Tensor k  = fused_t.slice(0, static_cast<std::int32_t>(g.cq), static_cast<std::int32_t>(g.ck));
-    const Tensor v  = fused_t.slice(0, static_cast<std::int32_t>(g.cq + g.ck), static_cast<std::int32_t>(g.cv));
-    const Tensor decay = small_t.slice(0, 0, kH);
-    const Tensor beta  = small_t.slice(0, kH, kH * kN);
+    // ---- a prefill row continuing a slot that was decoded: 300 tokens = 19 chunks of 16 (the last partial), two
+    // superchunks of the workspace.
+    ok &= g.call("prefill 300 continuing slot 2", {{2, 300}});
+    ok &= g.states("after prefill 300");
 
-    DeviceBuffer<float> pre_f32(std::vector<float>(static_cast<std::size_t>(kH) * kDv * kPrefill, NAN));
-    Tensor out_f32(pre_f32.data, DType::FP32, {kH * kDv, kPrefill});
-    dev.run(q, k, v, decay, beta, out_f32);
-    CHECK_CUDA(cudaDeviceSynchronize());
-    const ref::Vec o_ideal = g.oracle(ost, kDecode, kPrefill);
-    ok &= compare("gdp prefill T=37 o (FP32 out)", widen(pre_f32.read()), o_ideal, kH * kDv, kStepGdp, kL2Gdp);
-    ok &= compare("gdp state after prefill", widen(dev.state.read()), ost.s, kDv * kDk, kStepGdp, kL2Gdp);
-    ok &= conv_state_exact("gdp conv state after prefill", dev.conv.read(), ost.conv);
-    const auto state_f32_run = dev.state.read();
-    const auto conv_f32_run  = dev.conv.read();
+    // ---- mixed calls: decode rows around a prefill row (the long row in the middle), an MTP-style short row of 5
+    // (recurrent, several tokens), an empty row, and a row just over the chunk threshold.
+    ok &= g.call("mixed decode + prefill 70", {{0, 1}, {3, 70}, {1, 1}, {5, 1}});
+    ok &= g.call("mixed short 5 + 33 + empty + decode", {{4, 5}, {1, 33}, {0, 0}, {2, 1}});
+    ok &= g.call("mixed two long rows", {{0, 40}, {5, 64}, {3, 1}});
+    ok &= g.states("after mixed");
 
-    // ---- the same prefill from the same state with BF16 out: o rounds once, the state is unaffected.
-    dev.state.write(saved_state);
-    dev.conv.write(saved_conv);
-    DeviceBuffer<std::uint16_t> pre_bf16(std::vector<std::uint16_t>(static_cast<std::size_t>(kH) * kDv * kPrefill, 0xffff));
-    Tensor out_bf16(pre_bf16.data, DType::BF16, {kH * kDv, kPrefill});
-    dev.run(q, k, v, decay, beta, out_bf16);
-    CHECK_CUDA(cudaDeviceSynchronize());
-    ok &= compare("gdp prefill T=37 o (BF16 out)", widen(pre_bf16.read()), o_ideal, kH * kDv, kStepBf16, kL2Bf16);
-    ok &= same_bits("gdp state independent of the out dtype", dev.state.read(), state_f32_run);
-    ok &= same_bits("gdp conv state independent of the out dtype", dev.conv.read(), conv_f32_run);
-
-    // ---- the same prefill split 1 + 36 equals the whole call bit for bit (the conv state carries across calls).
-    dev.state.write(saved_state);
-    dev.conv.write(saved_conv);
+    // ---- the out dtype does not touch the state: a mixed call from the same state with FP32 and BF16 out.
     {
-        DeviceBuffer<float> split(std::vector<float>(static_cast<std::size_t>(kH) * kDv * kPrefill, NAN));
-        Tensor first(split.data, DType::FP32, {kH * kDv, 1});
-        Tensor rest(split.data + kH * kDv, DType::FP32, {kH * kDv, kPrefill - 1});
-        dev.run(q.slice(1, 0, 1), k.slice(1, 0, 1), v.slice(1, 0, 1), decay.slice(1, 0, 1), beta.slice(1, 0, 1), first);
-        dev.run(q.slice(1, 1, kPrefill - 1), k.slice(1, 1, kPrefill - 1), v.slice(1, 1, kPrefill - 1),
-                decay.slice(1, 1, kPrefill - 1), beta.slice(1, 1, kPrefill - 1), rest);
-        CHECK_CUDA(cudaDeviceSynchronize());
-        ok &= same_bits("gdp prefill split 1 + 36 o", split.read(), pre_f32.read());
-        ok &= same_bits("gdp prefill split 1 + 36 state", dev.state.read(), state_f32_run);
-        ok &= same_bits("gdp prefill split 1 + 36 conv state", dev.conv.read(), conv_f32_run);
+        const auto state0 = g.state_d->read();
+        const auto conv0  = g.conv_d->read();
+        const auto oracle0 = g.oracle;
+        const auto cursor0 = g.cursor;
+        ok &= g.call("mixed FP32 out", {{1, 1}, {4, 50}});
+        const auto state_f32 = g.state_d->read();
+        const auto conv_f32  = g.conv_d->read();
+        g.state_d->write(state0);
+        g.conv_d->write(conv0);
+        g.oracle = oracle0;
+        g.cursor = cursor0;
+        ok &= g.call("mixed BF16 out", {{1, 1}, {4, 50}}, true);
+        ok &= same_bits("state independent of the out dtype", g.state_d->read(), state_f32);
+        ok &= same_bits("conv state independent of the out dtype", g.conv_d->read(), conv_f32);
     }
 
-    // ---- the gated norm in front of Wo, on the kernel's own o (so it is checked alone): FP32 o with a gate that
-    // is a strided slice, then BF16 o in place.
+    // ---- splits: one sequence whole (slot 0) and split into rows across calls 1 + 40 + 5 + 54 (slot 1, shared with
+    // other rows), both from zeroed slots and the same tokens: each matches the oracle and the other.
+    g.zero_slot(0);
+    g.zero_slot(1);
+    g.q[1] = g.q[0], g.k[1] = g.k[0], g.v[1] = g.v[0], g.decay[1] = g.decay[0], g.beta[1] = g.beta[0];
+    ok &= g.states("after zeroing slots 0 and 1");
+    ok &= g.call("split: whole 100 (slot 0)", {{0, 100}});
+    const std::vector<float> whole = g.last_f32;
+    std::vector<float> split;
+    auto take = [&](int from, int count) {
+        split.insert(split.end(), g.last_f32.begin() + static_cast<std::int64_t>(from) * kH * kDv,
+                     g.last_f32.begin() + static_cast<std::int64_t>(from + count) * kH * kDv);
+    };
+    ok &= g.call("split: 1", {{1, 1}, {3, 1}});
+    take(0, 1);
+    ok &= g.call("split: 40 next to decode rows", {{5, 1}, {1, 40}, {3, 1}});
+    take(1, 40);
+    ok &= g.call("split: 5", {{1, 5}});
+    take(0, 5);
+    ok &= g.call("split: 54", {{4, 1}, {1, 54}});
+    take(1, 54);
+    ok &= compare("split 1 + 40 + 5 + 54 o equals the whole call", widen(split), widen(whole), kH * kDv, kStepGdp, kL2Gdp);
+    ok &= g.states("after splits");
+    {
+        const std::size_t ss = static_cast<std::size_t>(kH) * kDv * kDk;
+        const auto s_all     = g.state_d->read();
+        ok &= compare("split state equals the whole call's",
+                      widen(std::vector<float>(s_all.begin() + ss, s_all.begin() + 2 * ss)),
+                      widen(std::vector<float>(s_all.begin(), s_all.begin() + ss)), kDv * kDk, kStepGdp, kL2Gdp);
+    }
+
+    // ---- the gated norm in front of Wo, on a prefill's own o: FP32 o with a gate that is a strided slice, then
+    // BF16 o in place.
+    constexpr int kNormT = 37;
+    ok &= g.call("prefill 37 for the gated norm", {{3, kNormT}});
+    DeviceBuffer<float> pre_f32(g.last_f32);
+    Tensor out_f32(pre_f32.data, DType::FP32, {kH * kDv, kNormT});
+    std::vector<std::uint16_t> o_bf16_host(g.last_f32.size());
+    for (std::size_t i = 0; i < o_bf16_host.size(); ++i) { o_bf16_host[i] = to_bf16(g.last_f32[i]); }
+    DeviceBuffer<std::uint16_t> pre_bf16(o_bf16_host);
+    Tensor out_bf16(pre_bf16.data, DType::BF16, {kH * kDv, kNormT});
     const int width = kH * kDv;
-    const auto gate = random_bf16(static_cast<std::size_t>(width + 64) * kPrefill, 300, -4.0F, 4.0F);
+    const auto gate = random_bf16(static_cast<std::size_t>(width + 64) * kNormT, 300, -4.0F, 4.0F);
     const auto onorm = random_bf16(width, 301, -1.0F, 2.0F);
     DeviceBuffer<std::uint16_t> gate_d(gate), onorm_d(onorm);
-    DeviceBuffer<std::uint16_t> y_d(std::vector<std::uint16_t>(static_cast<std::size_t>(width) * kPrefill, 0xffff));
-    const Tensor gate_t = Tensor(gate_d.data, DType::BF16, {width + 64, kPrefill}).slice(0, 0, width);
+    DeviceBuffer<std::uint16_t> y_d(std::vector<std::uint16_t>(static_cast<std::size_t>(width) * kNormT, 0xffff));
+    const Tensor gate_t = Tensor(gate_d.data, DType::BF16, {width + 64, kNormT}).slice(0, 0, width);
     const Tensor onorm_t(onorm_d.data, DType::BF16, {width});
-    Tensor y_t(y_d.data, DType::BF16, {width, kPrefill});
-    std::vector<std::uint16_t> gate_rows(static_cast<std::size_t>(width) * kPrefill);
-    for (int t = 0; t < kPrefill; ++t) {
+    Tensor y_t(y_d.data, DType::BF16, {width, kNormT});
+    std::vector<std::uint16_t> gate_rows(static_cast<std::size_t>(width) * kNormT);
+    for (int t = 0; t < kNormT; ++t) {
         std::copy_n(gate.begin() + static_cast<std::size_t>(t) * (width + 64), width, gate_rows.begin() + t * width);
     }
     const double eps = 1e-5;
     ops::nemochonk_gdp_gated_norm(out_f32, gate_t, onorm_t, kH, static_cast<float>(eps), y_t, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
     ok &= compare("gdp gated norm (FP32 o)", widen(y_d.read()),
-                  ref::gated_norm(widen(pre_f32.read()), widen(gate_rows), widen(onorm), kH, kDv, eps, kPrefill), kDv,
+                  ref::gated_norm(widen(pre_f32.read()), widen(gate_rows), widen(onorm), kH, kDv, eps, kNormT), kDv,
                   kStepBf16, kL2Bf16);
-    const auto o_bf16 = pre_bf16.read();
     ops::nemochonk_gdp_gated_norm(out_bf16, gate_t, onorm_t, kH, static_cast<float>(eps), out_bf16, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
     ok &= compare("gdp gated norm (BF16 o, in place)", widen(pre_bf16.read()),
-                  ref::gated_norm(widen(o_bf16), widen(gate_rows), widen(onorm), kH, kDv, eps, kPrefill), kDv,
+                  ref::gated_norm(widen(o_bf16_host), widen(gate_rows), widen(onorm), kH, kDv, eps, kNormT), kDv,
                   kStepBf16, kL2Bf16);
 
-    // ---- a new sequence: zeroed state, one token.
-    ops::nemochonk_gdp_zero_state(dev.conv_t, dev.state_t, nullptr);
-    {
-        Tensor q0(q_d.data, DType::BF16, {static_cast<std::int32_t>(g.cq), 1});
-        Tensor k0(k_d.data, DType::BF16, {static_cast<std::int32_t>(g.ck), 1});
-        Tensor v0(v_d.data, DType::BF16, {static_cast<std::int32_t>(g.cv), 1});
-        Tensor d0(decay_d.data, DType::BF16, {kH, 1});
-        Tensor b0(beta_d.data, DType::BF16, {kH * kN, 1});
-        Tensor out(step_out.data, DType::FP32, {kH * kDv, 1});
-        dev.run(q0, k0, v0, d0, b0, out);
-        CHECK_CUDA(cudaDeviceSynchronize());
-        ref::State zero = ref::zero_state(g.dims);
-        ok &= compare("gdp first token from a zeroed state o", widen(step_out.read()), g.oracle(zero, 0, 1), kH * kDv,
-                      kStepGdp, kL2Gdp);
-        ok &= compare("gdp first token from a zeroed state, state", widen(dev.state.read()), zero.s, kDv * kDk, kStepGdp,
-                      kL2Gdp);
-        ok &= conv_state_exact("gdp first token from a zeroed state, conv state", dev.conv.read(), zero.conv);
-    }
+    // ---- a new sequence in one slot leaves the others alone: zero slot 4, decode it and two others.
+    g.zero_slot(4);
+    ok &= g.call("first token of a zeroed slot next to running slots", {{2, 1}, {4, 1}, {5, 1}});
+    ok &= g.states("after a zeroed slot's first token");
     return ok;
 }
 
@@ -432,17 +536,21 @@ bool refuses(const char* label, void (*call)()) {
 }
 
 // Plausible tensors at fake addresses: validation runs before any launch, so nothing is dereferenced.
-void gdp_with(const ops::NemochonkGdpDims& dims, std::int32_t conv_rows) {
+void gdp_with(const ops::NemochonkGdpDims& dims, std::int32_t conv_rows, std::int32_t max_len = 1,
+              std::int32_t begin_count = 2, std::size_t workspace = 0) {
     auto* p    = reinterpret_cast<void*>(0x1000000);
     const int H = dims.heads, dk = dims.key_dim, dv = dims.value_dim, n = dims.householder, K = dims.conv_kernel;
+    constexpr int T = 64;
     auto at = [&](std::size_t mb) { return static_cast<void*>(static_cast<char*>(p) + (mb << 20)); };
-    Tensor q(at(0), DType::BF16, {H * dk, 1}), k(at(1), DType::BF16, {H * n * dk, 1}), v(at(2), DType::BF16, {H * n * dv, 1});
+    Tensor q(at(0), DType::BF16, {H * dk, T}), k(at(1), DType::BF16, {H * n * dk, T}), v(at(2), DType::BF16, {H * n * dv, T});
     Tensor wq(at(3), DType::BF16, {K, H * dk}), wk(at(4), DType::BF16, {K, H * n * dk}), wv(at(5), DType::BF16, {K, H * n * dv});
-    Tensor decay(at(6), DType::BF16, {H, 1}), beta(at(7), DType::BF16, {H * n, 1});
+    Tensor decay(at(6), DType::BF16, {H, T}), beta(at(7), DType::BF16, {H * n, T});
     Tensor a(at(8), DType::BF16, {H}), b(at(9), DType::BF16, {H});
-    Tensor conv(at(10), DType::BF16, {conv_rows, K - 1});
-    Tensor state(at(20), DType::FP32, {dk, dv, H}), out(at(30), DType::FP32, {H * dv, 1});
-    ops::nemochonk_gdp(q, k, v, wq, wk, wv, decay, beta, a, b, dims, conv, state, out, nullptr);
+    Tensor begin(at(10), DType::I32, {begin_count}), slot(at(11), DType::I32, {1});
+    Tensor conv(at(12), DType::BF16, {conv_rows, K - 1, 2});
+    Tensor state(at(40), DType::FP32, {dk, dv, H, 2}), out(at(60), DType::FP32, {H * dv, T});
+    Tensor ws = workspace > 0 ? Tensor(at(80), DType::U8, {static_cast<std::int32_t>(workspace)}) : Tensor{};
+    ops::nemochonk_gdp(q, k, v, wq, wk, wv, decay, beta, a, b, dims, begin, slot, max_len, conv, state, out, ws, nullptr);
 }
 
 } // namespace
@@ -473,6 +581,19 @@ int main() {
     ok &= refuses("nemochonk_gdp with a conv state of the wrong width", [] {
         ops::NemochonkGdpDims d;
         gdp_with(d, static_cast<std::int32_t>(ops::nemochonk_gdp_conv_channels(d)) - 1);
+    });
+    ok &= refuses("nemochonk_gdp with max_len above T", [] {
+        ops::NemochonkGdpDims d;
+        gdp_with(d, static_cast<std::int32_t>(ops::nemochonk_gdp_conv_channels(d)), 65);
+    });
+    ok &= refuses("nemochonk_gdp with row_begin not [B+1]", [] {
+        ops::NemochonkGdpDims d;
+        gdp_with(d, static_cast<std::int32_t>(ops::nemochonk_gdp_conv_channels(d)), 1, 3);
+    });
+    ok &= refuses("nemochonk_gdp with a workspace smaller than nemochonk_gdp_workspace_bytes", [] {
+        ops::NemochonkGdpDims d;
+        const std::size_t need = ops::nemochonk_gdp_workspace_bytes(d, 64, 1, 64);
+        gdp_with(d, static_cast<std::int32_t>(ops::nemochonk_gdp_conv_channels(d)), 64, 2, need - 16);
     });
     ok &= refuses("nemochonk_gdp_gated_norm with heads not dividing the rows", [] {
         Tensor o(reinterpret_cast<void*>(0x1000000), DType::FP32, {1536, 1});

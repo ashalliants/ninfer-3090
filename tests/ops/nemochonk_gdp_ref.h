@@ -13,7 +13,10 @@
 //   conv weights [rows][K]          the checkpoint's *_conv1d.weight
 //   conv state   [K-1][C]           row j = the (j+1)-th oldest of the last K-1 conv inputs, channels q | k | v
 //   state        [H][dv][dk]        S_h[r][j]
+// A batched call's per-slot state (conv_states [C, K-1, slots], states [dk, dv, H, slots]) is one State per slot,
+// slot-major: slot s's State is exactly the s-th [K-1][C] / [H][dv][dk] block of those tensors.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -159,6 +162,37 @@ inline Vec gdp(const Vec& q, const Vec& k, const Vec& v, const Vec& wq, const Ve
                 out[ti * H * dv + h * dv + r] = dot / std::sqrt(static_cast<double>(dk));
             }
         }
+    }
+    return out;
+}
+
+/** One row of a batched call: columns [begin, end) of the call, continuing slot `slot`. */
+struct Row {
+    std::int64_t begin, end, slot;
+};
+
+/**
+ * The batched GDP of include/ninfer/ops/nemochonk_gdp.h: each row runs gdp() over its columns, continuing
+ * slots[row.slot] (updated). Inputs are the call's [T][rows] arrays; returns o [T][H*dv]. Rows must cover
+ * disjoint columns and name distinct slots; columns no row covers are left 0.
+ */
+inline Vec gdp_rows(const Vec& q, const Vec& k, const Vec& v, const Vec& wq, const Vec& wk, const Vec& wv,
+                    const Vec& decay_in, const Vec& beta_in, const Vec& a_log, const Vec& dt_bias, const Dims& g,
+                    std::vector<State>& slots, const std::vector<Row>& rows, std::int64_t t) {
+    const std::int64_t H = g.heads, dv = g.dv, n = g.n;
+    Vec out(static_cast<std::size_t>(t * H * dv), 0.0);
+    auto slice = [](const Vec& x, std::int64_t width, std::int64_t t0, std::int64_t count) {
+        return Vec(x.begin() + t0 * width, x.begin() + (t0 + count) * width);
+    };
+    for (const Row& r : rows) {
+        if (r.begin < 0 || r.end < r.begin || r.end > t || r.slot < 0 || r.slot >= static_cast<std::int64_t>(slots.size()))
+            throw std::invalid_argument("nemochonk_gdp_ref::gdp_rows: bad row");
+        const std::int64_t len = r.end - r.begin;
+        if (len == 0) continue;
+        const Vec o = gdp(slice(q, g.cq(), r.begin, len), slice(k, g.ck(), r.begin, len), slice(v, g.cv(), r.begin, len),
+                          wq, wk, wv, slice(decay_in, H, r.begin, len), slice(beta_in, H * n, r.begin, len), a_log,
+                          dt_bias, g, slots[static_cast<std::size_t>(r.slot)], len);
+        std::copy(o.begin(), o.end(), out.begin() + r.begin * H * dv);
     }
     return out;
 }

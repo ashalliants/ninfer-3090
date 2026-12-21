@@ -271,6 +271,112 @@ void bf16_wide_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::
     for (auto* p : devices) { cudaFree(p); }
 }
 
+// --- BF16 vocabulary heads (K = 3072, at least 32768 rows: the persistent head mapping at 1 to 16 columns) ---
+
+// A hashed BF16 weight (full mantissas, so a change of summation order changes the bits): value of row r, column i
+// of a segment seeded `seed`. The weights are made on the fly, a slab at a time, so a 1.6 GB head needs no host copy.
+std::uint16_t head_bits(std::uint32_t seed, std::int32_t r, std::int32_t i) {
+    std::uint32_t h = static_cast<std::uint32_t>(r) * 0x9E3779B9U ^ static_cast<std::uint32_t>(i) * 0x85EBCA6BU ^ seed * 0xC2B2AE35U;
+    h ^= h >> 16;
+    h *= 0x7FEB352DU;
+    h ^= h >> 15;
+    h *= 0x846CA68BU;
+    h ^= h >> 16;
+    const float u = static_cast<float>(h >> 8) * (1.0F / 16777216.0F) * 2.0F - 1.0F; // [-1, 1)
+    return f32_to_bf16(0.05F * u);
+}
+
+std::uint16_t* device_head_segment(std::int32_t rows, std::int32_t k, std::uint32_t seed) {
+    std::uint16_t* p = nullptr;
+    if (cudaMalloc(&p, static_cast<std::size_t>(rows) * k * 2) != cudaSuccess) { throw std::runtime_error("head allocation failed"); }
+    constexpr std::int32_t kSlab = 4096;
+    std::vector<std::uint16_t> slab(static_cast<std::size_t>(kSlab) * k);
+    for (std::int32_t r0 = 0; r0 < rows; r0 += kSlab) {
+        const std::int32_t n = std::min(kSlab, rows - r0);
+        for (std::int32_t r = 0; r < n; ++r) {
+            for (std::int32_t i = 0; i < k; ++i) { slab[static_cast<std::size_t>(r) * k + i] = head_bits(seed, r0 + r, i); }
+        }
+        if (cudaMemcpy(p + static_cast<std::size_t>(r0) * k, slab.data(), static_cast<std::size_t>(n) * k * 2, cudaMemcpyHostToDevice) !=
+            cudaSuccess) {
+            throw std::runtime_error("head upload failed");
+        }
+    }
+    return p;
+}
+
+// Segments of `rows` (at least 32768 in all, K = 3072): every width 1..16 within the FP64 bound on sampled rows,
+// every column of every width bitwise equal to the 16-column call's (column invariance), and every output bitwise
+// equal to the narrow mapping's on the same rows (a segment's first rows alone, a call too small for the head
+// mapping): the head mapping keeps projection_fp32's bits.
+void bf16_head_case(const std::vector<std::int32_t>& rows, std::uint32_t seed) {
+    constexpr std::int32_t k = 3072, kMaxT = 16;
+    std::vector<std::uint16_t*> devices;
+    std::vector<Tensor> tensors;
+    std::vector<std::int32_t> begin;
+    std::int32_t n = 0;
+    std::string label;
+    for (std::size_t s = 0; s < rows.size(); ++s) {
+        devices.push_back(device_head_segment(rows[s], k, seed + static_cast<std::uint32_t>(s)));
+        tensors.push_back(Tensor(devices.back(), DType::BF16, {k, rows[s]}));
+        begin.push_back(n);
+        n += rows[s];
+        label += (label.empty() ? "" : "+") + std::to_string(rows[s]);
+    }
+    std::vector<const Tensor*> weights;
+    for (const auto& t : tensors) { weights.push_back(&t); }
+    const WeightAt w = [&](std::int32_t r, std::int32_t i) {
+        std::size_t s = 0;
+        while (s + 1 < begin.size() && r >= begin[s + 1]) { ++s; }
+        return static_cast<double>(bf16_to_f32(head_bits(seed + static_cast<std::uint32_t>(s), r - begin[s], i)));
+    };
+    std::vector<std::uint16_t> bits;
+    std::vector<float> values;
+    random_activations(k, kMaxT, seed + 101, bits, values);
+    auto* dx    = device(bits);
+    float* dout = nullptr;
+    if (cudaMalloc(&dout, sizeof(float) * static_cast<std::size_t>(n) * kMaxT) != cudaSuccess) {
+        throw std::runtime_error("head output allocation failed");
+    }
+    const auto run = [&](std::span<const Tensor* const> ws, std::int32_t rows_out, std::int32_t t) {
+        Tensor x(dx, DType::BF16, {k, t}), out(dout, DType::FP32, {rows_out, t});
+        ninfer::ops::projection_fp32(x, ws, out, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error("projection bf16 head failed"); }
+        std::vector<float> host(static_cast<std::size_t>(rows_out) * t);
+        cudaMemcpy(host.data(), dout, host.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        return host;
+    };
+    const std::string tag = "bf16 head N=" + label + " K=3072";
+    const std::vector<float> widest = run(weights, n, kMaxT);
+    std::vector<std::int32_t> sampled;
+    for (std::int32_t r = 0; r < n; r += 997) { sampled.push_back(r); }
+    for (const std::int32_t b : begin) { sampled.push_back(b); }
+    sampled.push_back(n - 1);
+    verify(tag + " T=16", widest, w, values, n, k, kMaxT, sampled);
+    for (std::int32_t t = 1; t < kMaxT; ++t) {
+        const std::vector<float> got = run(weights, n, t);
+        check(std::memcmp(got.data(), widest.data(), sizeof(float) * got.size()) == 0,
+              tag + " T=" + std::to_string(t) + ": every column equals the 16-column call's");
+    }
+    // The narrow mapping on each segment's first rows (fewer than 32768: not the head mapping).
+    for (const std::int32_t t : {1, 2, 4, 5, 8, 9, 16}) {
+        for (std::size_t s = 0; s < rows.size(); ++s) {
+            const std::int32_t m = std::min<std::int32_t>(4096, rows[s]);
+            const Tensor part(devices[s], DType::BF16, {k, m});
+            const Tensor* one[] = {&part};
+            const std::vector<float> narrow = run(one, m, t);
+            bool same = true;
+            for (std::int32_t c = 0; c < t; ++c) {
+                same = same && std::memcmp(narrow.data() + static_cast<std::size_t>(c) * m,
+                                           widest.data() + static_cast<std::size_t>(c) * n + begin[s], sizeof(float) * m) == 0;
+            }
+            check(same, tag + " T=" + std::to_string(t) + " segment " + std::to_string(s) + ": bitwise the narrow mapping's");
+        }
+    }
+    cudaFree(dx);
+    cudaFree(dout);
+    for (auto* p : devices) { cudaFree(p); }
+}
+
 // --- the GGML heads (IQ4_XS, Q6_K, Q5_K) ---------------------------------------------------------
 
 // The contract's Q8_1 cast of BF16 values [t][k], host side: per 32 values d = amax / 127 and
@@ -471,7 +577,9 @@ void bench_bf16(std::int32_t n, std::int32_t k, std::int32_t t) {
     cudaEventSynchronize(b);
     float ms = 0;
     cudaEventElapsedTime(&ms, a, b);
-    std::cout << "bench bf16 N=" << n << " K=" << k << " T=" << t << ": " << 1000.0 * ms / kIters << " us per call\n";
+    const double us = 1000.0 * ms / kIters;
+    std::cout << "bench bf16 N=" << n << " K=" << k << " T=" << t << ": " << us << " us per call, "
+              << 2.0 * n * k / (us * 1000.0) << " GB/s of weights\n";
     cudaEventDestroy(a);
     cudaEventDestroy(b);
     cudaFree(dw);
@@ -504,6 +612,10 @@ int main() {
         bf16_case({7, 300}, 8192, 65); // K at its limit
         bf16_wide_case({384}, 5120, 4096, 66);
         bf16_wide_case({7, 300}, 8192, 70, 67);
+        // NemoChonk's head (the persistent head mapping at 1 to 16 columns), then a two-segment call of the same
+        // mapping, each checked bitwise against the narrow mapping.
+        bf16_head_case({262144}, 81);
+        bf16_head_case({20000, 20000}, 83);
         {
             // A K past 8192 is refused.
             const std::int32_t k_bad = 8200;
@@ -530,6 +642,10 @@ int main() {
                 bench_bf16(32, 5120, t);    // the indexer's weights projection
                 bench_bf16(4096, 1280, t);  // the indexer's query projection
                 bench_bf16(384, 2560, t);   // (Flash-Next's router, narrow mapping at T < 64, for scale)
+            }
+            for (const std::int32_t t : {1, 2, 4, 8, 16}) {
+                bench_bf16(262144, 3072, t); // NemoChonk's head (the head mapping)
+                bench_bf16(512, 3072, t);    // NemoChonk's router
             }
         }
         for (const QType format : {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K}) {
