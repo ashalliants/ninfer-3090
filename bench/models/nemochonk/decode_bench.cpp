@@ -170,6 +170,13 @@ int main(int argc, char** argv) try {
     std::vector<std::mt19937> rng;
     std::vector<std::int32_t> next(args.lanes);
     std::vector<float> logits(std::size_t(vocab) * args.lanes);
+    // The logits, on the forward's stream: it is non-blocking, so a plain cudaMemcpy would not wait for the call.
+    const auto download = [&](const ninfer::Tensor& out, std::size_t floats) {
+        if (cudaMemcpyAsync(logits.data(), out.data, floats * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            throw std::runtime_error("logits download failed");
+        }
+    };
     for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
         rng.emplace_back(1234 + lane);
         std::uniform_int_distribution<std::int32_t> token(1000, vocab - 1);
@@ -186,7 +193,7 @@ int main(int argc, char** argv) try {
         }
         const nc::ForwardRow row{.slot = std::int32_t(lane), .start = 0, .tokens = prompt};
         const ninfer::Tensor& out = forward->run(std::span<const nc::ForwardRow>(&row, 1));
-        cudaMemcpy(logits.data(), out.data, std::size_t(vocab) * 4, cudaMemcpyDeviceToHost);
+        download(out, std::size_t(vocab));
         next[lane] = sample(logits.data(), vocab, rng.back());
     }
 
@@ -196,7 +203,7 @@ int main(int argc, char** argv) try {
             rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = std::span(&next[lane], 1)});
         }
         const ninfer::Tensor& out = forward->run(rows);
-        cudaMemcpy(logits.data(), out.data, logits.size() * 4, cudaMemcpyDeviceToHost);
+        download(out, logits.size());
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
             next[lane] = sample(logits.data() + std::size_t(lane) * vocab, vocab, rng[lane]);
         }
