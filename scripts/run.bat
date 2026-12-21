@@ -12,6 +12,7 @@ rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
 rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): text only, one request (NINFER_CONCURRENCY=1-8: that many)
+rem   nemochonk         tuned (default)      <- Mistral 5 NemoChonk-Nano-95B-A7B, official MXFP4 (preview): one request, text only
 rem
 rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
 rem measured on a Tesla V100 under Linux only (scripts/run-v100.sh), never on Windows or an RTX 3090,
@@ -236,6 +237,11 @@ if /i "%MODEL_KEY%"=="glimmer15" (
   set "TITLE=Muse Glimmer 1.5 30B"
   goto :model_known
 )
+if /i "%MODEL_KEY%"=="nemochonk" (
+  set "ARTIFACT=nemochonk-mxfp4.ninfer"
+  set "TITLE=NemoChonk-Nano-95B-A7B (Mistral 5 Nano)"
+  goto :model_known
+)
 if /i "%MODEL_KEY%"=="qwen4-35b-a3b" goto :model_v100_only
 echo Unknown model: %MODEL_KEY% 1>&2
 call :usage 1>&2
@@ -257,9 +263,12 @@ echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINF
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
 echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
-choice /c 123456 /n /m "Choose 1-6: "
+echo   7  Mistral 5 NemoChonk-Nano-95B-A7B  (preview: one request at a time, text only; keep the model on NVMe)
+choice /c 1234567 /n /m "Choose 1-7: "
 if errorlevel 255 exit /b 2
-if errorlevel 6 (
+if errorlevel 7 (
+  set "MODEL_KEY=nemochonk"
+) else if errorlevel 6 (
   set "MODEL_KEY=glimmer15"
 ) else if errorlevel 5 (
   set "MODEL_KEY=qwen38-27b-qad"
@@ -351,6 +360,7 @@ if /i "%MODEL_KEY%/%PROFILE%"=="qwen36-35b-a3b/tuned" goto :profile_35b_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next/tuned" goto :profile_flash_next
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next-iq3/tuned" goto :profile_flash_next
 if /i "%MODEL_KEY%/%PROFILE%"=="glimmer15/tuned" goto :profile_glimmer
+if /i "%MODEL_KEY%/%PROFILE%"=="nemochonk/tuned" goto :profile_nemochonk
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/int8" goto :profile_27b_int8
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/c8" goto :profile_27b_c8
 echo Model %MODEL_KEY% has no profile %PROFILE% 1>&2
@@ -784,6 +794,59 @@ if "%FIT%"=="1" set "FIT_ARGS= --fit-context %FIT_FLOOR%"
 set "PROFILE_ARGS=--max-concurrency %CONCURRENCY% --max-context %CONTEXT% --kv-capacity %CONTEXT%%GLIMMER_DRAFT_ARGS%%OVERRIDE_ARGS%%SPEC_ARGS%%FIT_ARGS%"
 set "LABEL=C%CONCURRENCY%  ^|  %CONTEXT_WORD% %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%  ^|  text only"
 if /i "%SPEC%"=="dflash2" set "HINT=Longer context? Set NINFER_SPEC=none: 262,144 tokens, slower decode."
+call :reasoning_loop_guard || exit /b 2
+if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"
+if not "%NINFER_MIN_P%"=="" if /i not "%NINFER_MIN_P%"=="default" set "FN_SAMPLING_ARGS=--min-p %NINFER_MIN_P%"
+if not "%NINFER_PRESENCE_PENALTY%"=="" if /i not "%NINFER_PRESENCE_PENALTY%"=="default" set "FN_SAMPLING_ARGS=%FN_SAMPLING_ARGS% --presence-penalty %NINFER_PRESENCE_PENALTY%"
+if defined FN_SAMPLING_ARGS set "PROFILE_ARGS=%PROFILE_ARGS% %FN_SAMPLING_ARGS%"
+goto :launch
+
+:profile_nemochonk
+rem Mistral 5 NemoChonk-Nano-95B-A7B (docs\maintainer\nemochonk-model.md), the official MXFP4 experts
+rem unchanged. Its route serves one request at a time, text only, BF16 KV and no speculation, and refuses
+rem every option it would ignore (--fit-context among them), so the launcher passes only the context, the
+rem KV pool equal to it and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense
+rem weights live on the card; the 44.6 GiB of routed experts stay in the model file and are read through
+rem a pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB sizes it) into a VRAM tier sized from
+rem what is left. 65,536 tokens of context cost about 0.35 GB of FP8 attention stores; NINFER_CONTEXT
+rem changes it. Mistral's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
+rem PROFILE is renamed so the tuned block's vision, host cache and sampling guard are not applied.
+set "PROFILE=nemochonk"
+set "SPEC=none"
+if "%NINFER_SPEC%"=="" goto :nemochonk_spec_done
+if /i "%NINFER_SPEC%"=="none" goto :nemochonk_spec_done
+echo nemochonk has no speculative decoding yet: clear NINFER_SPEC ^(got %NINFER_SPEC%^) 1>&2
+exit /b 2
+:nemochonk_spec_done
+if "%NINFER_CONCURRENCY%"=="" goto :nemochonk_lanes_done
+if "%NINFER_CONCURRENCY%"=="1" goto :nemochonk_lanes_done
+echo nemochonk serves one request at a time: NINFER_CONCURRENCY must be 1, got %NINFER_CONCURRENCY% 1>&2
+exit /b 2
+:nemochonk_lanes_done
+if "%NINFER_VISION%"=="" goto :nemochonk_vision_done
+if /i "%NINFER_VISION%"=="off" goto :nemochonk_vision_done
+if /i "%NINFER_VISION%"=="on" (
+  echo nemochonk is text only: this build has no vision tower for it ^(clear NINFER_VISION^) 1>&2
+  exit /b 2
+)
+echo NINFER_VISION must be on or off, got %NINFER_VISION% 1>&2
+exit /b 2
+:nemochonk_vision_done
+set "PROFILE_FILE=%PROFILES_DIR%\nemochonk-tuned.json"
+call :read_profile || exit /b 1
+set "CONTEXT=65536"
+if not "%NINFER_CONTEXT%"=="" set "CONTEXT=%NINFER_CONTEXT%"
+if "%NINFER_KV_CAPACITY%"=="" goto :nemochonk_kv_done
+if "%NINFER_KV_CAPACITY%"=="%CONTEXT%" goto :nemochonk_kv_done
+echo nemochonk keeps one context: NINFER_KV_CAPACITY must equal the context ^(%CONTEXT%^); set NINFER_CONTEXT instead 1>&2
+exit /b 2
+:nemochonk_kv_done
+call :tuned_overrides
+set "PROFILE_ARGS=--max-concurrency 1 --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%"
+set "LABEL=one request  ^|  context %CONTEXT%  ^|  BF16 KV  ^|  no speculation  ^|  text only"
+set "NEMOCHONK_CACHE_MIB=8192"
+if not "%NINFER_EXPERT_CACHE_MIB%"=="" set "NEMOCHONK_CACHE_MIB=%NINFER_EXPERT_CACHE_MIB%"
+set "PREFILL_NOTE=Routed experts (44.6 GiB) are read from the model file as tokens need them, through a pinned RAM cache (%NEMOCHONK_CACHE_MIB% MiB, NINFER_EXPERT_CACHE_MIB) and a VRAM tier: keep the model on NVMe"
 call :reasoning_loop_guard || exit /b 2
 if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"
 if not "%NINFER_MIN_P%"=="" if /i not "%NINFER_MIN_P%"=="default" set "FN_SAMPLING_ARGS=--min-p %NINFER_MIN_P%"
@@ -1235,6 +1298,7 @@ echo   qwen36-35b-a3b   tuned (default)
 echo   qwen38-flash-next tuned (default)   (preview)
 echo   qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)
 echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
+echo   nemochonk        tuned (default)   (Mistral 5 NemoChonk-Nano-95B-A7B, preview: one request, text only)
 exit /b 0
 
 :pass_value

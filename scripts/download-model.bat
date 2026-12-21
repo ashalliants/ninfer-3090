@@ -48,6 +48,11 @@ rem                    the model and its .part-0001 (36.8 GiB together) and a 20
 rem                    asked about like Flash-Next's. Served on a Tesla V100 under Linux only
 rem                    (scripts/run-v100.sh); it has not been run on Windows or an RTX 3090, and
 rem                    run.bat does not serve it.
+rem   nemochonk        Mistral 5 NemoChonk-Nano-95B-A7B (RTX 3090, preview), 55.7 GiB in two files: the
+rem                    official MXFP4 checkpoint converted losslessly, its routed experts byte for byte,
+rem                    with the MTP layer (WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090). The experts are
+rem                    read from the files while it serves, so keep them on NVMe. Text only, one request
+rem                    at a time. Serve it with run.bat nemochonk.
 rem
 rem To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
 rem the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
@@ -68,7 +73,8 @@ rem Uses aria2c (16 parallel ranges) when it is on PATH, since single-stream cur
 rem artifacts has been observed to throttle to ~1 MB/s or stall outright; falls back to curl
 rem otherwise. Install it with `winget install aria2.aria2` or `choco install aria2` to opt in.
 
-rem Only the qwen38-flash-next models and qwen4-35b-a3b have continuation parts and an n-gram volume.
+rem Only the qwen38-flash-next models, qwen4-35b-a3b and nemochonk have continuation parts; all but
+rem nemochonk have an n-gram volume.
 rem Cleared here because setlocal inherits the caller's environment. NGRAM_GIB, NGRAM_FREE and
 rem NGRAM_TITLE describe the volume in the messages (Flash-Next's unless a block sets them); MODEL_KEY
 rem is the name the closing lines tell the user to start.
@@ -93,6 +99,7 @@ if /i "%~1"=="qwen4-35b-a3b-iq4-xs" goto :model_qwen4_35b_a3b_iq4_xs
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
 if /i "%~1"=="glimmer15" goto :model_glimmer15
+if /i "%~1"=="nemochonk" goto :model_nemochonk
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
 goto :usage_error
@@ -112,11 +119,13 @@ echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Lin
 echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo   A = Qwen4-35B-A3B UD-IQ4_XS        qwen4-35b-a3b-iq4-xs   (RTX 3090, needs 32 GB of RAM; smaller and faster)
 echo   B = Muse Glimmer 1.5 30B           glimmer15   (RTX 3090, text only)
+echo   C = Mistral 5 NemoChonk 95B-A7B    nemochonk   (RTX 3090, preview, text only; 56 GiB, keep it on NVMe)
 echo.
-choice /c 1234567890AB /n /m "Choose 1-9, 0, A or B: "
+choice /c 1234567890ABC /n /m "Choose 1-9, 0, A, B or C: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 13 goto :model_nemochonk
 if errorlevel 12 goto :model_glimmer15
 if errorlevel 11 goto :model_qwen4_35b_a3b_iq4_xs
 if errorlevel 10 goto :model_qwen4_35b_a3b_q4_k_xl
@@ -154,6 +163,7 @@ echo   qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)
 echo   inkling2-mini
 echo   qwen4-35b-a3b (Tesla V100, Linux)
 echo   glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)
+echo   nemochonk (RTX 3090, Mistral 5 NemoChonk-Nano-95B-A7B, preview)
 exit /b 0
 
 :model_qwen38_27b
@@ -320,6 +330,23 @@ set "REVISION=36da0f3a4783bcb8d763a2c7ba25631b739fd22f"
 set "EXPECTED_SIZE=19597438208"
 set "EXPECTED_SHA256=1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a"
 set "LABEL=the Muse Glimmer 1.5 30B model (18.3 GiB)"
+set "TESTS_VARIABLE="
+goto :model_selected
+
+rem Mistral's NemoChonk-Nano-95B-A7B (Mistral 5 Ecosystem Open-Weight License), the official MXFP4 experts
+rem unchanged, with the MTP layer. Text only; served by run.bat nemochonk. The model file and its part are
+rem pinned to the revision that uploaded them.
+:model_nemochonk
+set "ARTIFACT=nemochonk-mxfp4.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=NemoChonk-Nano-95B-A7B-NInfer-3090"
+set "REVISION=cf8e8183b97d1158ed2d73a0025a08dcf0506689"
+set "EXPECTED_SIZE=32000000000"
+set "EXPECTED_SHA256=321ba2d08c948ca6b72210a4bfce671cf7262ca61cc87c35e4089c92ac69867e"
+set "PART_COUNT=1"
+set "PART_1_SIZE=27800478464"
+set "PART_1_SHA256=4ac117965b60cb62cb495237d2a70075ce7f100b6985ed0df55d05ff44a1da62"
+set "LABEL=the NemoChonk-Nano-95B-A7B model (55.7 GiB in two files)"
 set "TESTS_VARIABLE="
 goto :model_selected
 

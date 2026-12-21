@@ -13,6 +13,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | Tokenizer (Tekken v15) | Runtime `Pipeline::Tekken`; identical to mistral_common on 340 texts and 22 chats (`ninfer_nemochonk_tokenizer_test`) |
 | Chat template | `tools/chat_templates/mistral5.jinja`, byte-identical to mistral_common's V15 on 22 conversations (`ninfer_mistral5_chat_template_test`) |
 | Converter | `--recipe nemochonk`, exact (`tests/convert/test_nemochonk.py`; the real artifact checked byte for byte) |
+| Published artifact | [WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090) @ `cf8e8183` (source revision `001e8a39`), card in [`model-cards/`](../../model-cards/NemoChonk-Nano-95B-A7B-NInfer-3090/README.md); `scripts/download-model.{sh,bat} nemochonk` fetches it and `scripts/run.{sh,bat} nemochonk` serves it |
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
