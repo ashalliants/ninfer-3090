@@ -194,18 +194,25 @@ ExpertPlacement::Fault ExpertPlacement::fault(std::uint32_t key, std::span<const
     if (key >= keys() || !absent(key)) { throw std::logic_error("nemochonk expert placement: faulting a record that is not in the file"); }
     if (routed.size() * 64 < experts_) { throw std::invalid_argument("nemochonk expert placement: the routed mask is shorter than a bank"); }
     const std::uint32_t bank = key / experts_;
-    // A settled free slot first: nothing to evict.
-    for (std::size_t i = free_slots_.size(); i-- > 0;) {
-        const std::uint32_t s = free_slots_[i];
-        if (settled_[s] == 0) { continue; }
-        free_slots_.erase(free_slots_.begin() + static_cast<std::ptrdiff_t>(i));
-        settled_[s]    = 0;
-        slot_of_[key]  = static_cast<std::int32_t>(s);
-        slot_key_[s]   = static_cast<std::int32_t>(key);
-        referenced_[s] = 1;
-        ++stats_.faults;
-        recheck(key);
-        return {s, kNoEviction};
+    // A settled free slot: nothing to evict. The demotions need about spare_slots free, so a fault takes one only
+    // beyond those, or when nothing can be evicted.
+    const auto take_free = [&]() -> std::int64_t {
+        for (std::size_t i = free_slots_.size(); i-- > 0;) {
+            const std::uint32_t s = free_slots_[i];
+            if (settled_[s] == 0) { continue; }
+            free_slots_.erase(free_slots_.begin() + static_cast<std::ptrdiff_t>(i));
+            settled_[s]    = 0;
+            slot_of_[key]  = static_cast<std::int32_t>(s);
+            slot_key_[s]   = static_cast<std::int32_t>(key);
+            referenced_[s] = 1;
+            ++stats_.faults;
+            recheck(key);
+            return s;
+        }
+        return -1;
+    };
+    if (free_slots_.size() > options_.spare_slots) {
+        if (const std::int64_t s = take_free(); s >= 0) { return {static_cast<std::uint32_t>(s), kNoEviction}; }
     }
     // Two turns of the hand: the first clears the reference bits it passes, so the second finds a victim unless
     // every slot is free, in transit or routed by this call.
@@ -229,6 +236,7 @@ ExpertPlacement::Fault ExpertPlacement::fault(std::uint32_t key, std::span<const
         recheck(key);
         return {s, v};
     }
+    if (const std::int64_t s = take_free(); s >= 0) { return {static_cast<std::uint32_t>(s), kNoEviction}; }
     throw std::runtime_error("nemochonk expert placement: no slot to fault a record into (every slot is free, in transit or routed)");
 }
 

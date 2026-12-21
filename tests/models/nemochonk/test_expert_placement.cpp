@@ -353,7 +353,17 @@ void partial() {
     check(not_absent, "faulting a record that is not in the file is refused");
 
     // Random rounds: `lag` batches may be in flight before the oldest lands (copies slower than a round).
-    const auto simulate = [](nc::ExpertPlacement& p, Fake& fake, std::size_t lag, unsigned seed, const std::string& label) {
+    // Rounds that end with one of the hottest records (each bank's three lowest ids) in the file.
+    std::uint32_t hot_absent_rounds = 0;
+    const auto hot_absent = [](const nc::ExpertPlacement& p) {
+        bool any = false;
+        for (std::uint32_t b = 0; b < 4; ++b) {
+            for (std::uint32_t e = 0; e < 3; ++e) { any = any || p.absent(b * 24 + e); }
+        }
+        return any;
+    };
+    const auto simulate = [&](nc::ExpertPlacement& p, Fake& fake, std::size_t lag, unsigned seed, const std::string& label) {
+    hot_absent_rounds = 0;
     std::mt19937 rng(seed);
     std::uniform_real_distribution<double> unit(0, 1);
     for (int round = 0; round < 800; ++round) {
@@ -373,6 +383,7 @@ void partial() {
         fake.boundary(when);
         fake.invariants(when);
         if (failures != 0) { return; }
+        hot_absent_rounds += round >= 100 && hot_absent(p) ? 1 : 0;
     }
     fake.complete_all();
     fake.invariants(label + " drained");
@@ -383,13 +394,13 @@ void partial() {
     if (failures != 0) { return; }
     check(fake.faults == p.stats().faults && p.stats().faults > 100, "records were faulted in, and counted");
     check(p.stats().promotions > 0 && p.stats().drops + p.stats().demotions > 0, "records moved into and out of the frames");
-    std::uint32_t hot_present = 0;
-    for (std::uint32_t b = 0; b < 4; ++b) {
-        for (std::uint32_t e = 0; e < 3; ++e) { hot_present += p.absent(b * 24 + e) ? 0 : 1; }
-    }
-    check(hot_present == 12, "the hottest records (lowest ids) are not in the file after the routes");
+    // Twelve frames for twelve hot records leave no room to spare, so some are in the file now and then. Measured on
+    // this seed: 165 rounds of 700; 208 with the policy before faults reused free slots and the moves were bounded,
+    // 224 when faults took free slots before the demotions could, 286 when they never did unless forced.
+    check(hot_absent_rounds <= 175, "after 100 warm rounds the hottest records are in the file in at most 175 of 700 rounds (" +
+                                        std::to_string(hot_absent_rounds) + ")");
 
-    // At exactly min_partial_slots, with copies lagging up to six boundaries: the moves must never hold so many slots
+    // At exactly min_partial_slots, with copies lagging up to ten boundaries: the moves must never hold so many slots
     // that a fault finds nothing to evict (fault() throws then, which a real call turns into a trap).
     nc::ExpertPlacementOptions tight = options;
     tight.slots                      = nc::ExpertPlacement::min_partial_slots(24, 2, 2);
@@ -398,7 +409,7 @@ void partial() {
     tight_fake.banks = 4;
     bool threw       = false;
     try {
-        simulate(q, tight_fake, 6, 91, "tight");
+        simulate(q, tight_fake, 10, 91, "tight");
     } catch (const std::runtime_error& e) {
         threw = true;
         std::fprintf(stderr, "tight: %s\n", e.what());
