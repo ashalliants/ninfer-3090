@@ -768,6 +768,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             } else {
                 state.drafts_ready.record(state.execution.device.stream);
             }
+            // A tree round too: column n's input is node n's own token (drafts[n-1]), whose logits
+            // score node n's children. The prefix comes from attention: frame.tree_masks lets
+            // column n see only its ancestors' columns, and frame.target_rope_positions puts it at
+            // its depth. Feeding a node its parent's token instead would evaluate the parent twice.
             ops::speculative_prepare_verify_inputs(anchors, drafts, frontiers, extents, verify_ids,
                                                    target_positions, state.execution.device.stream);
         }
