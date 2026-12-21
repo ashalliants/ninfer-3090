@@ -1,6 +1,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/glimmer_output.h"
+#include "models/qwen3_5/frontend/mistral_output.h"
 #include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
@@ -456,7 +457,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_, std::unique_ptr<fi::GlimmerOutputDecoder> glimmer_)
+         bool combined_, std::unique_ptr<fi::FramedOutputDecoder> framed_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -487,11 +488,12 @@ public:
         // was set). The budget caps it and the loop guard reads it. Cost: one close-marker scan
         // per generated thinking token.
         semantic.in_reasoning = starts_in_reasoning;
-        if (glimmer_ != nullptr) {
-            // Muse Glimmer: its messages, not a `</think>`, mark the reasoning (glimmer_output.h). Raw output
-            // never gets here (the Frontend passes no decoder), so the decoder owns every channel and tool call.
-            // There is no early-close control for its reasoning, so no budget is enforced or reported.
-            glimmer                   = std::move(*glimmer_);
+        if (framed_ != nullptr) {
+            // Muse Glimmer's messages or Mistral 5's markers, not a `</think>`, mark the reasoning
+            // (framed_output.h). Raw output never gets here (the Frontend passes no decoder), so the decoder owns
+            // every channel and tool call. There is no early-close control for its reasoning, so no budget is
+            // enforced or reported.
+            framed                    = std::move(framed_);
             split_reasoning           = false;
             collect_open_reasoning    = false;
             state.in_reasoning        = false;
@@ -572,29 +574,29 @@ public:
     bool combined                 = false;
     bool saw_content              = false;
     ConstraintOutputBranch branch = ConstraintOutputBranch::Undecided;
-    // Muse Glimmer's message decoder, its copy for the round being previewed, and the calls a previewed
-    // terminal round ended with.
-    std::optional<fi::GlimmerOutputDecoder> glimmer;
-    std::optional<fi::GlimmerOutputDecoder> preview_glimmer;
-    std::optional<fi::GlimmerOutputDecoder::Terminal> preview_glimmer_terminal;
-    std::vector<fi::GlimmerSegment> glimmer_segments;
+    // A token-framed format's decoder (Muse Glimmer, Mistral 5), its copy for the round being previewed, and the
+    // calls a previewed terminal round ended with.
+    std::unique_ptr<fi::FramedOutputDecoder> framed;
+    std::unique_ptr<fi::FramedOutputDecoder> preview_framed;
+    std::optional<fi::FramedOutputTerminal> preview_framed_terminal;
+    std::vector<fi::OutputSegment> framed_segments;
 
-    // Ends the previewed Glimmer turn: the decoder's held text through the stop-string holds, then both
+    // Ends the previewed framed turn: the decoder's held text through the stop-string holds, then both
     // channels closed.
-    void terminalize_glimmer(std::uint32_t committed_tokens) {
-        fi::GlimmerOutputDecoder::Terminal terminal = preview_glimmer->finish();
-        for (fi::GlimmerSegment& segment : terminal.segments) {
+    void terminalize_framed(std::uint32_t committed_tokens) {
+        fi::FramedOutputTerminal terminal = preview_framed->finish();
+        for (fi::OutputSegment& segment : terminal.segments) {
             feed_channel(preview_state, segment.channel, segment.text, policy, preview_output,
                          committed_tokens, nullptr);
         }
         terminal.segments.clear();
         close_channel(preview_state, OutputChannel::Reasoning, preview_output);
         terminalize(preview_state, policy, preview_output, committed_tokens);
-        preview_glimmer_terminal = std::move(terminal);
+        preview_framed_terminal = std::move(terminal);
     }
 
-    // One previewed Glimmer round (preview_model's loop, for this format).
-    runtime::OutputDecision preview_glimmer_round(std::span<const TokenId> tokens,
+    // One previewed framed round (preview_model's loop, for these formats).
+    runtime::OutputDecision preview_framed_round(std::span<const TokenId> tokens,
                                                   std::uint32_t total_budget_remaining,
                                                   FinishReason limit_reason);
 
@@ -632,24 +634,35 @@ OutputSession::OutputSession(
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
     std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined,
-    std::unique_ptr<frontend::GlimmerOutputDecoder> glimmer)
+    std::unique_ptr<frontend::FramedOutputDecoder> framed)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
-                                   std::move(grammar), continuation, combined, std::move(glimmer))) {}
+                                   std::move(grammar), continuation, combined, std::move(framed))) {}
 
 OutputSession OutputSessionTestAccess::make(std::shared_ptr<const frontend::Tokenizer> tokenizer,
                                             StopPolicy policy, OutputOptions output,
                                             std::span<const TokenId> prompt,
                                             std::shared_ptr<const frontend::ToolCallOutputContract> tools,
-                                            bool glimmer, ThinkingControlOptions thinking) {
-    if (!glimmer) {
+                                            Format format, ThinkingControlOptions thinking) {
+    if (format == Format::Qwen) {
         return OutputSession(std::move(tokenizer), std::move(policy), output, false, thinking, nullptr,
                              std::move(tools));
     }
-    auto decoder = std::make_unique<fi::GlimmerOutputDecoder>(tokenizer, prompt, std::move(tools),
-                                                              output.tool_name_max_length,
-                                                              output.preserve_special_tokens);
+    if (output.raw) {
+        // As the Frontend does: raw output is the tokens' text in one channel, with no decoder.
+        return OutputSession(std::move(tokenizer), std::move(policy), output, false, thinking, nullptr, nullptr);
+    }
+    std::unique_ptr<fi::FramedOutputDecoder> decoder;
+    if (format == Format::Glimmer) {
+        decoder = std::make_unique<fi::GlimmerOutputDecoder>(tokenizer, prompt, std::move(tools),
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    } else {
+        decoder = std::make_unique<fi::MistralOutputDecoder>(tokenizer, prompt, std::move(tools),
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    }
     return OutputSession(std::move(tokenizer), std::move(policy), output, true, thinking, nullptr, nullptr,
                          {}, {}, false, std::move(decoder));
 }
@@ -686,8 +699,8 @@ void OutputSession::discard_preview() {
     if (impl_->grammar) { impl_->grammar->discard(); }
     impl_->preview_ready = false;
     impl_->preview_output.clear();
-    impl_->preview_glimmer.reset();
-    impl_->preview_glimmer_terminal.reset();
+    impl_->preview_framed.reset();
+    impl_->preview_framed_terminal.reset();
 }
 
 runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
@@ -716,8 +729,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     impl_->preview_execution_split_after.reset();
     impl_->preview_output.clear();
     impl_->preview_stop_is_model_default = false;
-    if (impl_->glimmer) {
-        return impl_->preview_glimmer_round(tokens, total_budget_remaining, limit_reason);
+    if (impl_->framed) {
+        return impl_->preview_framed_round(tokens, total_budget_remaining, limit_reason);
     }
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
@@ -879,11 +892,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     return complete(count, FinishReason::None);
 }
 
-runtime::OutputDecision OutputSession::Impl::preview_glimmer_round(std::span<const TokenId> tokens,
+runtime::OutputDecision OutputSession::Impl::preview_framed_round(std::span<const TokenId> tokens,
                                                                    std::uint32_t total_budget_remaining,
                                                                    FinishReason limit_reason) {
-    preview_glimmer = *glimmer;
-    preview_glimmer_terminal.reset();
+    preview_framed = framed->clone();
+    preview_framed_terminal.reset();
     const auto complete = [&](std::uint32_t count, FinishReason reason) {
         preview_finish_reason = reason;
         preview_ready         = true;
@@ -897,8 +910,8 @@ runtime::OutputDecision OutputSession::Impl::preview_glimmer_round(std::span<con
             const auto& defaults          = policy.model_default_token_ids;
             preview_stop_is_model_default =
                 std::find(defaults.begin(), defaults.end(), token) != defaults.end();
-            fi::GlimmerOutputDecoder::Terminal terminal = preview_glimmer->finish();
-            for (fi::GlimmerSegment& segment : terminal.segments) {
+            fi::FramedOutputTerminal terminal = preview_framed->finish();
+            for (fi::OutputSegment& segment : terminal.segments) {
                 feed_channel(preview_state, segment.channel, segment.text, policy, preview_output, count,
                              nullptr);
             }
@@ -909,21 +922,21 @@ runtime::OutputDecision OutputSession::Impl::preview_glimmer_round(std::span<con
             }
             close_channel(preview_state, OutputChannel::Reasoning, preview_output);
             terminalize(preview_state, policy, preview_output, count);
-            preview_glimmer_terminal = std::move(terminal);
+            preview_framed_terminal = std::move(terminal);
             return complete(count, FinishReason::StopToken);
         }
-        const bool was_reasoning = preview_glimmer->in_reasoning();
-        glimmer_segments.clear();
-        preview_glimmer->feed(token, glimmer_segments);
-        if (was_reasoning && preview_glimmer->in_reasoning()) ++preview_state.reasoning_tokens;
+        const bool was_reasoning = preview_framed->in_reasoning();
+        framed_segments.clear();
+        preview_framed->feed(token, framed_segments);
+        if (was_reasoning && preview_framed->in_reasoning()) ++preview_state.reasoning_tokens;
         StopMatch match;
-        for (const fi::GlimmerSegment& segment : glimmer_segments) {
+        for (const fi::OutputSegment& segment : framed_segments) {
             feed_channel(preview_state, segment.channel, segment.text, policy, preview_output, count, &match);
         }
         if (match.found) {
             // The turn ends at the stop string; calls the model completed before it are kept.
-            preview_glimmer_terminal = preview_glimmer->finish();
-            preview_glimmer_terminal->segments.clear();
+            preview_framed_terminal = preview_framed->finish();
+            preview_framed_terminal->segments.clear();
             preview_state                    = terminal_state(std::move(preview_state));
             preview_state.matched_stop_order = match.declaration_order;
             preview_output                   = std::move(match.output);
@@ -932,7 +945,7 @@ runtime::OutputDecision OutputSession::Impl::preview_glimmer_round(std::span<con
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == total_budget_remaining) {
-        terminalize_glimmer(count);
+        terminalize_framed(count);
         return complete(count, limit_reason);
     }
     return complete(count, FinishReason::None);
@@ -1032,9 +1045,9 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_execution_split_after.reset();
     impl_->preview_semantic.control_pending = false;
     impl_->preview_output.clear();
-    if (impl_->glimmer) {
-        impl_->preview_glimmer = *impl_->glimmer;
-        impl_->terminalize_glimmer(0);
+    if (impl_->framed) {
+        impl_->preview_framed = impl_->framed->clone();
+        impl_->terminalize_framed(0);
     } else {
         terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
     }
@@ -1054,13 +1067,13 @@ PublishedOutput OutputSession::commit_preview() {
     impl_->preview_output.clear();
     impl_->preview_ready = false;
 
-    if (impl_->glimmer) {
-        swap(impl_->glimmer, impl_->preview_glimmer);
-        impl_->preview_glimmer.reset();
-        if (impl_->preview_glimmer_terminal) {
-            impl_->tool_calls      = std::move(impl_->preview_glimmer_terminal->tool_calls);
-            impl_->tool_call_parse = impl_->preview_glimmer_terminal->diagnostics;
-            impl_->preview_glimmer_terminal.reset();
+    if (impl_->framed) {
+        swap(impl_->framed, impl_->preview_framed);
+        impl_->preview_framed.reset();
+        if (impl_->preview_framed_terminal) {
+            impl_->tool_calls      = std::move(impl_->preview_framed_terminal->tool_calls);
+            impl_->tool_call_parse = impl_->preview_framed_terminal->diagnostics;
+            impl_->preview_framed_terminal.reset();
         }
         for (const OutputDelta& delta : output) {
             impl_->saw_content |= delta.channel == OutputChannel::Content && !delta.text.empty();

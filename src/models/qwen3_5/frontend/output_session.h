@@ -17,13 +17,13 @@ class GrammarSession;
 namespace ninfer::models::qwen3_5 {
 namespace frontend {
 class Tokenizer;
-class GlimmerOutputDecoder;
+class FramedOutputDecoder;
 struct ToolCallOutputContract;
 } // namespace frontend
 class Frontend;
 
 // One round's published text, in order: a delta per channel transition. Qwen's `</think>` makes at most
-// one transition a round; Muse Glimmer's messages can make several (a reasoning message, an update, more
+// one transition a round; Muse Glimmer's messages (and Mistral 5's markers) can make several (a reasoning message, an update, more
 // reasoning) when a round accepts many tokens.
 class PublishedOutput {
 public:
@@ -100,22 +100,25 @@ private:
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
                   std::unique_ptr<text::GrammarSession> grammar = {},
                   std::string_view continuation = {}, bool combined = false,
-                  std::unique_ptr<frontend::GlimmerOutputDecoder> glimmer = {});
+                  std::unique_ptr<frontend::FramedOutputDecoder> framed = {});
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;
     friend class OutputSessionTestAccess;
 };
 
-// Tests only: an output session over a tokenizer without a Frontend. `glimmer` selects Muse Glimmer's
-// message decoder (glimmer_output.h), built over `prompt`, `tools` and `output`; otherwise the session is
-// Qwen's, with `tools` its tool-call contract.
+// Tests only: an output session over a tokenizer without a Frontend. `format` Glimmer or Mistral selects Muse
+// Glimmer's message decoder (glimmer_output.h) or Mistral 5's (mistral_output.h), built over `prompt`, `tools`
+// and `output` (raw output gets none, as from the Frontend); Qwen is the `</think>` session, with `tools` its
+// tool-call contract.
 class OutputSessionTestAccess {
 public:
+    enum class Format : std::uint8_t { Qwen, Glimmer, Mistral };
+
     [[nodiscard]] static OutputSession
     make(std::shared_ptr<const frontend::Tokenizer> tokenizer, StopPolicy policy, OutputOptions output,
          std::span<const TokenId> prompt, std::shared_ptr<const frontend::ToolCallOutputContract> tools,
-         bool glimmer, ThinkingControlOptions thinking = {});
+         Format format, ThinkingControlOptions thinking = {});
 };
 
 } // namespace ninfer::models::qwen3_5

@@ -17,6 +17,8 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_chat_templates_test
   ninfer_glimmer_chat_template_test
   ninfer_mistral5_chat_template_test
+  ninfer_mistral5_output_test
+  ninfer_nemochonk_frontend_test
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
   ninfer_nemochonk_tokenizer_test

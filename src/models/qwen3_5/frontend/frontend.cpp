@@ -6,6 +6,7 @@
 
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/glimmer_output.h"
+#include "models/qwen3_5/frontend/mistral_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -207,6 +208,17 @@ void validate_tokenizer_config(const FrontendResources& resources, Architecture 
         // Muse Glimmer: the chat template writes bos_token; the tokenizer's BOS post-processor is not run.
         if (tokenizer_config.value("bos_token", std::string{}) != "<|begin_of_text|>") {
             throw std::invalid_argument("tokenizer_config.json must name <|begin_of_text|> as the Muse Glimmer BOS");
+        }
+        return;
+    }
+    if (architecture == Architecture::NemoChonk) {
+        // Mistral 5: the chat template writes bos_token (<s>) itself, and the Tekken tokenizer.json has no
+        // post-processor, so nothing else adds one.
+        if (tokenizer_config.value("add_bos_token", true) ||
+            tokenizer_config.value("bos_token", std::string{}) != "<s>") {
+            throw std::invalid_argument(
+                "tokenizer_config.json must name <s> as the Mistral 5 BOS and set add_bos_token false: the chat "
+                "template writes the BOS");
         }
         return;
     }
@@ -710,6 +722,14 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return sampling;
     }
+    if (architecture == Architecture::NemoChonk) {
+        // The NemoChonk model card: temperature 1.0, top_p 1.0, min_p 0.005, and no top-k (top_k 0 takes the
+        // whole candidate domain, kMaximumTopK). Its effort only changes [MODEL_SETTINGS], so both modes sample
+        // alike.
+        sampling.thinking     = {.temperature = 1.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.005F};
+        sampling.non_thinking = sampling.thinking;
+        return sampling;
+    }
     sampling.thinking     = {.temperature      = 1.0F,
                              .top_k            = 20,
                              .top_p            = 0.95F,
@@ -782,6 +802,10 @@ public:
             // canonical early-close suffix (thinking_control_token_count() is 0), and the control tokens its
             // output decoder reads must exist.
             (void)fi::GlimmerControlTokens::find(*tokenizer);
+        } else if (architecture == Architecture::NemoChonk) {
+            // Mistral 5 marks its reasoning with [THINK]/[/THINK] tokens its output decoder reads; there is no
+            // early-close control either.
+            (void)fi::MistralControlTokens::find(*tokenizer);
         } else {
             init_thinking_control();
         }
@@ -1305,9 +1329,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
-    if (impl_->architecture == Architecture::Glimmer) {
-        return make_glimmer_output_session(prompt, std::move(policy), output, thinking, constraint,
-                                           tool_choice);
+    if (impl_->architecture == Architecture::Glimmer || impl_->architecture == Architecture::NemoChonk) {
+        return make_framed_output_session(prompt, std::move(policy), output, thinking, constraint,
+                                          tool_choice);
     }
     auto tool_contract = fi::select_tool_call_contract(prompt.data_->tool_call_output, tool_choice);
     if (constraint && tool_contract && tool_contract->tools.empty()) tool_contract.reset();
@@ -1367,20 +1391,25 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          std::move(matcher), prompt.data_->continuation_content, combined);
 }
 
-OutputSession Frontend::make_glimmer_output_session(const PreparedPrompt& prompt, StopPolicy policy,
-                                                    const OutputOptions& output,
-                                                    const ThinkingControlOptions& thinking,
-                                                    const std::optional<OutputConstraint>& constraint,
-                                                    const ToolChoice& tool_choice) const {
-    // Muse Glimmer frames its answer and each tool call as messages opened and closed by special tokens,
-    // which the grammar engine (over the vocabulary's text) cannot express: constrained output is refused.
-    // Basic tool protection is only the server's default for free tool calls, so those requests generate
-    // freely and their calls are parsed and checked against the declarations; a constraint the client
-    // asked for (a required or named tool, parallel_tool_calls false, a strict tool) is refused.
+OutputSession Frontend::make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy,
+                                                   const OutputOptions& output,
+                                                   const ThinkingControlOptions& thinking,
+                                                   const std::optional<OutputConstraint>& constraint,
+                                                   const ToolChoice& tool_choice) const {
+    // Muse Glimmer frames its answer and each tool call as messages opened and closed by special tokens, and
+    // Mistral 5 its reasoning and calls with [THINK]/[/THINK] and [TOOL_CALLS]/[ARGS] tokens. The grammar engine
+    // (over the vocabulary's text) cannot express either, so constrained output is refused. Basic tool
+    // protection is only the server's default for free tool calls, so those requests generate freely and their
+    // calls are parsed and checked against the declarations; a constraint the client asked for (a required or
+    // named tool, parallel_tool_calls false, a strict tool) is refused.
+    const bool glimmer           = impl_->architecture == Architecture::Glimmer;
+    const std::string model_name = glimmer ? "Muse Glimmer" : "Mistral 5";
     if (constraint) {
         throw RequestError(text::constraint_error_kind(constraint->kind),
-                           "Muse Glimmer has no constrained output: its answer is a message framed by control "
-                           "tokens the output grammar cannot express");
+                           model_name + " has no constrained output: " +
+                               (glimmer ? "its answer is a message framed by control tokens"
+                                        : "its reasoning and tool calls are framed by special tokens") +
+                               " the output grammar cannot express");
     }
     std::shared_ptr<const fi::ToolCallOutputContract> tools;
     if (tool_choice.mode != ToolChoiceMode::None) {
@@ -1389,8 +1418,8 @@ OutputSession Frontend::make_glimmer_output_session(const PreparedPrompt& prompt
         tools = fi::select_tool_call_contract(prompt.data_->tool_call_output, free_choice);
         if (tools && tools->constrained) {
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                               "Muse Glimmer has no constrained tool calls: a required or named tool_choice, "
-                               "parallel_tool_calls false and strict tools are not supported");
+                               model_name + " has no constrained tool calls: a required or named tool_choice, "
+                                            "parallel_tool_calls false and strict tools are not supported");
         }
     }
     if (output.raw) {
@@ -1398,9 +1427,16 @@ OutputSession Frontend::make_glimmer_output_session(const PreparedPrompt& prompt
         // phase for the session's `</think>` tracking to watch.
         return OutputSession(impl_->tokenizer, std::move(policy), output, false, thinking, nullptr, nullptr);
     }
-    auto decoder = std::make_unique<fi::GlimmerOutputDecoder>(impl_->tokenizer, prompt.data_->token_ids, tools,
-                                                              output.tool_name_max_length,
-                                                              output.preserve_special_tokens);
+    std::unique_ptr<fi::FramedOutputDecoder> decoder;
+    if (glimmer) {
+        decoder = std::make_unique<fi::GlimmerOutputDecoder>(impl_->tokenizer, prompt.data_->token_ids, tools,
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    } else {
+        decoder = std::make_unique<fi::MistralOutputDecoder>(impl_->tokenizer, prompt.data_->token_ids, tools,
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    }
     return OutputSession(impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
                          thinking, nullptr, nullptr, {}, prompt.data_->continuation_content, false,
                          std::move(decoder));
