@@ -51,8 +51,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-assert os.environ.get("CUDA_VISIBLE_DEVICES", None) == "", "run with CUDA_VISIBLE_DEVICES= (CPU only)"
-
 DT = torch.float32  # compute dtype; set_precision() switches to float64
 
 
@@ -813,6 +811,9 @@ def stream_summary(streams: torch.Tensor, positions: int) -> np.ndarray:
 
 
 def main() -> None:
+    # The command line stays off the GPU (a shared card); importing the helpers needs no such setup.
+    if os.environ.get("CUDA_VISIBLE_DEVICES", None) != "":
+        sys.exit("run with CUDA_VISIBLE_DEVICES= (CPU only)")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", type=Path, default=Path("/home/ash/ninfer-models/nemochonk/source"))
     ap.add_argument("--prompt", required=True)
