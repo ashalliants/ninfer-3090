@@ -1,0 +1,513 @@
+// Written for NInfer-3090 (Mistral 5 NemoChonk concurrency).
+//
+// The lane logic of the Program NemoChonk and DeepSeek-V4 share (models/dsv4/program/program.h), over a fake
+// BatchedForward on the host: no GPU, no artifact. The fake's "model" picks each sequence's next token from the
+// tokens that sequence has run (a pure function per slot), so a lane decoded beside others must produce exactly the
+// tokens it produces alone. Checks:
+//   * a decode round of several lanes is one forward call of one-token rows, each row sampled from its own column;
+//   * admission binds to the free slot that skips the most prompt tokens (the slot whose held sequence the prompt
+//     extends, or one with a checkpoint where the prompts part), else an empty slot, else the one released longest
+//     ago; inspect_source and start_binding agree, and a stale price is refused as an invalid source;
+//   * a request that opts out of reuse leaves its slot empty; an aborted lane keeps its held sequence;
+//   * a cancelled row of a round releases only its lane; a failed forward call releases every row's lane and
+//     forgets their held sequences;
+//   * prefill steps honour the Engine's step cap, run one lane's chunks while other lanes decode between them, and
+//     stop one token short of the prompt's end to leave a checkpoint;
+//   * the usage and memory reports count every lane;
+//   * with one slot (DeepSeek-V4) the single-lane messages are unchanged.
+
+#include "models/dsv4/program/program.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ninfer::models::qwen3_5 {
+// The frontend's test door (declared a friend of PreparedPrompt): a prompt from token ids.
+class FrontendTestAccess {
+public:
+    static PreparedPrompt make(std::vector<TokenId> tokens, bool reusable) {
+        auto data               = std::make_unique<PreparedPromptData>();
+        data->token_ids         = std::move(tokens);
+        data->identity.reusable = reusable;
+        return PreparedPrompt(std::move(data));
+    }
+};
+} // namespace ninfer::models::qwen3_5
+
+namespace {
+
+using namespace ninfer;
+namespace dsv4 = ninfer::models::dsv4;
+using dsv4::Program;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::cerr << "FAILED: " << what << '\n';
+        ++failures;
+    }
+}
+
+template <class F>
+std::string refusal(F&& f) {
+    try {
+        f();
+    } catch (const std::exception& error) { return error.what(); }
+    return {};
+}
+
+bool has(const std::string& message, const char* part) { return message.find(part) != std::string::npos; }
+
+constexpr std::uint32_t kDomain = 64;
+
+// The fake model's next token after `sequence`.
+TokenId next_token(const std::vector<TokenId>& sequence) {
+    std::uint64_t h = 1469598103934665603ULL;
+    for (const TokenId t : sequence) { h = (h ^ static_cast<std::uint64_t>(t)) * 1099511628211ULL; }
+    return static_cast<TokenId>(h % kDomain);
+}
+
+struct FakeState final : dsv4::ForwardCheckpoint::State {
+    std::vector<TokenId> sequence;
+    std::int32_t slot = 0;
+    [[nodiscard]] std::size_t device_bytes() const noexcept override { return 1000; }
+};
+
+class FakeForward final : public dsv4::BatchedForward {
+public:
+    struct Call {
+        std::vector<dsv4::ForwardRow> rows;
+        std::vector<std::vector<TokenId>> tokens;
+    };
+
+    explicit FakeForward(std::int32_t slots) : sequences_(static_cast<std::size_t>(slots)), valid_(static_cast<std::size_t>(slots), true) {}
+
+    [[nodiscard]] std::int32_t slots() const noexcept override { return static_cast<std::int32_t>(sequences_.size()); }
+
+    const Tensor& run(std::span<const dsv4::ForwardRow> rows) override {
+        if (rows.empty() || rows.size() > sequences_.size()) { throw std::invalid_argument("fake: row count"); }
+        Call call;
+        for (const auto& row : rows) {
+            auto& sequence = sequences_.at(static_cast<std::size_t>(row.slot));
+            if (row.start != 0 && (!valid_[std::size_t(row.slot)] || row.start != static_cast<std::int32_t>(sequence.size()))) {
+                throw std::invalid_argument("fake: start is not the slot's position");
+            }
+            call.rows.push_back(row);
+            call.tokens.emplace_back(row.tokens.begin(), row.tokens.end());
+        }
+        calls.push_back(call);
+        if (fail_next) {
+            fail_next = false;
+            for (const auto& row : rows) { valid_[std::size_t(row.slot)] = false; }
+            throw std::runtime_error("fake: device fault");
+        }
+        logits_.assign(std::size_t(kDomain) * rows.size(), -1.0F);
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            auto& sequence = sequences_[std::size_t(rows[r].slot)];
+            if (rows[r].start == 0) { sequence.clear(); }
+            sequence.insert(sequence.end(), rows[r].tokens.begin(), rows[r].tokens.end());
+            valid_[std::size_t(rows[r].slot)] = true;
+            logits_[r * kDomain + std::size_t(next_token(sequence))] = 1.0F;
+        }
+        tensor_ = Tensor(logits_.data(), DType::FP32, {static_cast<std::int32_t>(kDomain), static_cast<std::int32_t>(rows.size())});
+        return tensor_;
+    }
+
+    void read_logits(std::size_t columns, std::uint32_t domain, float* host) override {
+        if (domain != kDomain || columns * kDomain > logits_.size()) { throw std::invalid_argument("fake: logits read"); }
+        std::copy(logits_.begin(), logits_.begin() + static_cast<std::ptrdiff_t>(columns * kDomain), host);
+    }
+
+    void synchronize() override {}
+
+    [[nodiscard]] std::int32_t position(std::int32_t slot) const noexcept override {
+        return valid_[std::size_t(slot)] ? static_cast<std::int32_t>(sequences_[std::size_t(slot)].size()) : -1;
+    }
+
+    void capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) override {
+        auto state      = std::make_unique<FakeState>();
+        state->sequence = sequences_.at(std::size_t(slot));
+        state->slot     = slot;
+        state->position = static_cast<std::int32_t>(state->sequence.size());
+        state->owner    = this;
+        into.reset(std::move(state));
+        ++captures;
+    }
+
+    void restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) override {
+        const auto* state = from.state_as<FakeState>();
+        if (state == nullptr || state->slot != slot) { throw std::invalid_argument("fake: restore of another slot's checkpoint"); }
+        sequences_.at(std::size_t(slot)) = state->sequence;
+        ++restores;
+    }
+
+    [[nodiscard]] std::size_t device_bytes() const noexcept override { return 123; }
+
+    std::vector<Call> calls;
+    bool fail_next   = false;
+    int captures     = 0;
+    int restores     = 0;
+
+private:
+    std::vector<std::vector<TokenId>> sequences_;
+    std::vector<bool> valid_;
+    std::vector<float> logits_;
+    Tensor tensor_;
+};
+
+dsv4::ProgramOptions options(std::uint32_t chunk = 4, std::string name = "NemoChonk") {
+    dsv4::ProgramOptions out;
+    out.max_context          = 256;
+    out.prefill_chunk        = chunk;
+    out.token_domain         = kDomain;
+    out.model_name           = std::move(name);
+    out.checkpoints_per_lane = 2;
+    return out;
+}
+
+runtime::ResolvedExecutionOptions execution(std::uint32_t output = 32, bool reuse = true) {
+    runtime::ResolvedExecutionOptions out;
+    out.requested_output_tokens = output;
+    out.allow_prefix_reuse      = reuse;
+    out.sampling.temperature    = 0.0F; // greedy: the fake's peak
+    return out;
+}
+
+// The Engine's side of one request, reduced to what the Program sees.
+struct Driver {
+    Program& program;
+    FakeForward& forward;
+
+    struct Admitted {
+        dsv4::SequenceHandle sequence;
+        std::uint32_t reused = 0;
+        std::vector<TokenId> history; // the prompt, then every committed token
+    };
+
+    std::optional<Admitted> admit(const std::vector<TokenId>& prompt, std::uint32_t lane, bool reuse = true) {
+        auto base   = program.plan_request(models::qwen3_5::FrontendTestAccess::make(prompt, true), execution(32, reuse));
+        auto source = program.inspect_source(base, std::nullopt);
+        if (!source) { return std::nullopt; }
+        auto bound = program.start_binding(base, runtime::LaneId{lane}, *source);
+        if (!bound) { return std::nullopt; }
+        auto progress = program.poll_context({});
+        if (!progress.published || !progress.sequence) { return std::nullopt; }
+        return Admitted{*progress.sequence, source->reused_tokens, prompt};
+    }
+
+    // Runs the prompt to its first token (committed) and returns it. `cap`: the Engine's step cap.
+    TokenId prefill(Admitted& a, std::uint32_t cap = 0, std::vector<std::uint32_t>* widths = nullptr) {
+        for (;;) {
+            auto progress = program.advance_prefill(a.sequence, nullptr, nullptr, cap);
+            if (widths != nullptr) { widths->push_back(progress.processed_prompt_tokens); }
+            if (!progress.complete) { continue; }
+            const TokenId token = progress.pending->tokens()[0];
+            const runtime::CommitDecision decision{.accepted_tokens = 1};
+            auto result = program.commit(std::move(*progress.pending), std::span(&decision, 1));
+            check(result.rows[0].disposition == runtime::CommitDisposition::Active, "the first token commits");
+            a.history.push_back(token);
+            return token;
+        }
+    }
+
+    // One decode round over `lanes`; `decisions` default to one accepted, non-terminal token each.
+    std::vector<TokenId> round(std::vector<Admitted*> lanes, std::vector<runtime::CommitDecision> decisions = {}) {
+        std::vector<dsv4::SequenceHandle> sequences;
+        std::vector<runtime::RoundBudget> budgets;
+        for (auto* a : lanes) {
+            sequences.push_back(a->sequence);
+            budgets.push_back({.generated_tokens_remaining = 100});
+        }
+        auto pending = program.decode(sequences, budgets);
+        std::vector<TokenId> tokens(pending.tokens().begin(), pending.tokens().end());
+        if (decisions.empty()) { decisions.assign(lanes.size(), runtime::CommitDecision{.accepted_tokens = 1}); }
+        (void)program.commit(std::move(pending), decisions);
+        for (std::size_t r = 0; r < lanes.size(); ++r) {
+            if (decisions[r].accepted_tokens == 1) { lanes[r]->history.push_back(tokens[r]); }
+        }
+        return tokens;
+    }
+
+    // The last token committed, then finished.
+    void finish(Admitted& a) {
+        std::vector<dsv4::SequenceHandle> sequences{a.sequence};
+        std::vector<runtime::RoundBudget> budgets{{.generated_tokens_remaining = 1}};
+        auto pending = program.decode(sequences, budgets);
+        a.history.push_back(pending.tokens()[0]);
+        const runtime::CommitDecision decision{.accepted_tokens = 1, .terminal = true};
+        auto result = program.commit(std::move(pending), std::span(&decision, 1));
+        check(result.rows[0].disposition == runtime::CommitDisposition::Finishable, "a terminal token makes the row finishable");
+        check(program.finish(a.sequence).status == runtime::ConsumeStatus::Consumed, "finish releases the lane");
+    }
+
+    // The slot a call's single row ran on.
+    std::int32_t last_slot() const { return forward.calls.back().rows.front().slot; }
+};
+
+std::vector<TokenId> sequence(TokenId first, std::size_t n) {
+    std::vector<TokenId> out;
+    for (std::size_t i = 0; i < n; ++i) { out.push_back(static_cast<TokenId>((first + 7 * i) % kDomain)); }
+    return out;
+}
+
+// The tokens a sequence produces alone: the fake's rule applied to its own history.
+std::vector<TokenId> alone(std::vector<TokenId> history, std::size_t n) {
+    std::vector<TokenId> out;
+    for (std::size_t i = 0; i < n; ++i) {
+        out.push_back(next_token(history));
+        history.push_back(out.back());
+    }
+    return out;
+}
+
+void batched_decode() {
+    FakeForward forward(4);
+    Program program(forward, options());
+    Driver d{program, forward};
+    check(program.lanes() == 4, "one lane per forward slot");
+    auto a = *d.admit(sequence(1, 9), 0);
+    auto b = *d.admit(sequence(2, 5), 1);
+    auto c = *d.admit(sequence(3, 13), 2);
+    const auto expect_a = alone(a.history, 6), expect_b = alone(b.history, 6), expect_c = alone(c.history, 6);
+    std::vector<TokenId> got_a{d.prefill(a)}, got_b{d.prefill(b)}, got_c{d.prefill(c)};
+    for (int i = 0; i < 5; ++i) {
+        const std::size_t before = forward.calls.size();
+        const auto tokens        = d.round({&a, &b, &c});
+        check(forward.calls.size() == before + 1, "a decode round is one forward call");
+        const auto& call = forward.calls.back();
+        check(call.rows.size() == 3 && std::all_of(call.rows.begin(), call.rows.end(), [](const auto& row) { return row.tokens.size() == 1; }),
+              "a decode round has one one-token row per lane");
+        got_a.push_back(tokens[0]);
+        got_b.push_back(tokens[1]);
+        got_c.push_back(tokens[2]);
+    }
+    check(got_a == expect_a && got_b == expect_b && got_c == expect_c, "each lane decodes beside the others exactly as alone");
+    // A round of a subset, in another order.
+    const auto tokens = d.round({&c, &a});
+    check(tokens[0] == next_token(std::vector<TokenId>(c.history.begin(), c.history.end() - 1)) &&
+              tokens[1] == next_token(std::vector<TokenId>(a.history.begin(), a.history.end() - 1)),
+          "rows map to their own columns in any order");
+    const auto usage = program.physical_usage();
+    check(usage.capacity.state_slots == 4 && usage.occupied.state_slots == 3, "usage counts every lane and the occupied ones");
+    check(program.memory_summary().kv_capacity == 4 * 256, "the memory summary counts every lane's context");
+    check(has(refusal([&] {
+              std::vector<dsv4::SequenceHandle> twice{a.sequence, a.sequence};
+              std::vector<runtime::RoundBudget> budgets(2, {.generated_tokens_remaining = 1});
+              (void)program.decode(twice, budgets);
+          }),
+              "twice"),
+          "a round naming a lane twice is refused");
+}
+
+void admission_prefers_reuse() {
+    FakeForward forward(3);
+    Program program(forward, options(8));
+    Driver d{program, forward};
+    // Three sessions, each on its own slot, then all finish (their sequences stay held).
+    std::vector<Driver::Admitted> sessions;
+    std::map<int, std::int32_t> slot_of;
+    for (int i = 0; i < 3; ++i) {
+        sessions.push_back(*d.admit(sequence(TokenId(10 + i), 20), std::uint32_t(i)));
+        d.prefill(sessions.back());
+        slot_of[i] = d.last_slot();
+        d.round({&sessions.back()});
+        d.finish(sessions.back());
+    }
+    check(slot_of[0] != slot_of[1] && slot_of[1] != slot_of[2] && slot_of[0] != slot_of[2], "three sessions take three slots");
+
+    // Session 1's follow-up turn: its whole conversation so far and a new message. Admitted on Engine lane 0, it
+    // binds to session 1's slot and skips everything that slot holds (the history less the last sampled token, which
+    // the forward never ran).
+    std::vector<TokenId> follow = sessions[1].history;
+    for (TokenId t : sequence(40, 6)) { follow.push_back(t); }
+    auto f = *d.admit(follow, 0);
+    const std::uint32_t held = static_cast<std::uint32_t>(sessions[1].history.size() - 1);
+    check(f.reused == held, "the follow-up reuses its session's held sequence");
+    const std::size_t before = forward.calls.size();
+    d.prefill(f);
+    check(forward.calls.at(before).rows.front().slot == slot_of[1] && forward.calls.at(before).rows.front().start == static_cast<std::int32_t>(held),
+          "it runs on that slot from the held position");
+    check(alone(std::vector<TokenId>(f.history.begin(), f.history.end() - 1), 1).front() == f.history.back(),
+          "the reused state gives the first token the whole prompt would");
+    d.finish(f);
+
+    // Session 0 retried with a different last message: the prompts agree up to the checkpoint at the old prompt's
+    // end less its last token, which is restored.
+    std::vector<TokenId> retry(sessions[0].history.begin(), sessions[0].history.begin() + 19);
+    retry.push_back(63);
+    retry.push_back(62);
+    const int restores = forward.restores;
+    auto r = *d.admit(retry, 2);
+    check(r.reused == 19 && forward.restores == restores + 1, "a prompt that parts at the last prompt's end restores the checkpoint there");
+    d.prefill(r);
+    check(d.last_slot() == slot_of[0], "on session 0's slot");
+    d.finish(r);
+
+    // A prompt matching nothing takes the slot released longest ago (session 2's), keeping the others.
+    auto n = *d.admit(sequence(50, 10), 1);
+    check(n.reused == 0, "a new conversation reuses nothing");
+    d.prefill(n);
+    check(d.last_slot() == slot_of[2], "it replaces the slot released longest ago");
+    d.finish(n);
+
+    // A stale price: the Engine priced a source with reuse, then a slot changed; binding refuses the source.
+    auto base   = program.plan_request(models::qwen3_5::FrontendTestAccess::make(follow, true), execution());
+    auto source = program.inspect_source(base, std::nullopt);
+    check(source && source->reused_tokens > 0, "the follow-up prices reuse");
+    source->reused_tokens += 1;
+    const auto bound = program.start_binding(base, runtime::LaneId{0}, *source);
+    check(!bound && !bound.source_valid, "a source priced on other held sequences is refused, not bound");
+    check(!program.has_context_transaction(), "and nothing is left binding");
+}
+
+void empty_slot_first_and_opt_out() {
+    FakeForward forward(3);
+    Program program(forward, options(16));
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 6), 0);
+    d.prefill(a);
+    const std::int32_t slot_a = d.last_slot();
+    d.finish(a);
+    // With two empty slots and one held, a new conversation takes an empty one.
+    auto b = *d.admit(sequence(30, 6), 0);
+    d.prefill(b);
+    check(d.last_slot() != slot_a, "an empty slot goes before a held one");
+    d.finish(b);
+    // An opt-out request (allow_prefix_reuse off) reuses nothing, even of a slot that holds its prompt, and leaves its
+    // slot empty: the same conversation sent again (reuse on) finds nothing held.
+    auto c = *d.admit(a.history, 0, false);
+    check(c.reused == 0, "an opt-out request reuses nothing");
+    d.prefill(c);
+    check(d.last_slot() != slot_a, "nor does it take the slot that holds its prompt (the empty one goes first)");
+    d.finish(c);
+    auto again = *d.admit(c.history, 1);
+    check(again.reused == a.history.size() - 1, "slot a still holds its sequence; the opt-out request's slot holds nothing");
+    d.prefill(again);
+    check(d.last_slot() == slot_a, "so the resend binds to slot a");
+    d.finish(again);
+}
+
+void cancellation_and_failure() {
+    FakeForward forward(3);
+    Program program(forward, options(16));
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 6), 0);
+    auto b = *d.admit(sequence(2, 6), 1);
+    auto c = *d.admit(sequence(3, 6), 2);
+    d.prefill(a);
+    d.prefill(b);
+    d.prefill(c);
+    // Row 1 cancelled in a round: only its lane is released.
+    (void)d.round({&a, &b, &c}, {{.accepted_tokens = 1}, {.terminal = true, .cancelled = true}, {.accepted_tokens = 1}});
+    check(program.physical_usage().occupied.state_slots == 2, "a cancelled row releases its lane only");
+    check(has(refusal([&] { (void)program.advance_prefill(b.sequence); }), "unknown or released"), "the cancelled sequence is stale");
+    d.round({&a, &c});
+
+    // An abort keeps the lane's held sequence: the same conversation comes back and reuses it.
+    check(program.abort(a.sequence).status == runtime::ConsumeStatus::Consumed, "abort releases a decoding lane");
+    std::vector<TokenId> resend = a.history;
+    resend.push_back(5);
+    auto a2 = *d.admit(resend, 0);
+    check(a2.reused == a.history.size() - 1, "an aborted lane's sequence is reused");
+    d.prefill(a2);
+
+    // A forward fault in a round releases every row's lane and forgets what they held.
+    forward.fail_next = true;
+    std::vector<dsv4::SequenceHandle> rows{a2.sequence, c.sequence};
+    std::vector<runtime::RoundBudget> budgets(2, {.generated_tokens_remaining = 4});
+    check(has(refusal([&] { (void)program.decode(rows, budgets); }), "device fault"), "the fault reaches the Engine");
+    check(program.physical_usage().occupied.state_slots == 0, "every row's lane is released");
+    auto after = *d.admit(resend, 0);
+    check(after.reused == 0, "nothing of a faulted slot is reused");
+    d.prefill(after);
+    program.fail_all_cleanup();
+    check(program.physical_usage().occupied.state_slots == 0, "cleanup releases everything");
+}
+
+void prefill_steps() {
+    FakeForward forward(2);
+    Program program(forward, options(8));
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 6), 0);
+    d.prefill(a);
+    // Lane 1's 21-token prompt in steps while lane 0 decodes between them (the Engine's interleaving): each step is
+    // one single-row call, the cap cuts a step and says so, and the last step stops one token short of the end.
+    auto b = *d.admit(sequence(9, 21), 1);
+    std::vector<std::uint32_t> widths;
+    bool capped = false;
+    const int captures = forward.captures;
+    for (;;) {
+        auto progress = program.advance_prefill(b.sequence, nullptr, nullptr, widths.empty() ? 3U : 0U);
+        widths.push_back(progress.processed_prompt_tokens);
+        if (widths.size() == 1) { capped = progress.cap_applied; }
+        check(forward.calls.back().rows.size() == 1 && forward.calls.back().rows.front().tokens.size() == progress.processed_prompt_tokens,
+              "a prefill step is one single-row call");
+        if (progress.complete) {
+            const runtime::CommitDecision decision{.accepted_tokens = 1};
+            b.history.push_back(progress.pending->tokens()[0]);
+            (void)program.commit(std::move(*progress.pending), std::span(&decision, 1));
+            break;
+        }
+        d.round({&a}); // the decoding lane keeps going between the steps
+    }
+    check(widths.front() == 3 && capped, "the Engine's cap cuts a step and is reported");
+    check(widths == std::vector<std::uint32_t>({3, 8, 8, 1, 1}), "chunks of 8, the last stopping one short of the end");
+    check(forward.captures == captures + 1, "the state one short of the end is saved");
+    check(b.history.back() == alone(sequence(9, 21), 1).front(), "the prompt's first token is the whole prompt's");
+    check(a.history.size() == 7 + 4, "lane 0 decoded a token between each step");
+}
+
+void single_lane_messages() {
+    FakeForward forward(1);
+    Program program(forward, options(16, "DeepSeek-V4.1-Flash"));
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 6), 0);
+    auto base   = program.plan_request(models::qwen3_5::FrontendTestAccess::make(sequence(2, 4), true), execution());
+    auto source = program.inspect_source(base, std::nullopt);
+    check(source && source->reused_tokens == 0, "a waiting request still prices a root source");
+    check(refusal([&] { (void)program.start_binding(base, runtime::LaneId{0}, *source); }) ==
+              "DeepSeek-V4.1-Flash: binding on a busy lane (it serves one request at a time)",
+          "the single-lane binding message is unchanged");
+    d.prefill(a);
+    std::vector<dsv4::SequenceHandle> two{a.sequence, a.sequence};
+    std::vector<runtime::RoundBudget> budgets(2, {.generated_tokens_remaining = 1});
+    check(refusal([&] { (void)program.decode(two, budgets); }) == "DeepSeek-V4.1-Flash: a decode round has one row (one lane)",
+          "the single-lane decode message is unchanged");
+    check(program.physical_usage().capacity.state_slots == 1 && program.memory_summary().kv_capacity == 256, "one lane's capacity");
+
+    FakeForward pair(2);
+    Program two_lanes(pair, options(16));
+    Driver p{two_lanes, pair};
+    (void)*p.admit(sequence(1, 4), 0);
+    (void)*p.admit(sequence(2, 4), 1);
+    auto third_base = two_lanes.plan_request(models::qwen3_5::FrontendTestAccess::make(sequence(3, 4), true), execution());
+    auto third      = two_lanes.inspect_source(third_base, std::nullopt);
+    check(has(refusal([&] { (void)two_lanes.start_binding(third_base, runtime::LaneId{0}, *third); }), "every lane busy"),
+          "binding with every lane busy is refused");
+}
+
+} // namespace
+
+int main() {
+    batched_decode();
+    admission_prefers_reuse();
+    empty_slot_first_and_opt_out();
+    cancellation_and_failure();
+    prefill_steps();
+    single_lane_messages();
+    if (failures != 0) {
+        std::cerr << failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "nemochonk program: all checks passed\n";
+    return 0;
+}

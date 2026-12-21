@@ -6,8 +6,10 @@
 //   * nemochonk_mxfp8_fake_quant, BF16 and FP32, bit-exact (edge groups included);
 //   * nemochonk_relu2_clamp, BF16 and FP32;
 //   * nemochonk_moe_route at E = 512, T = 7, and its tie-break;
-//   * nemochonk_mxfp4_experts at T = 1 and T = 7 (tokens sharing experts), act_mxfp8 on and off, records in
-//     device memory; one record in mapped pinned host memory, which must give the same bits as the device copy.
+//   * nemochonk_mxfp4_experts at T = 1 (the single-pair path) and T = 2, 3, 4, 7, 8, 40 and 2048 (the grouped
+//     path: tokens sharing experts, an expert with more than one 32-pair tile, a repeated slot, a prefill chunk),
+//     act_mxfp8 on and off, against the oracle; every token of a grouped run bit-identical to the same token run
+//     alone (T = 1); records in mapped pinned host memory bit-identical to device copies.
 //
 // Only the routed experts' records are allocated (the bank's other record_ptrs entries are null), as an
 // expert-offloading caller would do; the Op reads only the records its slots name.
@@ -31,6 +33,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -381,70 +384,94 @@ struct ExpertCase {
     Bank bank;
 };
 
-std::vector<double> run_experts(const ExpertCase& c, bool act_mxfp8, int pinned_expert = -1) {
-    // Device copies of the routed records; the rest of record_ptrs stays null.
-    std::vector<long long> ptrs(kE, 0);
-    std::vector<void*> device_records, host_records;
-    for (const auto& [id, b] : c.bank.experts) {
-        const std::vector<std::uint8_t> rec = record_bytes(c.bank, b);
-        void* p                              = nullptr;
-        if (id == pinned_expert) {
-            CHECK_CUDA(cudaHostAlloc(&p, rec.size(), cudaHostAllocMapped));
-            std::memcpy(p, rec.data(), rec.size());
-            host_records.push_back(p);
-            void* device_view = nullptr;
-            CHECK_CUDA(cudaHostGetDevicePointer(&device_view, p, 0));
-            ptrs[id] = reinterpret_cast<long long>(device_view);
-        } else {
-            CHECK_CUDA(cudaMalloc(&p, rec.size()));
-            CHECK_CUDA(cudaMemcpy(p, rec.data(), rec.size(), cudaMemcpyHostToDevice));
-            device_records.push_back(p);
-            ptrs[id] = reinterpret_cast<long long>(p);
+// Device-readable copies of a case's routed records: in device memory, or in mapped pinned host memory for the
+// experts `mapped` picks. The rest of record_ptrs stays null.
+struct Records {
+    std::vector<void*> device, host;
+    std::vector<long long> ptrs = std::vector<long long>(kE, 0);
+    template <class Mapped> Records(const Bank& bank, Mapped&& mapped) {
+        for (const auto& [id, b] : bank.experts) {
+            const std::vector<std::uint8_t> rec = record_bytes(bank, b);
+            void* p                              = nullptr;
+            if (mapped(id)) {
+                CHECK_CUDA(cudaHostAlloc(&p, rec.size(), cudaHostAllocMapped));
+                std::memcpy(p, rec.data(), rec.size());
+                host.push_back(p);
+                void* device_view = nullptr;
+                CHECK_CUDA(cudaHostGetDevicePointer(&device_view, p, 0));
+                ptrs[id] = reinterpret_cast<long long>(device_view);
+            } else {
+                CHECK_CUDA(cudaMalloc(&p, rec.size()));
+                CHECK_CUDA(cudaMemcpy(p, rec.data(), rec.size(), cudaMemcpyHostToDevice));
+                device.push_back(p);
+                ptrs[id] = reinterpret_cast<long long>(p);
+            }
         }
     }
-    std::vector<std::uint16_t> zb(c.z.size());
-    for (std::size_t i = 0; i < zb.size(); ++i) { zb[i] = to_bf16(c.z[i]); }
+    Records(const Records&)            = delete;
+    Records& operator=(const Records&) = delete;
+    ~Records() {
+        for (void* p : device) { cudaFree(p); }
+        for (void* p : host) { cudaFreeHost(p); }
+    }
+};
+
+// The op on tokens [first, first + count) of the case, as one call.
+std::vector<double> run_tokens(const ExpertCase& c, const Records& records, bool act_mxfp8, int first, int count) {
+    std::vector<std::uint16_t> zb(static_cast<std::size_t>(kL) * count);
+    for (std::size_t i = 0; i < zb.size(); ++i) { zb[i] = to_bf16(c.z[static_cast<std::size_t>(first) * kL + i]); }
+    const auto slot0 = static_cast<std::ptrdiff_t>(first) * kTopK, slots = static_cast<std::ptrdiff_t>(count) * kTopK;
     DeviceBuffer<std::uint16_t> dz(zb);
-    DeviceBuffer<std::int32_t> di(c.routing.ids);
-    DeviceBuffer<float> dw(c.routing.weights), dout(static_cast<std::size_t>(kL) * c.tokens);
-    DeviceBuffer<long long> dp(ptrs);
-    Tensor tz(dz.data, DType::BF16, {kL, c.tokens}), ti(di.data, DType::I32, {kTopK, c.tokens});
-    Tensor tw(dw.data, DType::FP32, {kTopK, c.tokens}), tp(dp.data, DType::I64, {kE});
-    Tensor tout(dout.data, DType::FP32, {kL, c.tokens});
-    WorkspaceArena work(ops::nemochonk_mxfp4_experts_workspace_bytes(kL, kI, kTopK, c.tokens));
+    DeviceBuffer<std::int32_t> di(std::vector<std::int32_t>(c.routing.ids.begin() + slot0, c.routing.ids.begin() + slot0 + slots));
+    DeviceBuffer<float> dw(std::vector<float>(c.routing.weights.begin() + slot0, c.routing.weights.begin() + slot0 + slots));
+    DeviceBuffer<float> dout(static_cast<std::size_t>(kL) * count);
+    DeviceBuffer<long long> dp(records.ptrs);
+    Tensor tz(dz.data, DType::BF16, {kL, count}), ti(di.data, DType::I32, {kTopK, count});
+    Tensor tw(dw.data, DType::FP32, {kTopK, count}), tp(dp.data, DType::I64, {kE});
+    Tensor tout(dout.data, DType::FP32, {kL, count});
+    WorkspaceArena work(ops::nemochonk_mxfp4_experts_workspace_bytes(kL, kI, kTopK, count));
     ops::nemochonk_mxfp4_experts(tz, ti, tw, tp, c.bank.parts, kClamp, act_mxfp8, tout, work, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
     const std::vector<float> out = dout.read();
-    for (void* p : device_records) { CHECK_CUDA(cudaFree(p)); }
-    for (void* p : host_records) { CHECK_CUDA(cudaFreeHost(p)); }
     return {out.begin(), out.end()};
 }
 
-std::vector<double> oracle_experts(const ExpertCase& c, bool act_mxfp8) {
-    std::vector<double> out(static_cast<std::size_t>(kL) * c.tokens, 0.0);
-    for (int t = 0; t < c.tokens; ++t) {
+std::vector<double> run_experts(const ExpertCase& c, bool act_mxfp8, int pinned_expert = -1) {
+    const Records records(c.bank, [&](int id) { return id == pinned_expert; });
+    return run_tokens(c, records, act_mxfp8, 0, c.tokens);
+}
+
+// The oracle for tokens `which` (all when empty), [L, which.size()].
+std::vector<double> oracle_experts(const ExpertCase& c, bool act_mxfp8, std::vector<int> which = {}) {
+    if (which.empty()) {
+        for (int t = 0; t < c.tokens; ++t) { which.push_back(t); }
+    }
+    std::vector<double> out(static_cast<std::size_t>(kL) * which.size(), 0.0);
+    for (std::size_t w = 0; w < which.size(); ++w) {
+        const int t = which[w];
         const std::vector<double> zt(c.z.begin() + static_cast<std::ptrdiff_t>(t) * kL,
                                      c.z.begin() + static_cast<std::ptrdiff_t>(t + 1) * kL);
         for (int j = 0; j < kTopK; ++j) {
             const std::size_t s = static_cast<std::size_t>(t) * kTopK + j;
             const std::vector<double> y =
                 ref::expert_forward_bytes(c.bank.experts.at(c.routing.ids[s]), kL, kI, zt, kClamp, act_mxfp8, true);
-            for (int m = 0; m < kL; ++m) { out[static_cast<std::size_t>(t) * kL + m] += c.routing.weights[s] * y[m]; }
+            for (int m = 0; m < kL; ++m) { out[w * kL + m] += c.routing.weights[s] * y[m]; }
         }
     }
     return out;
 }
 
+// Tokens dst route exactly like tokens src (copied logits), so their experts repeat across tokens.
 ExpertCase make_case(const std::string& name, int tokens, std::uint32_t seed, float z_sigma, int scale_lo,
-                     int scale_span, bool share_experts) {
+                     int scale_span, const std::vector<std::pair<int, int>>& copies) {
     std::mt19937 rng(seed);
     ExpertCase c;
     c.name   = name;
     c.tokens = tokens;
     std::vector<float> logits = random_logits(rng, tokens);
-    if (share_experts && tokens >= 4) {
-        // Token 3 routes exactly like token 1, so their experts repeat across tokens.
-        std::copy(logits.begin() + kE, logits.begin() + 2 * kE, logits.begin() + 3 * kE);
+    for (const auto& [dst, src] : copies) {
+        std::copy(logits.begin() + static_cast<std::ptrdiff_t>(src) * kE, logits.begin() + static_cast<std::ptrdiff_t>(src + 1) * kE,
+                  logits.begin() + static_cast<std::ptrdiff_t>(dst) * kE);
     }
     c.routing = run_route(logits, random_bias(rng), kE, tokens, kTopK);
     std::normal_distribution<float> normal(0.0f, z_sigma);
@@ -454,11 +481,35 @@ ExpertCase make_case(const std::string& name, int tokens, std::uint32_t seed, fl
     return c;
 }
 
+bool same_outputs(const std::vector<double>& a, const std::vector<double>& b, std::size_t offset = 0) {
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        if (!same_bits(a[offset + i], b[i])) { return false; }
+    }
+    return true;
+}
+
+// Every token of a T >= 2 run (the grouped path) against the same token alone (T = 1, the single-pair path):
+// both keep each row's K order, so the bits must agree.
+void check_batch_invariance(const ExpertCase& c, const Records& records, bool act_mxfp8,
+                            const std::vector<double>& batched) {
+    int differ = 0, first_bad = -1;
+    for (int t = 0; t < c.tokens; ++t) {
+        const std::vector<double> alone = run_tokens(c, records, act_mxfp8, t, 1);
+        if (!same_outputs(batched, alone, static_cast<std::size_t>(t) * kL)) {
+            if (differ++ == 0) { first_bad = t; }
+        }
+    }
+    report("mxfp4_experts " + c.name + (act_mxfp8 ? " act_mxfp8" : " bf16 act") + ": each token = the token alone (T = 1)",
+           differ == 0,
+           differ ? std::to_string(differ) + " tokens differ, first " + std::to_string(first_bad)
+                  : "bit-identical, " + std::to_string(c.tokens) + " tokens");
+}
+
 void test_experts() {
     // T = 1 with checkpoint-like weights (layer 12 expert 0 has |W| <= 0.125: scale words 117..122 give 2^-10..2^-5
     // times E2M1 up to 6); T = 7 with larger weights so h reaches the clamp (|W1 q(z)| up to ~100 > c = 16).
-    ExpertCase decode = make_case("T=1", 1, 31, 1.0f, 117, 6, false);
-    ExpertCase prefill = make_case("T=7", 7, 32, 1.5f, 119, 9, true);
+    ExpertCase decode  = make_case("T=1", 1, 31, 1.0f, 117, 6, {});
+    ExpertCase prefill = make_case("T=7", 7, 32, 1.5f, 119, 9, {{3, 1}});
     check_geometry(decode.bank);
     report("T=7 tokens share experts", prefill.bank.experts.size() < static_cast<std::size_t>(kTopK) * 7,
            std::to_string(prefill.bank.experts.size()) + " distinct experts for 70 slots");
@@ -472,6 +523,8 @@ void test_experts() {
     //   codes one E4M3 step (up to 12.5 % of that h) differently. One such flip moves the output by about
     //   0.125 / sqrt(4096) ~ 2e-3 of its L2 norm; the expected number of flips per case is well below one, so 5e-3
     //   allows two, and the element bound 2e-2 of max |ideal| one.
+    // A CPU emulation of the grouped kernels' lane mapping (FP32 accumulation per MMA) lands at rel L2 ~1e-7 against
+    // the same oracle, so these bounds are about rounding flips, not layout.
     for (ExpertCase* c : {&decode, &prefill}) {
         for (const bool act : {true, false}) {
             const std::vector<double> ideal = oracle_experts(*c, act);
@@ -485,10 +538,83 @@ void test_experts() {
     const int pinned = decode.routing.ids[3];
     const std::vector<double> device_only = run_experts(decode, true);
     const std::vector<double> with_pinned = run_experts(decode, true, pinned);
-    bool same = device_only.size() == with_pinned.size();
-    for (std::size_t i = 0; same && i < device_only.size(); ++i) { same = same_bits(device_only[i], with_pinned[i]); }
+    const bool same = same_outputs(device_only, with_pinned);
     report("mxfp4_experts T=1 with expert " + std::to_string(pinned) + " in mapped pinned host memory", same,
            same ? "bit-identical to the device-memory run" : "differs from the device-memory run");
+
+    // Batched decode (the grouped path): B lanes whose routings overlap. T = 2 shares every expert; T = 4 two
+    // pairs of identical routings; T = 8 three tokens on token 0's experts and one on token 2's.
+    const std::vector<ExpertCase> lanes = {
+        make_case("T=2", 2, 41, 1.0f, 117, 6, {{1, 0}}),
+        make_case("T=4", 4, 42, 1.5f, 119, 9, {{1, 0}, {3, 2}}),
+        make_case("T=8", 8, 43, 1.0f, 117, 6, {{1, 0}, {5, 2}, {7, 0}, {6, 0}}),
+    };
+    for (const ExpertCase& c : lanes) {
+        report(c.name + " tokens share experts", c.bank.experts.size() < static_cast<std::size_t>(kTopK) * c.tokens,
+               std::to_string(c.bank.experts.size()) + " distinct experts for " + std::to_string(kTopK * c.tokens) +
+                   " slots");
+        const Records records(c.bank, [](int) { return false; });
+        for (const bool act : {true, false}) {
+            const std::vector<double> got = run_tokens(c, records, act, 0, c.tokens);
+            compare("mxfp4_experts " + c.name + (act ? " act_mxfp8" : " bf16 act"), got, oracle_experts(c, act),
+                    act ? 5e-3 : 1e-4, act ? 2e-2 : 1e-3);
+            check_batch_invariance(c, records, act, got);
+        }
+        // Every record in mapped pinned host memory (zero-copy over PCIe): the same bits.
+        const Records mapped(c.bank, [](int) { return true; });
+        const bool same_mapped = same_outputs(run_tokens(c, records, true, 0, c.tokens),
+                                              run_tokens(c, mapped, true, 0, c.tokens));
+        report("mxfp4_experts " + c.name + " with every record in mapped pinned host memory", same_mapped,
+               same_mapped ? "bit-identical to the device-memory run" : "differs from the device-memory run");
+    }
+
+    // More than 32 pairs of one expert (several tiles of it): 40 tokens with one routing, so each of its 10
+    // experts has 40 pairs (tiles of 32 and 8).
+    {
+        std::vector<std::pair<int, int>> copies;
+        for (int t = 1; t < 40; ++t) { copies.emplace_back(t, 0); }
+        const ExpertCase c = make_case("T=40 one routing", 40, 44, 1.5f, 119, 9, copies);
+        report(c.name + ": 10 experts", c.bank.experts.size() == static_cast<std::size_t>(kTopK),
+               std::to_string(c.bank.experts.size()) + " distinct experts");
+        const Records records(c.bank, [](int) { return false; });
+        const std::vector<double> got = run_tokens(c, records, true, 0, c.tokens);
+        compare("mxfp4_experts " + c.name + " act_mxfp8", got, oracle_experts(c, true), 5e-3, 2e-2);
+        check_batch_invariance(c, records, true, got);
+    }
+
+    // A repeat within one token is summed twice (hand-made ids; the router never repeats).
+    {
+        ExpertCase c = make_case("T=3 repeated slot", 3, 45, 1.0f, 117, 6, {});
+        c.routing.ids[1 * kTopK + 4] = c.routing.ids[1 * kTopK + 0];
+        c.routing.ids[2 * kTopK + 9] = c.routing.ids[0 * kTopK + 2];
+        c.bank = make_bank(c.routing.ids, 0xC0FFEEull + 45, 117, 6);
+        compare("mxfp4_experts " + c.name + " act_mxfp8", run_experts(c, true), oracle_experts(c, true), 5e-3, 2e-2);
+    }
+
+    // Prefill chunk: T = 2048 (20,480 pairs over up to 512 experts). Every token's bits against the token alone,
+    // a sample of tokens against the oracle, and the experts with ids = 0 mod 8 in mapped pinned host memory.
+    {
+        const ExpertCase c = make_case("T=2048", 2048, 46, 1.0f, 117, 6, {{100, 7}, {2000, 7}});
+        // Not all 512: sigmoid(N(0, 2)) saturates near 1 for each token's largest logits, so the bias (sd 0.05) decides
+        // among them and favours the same experts (about 270 distinct; moe_route T=2048 checks the routing itself).
+        report(c.name + ": distinct experts", c.bank.experts.size() > 200,
+               std::to_string(c.bank.experts.size()) + " distinct experts for 20480 slots");
+        const Records records(c.bank, [](int id) { return id % 8 == 0; });
+        const std::vector<double> got = run_tokens(c, records, true, 0, c.tokens);
+        const std::vector<int> sample = {0, 1, 7, 100, 511, 1024, 1500, 2000, 2047};
+        std::vector<double> got_sample;
+        for (const int t : sample) {
+            got_sample.insert(got_sample.end(), got.begin() + static_cast<std::ptrdiff_t>(t) * kL,
+                              got.begin() + static_cast<std::ptrdiff_t>(t + 1) * kL);
+        }
+        compare("mxfp4_experts " + c.name + " act_mxfp8 (9 tokens vs the oracle)", got_sample,
+                oracle_experts(c, true, sample), 5e-3, 2e-2);
+        check_batch_invariance(c, records, true, got);
+        const Records device(c.bank, [](int) { return false; });
+        const bool same_device = same_outputs(got, run_tokens(c, device, true, 0, c.tokens));
+        report("mxfp4_experts " + c.name + " mapped records = device records", same_device,
+               same_device ? "bit-identical" : "differs");
+    }
 }
 
 } // namespace

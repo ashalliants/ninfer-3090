@@ -9,6 +9,10 @@
 // vectors by tests/ops/nemochonk_dsa_reference_test.cpp.
 //
 // Layouts follow the reference (token-major): a [T][D] array holds token t's D values at t * D.
+//
+// State / store / forward are one sequence appended in order (the reference's DSA.__call__); SlotCache /
+// store_columns / forward_columns are the batched ops' semantics (per-column lane slot and position), which the
+// reference test checks against the former for any split of the sequences into calls.
 
 #include <algorithm>
 #include <cmath>
@@ -268,6 +272,83 @@ inline Vec forward(State& st, const Vec& q, const Vec& k, const Vec& v, const Ve
         const std::vector<std::int32_t> sel = select_top_k(scores, n, d.top_k);
         const Vec o = attend(q.data() + static_cast<std::size_t>(t) * width, st.k, st.v, sel, d);
         std::copy(o.begin(), o.end(), out.begin() + static_cast<std::ptrdiff_t>(t * width));
+        if (selected != nullptr) { selected->push_back(sel); }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------- batched (per column)
+
+// The batched ops' stores (include/ninfer/ops/nemochonk_dsa.h): `slots` lanes of `capacity` positions each, as
+// attention and the indexer read them (dequantized). A column writes position col_pos of slot col_slot; positions
+// are overwritten in place (a new sequence in a slot simply starts again at 0).
+struct SlotCache {
+    int capacity = 0;
+    std::vector<Vec> k, v, index_k;              // per slot: [capacity][head_dim], ..., [capacity][index_dim]
+    std::vector<std::vector<char>> written;      // per slot and position
+};
+
+inline SlotCache make_slot_cache(int slots, int capacity, const Dims& d) {
+    SlotCache c;
+    c.capacity = capacity;
+    for (int l = 0; l < slots; ++l) {
+        c.k.emplace_back(static_cast<std::size_t>(capacity) * d.head_dim, 0.0);
+        c.v.emplace_back(static_cast<std::size_t>(capacity) * d.head_dim, 0.0);
+        c.index_k.emplace_back(static_cast<std::size_t>(capacity) * d.index_dim, 0.0);
+        c.written.emplace_back(static_cast<std::size_t>(capacity), 0);
+    }
+    return c;
+}
+
+// Stores T columns: k, v [T][head_dim], index_k [T][index_dim], coded as the reference does when FP8. A column
+// whose (slot, position) lies outside the cache is skipped, as dsa_store does.
+inline void store_columns(SlotCache& c, const Vec& k, const Vec& v, const Vec& index_k,
+                          const std::vector<std::int32_t>& col_slot, const std::vector<std::int32_t>& col_pos,
+                          bool kv_fp8, bool indexer_fp8, const Dims& d) {
+    const auto hd = static_cast<std::size_t>(d.head_dim), id = static_cast<std::size_t>(d.index_dim);
+    for (std::size_t t = 0; t < col_slot.size(); ++t) {
+        const int l = col_slot[t], p = col_pos[t];
+        if (l < 0 || l >= static_cast<int>(c.k.size()) || p < 0 || p >= c.capacity) { continue; }
+        const Vec kt(k.begin() + static_cast<std::ptrdiff_t>(t * hd), k.begin() + static_cast<std::ptrdiff_t>((t + 1) * hd));
+        const Vec vt(v.begin() + static_cast<std::ptrdiff_t>(t * hd), v.begin() + static_cast<std::ptrdiff_t>((t + 1) * hd));
+        const Vec it(index_k.begin() + static_cast<std::ptrdiff_t>(t * id),
+                     index_k.begin() + static_cast<std::ptrdiff_t>((t + 1) * id));
+        const Vec ks = kv_fp8 ? fake_quant(kt, static_cast<std::size_t>(d.kv_block), 0.0) : kt;
+        const Vec vs = kv_fp8 ? fake_quant(vt, static_cast<std::size_t>(d.kv_block), 0.0) : vt;
+        const Vec is = indexer_fp8 ? fake_quant(it, id, kIndexerAmaxFloor) : it;
+        const auto at = static_cast<std::size_t>(p);
+        std::copy(ks.begin(), ks.end(), c.k[static_cast<std::size_t>(l)].begin() + static_cast<std::ptrdiff_t>(at * hd));
+        std::copy(vs.begin(), vs.end(), c.v[static_cast<std::size_t>(l)].begin() + static_cast<std::ptrdiff_t>(at * hd));
+        std::copy(is.begin(), is.end(),
+                  c.index_k[static_cast<std::size_t>(l)].begin() + static_cast<std::ptrdiff_t>(at * id));
+        c.written[static_cast<std::size_t>(l)][at] = 1;
+    }
+}
+
+// One batched DSA call: the T columns are stored, then column t (slot col_slot[t], position col_pos[t]) selects
+// among keys 0..col_pos[t] of its slot and attends. Layouts as forward(). A column outside the cache selects
+// nothing (count 0, zero output).
+inline Vec forward_columns(SlotCache& c, const Vec& q, const Vec& k, const Vec& v, const Vec& qi, const Vec& wi,
+                           const Vec& index_k, const std::vector<std::int32_t>& col_slot,
+                           const std::vector<std::int32_t>& col_pos, bool kv_fp8, bool indexer_fp8, const Dims& d,
+                           std::vector<std::vector<std::int32_t>>* selected = nullptr) {
+    store_columns(c, k, v, index_k, col_slot, col_pos, kv_fp8, indexer_fp8, d);
+    const Vec qc            = index_queries(qi, indexer_fp8, d);
+    const std::size_t width = static_cast<std::size_t>(d.n_heads) * d.head_dim;
+    const std::size_t T     = col_slot.size();
+    Vec out(T * width, 0.0);
+    for (std::size_t t = 0; t < T; ++t) {
+        const int l = col_slot[t], p = col_pos[t];
+        std::vector<std::int32_t> sel;
+        if (l >= 0 && l < static_cast<int>(c.k.size()) && p >= 0 && p < c.capacity) {
+            const auto ls = static_cast<std::size_t>(l);
+            const int n   = p + 1;
+            const Vec scores = index_scores(qc.data() + t * d.index_heads * d.index_dim,
+                                            wi.data() + t * d.index_heads, c.index_k[ls], n, d);
+            sel          = select_top_k(scores, n, d.top_k);
+            const Vec o  = attend(q.data() + t * width, c.k[ls], c.v[ls], sel, d);
+            std::copy(o.begin(), o.end(), out.begin() + static_cast<std::ptrdiff_t>(t * width));
+        }
         if (selected != nullptr) { selected->push_back(sel); }
     }
     return out;

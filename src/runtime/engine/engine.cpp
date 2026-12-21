@@ -15,6 +15,7 @@
 #include "runtime/engine/validate_options.h"
 #include "runtime/engine/dsv4_instance.h"
 #include "runtime/engine/nemochonk_instance.h"
+#include "runtime/engine/nemochonk_plan.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
 #include <algorithm>
@@ -350,7 +351,7 @@ public:
     using Dsv4Core = runtime::EngineCore<runtime::Dsv4Instance>;
     static_assert(!Dsv4Core::kLossyCapable);
     static_assert(!Dsv4Core::kLogprobsCapable);
-    // NemoChonk: the common core over DeepSeek-V4's single-lane Program (its own forward).
+    // NemoChonk: the common core over DeepSeek-V4's Program (its own batched forward, one to eight lanes).
     using NemochonkCore = runtime::EngineCore<runtime::NemochonkInstance>;
     static_assert(!NemochonkCore::kLossyCapable);
     static_assert(!NemochonkCore::kLogprobsCapable);
@@ -892,7 +893,7 @@ private:
         finalize_phase.complete();
     }
 
-    // NemoChonk (models/nemochonk): the common EngineCore over DeepSeek-V4's single-lane Program, set up as
+    // NemoChonk (models/nemochonk): the common EngineCore over DeepSeek-V4's Program (one lane per forward slot), set up as
     // construct_dsv4 sets it up (no context cache, nothing checkpointed into the context store).
     void construct_nemochonk() {
         auto constructed    = runtime::construct_nemochonk(options, device);
@@ -1752,5 +1753,9 @@ void Engine::reset_memory_peaks() noexcept {
 }
 
 bool artifact_takes_video(const std::filesystem::path& artifact) noexcept { return !runtime::artifact_is_inkling2(artifact); }
+
+std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept {
+    return runtime::artifact_is_nemochonk(artifact) ? runtime::kNemochonkDefaultLanes : 1U;
+}
 
 } // namespace ninfer

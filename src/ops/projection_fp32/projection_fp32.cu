@@ -190,6 +190,125 @@ __global__ void __launch_bounds__(Threads)
     }
 }
 
+// Vocabulary heads at decode widths (NemoChonk's [262144, 3072] head at 1 to 16 columns): a persistent form of
+// projection_kernel. The narrow mapping gives every warp one row and every CTA its own staging of x, and at 5 to 8
+// columns its 16-warp CTA (86 registers) fits once per SM, so an SM alternates between loading a CTA's rows and
+// computing them; 9 to 16 columns take two column groups, which read the weights twice. Here a CTA of 16 warps
+// stages all the call's columns of x once (up to 16 x K BF16, 96 KiB at K = 3072), and each warp walks rows
+// row0, row0 + stride, ... (stride = grid x 16), loading the next row's chunk i into the register it has just
+// consumed, so a lane keeps its next row's 12 loads in flight while it computes, and the weights are read once for
+// every column. A lane's chunks (lane, lane + 32, ...), each chunk's eight fmaf per column in element order and
+// the butterfly over offsets 16..1 are projection_kernel's: an output's bits are the narrow and wide mappings'.
+constexpr int kStreamWarps      = 16;
+constexpr int kStreamThreads    = kStreamWarps * 32;
+constexpr int kStreamMaxColumns = 2 * kColumns;
+// The calls this route takes: K = 3072 (NemoChonk's hidden size) and at least this many rows, so only vocabulary
+// heads. Other heads keep the route their published figures were measured on until they are measured on this one
+// (the bits are the same either way).
+constexpr int kStreamK       = 3072;
+constexpr int kStreamMinRows = 32768;
+static_assert(kStreamK <= kMaxK);
+
+template <int Columns>
+__global__ void __launch_bounds__(kStreamThreads, 1)
+    projection_stream_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments,
+                             float* __restrict__ out) {
+    constexpr int kLaneChunks = kMaxK / 8 / 32;
+    extern __shared__ uint4 staged[]; // [columns][chunks]
+    const int chunks = k / 8;
+    const int rows   = total_rows(segments);
+    const int lane   = static_cast<int>(threadIdx.x) % 32;
+    const int stride = static_cast<int>(gridDim.x) * kStreamWarps;
+    int row          = static_cast<int>(blockIdx.x) * kStreamWarps + static_cast<int>(threadIdx.x) / 32;
+    uint4 loaded[kLaneChunks];
+    if (row < rows) { load_row<kLaneChunks>(segments, row, k, chunks, lane, loaded); }
+    // The first rows' loads are in flight while x is staged (once for the CTA's whole run).
+    const auto* xs = reinterpret_cast<const uint4*>(x);
+    for (int i = static_cast<int>(threadIdx.x); i < columns * chunks; i += kStreamThreads) { staged[i] = xs[i]; }
+    __syncthreads();
+    for (; row < rows; row += stride) {
+        const int next      = row + stride;
+        const uint4* next_w = next < rows ? row_chunk(segments, next, k, 0) : nullptr;
+        float sums[Columns] = {};
+#pragma unroll
+        for (int i = 0; i < kLaneChunks; ++i) {
+            const int chunk = lane + 32 * i;
+            if (chunk >= chunks) { break; }
+            const uint4 packed = loaded[i];
+            const bf16* wv     = reinterpret_cast<const bf16*>(&packed);
+            float wf[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { wf[e] = __bfloat162float(wv[e]); }
+            if (next_w != nullptr) { loaded[i] = next_w[chunk]; } // the next row's chunk i, in flight from here
+#pragma unroll
+            for (int column = 0; column < Columns; ++column) {
+                if (column < columns) {
+                    const uint4 xp = staged[column * chunks + chunk];
+                    const bf16* xv = reinterpret_cast<const bf16*>(&xp);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        sums[column] = fmaf(wf[e], __bfloat162float(xv[e]), sums[column]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int column = 0; column < Columns; ++column) {
+            float v = sums[column];
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
+            }
+            if (lane == 0 && column < columns) { out[static_cast<std::size_t>(column) * rows + row] = v; }
+        }
+    }
+}
+
+bool stream_route(int k, int columns, int rows) {
+    return k == kStreamK && columns >= 1 && columns <= kStreamMaxColumns && rows >= kStreamMinRows;
+}
+
+template <int Columns>
+void launch_projection_stream_columns(const bf16* x, int k, int columns, const Segments& segments, float* out,
+                                      cudaStream_t stream) {
+    constexpr int kMaxShared = Columns * kMaxK * static_cast<int>(sizeof(bf16));
+    static_assert(kMaxShared <= kMaxDynamicSharedBytes);
+    // Per device: the shared-memory attribute, then one CTA per SM it fits on (the kernel is persistent).
+    const int blocks = cuda_device_value_once([] {
+        if (kMaxShared > 48 * 1024 &&
+            cudaFuncSetAttribute(projection_stream_kernel<Columns>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxShared) != cudaSuccess) {
+            return 0;
+        }
+        int device = 0, sms = 0, per_sm = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, projection_stream_kernel<Columns>, kStreamThreads, kMaxShared) != cudaSuccess) {
+            return 0;
+        }
+        return sms * per_sm;
+    });
+    require(blocks > 0, "the head kernel could not be configured");
+    const int rows       = segments.rows;
+    const int row_blocks = (rows + kStreamWarps - 1) / kStreamWarps;
+    const std::size_t staged = static_cast<std::size_t>(columns) * k * sizeof(bf16);
+    projection_stream_kernel<Columns>
+        <<<std::min(blocks, row_blocks), kStreamThreads, staged, stream>>>(x, k, columns, segments, out);
+}
+
+void launch_projection_stream(const bf16* x, int k, int columns, const Segments& segments, float* out,
+                              cudaStream_t stream) {
+    if (columns == 1) {
+        launch_projection_stream_columns<1>(x, k, columns, segments, out, stream);
+    } else if (columns <= 2) {
+        launch_projection_stream_columns<2>(x, k, columns, segments, out, stream);
+    } else if (columns <= 4) {
+        launch_projection_stream_columns<4>(x, k, columns, segments, out, stream);
+    } else if (columns <= kColumns) {
+        launch_projection_stream_columns<kColumns>(x, k, columns, segments, out, stream);
+    } else {
+        launch_projection_stream_columns<kStreamMaxColumns>(x, k, columns, segments, out, stream);
+    }
+}
+
 #if defined(NINFER_SM70)
 bool sm70_projection_direct_enabled() noexcept {
     static const bool on = [] {
@@ -664,7 +783,16 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
     const std::size_t staged =
         static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
     const int column_groups = (columns + kColumns - 1) / kColumns;
-    if (k > kMaxK && k <= kMaxMidK && columns <= kColumns) {
+#if defined(NINFER_SM70)
+    // Volta keeps its direct kernel by default (the same bits); the head route runs when that is switched off.
+    const bool head = !sm70_projection_direct_enabled() && stream_route(k, columns, rows);
+#else
+    const bool head = stream_route(k, columns, rows);
+#endif
+    if (head) {
+        launch_projection_stream(static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data),
+                                 stream);
+    } else if (k > kMaxK && k <= kMaxMidK && columns <= kColumns) {
         // DeepSeek-V4's K = 5120 projections at decode widths: the narrow mapping at its larger size.
         constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
         auto* kernel = columns == 1   ? projection_kernel<threads, rows_per_warp, 1, Fp32Out, kMaxMidK>
