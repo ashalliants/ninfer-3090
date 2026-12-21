@@ -202,7 +202,8 @@ struct PreparedPromptData {
     // It changes every target activation, so it is part of the request's context-cache identity.
     std::int32_t lora = -1;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning      = false;
+    bool thinking_off_unsupported = false;
     std::string continuation_content;
     PrepareStats prepare;
 
