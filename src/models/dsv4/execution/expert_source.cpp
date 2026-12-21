@@ -296,8 +296,10 @@ void FileExpertSource::poll_copies() {
     batches_.erase(batches_.begin(), batches_.begin() + static_cast<std::ptrdiff_t>(done));
 }
 
-ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
-                                               cudaStream_t stream) {
+// The host half of a call shared by prepare() and prepare_pointers(): the routed ids, the policy, the file reads, and
+// this call's host tables (frames_host_ and table_host_; nothing is uploaded yet). Returns which experts are routed.
+std::vector<std::uint8_t> FileExpertSource::route(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                                  cudaStream_t stream) {
     const ExpertBank& bank = banks_.at(layer);
     ++stats_.calls;
     policy_.begin_call();
@@ -383,10 +385,14 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
         frames_host_[e] = frame;
         table_host_[e]  = where;
     }
-    cuda_require(cudaMemcpyAsync(frames_device_, frames_host_, experts_ * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream), "frames upload");
-    cuda_require(cudaMemcpyAsync(table_device_, table_host_, experts_ * sizeof(void*), cudaMemcpyHostToDevice, stream), "table upload");
+    return routed;
+}
 
-    // Promote hot records to frames (after the tables: this call's Op still reads them from RAM).
+// Copies the hot records of this call into device frames on the copy stream, after the call's tables are uploaded
+// (this call's Op still reads them from RAM; later calls read the frames).
+void FileExpertSource::promote(std::uint32_t layer, const std::vector<std::uint8_t>& routed) {
+    const ExpertBank& bank = banks_.at(layer);
+    const std::size_t base = static_cast<std::size_t>(layer) * experts_;
     if (frames_ > 0) {
         std::uint32_t promoted = 0;
         std::vector<std::uint32_t> admitted;
@@ -428,6 +434,16 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
             throw;
         }
     }
+}
+
+ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                               cudaStream_t stream) {
+    const ExpertBank& bank = banks_.at(layer);
+    const std::vector<std::uint8_t> routed = route(layer, ids_device, count, stream);
+    cuda_require(cudaMemcpyAsync(frames_device_, frames_host_, experts_ * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream), "frames upload");
+    cuda_require(cudaMemcpyAsync(table_device_, table_host_, experts_ * sizeof(void*), cudaMemcpyHostToDevice, stream), "table upload");
+
+    promote(layer, routed);
 
     ops::MoeExpertSource source;
     source.format           = bank.format;
@@ -440,6 +456,18 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
     source.zero_copy_misses = options_.zero_copy_misses;
     ops::set_host_slots(source, table_device_);
     return source;
+}
+
+const std::uint8_t* const* FileExpertSource::prepare_pointers(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                                               cudaStream_t stream) {
+    const std::vector<std::uint8_t> routed = route(layer, ids_device, count, stream);
+    // One address per routed expert: its device frame, else its record in the mapped RAM slot.
+    for (std::uint32_t e = 0; e < experts_; ++e) {
+        if (frames_host_[e] >= 0) { table_host_[e] = static_cast<const std::uint8_t*>(frame_pool_.p) + static_cast<std::uint64_t>(frames_host_[e]) * slot_bytes_; }
+    }
+    cuda_require(cudaMemcpyAsync(table_device_, table_host_, experts_ * sizeof(void*), cudaMemcpyHostToDevice, stream), "table upload");
+    promote(layer, routed);
+    return table_device_;
 }
 
 } // namespace ninfer::models::dsv4

@@ -3,7 +3,9 @@
 // Written for NInfer-3090.
 //
 // The DeepSeek-V4.1-Flash Program: the smallest implementation of the execution contract EngineCore
-// drives (the surface of models/qwen4_exp/program/program.h) over execution/forward.h. One lane, one
+// drives (the surface of models/qwen4_exp/program/program.h) over a SequenceForward (sequence_forward.h:
+// DeepSeek-V4's execution/forward.h, and NemoChonk's models/nemochonk/execution/forward.h, which reuses this
+// Program with its own ProgramOptions::model_name in every message). One lane, one
 // request at a time (a second request waits in the Engine's queue), the whole request's extent reserved
 // at admission, the forward run synchronously, sampling on the host over the FP32 logits.
 //
@@ -21,8 +23,7 @@
 // context cache and the context store (a stored or shared prefix, several held sequences), pausing,
 // speculation, vision, prompt grafts, log-probabilities. docs/maintainer/dsv4-flash-plan.md.
 
-#include "models/dsv4/execution/forward.h"
-#include "models/dsv4/model.h"
+#include "models/dsv4/program/sequence_forward.h"
 #include "models/dsv4/program/prefix_reuse.h"
 #include "models/dsv4/program/host_sampling.h"
 #include "models/qwen3_5/frontend/frontend.h"
@@ -44,6 +45,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -284,12 +286,14 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk = 512;
     // The public vocabulary: sampled tokens and grammar masks cover [0, token_domain).
     std::uint32_t token_domain = 0;
+    // The model's name in every message the Program throws.
+    std::string model_name = "DeepSeek-V4.1-Flash";
 };
 
 class Program {
 public:
     // `forward` must outlive the Program. `device` supplies the stream the forward runs on.
-    Program(Forward& forward, DeviceContext& device, ProgramOptions options);
+    Program(SequenceForward& forward, DeviceContext& device, ProgramOptions options);
     ~Program() noexcept;
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -402,7 +406,7 @@ private:
     TokenId sample_next(runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure);
     [[nodiscard]] GenerationTimings timings() const;
 
-    Forward& forward_;
+    SequenceForward& forward_;
     DeviceContext& device_;
     ProgramOptions options_;
 

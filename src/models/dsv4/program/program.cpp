@@ -18,7 +18,7 @@ namespace {
 constexpr std::uint32_t kPageTokens = 256;
 
 void cuda_ok(cudaError_t error, const char* what) {
-    if (error != cudaSuccess) { throw std::runtime_error(std::string("dsv4 program: ") + what + ": " + cudaGetErrorString(error)); }
+    if (error != cudaSuccess) { throw std::runtime_error(std::string("program: ") + what + ": " + cudaGetErrorString(error)); }
 }
 
 double seconds_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -46,10 +46,10 @@ RequestBasePlan::~RequestBasePlan()                                     = defaul
 const runtime::RequestPlanSummary& RequestBasePlan::summary() const noexcept { return impl_->summary; }
 const qwen3_5::PreparedContextCache& RequestBasePlan::context_cache() const noexcept { return impl_->context_cache; }
 
-Program::Program(Forward& forward, DeviceContext& device, ProgramOptions options)
+Program::Program(SequenceForward& forward, DeviceContext& device, ProgramOptions options)
     : forward_(forward), device_(device), options_(options) {
     if (options_.max_context == 0 || options_.prefill_chunk == 0 || options_.token_domain == 0) {
-        throw std::invalid_argument("dsv4 program: max_context, prefill_chunk and token_domain must be nonzero");
+        throw std::invalid_argument(options_.model_name + " program: max_context, prefill_chunk and token_domain must be nonzero");
     }
     host_logits_.resize(options_.token_domain);
     mask_words_.resize((options_.token_domain + 31U) / 32U);
@@ -65,9 +65,9 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     auto data = qwen3_5::PreparedPromptAccess::take(std::move(prompt));
     if (data.token_ids.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
     if (data.token_ids.size() > options_.max_context) { throw std::invalid_argument("prompt exceeds configured context capacity"); }
-    if (data.has_media()) { throw std::invalid_argument("DeepSeek-V4.1-Flash takes text only in this release"); }
+    if (data.has_media()) { throw std::invalid_argument(options_.model_name + " takes text only in this release"); }
     if (data.external_prefix_tokens != 0 || data.steering >= 0 || data.lora >= 0) {
-        throw std::invalid_argument("DeepSeek-V4.1-Flash has no prompt grafts, steering vectors or LoRA adapters");
+        throw std::invalid_argument(options_.model_name + " has no prompt grafts, steering vectors or LoRA adapters");
     }
     for (const TokenId id : data.token_ids) {
         if (id < 0 || static_cast<std::uint32_t>(id) >= options_.token_domain) {
@@ -92,7 +92,7 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
 }
 
 CheckpointHandle Program::install_external_checkpoint(const qwen3_5::PromptGraft&) {
-    throw std::invalid_argument("DeepSeek-V4.1-Flash has no prompt grafts (they need the context cache)");
+    throw std::invalid_argument(options_.model_name + " has no prompt grafts (they need the context cache)");
 }
 
 std::optional<SourceCandidate> Program::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHandle> checkpoint, bool,
@@ -137,10 +137,10 @@ void Program::capture_checkpoint(std::uint32_t position) noexcept {
 }
 
 qwen3_5::PrefixShortlistKey Program::checkpoint_key(CheckpointHandle, std::uint32_t) const {
-    throw std::logic_error("DeepSeek-V4.1-Flash has no context cache");
+    throw std::logic_error(options_.model_name + " has no context cache");
 }
-CheckpointSummary Program::checkpoint_summary(CheckpointHandle) const { throw std::logic_error("DeepSeek-V4.1-Flash has no context cache"); }
-CheckpointMetadata Program::checkpoint_metadata(CheckpointHandle) const { throw std::logic_error("DeepSeek-V4.1-Flash has no context cache"); }
+CheckpointSummary Program::checkpoint_summary(CheckpointHandle) const { throw std::logic_error(options_.model_name + " has no context cache"); }
+CheckpointMetadata Program::checkpoint_metadata(CheckpointHandle) const { throw std::logic_error(options_.model_name + " has no context cache"); }
 
 runtime::PrefillWork Program::prefill_work(const RequestBasePlan&, std::uint32_t begin, std::uint32_t end) const {
     return runtime::make_prefill_work(begin, end > begin ? end - begin : 0, 0, 0, options_.prefill_chunk);
@@ -154,7 +154,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& plan, runtime::
         return out;
     }
     if (lane.value != 0 || lane_.phase != Phase::Free || binding_ || pending_ != 0) {
-        throw std::logic_error("DeepSeek-V4.1-Flash: binding on a busy lane (it serves one request at a time)");
+        throw std::logic_error(options_.model_name + ": binding on a busy lane (it serves one request at a time)");
     }
     const auto& base  = *plan.impl_;
     PrefixReuse reuse = plan_reuse(base);
@@ -214,7 +214,7 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation
 runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
     for (const auto& unit : units) {
         require_sequence(unit.sequence);
-        if (unit.kind == ExecutionUnitKind::Replay) { throw std::logic_error("DeepSeek-V4.1-Flash does not pause, so it never replays"); }
+        if (unit.kind == ExecutionUnitKind::Replay) { throw std::logic_error(options_.model_name + " does not pause, so it never replays"); }
     }
     return {.reserved = true}; // the whole extent belongs to the one lane
 }
@@ -232,7 +232,7 @@ bool Program::valid(SequenceHandle sequence) const noexcept {
 }
 
 void Program::require_sequence(SequenceHandle sequence) const {
-    if (!valid(sequence)) { throw std::logic_error("DeepSeek-V4.1-Flash: unknown or released sequence"); }
+    if (!valid(sequence)) { throw std::logic_error(options_.model_name + ": unknown or released sequence"); }
 }
 
 void Program::release_lane() noexcept {
@@ -266,7 +266,7 @@ void Program::run_forward(std::size_t from, std::size_t to) {
 
 TokenId Program::sample_next(runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure) {
     // The forward's logits are the last call's (run() returns the same device tensor every time).
-    if (logits_ == nullptr) { throw std::logic_error("dsv4 program: sampling before any forward call"); }
+    if (logits_ == nullptr) { throw std::logic_error(options_.model_name + " program: sampling before any forward call"); }
     cuda_ok(cudaMemcpyAsync(host_logits_.data(), logits_->data, host_logits_.size() * sizeof(float), cudaMemcpyDeviceToHost, device_.stream),
             "logits download");
     cuda_ok(cudaStreamSynchronize(device_.stream), "logits sync");
@@ -297,7 +297,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
                                          runtime::TokenMaskProvider* masks, std::uint32_t, std::uint32_t) {
     const auto start = Clock::now();
     require_sequence(sequence);
-    if (lane_.phase != Phase::Prefill || pending_ != 0) { throw std::logic_error("DeepSeek-V4.1-Flash: prefill on a lane that is not prefilling"); }
+    if (lane_.phase != Phase::Prefill || pending_ != 0) { throw std::logic_error(options_.model_name + ": prefill on a lane that is not prefilling"); }
     PrefillProgress out;
     out.summary = lane_.begin;
     try {
@@ -341,16 +341,16 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
 }
 
 ReplayProgress Program::advance_replay(SequenceHandle, runtime::ExecutionTiming*) {
-    throw std::logic_error("DeepSeek-V4.1-Flash does not pause, so it never replays");
+    throw std::logic_error(options_.model_name + " does not pause, so it never replays");
 }
 
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
     const auto start = Clock::now();
-    if (sequences.size() != 1 || budgets.size() != 1) { throw std::invalid_argument("DeepSeek-V4.1-Flash: a decode round has one row (one lane)"); }
+    if (sequences.size() != 1 || budgets.size() != 1) { throw std::invalid_argument(options_.model_name + ": a decode round has one row (one lane)"); }
     require_sequence(sequences[0]);
     if (lane_.phase != Phase::Decode || pending_ != 0 || lane_.history.size() != lane_.state_tokens + 1ULL) {
-        throw std::logic_error("DeepSeek-V4.1-Flash: decode row is not at a committed frontier");
+        throw std::logic_error(options_.model_name + ": decode row is not at a committed frontier");
     }
     try {
         runtime::ExecutionTiming timing;
@@ -383,12 +383,12 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
                                                        runtime::ExecutionTiming* failed_timing) {
     const auto start = Clock::now();
     if (sequences.size() != 1 || stride == 0 || tokens.size() != stride) {
-        throw std::invalid_argument("DeepSeek-V4.1-Flash: forced tokens do not match their row");
+        throw std::invalid_argument(options_.model_name + ": forced tokens do not match their row");
     }
     require_sequence(sequences[0]);
     if (lane_.phase != Phase::Decode || pending_ != 0 || lane_.history.size() != lane_.state_tokens + 1ULL ||
         lane_.state_tokens + stride > options_.max_context) {
-        throw std::logic_error("DeepSeek-V4.1-Flash: forced tokens on a lane that is not at a committed frontier");
+        throw std::logic_error(options_.model_name + ": forced tokens on a lane that is not at a committed frontier");
     }
     for (const TokenId token : tokens) {
         if (token < 0 || static_cast<std::uint32_t>(token) >= options_.token_domain) { throw std::invalid_argument("forced token outside the domain"); }
@@ -422,9 +422,9 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
                              runtime::ExecutionTiming*) {
     const auto start = Clock::now();
     if (pending.owner_ != this || pending.transaction_ != pending_ || pending_ == 0) {
-        throw std::logic_error("DeepSeek-V4.1-Flash: commit of a foreign or stale pending batch");
+        throw std::logic_error(options_.model_name + ": commit of a foreign or stale pending batch");
     }
-    if (decisions.size() != 1) { throw std::logic_error("DeepSeek-V4.1-Flash: commit decisions are not row aligned"); }
+    if (decisions.size() != 1) { throw std::logic_error(options_.model_name + ": commit decisions are not row aligned"); }
     const auto& d                = decisions[0];
     const bool constraint_failed = pending.constraint_failed_ || pending.token_domain_failed_;
     pending.owner_               = nullptr;
@@ -434,7 +434,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
     if (d.cancelled || d.failed) {
         if ((d.cancelled && d.failed) || (!d.cancelled && d.failed != constraint_failed) || d.accepted_tokens != 0 || !d.terminal) {
             release_lane();
-            throw std::logic_error("DeepSeek-V4.1-Flash: pending decision is invalid");
+            throw std::logic_error(options_.model_name + ": pending decision is invalid");
         }
         out.rows[0].timings     = timings();
         out.rows[0].disposition = d.failed ? runtime::CommitDisposition::FailedReleased : runtime::CommitDisposition::CancelledReleased;
@@ -442,7 +442,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
     } else {
         if (d.accepted_tokens != 1) {
             release_lane();
-            throw std::logic_error("DeepSeek-V4.1-Flash: a row commits exactly one token");
+            throw std::logic_error(options_.model_name + ": a row commits exactly one token");
         }
         if (lane_.history.size() == lane_.prompt_tokens) { lane_.first_token_seconds = seconds_between(lane_.admitted, Clock::now()); }
         lane_.history.push_back(pending_token_);
@@ -518,13 +518,13 @@ MemorySummary Program::memory_summary() const noexcept {
 
 CheckpointImage Program::export_checkpoints(std::span<const CheckpointHandle>, const std::optional<PreparedSessionKey>&, std::string_view,
                                             std::vector<std::uint8_t>) const {
-    throw std::logic_error("DeepSeek-V4.1-Flash has no context store");
+    throw std::logic_error(options_.model_name + " has no context store");
 }
 std::size_t Program::checkpoint_image_host_bytes(std::span<const std::uint8_t>, std::string_view) const {
-    throw std::invalid_argument("DeepSeek-V4.1-Flash has no context store");
+    throw std::invalid_argument(options_.model_name + " has no context store");
 }
 std::optional<ImportedCheckpoints> Program::import_checkpoints(std::span<const std::uint8_t>, std::string_view) {
-    throw std::invalid_argument("DeepSeek-V4.1-Flash has no context store");
+    throw std::invalid_argument(options_.model_name + " has no context store");
 }
 
 } // namespace ninfer::models::dsv4
