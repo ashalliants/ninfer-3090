@@ -100,7 +100,7 @@ double gib(std::uint64_t bytes) { return double(bytes) / double(1ULL << 30); }
 } // namespace
 
 int main(int argc, char** argv) try {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // unbuffered: MSVC refuses _IOLBF with no buffer size (fails fast)
     const Args args = parse(argc, argv);
     if (args.profile) {
 #ifdef _WIN32
