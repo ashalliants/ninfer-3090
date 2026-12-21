@@ -779,6 +779,20 @@ case "$model_key/$profile" in
       on) printf 'nemochonk is text only: this build has no vision tower for it (clear NINFER_VISION)\n' >&2; exit 2 ;;
       *) printf 'NINFER_VISION must be on or off, got %s\n' "$NINFER_VISION" >&2; exit 2 ;;
     esac
+    # The shared tuned block below is skipped, so the variables it reads would be dropped without a word;
+    # the route refuses what they turn on (plan_single_lane_options), so the launcher refuses them first.
+    for var in NINFER_CONTEXT_STORE NINFER_CONTEXT_STORE_MAX_GIB NINFER_HOST_CONTEXT_MIB NINFER_HOST_CACHE_PERCENT \
+               NINFER_HOST_CACHE_RESERVE_MIB NINFER_HOST_CACHE_MAX_MIB NINFER_CONTEXT_NVME_MIB; do
+      if [[ -n "${!var:-}" ]]; then
+        printf 'nemochonk has no context cache or context store: clear %s\n' "$var" >&2; exit 2
+      fi
+    done
+    for var in NINFER_AUTO_HOST_CACHE NINFER_MLP_A8_DECODE NINFER_NUMERIC_TRIPWIRE; do
+      case "${!var:-off}" in
+        off) ;;
+        *) printf 'nemochonk does not support %s (got %s): clear it\n' "$var" "${!var}" >&2; exit 2 ;;
+      esac
+    done
     use_profile nemochonk-tuned
     CONTEXT="${NINFER_CONTEXT:-65536}"
     if [[ -n "${NINFER_KV_CAPACITY:-}" && "$NINFER_KV_CAPACITY" != "$CONTEXT" ]]; then
@@ -788,6 +802,7 @@ case "$model_key/$profile" in
     fi
     profile_args=(--max-concurrency 1 --max-context "$CONTEXT" --kv-capacity "$CONTEXT")
     tuned_overrides
+    [[ -z "${NINFER_MAX_OUTPUT_TOKENS:-}" ]] || profile_args+=(--max-output-tokens "$NINFER_MAX_OUTPUT_TOKENS")
     label="one request  |  context $CONTEXT  |  BF16 KV  |  no speculation  |  text only"
     reasoning_loop_guard
     fn_sampling=()
