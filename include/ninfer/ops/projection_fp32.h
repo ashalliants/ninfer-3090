@@ -37,7 +37,10 @@ inline constexpr int kProjectionMaxWeights = 8;
  *   K a multiple of 8 and at most 8192 (K up to 5120, DeepSeek-V4's hidden size among them, takes
  *   the narrow mapping at one to eight columns; wider calls and K above 5120 take the wide
  *   mapping; both give the same bits; the BF16 split form below keeps the limit of 3072); one to
- *   kProjectionMaxWeights weights; every operand contiguous and 16-byte aligned.
+ *   kProjectionMaxWeights weights; every operand contiguous and 16-byte aligned. A vocabulary head
+ *   (K = 3072 and at least 32768 rows in all, NemoChonk's [262144, 3072]) at one to sixteen columns
+ *   takes a persistent mapping that reads the weights once for every column (the same bits again;
+ *   sm_70 keeps its direct kernel unless NINFER_SM70_PROJ_DIRECT=0).
  *
  * Numeric:
  *   Each output is one FP32 dot product whose summation order depends only on K, so a column's
