@@ -88,7 +88,16 @@ enum class QType : std::uint16_t {
     GGML_REC_Q4_K_Q4_K = 58,
     GGML_REC_IQ4_XS_Q5_K = 59,
     GGML_REC_Q6_K_Q6_K = 60,
+    // OCP MX MXFP4 (tensor-formats.md Section 3.7): E2M1 codes, two per byte with the even K element in the low
+    // nibble, and one E8M0 scale byte per 32 K values. NemoChonk-Nano-95B-A7B's gateless routed experts; only the
+    // Mxfp4UpDownRecord layout holds it.
+    MXFP4 = 61,
 };
+
+// MXFP4's scale group along K, and its largest admitted E8M0 scale word: every code times 2^(s - 127)
+// is a finite FP32 up to s = 252 (6 * 2^125); 253 and 254 overflow for some codes, 255 is NaN.
+inline constexpr std::uint32_t kMxfp4GroupSize    = 32;
+inline constexpr std::uint8_t kMxfp4MaxScaleWord = 252;
 
 // One GGML block: `values` consecutive K values encoded in `bytes` bytes, scales included.
 struct GgmlBlock {
@@ -244,6 +253,9 @@ enum class QuantLayout : std::uint16_t {
     // A routed-expert bank [experts, hidden, intermediate] of one GGML expert record per expert:
     // gate, up and down rows, each part on a 256-byte boundary (storage-layouts.md Section 7).
     GgmlExpertRecord = 6,
+    // A gateless MXFP4 routed-expert bank [experts, hidden, intermediate], one record per expert: up codes,
+    // up scales, down codes, down scales, each part on a 256-byte boundary (storage-layouts.md Section 8).
+    Mxfp4UpDownRecord = 7,
 };
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the

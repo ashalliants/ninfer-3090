@@ -1,8 +1,9 @@
 // Adapted from Infernix a3edb450 src/core/vram_budget.cpp (Apache-2.0).
-// Modified for NInfer-3090: NInfer's namespace.
+// Modified for NInfer-3090: NInfer's namespace; the output count is in core/display_outputs.h.
 
 #include "core/vram_budget.h"
 
+#include "core/display_outputs.h"
 #include "core/nvml.h"
 
 #include <cuda_runtime.h>
@@ -23,6 +24,10 @@
 
 namespace ninfer {
 namespace {
+
+#ifdef _WIN32
+static_assert(kDxgiNotFound == DXGI_ERROR_NOT_FOUND);
+#endif
 
 std::mutex& fake_mutex() {
     static std::mutex mutex;
@@ -137,15 +142,12 @@ private:
             FAILED(adapter_->RegisterVideoMemoryBudgetChangeNotificationEvent(budget_event_, &budget_cookie_))) {
             budget_cookie_ = 0;
         }
-        outputs_ = 0;
-        for (UINT i = 0;; ++i) {
-            IDXGIOutput* output = nullptr;
-            if (adapter_->EnumOutputs(i, &output) == DXGI_ERROR_NOT_FOUND) { break; }
-            if (output != nullptr) {
-                output->Release();
-                ++outputs_;
-            }
-        }
+        outputs_ = count_display_outputs([this](std::uint32_t i) -> std::int32_t {
+            IDXGIOutput* output  = nullptr;
+            const HRESULT status = adapter_->EnumOutputs(i, &output);
+            if (output != nullptr) { output->Release(); }
+            return status;
+        });
     }
 
     void release_adapter() noexcept {

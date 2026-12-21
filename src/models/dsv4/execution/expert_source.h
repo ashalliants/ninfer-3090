@@ -125,6 +125,14 @@ public:
     void begin(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream) override;
     [[nodiscard]] bool graph_capturable() const noexcept override { return false; }
 
+    // The same call as prepare() (the same reads, tiers and promotions; begin() may precede it), for an Op that reads
+    // each expert's record through one address: a device array [experts] (valid until the next call), whose entry e
+    // for a routed expert e is the record in its device frame or else in its pinned RAM slot (mapped host memory, read
+    // over PCIe in place); entries of experts not routed in this call are unspecified. Nothing is staged. NemoChonk's
+    // MoE (models/nemochonk) reads its MXFP4 records this way; the records are any bank's bytes, unchanged.
+    [[nodiscard]] const std::uint8_t* const* prepare_pointers(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                                              cudaStream_t stream);
+
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     void reset_stats() noexcept { stats_ = {}; }
     // Forgets every cached record (a cold cache again).
@@ -149,6 +157,9 @@ private:
     void issue_ids_copy(const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream);
     void poll_copies();
     void trace_call(std::uint32_t layer, const std::vector<std::uint8_t>& routed);
+    // The host half of a call (ids, policy, reads, this call's host tables) and the promotions after its upload.
+    std::vector<std::uint8_t> route(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream);
+    void promote(std::uint32_t layer, const std::vector<std::uint8_t>& routed);
 
     const artifact::Reader& reader_;
     std::vector<ExpertBank> banks_;

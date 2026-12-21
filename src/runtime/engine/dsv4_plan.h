@@ -14,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -43,10 +44,11 @@ struct Dsv4Plan {
     std::uint64_t expert_cache_bytes   = 0;
 };
 
-// Throws std::invalid_argument naming the flag to change for every option this release does not
-// serve. Does not read the artifact.
-inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
-    const auto refuse = [](const std::string& why) { throw std::invalid_argument("DeepSeek-V4.1-Flash: " + why); };
+// Throws std::invalid_argument naming the flag to change for every option a single-lane, file-backed expert
+// release of `model` does not serve (the options this version-one route shares: one lane, no context cache, no
+// speculation; NemoChonk's version one takes the same route). Does not read the artifact.
+inline Dsv4Plan plan_single_lane_options(const EngineOptions& options, std::string_view model, std::uint64_t default_cache_bytes) {
+    const auto refuse = [&](const std::string& why) { throw std::invalid_argument(std::string(model) + ": " + why); };
     if (options.purpose != EnginePurpose::Generation) { refuse("serves generation only (perplexity scoring is not available for this model yet)"); }
     if (options.max_concurrency != 1) {
         refuse("serves one request at a time (one lane): use --max-concurrency 1; further requests wait in the queue");
@@ -137,8 +139,13 @@ inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
     plan.max_context = options.max_context;
     // A chunk is at most the context and at most the forward's largest call.
     plan.prefill_chunk = std::clamp<std::uint32_t>(options.prefill_chunk, 1U, std::min(kDsv4MaxPrefillChunk, options.max_context));
-    plan.expert_cache_bytes = options.flash_next.expert_cache_bytes.value_or(kDsv4DefaultExpertCacheBytes);
+    plan.expert_cache_bytes = options.flash_next.expert_cache_bytes.value_or(default_cache_bytes);
     return plan;
+}
+
+// The options DeepSeek-V4.1-Flash serves (plan_single_lane_options; it also reads --engram-dir).
+inline Dsv4Plan plan_dsv4_options(const EngineOptions& options) {
+    return plan_single_lane_options(options, "DeepSeek-V4.1-Flash", kDsv4DefaultExpertCacheBytes);
 }
 
 // Throws std::invalid_argument when the requested context passes the positions the artifact declares.
@@ -173,14 +180,15 @@ inline std::string dsv4_gib(std::uint64_t bytes) {
 
 // Throws std::runtime_error (with what to change) when the cache is below the minimum or the host
 // cannot hold it beside its reserve.
-inline void check_dsv4_host_fit(std::uint64_t cache_bytes, std::uint64_t minimum_cache_bytes, std::uint64_t available_host_bytes) {
+inline void check_dsv4_host_fit(std::uint64_t cache_bytes, std::uint64_t minimum_cache_bytes, std::uint64_t available_host_bytes,
+                                std::string_view model = "DeepSeek-V4.1-Flash") {
     if (cache_bytes < minimum_cache_bytes) {
-        throw std::invalid_argument("DeepSeek-V4.1-Flash: the expert cache (" + dsv4_gib(cache_bytes) +
+        throw std::invalid_argument(std::string(model) + ": the expert cache (" + dsv4_gib(cache_bytes) +
                                     ") is below the " + dsv4_gib(minimum_cache_bytes) +
                                     " one forward call needs: raise --expert-cache-mib or lower --prefill-chunk");
     }
     if (cache_bytes + kDsv4HostReserveBytes > available_host_bytes) {
-        throw std::runtime_error("DeepSeek-V4.1-Flash: the expert cache (" + dsv4_gib(cache_bytes) + " of pinned RAM) and a " +
+        throw std::runtime_error(std::string(model) + ": the expert cache (" + dsv4_gib(cache_bytes) + " of pinned RAM) and a " +
                                  dsv4_gib(kDsv4HostReserveBytes) + " reserve do not fit in the " + dsv4_gib(available_host_bytes) +
                                  " of RAM available: lower --expert-cache-mib or free memory");
     }
@@ -189,9 +197,10 @@ inline void check_dsv4_host_fit(std::uint64_t cache_bytes, std::uint64_t minimum
 // Throws std::runtime_error when the dense weights plus the reserve do not fit in free device memory.
 // (The forward's state and workspace are allocated afterwards and refused by the allocator with the
 // same advice.)
-inline void check_dsv4_device_fit(std::uint64_t dense_bytes, std::uint64_t free_device_bytes) {
+inline void check_dsv4_device_fit(std::uint64_t dense_bytes, std::uint64_t free_device_bytes,
+                                  std::string_view model = "DeepSeek-V4.1-Flash") {
     if (dense_bytes + kDsv4DeviceReserveBytes > free_device_bytes) {
-        throw std::runtime_error("DeepSeek-V4.1-Flash does not fit in device memory: the dense weights take " + dsv4_gib(dense_bytes) +
+        throw std::runtime_error(std::string(model) + " does not fit in device memory: the dense weights take " + dsv4_gib(dense_bytes) +
                                  " and only " + dsv4_gib(free_device_bytes) + " is free: free VRAM and start again");
     }
 }
