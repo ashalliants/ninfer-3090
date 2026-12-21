@@ -246,7 +246,8 @@ Frontend::Frontend(const Model::Resources& given, FrontendOptions options)
       options_(options) {
     if (tokenizer_->pipeline() != qf::Pipeline::Inkling2) { throw std::runtime_error("inkling2: the tokenizer is not Inkling-2's"); }
     check_control_tokens(*tokenizer_);
-    // generation_config.json samples at temperature 1 and sets nothing else; top_k 20 is the Engine's largest.
+    // generation_config.json samples at temperature 1 and sets nothing else. The default keeps the best 20, as
+    // every model's does; a request's top_k 0 takes the Engine's largest (kMaximumTopK).
     sampling_.thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 1.0F};
     sampling_.non_thinking = sampling_.thinking;
 }

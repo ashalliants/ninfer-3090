@@ -78,13 +78,31 @@ void ggml_mmq_launch(const std::uint8_t* w, const std::int8_t* xq, const float* 
 // int8 tensor cores, reading the matrix once, at the registered shapes (kGgmlQ4kSmallTShapes). Needs
 // ggml_q4k_small_t_workspace_bytes(n, k, t) of the call's workspace (the activation cast and, for
 // narrow matrices, K-split sums), which it takes in a scope of its own.
-inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 16;
+inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 64;
 [[nodiscard]] bool ggml_q4k_small_t_supported(std::int32_t n, std::int32_t k, std::int32_t t);
 [[nodiscard]] std::size_t ggml_q4k_small_t_workspace_bytes(std::int32_t n, std::int32_t k,
                                                            std::int32_t t);
 void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
                              std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
                              WorkspaceArena& workspace, cudaStream_t stream);
+
+// The prefill Q4_K route (ggml_q4k_gemm.cu): more than kGgmlQ4kSmallTMaxTokens columns at the small-T
+// route's shapes whose N is whole 128-row tiles (all but the vocabulary head, which keeps MMQ), with
+// the Q8_1 cast's activations. Needs ggml_q4k_gemm_workspace_bytes(k, t) of the
+// call's workspace, which it takes in a scope of its own.
+[[nodiscard]] bool ggml_q4k_gemm_supported(std::int32_t n, std::int32_t k, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_gemm_workspace_bytes(std::int32_t k, std::int32_t t);
+void ggml_q4k_gemm_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out, std::int32_t n,
+                          std::int32_t k, std::int32_t t, bool residual, WorkspaceArena& workspace,
+                          cudaStream_t stream);
+
+// The width from which the GGML dispatch hands the prefill GEMM's shapes to the rotated int8 cuBLAS
+// prefill route (ops/linear_swiglu/q4cublas/w4_cublas_prefill.h) when the call's workspace holds
+// its scratch. The route materialises the weight on every call, so narrow calls stay on the GEMM.
+// RTX 3090, Glimmer's shapes, us (GEMM / cuBLAS): gate/up 2,428 / 2,832 at 512 columns, 3,504 /
+// 3,396 at 768, 20,484 / 11,009 at 4,096; down 1,515 / 1,541 at 512, 2,019 / 1,568 at 768; the
+// attention output, the smallest, still 383 / 429 at 768 and 560 / 520 at 1,024.
+inline constexpr std::int32_t kGgmlQ4kCublasMinTokens = 768;
 
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.

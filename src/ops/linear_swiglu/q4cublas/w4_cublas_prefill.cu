@@ -143,6 +143,135 @@ __global__ void dequantise_row_to_int8(const std::uint8_t* __restrict__ codes,
     }
 }
 
+// A fixed sign for each of a block's 256 positions, bit i of word i / 32 set for -1 (an arbitrary
+// seeded pattern). Without it a block whose values share an offset, as a Q4_K block's d * sc * q -
+// dmin * m do, would put that offset into one transform coefficient, sixteen times its size, and
+// that coefficient would set the row's int8 scale.
+__constant__ std::uint32_t kRotationSigns[8] = {0x59bf832bU, 0xd2bdb308U, 0x6525a969U, 0xa2fdd3fcU,
+                                                0xdedfdf38U, 0xffb8d123U, 0x3dee1c54U, 0x6b38fbd8U};
+
+// The randomised orthonormal Walsh-Hadamard transform, H D / 16 with D the signs above, of 256
+// values held eight per lane by a full warp, value 8 lane + e: bits 0-2 within the lane, bits 3-7
+// across lanes. Applied to both sides of a product it leaves the product unchanged.
+__device__ __forceinline__ void fwht256_warp(float (&v)[8]) {
+    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    const unsigned signs = (kRotationSigns[lane >> 2] >> (8 * (lane & 3))) & 0xFFU;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        if ((signs >> e) & 1U) v[e] = -v[e];
+    }
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if ((e & h) == 0) {
+                const float a = v[e], b = v[e + h];
+                v[e]     = a + b;
+                v[e + h] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[e], m);
+            v[e]              = (lane & m) ? other - v[e] : v[e] + other;
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) v[e] *= 0.0625F;
+}
+
+// Threads per block of the rotated kernels, and the 8-value words each holds at most: a row or
+// token of up to 1024 * 8 * kRotatedWords values stays in registers between the absmax and the
+// rounding.
+constexpr int kRotatedThreads = 1024;
+constexpr int kRotatedWords   = 3;
+constexpr int kRotatedMaxK    = kRotatedThreads * 8 * kRotatedWords;
+
+// The absmax of every thread's `local` across a kRotatedThreads block, returned to all of them.
+__device__ __forceinline__ float rotated_block_absmax(float local) {
+    __shared__ float s_max[kRotatedThreads / 32];
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+        local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, offset));
+    }
+    if ((threadIdx.x & 31) == 0) { s_max[threadIdx.x >> 5] = local; }
+    __syncthreads();
+    float peak = 0.0F;
+#pragma unroll
+    for (int w = 0; w < kRotatedThreads / 32; ++w) { peak = fmaxf(peak, s_max[w]); }
+    return peak;
+}
+
+// GGML Q4_K (ggml's block_q4_K, 144 bytes per 256 values): eight consecutive values of a row, the
+// eight starting at value 8 w. Value v of a block is sub-block j = v / 32,
+// code byte 32 (j / 2) + v % 32 of its 128, low nibble for even j and high for odd; the value is
+// d * sc_j * q - dmin * m_j with ggml's 6-bit scales and mins.
+__device__ __forceinline__ void q4k_values8(const std::uint8_t* __restrict__ row, int w,
+                                            float (&v)[8]) {
+    const int block = w / 32, base = (w % 32) * 8, j = base / 32, i = base % 32;
+    const std::uint8_t* b  = row + static_cast<std::size_t>(block) * 144;
+    const float d          = __half2float(*reinterpret_cast<const __half*>(b));
+    const float dmin       = __half2float(*reinterpret_cast<const __half*>(b + 2));
+    const std::uint8_t* sc = b + 4;
+    const int q            = j & 3;
+    const int scale        = j < 4 ? (sc[q] & 63) : ((sc[q + 8] & 0x0F) | ((sc[q] >> 6) << 4));
+    const int min     = j < 4 ? (sc[q + 4] & 63) : ((sc[q + 8] >> 4) | ((sc[q + 4] >> 6) << 4));
+    const uint2 codes = *reinterpret_cast<const uint2*>(b + 16 + 32 * (j / 2) + i);
+    const float ds = d * static_cast<float>(scale), dm = dmin * static_cast<float>(min);
+    const int shift = 4 * (j & 1);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const unsigned word = e < 4 ? codes.x : codes.y;
+        const int code      = static_cast<int>((word >> (8 * (e % 4) + shift)) & 0xFU);
+        v[e]                = ds * static_cast<float>(code) - dm;
+    }
+}
+
+// One block per row: the row's values rotated block by block (fwht256_warp, a warp per Q4_K block),
+// their exact absmax (a Q4_K block's affine offsets leave no cheap bound from its scales), then the
+// int8 codes under absmax / 127. The rotated values stay in registers between the two.
+__global__ void __launch_bounds__(kRotatedThreads)
+    dequantise_q4k_row_to_int8(const std::uint8_t* __restrict__ blocks, int k,
+                               std::int8_t* __restrict__ out, float* __restrict__ row_scale) {
+    const int row         = blockIdx.x;
+    const std::uint8_t* r = blocks + static_cast<std::size_t>(row) * (k / 256) * 144;
+    std::int8_t* o_row    = out + static_cast<std::size_t>(row) * k;
+    const int words       = k / 8; // a multiple of 32, so a word's warp is whole
+    float v[kRotatedWords][8];
+    float local = 0.0F;
+#pragma unroll
+    for (int i = 0; i < kRotatedWords; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+        if (w < words) {
+            q4k_values8(r, w, v[i]);
+            fwht256_warp(v[i]);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) local = fmaxf(local, fabsf(v[i][e]));
+        }
+    }
+    const float peak  = rotated_block_absmax(local);
+    const float scale = peak > 0.0F ? peak / 127.0F : 1.0F;
+    if (threadIdx.x == 0) { row_scale[row] = scale; }
+    const float inv = 1.0F / scale;
+#pragma unroll
+    for (int i = 0; i < kRotatedWords; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+        if (w < words) {
+            std::int8_t bytes[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                bytes[e] =
+                    static_cast<std::int8_t>(fminf(fmaxf(rintf(v[i][e] * inv), -127.0F), 127.0F));
+            }
+            *reinterpret_cast<uint2*>(o_row + static_cast<std::size_t>(w) * 8) =
+                *reinterpret_cast<const uint2*>(bytes);
+        }
+    }
+}
+
 // The FP16 route's weight: one block per row, each thread turning eight packed codes (and their high
 // bits) into eight FP16 values code * group_scale, written as one 16-byte store. The row scale the
 // shared epilogues apply is 1.
@@ -444,6 +573,54 @@ __global__ void quantise_tokens_to_int8(const __nv_bfloat16* __restrict__ x, int
     }
 }
 
+// The rotated route's activations: one block per token, each 256-value block rotated as the
+// weight's are (so the product is unchanged), then int8 under the token's absmax / 127. No channel
+// equalisation: the rotation spreads the outliers it exists for, and measured better without it.
+__global__ void __launch_bounds__(kRotatedThreads)
+    quantise_tokens_to_int8_rotated(const __nv_bfloat16* __restrict__ x, int k,
+                                    std::int8_t* __restrict__ out,
+                                    float* __restrict__ token_scale) {
+    const int token            = blockIdx.x;
+    const __nv_bfloat16* x_col = x + static_cast<std::size_t>(token) * k;
+    std::int8_t* o_col         = out + static_cast<std::size_t>(token) * k;
+    const int words            = k / 8;
+    float v[kRotatedWords][8];
+    float local = 0.0F;
+#pragma unroll
+    for (int i = 0; i < kRotatedWords; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+        if (w < words) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(x_col + 8 * w);
+            const auto* h   = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f  = __bfloat1622float2(h[e]);
+                v[i][2 * e]     = f.x;
+                v[i][2 * e + 1] = f.y;
+            }
+            fwht256_warp(v[i]);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) local = fmaxf(local, fabsf(v[i][e]));
+        }
+    }
+    const float peak = rotated_block_absmax(local);
+    if (threadIdx.x == 0) { token_scale[token] = peak > 0.0F ? peak / 127.0F : 1.0F; }
+    const float inv = peak > 0.0F ? 127.0F / peak : 0.0F;
+#pragma unroll
+    for (int i = 0; i < kRotatedWords; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+        if (w < words) {
+            std::int8_t bytes[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                bytes[e] =
+                    static_cast<std::int8_t>(fminf(fmaxf(rintf(v[i][e] * inv), -127.0F), 127.0F));
+            }
+            *reinterpret_cast<uint2*>(o_col + 8 * w) = *reinterpret_cast<const uint2*>(bytes);
+        }
+    }
+}
+
 __device__ __forceinline__ float silu(float v) { return v / (1.0F + __expf(-v)); }
 
 // C is [n, t] column-major with ld = n (int32 from the int8 route, FP32 from the FP16 one); gate row
@@ -546,14 +723,25 @@ Scratch take_scratch(WorkspaceArena& ws, std::int32_t n, std::int32_t k, std::in
     return s;
 }
 
+// A GGML Q4_K weight takes the rotated form of the route (fwht256_warp on both sides of the
+// product, no channel equalisation).
+bool rotated_format(QType qtype) { return qtype == QType::GGML_Q4_K; }
+
 // Materialise the weight once, quantise the activations once, then walk the tokens in tiles.
-// The activation half: channel equalisation and the per-token quantisation. Depends only on x and
-// k, so parents sharing an input share this.
-void prepare_activations(const Tensor& x, std::int32_t tokens, std::int32_t k, const Scratch& s,
-                         cudaStream_t stream) {
+// The activation half: channel equalisation (or the rotation) and the per-token quantisation.
+// Depends only on x, k and whether the weights are rotated, so parents sharing an input share this.
+void prepare_activations(const Tensor& x, std::int32_t tokens, std::int32_t k, bool rotated,
+                         const Scratch& s, cudaStream_t stream) {
     if constexpr (kFp16Route) {
         convert_tokens_to_fp16<<<tokens, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), k, static_cast<__half*>(s.x),
+            s.token_scale);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (rotated) {
+        quantise_tokens_to_int8_rotated<<<tokens, kRotatedThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), k, static_cast<std::int8_t*>(s.x),
             s.token_scale);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -621,7 +809,10 @@ void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t str
         }
     } else {
         auto* w8 = static_cast<std::int8_t*>(s.w);
-        if (weight.qtype == QType::Q5_G64_FP16) {
+        if (weight.qtype == QType::GGML_Q4_K) {
+            dequantise_q4k_row_to_int8<<<n, kRotatedThreads, 0, stream>>>(codes, k, w8,
+                                                                          s.row_scale);
+        } else if (weight.qtype == QType::Q5_G64_FP16) {
             dequantise_row_to_int8<true><<<n, kThreads, 0, stream>>>(
                 codes, high, scales, groups, s.channel_scale, s.group_peak, w8, s.row_scale);
         } else {
@@ -634,7 +825,7 @@ void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t str
 
 void prepare(const Weight& weight, const Tensor& x, std::int32_t tokens, const Scratch& s,
              cudaStream_t stream) {
-    prepare_activations(x, tokens, weight.k, s, stream);
+    prepare_activations(x, tokens, weight.k, rotated_format(weight.qtype), s, stream);
     materialise_weight(weight, s, stream);
 }
 
@@ -678,6 +869,13 @@ bool w4_cublas_prefill_supported(const Weight& weight, std::int32_t tokens) {
         return kFp16Route && tokens > 0 && weight.qdata != nullptr && weight.scales != nullptr &&
                weight.layout == QuantLayout::RowScale && weight.scale_dtype == DType::BF16 &&
                weight.k % 8 == 0 && weight.padded_shape[1] == weight.k;
+    }
+    if (weight.qtype == QType::GGML_Q4_K) {
+        // The int8 route only: Q4_K's affine sub-blocks take one rounding to int8 under a row
+        // scale.
+        return !kFp16Route && tokens > 0 && weight.qdata != nullptr &&
+               weight.layout == QuantLayout::GgmlBlocks && weight.k % 256 == 0 &&
+               weight.k <= kRotatedMaxK;
     }
     if (tokens <= 0 || !is_row_split(weight.layout) || weight.qdata == nullptr ||
         weight.scales == nullptr || weight.scale_dtype != DType::FP16) {
@@ -804,8 +1002,12 @@ bool w4_cublas_projection_supported(const CublasProjection* parents, int parent_
             parent.destinations == nullptr) {
             return false;
         }
-        // One activation quantisation serves every parent, so they must share an input width.
-        if (parent.weight->k != k) { return false; }
+        // One activation quantisation serves every parent, so they must share an input width and
+        // whether it is rotated.
+        if (parent.weight->k != k ||
+            rotated_format(parent.weight->qtype) != rotated_format(parents[0].weight->qtype)) {
+            return false;
+        }
         if (!w4_cublas_prefill_supported(*parent.weight, tokens)) { return false; }
         for (int d = 0; d < parent.destination_count; ++d) {
             const auto& dst = parent.destinations[d];
@@ -850,7 +1052,7 @@ void w4_cublas_projection_launch(const Tensor& x, const CublasProjection* parent
 
     const auto scope = workspace.scope();
     const Scratch s  = take_scratch(workspace, max_rows, k, tokens);
-    prepare_activations(x, tokens, k, s, stream);
+    prepare_activations(x, tokens, k, rotated_format(parents[0].weight->qtype), s, stream);
 
     cublasHandle_t blas = handle_for_current_device();
     check_blas(cublasSetStream(blas, stream), "cublasSetStream");

@@ -122,6 +122,8 @@ struct RenderedChat {
     std::string continuation_content;
     std::vector<text::ByteSpan> literal_spans;
     bool starts_in_reasoning = false;
+    // PromptSummary::thinking_off_unsupported.
+    bool thinking_off_unsupported = false;
     std::vector<MediaPlaceholderByteSpec> media_placeholders;
     std::vector<MediaTokenRunByteSpec> media_token_runs;
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
@@ -152,16 +154,24 @@ public:
         // Muse Glimmer 1.5: low, medium, high and xhigh ("Reasoning strength" 8, 32, 256, 512; xhigh is its
         // default). It always reasons: none and minimal map to low, as does enable_thinking false with no effort.
         Glimmer,
+        // Mistral 5: low, high and max (high is its default). It always reasons: none, minimal and low map to low,
+        // medium and high to high, xhigh and max to max; enable_thinking false with no effort gets low.
+        Mistral5,
     };
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens,
                          EffortVocabulary efforts)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), efforts_(efforts) {}
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), efforts_(efforts),
+          reads_enable_thinking_(compiled_.reads_variable("enable_thinking")),
+          reads_effort_(compiled_.reads_variable("reasoning_effort")) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
     EffortVocabulary efforts_ = EffortVocabulary::Protocol;
+    // Whether the template's expressions read enable_thinking and reasoning_effort.
+    bool reads_enable_thinking_ = false;
+    bool reads_effort_          = false;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

@@ -4,6 +4,7 @@
 // The same builder supplies the public sizing query and launcher-side binding.
 
 #include "core/layout.h"
+#include "ninfer/types.h"
 #include "ops/common/math.h"
 
 #include <cuda_runtime.h>
@@ -20,26 +21,67 @@ inline constexpr int kSamplerPartialTileItems    = kSamplerBlock * kSamplerItems
 inline constexpr int kSamplerGroupBlock          = 256;
 inline constexpr int kSamplerGroupItemsPerThread = 2;
 inline constexpr int kSamplerGroupTileItems      = kSamplerGroupBlock * kSamplerGroupItemsPerThread;
-inline constexpr int kSamplerPartialsPerGroup    = 25;
-inline constexpr int kSamplerFastCandidates      = 20;
-inline constexpr int kSamplerCandidateCap        = kSamplerFastCandidates;
-inline constexpr int kSamplerMaxColumns          = 16;
+// The candidate domain: a row keeps at most this many tokens (its top_k, capped here).
+inline constexpr int kSamplerCandidateCap = kMaximumTopK;
+// Up to this cap a tile's candidates are picked by a warp merge of its warps' sorted runs, whose
+// cost grows with the cap; above it, by one block-wide sort, whose cost does not.
+inline constexpr int kSamplerWarpSelectMaxCap = 20;
+// The single-block fallback merges its threads' candidate lists 32 threads at a time, as runs of
+// kSamplerCandidateCap keys beside the running best.
+inline constexpr int kSamplerFallbackMergeThreads = 32;
+inline constexpr int kSamplerFallbackMergeKeys    = (1 + kSamplerFallbackMergeThreads) * kSamplerCandidateCap;
+inline constexpr int kSamplerMaxColumns           = 16;
+// Arrival counters a column's merge tree uses at most (see sampler_tree_counters).
+inline constexpr int kSamplerMergeCounters = 16;
 
-static_assert(kSamplerPartialsPerGroup * kSamplerCandidateCap <= kSamplerGroupTileItems,
-              "group merge tile must hold one group's candidates");
+static_assert(kSamplerCandidateCap <= 64, "a partial tile's warp sort keeps 64 keys per warp");
+static_assert(kSamplerGroupTileItems / kSamplerCandidateCap >= 2, "a merge node joins at least two lists");
 
-__host__ __device__ inline int sampler_group_count(int partial_blocks) {
-    return div_up(partial_blocks, kSamplerPartialsPerGroup);
+// The merge tree. Level 0 is the partial tiles, each holding its best `cap` keys; a node of the
+// next level merges up to sampler_tree_fan(cap) lists of the level below (one 512-key tile) into
+// that level's best `cap`, until one list is left. At top_k 20 that is 25 partials a group and
+// one final node, at 64 eight a group and two more levels.
+__host__ __device__ inline int sampler_tree_fan(int cap) { return kSamplerGroupTileItems / cap; }
+
+// Level 1's node count for a row of this cap; the launch and workspace hold the widest cap's.
+__host__ __device__ inline int sampler_active_groups(int partial_blocks, int cap) {
+    return div_up(partial_blocks, sampler_tree_fan(cap));
 }
 
-// The multi-block route is deliberately finite. A single final merge tile must
-// hold every group candidate and the registered sampling/speculative routes use at most sixteen
-// columns.
+__host__ __device__ inline int sampler_group_count(int partial_blocks) {
+    return sampler_active_groups(partial_blocks, kSamplerCandidateCap);
+}
+
+// Output slots of every level above the partials, at the widest cap (the most nodes).
+__host__ __device__ inline int sampler_tree_nodes(int partial_blocks) {
+    const int fan = sampler_tree_fan(kSamplerCandidateCap);
+    int nodes     = 0;
+    for (int n = partial_blocks; n > 1;) {
+        n = div_up(n, fan);
+        nodes += n;
+    }
+    return nodes;
+}
+
+// Arrival counters: one per node that merges level-1-or-higher lists, at the widest cap.
+__host__ __device__ inline int sampler_tree_counters(int partial_blocks) {
+    const int fan = sampler_tree_fan(kSamplerCandidateCap);
+    int counters  = 0;
+    for (int n = div_up(partial_blocks, fan); n > 1;) {
+        n = div_up(n, fan);
+        counters += n;
+    }
+    return counters;
+}
+
+// The multi-block route is deliberately finite: the merge tree's counters fit
+// kSamplerMergeCounters (vocabularies up to 320,000 tokens) and the registered sampling/speculative
+// routes use at most sixteen columns.
 __host__ __device__ inline bool sampler_multiblock_ok(int vocab, int cols, int partial_blocks,
                                                       int group_count) {
     return vocab > kSamplerTileItems && cols > 0 && cols <= kSamplerMaxColumns &&
            partial_blocks > 0 && group_count > 0 &&
-           (group_count * kSamplerCandidateCap) <= kSamplerGroupTileItems;
+           sampler_tree_counters(partial_blocks) <= kSamplerMergeCounters;
 }
 
 struct SamplingWorkspace {
@@ -87,7 +129,7 @@ inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token
     if (!sampler_multiblock_ok(token_domain, columns, partial_blocks, groups)) { return out; }
 
     out.multiblock     = true;
-    out.partial_stride = partial_blocks + groups;
+    out.partial_stride = partial_blocks + sampler_tree_nodes(partial_blocks);
 
     LayoutBuilder layout;
     out.partial_keys =
@@ -99,7 +141,8 @@ inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token
                                       "sampling speculative distribution probabilities");
     out.dist_support =
         layout.add_tensor(DType::I32, {columns}, 256, "sampling speculative support sizes");
-    out.group_done = layout.add_tensor(DType::I32, {columns}, 256, "sampling group counters");
+    out.group_done = layout.add_tensor(DType::I32, {kSamplerMergeCounters, columns}, 256,
+                                       "sampling merge-tree counters");
     out.speculative_finalize_count =
         layout.add_tensor(DType::I32, {1}, 256, "sampling speculative finalize counter");
     // Speculative acceptance replicates this complete layout once per batch row. Preserve the

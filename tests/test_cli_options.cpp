@@ -321,6 +321,18 @@ int main() {
     failures += check(help.find("--ngram-draft-tokens") != std::string::npos &&
                           help.find("--ngram-min-match") != std::string::npos,
                       "CLI help omits the n-gram copy controls");
+    // Tree verification: auto by default; auto, on and off parse, anything else is refused.
+    failures += check(route_defaults.speculative.draft_tree == ninfer::SpeculativeOptions::DraftTree::Auto,
+                      "CLI --draft-tree is not auto by default");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2", "--draft-tokens",
+                             "15", "--draft-tree", "off"})
+                              .speculative.draft_tree == ninfer::SpeculativeOptions::DraftTree::Off,
+                      "CLI did not parse --draft-tree off");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--draft-tree", "1"});
+                      }),
+                      "CLI accepted a --draft-tree form other than auto, on or off");
+    failures += check(help.find("--draft-tree") != std::string::npos, "CLI help omits --draft-tree");
     // Adaptive draft window: off by default, 3 is the only narrow window, and it rides DFlash2 above it.
     failures += check(route_defaults.speculative.adaptive_draft_tokens == 0,
                       "adaptive drafting is on by default");
@@ -365,7 +377,7 @@ int main() {
                       "CLI accepted an unknown log level");
     failures +=
         check(rejects([] {
-                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
+                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "65"});
               }),
               "CLI accepted top_k beyond the executable candidate domain");
     failures += check(rejects([] {

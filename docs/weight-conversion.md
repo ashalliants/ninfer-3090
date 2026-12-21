@@ -66,6 +66,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_27b_nvfp4_qad` | NVIDIA's quantization-aware-distilled NVFP4/FP8 mix ([nvidia/Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD)) imported from ModelOpt naming: NVFP4 codes and scales word for word, FP8 codes word for word with the per-matrix scale rounded to BF16 rows (gain within 2^-8); Q8 embedding generated from its BF16 | `mtp` (Qwen/Qwen3.8-27B's MTP tensors; the export keeps only 11 of 15) |
+| `nemochonk` | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) exactly as trained: routed experts kept as their MXFP4 bytes (`mxfp4_up_down_record_v1`), MXFP8 linears stored as their MXFP8 values in BF16, everything else in its own words ([nemochonk-model.md](maintainer/nemochonk-model.md)) | None |
 | `bonsai2_27b_ternary` | Imported ternary T2 text tower with Hadamard-rotated Uses; the embedding is T2 too, stored inverse-rotated and restored to the primal basis by the runtime on gather | `ternary` (GGUF) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
@@ -100,6 +101,21 @@ python3 -m tools.convert \
   --proposal \
   --name qwen3.8-27b-nvfp4-qad \
   --out models/qwen3_8_27b_nvfp4_qad.ninfer
+```
+
+For NemoChonk-Nano-95B-A7B, point `--model` at Mistral's consolidated checkpoint (`params.json`,
+`consolidated-*.safetensors`, `tekken.json`). The tokenizer resources are generated from `tekken.json` and the
+chat template is `tools/chat_templates/mistral5.jinja`; nothing else is needed. CPU conversion takes about four
+minutes and writes 60 GB (46 GB of experts):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/NemoChonk-Nano-95B-A7B \
+  --recipe nemochonk \
+  --components text,mtp \
+  --device cpu \
+  --name NemoChonk-Nano-95B-A7B \
+  --out models/nemochonk-mxfp4.ninfer
 ```
 
 Vision uses the main source, and so does MTP unless `--source mtp=PATH` supplies a separately trained
@@ -459,7 +475,7 @@ To serve the BF16 table, `tools.convert.ngram_reencode` writes a second volume f
 byte-identical in a 6,656-row sample). It checks every row against the Q8_0 volume (each Q8_0 value within
 0.6 |d| of the BF16 one, so a GGUF of another table is refused) and gives the new volume the old one's id.
 The artifact is not rewritten: the server reads the volume's header and serves the rows in the volume's own
-format ([storage layouts Section 11](maintainer/storage-layouts.md#11-the-n-gram-volume-outside-the-artifact)).
+format ([storage layouts Section 12](maintainer/storage-layouts.md#12-the-n-gram-volume-outside-the-artifact)).
 
 ```bash
 python -m tools.convert.ngram_reencode out/qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-ngram-BF16.gguf \
@@ -528,7 +544,7 @@ prints how many values it touched, and `tests/convert/qwen4_exp_verify.py` check
 against its own integer rounding of the GGUF's values. Everything else is still byte for byte.
 
 The PLE n-gram table is not stored in the artifact. The converter writes it after the artifact as
-a separate n-gram volume (storage layouts Section 11), by default `OUT.ngram`; `--ngram-out PATH`
+a separate n-gram volume (storage layouts Section 12), by default `OUT.ngram`; `--ngram-out PATH`
 places it elsewhere, for example on another NVMe drive, and refuses to replace an existing file.
 The artifact records the volume's geometry and a random 16-byte volume id in its text config
 (`ngram_table`). To convert again without rewriting the 29 GB volume, pass `--ngram-reuse PATH`:

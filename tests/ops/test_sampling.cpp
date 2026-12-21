@@ -6,6 +6,7 @@
 // input.  The test never reproduces the device RNG algorithm or uses another
 // production path as a golden.
 #include "ninfer/ops/sampling.h"
+#include "ninfer/types.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -101,8 +103,8 @@ Distribution distribution_oracle(const std::vector<float>& column, int token_dom
         return a.token < b.token;
     });
 
-    int cap = 20;
-    if (config.top_k > 0 && config.top_k < 20) { cap = config.top_k; }
+    int cap = ninfer::kMaximumTopK;
+    if (config.top_k > 0 && config.top_k < ninfer::kMaximumTopK) { cap = config.top_k; }
     cap = std::min(cap, static_cast<int>(candidates.size()));
     candidates.resize(static_cast<std::size_t>(cap));
 
@@ -489,19 +491,19 @@ int filtered_distribution_contract() {
 }
 
 int capped_distribution_contract() {
-    std::vector<float> column(24, 0.0f);
-    for (int token = 0; token < 24; ++token) {
-        column[static_cast<std::size_t>(token)] = 2.0f - 0.1f * token;
+    std::vector<float> column(80, 0.0f);
+    for (int token = 0; token < 80; ++token) {
+        column[static_cast<std::size_t>(token)] = 2.0f - 0.03f * token;
     }
     round_to_bf16(column);
     ops::SamplingConfig config;
     config.temperature = 1.1f;
-    config.top_k       = 64;
+    config.top_k       = 100;
     config.seed        = 884422;
 
     const Distribution oracle =
         distribution_oracle(column, static_cast<int>(column.size()), config);
-    if (oracle.tokens.size() != 20) {
+    if (oracle.tokens.size() != static_cast<std::size_t>(ninfer::kMaximumTopK)) {
         std::cerr << "top-k cap oracle fixture has unexpected support\n";
         return 1;
     }
@@ -535,6 +537,40 @@ int real_shape_distribution_contract() {
         run_repeated(column, token_domain, samples, 8, config, 2000, ops::kSamplePurposeDecode);
     return result.integrity_failures +
            verify_distribution("sample real token-domain B=8", result.tokens, oracle);
+}
+
+// The wide candidate domain at Muse Glimmer's vocabulary: 100 near-flat candidates one BF16 step
+// apart (2 - i/128), scattered over many partial tiles and groups, so ranks ninfer::kMaximumTopK and
+// ninfer::kMaximumTopK + 1 differ by one step and a dropped or extra candidate shows. Eight columns take the
+// multi-block route (groups sized by the row's cap, then the final merge), seventeen the
+// single-block fallback.
+int wide_top_k_contract() {
+    constexpr int domain = 202048;
+    std::vector<float> column(domain, -20.0f);
+    for (int i = 0; i < 100; ++i) { column[static_cast<std::size_t>((i * 7919 + 1013) % domain)] = 2.0f - i / 128.0f; }
+    round_to_bf16(column);
+    int failures = 0;
+    for (const int batch : {8, 17}) {
+        for (const int top_k : {20, 40, ninfer::kMaximumTopK, 0, 100}) {
+            ops::SamplingConfig config;
+            config.temperature        = 1.0f;
+            config.top_k              = top_k;
+            config.seed               = 5150 + top_k;
+            const Distribution oracle = distribution_oracle(column, domain, config);
+            const int expected        = top_k > 0 && top_k < ninfer::kMaximumTopK ? top_k : ninfer::kMaximumTopK;
+            if (oracle.tokens.size() != static_cast<std::size_t>(expected)) {
+                std::cerr << "wide top-k fixture has unexpected support at top_k " << top_k << "\n";
+                ++failures;
+                continue;
+            }
+            const RunResult result =
+                run_repeated(column, domain, batch * (8192 / batch), batch, config, 3000, ops::kSamplePurposeDecode);
+            const std::string label =
+                "sample Glimmer domain top_k " + std::to_string(top_k) + " B=" + std::to_string(batch);
+            failures += result.integrity_failures + verify_distribution(label.c_str(), result.tokens, oracle);
+        }
+    }
+    return failures;
 }
 
 int rng_key_contract() {
@@ -671,6 +707,7 @@ int main() {
     failures += filtered_distribution_contract();
     failures += capped_distribution_contract();
     failures += real_shape_distribution_contract();
+    failures += wide_top_k_contract();
     failures += rng_key_contract();
     failures += workspace_route_boundary_contract();
     failures += increment_counts_contract();

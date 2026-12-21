@@ -10,7 +10,7 @@ namespace ninfer::models {
 // Glimmer 1.5 (docs/maintainer/glimmer-model.md): a dense decoder run by the Qwen3.5 Program, sliding-window
 // attention layers in place of GDN. Nanbeige is Nanbeige4.3-3B (models/nanbeige), its own model, Program and
 // Engine core.
-enum class Architecture { Qwen3_5, Qwen3_5Moe, Qwen4Exp, Dsv4, Glimmer, Nanbeige };
+enum class Architecture { Qwen3_5, Qwen3_5Moe, Qwen4Exp, Dsv4, Glimmer, NemoChonk, Nanbeige };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,
                                                 std::string_view model_type);

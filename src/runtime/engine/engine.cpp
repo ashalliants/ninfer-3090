@@ -14,6 +14,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/validate_options.h"
 #include "runtime/engine/dsv4_instance.h"
+#include "runtime/engine/nemochonk_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
 #include <algorithm>
@@ -310,6 +311,22 @@ EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
     }
     return options;
 }
+// --draft-tree on is refused, not ignored, off the one route that builds draft trees: generation on the Qwen3.5
+// Program with --spec dflash2 (its planner then refuses a model or setup other than Muse Glimmer's, see
+// draft_tree_enabled). Like the check above, this runs before normalize_engine_options clears a scoring Engine's
+// speculative options.
+EngineOptions refuse_off_route_draft_tree(EngineOptions options) {
+    if (options.speculative.draft_tree != SpeculativeOptions::DraftTree::On) { return options; }
+    const bool other_program = runtime::artifact_is_inkling2(options.artifact_path) ||
+                               runtime::artifact_is_qwen4_exp(options.artifact_path) ||
+                               runtime::artifact_is_dsv4(options.artifact_path) ||
+                               runtime::artifact_is_nemochonk(options.artifact_path);
+    if (options.purpose != EnginePurpose::Generation || options.speculative.backend != SpeculativeBackend::DFlash2 ||
+        other_program) {
+        throw std::invalid_argument("--draft-tree on needs Muse Glimmer generation with --spec dflash2");
+    }
+    return options;
+}
 } // namespace
 
 class Engine::Impl {
@@ -333,12 +350,18 @@ public:
     using Dsv4Core = runtime::EngineCore<runtime::Dsv4Instance>;
     static_assert(!Dsv4Core::kLossyCapable);
     static_assert(!Dsv4Core::kLogprobsCapable);
+    // NemoChonk: the common core over DeepSeek-V4's single-lane Program (its own forward).
+    using NemochonkCore = runtime::EngineCore<runtime::NemochonkInstance>;
+    static_assert(!NemochonkCore::kLossyCapable);
+    static_assert(!NemochonkCore::kLogprobsCapable);
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<ScoringCore>, std::unique_ptr<Qwen4ExpCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Dsv4Core>>;
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Dsv4Core>,
+                              std::unique_ptr<NemochonkCore>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(refuse_off_route_dspark_options(refuse_inkling2_cache_tiers(std::move(engine_options))))),
+        : options(runtime::normalize_engine_options(refuse_off_route_draft_tree(
+              refuse_off_route_dspark_options(refuse_inkling2_cache_tiers(std::move(engine_options)))))),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         if (options.dense_q8 != DenseQ8::Off && !runtime::artifact_is_inkling2(options.artifact_path)) {
@@ -376,7 +399,7 @@ public:
         }
         if (!options.kv_layers.empty() &&
             (runtime::artifact_is_qwen4_exp(options.artifact_path) || runtime::artifact_is_inkling2(options.artifact_path) ||
-             runtime::artifact_is_dsv4(options.artifact_path))) {
+             runtime::artifact_is_dsv4(options.artifact_path) || runtime::artifact_is_nemochonk(options.artifact_path))) {
             throw std::invalid_argument("--kv-dtype: a per-layer KV spec (e.g. rk4v4x8,int8x8) is for Qwen3.5-family models; this model takes one KV dtype");
         }
         if (runtime::artifact_is_qwen4_exp(options.artifact_path)) {
@@ -389,6 +412,10 @@ public:
         }
         if (runtime::artifact_is_dsv4(options.artifact_path)) {
             construct_dsv4();
+            return;
+        }
+        if (runtime::artifact_is_nemochonk(options.artifact_path)) {
+            construct_nemochonk();
             return;
         }
         auto constructed    = runtime::construct_model(options, device);
@@ -498,14 +525,16 @@ public:
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         if (inkling2 != nullptr) { throw std::logic_error("an Inkling-2 Engine has no Qwen3.5 frontend"); }
         if (dsv4 != nullptr) { return dsv4->frontend; }
+        if (nemochonk != nullptr) { return nemochonk->frontend; }
         return qwen4 != nullptr ? qwen4->frontend : active->frontend;
     }
 
-    [[nodiscard]] bool returns_logprobs() const { return inkling2 == nullptr && dsv4 == nullptr; }
+    [[nodiscard]] bool returns_logprobs() const { return inkling2 == nullptr && dsv4 == nullptr && nemochonk == nullptr; }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (inkling2 != nullptr) { return options.max_context; }
         if (dsv4 != nullptr) { return dsv4->capacity; }
+        if (nemochonk != nullptr) { return nemochonk->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
 
@@ -580,6 +609,8 @@ public:
     runtime::Inkling2Core* inkling2 = nullptr;
     // Set instead of `active` for a DeepSeek-V4.1-Flash artifact.
     std::unique_ptr<runtime::Dsv4Instance> dsv4;
+    // Set instead of `active` for a NemoChonk artifact.
+    std::unique_ptr<runtime::NemochonkInstance> nemochonk;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     // Declared before `core`: the worker holds hooks that reach the store and the writer queue,
@@ -861,6 +892,29 @@ private:
         finalize_phase.complete();
     }
 
+    // NemoChonk (models/nemochonk): the common EngineCore over DeepSeek-V4's single-lane Program, set up as
+    // construct_dsv4 sets it up (no context cache, nothing checkpointed into the context store).
+    void construct_nemochonk() {
+        auto constructed    = runtime::construct_nemochonk(options, device);
+        nemochonk           = std::move(constructed.instance);
+        load                = std::move(constructed.load);
+        load.cuda_sync_mode = device.sync_mode();
+        sampling_defaults   = nemochonk->frontend.sampling_defaults();
+        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+        options.context_cache.auto_host_cache     = false;
+        options.context_cache.host_capacity_bytes = 0;
+        options.context_cache.enabled             = false;
+        options.context_cache.device_state_slots  = 0U; // no state images: the lane's own state is the Forward's
+        auto context_cost = runtime::resolve_context_machine_cost(
+            {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
+                                                                       device.props.minor),
+             .prefill_signature = "nemochonk"},
+            options.context_cost.preset_path);
+        load.context_cost = std::move(context_cost.summary);
+        core              = std::make_unique<NemochonkCore>(*nemochonk, device, options, std::move(context_cost.model));
+        finalize_phase.complete();
+    }
+
     // Opens the context store and hands the generation core its hooks (both cores: the Qwen3.5
     // models' and Qwen3.8-Flash-Next's).
     template <class GenerationCoreT>
@@ -917,6 +971,8 @@ private:
             f(**next);
         } else if (auto* v4 = std::get_if<std::unique_ptr<Dsv4Core>>(&core); v4 && *v4) {
             f(**v4);
+        } else if (auto* nc = std::get_if<std::unique_ptr<NemochonkCore>>(&core); nc && *nc) {
+            f(**nc);
         }
     }
 

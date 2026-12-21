@@ -18,6 +18,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "MuseGlimmerForCausalLM" && model_type == "muse_glimmer_text") {
         return Architecture::Glimmer;
     }
+    if (architecture == "NemoChonkForCausalLM" && model_type == "nemochonk_text") {
+        return Architecture::NemoChonk;
+    }
     if (architecture == "NanbeigeForCausalLM" && model_type == "nanbeige_text") {
         return Architecture::Nanbeige;
     }
@@ -37,6 +40,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "deepseek41";
     case Architecture::Glimmer:
         return "MuseGlimmerForCausalLM";
+    case Architecture::NemoChonk:
+        return "NemoChonkForCausalLM";
     case Architecture::Nanbeige:
         return "NanbeigeForCausalLM";
     }

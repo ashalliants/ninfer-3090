@@ -8,6 +8,8 @@
 #include <exception>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace ninfer::text {
 namespace {
@@ -64,12 +66,126 @@ jinja::value convert(const nlohmann::ordered_json& input, const std::string& poi
     return result;
 }
 
+// Collects the names a template reads from its input: every variable read that no earlier assignment, loop variable
+// or macro parameter binds. Scopes follow the interpreter's: a for, macro or call body has its own, and an if, set or
+// filter block shares the one around it. A name bound in only one branch of an if may still come from the input.
+class InputReads {
+public:
+    using Names = std::unordered_set<std::string>;
+
+    static Names of(const jinja::program& program) {
+        InputReads reads;
+        reads.visit_all(program.body);
+        return std::move(reads.read_);
+    }
+
+private:
+    InputReads() {
+        context_.visitor = [this](bool, jinja::statement*, const std::vector<jinja::visitor_pair>& children) {
+            for (const auto& child : children) {
+                for (auto* node : child.second) visit(node);
+            }
+        };
+    }
+
+    void visit_all(const jinja::statements& nodes) {
+        for (const auto& node : nodes) visit(node.get());
+    }
+
+    void visit(jinja::statement* node) {
+        using namespace jinja;
+        if (node == nullptr) return;
+        if (const auto* name = dynamic_cast<const identifier*>(node)) {
+            if (!bound_.contains(name->val)) read_.insert(name->val);
+        } else if (const auto* member = dynamic_cast<const member_expression*>(node)) {
+            visit(member->object.get());
+            if (member->computed) visit(member->property.get());
+        } else if (const auto* keyword = dynamic_cast<const keyword_argument_expression*>(node)) {
+            visit(keyword->val.get());
+        } else if (const auto* filter = dynamic_cast<const filter_expression*>(node)) {
+            visit(filter->operand.get());
+            visit_operation(filter->filter.get());
+        } else if (const auto* test = dynamic_cast<const test_expression*>(node)) {
+            visit(test->operand.get());
+            visit_operation(test->test.get());
+        } else if (const auto* block = dynamic_cast<const filter_statement*>(node)) {
+            visit_all(block->body);
+            visit_operation(block->filter.get());
+        } else if (const auto* set = dynamic_cast<const set_statement*>(node)) {
+            visit(set->val.get());
+            visit_all(set->body);
+            bind(set->assignee.get());
+        } else if (const auto* branch = dynamic_cast<const if_statement*>(node)) {
+            visit(branch->test.get());
+            const Names before = bound_;
+            visit_all(branch->body);
+            const Names taken = std::exchange(bound_, before);
+            visit_all(branch->alternate);
+            std::erase_if(bound_, [&](const std::string& name) { return !taken.contains(name); });
+        } else if (const auto* loop = dynamic_cast<const for_statement*>(node)) {
+            visit_loop(*loop);
+        } else if (const auto* macro = dynamic_cast<const macro_statement*>(node)) {
+            bind(macro->name.get());
+            visit_callable(macro->args, macro->body);
+        } else if (const auto* call = dynamic_cast<const call_statement*>(node)) {
+            visit(call->call.get());
+            visit_callable(call->caller_args, call->body);
+        } else {
+            node->visit(context_);
+        }
+    }
+
+    // A filter or test: its name is not a variable, its arguments may read some.
+    void visit_operation(jinja::statement* node) {
+        if (const auto* call = dynamic_cast<const jinja::call_expression*>(node)) visit_all(call->args);
+    }
+
+    void visit_loop(const jinja::for_statement& loop) {
+        const auto* select = dynamic_cast<const jinja::select_expression*>(loop.iterable.get());
+        visit(select ? select->lhs.get() : loop.iterable.get());
+        const Names outer = bound_;
+        bind(loop.loopvar.get());
+        if (select) visit(select->test.get());
+        bound_.insert("loop");
+        visit_all(loop.body);
+        bound_ = outer;
+        visit_all(loop.default_block);
+        bound_ = outer;
+    }
+
+    void visit_callable(const jinja::statements& parameters, const jinja::statements& body) {
+        const Names outer = bound_;
+        for (const auto& parameter : parameters) {
+            const auto* keyword = dynamic_cast<const jinja::keyword_argument_expression*>(parameter.get());
+            if (keyword) visit(keyword->val.get());
+            bind(keyword ? keyword->key.get() : parameter.get());
+        }
+        visit_all(body);
+        bound_ = outer;
+    }
+
+    void bind(jinja::statement* target) {
+        if (const auto* name = dynamic_cast<const jinja::identifier*>(target)) {
+            bound_.insert(name->val);
+        } else if (const auto* tuple = dynamic_cast<const jinja::tuple_literal*>(target)) {
+            for (const auto& item : tuple->val) bind(item.get());
+        } else {
+            visit(target); // {% set object.name = ... %} reads the object
+        }
+    }
+
+    jinja::context context_;
+    Names bound_;
+    Names read_;
+};
+
 } // namespace
 
 struct JinjaTemplate::Impl {
     std::string source_name;
     std::string source;
     jinja::program program;
+    std::unordered_set<std::string> variables;
 
     Impl(std::string text, std::string name) : source_name(std::move(name)) {
         try {
@@ -78,6 +194,7 @@ struct JinjaTemplate::Impl {
             source        = std::move(tokens.source);
             tokens.source = source;
             program       = jinja::parse_from_tokens(tokens);
+            variables     = InputReads::of(program);
         } catch (const std::exception& error) {
             throw std::invalid_argument(source_name + ": " + error.what());
         }
@@ -86,6 +203,8 @@ struct JinjaTemplate::Impl {
 
 JinjaTemplate::JinjaTemplate(std::string source, std::string source_name)
     : impl_(std::make_shared<Impl>(std::move(source), std::move(source_name))) {}
+
+bool JinjaTemplate::reads_variable(const std::string& name) const { return impl_->variables.contains(name); }
 
 TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                                      const TemplateRenderOptions& options) const {

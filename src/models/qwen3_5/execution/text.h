@@ -142,6 +142,9 @@ public:
 
     // Debug probes for NaN/Inf/overflow (--numeric-tripwire). Null, the default, launches nothing.
     void set_tripwire(NumericTripwire* tripwire) noexcept { tripwire_ = tripwire; }
+    // A verification batch over a draft tree (ninfer/ops/draft_tree.h): the ancestor masks I64
+    // [W,B] its attention applies; null for the sequential block.
+    void set_tree_masks(const Tensor* masks) noexcept { active_tree_masks_ = masks; }
 
     // The control vector of each sequence row of the next target passes (Parameters::steering):
     // device I32 [R], a set or -1, with a pass's T columns grouped into R rows of T / R
@@ -338,7 +341,27 @@ private:
     void glimmer_embedding_norm(Tensor& x, cudaStream_t stream) const;
     [[nodiscard]] float attention_scale() const;
     [[nodiscard]] std::uint32_t attention_window(int layer) const;
-    void glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase);
+    // `next_input_norm` is the next layer's input norm when that layer runs next in this loop: the FFN's
+    // post-norm then also writes its pre-norm into glimmer_hidden_ (null: the residual add alone).
+    void glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase, const Tensor* next_input_norm);
+    // The Glimmer layer loop's normed hidden (workspace::glimmer_layer_hidden), set for the length of a loop,
+    // and whether it already holds the next attention's input norm of the current residual.
+    Tensor glimmer_hidden_{};
+    bool glimmer_hidden_normed_ = false;
+    class GlimmerLoop {
+    public:
+        GlimmerLoop(TextContext& text, WorkspaceArena& work, std::int32_t tokens);
+        ~GlimmerLoop();
+        GlimmerLoop(const GlimmerLoop&)            = delete;
+        GlimmerLoop& operator=(const GlimmerLoop&) = delete;
+
+    private:
+        TextContext& text_;
+        WorkspaceArena::Scope scope_;
+    };
+    // Glimmer: the next layer's input norm if the FFN of `layer` may write its pre-norm (the next layer runs
+    // next in this loop, and no control vector edits the residual in between); null otherwise.
+    [[nodiscard]] const Tensor* glimmer_next_input_norm(std::uint32_t layer, std::uint32_t run_end) const;
     // A prefill or decode gdn_mix in the same three stages: gdn_columns runs the input norm, the
     // gates and the projections over every column; gdn_sequence runs this card's convolution and
     // recurrence over its own columns (its state slots and checkpoint cuts); gdn_output runs the
@@ -361,7 +384,7 @@ private:
     void gdn_output(const BlockParameters& weights, Tensor output, Tensor gate, Tensor& x,
                     int index, Phase phase);
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
-                  const ops::SparseMoeHints& hints);
+                  const ops::SparseMoeHints& hints, const Tensor* glimmer_next_input_norm = nullptr);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
     void run_layers(Tensor& x, Phase phase);
     template <class Tap>
@@ -461,6 +484,7 @@ private:
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
     const Tensor* active_valid_columns_                                            = nullptr;
+    const Tensor* active_tree_masks_                                               = nullptr;
     const Tensor* active_backend_kv_table_rows_                                    = nullptr;
     const ops::CausalAttentionExecutionEnvelope* active_causal_attention_envelope_ = nullptr;
     std::int32_t active_sequence_batch_                                            = 0;

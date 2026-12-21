@@ -41,7 +41,7 @@ template <class G, class S, bool MultiBatch, bool Masked, bool Windowed, bool Wr
           class Input>
 void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                                 Input input, Bf16KvPartition partition, CausalPartialView partials,
-                                cudaStream_t stream) {
+                                const unsigned long long* tree_masks, cudaStream_t stream) {
     static_assert(Writable == Input::writes_cache);
     validate_bf16_kv_operands<G>(p, cache);
     if ((S::kFixedWidth && p.width != S::kFixedWidth) || partition.capacity < 1 ||
@@ -67,7 +67,7 @@ void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheVie
                         partition.capacity, p.batch);
         kernel<<<grid, S::kThreads, dynamic, stream>>>(
             p.q, input, p.positions, cache.keys, cache.values, cache.tables, cache.valid_columns,
-            cache.table_rows, cache.table_stride, p.width, p.scale, partition, partials);
+            cache.table_rows, cache.table_stride, p.width, p.scale, partition, partials, tree_masks);
     }
     CUDA_CHECK(cudaGetLastError());
 }

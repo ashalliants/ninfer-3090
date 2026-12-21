@@ -259,6 +259,14 @@ struct SpeculativeOptions {
     // captured graph executes every column whatever the live extent), hence two graphs. 0 disables
     // it. Must be below `draft_tokens`; the product flag accepts 0 or 3. Requires DFlash2.
     std::uint32_t adaptive_draft_tokens = 0;
+    // DFlash2 tree verification (--draft-tree): a greedy request's round verifies the best-first tree of the
+    // drafter's candidate lattice, as many nodes as the chain had drafts, instead of the one path the selector
+    // walked, and accepts the longest branch the target agrees with. The verify width and cost stay the same;
+    // more drafts survive. Sampled, penalised and constrained requests and n-gram copy rounds keep the chain.
+    // Auto turns it on where it is supported (Muse Glimmer, DFlash2, the BF16 KV cache, one device); On refuses
+    // to start elsewhere; Off keeps the chain everywhere.
+    enum class DraftTree : std::uint8_t { Auto, On, Off };
+    DraftTree draft_tree = DraftTree::Auto;
     // MTP drafts per round by how many requests decode together (--mtp-batch-drafts): entry i is the round's drafts
     // when i + 1 requests share it, and the last entry repeats for wider batches. Each entry is 0..draft_tokens; 0
     // runs a plain step that still advances the MTP head, so the next drafting round drafts from full history. A
@@ -1224,6 +1232,10 @@ struct SamplingOverrides {
     std::optional<float> relaxed_drafting;
 };
 
+// The largest top_k the sampler keeps (the candidate domain of sampling and speculative
+// acceptance). A request's top_k 0 means no explicit limit and takes this many.
+inline constexpr std::int32_t kMaximumTopK = 64;
+
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
     float temperature       = 0.0F;
@@ -1652,6 +1664,9 @@ struct PromptSummary {
     // declarations could be located, so the end of the product prompt is unknown. Lossy prefill
     // does not take such a prompt (it would otherwise expose the tool schemas to selection).
     bool product_prompt_unbounded = false;
+    // The request disabled thinking, but the chat template has no way to say so (Muse Glimmer 1.5 always reasons;
+    // it runs at effort low instead), so the model may still reason (#816).
+    bool thinking_off_unsupported = false;
 };
 
 struct PromptPreparationStats {

@@ -267,6 +267,58 @@ output budget, so a budget-limited tail round runs the family an unlimited one w
 rounds are unaffected. Because the target verifies at either width, the committed tokens are the
 target's; the only variation versus a fixed K is the numerical path of a different verify width.
 
+### Tree verification
+
+`--draft-tree auto` (the default; Muse Glimmer only, see below) changes what a greedy round verifies,
+not how many columns it verifies. The selector's lattice E_i[p,c] defines a conditional law
+`log q_i(c | p) = log_softmax_c E_i[p,c]` for every predecessor rank p, not just the walked one.
+`candidate_selector_tree` grows a tree from the anchor best first: it keeps the open nodes (the
+anchor's 16 children first), repeatedly takes the one with the largest summed `log q` along its path,
+and opens that node's 16 children at the next position. After K nodes it stops. Node n becomes verify
+column n, so every parent's column is lower than its children's:
+
+```text
+column      0     1        2        3       ...  K
+token       a     d(1)     d(2)     d(3)         d(K)
+parent      -     0        0 or 1   ...           < K
+slot        F     F+1      F+2      F+3          F+K       (the cache row written)
+position    F     F+depth  F+depth  F+depth      F+depth   (RoPE and the sliding window)
+mask        1     bits of the column's ancestors and itself
+```
+
+The target verifies all K+1 columns in one pass. Each column attends to the committed context and
+to its own ancestors only, through the ancestor masks (`CausalAttentionTree`, one 64-bit mask per
+column, in the BF16 [128,32,2] grouped attention kernel). A column's RoPE position and its window
+are measured from its depth, so it sees exactly what it would see in a chain along its branch.
+
+`draft_tree_linearize` then follows the target's argmax down the tree: from column 0, it moves to
+the child whose token equals the current column's target token, while one exists. With A steps, it
+rewrites the round as the chain `[d at path[1], ..., d at path[A]]`. It sets the next draft to a
+token that cannot match, so acceptance stops at A, and it gathers the target tokens of the path's
+columns. `draft_tree_compact_columns` and `kv_cache_compact_tree` move the path's logits, hidden,
+drafter features and cache rows (all layers, one launch) to columns 1..A. From there the round is an
+ordinary chain: acceptance, publication, logprobs, the host's counters and the next catch-up all run
+unchanged. A chain is the degenerate tree, and every tree Op is the identity on it.
+
+Every committed token is still the target's argmax for its own prefix, so greedy output is the
+target's. It can differ from a chain run at near-ties, as a different verify width can: the masked
+attention sums the same keys in another grouping. On twelve prompts the first differing token had a
+top-1/top-2 logit gap of 0 to 0.25 in both runs (zero to two BF16 steps at that scale; median gap
+4.9).
+
+Only rows whose acceptance compares drafts with the raw argmax take a tree: greedy, no presence or
+frequency penalty, no token mask. Their verdict at a node depends on the node's prefix alone. A
+sampled row's rejection rule is defined for one proposal per position, so sampled, penalised and
+constrained rows keep the walked chain in the same round. Copy rounds keep the chain too. The tree
+needs Glimmer's BF16 cache geometry for its attention route, and one device for its cache
+compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+
+Sizing: on 12,271 greedy rounds replayed offline from 60 prompts at K=15, the chain accepted 4.23
+tokens a round, the best-first tree of 15 nodes 4.86, of 31 nodes 5.31 and of 63 nodes 5.64. The
+best path through the whole lattice would accept 6.74. A wider tree needs a wider verify: on the 3090 each verify
+linear costs 37-44% more at 32 columns than at 16, against 9% more tokens a round. Scaling the tree's log q by a temperature from
+0.75 to 2 moved the 15-node figure by under 1%.
+
 ### Publication and state alignment
 
 If A proposals are accepted, target verification licenses

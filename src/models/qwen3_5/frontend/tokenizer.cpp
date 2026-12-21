@@ -45,6 +45,10 @@ constexpr std::string_view kInkling2SplitPattern =
     R"ink(|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?)ink"
     R"ink(|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)ink";
 
+// Mistral's Tekken word regex (NemoChonk's tekken.json "pattern"), as the converter's tokenizer.json spells it.
+constexpr std::string_view kTekkenSplitPattern =
+    R"tek([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)tek";
+
 Pipeline validate_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
@@ -123,6 +127,13 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         require(is_plain_byte_level(pre["pretokenizers"][1]), "pre_tokenizer.ByteLevel");
         require(no_normalizer, "normalizer");
         pipeline = Pipeline::Inkling2;
+    } else if (root.contains("pre_tokenizer") && split_pattern(root["pre_tokenizer"]) == kTekkenSplitPattern) {
+        const auto& pre = root["pre_tokenizer"];
+        require(type(pre, "Sequence") && is_split(pre["pretokenizers"][0], kTekkenSplitPattern),
+                "pre_tokenizer.Split");
+        require(is_plain_byte_level(pre["pretokenizers"][1]), "pre_tokenizer.ByteLevel");
+        require(no_normalizer, "normalizer");
+        pipeline = Pipeline::Tekken;
     } else if (root.contains("pre_tokenizer") && root["pre_tokenizer"].is_object() &&
         root["pre_tokenizer"].contains("pretokenizers") &&
         root["pre_tokenizer"]["pretokenizers"].is_array() &&
@@ -181,8 +192,9 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    // Inkling-2's and Qwen4's BPE look a whole word up in the vocabulary before merging; the others always merge.
-    const bool whole_words = pipeline == Pipeline::Inkling2 || pipeline == Pipeline::Qwen4;
+    // Inkling-2's, Qwen4's and Tekken's BPE look a whole word up in the vocabulary before merging (tiktoken's rule);
+    // the others always merge.
+    const bool whole_words = whole_word_lookup(pipeline);
     require(model.value("ignore_merges", Json(false)) == whole_words, "model.ignore_merges");
     require(!whole_words || model.value("byte_fallback", Json(false)) == false,
             "model.byte_fallback");
@@ -393,12 +405,12 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
         validate_supported_added_token(token, label, pipeline);
         present_qwen4_markup(token, pipeline);
         const auto index = static_cast<std::size_t>(token.id);
-        // DeepSeek-V4's tokenizer.json lists its first control tokens (BOS, EOS, pad) in the
-        // vocabulary too, with the same id and content: that is the same token twice, not a clash.
-        // Nanbeige does the same for <unk>, <s> and </s>.
+        // DeepSeek-V4's tokenizer.json lists its first control tokens (BOS, EOS, pad) in the vocabulary too, a
+        // Tekken one all of its specials and Nanbeige's <unk>, <s> and </s>, with the same id and content: that is
+        // the same token twice, not a clash.
         const auto in_vocab = occupied_vocab_tokens.find(token.content);
         const bool same_as_vocab_entry =
-            (pipeline == Pipeline::Dsv4 || pipeline == Pipeline::Nanbeige) &&
+            (pipeline == Pipeline::Dsv4 || pipeline == Pipeline::Tekken || pipeline == Pipeline::Nanbeige) &&
             in_vocab != occupied_vocab_tokens.end() && in_vocab->second == token.id;
         if (occupied_vocab_ids.contains(token.id) && !same_as_vocab_entry) {
             throw std::invalid_argument("field added_tokens overlaps existing id in " +
@@ -924,6 +936,65 @@ std::size_t inkling2_word_end(std::string_view text, std::size_t begin) {
     return count >= 2 ? last_begin : end;
 }
 
+// ---------------------------------------------------------------- Tekken pre-tokenizer
+//
+// kTekkenSplitPattern is Inkling-2's word regex without the contraction suffixes, with another digit rule:
+//   1. P? U* L+   2. P? U+ L*   3. \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))   4. \p{N}{1,2}
+//   5. ' '? O+ [\r\n/]*   6. \s*[\r\n]+   7. \s+(?!\S)   8. \s+
+// A run of r numbers from a piece start splits from the right in threes: alternative 3 takes the longest k <= 3
+// that leaves a multiple of three after it, k = r mod 3 or 3 (some k always exists, so 4 never applies).
+
+// Alternative 1 from `at`: U* L+, or npos.
+std::size_t tekken_lower_word(std::string_view text, std::size_t at) {
+    const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
+    if (upper_end < text.size() && inkling2_is_lower(qwen_codepoint_at(text, upper_end).value)) {
+        return inkling2_run_end(text, upper_end, inkling2_is_lower);
+    }
+    // U* gives back code points until L+ can start: the last code point of the run that is also in L.
+    std::size_t last_lower = std::string_view::npos;
+    for (std::size_t p = at; p < upper_end;) {
+        const uni::CodepointSpan value = qwen_codepoint_at(text, p);
+        if (inkling2_is_lower(value.value)) { last_lower = p + value.length; }
+        p += value.length;
+    }
+    return last_lower;
+}
+
+// Alternative 2 from `at`: U+ L*, or npos.
+std::size_t tekken_upper_word(std::string_view text, std::size_t at) {
+    const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
+    if (upper_end == at) { return std::string_view::npos; }
+    return inkling2_run_end(text, upper_end, inkling2_is_lower);
+}
+
+std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = qwen_codepoint_at(text, begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+    const bool prefix = !is_newline(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
+    for (const auto word : {tekken_lower_word, tekken_upper_word}) {
+        if (prefix && after_first < text.size()) {
+            const std::size_t end = word(text, after_first);
+            if (end != std::string_view::npos) { return end; }
+        }
+        const std::size_t end = word(text, begin);
+        if (end != std::string_view::npos) { return end; }
+    }
+    if (uni::is_number(cp)) {
+        std::vector<std::size_t> ends;  // ends[i]: the end of the run's first i + 1 numbers
+        for (std::size_t end = begin; end < text.size();) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!uni::is_number(value.value)) { break; }
+            end += value.length;
+            ends.push_back(end);
+        }
+        const std::size_t take = ends.size() % 3 == 0 ? 3 : ends.size() % 3;
+        return ends[take - 1];
+    }
+    // Alternatives 5 to 8 are Inkling-2's 4 to 7.
+    return inkling2_word_end(text, begin);
+}
+
 // Walks a text word by word. Stateful for DeepSeek-V4 (the stage 1/2 piece end, see dsv4_word_end); Qwen's
 // splitter looks at one word at a time.
 class WordCursor {
@@ -939,6 +1010,8 @@ public:
         case Pipeline::Nanbeige:
             // Metaspace with split=false: the whole text is one BPE word.
             return text_.size();
+        case Pipeline::Tekken:
+            return tekken_word_end(text_, begin);
         case Pipeline::Qwen:
         case Pipeline::Qwen4:
             break;
@@ -1620,7 +1693,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  bpe_merge_rules_, byte_token_ids_, options.max_tokens, scratch,
-                                 pipeline_ == Pipeline::Inkling2 || pipeline_ == Pipeline::Qwen4
+                                 whole_word_lookup(pipeline_)
                                      ? &vocab_token_to_id_
                                      : nullptr,
                                  run_cache_.get(),

@@ -17,10 +17,11 @@ The storage registry contains exactly these identities:
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `ggml_blocks_v1` | tensor layout | the thirteen `ggml_*` block formats | rank `1..16`, `K % values_per_block == 0` | 256 bytes |
 | `ggml_expert_record_v1` | tensor layout | the `ggml_rec_*` expert record formats (Section 7) | rank 3 `[E,H,I]`, `H` and `I` whole blocks of their parts | 256 bytes |
+| `mxfp4_up_down_record_v1` | tensor layout | `mxfp4` (Section 8) | rank 3 `[E,H,I]`, `H % 32 == 0`, `I % 32 == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
-covered separately in Section 10.
+covered separately in Section 11.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -412,7 +413,44 @@ blank is not registered.) The expert kernels do not run these downs yet; an arti
 `ggml_rec_nvfp4_nvfp4` at Inkling-2-Mini's `[128, 2304, 1152]`: a gate or up row is 36 blocks (1,296 B) and a
 down row 18 blocks (648 B), so each part is 1,492,992 B and `record_stride` is 4,478,976 B.
 
-## 8. `raw_bytes_v1`
+## 8. `mxfp4_up_down_record_v1`
+
+`mxfp4_up_down_record_v1` stores a gateless routed-expert bank of logical shape `[E, H, I]`
+(experts, hidden or latent size, intermediate size) in `mxfp4`
+([tensor formats](tensor-formats.md) Section 3.7), one record per expert, so an expert moves as one
+byte range. Each expert has an up matrix `[I, H]` (K = H) and a down matrix `[H, I]` (K = I) and no
+gate matrix (a non-gated activation such as ReLU² sits between them). `H % 32 == 0` and
+`I % 32 == 0`. A record holds four parts:
+
+```text
+up_code_bytes     = I * (H / 2)            # up codes   [I, H/2]
+up_scale_offset   = align_up(up_code_bytes, 256)
+up_scale_bytes    = I * (H / 32)           # up scales  [I, H/32]
+down_offset       = align_up(up_scale_offset + up_scale_bytes, 256)
+down_code_bytes   = H * (I / 2)            # down codes [H, I/2]
+down_scale_offset = align_up(down_offset + down_code_bytes, 256)
+down_scale_bytes  = H * (I / 32)           # down scales [H, I/32]
+record_bytes      = down_scale_offset + down_scale_bytes
+record_stride     = align_up(record_bytes, 256)
+payload_bytes     = E * record_stride
+```
+
+Record `e` starts at `e * record_stride`; inside it the up codes start at 0 and the other parts at
+their offsets. Each part is row-major: row `n` of a code part is its `K / 2` bytes, with element `2j`
+in the low nibble and `2j+1` in the high nibble of byte `j`, and row `n` of a scale part is its
+`K / 32` E8M0 bytes, group `g` covering elements `32g .. 32g+31`. These are the checkpoint's
+`weight` and `weight_scale` tensors byte for byte (for a Mistral MXFP4 checkpoint, expert `e`'s
+`w1` is the up matrix and `w2` the down matrix), so a converter copies them unchanged and the
+inverse recovers them exactly. The bytes between parts and after the last part up to the stride are
+zero; a decoder rejects other contents, and a scale byte above 252. The loader places the object's
+bytes unchanged.
+
+At NemoChonk-Nano-95B-A7B's `[512, 768, 4096]` every part is a multiple of 256 bytes, so the records
+carry no padding: up codes 1,572,864 B, up scales 98,304 B (at 1,572,864), down codes 1,572,864 B
+(at 1,671,168), down scales 98,304 B (at 3,244,032), and `record_bytes = record_stride =
+3,342,336` B (4.25 bits per weight). A layer's bank is 1,711,276,032 B.
+
+## 9. `raw_bytes_v1`
 
 `raw_bytes_v1` is a resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -427,7 +465,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 9. Decode boundary
+## 10. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -440,13 +478,15 @@ Layout decoding yields only persistent logical words:
   row;
 - `ggml_blocks_v1` yields each row's GGML blocks unchanged, and `ggml_expert_record_v1` each
   expert's gate, up and down rows of GGML blocks unchanged;
+- `mxfp4_up_down_record_v1` yields each expert's up and down E2M1 code bytes and E8M0 scale bytes
+  unchanged;
 - `raw_bytes_v1` yields the enclosing resource bytes.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does
 not select a quantization encoder, output dtype, accumulation dtype, kernel, runtime device layout,
 or model consumer.
 
-## 10. Logical views and native operands
+## 11. Logical views and native operands
 
 Bindings address C-order logical element ranges of a parent object. The parent retains its full
 geometry and backing allocation, so a view can locate code and scale planes using the original
@@ -460,7 +500,9 @@ GGML block matrices in `ggml_blocks_v1` use consecutive complete rows the same w
 pointer and no scale plane: each block carries its scales. An `ggml_expert_record_v1` bank has no
 native `Weight`; its consumer addresses each expert's parts with `ggml_record_part` (format,
 offset, rows, K and row bytes of one part of one record), and a record is one
-`record_stride`-byte range for staging and residency. Geometry and offsets are 64-bit throughout;
+`record_stride`-byte range for staging and residency. An `mxfp4_up_down_record_v1` bank likewise has
+no native `Weight`; `mxfp4_record_part` gives one expert's up or down code and scale offsets, rows,
+K and row bytes. Geometry and offsets are 64-bit throughout;
 the native `Weight` is 32-bit per axis and refuses a dimension beyond `INT32_MAX` rather than
 truncating it.
 
@@ -474,7 +516,7 @@ Offline codecs can produce a standalone slice with its own plane offsets. The lo
 perform that transformation. An execution implementation that accepts additional view forms must
 consume the original parent geometry correctly.
 
-## 11. The n-gram volume (outside the artifact)
+## 12. The n-gram volume (outside the artifact)
 
 Qwen3.8-Flash-Next's PLE n-gram table (320,001,536 rows) is read a few rows per token and never
 materialized, so it is not a `.ninfer` object: the converter writes it as a separate n-gram

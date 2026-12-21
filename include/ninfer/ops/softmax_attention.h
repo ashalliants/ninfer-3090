@@ -31,6 +31,20 @@ struct CausalAttentionWindow {
     std::uint32_t keys = 0;
 };
 
+/**
+ * Optional tree verification topology of a causal attention call. An empty ancestor_masks is the
+ * ordinary sequential block. Otherwise ancestor_masks is contiguous device I64 [W,B] (W <= 64) and
+ * bit i of ancestor_masks[j,b] says whether live column j sees column i of its own block: its
+ * ancestors and itself, so bit j is set and every set bit is at most j. Column j's cache slot stays
+ * positions[j,b] (the K/V append is unchanged), but it attends only the history before
+ * positions[0,b] plus its marked block columns, and a sliding window is measured from its tree
+ * position positions[0,b] + popcount(mask) - 1. Registered for the BF16 cache of the [128,32,2]
+ * profile at grouped widths (W <= 64); every other pairing throws.
+ */
+struct CausalAttentionTree {
+    Tensor ancestor_masks;
+};
+
 struct ContextAttentionExecutionEnvelope {
     std::uint32_t min_context = 0;
     std::uint32_t max_context = 0;
@@ -220,6 +234,15 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               const Tensor& positions, const Tensor& valid_columns,
                               const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
                               float scale, CausalAttentionWindow window,
+                              PagedKVBatchLayerView cache,
+                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                              Tensor& out, DeviceExecutionView execution);
+
+/** The windowed Op over a draft tree's block (CausalAttentionTree); an empty tree is the form above. */
+void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Tensor& positions, const Tensor& valid_columns,
+                              const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                              float scale, CausalAttentionWindow window, CausalAttentionTree tree,
                               PagedKVBatchLayerView cache,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                               Tensor& out, DeviceExecutionView execution);
