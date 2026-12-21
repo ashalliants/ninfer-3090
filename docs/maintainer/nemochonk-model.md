@@ -152,6 +152,16 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
   keeps one lane and its messages. The routed experts are resident (`execution/resident_experts.{h,cpp}`,
   `execution/expert_placement.{h,cpp}`) or come from DeepSeek-V4's file-backed `dsv4::FileExpertSource`, reached
   through `prepare_pointers` (below). The kernels are `include/ninfer/ops/nemochonk_*.h`.
+- **Kernels, batched over lanes.** A call is T columns in B rows (one slot each), described by device metadata
+  (`col_slot`, `col_pos`, `row_begin`, `row_slot`) so grids and launch counts depend only on host values.
+  `nemochonk_gdp` runs short rows (decode) recurrently and rows of 32 tokens or more chunkwise (chunks of 16 tokens with
+  a per-chunk triangular solve, 16 chunks = 256 tokens per launch pair); state and conv history carry a trailing slot
+  dimension, and a row longer than the host's `max_len` traps. `nemochonk_dsa` stores, selects and attends for every slot in
+  one call each; the select (radix top 2048, tensor-core scoring for groups of 16 columns or more) is five launches
+  per group of columns.
+  `nemochonk_mxfp4_experts` groups the call's (column, expert) pairs by expert for T >= 2, so each routed record is
+  read once a call however many lanes chose it. The BF16 linears use NemoChonk's registered shapes
+  (`src/ops/linear/bf16/shapes/nemochonk_*`; sm_70 keeps the generic route).
 - **Lanes and scheduling.** The Engine (`engine_core.h`) runs one worker cycle at a time: a decode round over every
   lane that is decoding, then at most one prefill step of one lane (rotating between prefilling lanes), so a long
   prompt never starves the lanes that decode: they get a token between each of its chunks. The Program runs a decode
@@ -265,7 +275,7 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
   single-lane messages), `ninfer_nemochonk_load_test` (cpu: the config and its refusals; with the fixture, every
   parameter's name, shape and format), `ninfer_nemochonk_forward_test` (gpu: the forward against `reference.py`'s
   logits on the tiny fixture, prompt and three decode steps, chunked prefill, checkpoint restore, three slots decoded
-  in one call and a mixed call against each alone, the device tier, tensor-core against FP32 linears; resident mode
+  in one call and a mixed call against each alone, the device tier, wide linear tiles against decode tiles; resident mode
   against file-backed: the prompt, decode steps eager, captured and replayed, and twelve rounds over three slots with B
   changing and records moving, each B captured once). The fixture
   comes from `tools/nemochonk/make_runtime_fixture.py` (the converter's test checkpoint at the kernels' sizes), which
