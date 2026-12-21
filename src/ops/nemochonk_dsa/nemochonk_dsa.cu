@@ -762,11 +762,13 @@ void dsa_select(const Tensor& qi, const Tensor& wi, const DsaCache& cache, std::
     }
     const std::int64_t ws = token_stride(op, "wi", wi, kDsaIndexHeads, T);
     if (top_k < 1 || top_k > kDsaMaxTopK) { reject(op, "top_k must be in [1, " + std::to_string(kDsaMaxTopK) + "]"); }
-    if (indices.dtype != DType::I32 || !shape_is(indices, {top_k, T}) || !indices.is_contiguous()) {
-        reject(op, "indices must be contiguous I32 [top_k, T]");
+    if (indices.dtype != DType::I32 || !shape_is(indices, {top_k, T}) || !indices.is_contiguous() ||
+        (T > 0 && indices.data == nullptr)) {
+        reject(op, "indices must be allocated, contiguous I32 [top_k, T]");
     }
-    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous()) {
-        reject(op, "counts must be contiguous I32 [T]");
+    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous() ||
+        (T > 0 && counts.data == nullptr)) {
+        reject(op, "counts must be allocated, contiguous I32 [T]");
     }
     const CacheView view = check_cache(op, cache, false, true);
     const std::int64_t keys = static_cast<std::int64_t>(start) + T;
@@ -864,11 +866,13 @@ void dsa_attention(const Tensor& q, const DsaCache& cache, const Tensor& indices
     }
     const std::int64_t top_k = indices.ne[0];
     if (indices.dtype != DType::I32 || !shape_is(indices, {top_k, T}) || !indices.is_contiguous() || top_k < 1 ||
-        top_k > kDsaMaxTopK) {
-        reject(op, "indices must be contiguous I32 [top_k, T] with 1 <= top_k <= " + std::to_string(kDsaMaxTopK));
+        top_k > kDsaMaxTopK || (T > 0 && indices.data == nullptr)) {
+        reject(op, "indices must be allocated, contiguous I32 [top_k, T] with 1 <= top_k <= " +
+                       std::to_string(kDsaMaxTopK));
     }
-    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous()) {
-        reject(op, "counts must be contiguous I32 [T]");
+    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous() ||
+        (T > 0 && counts.data == nullptr)) {
+        reject(op, "counts must be allocated, contiguous I32 [T]");
     }
     const CacheView view = check_cache(op, cache, true, false);
     if (T == 0) { return; }

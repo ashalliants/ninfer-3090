@@ -34,6 +34,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -85,6 +86,11 @@ __device__ __forceinline__ int pair_position(int e) {
 
 // ------------------------------------------------------------------------------------------------ router
 
+// log(sigmoid(x)) without overflow or underflow for finite x.
+__device__ __forceinline__ float log_sigmoid(float x) {
+    return x < 0.0f ? x - log1pf(expf(x)) : -log1pf(expf(-x));
+}
+
 constexpr int kRouteThreads = 256;
 
 __global__ void __launch_bounds__(kRouteThreads)
@@ -129,12 +135,29 @@ __global__ void __launch_bounds__(kRouteThreads)
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        float sum = 0.0f;
-        for (int j = 0; j < top_k; ++j) { sum += chosen[j] < experts ? sig[chosen[j]] : 0.0f; }
+        float sum = 0.0f, low = INFINITY;
         for (int j = 0; j < top_k; ++j) {
-            const std::int32_t id                                = chosen[j];
+            if (chosen[j] < experts) {
+                sum += sig[chosen[j]];
+                low = fminf(low, sig[chosen[j]]);
+            }
+        }
+        // A selected logit below about -87 has a subnormal or zero FP32 s (expf(-logit) overflows below -88.7), so
+        // s / sum would lose its precision, or be 0 / 0 when every selected s is 0. Then the weights come from
+        // log s = logit - log1p(e^logit) (or -log1p(e^-logit) for logit >= 0) instead: exp(log s - max log s),
+        // normalised. The same ratio, with no underflow.
+        const bool tiny = !(low >= FLT_MIN);
+        float top       = -INFINITY;
+        if (tiny) {
+            for (int j = 0; j < top_k; ++j) { top = chosen[j] < experts ? fmaxf(top, log_sigmoid(row[chosen[j]])) : top; }
+            sum = 0.0f;
+            for (int j = 0; j < top_k; ++j) { sum += chosen[j] < experts ? expf(log_sigmoid(row[chosen[j]]) - top) : 0.0f; }
+        }
+        for (int j = 0; j < top_k; ++j) {
+            const std::int32_t id = chosen[j];
+            const float s         = id < experts ? (tiny ? expf(log_sigmoid(row[id]) - top) : sig[id]) : 0.0f;
             ids[static_cast<std::int64_t>(t) * top_k + j]     = id;
-            weights[static_cast<std::int64_t>(t) * top_k + j] = id < experts ? sig[id] / sum * routed_scale : 0.0f;
+            weights[static_cast<std::int64_t>(t) * top_k + j] = id < experts ? s / sum * routed_scale : 0.0f;
         }
     }
 }

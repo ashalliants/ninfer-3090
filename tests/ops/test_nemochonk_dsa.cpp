@@ -479,8 +479,29 @@ void invalid_cache_case() {
                std::string("cache validation: ") + names[i] + " refused by dsa_store" +
                    (select_reads ? " and dsa_select" : ""));
     }
+
+    // A null indices or counts output (select) or input (attention), with a valid cache.
+    DeviceBuffer<std::uint16_t> q(static_cast<std::size_t>(kD) * kH * T), out(static_cast<std::size_t>(kD) * kH * T);
+    DeviceBuffer<std::uint8_t> aws(std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, top_k), 1));
+    const Tensor tq(q.data, DType::BF16, {kD, kH, T});
+    Tensor tout(out.data, DType::BF16, {kD * kH, T});
+    Tensor taws(aws.data, DType::U8, {static_cast<std::int32_t>(aws.count)});
+    Cache cache(cap, true, true);
+    for (const bool null_indices : {true, false}) {
+        Tensor bad_idx = tidx, bad_cnt = tcnt;
+        (null_indices ? bad_idx : bad_cnt).data = nullptr;
+        bool select_refused = false, attention_refused = false;
+        try {
+            dsa::dsa_select(tqi, twi, cache.view, 0, top_k, tws, bad_idx, bad_cnt, nullptr);
+        } catch (const std::invalid_argument&) { select_refused = true; }
+        try {
+            dsa::dsa_attention(tq, cache.view, bad_idx, bad_cnt, taws, tout, nullptr);
+        } catch (const std::invalid_argument&) { attention_refused = true; }
+        expect(select_refused && attention_refused, std::string("null ") + (null_indices ? "indices" : "counts") +
+                                                        " refused by dsa_select and dsa_attention");
+    }
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::printf("ok cache validation (null and strided cache tensors refused)\n");
+    std::printf("ok cache and selection validation (null and strided tensors refused)\n");
 }
 
 } // namespace
