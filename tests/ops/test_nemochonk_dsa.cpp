@@ -1,15 +1,19 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
 // NemoChonk's DSA ops (include/ninfer/ops/nemochonk_dsa.h) at the model's shapes (16 query heads and one KV head of
-// 256, indexer 4 x 128, top_k 2048) against the FP64 oracles of nemochonk_dsa_ref.h:
+// 256, indexer 4 x 128, top_k 2048) against the batched FP64 oracle of nemochonk_dsa_ref.h (per-column lane slot and
+// position; tests/ops/nemochonk_dsa_reference_test.cpp checks it against the single-sequence oracle):
 //   * dsa_store: the FP8 codes and scales bit for bit (edge values: zero blocks, BF16 subnormals, 1e30, ties), the
-//     BF16 stores as copies, padded input strides, untouched neighbours;
-//   * dsa_select: counts, ascending distinct positions with -1 padding, every query that sees <= top_k keys keeping
+//     BF16 stores as copies, padded input strides, columns in different slots, a skipped column outside the cache,
+//     untouched neighbours;
+//   * dsa_select: counts, ascending distinct positions with -1 padding, every column that sees <= top_k keys keeping
 //     them all, and otherwise a selection that the FP64 scores accept up to FP32 rounding (exactly, for exact ties:
-//     the lower positions win);
+//     the lower positions win), on both scoring paths (SIMT for small groups, tensor cores for 16+ columns);
 //   * dsa_attention: on the GPU's own selection, against FP64 softmax attention over the dequantized store;
 // over a prefill in several chunks (contexts below and above top_k, workspace for only part of a chunk), decode
-// steps, a 30000-key context (several blocks per query row in the radix select), FP8 and BF16 stores. Also
-// ops::layer_norm at the indexer's widths (3072 and 128, eps 1e-6), which the model uses for both indexer norms.
+// steps, a 30000-key context (several blocks per column in the radix select), FP8 and BF16 stores; several lanes of
+// different lengths in one call (B decode columns, decode mixed with a prefill row, a lane restarting in a slot);
+// the CUDA-graph rule (max_keys = capacity gives identical outputs; a captured graph replayed with growing
+// positions). Also ops::layer_norm at the indexer's widths (3072 and 128, eps 1e-6), used for both indexer norms.
 
 #include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/nemochonk_dsa.h"
@@ -93,29 +97,39 @@ std::vector<std::uint16_t> random_bf16(std::size_t n, std::mt19937& rng, float l
 
 constexpr int kD = dsa::kDsaHeadDim, kH = dsa::kDsaHeads, kI = dsa::kDsaIndexDim, kIH = dsa::kDsaIndexHeads;
 
-// A device DsaCache of `capacity` positions, its bytes filled with a sentinel so untouched positions are visible.
+// A device DsaCache of `slots` lanes x `capacity` positions, its bytes filled with a sentinel so untouched positions
+// are visible.
 struct Cache {
     bool kv_fp8, idx_fp8;
-    std::int32_t cap;
+    std::int32_t cap, slots;
     DeviceBuffer<std::uint8_t> k, v, ik;
     DeviceBuffer<float> ks, vs, is;
     dsa::DsaCache view;
-    Cache(std::int32_t capacity, bool kv8, bool idx8)
-        : kv_fp8(kv8), idx_fp8(idx8), cap(capacity), k(static_cast<std::size_t>(capacity) * kD * (kv8 ? 1 : 2)),
-          v(static_cast<std::size_t>(capacity) * kD * (kv8 ? 1 : 2)), ik(static_cast<std::size_t>(capacity) * kI * (idx8 ? 1 : 2)),
-          ks(static_cast<std::size_t>(capacity) * 2), vs(static_cast<std::size_t>(capacity) * 2), is(static_cast<std::size_t>(capacity)) {
+    Cache(std::int32_t capacity, std::int32_t n_slots, bool kv8, bool idx8)
+        : kv_fp8(kv8), idx_fp8(idx8), cap(capacity), slots(n_slots),
+          k(static_cast<std::size_t>(capacity) * n_slots * kD * (kv8 ? 1 : 2)),
+          v(static_cast<std::size_t>(capacity) * n_slots * kD * (kv8 ? 1 : 2)),
+          ik(static_cast<std::size_t>(capacity) * n_slots * kI * (idx8 ? 1 : 2)),
+          ks(static_cast<std::size_t>(capacity) * n_slots * 2), vs(static_cast<std::size_t>(capacity) * n_slots * 2),
+          is(static_cast<std::size_t>(capacity) * n_slots) {
         for (auto* b : {&k, &v, &ik}) { CHECK_CUDA(cudaMemset(b->data, 0x5a, b->count)); }
         for (auto* b : {&ks, &vs, &is}) { CHECK_CUDA(cudaMemset(b->data, 0x5a, b->count * sizeof(float))); }
         const DType kvt = kv8 ? DType::FP8_E4M3FN : DType::BF16, it = idx8 ? DType::FP8_E4M3FN : DType::BF16;
-        view.k           = Tensor(k.data, kvt, {kD, capacity});
-        view.v           = Tensor(v.data, kvt, {kD, capacity});
-        view.index_k     = Tensor(ik.data, it, {kI, capacity});
+        view.k       = Tensor(k.data, kvt, {kD, capacity, n_slots});
+        view.v       = Tensor(v.data, kvt, {kD, capacity, n_slots});
+        view.index_k = Tensor(ik.data, it, {kI, capacity, n_slots});
         if (kv8) {
-            view.k_scale = Tensor(ks.data, DType::FP32, {2, capacity});
-            view.v_scale = Tensor(vs.data, DType::FP32, {2, capacity});
+            view.k_scale = Tensor(ks.data, DType::FP32, {2, capacity, n_slots});
+            view.v_scale = Tensor(vs.data, DType::FP32, {2, capacity, n_slots});
         }
-        if (idx8) { view.index_scale = Tensor(is.data, DType::FP32, {capacity}); }
+        if (idx8) { view.index_scale = Tensor(is.data, DType::FP32, {capacity, n_slots}); }
     }
+};
+
+struct CacheBytes {
+    std::vector<std::uint8_t> k, v, ik;
+    std::vector<float> ks, vs, is;
+    explicit CacheBytes(const Cache& c) : k(c.k.read()), v(c.v.read()), ik(c.ik.read()), ks(c.ks.read()), vs(c.vs.read()), is(c.is.read()) {}
 };
 
 int failures = 0;
@@ -128,55 +142,58 @@ bool expect(bool cond, const std::string& what) {
     return cond;
 }
 
-// The cache's positions [from, from + n) against the oracle's coding of the same tokens (bytes and scales exact),
-// or the BF16 inputs themselves for a BF16 store. `k`, `v`, `ik` are the tokens' BF16 bits, token-major.
-bool check_store(const Cache& c, std::int32_t from, std::int32_t n, const std::vector<std::uint16_t>& k,
-                 const std::vector<std::uint16_t>& v, const std::vector<std::uint16_t>& ik, const std::string& label) {
-    const auto kb = c.k.read(), vb = c.v.read(), ib = c.ik.read();
-    const auto ksc = c.ks.read(), vsc = c.vs.read(), isc = c.is.read();
-    auto check_part = [&](const std::vector<std::uint8_t>& bytes, const std::vector<float>& scales,
+// Column t of the call's inputs (`k`, `v`, `ik` BF16 bits, token-major) against cache column (slot, pos): the
+// oracle's coding bit for bit (bytes and scales), or the BF16 inputs themselves for a BF16 store.
+bool check_column(const Cache& c, const CacheBytes& bytes, std::int32_t slot, std::int32_t pos, std::size_t t,
+                  const std::vector<std::uint16_t>& k, const std::vector<std::uint16_t>& v,
+                  const std::vector<std::uint16_t>& ik, const std::string& label) {
+    const std::size_t p = static_cast<std::size_t>(slot) * c.cap + pos; // the cache column
+    auto check_part = [&](const std::vector<std::uint8_t>& stored, const std::vector<float>& scales,
                           const std::vector<std::uint16_t>& in, int width, int blocks, bool fp8, double floor,
                           const char* name) {
-        const ref::Coded coded = fp8 ? ref::code_blocks(values_of(in), static_cast<std::size_t>(width / blocks), floor) : ref::Coded{};
-        for (std::int32_t t = 0; t < n; ++t) {
-            const std::size_t p = static_cast<std::size_t>(from + t);
-            for (int i = 0; i < width; ++i) {
-                const std::size_t at = static_cast<std::size_t>(t) * width + i;
-                if (fp8) {
-                    if (bytes[p * width + i] != coded.codes[at]) {
-                        std::fprintf(stderr, "  %s token %d [%d]: code %02x, oracle %02x (x %.9g)\n", name, t, i,
-                                     bytes[p * width + i], coded.codes[at], from_bf16(in[at]));
-                        return false;
-                    }
-                } else {
-                    std::uint16_t got;
-                    std::memcpy(&got, &bytes[(p * width + i) * 2], 2);
-                    if (got != in[at]) { return false; }
-                }
-            }
+        const std::vector<std::uint16_t> col(in.begin() + static_cast<std::ptrdiff_t>(t * width),
+                                             in.begin() + static_cast<std::ptrdiff_t>((t + 1) * width));
+        const ref::Coded coded = fp8 ? ref::code_blocks(values_of(col), static_cast<std::size_t>(width / blocks), floor) : ref::Coded{};
+        for (int i = 0; i < width; ++i) {
             if (fp8) {
-                for (int b = 0; b < blocks; ++b) {
-                    const float want = static_cast<float>(std::ldexp(1.0, coded.exponents[static_cast<std::size_t>(t) * blocks + b]));
-                    if (std::memcmp(&scales[p * blocks + b], &want, 4) != 0) {
-                        std::fprintf(stderr, "  %s token %d block %d: scale %.9g, oracle %.9g\n", name, t, b,
-                                     scales[p * blocks + b], want);
-                        return false;
-                    }
+                if (stored[p * width + i] != coded.codes[static_cast<std::size_t>(i)]) {
+                    std::fprintf(stderr, "  %s column %zu (slot %d pos %d) [%d]: code %02x, oracle %02x (x %.9g)\n", name, t,
+                                 slot, pos, i, stored[p * width + i], coded.codes[static_cast<std::size_t>(i)], from_bf16(col[static_cast<std::size_t>(i)]));
+                    return false;
+                }
+            } else {
+                std::uint16_t got;
+                std::memcpy(&got, &stored[(p * width + i) * 2], 2);
+                if (got != col[static_cast<std::size_t>(i)]) { return false; }
+            }
+        }
+        if (fp8) {
+            for (int b = 0; b < blocks; ++b) {
+                const float want = static_cast<float>(std::ldexp(1.0, coded.exponents[static_cast<std::size_t>(b)]));
+                if (std::memcmp(&scales[p * blocks + b], &want, 4) != 0) {
+                    std::fprintf(stderr, "  %s column %zu block %d: scale %.9g, oracle %.9g\n", name, t, b,
+                                 scales[p * blocks + b], want);
+                    return false;
                 }
             }
         }
         return true;
     };
-    const bool ok = check_part(kb, ksc, k, kD, 2, c.kv_fp8, 0.0, "k") && check_part(vb, vsc, v, kD, 2, c.kv_fp8, 0.0, "v") &&
-                    check_part(ib, isc, ik, kI, 1, c.idx_fp8, ref::kIndexerAmaxFloor, "index_k");
+    const bool ok = check_part(bytes.k, bytes.ks, k, kD, 2, c.kv_fp8, 0.0, "k") &&
+                    check_part(bytes.v, bytes.vs, v, kD, 2, c.kv_fp8, 0.0, "v") &&
+                    check_part(bytes.ik, bytes.is, ik, kI, 1, c.idx_fp8, ref::kIndexerAmaxFloor, "index_k");
     return expect(ok, label + ": store matches the oracle's coding");
 }
 
+Tensor i32_tensor(DeviceBuffer<std::int32_t>& b, std::int32_t n) { return Tensor(b.data, DType::I32, {n}); }
+
 // ------------------------------------------------------------------------------------------- dsa_store edge values
 
+// Nine columns written to alternating slots 0 and 2 of a three-slot cache at positions 3.., plus a tenth column
+// outside the cache (position = capacity), which must be skipped.
 void store_edge_case(bool fp8) {
     const std::string label = std::string("dsa_store edges ") + (fp8 ? "FP8" : "BF16");
-    constexpr std::int32_t cap = 16, start = 3, T = 9, stride = kD + 24; // padded k/v token stride
+    constexpr std::int32_t cap = 16, slots = 3, start = 3, T = 10, stride = kD + 24; // padded k/v token stride
     std::mt19937 rng(11);
     std::vector<std::uint16_t> k(static_cast<std::size_t>(T) * kD), v(k.size()), ik(static_cast<std::size_t>(T) * kI);
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -198,43 +215,50 @@ void store_edge_case(bool fp8) {
         }
     };
     for (int t = 0; t < T; ++t) {
-        fill(k, kD, t, t);
-        fill(v, kD, t, (t + 3) % T);
-        fill(ik, kI, t, (t + 5) % T);
+        fill(k, kD, t, t % 9);
+        fill(v, kD, t, (t + 3) % 9);
+        fill(ik, kI, t, (t + 5) % 9);
     }
     std::vector<std::uint16_t> k_padded(static_cast<std::size_t>(T) * stride, 0x7fc0), v_padded(k_padded);
     for (int t = 0; t < T; ++t) {
         std::copy_n(k.begin() + t * kD, kD, k_padded.begin() + static_cast<std::ptrdiff_t>(t) * stride);
         std::copy_n(v.begin() + t * kD, kD, v_padded.begin() + static_cast<std::ptrdiff_t>(t) * stride);
     }
+    std::vector<std::int32_t> col_slot(T), col_pos(T);
+    for (int t = 0; t < T; ++t) {
+        col_slot[static_cast<std::size_t>(t)] = t % 2 == 0 ? 0 : 2;
+        col_pos[static_cast<std::size_t>(t)]  = t == T - 1 ? cap : start + t;
+    }
     DeviceBuffer<std::uint16_t> dk(k_padded), dv(v_padded), dik(ik);
+    DeviceBuffer<std::int32_t> dslot(col_slot), dpos(col_pos);
     Tensor tk(dk.data, DType::BF16, {kD, T}), tv(dv.data, DType::BF16, {kD, T}), tik(dik.data, DType::BF16, {kI, T});
     tk.nb[1] = tv.nb[1] = static_cast<std::int64_t>(stride) * 2;
     tk.nb[2] = tv.nb[2] = tk.nb[1] * T;
     tk.nb[3] = tv.nb[3] = tk.nb[2];
-    Cache cache(cap, fp8, fp8);
-    dsa::dsa_store(tk, tv, tik, start, cache.view, nullptr);
+    Cache cache(cap, slots, fp8, fp8);
+    dsa::dsa_store(tk, tv, tik, i32_tensor(dslot, T), i32_tensor(dpos, T), cache.view, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
-    bool ok = check_store(cache, start, T, k, v, ik, label);
-    // Positions outside start .. start + T - 1 keep the sentinel.
-    const auto kb = cache.k.read();
-    const std::size_t per = fp8 ? kD : 2 * kD;
-    for (std::size_t i = 0; i < kb.size(); ++i) {
-        const std::size_t p = i / per;
-        if ((p < static_cast<std::size_t>(start) || p >= static_cast<std::size_t>(start + T)) && kb[i] != 0x5a) {
-            ok = expect(false, label + ": a position outside the call was written");
-            break;
-        }
+    const CacheBytes bytes(cache);
+    bool ok = true;
+    for (int t = 0; t < T - 1 && ok; ++t) {
+        ok = check_column(cache, bytes, col_slot[static_cast<std::size_t>(t)], col_pos[static_cast<std::size_t>(t)],
+                          static_cast<std::size_t>(t), k, v, ik, label);
     }
-    if (ok) { std::printf("ok %s (zero, subnormal, 1e30 and tie blocks, padded stride)\n", label.c_str()); }
+    // Every other cache column keeps the sentinel (including slot 1 and the skipped column).
+    const std::size_t per = fp8 ? kD : 2 * kD;
+    for (std::size_t i = 0; i < bytes.k.size() && ok; ++i) {
+        const std::size_t column = i / per;
+        const auto slot = static_cast<std::int32_t>(column / cap), pos = static_cast<std::int32_t>(column % cap);
+        bool written = false;
+        for (int t = 0; t < T - 1; ++t) {
+            written |= col_slot[static_cast<std::size_t>(t)] == slot && col_pos[static_cast<std::size_t>(t)] == pos;
+        }
+        if (!written && bytes.k[i] != 0x5a) { ok = expect(false, label + ": a cache column outside the call was written"); }
+    }
+    if (ok) { std::printf("ok %s (zero, subnormal, 1e30 and tie blocks, padded stride, two slots, a skipped column)\n", label.c_str()); }
 }
 
 // ------------------------------------------------------------------------------------------- the pipeline
-
-struct Step {
-    std::int32_t tokens;
-    bool compute; // false: store only (fill context cheaply)
-};
 
 struct Errors {
     double attn_worst = 0.0; // worst |err| / (2^-8 |ref| + 1e-4 max|v|) over checked outputs
@@ -242,9 +266,10 @@ struct Errors {
     int checked       = 0;
 };
 
-// One query's selection against the FP64 scores. Returns false on a failure.
-bool check_selection(const ref::State& st, const ref::Vec& qc_t, const double* wi_t, std::int32_t n, std::int32_t top_k,
-                     const std::int32_t* got, std::int32_t count, bool exact, Errors& err, const std::string& where) {
+// One column's selection against the FP64 scores over the slot's keys. Returns false on a failure.
+bool check_selection(const ref::Vec& index_k, const ref::Vec& qc_t, const double* wi_t, std::int32_t n,
+                     std::int32_t top_k, const std::int32_t* got, std::int32_t count, bool exact, Errors& err,
+                     const std::string& where) {
     if (count != std::min(n, top_k)) { return expect(false, where + ": count " + std::to_string(count)); }
     for (std::int32_t j = 0; j < top_k; ++j) {
         if (j < count) {
@@ -262,8 +287,8 @@ bool check_selection(const ref::State& st, const ref::Vec& qc_t, const double* w
         return true;
     }
     ref::Dims d;
-    const ref::Vec scores = ref::index_scores(qc_t.data(), wi_t, st.index_k, n, d);
-    const ref::Vec mags   = ref::index_score_magnitudes(qc_t.data(), wi_t, st.index_k, n, d);
+    const ref::Vec scores = ref::index_scores(qc_t.data(), wi_t, index_k, n, d);
+    const ref::Vec mags   = ref::index_score_magnitudes(qc_t.data(), wi_t, index_k, n, d);
     const std::vector<std::int32_t> want = ref::select_top_k(scores, n, top_k);
     if (exact) {
         if (!std::equal(want.begin(), want.end(), got)) {
@@ -271,8 +296,10 @@ bool check_selection(const ref::State& st, const ref::Vec& qc_t, const double* w
         }
         return true;
     }
-    // FP32 evaluation error of one score: <= (128 + 4) * 2^-24 * (sum of |terms|) (each term is exact in FP32: an
-    // E4M3 or BF16 key value times an FP32 query value of at most 8 significant bits).
+    // FP32 evaluation error of one score: <= (128 + 4) * 2^-24 * (sum of |terms|) for the SIMT order (each term is
+    // exact in FP32: an E4M3 or BF16 key value times a query value of at most 8 significant bits). The tensor-core
+    // order (columns scored 16+ at a time) sums the same exact products in groups; a pessimistic model of its
+    // truncating FP32 accumulation stays far inside this bound (nemochonk_dsa_reference_test, "score orders").
     auto tol = [&](std::int32_t s) { return 132.0 * std::ldexp(1.0, -24) * mags[static_cast<std::size_t>(s)] + 1e-30; };
     std::vector<char> kept(static_cast<std::size_t>(n), 0);
     for (std::int32_t j = 0; j < count; ++j) { kept[static_cast<std::size_t>(got[j])] = 1; }
@@ -296,13 +323,13 @@ bool check_selection(const ref::State& st, const ref::Vec& qc_t, const double* w
     return true;
 }
 
-// Sparse attention of one query on the GPU's selection against FP64. BF16 output rounding is <= 2^-9 relative;
+// Sparse attention of one column on the GPU's selection against FP64. BF16 output rounding is <= 2^-9 relative;
 // the FP32 logits, softmax and sum add about 1e-6 of max|v|. Bound: 2^-8 |ref| + 1e-4 max|v|.
-bool check_attention(const ref::State& st, const double* q_t, const std::int32_t* got, std::int32_t count,
-                     const std::uint16_t* out_t, double vmax, Errors& err, const std::string& where) {
+bool check_attention(const ref::Vec& K, const ref::Vec& V, const double* q_t, const std::int32_t* got,
+                     std::int32_t count, const std::uint16_t* out_t, double vmax, Errors& err, const std::string& where) {
     ref::Dims d;
     const std::vector<std::int32_t> sel(got, got + count);
-    const ref::Vec want = ref::attend(q_t, st.k, st.v, sel, d);
+    const ref::Vec want = ref::attend(q_t, K, V, sel, d);
     for (int i = 0; i < kH * kD; ++i) {
         const double g = from_bf16(out_t[i]);
         const double bound = std::ldexp(std::abs(want[static_cast<std::size_t>(i)]), -8) + 1e-4 * vmax;
@@ -316,91 +343,260 @@ bool check_attention(const ref::State& st, const double* q_t, const std::int32_t
     return true;
 }
 
-void pipeline_case(const std::string& label, bool kv_fp8, bool idx_fp8, const std::vector<Step>& steps,
-                   std::int32_t top_k, std::int32_t select_rows, bool tie_keys, std::uint32_t seed) {
-    std::int32_t capacity = 0;
-    for (const Step& s : steps) { capacity += s.tokens; }
-    Cache cache(capacity, kv_fp8, idx_fp8);
-    ref::State st;
+// The inputs of one call's T columns (BF16 bits, token-major).
+struct CallData {
+    std::vector<std::int32_t> col_slot, col_pos;
+    std::vector<std::uint16_t> k, v, ik, q, qi, wi;
+};
+
+// The GPU outputs of one call.
+struct CallResult {
+    std::vector<std::int32_t> ind, cnt;
+    std::vector<std::uint16_t> out;
+    bool operator==(const CallResult& o) const { return ind == o.ind && cnt == o.cnt && out == o.out; }
+};
+
+// Lanes in `slots` slots of one cache, each continuing its sequence call after call; the oracle is the batched FP64
+// one (ref::SlotCache), which the reference test checks against the single-sequence oracle.
+struct Harness {
+    std::string name;
+    bool kv_fp8, idx_fp8, tie_keys;
+    std::int32_t top_k;
+    Cache cache;
     ref::Dims dims;
-    dims.top_k = top_k;
-    std::mt19937 rng(seed);
-    // Distinct indexer keys for the tie case: every key is one of five vectors, so scores tie exactly.
-    std::vector<std::vector<std::uint16_t>> patterns;
-    for (int i = 0; i < 5; ++i) { patterns.push_back(random_bf16(kI, rng, -2.0f, 2.0f)); }
+    ref::SlotCache oracle;
+    std::vector<std::int32_t> len; // per slot: positions written so far
+    std::mt19937 rng;
+    std::vector<std::vector<std::uint16_t>> patterns; // tie case: every indexer key is one of five
+    double vmax = 0.0;
     Errors err;
-    double vmax  = 0.0;
-    bool ok      = true;
-    std::int32_t start = 0;
-    for (const Step& step : steps) {
-        const std::int32_t T = step.tokens;
-        const auto k = random_bf16(static_cast<std::size_t>(T) * kD, rng, -1.0f, 1.0f);
-        const auto v = random_bf16(static_cast<std::size_t>(T) * kD, rng, -1.0f, 1.0f);
-        std::vector<std::uint16_t> ik;
+
+    Harness(std::string label, std::int32_t slots, std::int32_t capacity, bool kv8, bool idx8, std::int32_t k,
+            bool ties, std::uint32_t seed)
+        : name(std::move(label)), kv_fp8(kv8), idx_fp8(idx8), tie_keys(ties), top_k(k), cache(capacity, slots, kv8, idx8),
+          len(static_cast<std::size_t>(slots), 0), rng(seed) {
+        dims.top_k = k;
+        oracle     = ref::make_slot_cache(slots, capacity, dims);
+        for (int i = 0; i < 5; ++i) { patterns.push_back(random_bf16(kI, rng, -2.0f, 2.0f)); }
+    }
+
+    struct Row {
+        std::int32_t slot;
+        std::int32_t tokens;
+    };
+
+    // Columns for `rows` (each continuing its slot), with fresh random inputs.
+    CallData make(const std::vector<Row>& rows) {
+        CallData c;
+        for (const Row& r : rows) {
+            for (std::int32_t t = 0; t < r.tokens; ++t) {
+                c.col_slot.push_back(r.slot);
+                c.col_pos.push_back(len[static_cast<std::size_t>(r.slot)] + t);
+            }
+            len[static_cast<std::size_t>(r.slot)] += r.tokens;
+        }
+        const auto T = c.col_slot.size();
+        c.k = random_bf16(T * kD, rng, -1.0f, 1.0f);
+        c.v = random_bf16(T * kD, rng, -1.0f, 1.0f);
         if (tie_keys) {
-            for (std::int32_t t = 0; t < T; ++t) {
-                const auto& p = patterns[static_cast<std::size_t>((start + t) % 5)];
-                ik.insert(ik.end(), p.begin(), p.end());
+            for (std::size_t t = 0; t < T; ++t) {
+                const auto& p = patterns[static_cast<std::size_t>(c.col_pos[t] % 5)];
+                c.ik.insert(c.ik.end(), p.begin(), p.end());
             }
         } else {
-            ik = random_bf16(static_cast<std::size_t>(T) * kI, rng, -2.0f, 2.0f);
+            c.ik = random_bf16(T * kI, rng, -2.0f, 2.0f);
         }
-        for (auto b : v) { vmax = std::max(vmax, static_cast<double>(std::abs(from_bf16(b)))); }
-        DeviceBuffer<std::uint16_t> dk(k), dv(v), dik(ik);
-        const Tensor tk(dk.data, DType::BF16, {kD, T}), tv(dv.data, DType::BF16, {kD, T}), tik(dik.data, DType::BF16, {kI, T});
-        dsa::dsa_store(tk, tv, tik, start, cache.view, nullptr);
-        ref::store(st, values_of(k), values_of(v), values_of(ik), T, kv_fp8, idx_fp8, dims);
-        if (!step.compute) {
-            start += T;
-            continue;
+        c.q  = random_bf16(T * kH * kD, rng, -4.0f, 4.0f);
+        c.qi = random_bf16(T * kIH * kI, rng, -1.0f, 1.0f);
+        c.wi = random_bf16(T * kIH, rng, -1.0f, 1.0f);
+        for (auto b : c.v) { vmax = std::max(vmax, static_cast<double>(std::abs(from_bf16(b)))); }
+        return c;
+    }
+
+    // Stores, then (compute) selects with workspace for `select_rows` columns per group and max_keys (0: the
+    // largest col_pos + 1), and attends. Returns the outputs.
+    CallResult launch(const CallData& c, bool store, bool compute, std::int32_t select_rows, std::int32_t max_keys) {
+        const auto T = static_cast<std::int32_t>(c.col_slot.size());
+        DeviceBuffer<std::int32_t> dslot(c.col_slot), dpos(c.col_pos);
+        if (store) {
+            DeviceBuffer<std::uint16_t> dk(c.k), dv(c.v), dik(c.ik);
+            const Tensor tk(dk.data, DType::BF16, {kD, T}), tv(dv.data, DType::BF16, {kD, T}), tik(dik.data, DType::BF16, {kI, T});
+            dsa::dsa_store(tk, tv, tik, i32_tensor(dslot, T), i32_tensor(dpos, T), cache.view, nullptr);
+            CHECK_CUDA(cudaDeviceSynchronize());
         }
-        const auto q  = random_bf16(static_cast<std::size_t>(T) * kH * kD, rng, -4.0f, 4.0f);
-        const auto qi = random_bf16(static_cast<std::size_t>(T) * kIH * kI, rng, -1.0f, 1.0f);
-        const auto wi = random_bf16(static_cast<std::size_t>(T) * kIH, rng, -1.0f, 1.0f);
-        DeviceBuffer<std::uint16_t> dq(q), dqi(qi), dwi(wi), dout(static_cast<std::size_t>(T) * kH * kD);
+        CallResult r;
+        if (!compute) { return r; }
+        if (max_keys == 0) { max_keys = *std::max_element(c.col_pos.begin(), c.col_pos.end()) + 1; }
+        DeviceBuffer<std::uint16_t> dq(c.q), dqi(c.qi), dwi(c.wi), dout(static_cast<std::size_t>(T) * kH * kD);
         DeviceBuffer<std::int32_t> dind(static_cast<std::size_t>(T) * top_k), dcnt(static_cast<std::size_t>(T));
-        const std::size_t sel_bytes =
-            dsa::dsa_select_workspace_bytes(std::min(T, select_rows), start + T);
-        const std::size_t attn_bytes = dsa::dsa_attention_workspace_bytes(T, top_k);
-        DeviceBuffer<std::uint8_t> sel_ws(sel_bytes), attn_ws(std::max<std::size_t>(attn_bytes, 1));
+        const std::size_t sel_bytes  = dsa::dsa_select_workspace_bytes(std::min(T, select_rows), max_keys);
+        const std::size_t attn_bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, top_k), 1);
+        DeviceBuffer<std::uint8_t> sel_ws(sel_bytes), attn_ws(attn_bytes);
+        CHECK_CUDA(cudaMemset(sel_ws.data, 0xa5, sel_bytes)); // scratch must not need clearing
         const Tensor tq(dq.data, DType::BF16, {kD, kH, T}), tqi(dqi.data, DType::BF16, {kI, kIH, T}),
             twi(dwi.data, DType::BF16, {kIH, T});
         Tensor tind(dind.data, DType::I32, {top_k, T}), tcnt(dcnt.data, DType::I32, {T}),
             tout(dout.data, DType::BF16, {kH * kD, T});
         Tensor tsel_ws(sel_ws.data, DType::U8, {static_cast<std::int32_t>(sel_bytes)});
-        Tensor tattn_ws(attn_ws.data, DType::U8, {static_cast<std::int32_t>(std::max<std::size_t>(attn_bytes, 1))});
-        dsa::dsa_select(tqi, twi, cache.view, start, top_k, tsel_ws, tind, tcnt, nullptr);
-        dsa::dsa_attention(tq, cache.view, tind, tcnt, tattn_ws, tout, nullptr);
+        Tensor tattn_ws(attn_ws.data, DType::U8, {static_cast<std::int32_t>(attn_bytes)});
+        dsa::dsa_select(tqi, twi, cache.view, i32_tensor(dslot, T), i32_tensor(dpos, T), top_k, max_keys, tsel_ws, tind,
+                        tcnt, nullptr);
+        dsa::dsa_attention(tq, cache.view, i32_tensor(dslot, T), tind, tcnt, tattn_ws, tout, nullptr);
         CHECK_CUDA(cudaDeviceSynchronize());
-        ok &= check_store(cache, start, T, k, v, ik, label + " step at " + std::to_string(start));
+        r.ind = dind.read();
+        r.cnt = dcnt.read();
+        r.out = dout.read();
+        return r;
+    }
 
-        const auto ind = dind.read();
-        const auto cnt = dcnt.read();
-        const auto out = dout.read();
-        const ref::Vec qd = values_of(q), wid = values_of(wi);
-        const ref::Vec qc = ref::index_queries(values_of(qi), idx_fp8, dims);
-        for (std::int32_t t = 0; t < T && ok; ++t) {
-            const std::int32_t n = start + t + 1;
+    // The call's stores, selections and attention outputs against the oracle (sampled for long calls).
+    bool check(const CallData& c, const CallResult& r, const std::string& label) {
+        const auto T = c.col_slot.size();
+        ref::store_columns(oracle, values_of(c.k), values_of(c.v), values_of(c.ik), c.col_slot, c.col_pos, kv_fp8,
+                           idx_fp8, dims);
+        const CacheBytes bytes(cache);
+        bool ok = true;
+        for (std::size_t t = 0; t < T && ok; ++t) {
+            ok = check_column(cache, bytes, c.col_slot[t], c.col_pos[t], t, c.k, c.v, c.ik, label);
+        }
+        if (r.ind.empty()) { return ok; }
+        const ref::Vec qd = values_of(c.q), wid = values_of(c.wi);
+        const ref::Vec qc = ref::index_queries(values_of(c.qi), idx_fp8, dims);
+        for (std::size_t t = 0; t < T && ok; ++t) {
+            const std::int32_t n = c.col_pos[t] + 1;
             const bool near_k    = std::abs(n - top_k) <= 1;
-            if (!(T <= 64 || t % 97 == 0 || t >= T - 3 || near_k)) { continue; }
-            const std::string where = label + " query " + std::to_string(n - 1);
-            const ref::Vec qc_t(qc.begin() + static_cast<std::ptrdiff_t>(t) * kIH * kI,
-                                qc.begin() + static_cast<std::ptrdiff_t>(t + 1) * kIH * kI);
-            ok &= check_selection(st, qc_t, wid.data() + static_cast<std::size_t>(t) * kIH, n, top_k,
-                                  ind.data() + static_cast<std::size_t>(t) * top_k, cnt[static_cast<std::size_t>(t)],
-                                  tie_keys, err, where);
+            const bool row_edge  = t == 0 || t + 1 == T || c.col_slot[t] != c.col_slot[t - 1] || c.col_slot[t] != c.col_slot[t + 1];
+            if (!(T <= 64 || t % 97 == 0 || t + 3 >= T || near_k || row_edge)) { continue; }
+            const auto slot = static_cast<std::size_t>(c.col_slot[t]);
+            const std::string where = label + " slot " + std::to_string(slot) + " position " + std::to_string(n - 1);
+            const ref::Vec qc_t(qc.begin() + static_cast<std::ptrdiff_t>(t * kIH * kI),
+                                qc.begin() + static_cast<std::ptrdiff_t>((t + 1) * kIH * kI));
+            ok = check_selection(oracle.index_k[slot], qc_t, wid.data() + t * kIH, n, top_k, r.ind.data() + t * top_k,
+                                 r.cnt[t], tie_keys, err, where);
             if (!ok) { break; }
-            ok &= check_attention(st, qd.data() + static_cast<std::size_t>(t) * kH * kD,
-                                  ind.data() + static_cast<std::size_t>(t) * top_k, cnt[static_cast<std::size_t>(t)],
-                                  out.data() + static_cast<std::size_t>(t) * kH * kD, vmax, err, where);
+            ok = check_attention(oracle.k[slot], oracle.v[slot], qd.data() + t * kH * kD, r.ind.data() + t * top_k,
+                                 r.cnt[t], r.out.data() + t * kH * kD, vmax, err, where);
             ++err.checked;
         }
-        start += T;
+        return ok;
     }
-    if (ok) {
-        std::printf("ok %s (%d queries checked, %d near-tie swaps in the top-%d, attention error <= %.2f of bound)\n",
-                    label.c_str(), err.checked, err.swaps, top_k, err.attn_worst);
+
+    // One call. graph_check: the same select and attention again with max_keys = the capacity (what a CUDA graph
+    // captured for growing positions passes) must give identical outputs.
+    bool call(const std::vector<Row>& rows, bool compute, std::int32_t select_rows, bool graph_check, const std::string& label) {
+        const CallData c   = make(rows);
+        const CallResult r = launch(c, true, compute, select_rows, 0);
+        bool ok            = check(c, r, name + ", " + label);
+        if (ok && compute && graph_check) {
+            const CallResult again = launch(c, false, true, select_rows, cache.cap);
+            ok = expect(again == r, name + ", " + label + ": max_keys = capacity changes the outputs");
+        }
+        return ok;
     }
+
+    void report() const {
+        std::printf("ok %s (%d columns checked, %d near-tie swaps in the top-%d, attention error <= %.2f of bound)\n",
+                    name.c_str(), err.checked, err.swaps, top_k, err.attn_worst);
+    }
+};
+
+// A single lane in slot `slot` of a two-slot cache, through calls of `steps` tokens (compute false: store only).
+void single_lane_case(const std::string& label, bool kv_fp8, bool idx_fp8, const std::vector<std::pair<std::int32_t, bool>>& steps,
+                      std::int32_t top_k, std::int32_t select_rows, bool tie_keys, std::uint32_t seed, std::int32_t slots = 2) {
+    std::int32_t capacity = 0;
+    for (const auto& s : steps) { capacity += s.first; }
+    Harness h(label, slots, capacity, kv_fp8, idx_fp8, top_k, tie_keys, seed);
+    const std::int32_t slot = slots - 1;
+    bool ok = true;
+    for (const auto& [tokens, compute] : steps) {
+        ok = h.call({{slot, tokens}}, compute, select_rows, false, "at " + std::to_string(h.len[static_cast<std::size_t>(slot)]));
+        if (!ok) { return; }
+    }
+    h.report();
+}
+
+// Several lanes with different lengths: B decode columns of different slots in one call, a call mixing decode
+// columns with a prefill row (tensor-core scoring over a tile with several slots), a prefill row continuing a lane,
+// a lane restarting from position 0 in a slot that held a longer sequence, workspace for only part of a call, and
+// the graph rule (max_keys = capacity gives identical outputs).
+void multi_lane_case(bool fp8, std::uint32_t seed) {
+    const std::string label = fp8 ? "4 lanes, FP8 KV + FP8 indexer" : "3 lanes, BF16 KV + BF16 indexer";
+    if (fp8) {
+        Harness h(label, 4, 8192, true, true, 2048, false, seed);
+        bool ok = h.call({{0, 7000}, {1, 2100}, {2, 500}, {3, 2047}}, false, 1 << 20, false, "fill");
+        ok = ok && h.call({{0, 1}, {1, 1}, {2, 1}, {3, 1}}, true, 1 << 20, true, "decode B=4");
+        ok = ok && h.call({{3, 1}, {1, 1}, {2, 40}, {0, 1}}, true, 1 << 20, true, "3 decode + prefill 40");
+        ok = ok && h.call({{2, 1}, {0, 1}, {1, 1}, {3, 1}}, true, 2, true, "decode B=4, groups of 2");
+        ok = ok && h.call({{1, 300}}, true, 64, true, "prefill 300 continuing slot 1, groups of 64");
+        if (ok) { h.len[2] = 0; } // slot 2 starts a new sequence from position 0 (its old keys stay, invisible)
+        ok = ok && h.call({{2, 30}, {0, 1}, {3, 1}}, true, 1 << 20, true, "slot 2 restarted: prefill 30 + 2 decode");
+        ok = ok && h.call({{2, 1}, {3, 1}}, true, 1 << 20, true, "decode after the restart");
+        if (ok) { h.report(); }
+    } else {
+        Harness h(label, 3, 4096, false, false, 2048, false, seed);
+        bool ok = h.call({{0, 3000}, {1, 100}, {2, 2049}}, false, 1 << 20, false, "fill");
+        ok = ok && h.call({{0, 1}, {1, 1}, {2, 1}}, true, 1 << 20, true, "decode B=3");
+        ok = ok && h.call({{0, 1}, {1, 20}, {2, 1}}, true, 1 << 20, true, "decode + prefill 20 + decode");
+        if (ok) { h.report(); }
+    }
+}
+
+// The graph rule for real: store + select + attention for B decode columns captured once into a CUDA graph with
+// max_keys = capacity, then replayed for several steps with new inputs and growing positions written into the same
+// device buffers; every step against the oracle.
+void graph_replay_case(std::uint32_t seed) {
+    const std::string label = "CUDA graph replay, 3 decode lanes";
+    constexpr std::int32_t B = 3, top_k = 2048, cap = 4096;
+    Harness h(label, B, cap, true, true, top_k, false, seed);
+    if (!h.call({{0, 2047}, {1, 2500}, {2, 30}}, false, 1 << 20, false, "fill")) { return; }
+    DeviceBuffer<std::int32_t> dslot(static_cast<std::size_t>(B)), dpos(static_cast<std::size_t>(B));
+    DeviceBuffer<std::uint16_t> dk(static_cast<std::size_t>(B) * kD), dv(static_cast<std::size_t>(B) * kD),
+        dik(static_cast<std::size_t>(B) * kI), dq(static_cast<std::size_t>(B) * kH * kD),
+        dqi(static_cast<std::size_t>(B) * kIH * kI), dwi(static_cast<std::size_t>(B) * kIH),
+        dout(static_cast<std::size_t>(B) * kH * kD);
+    DeviceBuffer<std::int32_t> dind(static_cast<std::size_t>(B) * top_k), dcnt(static_cast<std::size_t>(B));
+    const std::size_t sel_bytes  = dsa::dsa_select_workspace_bytes(B, cap);
+    const std::size_t attn_bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(B, top_k), 1);
+    DeviceBuffer<std::uint8_t> sel_ws(sel_bytes), attn_ws(attn_bytes);
+    const Tensor tk(dk.data, DType::BF16, {kD, B}), tv(dv.data, DType::BF16, {kD, B}), tik(dik.data, DType::BF16, {kI, B}),
+        tq(dq.data, DType::BF16, {kD, kH, B}), tqi(dqi.data, DType::BF16, {kI, kIH, B}), twi(dwi.data, DType::BF16, {kIH, B});
+    Tensor tind(dind.data, DType::I32, {top_k, B}), tcnt(dcnt.data, DType::I32, {B}), tout(dout.data, DType::BF16, {kH * kD, B});
+    Tensor tsel_ws(sel_ws.data, DType::U8, {static_cast<std::int32_t>(sel_bytes)});
+    Tensor tattn_ws(attn_ws.data, DType::U8, {static_cast<std::int32_t>(attn_bytes)});
+    const Tensor tslot = i32_tensor(dslot, B), tpos = i32_tensor(dpos, B);
+    cudaStream_t stream;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cudaGraph_t graph       = nullptr;
+    cudaGraphExec_t exec    = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    dsa::dsa_store(tk, tv, tik, tslot, tpos, h.cache.view, stream);
+    dsa::dsa_select(tqi, twi, h.cache.view, tslot, tpos, top_k, cap, tsel_ws, tind, tcnt, stream);
+    dsa::dsa_attention(tq, h.cache.view, tslot, tind, tcnt, tattn_ws, tout, stream);
+    CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    bool ok = true;
+    for (int step = 0; step < 4 && ok; ++step) {
+        const CallData c = h.make({{0, 1}, {1, 1}, {2, 1}});
+        dslot.upload(c.col_slot);
+        dpos.upload(c.col_pos);
+        dk.upload(c.k);
+        dv.upload(c.v);
+        dik.upload(c.ik);
+        dq.upload(c.q);
+        dqi.upload(c.qi);
+        dwi.upload(c.wi);
+        CHECK_CUDA(cudaGraphLaunch(exec, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CallResult r;
+        r.ind = dind.read();
+        r.cnt = dcnt.read();
+        r.out = dout.read();
+        ok = h.check(c, r, label + " step " + std::to_string(step));
+    }
+    CHECK_CUDA(cudaGraphExecDestroy(exec));
+    CHECK_CUDA(cudaGraphDestroy(graph));
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    if (ok) { h.report(); }
 }
 
 // ------------------------------------------------------------------------------------------- layer_norm
@@ -453,21 +649,26 @@ int main() {
     store_edge_case(true);
     store_edge_case(false);
     // Prefill in two chunks of 1500 (the second crosses top_k = 2048 at its 548th query) with workspace for 256
-    // queries at a time, then decode steps over 3000 keys.
-    pipeline_case("FP8 KV + FP8 indexer, 2 x 1500 + 3 decode", true, true,
-                  {{1500, true}, {1500, true}, {1, true}, {1, true}, {1, true}}, 2048, 256, false, 101);
+    // columns at a time (tensor-core scoring), then decode steps over 3000 keys.
+    single_lane_case("FP8 KV + FP8 indexer, 2 x 1500 + 3 decode", true, true,
+                     {{1500, true}, {1500, true}, {1, true}, {1, true}, {1, true}}, 2048, 256, false, 101);
     // The MTP layer's BF16 stores: a full first chunk of 2048 (every query keeps all), then 600 more, then decode.
-    pipeline_case("BF16 KV + BF16 indexer, 2048 + 600 + 2 decode", false, false,
-                  {{2048, true}, {600, true}, {1, true}, {1, true}}, 2048, 1 << 20, false, 102);
-    // Exact ties: five distinct indexer keys repeated, so the threshold falls inside a group of equal scores.
-    pipeline_case("FP8 exact ties, 2500 + 1 decode", true, true, {{2500, true}, {1, true}}, 2048, 1 << 20, true, 103);
-    // A 30000-key context: each query row is split over several radix-select blocks; T = 3 then decode.
-    pipeline_case("FP8, 30000-key context, T 3 + decode", true, true, {{30000, false}, {3, true}, {1, true}}, 2048,
-                  1 << 20, false, 104);
+    single_lane_case("BF16 KV + BF16 indexer, 2048 + 600 + 2 decode", false, false,
+                     {{2048, true}, {600, true}, {1, true}, {1, true}}, 2048, 1 << 20, false, 102);
+    // Exact ties: five distinct indexer keys repeated, so the threshold falls inside a group of equal scores; once
+    // with SIMT scoring (groups of 8) and once with tensor cores (one group).
+    single_lane_case("FP8 exact ties, 2500 + 1 decode", true, true, {{2500, true}, {1, true}}, 2048, 1 << 20, true, 103);
+    single_lane_case("FP8 exact ties, SIMT groups, 2300", true, true, {{2300, true}}, 2048, 8, true, 107);
+    // A 30000-key context: each column's keys are split over several radix-select blocks; T = 3 then decode.
+    single_lane_case("FP8, 30000-key context, T 3 + decode", true, true, {{30000, false}, {3, true}, {1, true}}, 2048,
+                     1 << 20, false, 104, 1);
     // Small top_k, as the golden vectors: 12 keys, top 5.
-    pipeline_case("FP8 top_k 5, 8 + 4 decode", true, true, {{8, true}, {1, true}, {1, true}, {1, true}, {1, true}}, 5,
-                  1 << 20, false, 105);
-    pipeline_case("BF16 KV + FP8 indexer, 37 + decode", false, true, {{37, true}, {1, true}}, 16, 4, false, 106);
+    single_lane_case("FP8 top_k 5, 8 + 4 decode", true, true, {{8, true}, {1, true}, {1, true}, {1, true}, {1, true}}, 5,
+                     1 << 20, false, 105);
+    single_lane_case("BF16 KV + FP8 indexer, 37 + decode", false, true, {{37, true}, {1, true}}, 16, 4, false, 106);
+    multi_lane_case(true, 201);
+    multi_lane_case(false, 202);
+    graph_replay_case(301);
     std::printf("%s nemochonk_dsa\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
 }
