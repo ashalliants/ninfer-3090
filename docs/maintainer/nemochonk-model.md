@@ -219,22 +219,26 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   forces one, and a forced `resident` that does not fit is refused, naming the variable, `--ram-headroom-mib` and the
   numbers.
   - **Resident** (when the RAM can pin at least a partial placement beside the headroom). Each record lives in at
-    most one place: the hottest in device frames (about 11.7 GiB, 3,830 records on a 24 GB card), the others in pinned,
-    mapped RAM slots read over PCIe in place (33.2 GiB when every record has one), plus 128 spare slots. The banks are read once at startup, bank after bank in file
+    most one place: the hottest in device frames (about 11 GiB, 3,400 to 3,800 records on a 24 GB card, fewer for a
+    longer `--max-context`), the others in pinned, mapped RAM slots read over PCIe in place (about 34.7 GiB when every
+    record has one: `ninfer-serve` at 8,192 positions), plus 256 spare slots. The banks are read once at startup, bank after bank in file
     order (progress through the startup log). Each MoE block's router writes its ids into a fixed route log and the
     experts kernel reads the block's address table (`I64 [512]`), which is always complete: no expert id goes to the
     host during a call, so a decode round is one graph. Between calls (`ResidentExperts::before_call`), with no
     extra synchronization: the previous call's route log, downloaded behind it and complete once the Program has read
-    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 64
+    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 128
     new records wanted per call, each only if it outranks the one it replaces); moves whose copies have finished are
     published (the table names the new place; the old place is free); new moves start into places freed earlier, at
-    most 64 promotions (slot to frame) and 64 demotions (frame to slot) a call, on two copy streams that wait for every
+    most 128 promotions (slot to frame) and 128 demotions (frame to slot) a call, on two copy streams that wait for every
     call enqueued before the boundary. The table is uploaded on the compute stream before the next call, a record
     switches place only after its copy has completed, and the kernel reads the same bytes from either place, so the
     placement never changes a result. A promotion's slot is free only once its copy completes, so the moves run at
     about half the spare slots a call: with 16 spare slots the placement was capped at 8 moves a round and 80% of the
-    routed records in VRAM on the real artifact, whatever the budget; 32 moves reach 96% with one lane, and four lanes
-    need 64 (84% against 70% with 32; 128 gains nothing more), so 64 moves and 128 spare slots are the defaults.
+    routed records in VRAM on the real artifact, whatever the budget. One lane needs 32 to 40 moves a round. Four lanes
+    asking different questions need 128: 36%, 56% and 70% of routed records in VRAM with 8, 64 and 128 moves (190,
+    140 and 108 ms a round); 256 and 512 move more for 73% but run slower (117 and 119 ms), so 128 moves and 256 spare
+    slots are the defaults. Four lanes sharing one prompt (sampled apart) route far more alike, so measure with one
+    prompt per lane (the bench's `--prompt-ids a,b,c,d`).
   - **Partial residency** (when fewer slots can be pinned than records outside the frames: Windows locks only about
     its free memory less 7 to 10 GB, so a 64 GB desktop usually cannot pin all 32.8 GiB; WSL's 30 GB never can). The
     slots that fit are pinned, and the coldest records stay in the artifact file with a null table entry. After each

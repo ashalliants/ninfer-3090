@@ -177,7 +177,7 @@ void expert_mode() {
 
     // The same 27 GiB when partial placements are allowed (the instance passes ExpertPlacement::min_partial_slots):
     // auto and forced resident pin what fits less the headroom, the rest stays in the file.
-    const std::uint32_t min_partial = 512 + 2 * 64 + kNemochonkSpareSlots + 1;
+    const std::uint32_t min_partial = 512 + 2 * 128 + kNemochonkSpareSlots + 1;
     const NemochonkResidentFit wsl_partial =
         nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, 27ULL << 30, kNemochonkResidentHeadroomBytes, min_partial);
     check(!wsl_partial.fits() && wsl_partial.fits_partial() && wsl_partial.partial_slots == (23ULL << 30) / kRecord,

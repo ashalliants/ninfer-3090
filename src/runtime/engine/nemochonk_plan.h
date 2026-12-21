@@ -50,8 +50,8 @@ inline constexpr const char* kNemochonkExpertModeEnv = "NINFER_NEMOCHONK_EXPERTS
 enum class NemochonkExpertMode : std::uint8_t { Auto, Resident, File };
 // RAM slots beyond one per record outside the frames: room for records leaving the frames (demotions) while the
 // records taking their frames are still being copied. The moves run at about half this a call
-// (ResidentExpertOptions: 128 keeps up with its 64 moves).
-inline constexpr std::uint32_t kNemochonkSpareSlots = 128;
+// (ResidentExpertOptions: 256 keeps up with its 128 moves).
+inline constexpr std::uint32_t kNemochonkSpareSlots = 256;
 // Device memory one captured decode graph is planned at (one per lane count).
 inline constexpr std::uint64_t kNemochonkGraphBytes = 16ULL << 20;
 // RAM left free beside the pinned records unless --ram-headroom-mib says otherwise (the OS, the artifact's page cache
