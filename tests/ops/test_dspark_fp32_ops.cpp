@@ -595,6 +595,25 @@ void test_draft_pick() {
 
 } // namespace
 
+// An allocation refused and handled before the drafter's first launch: the launch check must not blame the quantize
+// for it (#815: every request answered 500, "a8_quantize_fp32: launch failed: out of memory", with VRAM free).
+void test_launch_after_refused_allocation() {
+    constexpr int k = 128, cols = 1;
+    Buf x(randoms(k * cols, -2, 2));
+    const std::size_t bytes = ninfer::ops::a8_columns_bytes(k, cols);
+    ninfer::DeviceBuffer scratch(bytes);
+    bool refused = false;
+    try {
+        ninfer::DeviceBuffer buffer(std::size_t{1} << 46);
+    } catch (const std::runtime_error&) { refused = true; }
+    check(refused, "a 64 TiB allocation is refused");
+    std::string error;
+    try {
+        (void)ninfer::ops::a8_quantize_fp32(x.tensor({k, cols}), scratch.p, bytes, nullptr);
+    } catch (const std::runtime_error& e) { error = e.what(); }
+    check(error.empty(), "a8_quantize_fp32 launches after a refused allocation" + (error.empty() ? std::string() : " (" + error + ")"));
+}
+
 // dense_projection_a8_fp32 against the FP64 oracle (tolerance from the int8 rounding of x), and its time against
 // dense_projection_fp32 on the same split matrix.
 void test_projection_a8(int n, int k, int cols, bool bias, double tol) {
@@ -1048,6 +1067,7 @@ int main() {
     test_dflash2_select(248320, 248077, 7, true, {}, 0.0F);
     test_dflash2_select(248320, 248077, 7, true, {.temperature = 0.8F, .top_k = 10, .top_p = 0.9F, .min_p = 0.02F}, 0.0F);
     try {
+        test_launch_after_refused_allocation();
         test_projection(true, 3072, 2304, 8, false, 1e-7);
         test_projection(true, 2304, 9216, 8, false, 1e-7);
         test_projection(true, 1000, 64, 3, true, 1e-7); // rows not a multiple of the block's 8
