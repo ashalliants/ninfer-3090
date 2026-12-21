@@ -57,6 +57,9 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_http_security_test
   ninfer_inkling2_lora_loader_test
   ninfer_inkling2_reference_test
+  ninfer_nemochonk_moe_reference_test
+  ninfer_nemochonk_dsa_reference_test
+  ninfer_nemochonk_gdp_reference_test
   ninfer_interleaved_ab_test
   ninfer_jinja_test
   ninfer_json_schema_oracle_test
