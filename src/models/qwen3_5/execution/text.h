@@ -142,6 +142,9 @@ public:
 
     // Debug probes for NaN/Inf/overflow (--numeric-tripwire). Null, the default, launches nothing.
     void set_tripwire(NumericTripwire* tripwire) noexcept { tripwire_ = tripwire; }
+    // A verification batch over a draft tree (ninfer/ops/draft_tree.h): the ancestor masks I64
+    // [W,B] its attention applies; null for the sequential block.
+    void set_tree_masks(const Tensor* masks) noexcept { active_tree_masks_ = masks; }
 
     // The control vector of each sequence row of the next target passes (Parameters::steering):
     // device I32 [R], a set or -1, with a pass's T columns grouped into R rows of T / R
@@ -481,6 +484,7 @@ private:
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
     const Tensor* active_valid_columns_                                            = nullptr;
+    const Tensor* active_tree_masks_                                               = nullptr;
     const Tensor* active_backend_kv_table_rows_                                    = nullptr;
     const ops::CausalAttentionExecutionEnvelope* active_causal_attention_envelope_ = nullptr;
     std::int32_t active_sequence_batch_                                            = 0;

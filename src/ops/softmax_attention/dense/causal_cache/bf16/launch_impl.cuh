@@ -23,12 +23,13 @@ inline constexpr bool kWindowable = G::kHeadDim == 128;
 
 template <class G, Bf16KvInstance Instance, bool Writable, class Input>
 void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, Input input,
-             const Bf16KvCausalPlan& plan, CausalPartialView partial, cudaStream_t stream) {
+             const Bf16KvCausalPlan& plan, CausalPartialView partial,
+             const unsigned long long* tree_masks, cudaStream_t stream) {
     using S           = typename Bf16KvInstanceTraits<Instance>::Schedule;
     const auto invoke = [&]<bool MultiBatch, bool Masked, bool Windowed>() {
         launch_bf16_kv_grouped_mma<G, S, MultiBatch, Masked, Windowed>(p, cache, input,
                                                                        plan.partition, partial,
-                                                                       stream);
+                                                                       tree_masks, stream);
         launch_bf16_kv_merge<G, MergeSchedule<G>, MultiBatch, Masked>(p, cache, plan.partition,
                                                                      partial, stream);
     };
@@ -59,14 +60,17 @@ void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, 
 template <class G, bool Writable, class Input>
 void grouped_instance(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                       Input input, const Bf16KvCausalPlan& plan, CausalPartialView partial,
-                      cudaStream_t stream) {
+                      const unsigned long long* tree_masks, cudaStream_t stream) {
     switch (plan.instance) {
     case Bf16KvInstance::GroupedDecode:
-        return grouped<G, Bf16KvInstance::GroupedDecode>(p, cache, input, plan, partial, stream);
+        return grouped<G, Bf16KvInstance::GroupedDecode>(p, cache, input, plan, partial, tree_masks,
+                                                         stream);
     case Bf16KvInstance::Grouped32:
-        return grouped<G, Bf16KvInstance::Grouped32>(p, cache, input, plan, partial, stream);
+        return grouped<G, Bf16KvInstance::Grouped32>(p, cache, input, plan, partial, tree_masks,
+                                                     stream);
     case Bf16KvInstance::Grouped64:
-        return grouped<G, Bf16KvInstance::Grouped64>(p, cache, input, plan, partial, stream);
+        return grouped<G, Bf16KvInstance::Grouped64>(p, cache, input, plan, partial, tree_masks,
+                                                     stream);
     default:
         throw std::logic_error("BF16 grouped launch received a tiled plan");
     }
@@ -101,13 +105,13 @@ template <class G, class Input>
 void execute_grouped(const Tensor& q, Input input, const Tensor& positions, float scale,
                      PagedKVBatchLayerView cache, const Tensor* valid, const Tensor* rows,
                      const Bf16KvCausalPlan& plan, WorkspaceArena& workspace, Tensor& out,
-                     cudaStream_t stream) {
+                     const unsigned long long* tree_masks, cudaStream_t stream) {
     auto scope   = workspace.scope();
     auto storage = allocate_causal_partials(workspace, plan.query_heads, plan.width,
                                             plan.partition.capacity, plan.batch, G::kHeadDim);
     const auto p = make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys);
     const auto view = bf16_kv_cache_view<Input::writes_cache>(cache, valid, rows);
-    grouped_instance<G>(p, view, input, plan, storage.view(), stream);
+    grouped_instance<G>(p, view, input, plan, storage.view(), tree_masks, stream);
 }
 
 } // namespace bf16_kv_impl
@@ -117,8 +121,10 @@ void bf16_kv_append_attention_for(const Tensor& q, const Tensor& k, const Tensor
                                   const Tensor& positions, const Tensor& valid_columns,
                                   const Tensor& table_rows, float scale,
                                   PagedKVBatchLayerView cache, const Bf16KvCausalPlan& plan,
-                                  WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+                                  WorkspaceArena& workspace, Tensor& out,
+                                  const unsigned long long* tree_masks, cudaStream_t stream) {
     if (!plan.grouped()) {
+        if (tree_masks) throw std::invalid_argument("BF16 attention: tree masks need a grouped plan");
         kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
         bf16_kv_impl::tiled<G>(
             make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys),
@@ -128,7 +134,8 @@ void bf16_kv_append_attention_for(const Tensor& q, const Tensor& k, const Tensor
             q,
             CausalAppendInput{static_cast<const __nv_bfloat16*>(k.data),
                               static_cast<const __nv_bfloat16*>(v.data)},
-            positions, scale, cache, &valid_columns, &table_rows, plan, workspace, out, stream);
+            positions, scale, cache, &valid_columns, &table_rows, plan, workspace, out, tree_masks,
+            stream);
     }
 }
 
@@ -143,7 +150,7 @@ void bf16_kv_cached_attention_for(const Tensor& q, const Tensor& positions, floa
             bf16_kv_cache_view<false>(view), plan, stream);
     } else {
         bf16_kv_impl::execute_grouped<G>(q, CausalCachedInput{}, positions, scale, view, nullptr,
-                                         nullptr, plan, workspace, out, stream);
+                                         nullptr, plan, workspace, out, nullptr, stream);
     }
 }
 
@@ -151,7 +158,7 @@ void bf16_kv_cached_attention_for(const Tensor& q, const Tensor& positions, floa
     EXTERN template void bf16_kv_append_attention_for<G>(                                          \
         const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,  \
         float, PagedKVBatchLayerView, const Bf16KvCausalPlan&, WorkspaceArena&, Tensor&,           \
-        cudaStream_t);                                                                             \
+        const unsigned long long*, cudaStream_t);                                                                             \
     EXTERN template void bf16_kv_cached_attention_for<G>(const Tensor&, const Tensor&, float,      \
                                                          const PagedKVLayerView&,                  \
                                                          const Bf16KvCausalPlan&, WorkspaceArena&, \

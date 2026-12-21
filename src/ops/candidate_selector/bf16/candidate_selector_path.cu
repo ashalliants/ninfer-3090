@@ -150,7 +150,159 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     }
 }
 
+// Tree selection (candidate_selector_tree). One warp per row over the lattice edges: an open node
+// is a (parent column, lattice position, rank) whose summed log q is in `value`; each step takes the
+// largest (ties to the lower open index, which was opened earlier or is the lower rank) and opens
+// its children. At most 1 + 15 parents of 16 children are ever open.
+constexpr int kTreeOpen = 16 * 16;
+
+struct TreeArgs {
+    const std::int32_t* ids;
+    const float* edges;
+    const std::int32_t* positions;
+    const std::int32_t* extents;
+    const SamplingConfig* configs;
+    std::int32_t* drafts;
+    std::int32_t* parents;
+    unsigned long long* masks;
+    std::int32_t* rope;
+    std::int32_t* tree_rows;
+    int steps;
+};
+
+// Exactly the rows speculative acceptance decides from the target's raw argmax: their verdict at a
+// node depends on its prefix alone, so any branch can be accepted.
+__device__ bool tree_eligible(const SamplingConfig& c) {
+    return !(c.temperature > 0.0F) && sampling_uses_raw_logits(c);
+}
+
+__global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
+    __shared__ float value[kTreeOpen];
+    __shared__ short open_parent[kTreeOpen];
+    __shared__ unsigned char open_position[kTreeOpen], open_rank[kTreeOpen];
+    __shared__ unsigned long long column_mask[16];
+    __shared__ int column_position[16], column_rank[16];
+    const int lane = threadIdx.x, batch = blockIdx.x, k = a.steps, width = k + 1;
+    const int extent = min(k, max(0, a.extents[batch]));
+    const int base   = a.positions[batch];
+    unsigned long long* masks = a.masks + batch * width;
+    std::int32_t* parents     = a.parents + batch * k;
+    const bool tree           = tree_eligible(a.configs[batch]);
+    if (lane == 0) a.tree_rows[batch] = tree ? 1 : 0;
+    if (!tree) {
+        for (int n = lane; n < width; n += 32) {
+            masks[n] = n == 63 ? ~0ull : (2ull << n) - 1ull;
+            if (n > 0) parents[n - 1] = n - 1;
+        }
+        return;
+    }
+    // log q of each child of (position, predecessor rank), from the edge row; lanes 0..15 hold one.
+    const auto child_log_q = [&](int position, int predecessor) {
+        const float edge =
+            lane < kCandidates
+                ? a.edges[((static_cast<std::int64_t>(batch) * k + position) * kCandidates +
+                           predecessor) * kCandidates + lane]
+                : -CUDART_INF_F;
+        const float maximum = warp_max(edge);
+        const float sum     = warp_sum(lane < kCandidates ? __expf(edge - maximum) : 0.0F);
+        return edge - maximum - __logf(sum);
+    };
+    int open = 0;
+    const auto open_children = [&](int parent, int position, int predecessor, float parent_value) {
+        const float log_q = child_log_q(position, predecessor);
+        if (lane < kCandidates) {
+            value[open + lane]         = parent_value + log_q;
+            open_parent[open + lane]   = static_cast<short>(parent);
+            open_position[open + lane] = static_cast<unsigned char>(position);
+            open_rank[open + lane]     = static_cast<unsigned char>(lane);
+        }
+        open += kCandidates;
+        __syncwarp();
+    };
+    if (lane == 0) column_mask[0] = 1ull;
+    if (extent > 0) open_children(0, 0, 0, 0.0F);
+    for (int n = 1; n <= extent; ++n) {
+        float best = -CUDART_INF_F;
+        int index  = kTreeOpen;
+        for (int i = lane; i < open; i += 32) {
+            if (value[i] > best) { best = value[i]; index = i; }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_value = __shfl_xor_sync(kFullWarpMask, best, offset);
+            const int other_index   = __shfl_xor_sync(kFullWarpMask, index, offset);
+            if (other_value > best || (other_value == best && other_index < index)) {
+                best  = other_value;
+                index = other_index;
+            }
+        }
+        const int parent = open_parent[index], position = open_position[index],
+                  rank   = open_rank[index];
+        __syncwarp();
+        if (lane == 0) {
+            value[index]          = -CUDART_INF_F;
+            const auto mask       = column_mask[parent] | (1ull << n);
+            column_mask[n]        = mask;
+            column_position[n]    = position;
+            column_rank[n]        = rank;
+            masks[n]              = mask;
+            parents[n - 1]        = parent;
+            a.drafts[batch * k + n - 1] = a.ids[(batch * k + position) * kCandidates + rank];
+            a.rope[batch * width + n]   = base + position + 1;
+        }
+        __syncwarp();
+        if (position + 1 < extent) open_children(n, position + 1, rank, best);
+    }
+    for (int n = lane; n < width; n += 32) {
+        if (n == 0) {
+            masks[0]                = 1ull;
+            a.rope[batch * width] = base;
+        } else if (n > extent) {
+            masks[n]                  = n == 63 ? ~0ull : (2ull << n) - 1ull;
+            parents[n - 1]            = n - 1;
+            a.rope[batch * width + n] = base + extent;
+        }
+    }
+}
+
 } // namespace
+
+void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scores,
+                                    const Tensor& projected_hidden, const Tensor& anchors,
+                                    const Tensor& predecessor_codebook,
+                                    const Tensor& successor_codebook, const Tensor& base_positions,
+                                    const Tensor& current_extents, const SamplingConfig* configs,
+                                    Tensor& drafts, Tensor& parents, Tensor& ancestor_masks,
+                                    Tensor& rope_positions, Tensor& tree_rows, float* edges,
+                                    cudaStream_t stream) {
+    const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
+                          static_cast<const float*>(unary_scores.data),
+                          static_cast<const __nv_bfloat16*>(projected_hidden.data),
+                          static_cast<const std::int32_t*>(anchors.data),
+                          static_cast<const __nv_bfloat16*>(predecessor_codebook.data),
+                          static_cast<const __nv_bfloat16*>(successor_codebook.data),
+                          static_cast<const std::int32_t*>(base_positions.data),
+                          configs,
+                          nullptr,
+                          nullptr,
+                          candidate_ids.ne[1]};
+    const int batch = candidate_ids.ne[2];
+    selector_lattice_kernel<<<dim3(args.steps * batch, kCandidates), 512, 0, stream>>>(args, edges);
+    CUDA_CHECK(cudaGetLastError());
+    const TreeArgs tree{static_cast<const std::int32_t*>(candidate_ids.data),
+                        edges,
+                        static_cast<const std::int32_t*>(base_positions.data),
+                        static_cast<const std::int32_t*>(current_extents.data),
+                        configs,
+                        static_cast<std::int32_t*>(drafts.data),
+                        static_cast<std::int32_t*>(parents.data),
+                        static_cast<unsigned long long*>(ancestor_masks.data),
+                        static_cast<std::int32_t*>(rope_positions.data),
+                        static_cast<std::int32_t*>(tree_rows.data),
+                        args.steps};
+    selector_tree_kernel<<<batch, 32, 0, stream>>>(tree);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate_ids,
                                     const Tensor& unary_scores, const Tensor& projected_hidden,

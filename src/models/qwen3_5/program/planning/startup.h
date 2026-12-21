@@ -126,6 +126,8 @@ struct SequencePlanningInputs {
     std::uint32_t ngram_min_match           = 0;
     // The narrow neural window of the adaptive draft window (0 when off).
     std::uint32_t adaptive_draft_tokens     = 0;
+    // DFlash2 tree verification is on (Muse Glimmer, BF16 cache, one device).
+    bool draft_tree                         = false;
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
@@ -171,6 +173,8 @@ struct SequencePlanImpl {
     std::uint32_t ngram_min_match           = 0;
     // The narrow neural window of the adaptive draft window (0 when off).
     std::uint32_t adaptive_draft_tokens     = 0;
+    // DFlash2 tree verification is on (Muse Glimmer, BF16 cache, one device).
+    bool draft_tree                         = false;
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};

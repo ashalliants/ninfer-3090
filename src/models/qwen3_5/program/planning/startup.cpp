@@ -18,6 +18,7 @@
 #include "core/device.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/candidate_selector.h"
+#include "ninfer/ops/draft_tree.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/linear_topk.h"
@@ -43,6 +44,24 @@ namespace ninfer::models::qwen3_5::detail {
 namespace {
 
 using execution::dimension;
+
+// DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
+// attention route is Muse Glimmer's BF16 cache, and its cache compaction runs on one device.
+bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
+    using Mode       = SpeculativeOptions::DraftTree;
+    const Mode mode  = options.speculative.draft_tree;
+    if (mode == Mode::Off) { return false; }
+    const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                           parameters.model.config().text.glimmer &&
+                           options.devices.size() <= 1 && options.kv_layers.empty() &&
+                           options.kv_cache == KvCacheStorage::BFloat16;
+    if (mode == Mode::On && !supported) {
+        throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
+                                    "KV cache and one device");
+    }
+    return supported;
+}
+
 namespace workspace = execution::workspace;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
@@ -320,7 +339,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .causal_scoring = plan.causal_scoring,
                                          .score_decode_width = plan.scoring_decode_window,
                                          .draft_context_rows = plan.draft_context_rows,
-                                         .mtp_plain_rounds   = mtp_plain_rounds(plan)});
+                                         .mtp_plain_rounds   = mtp_plain_rounds(plan),
+                                         .draft_tree         = plan.draft_tree});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -877,8 +897,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                            mask_columns);
                     linear_scratch(layout, parameters.draft->selector->hidden_projection,
                                    mask_columns, mask_columns);
-                    scratch(layout, ops::candidate_selector_path_workspace_capacity_bytes(
-                                        drafts, drafts, batch, batch));
+                    scratch(layout,
+                            std::max(ops::candidate_selector_path_workspace_capacity_bytes(
+                                         drafts, drafts, batch, batch),
+                                     plan.draft_tree ? ops::candidate_selector_tree_workspace_bytes(
+                                                           drafts, batch)
+                                                     : std::size_t{0}));
                     return finish(layout);
                 }
                 {
@@ -1337,6 +1361,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_storage           = inputs.kv_storage;
     impl->kv_layers            = inputs.kv_layers;
     impl->adaptive_draft_tokens = inputs.adaptive_draft_tokens;
+    impl->draft_tree            = inputs.draft_tree;
     impl->mtp_batch_window      = inputs.mtp_batch_window;
     impl->lossy_prefill        = inputs.lossy_prefill;
     impl->round_shapes = speculative_round_shapes(inputs.speculative_backend, inputs.draft_window,
@@ -1530,6 +1555,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_draft_tokens   = options.speculative.ngram_draft_tokens,
         .ngram_min_match      = options.speculative.ngram_min_match,
         .adaptive_draft_tokens = options.speculative.adaptive_draft_tokens,
+        .draft_tree           = draft_tree_enabled(options, parameters),
         .mtp_batch_window     = resolved_mtp_batch_window(options, parameters, device),
         .speculative_backend  = options.speculative.backend,
         .relaxed_drafting     = options.relaxed_drafting.has_value(),
