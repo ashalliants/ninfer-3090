@@ -80,7 +80,8 @@ printf '%s\n' "$@" > "$NINFER_TEST_ARGS"
 SERVER
 chmod +x "$tmp/ninfer-serve"
 touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_8_27b_nvfp4_qad.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer" \
-  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram" "$tmp/glimmer15.ninfer"
+  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram" "$tmp/glimmer15.ninfer" \
+  "$tmp/nemochonk-mxfp4.ninfer"
 
 # Hermetic fixtures. A developer's shell may already export NINFER_MODEL, NINFER_HOST and friends
 # -- the machine this was written on exports both -- and inheriting them makes every assertion below
@@ -716,6 +717,34 @@ expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISI
 expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \
   "$root/run.sh" glimmer15
+# NemoChonk-Nano-95B-A7B: its route serves one request, BF16 KV, no speculation, text only, and refuses every
+# option it would ignore, --fit-context among them. So the launcher passes the context, a KV pool equal to it
+# and the 2,048-token chunk, and nothing else unless asked.
+nemochonk_common=(--host 127.0.0.1 --port 8080 --prefill-chunk 2048 --max-pending-requests 16
+  --pending-timeout-ms 600000 --max-concurrency 1)
+recorded="$(record nemochonk_default -- nemochonk)"
+expect_config 'NemoChonk default' "$recorded" nemochonk-tuned
+expect_options 'NemoChonk default' "$recorded" "${nemochonk_common[@]}" --max-context 65536 --kv-capacity 65536
+recorded="$(record nemochonk_own NINFER_CONTEXT=32768 NINFER_KV_CAPACITY=32768 NINFER_EXPERT_CACHE_MIB=12288 \
+  NINFER_MIN_P=0.05 NINFER_SPEC=none NINFER_CONCURRENCY=1 NINFER_VISION=off -- nemochonk)"
+expect_options 'NemoChonk own context, cache and min-p' "$recorded" "${nemochonk_common[@]}" --max-context 32768 \
+  --kv-capacity 32768 --expert-cache-mib 12288 --min-p 0.05
+expect_exit 2 'NemoChonk NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_CONCURRENCY=2' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_KV_CAPACITY not the context' clear_env "${serve_env[@]}" NINFER_KV_CAPACITY=1024 \
+  "$root/run.sh" nemochonk
+# The shared tuned block's variables would otherwise be dropped without a word: each is refused, the
+# off-switches pass, and NINFER_MAX_OUTPUT_TOKENS (a server-level cap the route honours) is passed on.
+for unsupported in NINFER_CONTEXT_STORE=/tmp/store NINFER_CONTEXT_STORE_MAX_GIB=4 NINFER_HOST_CONTEXT_MIB=4096 \
+    NINFER_HOST_CACHE_PERCENT=50 NINFER_HOST_CACHE_RESERVE_MIB=1024 NINFER_HOST_CACHE_MAX_MIB=4096 \
+    NINFER_CONTEXT_NVME_MIB=4096 NINFER_AUTO_HOST_CACHE=on NINFER_MLP_A8_DECODE=on NINFER_NUMERIC_TRIPWIRE=on; do
+  expect_exit 2 "NemoChonk $unsupported" clear_env "${serve_env[@]}" "$unsupported" "$root/run.sh" nemochonk
+done
+recorded="$(record nemochonk_knobs NINFER_AUTO_HOST_CACHE=off NINFER_MLP_A8_DECODE=off NINFER_NUMERIC_TRIPWIRE=off \
+  NINFER_MAX_OUTPUT_TOKENS=4096 -- nemochonk)"
+expect_options 'NemoChonk off-switches and output cap' "$recorded" "${nemochonk_common[@]}" --max-context 65536 \
+  --kv-capacity 65536 --max-output-tokens 4096
 expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 
 # A desktop holding VRAM can leave too little for the default context, and the tuned profile is
@@ -1043,7 +1072,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs nemochonk; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1

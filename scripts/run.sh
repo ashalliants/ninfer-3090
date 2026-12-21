@@ -17,6 +17,9 @@
 #   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B from its INT4 QAT weights: one
 #                                             request (NINFER_CONCURRENCY=N: N), text only, DFlash2
 #                                             (NINFER_SPEC=none: longest context)
+#   nemochonk         tuned (default)      <- Mistral 5 NemoChonk-Nano-95B-A7B from the official MXFP4
+#                                             weights (preview): one request, text only, no speculation;
+#                                             routed experts streamed from the artifact (keep it on NVMe)
 #
 # `tuned` is the recommended profile: rk4v4 KV, speculation plus the draft head, the memory flags,
 # vision in overlay residency, and an 8 GiB pinned Host context budget for the cache. `int8` and
@@ -198,6 +201,7 @@ usage() {
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
   printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
   printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)\n'
+  printf '  nemochonk        tuned (default)      (Mistral 5 NemoChonk-Nano-95B-A7B, preview: one request, text only)\n'
 }
 
 model_key="${1:-}"
@@ -211,6 +215,7 @@ case "$model_key" in
   qwen38-flash-next-iq3) artifact='qwen4exp-ud-iq3xxs-mtp-vision.ninfer'; title='Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)' ;;
   qwen4-35b-a3b)      artifact='qwen4_35b_a3b_q8_0_vision.ninfer'; title='Qwen4-35B-A3B (Q8_0)' ;;
   glimmer15)          artifact='glimmer15.ninfer';       title='Muse Glimmer 1.5 30B' ;;
+  nemochonk)          artifact='nemochonk-mxfp4.ninfer'; title='NemoChonk-Nano-95B-A7B (Mistral 5 Nano)' ;;
   '') usage >&2; exit 2 ;;
   *) printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2 ;;
 esac
@@ -749,6 +754,69 @@ case "$model_key/$profile" in
     # Not the shared tuned profile: no vision, host-cache or sampling-guard block below, no host-pin
     # retry at the bottom (renamed as for Flash-Next).
     profile='glimmer' ;;
+
+  nemochonk/tuned)
+    # Mistral 5 NemoChonk-Nano-95B-A7B (docs/maintainer/nemochonk-model.md), the official MXFP4 experts
+    # unchanged. Its route serves one request at a time, text only, BF16 KV and no speculation, and refuses
+    # every option it would ignore (--fit-context among them), so the launcher passes only the context, the
+    # KV pool equal to it and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense
+    # weights live on the card; the 44.6 GiB of routed experts stay in the artifact and are read through a
+    # pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB sizes it) into a VRAM tier sized from what
+    # is left. 65,536 tokens of context cost about 0.35 GB of FP8 attention stores (5,280 bytes a token),
+    # which the expert tier would otherwise use; NINFER_CONTEXT changes it. Mistral's sampling presets stay
+    # unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
+    case "${NINFER_SPEC:-none}" in
+      none) SPEC=none ;;
+      *) printf 'nemochonk has no speculative decoding yet: clear NINFER_SPEC (got %s)\n' "$NINFER_SPEC" >&2; exit 2 ;;
+    esac
+    case "${NINFER_CONCURRENCY:-1}" in
+      1) ;;
+      *) printf 'nemochonk serves one request at a time: NINFER_CONCURRENCY must be 1, got %s\n' "$NINFER_CONCURRENCY" >&2
+         exit 2 ;;
+    esac
+    case "${NINFER_VISION:-off}" in
+      off) ;;
+      on) printf 'nemochonk is text only: this build has no vision tower for it (clear NINFER_VISION)\n' >&2; exit 2 ;;
+      *) printf 'NINFER_VISION must be on or off, got %s\n' "$NINFER_VISION" >&2; exit 2 ;;
+    esac
+    # The shared tuned block below is skipped, so the variables it reads would be dropped without a word;
+    # the route refuses what they turn on (plan_single_lane_options), so the launcher refuses them first.
+    for var in NINFER_CONTEXT_STORE NINFER_CONTEXT_STORE_MAX_GIB NINFER_HOST_CONTEXT_MIB NINFER_HOST_CACHE_PERCENT \
+               NINFER_HOST_CACHE_RESERVE_MIB NINFER_HOST_CACHE_MAX_MIB NINFER_CONTEXT_NVME_MIB; do
+      if [[ -n "${!var:-}" ]]; then
+        printf 'nemochonk has no context cache or context store: clear %s\n' "$var" >&2; exit 2
+      fi
+    done
+    for var in NINFER_AUTO_HOST_CACHE NINFER_MLP_A8_DECODE NINFER_NUMERIC_TRIPWIRE; do
+      case "${!var:-off}" in
+        off) ;;
+        *) printf 'nemochonk does not support %s (got %s): clear it\n' "$var" "${!var}" >&2; exit 2 ;;
+      esac
+    done
+    use_profile nemochonk-tuned
+    CONTEXT="${NINFER_CONTEXT:-65536}"
+    if [[ -n "${NINFER_KV_CAPACITY:-}" && "$NINFER_KV_CAPACITY" != "$CONTEXT" ]]; then
+      printf 'nemochonk keeps one context: NINFER_KV_CAPACITY must equal the context (%s); set NINFER_CONTEXT instead\n' \
+        "$CONTEXT" >&2
+      exit 2
+    fi
+    profile_args=(--max-concurrency 1 --max-context "$CONTEXT" --kv-capacity "$CONTEXT")
+    tuned_overrides
+    [[ -z "${NINFER_MAX_OUTPUT_TOKENS:-}" ]] || profile_args+=(--max-output-tokens "$NINFER_MAX_OUTPUT_TOKENS")
+    label="one request  |  context $CONTEXT  |  BF16 KV  |  no speculation  |  text only"
+    reasoning_loop_guard
+    fn_sampling=()
+    [[ -z "${NINFER_MIN_P:-}" || "$NINFER_MIN_P" == 'default' ]] || fn_sampling+=(--min-p "$NINFER_MIN_P")
+    [[ -z "${NINFER_PRESENCE_PENALTY:-}" || "$NINFER_PRESENCE_PENALTY" == 'default' ]] ||
+      fn_sampling+=(--presence-penalty "$NINFER_PRESENCE_PENALTY")
+    if (( ${#fn_sampling[@]} > 0 )); then
+      profile_args+=("${fn_sampling[@]}")
+      fn_sampling_note="Sampling: ${fn_sampling[*]}  (NINFER_MIN_P, NINFER_PRESENCE_PENALTY)"
+    fi
+    prefill_note="Routed experts (44.6 GiB) are read from the model file as tokens need them, through a pinned RAM cache (${NINFER_EXPERT_CACHE_MIB:-8192} MiB, NINFER_EXPERT_CACHE_MIB) and a VRAM tier: keep the model on NVMe"
+    # Not the shared tuned profile: no vision, host-cache or sampling-guard block below, no host-pin
+    # retry at the bottom (renamed as for Flash-Next).
+    profile='nemochonk' ;;
 
   qwen4-35b-a3b/tuned)
     # The V100 router's flags for this model (measured there, ~119 tok/s geomean at 200 W with MTP2, 125.5 with
