@@ -45,7 +45,7 @@ def params() -> dict:
                 "expert_latent_rms_norm": True, "shortcut_moe_pos1": True, "experts_fake_quant": "mxfp4",
                 "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": True,
                 "router_bias_space": "score"},
-        "mtp": {"n_layers": 1, "depth": 3, "target_activation_layers": -1, "norm_strategy": "megatron",
+        "mtp": {"n_layers": 1, "depth": 3, "target_activation_layers": "-1", "norm_strategy": "megatron",
                 "is_moe": True, "nope": "nope", "shortcut_moe": True,
                 "dsa": {**dsa, "sharing": None, "fp8_kv_cache": False}},
         "hybrid_layer_pattern": PATTERN, "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16.0,
