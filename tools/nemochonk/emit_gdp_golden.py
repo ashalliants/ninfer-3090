@@ -24,7 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import reference as ref  # noqa: E402  (asserts CUDA_VISIBLE_DEVICES is empty)
+import reference as ref  # noqa: E402
 
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
@@ -120,6 +120,7 @@ def gdp_case(r: Rand, h: int, dk: int, dv: int, n: int, k: int, t: int, lower_bo
 
 
 def main() -> None:
+    ref.require_cpu_only()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", type=Path, default=ROOT / "tests" / "fixtures" / "nemochonk" / "gdp_golden.json")
     args = ap.parse_args()
