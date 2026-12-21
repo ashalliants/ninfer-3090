@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/linear/bf16/bf16_shapes.h"
+
 #include "ops/linear/bf16/bf16_launch.cuh"
 #include "ops/linear/bf16/shapes/nemochonk_shapes.h"
 
@@ -48,8 +50,13 @@ template <class Schedule, int K, bool Tail>
 using Instance = std::conditional_t<Tail, Bf16RowTailSchedule<Bf16ScheduleInstance<Schedule, K>>,
                                     Bf16ScheduleInstance<Schedule, K>>;
 
-template <int K, Rows R>
+template <int N, int K, Rows R>
 Bf16Launch select(std::int32_t tokens) {
+#if defined(NINFER_SM70)
+    // Volta keeps the generic route these shapes took before they were registered (its multi-column GEMV up to 16
+    // tokens; the sliced-K MMA tiles below run there only through the mma.sync emulation). Not tuned on a V100.
+    return select_bf16_generic(N, tokens);
+#else
     if constexpr (R == Rows::Narrow) {
         static_assert(K % SlicedNarrow::kBlockK == 0);
         if (tokens <= kNemochonkBf16DecodeTokens) return launch_bf16_sliced_k_mma<Instance<SlicedNarrow, K, false>>;
@@ -62,6 +69,7 @@ Bf16Launch select(std::int32_t tokens) {
         if (tokens <= 64) return launch_bf16_mma<Instance<MmaMid, K, tail>>;
         return launch_bf16_mma<Instance<MmaWide, K, tail>>;
     }
+#endif
 }
 
 } // namespace ninfer::ops::detail::nemochonk_bf16

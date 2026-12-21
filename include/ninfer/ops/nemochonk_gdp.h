@@ -70,7 +70,8 @@ long long nemochonk_gdp_conv_channels(const NemochonkGdpDims& dims);
  *   row_begin [B+1]  column offsets: 0 = row_begin[0] <= row_begin[1] <= ... <= row_begin[B] = T (empty rows allowed)
  *   row_slot  [B]    the slot of each row, in [0, slots); no slot may appear twice in one call
  *   max_len          a host upper bound of every row's length (1 for decode). Grid and workspace sizes depend only
- *                    on T, B and max_len, never on the metadata's contents.
+ *                    on T, B and max_len, never on the metadata's contents. A row longer than max_len traps the
+ *                    kernel (the launch count is planned from it, so such a row could not be run whole).
  *
  * State, per slot (updated in place; zero a new sequence's slot first with nemochonk_gdp_zero_slot):
  *   conv_states contiguous BF16 [C, K-1, slots] (ne[0] = C: channel fastest; row j of a slot is the (j+1)-th oldest

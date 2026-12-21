@@ -85,6 +85,7 @@ struct GdpArgs {
     float* work;                   // chunk records
     int heads, dk, dv, n, kernel, tokens, rows, slots;
     int threshold;       // rows with len >= threshold are chunked (INT_MAX: none)
+    int max_len;         // the caller's bound on every row's length; the launch count is planned from it
     int super_chunks;    // chunk records in the workspace (one superchunk of one long row)
     std::int64_t channels, cq, ck; // C, H*dk, H*n*dk
     float decay_floor, scale;
@@ -112,7 +113,11 @@ struct RowInfo {
 __device__ __forceinline__ bool load_row(const GdpArgs& a, int r, RowInfo& info) {
     const int begin = a.row_begin[r], end = a.row_begin[r + 1], slot = a.row_slot[r];
     info = {begin, end - begin, slot};
-    return begin >= 0 && end > begin && end <= a.tokens && slot >= 0 && slot < a.slots;
+    const bool valid = begin >= 0 && end > begin && end <= a.tokens && slot >= 0 && slot < a.slots;
+    // A row longer than max_len would leave its later superchunks unlaunched (output unwritten, state half
+    // advanced), and the host cannot see row lengths: a caller that breaks the contract stops the kernel instead.
+    if (valid && end - begin > a.max_len) { __trap(); }
+    return valid;
 }
 
 // Conv channel ch's input row (token stride) in the call.
@@ -933,6 +938,7 @@ void nemochonk_gdp(const Tensor& q_in, const Tensor& k_in, const Tensor& v_in, c
     a.heads = dims.heads, a.dk = dims.key_dim, a.dv = dims.value_dim, a.n = dims.householder;
     a.kernel = dims.conv_kernel, a.tokens = tokens, a.rows = static_cast<int>(B), a.slots = static_cast<int>(slots);
     a.threshold    = plan.on ? kChunkThreshold : INT_MAX;
+    a.max_len      = max_len;
     a.super_chunks = plan.super_chunks;
     a.channels = channels, a.cq = cq, a.ck = ck;
     a.decay_floor = dims.decay_lower_bound;
