@@ -69,11 +69,12 @@ struct ResidentExpertOptions {
     std::uint32_t top_k       = 0; // routed entries per column
     std::int32_t max_columns  = 0; // the widest forward call (sizes the route log)
     // Moves per boundary and the slots they cycle through. A promotion's slot is free only once its copy completes,
-    // so the moves can run at about spare_slots / 2 a call: 64 spare slots keep up with 32 moves (fewer capped the
-    // placement at 8 moves a round and 80% VRAM hits on the real model; these reached 96%).
-    std::uint32_t spare_slots         = 64;
-    std::uint32_t moves_per_call      = 32;
-    std::uint32_t admissions_per_call = 32;
+    // so the moves run at about spare_slots / 2 a call. On the real model 16 spare slots capped one lane at 8 moves a
+    // round and 80% VRAM hits; 32 moves reach 96% with one lane, and four lanes need 64 (70% -> 84% of routed records
+    // in VRAM, 101 -> 72 ms a round; 128 gained nothing more).
+    std::uint32_t spare_slots         = 128;
+    std::uint32_t moves_per_call      = 64;
+    std::uint32_t admissions_per_call = 64;
     std::uint32_t halving_period      = 0;
     // Partial residency: threads that read one fault's records from the artifact (the server is one of them).
     std::uint32_t read_threads = 4;

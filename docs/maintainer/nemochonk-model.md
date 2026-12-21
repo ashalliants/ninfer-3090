@@ -218,21 +218,36 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   which and why (`[nemochonk] routed experts: ...`); `NINFER_NEMOCHONK_EXPERTS=auto|resident|file` (auto by default)
   forces one, and a forced `resident` that does not fit is refused, naming the variable, `--ram-headroom-mib` and the
   numbers.
-  - **Resident** (when every record not in VRAM fits in the available RAM beside the headroom: a 64 GB Windows host,
-    not WSL's 30 GB). Every record is addressable from the device at once and lives in exactly one place: the hottest
-    in device frames (about 10 GB, 3,200 records on a 24 GB card), every other one in a pinned, mapped RAM slot read
-    over PCIe in place (about 38 GB), plus 16 spare slots. The banks are read once at startup, bank after bank in file
+  - **Resident** (when the RAM can pin at least a partial placement beside the headroom). Each record lives in at
+    most one place: the hottest in device frames (about 11.7 GiB, 3,830 records on a 24 GB card), the others in pinned,
+    mapped RAM slots read over PCIe in place (33.2 GiB when every record has one), plus 128 spare slots. The banks are read once at startup, bank after bank in file
     order (progress through the startup log). Each MoE block's router writes its ids into a fixed route log and the
     experts kernel reads the block's address table (`I64 [512]`), which is always complete: no expert id goes to the
     host during a call, so a decode round is one graph. Between calls (`ResidentExperts::before_call`), with no
     extra synchronization: the previous call's route log, downloaded behind it and complete once the Program has read
-    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 8
+    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 64
     new records wanted per call, each only if it outranks the one it replaces); moves whose copies have finished are
     published (the table names the new place; the old place is free); new moves start into places freed earlier, at
-    most 8 promotions (slot to frame) and 8 demotions (frame to slot) a call, on two copy streams that wait for every
+    most 64 promotions (slot to frame) and 64 demotions (frame to slot) a call, on two copy streams that wait for every
     call enqueued before the boundary. The table is uploaded on the compute stream before the next call, a record
     switches place only after its copy has completed, and the kernel reads the same bytes from either place, so the
-    placement never changes a result.
+    placement never changes a result. A promotion's slot is free only once its copy completes, so the moves run at
+    about half the spare slots a call: with 16 spare slots the placement was capped at 8 moves a round and 80% of the
+    routed records in VRAM on the real artifact, whatever the budget; 32 moves reach 96% with one lane, and four lanes
+    need 64 (84% against 70% with 32; 128 gains nothing more), so 64 moves and 128 spare slots are the defaults.
+  - **Partial residency** (when fewer slots can be pinned than records outside the frames: Windows locks only about
+    its free memory less 7 to 10 GB, so a 64 GB desktop usually cannot pin all 32.8 GiB; WSL's 30 GB never can). The
+    slots that fit are pinned, and the coldest records stay in the artifact file with a null table entry. After each
+    MoE block's router, `nemochonk_expert_faults` (one small kernel) looks for routed records with no place: none,
+    it returns (about 1 us inside a graph); otherwise it posts them to a mailbox in mapped pinned memory and waits on
+    the device, while the fault server (a host thread in `ResidentExperts`) evicts the least recently used record in a
+    slot for each (a clock), reads the record from the file into that slot and replies with the table updates, which
+    the kernel writes before the experts read the table. A decode round stays one graph; only a round that routes a
+    record from the file waits for it (a 10.7 us round trip plus the read). The server writes slots on the host, out of
+    stream order, so it only takes slots it has just evicted (nothing can still read them: every earlier call has
+    finished and the evicted entry is nulled before the stream goes on); slots a boundary frees go to the moves, whose
+    copies wait for the calls that could read them. Unwanted frame records drop to the file when no slot is free. The
+    server spins only while a call is in flight. A pin the OS refuses part way keeps what it got, less the headroom.
   - **File-backed** (otherwise, and the fallback). The banks stay in the artifact file. After each MoE block's router,
     the expert ids of every column go to the host (one synchronization per MoE block; the shared expert and the latent
     projection are queued before it so they run meanwhile), so a decode round's lanes share each block's expert reads.
@@ -252,8 +267,8 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   the dense weights (10.0 GB), every lane's state and checkpoints, the forward's workspace and a 1 GiB reserve against
   the free VRAM (`nemochonk_device_need`, `check_nemochonk_device_fit`); a refusal names `--max-context` and
   `--max-concurrency`, `--prefill-chunk` or `--expert-cache-mib`. In resident mode the frames are sized again once the
-  forward and Program exist, from the real free memory; if the slots then no longer fit, or an allocation fails, auto
-  falls back to file-backed (logged) before anything is read. Kernel-size limits (the DSA kernels are built for 16 x
+  forward and Program exist, from the real free memory; if not even a partial placement then fits, or an allocation
+  fails below it, auto falls back to file-backed (logged) before anything is read. Kernel-size limits (the DSA kernels are built for 16 x
   256 heads and a 4 x 128 indexer) are checked at load (`check_kernel_support`). The DSA selection's workspace scores a
   call's columns in as few groups as fit in 256 MiB (every column of a chunk at the default 8,192 positions, 256 at
   262,144), since each group re-reads the slot's whole indexer-key store.
