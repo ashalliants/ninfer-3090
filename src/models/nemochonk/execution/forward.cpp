@@ -680,6 +680,7 @@ struct Forward::Impl {
         Tensor weights = workspace.alloc(DType::FP32, {K, T});
         ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
         if (resident != nullptr) {
+            resident->fault_in(m.bank, ids, stream); // partial residency: routed records still in the file
             Tensor z      = linear(xs, m.latent_down);
             Tensor shared = relu2_ffn(xf, m.shared_up, m.shared_down);
             return routed(m, z, ids, weights, resident->record_table(m.bank), shared);

@@ -3,9 +3,15 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
 //
 // Where each routed-expert record lives in resident expert mode (resident_experts.h), as host bookkeeping with no
-// CUDA: every record (key = bank * experts + expert) is in exactly one place, a device frame or a pinned RAM slot,
-// and the experts kernel reads it there through a per-bank address table that is always complete. Nothing is kept
-// twice: the frames hold the hottest records, the slots the rest, plus a few spare slots.
+// CUDA: every record (key = bank * experts + expert) is in at most one place, a device frame or a pinned RAM slot,
+// and the experts kernel reads it there through a per-bank address table. Nothing is kept twice: the frames hold the
+// hottest records, the slots the rest, plus a few spare slots.
+//
+// When the RAM cannot be pinned for every record (options.slots below slots_needed: partial residency), the records
+// that fit in neither stay in the artifact file (absent: a null table entry). A call that routes one faults it in
+// (fault(): a slot taken from the least recently used record in a slot, by a clock over the slots, which goes back to
+// the file) before the experts read it. The slots a fault takes are only ever its own evictions, never the spare
+// slots the moves below use (resident_experts.h says why).
 //
 // Which records should be in frames is qwen4_exp's LFRU policy (program/expert_cache/expert_cache.h, LfruPolicy, used
 // as it is; model-independent host code): its resident set, of capacity = frames, is the wanted set. One step per
@@ -15,6 +21,9 @@
 // Moves make the physical placement follow the wanted set, between forward calls:
 //   promote  a wanted record in a slot -> a free frame   (host-to-device copy; frees the slot when it completes)
 //   demote   an unwanted record in a frame -> a free slot (device-to-host copy; frees the frame when it completes)
+//   drop     an unwanted record in a frame -> the file, when no slot is free (partial residency; no copy; frees the
+//            frame when it is published, as a demotion does)
+// A wanted record that is absent is not promoted until a fault has brought it into a slot.
 // A record keeps its old place, and the table its old address, until its move completes; then the table switches
 // (publish) and the old place is free. So a frame or slot is written only while no table entry names it, and a move
 // is planned only into a place that was freed at an earlier boundary. resident_experts.cpp orders the GPU side
@@ -22,7 +31,7 @@
 // A record in transit is not moved again; when its move completes the placement re-checks it against the wanted set.
 //
 // Initial placement (before any route is seen): the frames are spread evenly over the banks (each bank's lowest
-// expert ids); every other record gets a slot in key order; the spare slots come last.
+// expert ids); so are the slots (each bank's next ids; every other record when they all fit), the spare slots last.
 
 #include "models/qwen4_exp/program/expert_cache/expert_cache.h"
 
@@ -42,22 +51,33 @@ struct ExpertPlacementOptions {
     std::uint32_t moves_per_call = 8; // promotions, and separately demotions, started per boundary
     std::uint32_t admissions_per_call = 8; // records the policy may newly want per observed call (all banks)
     std::uint32_t halving_period = 0; // LfruPolicy's count halving (0: never)
+    // RAM slots when fewer than slots_needed(keys, frames, spare_slots) can be pinned (partial residency; spare
+    // slots included). 0: slots_needed, every record has a place. A partial placement needs at least
+    // min_partial_slots(): a fault must find a record to evict outside the calling bank's routed experts and the
+    // records in transit.
+    std::uint32_t slots = 0;
 };
 
 class ExpertPlacement {
 public:
-    enum class Kind : std::uint8_t { Promote, Demote };
+    enum class Kind : std::uint8_t { Promote, Demote, Drop };
     struct Move {
         Kind kind;
         std::uint32_t key;
-        std::uint32_t from; // the frame (demote) or slot (promote) it leaves
-        std::uint32_t to;   // the slot (demote) or frame (promote) it enters
+        std::uint32_t from; // the frame (demote, drop) or slot (promote) it leaves
+        std::uint32_t to;   // the slot (demote) or frame (promote) it enters; unused for a drop
     };
     struct Stats {
         std::uint64_t observed_calls = 0;
         std::uint64_t routed = 0; // distinct (bank, expert) uses observed
         std::uint64_t hits   = 0; // of those, in a frame when observed
-        std::uint64_t promotions = 0, demotions = 0; // moves completed
+        std::uint64_t promotions = 0, demotions = 0, drops = 0; // moves completed
+        std::uint64_t faults = 0; // records brought in from the file, each evicting one in a slot
+    };
+    // A fault's outcome: the record's slot, and the record that left it for the file.
+    struct Fault {
+        std::uint32_t slot    = 0;
+        std::uint32_t evicted = 0;
     };
 
     explicit ExpertPlacement(const ExpertPlacementOptions& options);
@@ -68,9 +88,16 @@ public:
     [[nodiscard]] std::uint32_t slots() const noexcept { return slots_; }
     // RAM slots a placement of `frames` frames over `keys` records needs (the pinned memory of resident mode).
     [[nodiscard]] static std::uint32_t slots_needed(std::uint32_t keys, std::uint32_t frames, std::uint32_t spare_slots) noexcept;
+    // The fewest slots a partial placement takes: one bank's experts (a call may route them all, and none of them
+    // may be evicted for another), the records that may be in transit, the spare slots and one to evict.
+    [[nodiscard]] static std::uint32_t min_partial_slots(std::uint32_t experts, std::uint32_t moves_per_call, std::uint32_t spare_slots) noexcept;
+    // Whether some records stay in the file (fewer slots than slots_needed).
+    [[nodiscard]] bool partial() const noexcept { return partial_; }
 
     // Where `key` is now (the address its table entry names).
     [[nodiscard]] bool in_frame(std::uint32_t key) const noexcept { return frame_of_[key] >= 0; }
+    [[nodiscard]] bool in_slot(std::uint32_t key) const noexcept { return slot_of_[key] >= 0; }
+    [[nodiscard]] bool absent(std::uint32_t key) const noexcept { return frame_of_[key] < 0 && slot_of_[key] < 0; }
     [[nodiscard]] std::uint32_t frame(std::uint32_t key) const noexcept { return static_cast<std::uint32_t>(frame_of_[key]); }
     [[nodiscard]] std::uint32_t slot(std::uint32_t key) const noexcept { return static_cast<std::uint32_t>(slot_of_[key]); }
     [[nodiscard]] bool moving(std::uint32_t key) const noexcept { return moving_[key] != 0; }
@@ -86,6 +113,12 @@ public:
     void plan(std::vector<Move>& out);
     // A planned move's copy has completed: the record is in its new place and its old place is free.
     void complete(const Move& move);
+    // An absent record routed by bank `bank`'s call (`routed`: that call's experts, one bit each, experts / 64 words
+    // rounded up): takes the slot of the least recently used record in a slot that is not in transit and not one of
+    // `routed` (a clock over the slots: a record observed or faulted since the hand last passed gets another round),
+    // and sends that record to the file. Throws std::logic_error for a record that is not absent, std::runtime_error
+    // when every slot is in transit or routed (min_partial_slots prevents it).
+    [[nodiscard]] Fault fault(std::uint32_t key, std::span<const std::uint64_t> routed);
 
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] const qwen4_exp::expert_cache::LfruPolicy& policy() const noexcept { return policy_; }
@@ -94,10 +127,14 @@ private:
     void recheck(std::uint32_t key);
 
     std::uint32_t banks_ = 0, experts_ = 0, frames_ = 0, slots_ = 0;
+    bool partial_ = false;
     ExpertPlacementOptions options_;
     qwen4_exp::expert_cache::LfruPolicy policy_;
     qwen4_exp::expert_cache::LfruPolicy::Step step_;
     std::vector<std::int32_t> frame_of_, slot_of_; // per key: -1 when not there
+    std::vector<std::int32_t> slot_key_;           // per slot: its record, -1 when free
+    std::vector<std::uint8_t> referenced_;         // per slot: observed or faulted since the clock hand passed
+    std::uint32_t hand_ = 0;
     std::vector<std::uint8_t> moving_;
     std::vector<std::uint32_t> free_frames_, free_slots_;
     std::deque<std::uint32_t> want_frame_, want_slot_; // candidates for promotion and demotion, re-checked when planned

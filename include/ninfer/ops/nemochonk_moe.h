@@ -163,4 +163,37 @@ void nemochonk_relu2_clamp(const Tensor& x, float clamp, Tensor& out, cudaStream
  */
 void nemochonk_mxfp8_fake_quant(const Tensor& x, Tensor& out, cudaStream_t stream);
 
+/**
+ * The mailbox between nemochonk_expert_faults and the host thread that serves it, in mapped pinned host memory
+ * (cudaHostAllocMapped): one request at a time, since the calls it serves run on one stream.
+ *
+ *   the kernel writes bank, count, experts[0 .. count) and routed, then request = the next sequence number
+ *   the host reads them, writes updates entries of (update_keys, update_records) and failed, then reply = request
+ */
+struct NemochonkExpertFaultMailbox {
+    std::uint32_t request = 0;  // kernel: the sequence number of the posted request (1, 2, ...)
+    std::uint32_t reply   = 0;  // host: the sequence number of the request answered
+    std::uint32_t bank    = 0;  // kernel: the bank whose call faulted
+    std::uint32_t count   = 0;  // kernel: entries in experts
+    std::uint32_t updates = 0;  // host: entries in update_keys and update_records
+    std::uint32_t failed  = 0;  // host: nonzero when the request could not be served (the kernel traps)
+    std::uint64_t routed[kNemochonkMoeMaxExperts / 64] = {};          // kernel: the bank's routed experts, one bit each
+    std::uint32_t experts[kNemochonkMoeMaxExperts]     = {};          // kernel: routed experts with a null table entry
+    std::uint32_t update_keys[2 * kNemochonkMoeMaxExperts]    = {};   // host: table index (bank * E + expert)
+    std::uint64_t update_records[2 * kNemochonkMoeMaxExperts] = {};   // host: the record's device address, or 0
+};
+
+/**
+ * Faults in the routed records a partial resident expert table lacks (models/nemochonk/execution/resident_experts.h).
+ * Over the call's routed ids of bank `bank` (contiguous I32 [top_k, T]; entries outside [0, E) ignored), finds every
+ * expert e whose entry table[bank * E + e] is null. None: returns at once (one small kernel, nothing else). Otherwise
+ * posts them to `mailbox` (its device address) with the next value of the device counter `*sequence`, waits for the
+ * host's reply, and writes each update (key -> address, 0 for a record that left for the file) into `table`
+ * (contiguous I64 [banks * E], the whole table). A reply with failed set, or none within 30 s, traps (a sticky
+ * context error: the forward cannot read a record that is not there). E <= 4096. One block; graph capturable (the
+ * counter lives on the device); the stream waits while the host serves the request.
+ */
+void nemochonk_expert_faults(const Tensor& ids, int bank, int experts, Tensor& table, NemochonkExpertFaultMailbox* mailbox,
+                             std::uint32_t* sequence, cudaStream_t stream);
+
 } // namespace ninfer::ops

@@ -27,6 +27,20 @@
 //      directions of the bus at once); an event per stream marks the batch, published at a later boundary.
 // A record is visible at its new place only after its copy has completed, and outputs are placement-invariant (the
 // kernel reads the same bytes from either place), so the timing of a move never changes a result.
+//
+// Partial residency (allocate() pinned fewer slots than records outside the frames): the other records stay in the
+// artifact file with a null table entry, and the forward calls fault_in() after each MoE block's router. Its kernel
+// (ops::nemochonk_expert_faults) returns at once when every routed record has a place; otherwise it posts the missing
+// ones to a mailbox in mapped pinned memory and waits on the device while a host thread here (the fault server)
+// evicts a slot's record for each (ExpertPlacement::fault), reads it from the file into that slot, and replies with
+// the table updates, which the kernel writes before the experts read the table. So a decode round stays one CUDA
+// graph with no host synchronization, and only a round that routes a record from the file waits for it.
+//   The server writes slots on the host, not in stream order, so it only ever takes a slot it has just evicted: when a
+//   request arrives every call before it on the stream has finished and the evicted record's entry is nulled before
+//   the stream goes on, so nothing can still read that slot. Slots freed at a boundary (a completed promotion) could
+//   still be read by a call enqueued before it; only the moves, whose copies wait for those calls, use them.
+//   The server spins only while a call is in flight (between before_call and the completion of the last after_call's
+//   event) and sleeps otherwise.
 
 #include "artifact/reader.h"
 #include "core/arena.h"
@@ -36,10 +50,17 @@
 
 #include <cuda_runtime.h>
 
+#include "ninfer/ops/nemochonk_moe.h"
+
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace ninfer::models::nemochonk {
@@ -47,17 +68,33 @@ namespace ninfer::models::nemochonk {
 struct ResidentExpertOptions {
     std::uint32_t top_k       = 0; // routed entries per column
     std::int32_t max_columns  = 0; // the widest forward call (sizes the route log)
-    std::uint32_t spare_slots = 16;
-    std::uint32_t moves_per_call      = 8;
-    std::uint32_t admissions_per_call = 8;
+    // Moves per boundary and the slots they cycle through. A promotion's slot is free only once its copy completes,
+    // so the moves can run at about spare_slots / 2 a call: 64 spare slots keep up with 32 moves (fewer capped the
+    // placement at 8 moves a round and 80% VRAM hits on the real model; these reached 96%).
+    std::uint32_t spare_slots         = 64;
+    std::uint32_t moves_per_call      = 32;
+    std::uint32_t admissions_per_call = 32;
     std::uint32_t halving_period      = 0;
+    // Partial residency: threads that read one fault's records from the artifact (the server is one of them).
+    std::uint32_t read_threads = 4;
+};
+
+// How many RAM slots allocate() pins.
+struct ResidentSlotBudget {
+    std::uint32_t max_slots = 0;     // at most this many (0: one per record outside the frames, plus the spare ones)
+    // When pinning fails part way: keep what was pinned, less give_back_bytes for the rest of the system, as a partial
+    // placement (if that is at least ExpertPlacement::min_partial_slots) instead of throwing.
+    bool partial_on_failure      = false;
+    std::uint64_t give_back_bytes = 0;
 };
 
 class ResidentExperts {
 public:
     struct Stats {
         std::uint64_t calls = 0, logs_observed = 0, logs_skipped = 0;
-        std::uint64_t routed = 0, hits = 0, promotions = 0, demotions = 0;
+        std::uint64_t routed = 0, hits = 0, promotions = 0, demotions = 0, drops = 0;
+        std::uint64_t fault_requests = 0, faults = 0; // partial residency: requests served, records read from the file
+        double fault_seconds = 0;                      // host time serving them (the stream waited as long)
     };
 
     // Allocates the table and the route log only (small); allocate() and load() add the records. `reader` and the
@@ -74,9 +111,10 @@ public:
     // Pinned bytes of the slots for `frames` frames (whole slots: what allocate(frames) pins).
     [[nodiscard]] std::uint64_t pinned_bytes_for(std::uint32_t frames) const noexcept;
 
-    // Allocates `frames` device frames (clamped to the record count) and the RAM slots for every other record.
-    // Throws std::runtime_error naming the size when either allocation fails (nothing stays allocated then).
-    void allocate(std::uint32_t frames);
+    // Allocates `frames` device frames (clamped to the record count) and the RAM slots for every other record, or as
+    // `budget` allows (a partial placement, which starts the fault server). Throws std::runtime_error naming the size
+    // when an allocation fails beyond what the budget accepts (nothing stays allocated then).
+    void allocate(std::uint32_t frames, const ResidentSlotBudget& budget = {});
     // Reads every record from the artifact into its initial place, bank after bank in file order, then uploads the
     // complete table. `progress(done, total)` reports bytes. Synchronizes `stream`.
     void load(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream);
@@ -85,6 +123,11 @@ public:
     // record_table: bank b's I64 [experts] addresses (fixed; contents change only at boundaries).
     [[nodiscard]] Tensor route_ids(std::uint32_t bank, std::int32_t columns) const;
     [[nodiscard]] Tensor record_table(std::uint32_t bank) const;
+
+    // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
+    // the table lacks (see above). Nothing to enqueue when every record has a place.
+    void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+    [[nodiscard]] bool partial() const noexcept { return placement_ && placement_->partial(); }
 
     // The boundary before a call (see above) and the route log's download after it.
     void before_call(cudaStream_t stream);
@@ -112,6 +155,10 @@ private:
     std::uint8_t* slot_host(std::uint32_t slot) const noexcept;
     const std::uint8_t* slot_device(std::uint32_t slot) const noexcept;
     void set_entry(std::uint32_t key);
+    [[nodiscard]] const std::uint8_t* address(std::uint32_t key) const noexcept;
+    void serve_faults();
+    void serve(std::uint32_t request);
+    void stop_server() noexcept;
     void publish();
     void upload_table(cudaStream_t stream);
     cudaEvent_t take_event();
@@ -145,6 +192,21 @@ private:
     std::vector<cudaEvent_t> spare_events_;
     std::vector<ExpertPlacement::Move> planned_;
     Stats stats_;
+
+    // The placement, the host table and the stats are shared with the fault server.
+    mutable std::mutex mutex_;
+    // Partial residency's fault server.
+    ops::NemochonkExpertFaultMailbox* mailbox_host_   = nullptr; // mapped pinned
+    ops::NemochonkExpertFaultMailbox* mailbox_device_ = nullptr;
+    DeviceBuffer sequence_;                                       // the kernel's request counter
+    std::uint32_t served_ = 0;                                    // the last request answered
+    std::thread server_;
+    std::atomic<bool> stop_{false};
+    std::mutex wake_mutex_;
+    std::condition_variable wake_;
+    std::atomic<std::uint64_t> started_{0}, recorded_{0}; // calls begun; calls whose end event is recorded
+    cudaEvent_t call_end_ = nullptr;
+    std::string fault_error_; // the server's failure, rethrown by the next before_call (guarded by mutex_)
 };
 
 } // namespace ninfer::models::nemochonk

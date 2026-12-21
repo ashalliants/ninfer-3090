@@ -5,9 +5,16 @@
 #include "core/pinned_upload.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <exception>
+#include <new>
 #include <stdexcept>
 #include <string>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace ninfer::models::nemochonk {
 namespace {
@@ -24,6 +31,14 @@ std::string gib(std::uint64_t bytes) {
 
 // Records read from the file per read call while loading (and through each half of the frames' bounce buffer).
 constexpr std::uint32_t kReadRecords = 16;
+
+void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
 
 } // namespace
 
@@ -49,7 +64,7 @@ ResidentExperts::ResidentExperts(const artifact::Reader& reader, std::span<const
         // Non-blocking: the compute stream may be the legacy default stream, which would serialize with them.
         cuda_ok(cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking), "copy stream");
         cuda_ok(cudaStreamCreateWithFlags(&down_stream_, cudaStreamNonBlocking), "copy stream");
-        for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_}) {
+        for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_}) {
             cuda_ok(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
         }
     } catch (...) {
@@ -60,7 +75,22 @@ ResidentExperts::ResidentExperts(const artifact::Reader& reader, std::span<const
 
 ResidentExperts::~ResidentExperts() { release(); }
 
+void ResidentExperts::stop_server() noexcept {
+    if (server_.joinable()) {
+        {
+            const std::lock_guard lock(wake_mutex_);
+            stop_.store(true);
+        }
+        wake_.notify_all();
+        server_.join();
+    }
+    if (mailbox_host_ != nullptr) { cudaFreeHost(mailbox_host_); }
+    mailbox_host_   = nullptr;
+    mailbox_device_ = nullptr;
+}
+
 void ResidentExperts::release() noexcept {
+    stop_server();
     for (cudaStream_t s : {up_stream_, down_stream_}) {
         if (s != nullptr) { cudaStreamSynchronize(s); }
     }
@@ -71,7 +101,7 @@ void ResidentExperts::release() noexcept {
     in_flight_.clear();
     for (cudaEvent_t e : spare_events_) { cudaEventDestroy(e); }
     spare_events_.clear();
-    for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_}) {
+    for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_}) {
         if (*e != nullptr) { cudaEventDestroy(*e); }
         *e = nullptr;
     }
@@ -88,16 +118,23 @@ std::uint64_t ResidentExperts::pinned_bytes_for(std::uint32_t frames) const noex
     return std::uint64_t(ExpertPlacement::slots_needed(keys(), std::min(frames, keys()), options_.spare_slots)) * slot_bytes_;
 }
 
-void ResidentExperts::allocate(std::uint32_t frames) {
+void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& budget) {
     if (placement_) { throw std::logic_error("nemochonk resident experts: allocate() runs once"); }
-    auto placement = std::make_unique<ExpertPlacement>(ExpertPlacementOptions{.banks               = banks_count_,
-                                                                              .experts             = experts_,
-                                                                              .frames              = frames,
-                                                                              .spare_slots         = options_.spare_slots,
-                                                                              .moves_per_call      = options_.moves_per_call,
-                                                                              .admissions_per_call = options_.admissions_per_call,
-                                                                              .halving_period      = options_.halving_period});
-    const std::uint32_t frame_count = placement->frames(), slot_count = placement->slots();
+    ExpertPlacementOptions options{.banks               = banks_count_,
+                                   .experts             = experts_,
+                                   .frames              = frames,
+                                   .spare_slots         = options_.spare_slots,
+                                   .moves_per_call      = options_.moves_per_call,
+                                   .admissions_per_call = options_.admissions_per_call,
+                                   .halving_period      = options_.halving_period};
+    const std::uint32_t frame_count = std::min(frames, keys());
+    const std::uint32_t needed      = ExpertPlacement::slots_needed(keys(), frame_count, options_.spare_slots);
+    const std::uint32_t minimum     = ExpertPlacement::min_partial_slots(experts_, options_.moves_per_call, options_.spare_slots);
+    std::uint32_t slot_count        = budget.max_slots != 0 ? std::min(needed, budget.max_slots) : needed;
+    const auto drop_slots = [&] {
+        for (SlotChunk& c : slot_chunks_) { cudaFreeHost(c.host); }
+        slot_chunks_.clear();
+    };
     try {
         for (std::uint32_t first = 0; first < frame_count; first += kChunkRecords) {
             const std::uint32_t n = std::min(kChunkRecords, frame_count - first);
@@ -118,18 +155,53 @@ void ResidentExperts::allocate(std::uint32_t frames) {
             chunk.device = static_cast<std::uint8_t*>(device);
             if (status != cudaSuccess) { cudaFreeHost(chunk.host); }
         }
-        if (status != cudaSuccess) {
-            (void)cudaGetLastError();
-            for (SlotChunk& c : slot_chunks_) { cudaFreeHost(c.host); }
-            slot_chunks_.clear();
-            frame_chunks_.clear();
-            throw std::runtime_error("NemoChonk: could not pin " + gib(std::uint64_t(slot_count) * slot_bytes_) + " of RAM for " +
-                                     std::to_string(slot_count) + " expert records (failed after " + gib(std::uint64_t(first) * slot_bytes_) +
-                                     ": " + cudaGetErrorString(status) + ")");
+        if (status == cudaSuccess) {
+            slot_chunks_.push_back(chunk);
+            continue;
         }
-        slot_chunks_.push_back(chunk);
+        (void)cudaGetLastError();
+        const std::string failure = "NemoChonk: could not pin " + gib(std::uint64_t(slot_count) * slot_bytes_) + " of RAM for " +
+                                    std::to_string(slot_count) + " expert records (failed after " + gib(std::uint64_t(first) * slot_bytes_) + ": " +
+                                    cudaGetErrorString(status) + ")";
+        // Keep what was pinned, less the give-back, when the budget accepts a partial placement of that size.
+        std::uint64_t given = 0;
+        while (budget.partial_on_failure && !slot_chunks_.empty() && given < budget.give_back_bytes) {
+            cudaFreeHost(slot_chunks_.back().host);
+            slot_chunks_.pop_back();
+            given += std::uint64_t(kChunkRecords) * slot_bytes_;
+        }
+        const std::uint32_t kept = static_cast<std::uint32_t>(slot_chunks_.size()) * kChunkRecords;
+        if (!budget.partial_on_failure || kept < minimum) {
+            drop_slots();
+            frame_chunks_.clear();
+            throw std::runtime_error(budget.partial_on_failure ? failure + "; " + gib(std::uint64_t(kept) * slot_bytes_) + " is too little for a partial placement (" +
+                                                                     gib(std::uint64_t(minimum) * slot_bytes_) + " at least)"
+                                                               : failure);
+        }
+        slot_count = kept;
+        break;
     }
-    placement_ = std::move(placement);
+    if (slot_count < needed) { options.slots = slot_count; }
+    try {
+        placement_ = std::make_unique<ExpertPlacement>(options);
+        if (placement_->partial()) {
+            cuda_ok(cudaHostAlloc(reinterpret_cast<void**>(&mailbox_host_), sizeof(ops::NemochonkExpertFaultMailbox), cudaHostAllocMapped | cudaHostAllocPortable),
+                    "fault mailbox");
+            new (mailbox_host_) ops::NemochonkExpertFaultMailbox();
+            void* device = nullptr;
+            cuda_ok(cudaHostGetDevicePointer(&device, mailbox_host_, 0), "fault mailbox address");
+            mailbox_device_ = static_cast<ops::NemochonkExpertFaultMailbox*>(device);
+            sequence_       = DeviceBuffer(sizeof(std::uint32_t));
+            cuda_ok(cudaMemset(sequence_.p, 0, sequence_.bytes), "fault counter");
+            server_ = std::thread([this] { serve_faults(); });
+        }
+    } catch (const std::exception& error) {
+        placement_.reset();
+        stop_server();
+        drop_slots();
+        frame_chunks_.clear();
+        throw std::runtime_error(std::string("NemoChonk: resident experts: ") + error.what());
+    }
 }
 
 const std::uint8_t* ResidentExperts::frame_address(std::uint32_t frame) const noexcept {
@@ -142,10 +214,14 @@ const std::uint8_t* ResidentExperts::slot_device(std::uint32_t slot) const noexc
     return slot_chunks_[slot / kChunkRecords].device + std::uint64_t(slot % kChunkRecords) * slot_bytes_;
 }
 
+const std::uint8_t* ResidentExperts::address(std::uint32_t key) const noexcept {
+    if (placement_->in_frame(key)) { return frame_address(placement_->frame(key)); }
+    return placement_->in_slot(key) ? slot_device(placement_->slot(key)) : nullptr;
+}
+
 void ResidentExperts::set_entry(std::uint32_t key) {
-    auto* table = static_cast<const std::uint8_t**>(table_host_.data());
-    table[key]  = placement_->in_frame(key) ? frame_address(placement_->frame(key)) : slot_device(placement_->slot(key));
-    table_dirty_ = true;
+    static_cast<const std::uint8_t**>(table_host_.data())[key] = address(key);
+    table_dirty_                                               = true;
 }
 
 void ResidentExperts::load(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream) {
@@ -164,12 +240,18 @@ void ResidentExperts::load(const std::function<void(std::uint64_t, std::uint64_t
             std::uint32_t e              = 0;
             while (e < experts_) {
                 const std::uint32_t key = b * experts_ + e;
+                if (placement_->absent(key)) { // stays in the file until a call faults it in
+                    ++e;
+                    done += stride;
+                    if (progress) { progress(done, total); }
+                    continue;
+                }
                 const bool to_frame     = placement_->in_frame(key);
                 // A run of records that go the same way and, for slots, to consecutive slots of one chunk (one read).
                 std::uint32_t n = 1;
                 while (n < kReadRecords && e + n < experts_) {
                     const std::uint32_t next = key + n;
-                    if (placement_->in_frame(next) != to_frame) { break; }
+                    if (placement_->absent(next) || placement_->in_frame(next) != to_frame) { break; }
                     if (!to_frame && (stride != slot_bytes_ || placement_->slot(next) != placement_->slot(key) + n ||
                                       placement_->slot(next) / kChunkRecords != placement_->slot(key) / kChunkRecords)) {
                         break;
@@ -272,6 +354,15 @@ void ResidentExperts::upload_table(cudaStream_t stream) {
 
 void ResidentExperts::before_call(cudaStream_t stream) {
     if (!placement_) { throw std::logic_error("nemochonk resident experts: a call before allocate() and load()"); }
+    if (server_.joinable()) {
+        {
+            const std::lock_guard wake(wake_mutex_);
+            started_.fetch_add(1);
+        }
+        wake_.notify_one(); // the call may fault: the server spins until it has finished
+    }
+    const std::lock_guard lock(mutex_);
+    if (!fault_error_.empty()) { throw std::runtime_error(fault_error_); }
     ++stats_.calls;
     // 1. The previous call's routes, if they have reached the host.
     if (route_columns_ > 0) {
@@ -306,9 +397,9 @@ void ResidentExperts::before_call(cudaStream_t stream) {
         if (move.kind == ExpertPlacement::Kind::Promote) {
             cuda_ok(cudaMemcpyAsync(const_cast<std::uint8_t*>(frame_address(move.to)), slot_host(move.from), bytes, cudaMemcpyHostToDevice, up_stream_),
                     "promotion copy");
-        } else {
+        } else if (move.kind == ExpertPlacement::Kind::Demote) {
             cuda_ok(cudaMemcpyAsync(slot_host(move.to), frame_address(move.from), bytes, cudaMemcpyDeviceToHost, down_stream_), "demotion copy");
-        }
+        } // a drop copies nothing: its frame is free once the batch's events say the calls before it have finished
     }
     cuda_ok(cudaEventRecord(batch.up, up_stream_), "promotion event");
     cuda_ok(cudaEventRecord(batch.down, down_stream_), "demotion event");
@@ -325,10 +416,125 @@ void ResidentExperts::after_call(std::int32_t columns, cudaStream_t stream) {
             "route log download");
     cuda_ok(cudaEventRecord(route_event_, stream), "route event");
     route_columns_ = columns;
+    if (server_.joinable()) {
+        cuda_ok(cudaEventRecord(call_end_, stream), "call event");
+        recorded_.store(started_.load());
+    }
+}
+
+void ResidentExperts::fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
+    if (!partial()) { return; }
+    Tensor table(table_device_.p, DType::I64, {static_cast<std::int32_t>(keys())});
+    ops::nemochonk_expert_faults(ids, static_cast<int>(bank), static_cast<int>(experts_), table, mailbox_device_, static_cast<std::uint32_t*>(sequence_.p),
+                                 stream);
+}
+
+void ResidentExperts::serve_faults() {
+    std::uint32_t spins = 0;
+    while (!stop_.load(std::memory_order_acquire)) {
+        const std::uint32_t request = std::atomic_ref<std::uint32_t>(mailbox_host_->request).load(std::memory_order_acquire);
+        if (request != served_) {
+            serve(request);
+            served_ = request;
+            spins   = 0;
+            continue;
+        }
+        if (++spins % 1024 == 0) {
+            // Nothing in flight (every call begun has recorded its end event, and that has completed): sleep until
+            // the next before_call. A call begun after `seen` wakes the wait at once.
+            const std::uint64_t seen = started_.load();
+            if (recorded_.load() == seen && cudaEventQuery(call_end_) != cudaErrorNotReady) {
+                std::unique_lock lock(wake_mutex_);
+                wake_.wait(lock, [&] { return stop_.load() || started_.load() != seen; });
+            }
+        }
+        spin_pause();
+    }
+}
+
+void ResidentExperts::serve(std::uint32_t request) {
+    const auto start                 = std::chrono::steady_clock::now();
+    ops::NemochonkExpertFaultMailbox& box = *mailbox_host_;
+    std::uint32_t updates            = 0;
+    const auto update = [&](std::uint32_t key, const std::uint8_t* record) {
+        box.update_keys[updates]    = key;
+        box.update_records[updates] = reinterpret_cast<std::uint64_t>(record);
+        ++updates;
+    };
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> reads; // (key, slot)
+    bool failed = false;
+    try {
+        {
+            const std::lock_guard lock(mutex_);
+            const std::uint32_t bank = box.bank, count = box.count;
+            if (bank >= banks_count_ || count > experts_) { throw std::logic_error("a fault request outside the banks"); }
+            const std::span<const std::uint64_t> routed(box.routed, (experts_ + 63) / 64);
+            auto* table = static_cast<const std::uint8_t**>(table_host_.data());
+            for (std::uint32_t j = 0; j < count; ++j) {
+                if (box.experts[j] >= experts_) { throw std::logic_error("a fault request for an expert outside the bank"); }
+                const std::uint32_t key = bank * experts_ + box.experts[j];
+                if (!placement_->absent(key)) { // the device table lagged the host's (a fault of an earlier call)
+                    update(key, address(key));
+                    continue;
+                }
+                const ExpertPlacement::Fault f = placement_->fault(key, routed);
+                table[f.evicted] = nullptr;
+                update(f.evicted, nullptr);
+                reads.emplace_back(key, f.slot);
+            }
+        }
+        // The reads, outside the lock (the slots are this request's alone: no copy reads or writes them, and the
+        // stream waits). Several threads when there are several records.
+        const auto read = [&](std::size_t i) {
+            const auto [key, slot] = reads[i];
+            const dsv4::ExpertBank& bank = banks_[key / experts_];
+            reader_.read_into(bank.artifact_offset + std::uint64_t(key % experts_) * bank.record_stride,
+                              std::span<std::byte>(reinterpret_cast<std::byte*>(slot_host(slot)), bank.record_stride));
+        };
+        const std::size_t helpers = std::min<std::size_t>(reads.size(), std::max<std::uint32_t>(options_.read_threads, 1)) - (reads.empty() ? 0 : 1);
+        if (helpers == 0) {
+            for (std::size_t i = 0; i < reads.size(); ++i) { read(i); }
+        } else {
+            std::atomic<std::size_t> next{0};
+            std::exception_ptr error;
+            std::mutex error_mutex;
+            const auto work = [&] {
+                for (std::size_t i = next.fetch_add(1); i < reads.size(); i = next.fetch_add(1)) {
+                    try {
+                        read(i);
+                    } catch (...) {
+                        const std::lock_guard g(error_mutex);
+                        if (!error) { error = std::current_exception(); }
+                    }
+                }
+            };
+            std::vector<std::thread> threads;
+            for (std::size_t t = 0; t < helpers; ++t) { threads.emplace_back(work); }
+            work();
+            for (std::thread& t : threads) { t.join(); }
+            if (error) { std::rethrow_exception(error); }
+        }
+        const std::lock_guard lock(mutex_);
+        auto* table = static_cast<const std::uint8_t**>(table_host_.data());
+        for (const auto& [key, slot] : reads) {
+            table[key] = slot_device(slot);
+            update(key, slot_device(slot));
+        }
+        ++stats_.fault_requests;
+        stats_.fault_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    } catch (const std::exception& error) {
+        failed = true;
+        const std::lock_guard lock(mutex_);
+        if (fault_error_.empty()) { fault_error_ = std::string("NemoChonk: reading routed experts from the artifact failed: ") + error.what(); }
+    }
+    box.updates = updates;
+    box.failed  = failed ? 1U : 0U;
+    std::atomic_ref<std::uint32_t>(box.reply).store(request, std::memory_order_release);
 }
 
 void ResidentExperts::drain(cudaStream_t stream) {
     if (!placement_) { return; }
+    const std::lock_guard lock(mutex_);
     cuda_ok(cudaStreamSynchronize(up_stream_), "promotions");
     cuda_ok(cudaStreamSynchronize(down_stream_), "demotions");
     publish();
@@ -336,6 +542,7 @@ void ResidentExperts::drain(cudaStream_t stream) {
 }
 
 ResidentExperts::Stats ResidentExperts::stats() const {
+    const std::lock_guard lock(mutex_);
     Stats out = stats_;
     if (placement_) {
         const auto& p  = placement_->stats();
@@ -343,6 +550,8 @@ ResidentExperts::Stats ResidentExperts::stats() const {
         out.hits       = p.hits;
         out.promotions = p.promotions;
         out.demotions  = p.demotions;
+        out.drops      = p.drops;
+        out.faults     = p.faults;
     }
     return out;
 }

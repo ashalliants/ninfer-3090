@@ -881,4 +881,83 @@ void nemochonk_mxfp8_fake_quant(const Tensor& x, Tensor& out, cudaStream_t strea
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+constexpr int kFaultThreads = 512;
+constexpr unsigned long long kFaultTimeoutNs = 30ULL * 1000 * 1000 * 1000;
+
+__device__ unsigned long long global_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+// One block: mark the routed experts, list those with a null entry, and if any, post them and wait for the reply.
+__global__ void __launch_bounds__(kFaultThreads) expert_faults_kernel(const std::int32_t* __restrict__ ids, int count, int bank, int experts,
+                                                                       std::uint64_t* table, NemochonkExpertFaultMailbox* box,
+                                                                       std::uint32_t* sequence) {
+    __shared__ unsigned long long routed[kNemochonkMoeMaxExperts / 64];
+    __shared__ std::uint32_t missing[kNemochonkMoeMaxExperts];
+    __shared__ int n;
+    __shared__ std::uint32_t updates;
+    const int words = (experts + 63) / 64;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) { routed[w] = 0; }
+    if (threadIdx.x == 0) { n = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int e = ids[i];
+        if (e >= 0 && e < experts) { atomicOr(&routed[e / 64], 1ULL << (e % 64)); }
+    }
+    __syncthreads();
+    const std::uint64_t* row = table + static_cast<std::size_t>(bank) * experts;
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+        if (((routed[e / 64] >> (e % 64)) & 1ULL) != 0 && row[e] == 0) { missing[atomicAdd(&n, 1)] = static_cast<std::uint32_t>(e); }
+    }
+    __syncthreads();
+    if (n == 0) { return; } // the common case: every routed record has a place
+    volatile NemochonkExpertFaultMailbox* b = box;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) { b->experts[j] = missing[j]; }
+    for (int w = threadIdx.x; w < words; w += blockDim.x) { b->routed[w] = routed[w]; }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        b->bank  = static_cast<std::uint32_t>(bank);
+        b->count = static_cast<std::uint32_t>(n);
+        const std::uint32_t seq = *sequence + 1;
+        *sequence               = seq;
+        __threadfence_system();
+        b->request = seq;
+        __threadfence_system();
+        const unsigned long long start = global_ns();
+        while (b->reply != seq) {
+            __nanosleep(256);
+            if (global_ns() - start > kFaultTimeoutNs) { __trap(); } // the host never answered
+        }
+        __threadfence_system();
+        if (b->failed != 0) { __trap(); }
+        updates = b->updates;
+    }
+    __syncthreads();
+    for (std::uint32_t j = threadIdx.x; j < updates; j += blockDim.x) { table[b->update_keys[j]] = b->update_records[j]; }
+}
+
+} // namespace
+
+void nemochonk_expert_faults(const Tensor& ids, int bank, int experts, Tensor& table, NemochonkExpertFaultMailbox* mailbox,
+                             std::uint32_t* sequence, cudaStream_t stream) {
+    constexpr const char* op = "nemochonk_expert_faults";
+    require(ids.dtype == DType::I32 && table.dtype == DType::I64, op, "ids must be I32 and the table I64");
+    require(ids.is_contiguous() && table.is_contiguous(), op, "ids and the table must be contiguous");
+    require(experts >= 1 && experts <= kNemochonkMoeMaxExperts, op, "E must be in [1, 4096]");
+    require(bank >= 0 && table.numel() % experts == 0 && std::int64_t(bank) < table.numel() / experts, op, "bank must be a row of the [banks * E] table");
+    require(mailbox != nullptr && sequence != nullptr, op, "the mailbox and the sequence counter must be set");
+    const std::int64_t count = ids.numel();
+    require(count <= INT_MAX, op, "too many routed ids");
+    if (count == 0) { return; }
+    require(ids.data && table.data, op, "data must be non-null");
+    expert_faults_kernel<<<1, kFaultThreads, 0, stream>>>(static_cast<const std::int32_t*>(ids.data), static_cast<int>(count), bank, experts,
+                                                          static_cast<std::uint64_t*>(table.data), mailbox, sequence);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops
