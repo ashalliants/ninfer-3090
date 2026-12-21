@@ -175,6 +175,31 @@ void expert_mode() {
               has(forced, "of pinned RAM") && has(forced, "NemoChonk"),
           "forced resident that does not fit is refused, naming the variable, the headroom option and the numbers");
 
+    // The same 27 GiB when partial placements are allowed (the instance passes ExpertPlacement::min_partial_slots):
+    // auto and forced resident pin what fits less the headroom, the rest stays in the file.
+    const std::uint32_t min_partial = 512 + 2 * 32 + kNemochonkSpareSlots + 1;
+    const NemochonkResidentFit wsl_partial =
+        nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, 27ULL << 30, kNemochonkResidentHeadroomBytes, min_partial);
+    check(!wsl_partial.fits() && wsl_partial.fits_partial() && wsl_partial.partial_slots == (23ULL << 30) / kRecord,
+          "27 GiB less 4 GiB headroom: 23 GiB of slots");
+    const NemochonkExpertChoice partial = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, wsl_partial);
+    check(partial.resident && partial.max_slots == wsl_partial.partial_slots && has(partial.reason, "partial") && has(partial.reason, "artifact file"),
+          "auto picks a partial resident placement and says so");
+    const NemochonkExpertChoice forced_partial = choose_nemochonk_expert_mode(NemochonkExpertMode::Resident, wsl_partial);
+    check(forced_partial.resident && forced_partial.max_slots == wsl_partial.partial_slots && has(forced_partial.reason, "forced"),
+          "forced resident accepts a partial placement");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::File, wsl_partial).resident, "file still forces the file-backed mode");
+    // Below the minimum: file-backed under auto, refused when forced. A full fit is never partial.
+    const NemochonkResidentFit scarce = nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, (4ULL << 30) + std::uint64_t(min_partial - 1) * kRecord,
+                                                               4ULL << 30, min_partial);
+    check(!scarce.fits_partial() && scarce.partial_slots == 0 && !choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, scarce).resident,
+          "one slot short of the minimum: file-backed");
+    check(has(refusal([&] { (void)choose_nemochonk_expert_mode(NemochonkExpertMode::Resident, scarce); }), "NINFER_NEMOCHONK_EXPERTS=resident"),
+          "forced resident below the minimum is refused");
+    const NemochonkResidentFit roomy = nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, 56ULL << 30, kNemochonkResidentHeadroomBytes, min_partial);
+    check(roomy.fits() && !roomy.fits_partial() && choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, roomy).max_slots == 0,
+          "when every record fits, the placement is full");
+
     // The headroom decides at the margin; no VRAM means every record pinned; VRAM for every record pins nothing.
     const std::uint64_t pinned = host64.pinned_bytes;
     check(nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, pinned + (4ULL << 30), 4ULL << 30).fits() &&

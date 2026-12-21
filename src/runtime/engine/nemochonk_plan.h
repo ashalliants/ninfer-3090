@@ -37,12 +37,15 @@ inline constexpr std::uint32_t kNemochonkCheckpointsPerLane = 2;
 
 // Resident expert mode (models/nemochonk/execution/resident_experts.h): every routed-expert record addressable from the
 // device at once, the hottest in device frames and the rest in pinned RAM slots, so no expert id goes to the host
-// during a forward call and decode rounds run as CUDA graphs. It needs RAM for every record no frame holds (about
-// 38 GiB of the 47.9 GiB with 10 GiB of frames): a 64 GB Windows host has it, WSL's 30 GB does not. Otherwise the
-// file-backed cache (FileExpertSource) serves the experts, synchronizing once per MoE block.
+// during a forward call and decode rounds run as CUDA graphs. Fully resident, it pins RAM for every record no frame
+// holds (about 33 GiB with 11 GiB of frames). When less RAM is available it is partial: it pins what fits less the
+// headroom, and the coldest records stay in the artifact file, faulted in by the device when a call routes one. A
+// pin the OS refuses part way (Windows locks only about its free memory less 7-10 GB) keeps what it got, less the
+// headroom, the same way. Below ExpertPlacement::min_partial_slots the file-backed cache (FileExpertSource) serves
+// the experts, synchronizing once per MoE block.
 //
-// NINFER_NEMOCHONK_EXPERTS picks the mode: auto (the default: resident when it fits), resident (refused when it does
-// not fit), file.
+// NINFER_NEMOCHONK_EXPERTS picks the mode: auto (the default: resident, partial if need be, when the RAM allows it),
+// resident (refused when not even a partial placement fits), file.
 inline constexpr const char* kNemochonkExpertModeEnv = "NINFER_NEMOCHONK_EXPERTS";
 enum class NemochonkExpertMode : std::uint8_t { Auto, Resident, File };
 // RAM slots beyond one per record outside the frames: room for records leaving the frames (demotions) while the
@@ -79,11 +82,18 @@ struct NemochonkResidentFit {
     std::uint64_t pinned_bytes    = 0;
     std::uint64_t available_bytes = 0; // physical RAM available now
     std::uint64_t headroom_bytes  = 0;
+    // A partial placement when the full one does not fit: the slots that fit in the available RAM less the headroom,
+    // or 0 when that is below min_partial_slots (or the caller allows no partial placement).
+    std::uint32_t partial_slots     = 0;
+    std::uint32_t min_partial_slots = 0;
     [[nodiscard]] bool fits() const noexcept { return pinned_bytes + headroom_bytes <= available_bytes; }
+    [[nodiscard]] bool fits_partial() const noexcept { return !fits() && partial_slots != 0; }
 };
 
+// `min_partial_slots`: ExpertPlacement::min_partial_slots for the options in use; 0 considers no partial placement.
 [[nodiscard]] inline NemochonkResidentFit nemochonk_resident_fit(std::uint32_t keys, std::uint64_t slot_bytes, std::uint64_t frame_budget_bytes,
-                                                                 std::uint64_t available_bytes, std::uint64_t headroom_bytes) noexcept {
+                                                                 std::uint64_t available_bytes, std::uint64_t headroom_bytes,
+                                                                 std::uint32_t min_partial_slots = 0) noexcept {
     NemochonkResidentFit fit;
     fit.records_bytes   = std::uint64_t(keys) * slot_bytes;
     fit.frames          = slot_bytes == 0 ? 0 : static_cast<std::uint32_t>(std::min<std::uint64_t>(keys, frame_budget_bytes / slot_bytes));
@@ -93,6 +103,12 @@ struct NemochonkResidentFit {
     fit.pinned_bytes    = std::uint64_t(fit.slots) * slot_bytes;
     fit.available_bytes = available_bytes;
     fit.headroom_bytes  = headroom_bytes;
+    fit.min_partial_slots = min_partial_slots;
+    if (min_partial_slots != 0 && slot_bytes != 0 && !fit.fits()) {
+        const std::uint64_t room = available_bytes > headroom_bytes ? (available_bytes - headroom_bytes) / slot_bytes : 0;
+        const auto slots         = static_cast<std::uint32_t>(std::min<std::uint64_t>(room, fit.slots));
+        fit.partial_slots        = slots >= min_partial_slots ? slots : 0;
+    }
     return fit;
 }
 
@@ -107,7 +123,8 @@ struct NemochonkResidentFit {
 
 struct NemochonkExpertChoice {
     bool resident = false;
-    std::string reason; // for the startup log
+    std::uint32_t max_slots = 0; // resident: the RAM slots to pin (0: every record outside the frames)
+    std::string reason;          // for the startup log
 };
 
 // Picks the expert mode. Throws std::runtime_error, naming NINFER_NEMOCHONK_EXPERTS, --ram-headroom-mib and the memory
@@ -117,17 +134,23 @@ inline NemochonkExpertChoice choose_nemochonk_expert_mode(NemochonkExpertMode mo
                                 dsv4_gib(fit.frame_bytes) + "), " + dsv4_gib(fit.pinned_bytes) + " of pinned RAM for the rest, " +
                                 dsv4_gib(fit.headroom_bytes) + " RAM headroom, " + dsv4_gib(fit.available_bytes) + " of RAM available";
     if (mode == NemochonkExpertMode::File) {
-        return {false, std::string("file-backed (") + kNemochonkExpertModeEnv + "=file)"};
+        return {false, 0, std::string("file-backed (") + kNemochonkExpertModeEnv + "=file)"};
     }
     if (fit.fits()) {
-        return {true, std::string("resident (") + numbers + (mode == NemochonkExpertMode::Resident ? "; forced" : "") + ")"};
+        return {true, 0, std::string("resident (") + numbers + (mode == NemochonkExpertMode::Resident ? "; forced" : "") + ")"};
+    }
+    if (fit.fits_partial()) {
+        return {true, fit.partial_slots,
+                "resident, partial: " + dsv4_gib(std::uint64_t(fit.partial_slots) * (fit.slots == 0 ? 0 : fit.pinned_bytes / fit.slots)) +
+                    " of pinned RAM, the rest read from the artifact file when routed (" + numbers +
+                    (mode == NemochonkExpertMode::Resident ? "; forced" : "") + ")"};
     }
     if (mode == NemochonkExpertMode::Resident) {
         throw std::runtime_error(std::string(kNemochonkName) + ": " + kNemochonkExpertModeEnv + "=resident does not fit: " + numbers +
                                  ". Free RAM, lower --ram-headroom-mib, or unset " + kNemochonkExpertModeEnv +
                                  " to read the experts from the artifact file instead");
     }
-    return {false, "file-backed: resident mode does not fit (" + numbers + ")"};
+    return {false, 0, "file-backed: resident mode does not fit, not even partially (" + numbers + ")"};
 }
 
 // Throws std::invalid_argument naming the flag to change for every option NemoChonk does not serve: more than
