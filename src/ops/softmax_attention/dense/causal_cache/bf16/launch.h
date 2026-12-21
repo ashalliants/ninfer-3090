@@ -12,7 +12,8 @@ void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               const Tensor& table_rows, float scale, std::uint32_t sliding_window,
                               PagedKVBatchLayerView cache,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
-                              Tensor& out, DeviceExecutionView execution);
+                              Tensor& out, DeviceExecutionView execution,
+                              const unsigned long long* tree_masks = nullptr);
 void bf16_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,
                               std::uint32_t sliding_window, const PagedKVLayerView& cache,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,

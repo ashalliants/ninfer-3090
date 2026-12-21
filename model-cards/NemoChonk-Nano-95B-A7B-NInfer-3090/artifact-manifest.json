@@ -1,0 +1,291 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 2,
+  "artifact": {
+    "filename": "nemochonk-mxfp4.ninfer",
+    "bytes": 32000000000,
+    "sha256": "321ba2d08c948ca6b72210a4bfce671cf7262ca61cc87c35e4089c92ac69867e",
+    "parts": [
+      {
+        "filename": "nemochonk-mxfp4.ninfer.part-0001",
+        "bytes": 27800478464,
+        "sha256": "4ac117965b60cb62cb495237d2a70075ce7f100b6985ed0df55d05ff44a1da62"
+      }
+    ],
+    "total_bytes": 59800478464,
+    "container_version": 3,
+    "artifact_id": "6adf31283a8545fdb4f6bb2e7cef4664",
+    "architecture": "NemoChonkForCausalLM",
+    "name": "NemoChonk-Nano-95B-A7B",
+    "components": {
+      "text": {
+        "config": {
+          "architectures": [
+            "NemoChonkForCausalLM"
+          ],
+          "model_type": "nemochonk_text",
+          "hidden_size": 3072,
+          "vocab_size": 262144,
+          "max_position_embeddings": 1048576,
+          "rms_norm_eps": 1e-05,
+          "blocks": [
+            {
+              "mixer": "gdp",
+              "ffn": "dense"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "dense"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "none"
+            },
+            {
+              "mixer": "dsa",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "moe"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "dense"
+            },
+            {
+              "mixer": "gdp",
+              "ffn": "dense"
+            }
+          ],
+          "wide_residual": {
+            "streams": 3,
+            "max_forget": 0.1
+          },
+          "gdp": {
+            "heads": 24,
+            "key_dim": 128,
+            "value_dim": 64,
+            "conv_kernel": 4,
+            "householder": 3
+          },
+          "attention": {
+            "heads": 16,
+            "head_dim": 256,
+            "kv_fp8": true
+          },
+          "indexer": {
+            "heads": 4,
+            "head_dim": 128,
+            "top_k": 2048,
+            "norm_eps": 1e-06,
+            "fp8": true
+          },
+          "ffn": {
+            "intermediate_size": 12288,
+            "relu2_clamp": 16.0
+          },
+          "moe": {
+            "experts": 512,
+            "top_k": 10,
+            "routed_scale": 3.16,
+            "expert_intermediate": 4096,
+            "latent": 768
+          },
+          "mtp": {
+            "layers": 1,
+            "depth": 3,
+            "kv_fp8": false,
+            "indexer_fp8": true
+          },
+          "unembedding_fp32": true
+        },
+        "resources": {
+          "tokenizer.json": "resource/text/tokenizer.json",
+          "tokenizer_config.json": "resource/text/tokenizer_config.json",
+          "chat_template.jinja": "resource/text/chat_template.jinja",
+          "generation_config.json": "resource/text/generation_config.json"
+        }
+      },
+      "mtp": {
+        "config": {
+          "layers": 1,
+          "depth": 3
+        },
+        "target": "text"
+      }
+    }
+  },
+  "source": {
+    "base": {
+      "repo_id": "mistralai/NemoChonk-Nano-95B-A7B",
+      "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+      "license": "Mistral 5 Ecosystem Open-Weight License (LICENSE.md)",
+      "used_for": "Every weight (routed experts MXFP4 byte for byte; MXFP8 linears as their coded values in BF16; the rest BF16 and FP32 as shipped), the MTP layer, params.json and the Tekken tokenizer (tekken.json)"
+    }
+  },
+  "conversion": {
+    "recipe_id": "nemochonk",
+    "converter": "ninfer-v3",
+    "converter_repository": "https://github.com/ashalliants/ninfer-3090",
+    "command": "python3 -m tools.convert --model NemoChonk-Nano-95B-A7B --recipe nemochonk --components text,mtp --device cpu --name NemoChonk-Nano-95B-A7B --out nemochonk-mxfp4.ninfer",
+    "report": "nemochonk-mxfp4.ninfer.conversion.json"
+  },
+  "runtime": {
+    "repository": "https://github.com/ashalliants/ninfer-3090",
+    "cuda_architecture": "sm_86",
+    "routed_experts": "read from the artifact through a pinned RAM cache and a VRAM tier"
+  },
+  "inventory": {
+    "objects": 1114,
+    "tensors": 1110,
+    "resources": 4,
+    "uses": 472,
+    "formats": {
+      "mxfp4": 29,
+      "bf16": 1052,
+      "fp32": 29
+    },
+    "layouts": {
+      "mxfp4_up_down_record_v1": 29,
+      "contiguous_le_v1": 1081
+    },
+    "methods": {
+      "import_mxfp4_records": 29,
+      "cast_direct": 1081
+    },
+    "payload_bytes": 59800204032
+  }
+}

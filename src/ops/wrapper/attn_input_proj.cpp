@@ -9,6 +9,7 @@
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "ops/attn_input_proj/bf16/bf16_attn_input_plan.h"
 #include "ops/attn_input_proj/fp8/fp8_attn_input_plan.h"
+#include "ops/attn_input_proj/ggml/ggml_attn_input_split.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.h"
 #include "ops/attn_input_proj/q8/q8_attn_input_plan.h"
@@ -160,8 +161,9 @@ std::size_t fp_attention_with_cublas_bytes(std::size_t own, std::int32_t parent_
 }
 
 // A GGML block parent (detail::kGgmlAttentionInputShapes): one Linear of the whole parent into a
-// workspace plane [rows, T], whose column segments are the q, k, gate and v rows in that order, then
-// one strided copy per destination. The Linear validates the weight and admits the policy (A8).
+// workspace plane [rows, T], whose column segments are the q, k, gate and v rows in that order,
+// then one kernel that splits the plane into the four destinations (detail::ggml_attn_input_split,
+// which says why not strided copies). The Linear validates the weight and admits the policy (A8).
 void ggml_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
                         Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
                         cudaStream_t stream) {
@@ -185,17 +187,10 @@ void ggml_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor
     auto scope   = workspace->scope();
     Tensor plane = workspace->alloc(DType::BF16, {weight.n, cols});
     linear(x, weight, plane, policy, *workspace, stream);
-    constexpr std::size_t kBytes = sizeof(std::uint16_t);
-    const auto* source           = static_cast<const unsigned char*>(plane.data);
-    const std::size_t pitch      = static_cast<std::size_t>(weight.n) * kBytes;
-    std::size_t offset           = 0;
-    for (Tensor* destination : {&q, &k, &gate, &v}) {
-        const std::size_t width = static_cast<std::size_t>(destination->ne[0]) * kBytes;
-        CUDA_CHECK(cudaMemcpy2DAsync(destination->data, width, source + offset, pitch, width,
-                                     static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
-                                     stream));
-        offset += width;
-    }
+    detail::ggml_attn_input_split(
+        static_cast<const __nv_bfloat16*>(plane.data), q_rows, kv_rows, cols,
+        static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+        static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data), stream);
 }
 
 void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,

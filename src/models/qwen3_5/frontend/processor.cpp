@@ -1291,6 +1291,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                  std::to_string(maximum_prompt_tokens));
     }
     output.starts_in_reasoning         = rendered.starts_in_reasoning;
+    output.thinking_off_unsupported    = rendered.thinking_off_unsupported;
     output.continuation_content        = rendered.continuation_content;
     output.input_ids                   = std::move(encoded.input_ids);
     output.rewrite_checkpoint          = encoded.rewrite_checkpoint;

@@ -1,4 +1,6 @@
 #include "artifact/binder.h"
+#include "artifact/file_io.h"
+#include "artifact/framing.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
 #include "artifact/formats.h"
@@ -8,10 +10,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <random>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -367,6 +375,75 @@ void v41_flash_records() {
         "a K-quant down over an intermediate size of 640 was accepted");
 }
 
+// Several threads read one InputFile at once, buffered and direct, at random offsets: every read returns
+// exactly its own bytes. On Windows both handles are overlapped and each request waits on its own event;
+// a request that woke on another's completion would return a wrong count or bytes not yet read.
+void concurrent_reads() {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("ninfer_concurrent_reads_" + std::to_string(std::random_device{}()) + ".bin");
+    constexpr std::size_t kBytes = 16U << 20U;
+    const auto byte_at           = [](std::uint64_t offset) {
+        return static_cast<std::byte>((offset * 2654435761ULL) >> 24U);
+    };
+    {
+        std::vector<std::byte> data(kBytes);
+        for (std::size_t i = 0; i < kBytes; ++i) { data[i] = byte_at(i); }
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(kBytes));
+        require(out.good(), "could not write the concurrent-read file");
+    }
+    std::atomic<int> failures{0};
+    {
+        const InputFile file(path);
+        require(file.bytes() == kBytes, "concurrent-read file has the wrong size");
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t] {
+                std::mt19937_64 random(t + 1);
+                // Direct reads need an aligned buffer: over-allocate and align by hand.
+                std::vector<std::byte> storage((1U << 20U) + kPayloadAlignment);
+                auto* aligned = reinterpret_cast<std::byte*>(
+                    (reinterpret_cast<std::uintptr_t>(storage.data()) + kPayloadAlignment - 1) &
+                    ~std::uintptr_t{kPayloadAlignment - 1});
+                for (int i = 0; i < 200 && failures.load() == 0; ++i) {
+                    const bool direct = (i % 2) == 1;
+                    std::size_t count = 0;
+                    std::uint64_t offset = 0;
+                    if (direct) {
+                        const std::uint64_t blocks = kBytes / kPayloadAlignment;
+                        count  = kPayloadAlignment * (1 + random() % 256);
+                        offset = kPayloadAlignment * (random() % (blocks - count / kPayloadAlignment + 1));
+                    } else {
+                        count  = 1 + random() % (1U << 20U);
+                        offset = random() % (kBytes - count + 1);
+                    }
+                    const std::span<std::byte> destination(aligned, count);
+                    std::fill(destination.begin(), destination.end(), std::byte{0x5A});
+                    try {
+                        if (direct) {
+                            if (file.read_direct(offset, destination) != count) { ++failures; }
+                        } else {
+                            file.read_exact(offset, destination);
+                        }
+                    } catch (const std::exception&) {
+                        ++failures;
+                        continue;
+                    }
+                    for (std::size_t k = 0; k < count; ++k) {
+                        if (destination[k] != byte_at(offset + k)) {
+                            ++failures;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) { thread.join(); }
+    }
+    std::filesystem::remove(path);
+    require(failures.load() == 0, "a concurrent read returned the wrong bytes or count");
+}
+
 void invalid_directories() {
     Fixture fixture;
     const auto bad = [&](auto mutate) {
@@ -430,6 +507,7 @@ int main(int argc, char** argv) {
         ggml_geometry();
         v41_flash_records();
         invalid_directories();
+        concurrent_reads();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);

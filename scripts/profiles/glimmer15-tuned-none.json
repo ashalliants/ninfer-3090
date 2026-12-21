@@ -1,5 +1,6 @@
 {
   "kv-dtype": "bf16",
+  "prefill-chunk": 4096,
   "vram-headroom-mib": 1024,
   "max-pending-requests": 16,
   "pending-timeout-ms": 600000

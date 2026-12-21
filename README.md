@@ -119,7 +119,7 @@ Decode is one stream unless the column says otherwise.
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | RTX 3090 | 32,768 tested | not measured | v0.24.0, the published build (newer builds measured 1-2% faster on this file with MTP2; [UD-IQ4_XS](docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06) is faster again): **220.3 tok/s** on code, 236.6 thinking, 199.7 story, 203.0 Chinese, 194.5 French (MTP2, 600 tokens, one request, WSL, 315 W; throttle sampled only at the end of each run, not yet validated as thermal-clean); 129 plain (one story run, measured before the in-place expert decode); **with RadixArk's DFlash2 drafter beside MTP, 223.6 tok/s against 206.2 with MTP2 alone** on a newer prompt set (greedy mean of five prompts, same sitting): 312.9 on a word problem (+34%), 271.7 on maths (+21%), 231.2 French (+10%), but 4-5% slower on code and story, output identical (315 W, throttle sampled through the run, power cap only); [conditions](model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#measurements), [DFlash2](model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp) | |
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | Tesla V100 32 GB | 262,144 tested | **4,840 tok/s** at 7.9K, 4,839 at 28.9K (`--prefill-chunk 4096 --prefill-batch-tokens 4096`, MTP2, 200 W; 3,165 and 2,989 before the volta-revival-35B port) | **305.6 tok/s** greedy returning an edited file (DFlash2 + MTP + n-gram copies, against 263.4 without), 193.2 code, 104.6 story (262,144 context, 200 W); the batch preset (MTP2 + n-gram copies, no drafter, one request) **509 tok/s** on an edited Python file and 513 on a shell script, against 195 and 194 without copies (2026-12-16); [conditions](docs/tesla-v100.md#qwen4-35b-a3b) | batch labelling: **7.79-8.21 requests/s** with 8 in flight (`--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto`, MTP2, 200 W), against 4.82-4.85 without batching and 6.67 for Qwen3.6-35B-A3B on the same job; 5.37-5.38 one at a time; [conditions](docs/tesla-v100.md#qwen4-35b-a3b) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **154,624** plain, 65,536 with DFlash2 (BF16 KV, `--fit-context 32768`; `--vram-headroom-mib 1024` plain) | 1.16k tok/s at 4.5K | **125.5 tok/s** on chat (8 prompts, 1,024 tokens), **203.8** on code, 107.1 prose (DFlash2 15/7 adaptive + n-gram copies, 315 W, WSL); 48.1 plain | one request at a time |
+| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **134,144** plain, 65,536 with DFlash2 (BF16 KV, `--fit-context 32768`, `--prefill-chunk 4096`; `--vram-headroom-mib 1024` plain) | **2.61k tok/s** at 4.5K and 17K (2.52k with DFlash2), cuBLAS int8 with rotated weights and activations, KLD unchanged | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
 | **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 112.5 average over 12 chats, 79.8 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
 RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,
@@ -181,7 +181,7 @@ requests are not guaranteed.
 - [Quick start](#quick-start) — download, fetch a model, run
 - [Building from source](#building-from-source)
 - [Features](#features) and [serving APIs](#serving-apis)
-- [Models](#models), including [Inkling-2-Mini](#inkling-2-mini-new-v100-and-rtx-3090) (new, V100 and RTX 3090) and [Muse Glimmer 1.5](#muse-glimmer-15-new-rtx-3090) (new, RTX 3090)
+- [Models](#models), including [Inkling-2-Mini](#inkling-2-mini-new-v100-and-rtx-3090) (new, V100 and RTX 3090), [Muse Glimmer 1.5](#muse-glimmer-15-new-rtx-3090) (new, RTX 3090) and [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b-mistral-5-nano-preview-rtx-3090) (preview, RTX 3090)
 - [Performance on an RTX 3090](#performance-on-an-rtx-3090), starting with the [latest benchmarks](#latest-benchmarks)
 - [Tesla V100](docs/tesla-v100.md) — building, running and measured performance on `sm_70`
 - [Choosing a KV format](#choosing-a-kv-format)
@@ -249,7 +249,8 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 | `NINFER_SPEC=mtp` + `run qwen38-27b` | Qwen3.8-27B at the full 262K with two lanes, MTP3 instead of DFlash2 |
 | `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
-| `run glimmer15` | Meta's Muse Glimmer 1.5 30B: one user, DFlash2 15/7 with n-gram copies, 64K context, text only (`NINFER_SPEC=none`: up to 154,624 tokens, slower decode) |
+| `run glimmer15` | Meta's Muse Glimmer 1.5 30B: DFlash2 15/7 with n-gram copies, 64K context, text only; `NINFER_CONCURRENCY=N` serves N requests at once (`NINFER_SPEC=none`: up to 134,144 tokens, slower decode) |
+| `run nemochonk` | **Preview.** Mistral 5 NemoChonk-Nano-95B-A7B from the official MXFP4 weights: one request, 64K context, text only, routed experts streamed from the model file (keep it on NVMe). See [NemoChonk](#nemochonk-nano-95b-a7b-mistral-5-nano-preview-rtx-3090) |
 | `run qwen38-27b int8` | Reference profile: one user, INT8 KV (the quality default), 64K context |
 | `run qwen38-27b c8` | Reference profile: eight lanes at 8K, highest aggregate throughput |
 | `run.bat qwen38-flash-next` | **Preview, Windows.** Qwen3.8-Flash-Next from the IQ2_XS GGUF: one user, 32K, MTP speculation with the drafter artifact, images with the vision artifact; needs ~38 GiB of free host RAM (~40 with images). See [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) |
@@ -684,10 +685,11 @@ a 24 GB card and the server can reuse fast CUDA Graphs instead of rebuilding wor
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/tree/32968213d0d64711b23333074e4a13ed751fc937) | 23.58 GiB + a 10.90 GiB n-gram volume | Unsloth's Dynamic UD-Q4_K_XL GGUF (Q4_K/Q5_K/Q6_K experts) with the MTP drafter (Qwen's 2026-12-07 update since that day; re-download an older copy), text only, measured under WSL with 32 GB of RAM with the earlier drafter (NOT RE-MEASURED with the update). See the [model card](model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md); `download-model qwen4-35b-a3b-q4-k-xl` fetches it |
 | **Qwen4-35B-A3B, UD-IQ4_XS** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/tree/e5aed9bde549e1bcf980d2ac4f7ca9fefc703494) | 19.47 GiB + a 10.90 GiB n-gram volume | Unsloth's Dynamic UD-IQ4_XS GGUF (IQ4_XS/Q4_K experts, all resident in VRAM) with the MTP drafter (Qwen's 2026-12-07 update since that day; re-download an older copy), text only, measured under WSL with 32 GB of RAM: **269.3 tok/s** with DFlash2 beside MTP, 248.6 with MTP2, 171.4 with no drafts (five-prompt greedy mean, 315 W, the earlier drafter; NOT RE-MEASURED with the update). See the [model card](model-cards/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/README.md); `download-model qwen4-35b-a3b-iq4-xs` fetches it. |
 | **Qwen4-35B-A3B** (new, Tesla V100) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100/tree/ba1040f43473854ca29ca16da799b73b05ca73fe) | 39.5 GB in two files + a 21.8 GB n-gram volume + RadixArk's 0.8 GB DFlash2 drafter | Qwen's 35B-A3B MoE from Unsloth's Q8_0 GGUF, streamed from Hugging Face during conversion, with the MTP drafter (Qwen's 2026-12-07 update since that day: MTP3 alone +12% on the V100; re-download an older copy) and the vision tower (images and video, `--vision`); the download adds RadixArk's DFlash2 drafter (from their repository), which the launcher drafts with beside MTP. Linux, one request at a time, 1,048,576 context, 31.9 GiB of pinned host RAM for the experts. RTX 3090: NOT RUN. See the [maintainer doc](docs/maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf) |
-| **Muse Glimmer 1.5** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/tree/36da0f3a4783bcb8d763a2c7ba25631b739fd22f) | 18.25 GiB with Meta's DFlash2 drafter | Meta's 30B dense model (2026-12-18) from its INT4 QAT weights, re-encoded as Q4_K without re-rounding a code, so the artifact holds the weights as trained. With Meta's DFlash2 drafter for `--spec dflash2` (2.6x on chat), its wide projections at Q4_K. Text only, one request at a time, BF16 KV. KL divergence 0.0008 against an FP32 reference of the same weights. See the [maintainer doc](docs/maintainer/glimmer-model.md) |
+| **Muse Glimmer 1.5** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/tree/36da0f3a4783bcb8d763a2c7ba25631b739fd22f) | 18.25 GiB with Meta's DFlash2 drafter | Meta's 30B dense model (2026-12-18) from its INT4 QAT weights, re-encoded as Q4_K without re-rounding a code, so the artifact holds the weights as trained. With Meta's DFlash2 drafter for `--spec dflash2` (3.3x on chat), its wide projections at Q4_K. Text only, BF16 KV, one or several requests at once. KL divergence 0.0008 against an FP32 reference of the same weights. See the [maintainer doc](docs/maintainer/glimmer-model.md) |
+| **NemoChonk-Nano-95B-A7B** (preview, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090/tree/cf8e8183b97d1158ed2d73a0025a08dcf0506689) | 55.69 GiB in two files | Mistral 5 Nano Preview (95.2B total, 6.7B active) from Mistral's official MXFP4 checkpoint, converted losslessly: the routed experts byte for byte, the MXFP8 linears as their coded values. About 10 GB of dense weights on the card; the 44.6 GiB of routed experts are streamed from the artifact through a pinned RAM cache and a VRAM tier. One request at a time, text only. Speed figures are coming. See the [model card](model-cards/NemoChonk-Nano-95B-A7B-NInfer-3090/README.md) |
 
 `download-model qwen38-27b`, `qwen38-27b-qad`, `bonsai2-27b`, `qwen36-35b-a3b`, `qwen36-27b`, `inkling2-mini`, `qwen4-35b-a3b`, `qwen4-35b-a3b-q4-k-xl`, `qwen4-35b-a3b-iq4-xs` or `glimmer15` (`.bat` on Windows, `.sh` on Linux)
-fetches the pinned revision into `models/` and verifies it. `download-model qwen38-flash-next`
+fetches the pinned revision into `models/` and verifies it (`download-model nemochonk` fetches NemoChonk's two files). `download-model qwen38-flash-next`
 fetches the Flash-Next model, its second file and the n-gram volume the same way (`qwen38-flash-next-iq3`
 fetches the UD-IQ3_XXS build, which reuses the same volume if it is already there), and `download-model qwen4-35b-a3b` does the same for Qwen4-35B-A3B and its own 21.8 GB volume; it asks which folder the volume goes in (`NINFER_NGRAM_DIR` answers in advance), because the volume is
 read on every prompt and an NVMe drive prefills 1.1-1.4x faster than a SATA SSD. **Optional bundles cost nothing in VRAM
@@ -715,6 +717,27 @@ app `download-qwen36-35b-v2` tracks upstream `main` to try a newer artifact than
 so it has no size or hash to check and cannot safely resume. It writes to its own filename, refuses
 to resume, and is not the artifact the tests or the published figures use.
 
+### NemoChonk-Nano-95B-A7B (Mistral 5 Nano, preview, RTX 3090)
+
+Mistral's [NemoChonk-Nano-95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B) (Mistral 5 Nano
+Preview) is a 95.2B mixture-of-experts model with 6.7B parameters active per token, which Mistral sizes for one
+H100. NInfer runs it on one RTX 3090 from Mistral's own MXFP4 weights, converted without re-quantizing anything
+([model card](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090)): about 10 GB of dense weights
+stay on the card, and the 44.6 GiB of routed experts are read from the artifact as tokens need them, through a
+pinned RAM cache (8 GiB by default) and a VRAM tier for the most-used ones. Keep the model on an NVMe drive.
+
+```
+scripts/download-model.sh nemochonk        # scripts\download-model.bat nemochonk on Windows
+scripts/run.sh nemochonk                   # scripts\run.bat nemochonk
+```
+
+The launcher serves one request at a time with 65,536 tokens of context (`NINFER_CONTEXT` changes it,
+`NINFER_EXPERT_CACHE_MIB` sizes the RAM cache), text only, with reasoning effort (low, high, max) and tool calls
+as Mistral's template defines them. Speed figures are coming. The model's architecture and the state of its
+support are in the [maintainer doc](docs/maintainer/nemochonk-model.md); its license is Mistral's
+[Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B/blob/main/LICENSE.md),
+which asks for a commercial license from Mistral for serving it to third parties as a service.
+
 ### Muse Glimmer 1.5 (new, RTX 3090)
 
 Meta's Muse Glimmer 1.5 (2026-12-18), a 30B dense model, runs from Meta's own INT4 quantization-aware
@@ -729,21 +752,27 @@ scripts/download-model.sh glimmer15        # scripts\download-model.bat glimmer1
 scripts/run.sh glimmer15                   # scripts\run.bat glimmer15
 ```
 
-That decodes 2.6x faster than without the drafter: 125.5 tok/s over eight chats, 203.8 on code and 107.1
-on prose, at 65,536 tokens of context. It is this command (the launcher adds the context fit):
+That decodes 3.3x faster than without the drafter: 162.5 tok/s over eight chats and 253.1 on code, at
+65,536 tokens of context. It is this command (the launcher adds the context fit):
 
 ```
-ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 \
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
     --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
 ```
 
-`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: 154,624 tokens at 48.1
-tok/s, with prefill at 1.16k tok/s. Its profile keeps 1 GiB of the card free, which matters under WSL
+`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: 134,144 tokens at 49.2
+tok/s, with prefill at 2.61k tok/s (`NINFER_PREFILL_CHUNK=1024`: 146,432 tokens, prefill 1.97k). Its profile keeps 1 GiB of the card free, which matters under WSL
 and Windows, where the default lets the KV pool spill into system RAM. To build the artifact yourself,
 convert Meta's checkpoint ([steps](docs/maintainer/glimmer-model.md#weights)).
 
+`NINFER_CONCURRENCY=4 scripts/run.sh glimmer15` serves four requests at once from one shared KV pool,
+prefill and decode batched together: 446 tok/s in all with DFlash2 (140 each), 486 at eight lanes, and
+2.78k tok/s of prefill across four prompts arriving together. From three lanes the launcher drafts 7
+tokens a round, and from five it prefills in 1,024-token chunks so DFlash2 fits beside the extra lanes
+on a 24 GB card ([measurements](docs/performance.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)).
+
 The target verifies every token. Its verify linears read each weight once for all 16 columns on the
-int8 tensor cores, which halves a verify layer's time; the drafter's wide projections run on the same
+int8 tensor cores, which halves a verify layer's time (up to 64 columns, so several requests verify in one batch); the drafter's wide projections run on the same
 kernel, and the engine switches between 15 and 7 drafts by recent acceptance. Text only for now. Tool calls, reasoning effort (`low` to `xhigh`) and the full
 chat template work as Meta's reference does ([maintainer doc](docs/maintainer/glimmer-model.md)).
 

@@ -17,33 +17,166 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
+
+A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at
+each of 15 positions and a score for every (previous candidate, candidate) pair. The chain verified the
+one path the selector walked; the round now verifies the 15 most probable nodes of that lattice, best
+first, in the same 16 target columns, and accepts the longest branch the target's argmax follows
+(`--draft-tree auto`, the default; [how it works](maintainer/dflash.md#tree-verification)). Each column
+attends to its ancestors only, through a 64-bit ancestor mask per column in the BF16 attention kernel,
+and the accepted path's logits, hidden, drafter features and cache rows then move into the chain's
+places, so acceptance and publication are unchanged. Sampled, penalised and constrained requests keep
+the chain.
+
+One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, `--spec dflash2 --draft-tokens 15
+--adaptive-draft-tokens 7 --ngram-draft-tokens 15`, A B B A against `--draft-tree off` on the same binary,
+throttle sampled every second (the one thermal-slowdown sample fell in the last two seconds of B2):
+
+| | chain (A1 / A2) | tree (B1 / B2) | |
+|---|---:|---:|---:|
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 146.0 / 145.2 tok/s | **162.5 / 162.3** | +11% |
+| tokens a round (drafts accepted) | 3.66 (29%) | 4.16 (32%) | |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | 227.7 / 225.5 | **253.1 / 252.5** | +12% |
+| Prose, a 300-word explanation | 171.4 / 170.2 | **197.9 / 197.8** | +16% |
+
+Over 60 greedy prompts (20 each of HumanEval, GSM8K and MT-Bench, effort `high`, up to 1,024 tokens):
+
+| | HumanEval | GSM8K | MT-Bench |
+|---|---:|---:|---:|
+| tokens a round, chain | 4.97 | 5.20 | 3.03 |
+| tokens a round, tree | **5.58** | **5.93** | **3.41** |
+| decode, chain | 187.2 tok/s | 189.2 | 118.5 |
+| decode, tree | **202.4** | **208.5** | **131.3** |
+
+Several lanes (the LRU prompt, launcher flags): four greedy lanes measured 463-476 tok/s in all
+against 423-455 with the chain. Sampled requests keep the chain, so the temperature-1 figures in the
+next section are unchanged (measured the same within noise at 2 and 4 lanes).
+
+Every token is still the target's argmax for its own prefix. Text can differ from a chain run where
+two candidates are tied, as it does between draft lengths (K = 7 and K = 15 chains gave the same text
+on 4 of 12 prompts). The masked attention sums the same keys in another grouping. A logit dump showed
+the target's top-1/top-2 gap at each of 12 first differing tokens was 0 to 0.25, in both runs: zero to
+two BF16 steps at that scale, against a median gap of 4.9.
+
+Offline, on 12,271 recorded greedy rounds at K = 15, the chain accepted 4.23 tokens a round, a 15-node
+tree 4.86, 31 nodes 5.31 and 63 nodes 5.64; the best path through the whole lattice would accept 6.74.
+Wider trees need a wider verify: each verify linear costs 37-44% more at 32 columns than at 16 (the
+table in the next section), against 9% more tokens a round, so the tree stays at the chain's width.
+
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5, several requests at once (2026-12-20)
+
+Glimmer now serves several requests at once, prefill and decode, through the same engine scheduler and
+shared KV pool as the other models. `NINFER_CONCURRENCY=N scripts/run.sh glimmer15` (or `run.bat`) sets
+the lanes. Two engine changes made it work and pay:
+
+- **CUDA graphs at batch widths.** The attention input's split into q, k, gate and v ran as four strided
+  2D copies, which `cudaGraphExecUpdate` cannot retarget, so `--max-concurrency` above 1 failed at
+  startup. A small split kernel replaces them (`ggml_attn_input_split.cu`, bit-exact).
+- **Verify batches of 17 to 64 columns on the small-T route.** Two or more requests verifying 8 or 16
+  drafts each made batches past the route's old 16 columns. Those went to the prefill GEMM, which pads
+  to 128-column tiles and so costs as much at 17 columns as at 128. The route now takes up to 64
+  columns (as 32- and 64-column tiles).
+
+| per call (us) | 16 columns | 17-128 columns before | 32 columns | 64 columns |
+|---|---:|---:|---:|---:|
+| FFN gate/up [39936, 6656] | 198 | 968 | 271 | 511 |
+| FFN down [6656, 19968] | 112 | 640 | 160 | 265 |
+| attention input [8704, 6656] | 54 | 215 | 78 | 137 |
+| attention output [6656, 4096] | 38 | 134 | 52 | 92 |
+
+A column's sums are the same at every width from 17 to 64 (`ninfer_linear_ggml_test`). Their error
+against the one-column reference (2.7-3.9e-5 relative RMS) matches the 16-column band's (2.7e-5), and the
+2- to 16-column calls are bit-identical to the previous kernel. The 202048-row head is not whole
+128-row tiles, so above 16 columns it stays on MMQ.
+
+Served through the launchers' defaults, under WSL at a 315 W limit, with the throttle state sampled
+every second (power cap only, peak 71 C). The request is an LRU cache with tests at temperature 1.0,
+top-p 0.95 and top-k 20 (the API's limit then; Meta's 64 is now the default, at a cost inside the noise:
+[glimmer-model.md](maintainer/glimmer-model.md)), effort `low`, up to 2,048
+tokens, with each request tagged so none shares a prefix. Aggregate is all completion tokens over the
+wall time of a wave of N requests, two waves each:
+
+| lanes | DFlash2 (launcher default) | aggregate | per request | plain (`NINFER_SPEC=none`) | context fitted |
+|---:|---|---:|---:|---:|---|
+| 1 | 15/7 adaptive + n-gram copies | 322.9 tok/s decode (median of 8) | | 49.1 | 65,536 / 134,144 |
+| 2 | 15/7 adaptive | 352-361 | 209-223 | 85-89 | 43,008 / 134,144 |
+| 4 | 7 drafts | **443-446** | 140-142 | 162-166 | 39,936 / 133,120 |
+| 8 | 7 drafts, 1,024-token prefill chunks | **483-486** | 80-82 | 257-292 | 18,432 / 132,096 |
+
+The context is one pool shared by the lanes (`--kv-capacity` equal to the context, fitted to the
+memory free at startup with `--fit-context`), so a single long request can still use all of it. At
+three or more lanes the launcher drafts 7 tokens a round: 4 lanes measured 424-437 with 7 against
+363-424 with 15/7, as a batch of 4 x 8 columns costs less than 4 x 16. DFlash2's per-lane graphs and
+buffers grow with the lanes. On a 24 GB card 5 lanes fit beside 4,096-token prefill chunks, 6 need
+2,048, and 8 fit only with 1,024 and a 16,384-token floor. From 5 lanes the launcher uses 1,024 unless
+`NINFER_PREFILL_CHUNK` is set.
+
+Prefill of simultaneous prompts (N prompts of about 3,800 tokens arriving together, one output token
+each): 2.76k tok/s for one, **2.78k aggregate for four** (2.64-2.69k plain), and 1.92-1.93k for eight
+at the 8-lane default's 1,024-token chunks.
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5 with DFlash2 (2026-12-20)
 
 Meta's DFlash2 drafter beside the INT4 target, with these engine changes:
 
 - a small-T Q4_K route for the verify linears (int8 tensor cores, every weight read once for all columns,
-  `ggml_q4k_small_t.cu`; Glimmer's shapes only), which prefetches each stage's activations one stage ahead;
+  `ggml_q4k_small_t.cu`; Glimmer's shapes only): 64-row CTAs, every stage's weights and activations
+  copied into shared memory two stages ahead;
 - `--adaptive-draft-tokens` opened to any narrow window below `--draft-tokens`;
 - the drafter's attention-output and MLP projections at GGML Q4_K (ggml's own quantizer, byte for byte), so
-  they run on the same small-T route instead of Q8.
+  they run on the same small-T route instead of Q8;
+- a prefill Q4_K GEMM at the same shapes beyond 16 columns, all but the vocabulary head (`ggml_q4k_gemm.cu`;
+  its 202,048 rows are not whole 128-row tiles, so it keeps MMQ): MMQ's Q8_1 activations,
+  each 32-value sub-block's sum exact in int32 and scaled once, and Glimmer's unit sub-block scales
+  skipped, so the FFN gate/up runs at 105 TOP/s against MMQ's 67;
+- from 768 columns, cuBLAS int8 (`w4_cublas_prefill.cu`'s rotated form): the weight materialised as
+  int8 with one scale per row and the activations with one per token, both sides first multiplied
+  block by block by a 256-point Hadamard transform with fixed sign flips, so one scale holds a row's
+  outliers. Gate/up runs at 198 TOP/s at 4,096 columns (the GEMM 106), and the launchers prefill in
+  4,096-token chunks.
 
 One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, throttle sampled every second
 (power cap only in the timed runs).
 
 | | plain | DFlash2 15/7 + n-gram copies |
 |---|---|---|
-| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 48.19 / 47.96 tok/s | **125.53 tok/s** (29% accepted, 3.57 tokens a round) |
-| Code, an ISO 8601 parser with tests, 1,536 tokens | | **203.8 / 203.4 tok/s** |
-| Prose, a 300-word explanation | | **107.1 / 106.9 tok/s** |
-| Prefill at 4.5K / 17K (served) | 1.16k | 1.13k / 1.10k tok/s |
-| Context, `--fit-context 32768` | 154,624 (`--vram-headroom-mib 1024`) | 65,536 |
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | **49.22** / 49.00 tok/s | **142.86** / 141.69 tok/s (28% accepted, 3.65 tokens a round) |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | | **218.1** / 217.9 tok/s (see below) |
+| Prose, a 300-word explanation | | 171.6 / 163.7 tok/s (1,354 tokens) |
+| Prefill at 4.5K / 17K (served, `--prefill-chunk 4096`) | **2.61k / 2.61k** | **2.52k / 2.55k tok/s** |
+| Context, `--fit-context 32768` | 134,144 (`--vram-headroom-mib 1024`) | 65,536 |
 
 DFlash2 flags: `--spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`
-(`scripts/run.sh glimmer15`). The chat passes are interleaved, plain first then reversed
-(`tools/bench/run_chat_decode.py --reps 2`); the other DFlash2 pass, 125.77, ended with one
-thermal-slowdown sample and is set aside. Code and prose are the B arms of an A B B A run against the Q8
-drafter (196.8 / 195.6 on code, 102.9 / 102.5 on prose), with no thermal slowdown sampled; acceptance is
-the same (1,284 tokens accepted on code either way).
+(`scripts/run.sh glimmer15`). Decode figures are the build with the fused residual norms
+(`ops::rmsnorm_residual_add_rmsnorm`, 2026-12-20), two passes each, interleaved with the build before it
+(`tools/bench/run_chat_decode.py --reps 2`; chat 48.40 / 48.22 plain and 141.05 / 141.05 with DFlash2
+before, the same tokens; code 216.1 / 215.1 in an A B B A run). The fusion's output is bit-identical.
+The code prompt runs greedy, so its answer, and with it how many drafts DFlash2 gets accepted, changes whenever a route sums in another order: on this prompt 41.8% of drafts were accepted since the prefill GEMM, against 50.4% for the 235.9 tok/s measured just before it (and 47.3% one build earlier). A round costs the same; the figure moves with the answer. The prose answer also changed since the 215.8 tok/s measured earlier: it now ends at
+1,354 tokens instead of running to the limit.
+Prefill is the B1 arm of an A B B A run against the build with only the prefill GEMM (chunk 1024), a
+prompt of docs/serving.md with one output token, each profile's own context fit, with no thermal slowdown
+sampled: 1.65k / 1.60k plain before, 1.61k / 1.56k with the drafter; B2 matched B1 (2.57k-2.61k plain
+over the four prompts). By chunk, plain at 65,536 tokens: 1.99k / 1.97k at 1,024, 2.33k / 2.35k at
+2,048, 2.56k / 2.60k at 4,096. The chunk costs context without DFlash2: 154,624 tokens on the GEMM,
+146,432 / 141,312 / 134,144 with the cuBLAS route at chunk 1,024 / 2,048 / 4,096
+(`NINFER_PREFILL_CHUNK` overrides the launchers' 4,096). KLD through the prefilled half of each
+`--kld-base` chunk, against the BF16 reference:
+
+| prefill route | KLD mean | p99 | same top-1 |
+|---|---:|---:|---:|
+| MMQ | 0.000807 | 0.0040 | 98.04% |
+| Q4_K GEMM | 0.000757 | 0.0036 | 97.26% |
+| cuBLAS int8, channel equalisation (the Qwen3.8 route's form) | 0.001284 | 0.0065 | 97.46% |
+| cuBLAS int8, rotated (shipped) | **0.000757** | 0.0036 | 97.26% |
+Code and prose are the B arms of an A B B A run against that build (203.5 / 201.5 on code), with no
+thermal slowdown sampled; acceptance is the same (1,284 and 1,293 tokens accepted on code).
+
+The prose answer changed. The down projection now splits K three ways rather than four, so its sums run
+in another order, and the greedy answer took another branch at a near-tie: its reasoning counts the
+words and runs to the 1,536-token limit, text DFlash2 predicts well (the earlier build answered in 720
+tokens at 107.1 / 106.9 tok/s). The figures are not comparable; the chat prompts, which average over
+such changes, gained 11%.
 
 How the speed was reached on the code prompt, 1,536 tokens, one run each (not throttle-sampled):
 
@@ -55,19 +188,21 @@ How the speed was reached on the code prompt, 1,536 tokens, one run each (not th
 | K = 15 with an adaptive window of 7 | 194 | 104 |
 | activation prefetch in the small-T route | 197 | 103 |
 | drafter projections at GGML Q4_K | 204 | 107 |
+| 64-row CTAs, activations staged in shared memory | 236 | 216 (another answer) |
 
 The small-T route per call, against the dp4a route at 8 columns:
 
 | shape | dp4a | small-T |
 |---|---|---|
-| gate/up [39936, 6656] | 350 us | 200 us |
-| down [6656, 19968] | 352 us | 115 us |
-| attention input [8704, 6656] | 100 us | 64 us |
-| head [202048, 6656] | 1,635 us | 884 us |
+| gate/up [39936, 6656] | 350 us | 186 us |
+| down [6656, 19968] | 352 us | 108 us |
+| attention input [8704, 6656] | 100 us | 53 us |
+| head [202048, 6656] | 1,635 us | 869 us |
 
-A verify layer at 8 columns drops from 854 us to 411 us. Its columns agree with the GEMV to within one
-BF16 rounding (0.02% of values differ). The decode-path KLD against the FP32 reference is 0.000765 at
-8 and 16 columns, against 0.000791 at one.
+A verify layer at 8 columns drops from 854 us to 383 us (16 columns: 413 us). Its columns agree with the
+GEMV to within one BF16 rounding (0.02% of values differ). The decode-path KLD against the FP32
+reference is 0.000797 at 8 and 16 columns, against 0.000791 at one (0.000765 with the down projection's
+K split four ways, as before: the same sums in another order).
 
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5 at first light (2026-12-20)
 
@@ -78,8 +213,8 @@ greedy; throttle state sampled every second through the runs, power cap only.
 | | |
 |---|---|
 | Decode, chat | 48.13 / 47.97 tok/s (two passes): syv-ai's eight thinking-off prompts, 1,024 tokens, `tools/bench/run_chat_decode.py --spec none --kv-dtype bf16` (Glimmer maps effort `none` to `low`) |
-| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token) |
-| Context | 154,624 tokens with `--fit-context 32768 --vram-headroom-mib 1024` |
+| Prefill | 1.16k tok/s at a 4,552-token prompt (served; time to first token), on MMQ; 1.65k with the prefill GEMM above; 2.61k with the cuBLAS route at chunk 4,096 |
+| Context | 134,144 tokens with `--fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096` (154,624 before the cuBLAS route) |
 | Quality | KLD 0.000791 (p99 0.0037), 97.85% same top-1, PPL 8.2778 against 8.2729: the decode path (T = 1) against an FP32 NumPy forward of the same INT4 weights, 1,024 tokens of prose |
 
 Decode started at 44.9 tok/s (`ninfer_bench` tg128). It reached 48.6 after two changes:

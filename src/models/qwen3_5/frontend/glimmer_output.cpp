@@ -155,56 +155,6 @@ const Contract::Tool* find_tool(const Contract* contract, std::string_view name)
     return it == contract->tools.end() ? nullptr : &*it;
 }
 
-// Complete code points of `pending` (consumed); an invalid byte becomes U+FFFD, an incomplete
-// trailing sequence stays.
-std::string take_utf8(std::string& pending) {
-    std::string out;
-    out.reserve(pending.size());
-    std::size_t i = 0;
-    while (i < pending.size()) {
-        const auto lead = static_cast<unsigned char>(pending[i]);
-        std::size_t length = 0;
-        if (lead < 0x80) {
-            out.push_back(pending[i++]);
-            continue;
-        }
-        if (lead >= 0xc2 && lead <= 0xdf) length = 2;
-        else if (lead >= 0xe0 && lead <= 0xef) length = 3;
-        else if (lead >= 0xf0 && lead <= 0xf4) length = 4;
-        else {
-            out.append(kUtf8Replacement);
-            ++i;
-            continue;
-        }
-        bool malformed = false;
-        for (std::size_t k = 1; k < length; ++k) {
-            if (i + k >= pending.size()) {
-                pending.erase(0, i);
-                return out;
-            }
-            const auto byte = static_cast<unsigned char>(pending[i + k]);
-            unsigned lo = 0x80, hi = 0xbf;
-            if (k == 1) {
-                if (lead == 0xe0) lo = 0xa0;
-                else if (lead == 0xed) hi = 0x9f;
-                else if (lead == 0xf0) lo = 0x90;
-                else if (lead == 0xf4) hi = 0x8f;
-            }
-            if (byte < lo || byte > hi) {
-                out.append(kUtf8Replacement);
-                i += k;
-                malformed = true;
-                break;
-            }
-        }
-        if (malformed) continue;
-        out.append(pending, i, length);
-        i += length;
-    }
-    pending.clear();
-    return out;
-}
-
 } // namespace
 
 GlimmerControlTokens GlimmerControlTokens::find(const Tokenizer& tokenizer) {
@@ -394,7 +344,7 @@ void GlimmerOutputDecoder::publish(OutputChannel channel, std::string text, std:
 
 void GlimmerOutputDecoder::flush_utf8(std::vector<GlimmerSegment>& out) {
     if (utf8_pending_.empty()) return;
-    std::string text = take_utf8(utf8_pending_);
+    std::string text = take_complete_utf8(utf8_pending_);
     if (!utf8_pending_.empty()) {
         // A message ended inside a code point.
         utf8_pending_.clear();
@@ -412,7 +362,7 @@ void GlimmerOutputDecoder::emit(OutputChannel channel, std::string_view bytes, s
     }
     utf8_channel_ = channel;
     utf8_pending_.append(bytes);
-    publish(channel, take_utf8(utf8_pending_), out);
+    publish(channel, take_complete_utf8(utf8_pending_), out);
 }
 
 void GlimmerOutputDecoder::close_message(std::vector<GlimmerSegment>& out) {

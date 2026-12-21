@@ -37,6 +37,14 @@ class Nvfp4Format:
 
 
 @dataclass(frozen=True, slots=True)
+class Mxfp4Format:
+    """OCP MX MXFP4: E2M1 weights with one E8M0 power-of-two scale word per K-axis group of 32."""
+
+    name: str
+    group_size: int
+
+
+@dataclass(frozen=True, slots=True)
 class Fp8RowFormat:
     """E4M3FN weights with one BF16 multiplier per logical row."""
 
@@ -73,6 +81,7 @@ NumericFormat: TypeAlias = (
     DirectFormat
     | QuantFormat
     | Nvfp4Format
+    | Mxfp4Format
     | Fp8RowFormat
     | GgmlBlockFormat
     | GgmlExpertRecordFormat
@@ -91,6 +100,9 @@ Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
 # one binary16 multiplier per 128 columns; the native form of ternary checkpoints.
 T2_G128_FP16 = QuantFormat("t2_g128_fp16", 2, 128, -1, 1)
 NVFP4 = Nvfp4Format("nvfp4", 16)
+# OCP MX MXFP4 (tensor-formats.md Section 3.7): the routed experts of NemoChonk-Nano-95B-A7B, stored as
+# the checkpoint's code and scale bytes.
+MXFP4 = Mxfp4Format("mxfp4", 32)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 
 GGML_Q8_0 = GgmlBlockFormat("ggml_q8_0", 8, 32, 34)
@@ -174,6 +186,7 @@ QUANT_FORMATS = MappingProxyType(
     }
 )
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
+MXFP4_FORMATS = MappingProxyType({MXFP4.name: MXFP4})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF16})
 GGML_BLOCK_FORMATS = MappingProxyType(
     {
@@ -245,6 +258,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **DIRECT_FORMATS,
         **QUANT_FORMATS,
         **NVFP4_FORMATS,
+        **MXFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **GGML_BLOCK_FORMATS,
         **GGML_RECORD_FORMATS,
@@ -296,6 +310,25 @@ def valid_nvfp4_scale_word(word: int) -> bool:
     return type(word) is int and 0 <= word <= 0xFF and word & 0x80 == 0 and word != 0x7F
 
 
+# The largest admitted MXFP4 scale word. With it every E2M1 value times 2^(s - 127) is a finite FP32
+# (6 * 2^125 < 2^128); 253 and 254 would overflow FP32 for some codes, and 255 is E8M0's NaN.
+MXFP4_MAX_SCALE_WORD = 252
+
+
+def decode_e8m0_word(word: int) -> float:
+    """Decode one E8M0 word: 2^(word - 127) for 0..254; 255 is NaN."""
+
+    if type(word) is not int or not 0 <= word <= 0xFF:
+        raise ValueError("E8M0 word must be an integer in [0, 255]")
+    return math.nan if word == 0xFF else math.ldexp(1.0, word - 127)
+
+
+def valid_mxfp4_scale_word(word: int) -> bool:
+    """Return whether *word* is an admitted MXFP4 scale: E8M0 0..252 (tensor-formats.md Section 3.7)."""
+
+    return type(word) is int and 0 <= word <= MXFP4_MAX_SCALE_WORD
+
+
 def valid_fp8_weight_word(word: int) -> bool:
     """Return whether *word* is a finite E4M3FN weight code."""
 
@@ -338,6 +371,8 @@ __all__ = [
     "Q6_G64_FP16",
     "Q8_G32_FP16",
     "NVFP4",
+    "MXFP4",
+    "MXFP4_MAX_SCALE_WORD",
     "FP8_E4M3FN_ROW_BF16",
     "GGML_Q8_0",
     "GGML_Q4_K",
@@ -391,6 +426,7 @@ __all__ = [
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
+    "MXFP4_FORMATS",
     "FP8_ROW_FORMATS",
     "GGML_BLOCK_FORMATS",
     "GGML_RECORD_FORMATS",
@@ -398,6 +434,7 @@ __all__ = [
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",
+    "Mxfp4Format",
     "Fp8RowFormat",
     "GgmlBlockFormat",
     "GgmlExpertRecordFormat",
@@ -406,8 +443,10 @@ __all__ = [
     "ggml_record_format",
     "decode_e2m1_word",
     "decode_e4m3fn_word",
+    "decode_e8m0_word",
     "valid_fp8_row_scale_word",
     "valid_fp8_weight_word",
+    "valid_mxfp4_scale_word",
     "valid_nvfp4_scale_word",
     "valid_positive_fp32_word",
 ]

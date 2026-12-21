@@ -52,6 +52,37 @@ ninfer_add_op_test(ninfer_inkling2_reference_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/inkling2_reference_test.cpp"
   LIBRARIES ninfer::json)
 
+# Host-only: NemoChonk's latent-MoE FP64 oracles (nemochonk_moe_ref.h) against the Python reference's golden
+# vectors (tools/nemochonk/emit_moe_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_moe_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_moe_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's router, MXFP4 experts, ReLU^2 and MXFP8 kernels (nemochonk_moe.h) against those oracles at the
+# model's shapes (512 experts, top 10, L 768, I 4096), records in device and mapped pinned host memory.
+ninfer_add_op_test(ninfer_nemochonk_moe_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_moe.cpp"
+  LIBRARIES ninfer_ops)
+
+# Host-only: NemoChonk's DSA FP64 oracles and FP8 codec (nemochonk_dsa_ref.h) against the Python reference's golden
+# vectors (tools/nemochonk/emit_dsa_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_dsa_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_dsa_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's DSA store / lightning-indexer top-k / sparse MQA kernels (nemochonk_dsa.h) against those oracles.
+ninfer_add_op_test(ninfer_nemochonk_dsa_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_dsa.cpp"
+  LIBRARIES ninfer_ops)
+# Host-only: NemoChonk's wide-residual and GDP FP64 oracles (nemochonk_gdp_ref.h) against the Python reference's
+# golden vectors (tools/nemochonk/emit_gdp_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_gdp_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_gdp_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's wide-residual and GDP kernels (nemochonk_residual.h, nemochonk_gdp.h) against those oracles at the
+# model's shapes: decode steps and a prefill chunk carrying the state, the gated norm, the residual read/write.
+ninfer_add_op_test(ninfer_nemochonk_gdp_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_gdp.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GGML linear registry against the dense tensors, heads and two-projection pairs of
 # the Qwen3.8-Flash-Next GGUF packs (a table in the test mirrors their tensor allocations).
 ninfer_add_op_test(ninfer_ggml_linear_registry_test
@@ -130,6 +161,11 @@ ninfer_add_op_test(ninfer_offloaded_moe_qwen4_test
 ninfer_add_op_test(ninfer_offloaded_moe_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"
   LIBRARIES ninfer_ops ninfer_artifact)
+
+# The sampler's sorted-run merges (sampling_device.cuh) against std::sort on adversarial runs.
+ninfer_add_op_test(ninfer_sampling_merge_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampling_merge.cu"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
@@ -236,6 +272,11 @@ ninfer_add_op_test(ninfer_attention_key_mass_test
 
 ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
+  LIBRARIES ninfer_ops)
+
+# DFlash2 tree verification: tree selection, linearize, column/KV compaction, tree-masked attention.
+ninfer_add_op_test(ninfer_draft_tree_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_tree.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_softmax_attention_test

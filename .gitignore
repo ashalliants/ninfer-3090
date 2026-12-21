@@ -32,6 +32,8 @@ venv/
 *.gguf
 # Phantom-KV grafts are tracked via LFS
 !artifacts/grafts/*.bin
+# The MXFP4 decoder fixture (tools/artifact/gen_mxfp4_fixture.py) is a small committed test input
+!tests/fixtures/mxfp4/*.bin
 *.ninfer
 *.ninfer.conversion.json
 /models/
