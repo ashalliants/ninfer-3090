@@ -45,6 +45,7 @@ struct Args {
     std::string artifact;
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
     bool resident = false, profile = false;
+    std::uint32_t verify = 0; // --verify T: replay the timed rounds' tokens T to a call (one lane)
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
     std::string prompt_ids;
@@ -79,11 +80,13 @@ Args parse(int argc, char** argv) {
         else if (arg == "--slot-mib") { a.slot_mib = std::stoull(next()); }
         else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
         else if (arg == "--profile") { a.profile = true; }
+        else if (arg == "--verify") { a.verify = std::stoul(next()); }
         else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
         else { throw std::invalid_argument("unknown argument " + arg); }
     }
     if (a.artifact.empty()) { throw std::invalid_argument("usage: ninfer_nemochonk_decode_bench <model.ninfer> [options]"); }
     if (a.lanes < 1 || a.lanes > nc::kMaxSlots) { throw std::invalid_argument("--lanes must be 1 to 8"); }
+    if (a.verify != 0 && (a.lanes != 1 || a.verify > 16)) { throw std::invalid_argument("--verify T takes one lane and T of 1 to 16"); }
     return a;
 }
 
@@ -125,7 +128,7 @@ int main(int argc, char** argv) try {
     cudaStream_t stream = device.stream;
     std::printf("weights loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count());
 
-    const nc::ForwardLimits limits{.max_context = args.prompt + args.warmup + args.rounds + 16, .max_chunk = std::max(args.prompt, args.lanes),
+    const nc::ForwardLimits limits{.max_context = args.prompt + args.warmup + args.rounds + 16, .max_chunk = std::max({args.prompt, args.lanes, args.verify}),
                                    .slots = args.lanes};
     const auto free_vram = [] {
         std::size_t free = 0, total = 0;
@@ -229,11 +232,32 @@ int main(int argc, char** argv) try {
     for (std::uint32_t i = 0; i < args.warmup; ++i) { round(); }
     if (file) { file->reset_stats(); }
     const nc::ResidentExperts::Stats before = resident ? resident->stats() : nc::ResidentExperts::Stats{};
+    // --verify: the tokens the timed rounds run, from a checkpoint before them.
+    dsv4::ForwardCheckpoint start;
+    std::vector<std::int32_t> replay;
+    if (args.verify != 0) { forward->capture(0, start); }
     std::vector<double> ms;
     for (std::uint32_t i = 0; i < args.rounds; ++i) {
+        if (args.verify != 0) { replay.push_back(next[0]); }
         const auto t0 = std::chrono::steady_clock::now();
         round();
         ms.push_back(1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    if (args.verify != 0) {
+        // The cost of a verify call that accepts everything: the same tokens, T to a call (eager, as calls of
+        // more than one column per row run).
+        forward->restore(0, start);
+        std::vector<double> calls;
+        for (std::size_t at = 0; at + args.verify <= replay.size(); at += args.verify) {
+            const nc::ForwardRow row{.slot = 0, .start = forward->position(0), .tokens = std::span(replay.data() + at, args.verify)};
+            const auto t0 = std::chrono::steady_clock::now();
+            const ninfer::Tensor& out = forward->run(std::span<const nc::ForwardRow>(&row, 1));
+            download(out, std::size_t(vocab));
+            calls.push_back(1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(calls.begin(), calls.end());
+        std::printf("verify %u tokens a call, %zu calls: median %.2f ms (p10 %.2f, p90 %.2f)\n", args.verify, calls.size(),
+                    calls[calls.size() / 2], calls[calls.size() / 10], calls[calls.size() * 9 / 10]);
     }
     std::vector<double> sorted = ms;
     std::sort(sorted.begin(), sorted.end());
