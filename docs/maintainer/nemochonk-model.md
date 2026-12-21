@@ -304,7 +304,16 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   Under WSL (file-backed, 12 GiB RAM cache, four read threads, idle RTX 3090, 2026-12-21, not published): a real
   prompt decodes at about 22 tok/s with one lane and 28 tok/s in total with four, the misses' disk reads taking about
   half of each round; `ninfer-serve` measured 16 tok/s for one stream. WSL's RAM holds about half the experts, so this
-  mode is disk-bound there; resident mode needs the 64 GB Windows host.
+  mode is disk-bound there.
+- **Native Windows, file-backed** (RTX 3090, driver 621.47, idle card, no throttling in the 2 s samples, artifact on
+  the local NVMe, `--expert-cache-mib 20480`, four read threads, 2026-12-21). Bench on the golden capital prompt after
+  256 warm rounds: 24.5 ms a round with one lane (40.8 tok/s; 2.6 misses a round), 79.4 ms with four (50.4 tok/s in
+  total; 18.5 misses). `ninfer-serve` (four lanes, greedy, 400-token answers after one 400-token warm-up request):
+  23.0 tok/s for one stream, 28.7 tok/s in total for four at once (7.5 each), TTFT 0.7 to 2.9 s for 22-36-token
+  prompts; the cache was still warming, which the bench's warm rounds hide. Greedy output equals the WSL build's.
+- **Resident mode on Windows** is not measured yet. Pinning its 32.8 GiB of slots succeeded twice, then failed part
+  way (22 to 29.5 GiB) with 34 to 41 GB reported free: Windows lets a process lock about the free memory less 12 GB,
+  so it needs about 45 GB free on this desktop. Auto mode falls back to file-backed when the pin fails.
 - **Next.** Clean speed figures on an idle card; resident mode and CUDA graphs on the real artifact (the 64 GB Windows
   host: a native build); measure the move budget (8 a call) and the PCIe
   share of the slot reads against the promotions; decode rows folded into prefill steps; MTP speculation; a batched
