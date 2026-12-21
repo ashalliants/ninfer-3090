@@ -312,7 +312,8 @@ struct GdpBench {
 
     // Runs one call of `rows` (max_len = the longest row, or `max_len` when larger: a graph-style bound) and
     // compares its out with the oracle's. Advances every row's slot on both sides.
-    bool call(const std::string& label, const std::vector<RowSpec>& rows_, bool bf16_out = false, int max_len = 0) {
+    bool call(const std::string& label, const std::vector<RowSpec>& rows_, bool bf16_out = false, int max_len = 0,
+              const ops::NemochonkGdpSnapshots* snapshots = nullptr) {
         const int B = static_cast<int>(rows_.size());
         int T = 0, longest = 1;
         std::vector<std::int32_t> begin{0}, slot;
@@ -375,7 +376,7 @@ struct GdpBench {
             DeviceBuffer<float> out_d(std::vector<float>(static_cast<std::size_t>(T) * kH * kDv, NAN));
             Tensor out(out_d.data, DType::FP32, {kH * kDv, T});
             ops::nemochonk_gdp(qt, kt, vt, wq_t, wk_t, wv_t, dt, bt, a_log_t, dt_bias_t, gd, begin_t, slot_t, max_len,
-                               conv_t, state_t, out, ws, nullptr);
+                               conv_t, state_t, out, ws, nullptr, snapshots);
             CHECK_CUDA(cudaDeviceSynchronize());
             last_f32 = out_d.read();
             ok &= compare(label + " o", widen(last_f32), want, kH * kDv, kStepGdp, kL2Gdp);
@@ -404,6 +405,62 @@ struct GdpBench {
     std::vector<std::uint16_t> last_bf16;
     ref::Vec last_want;
 };
+
+// Verify rows with per-column snapshots (MTP): every snapshot is the state the slot would hold had its row ended
+// there, the live state and out are unchanged, and a slot rolled back to a snapshot continues exactly.
+bool snapshot_case() {
+    GdpBench g(300);
+    bool ok = true;
+    ok &= g.call("snapshots: warm-up decode", {{0, 1}, {1, 1}, {2, 1}, {3, 1}});
+    constexpr int kColumns = 3; // rows of up to 4 tokens
+    const std::int64_t cs = static_cast<std::int64_t>(kK - 1) * g.c, ss = static_cast<std::int64_t>(kH) * kDv * kDk;
+    DeviceBuffer<std::uint16_t> snap_conv_d(std::vector<std::uint16_t>(static_cast<std::size_t>(cs * kColumns * kSlots), 0xffff));
+    DeviceBuffer<float> snap_state_d(std::vector<float>(static_cast<std::size_t>(ss * kColumns * kSlots), NAN));
+    ops::NemochonkGdpSnapshots snaps{
+        Tensor(snap_conv_d.data, DType::BF16, {static_cast<std::int32_t>(g.c), kK - 1, kColumns, kSlots}),
+        Tensor(snap_state_d.data, DType::FP32, {kDk * kDv, kH, kColumns, kSlots})};
+    // Rows of 4, 3, 2 and 1 tokens (the last takes no snapshot), in both recurrent shapes.
+    const std::vector<RowSpec> verify = {{0, 4}, {1, 3}, {2, 2}, {3, 1}};
+    std::vector<ref::State> before = g.oracle;
+    std::vector<int> start = g.cursor;
+    ok &= g.call("snapshots: verify rows", verify, false, 0, &snaps);
+    ok &= g.states("snapshots: live state after the verify rows");
+    const auto conv_all = snap_conv_d.read();
+    const auto state_all = snap_state_d.read();
+    for (const RowSpec& r : verify) {
+        const auto s = static_cast<std::size_t>(r.slot);
+        for (int t = 0; t < std::min(r.count - 1, kColumns); ++t) {
+            ref::State want = before[s];
+            const int t0 = start[s], n = t + 1;
+            (void)ref::gdp(widen(rows(g.q[s], g.cq, t0, n)), widen(rows(g.k[s], g.ck, t0, n)), widen(rows(g.v[s], g.cv, t0, n)),
+                           widen(g.wq), widen(g.wk), widen(g.wv), widen(rows(g.decay[s], kH, t0, n)),
+                           widen(rows(g.beta[s], kH * kN, t0, n)), widen(g.a_log), widen(g.dt_bias), g.dims, want, n);
+            const std::size_t at = s * kColumns + static_cast<std::size_t>(t);
+            const std::vector<float> st(state_all.begin() + static_cast<std::int64_t>(at) * ss, state_all.begin() + static_cast<std::int64_t>(at + 1) * ss);
+            const std::vector<std::uint16_t> cw(conv_all.begin() + static_cast<std::int64_t>(at) * cs, conv_all.begin() + static_cast<std::int64_t>(at + 1) * cs);
+            const std::string label = "snapshot slot " + std::to_string(r.slot) + " column " + std::to_string(t);
+            ok &= compare(label + " state", widen(st), want.s, kDv * kDk, kStepGdp, kL2Gdp);
+            ok &= conv_state_exact(label + " conv", cw, want.conv);
+        }
+    }
+    // Roll slot 0 back to after its first token and slot 1 to after its second; both continue from there.
+    for (const auto& [slot, column] : {std::pair<int, int>{0, 0}, std::pair<int, int>{1, 1}}) {
+        ops::nemochonk_gdp_restore_column(snaps, column, slot, g.conv_t, g.state_t, nullptr);
+        const auto s = static_cast<std::size_t>(slot);
+        ref::State want = before[s];
+        const int t0 = start[s], n = column + 1;
+        (void)ref::gdp(widen(rows(g.q[s], g.cq, t0, n)), widen(rows(g.k[s], g.ck, t0, n)), widen(rows(g.v[s], g.cv, t0, n)),
+                       widen(g.wq), widen(g.wk), widen(g.wv), widen(rows(g.decay[s], kH, t0, n)),
+                       widen(rows(g.beta[s], kH * kN, t0, n)), widen(g.a_log), widen(g.dt_bias), g.dims, want, n);
+        g.oracle[s] = want;
+        g.cursor[s] = t0 + n;
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    ok &= g.states("snapshots: after rolling slots 0 and 1 back");
+    ok &= g.call("snapshots: decode after the rollback", {{0, 1}, {1, 1}, {2, 1}, {3, 1}});
+    ok &= g.states("snapshots: state after decoding on");
+    return ok;
+}
 
 bool gdp_case() {
     GdpBench g(100);
@@ -567,6 +624,7 @@ int main() {
     ok &= residual_case(1000, 4, 3, 12); // D not a multiple of the block, other S
     ok &= residual_case(16384, 1, 2, 13); // the widest row, one stream
     ok &= gdp_case();
+    ok &= snapshot_case();
 
     ok &= refuses("nemochonk_gdp with dk = 100", [] {
         ops::NemochonkGdpDims d;

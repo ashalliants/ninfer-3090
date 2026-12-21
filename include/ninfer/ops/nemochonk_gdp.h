@@ -92,11 +92,31 @@ long long nemochonk_gdp_conv_channels(const NemochonkGdpDims& dims);
  * of 16 tokens with the WY / UT transform (chunk-parallel), then a short serial scan over chunks carries the FP32
  * state. The conv states are advanced at the end of the call.
  */
+struct NemochonkGdpSnapshots;
 void nemochonk_gdp(const Tensor& q_in, const Tensor& k_in, const Tensor& v_in, const Tensor& q_conv,
                    const Tensor& k_conv, const Tensor& v_conv, const Tensor& decay_in, const Tensor& beta_in,
                    const Tensor& A_log, const Tensor& dt_bias, const NemochonkGdpDims& dims, const Tensor& row_begin,
                    const Tensor& row_slot, std::int32_t max_len, Tensor& conv_states, Tensor& states, Tensor& out,
-                   Tensor& workspace, cudaStream_t stream);
+                   Tensor& workspace, cudaStream_t stream, const NemochonkGdpSnapshots* snapshots = nullptr);
+
+/**
+ * Per-column states of short rows, so a speculative verify row can be cut back (MTP: the drafts after the first
+ * rejected one are dropped). With `snapshots`, nemochonk_gdp also writes, for each row and each of its columns t
+ * before its last (t < columns), the conv window and recurrent state its slot would hold had the row ended after
+ * column t, at index (slot * columns + t). The states it leaves and its out are unchanged. Every row must take the
+ * recurrent route: max_len <= columns + 1 (and columns in [1, 30]).
+ *   conv    contiguous BF16 [C, K-1, columns, slots]   (a column is one slot's conv window)
+ *   states  contiguous FP32 [dk*dv, H, columns, slots] (a column is one slot's recurrent state)
+ * None may overlap an input, a state, out or each other.
+ */
+struct NemochonkGdpSnapshots {
+    Tensor conv;
+    Tensor states;
+};
+
+/** Copies snapshot `column` of `slot` back into the slot's conv window and recurrent state (two device copies). */
+void nemochonk_gdp_restore_column(const NemochonkGdpSnapshots& snapshots, std::int32_t column, std::int32_t slot,
+                                  Tensor& conv_states, Tensor& states, cudaStream_t stream);
 
 /** The workspace nemochonk_gdp needs for a call of T columns in B rows, no row longer than max_len (bytes; may be 0). */
 std::size_t nemochonk_gdp_workspace_bytes(const NemochonkGdpDims& dims, std::int32_t T, std::int32_t B,
