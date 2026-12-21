@@ -41,6 +41,16 @@ if(TARGET ninfer_nemochonk_program_test)
                     qwen3_8_chat_template)
 endif()
 
+# Resident expert mode's placement (models/nemochonk/execution/expert_placement.h) over qwen4_exp's LFRU policy, host
+# only: the initial placement, the moves that follow the wanted set, every record always in exactly one place, no place
+# written while a table entry names it. STANDALONE with its two sources, so it builds without the kernels.
+ninfer_add_test(ninfer_nemochonk_expert_placement_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_placement.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/nemochonk/execution/expert_placement.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen4_exp/program/expert_cache/expert_cache.cpp"
+  NEEDS_SOURCE_DIR)
+
 # The config parse and its refusals; with NINFER_NEMOCHONK_FIXTURE every parameter binds against the tiny converted
 # artifact (names, shapes, formats per block kind, banks in the file). CPU only.
 ninfer_add_test(ninfer_nemochonk_load_test

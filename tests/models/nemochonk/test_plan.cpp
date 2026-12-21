@@ -140,12 +140,73 @@ void lane_arithmetic() {
     check(has(eight, "--max-concurrency") && has(eight, "8 lanes"), "eight lanes at 262,144 positions do not, naming --max-concurrency");
 }
 
+// Resident expert mode: its RAM arithmetic, the automatic choice, the forced modes and their refusals, the env
+// variable's parse, and --ram-headroom-mib as its headroom. At the model's shape: 28 banks of 512 records of 3.34 MB
+// (47.9 GB, 44.6 GiB).
+void expert_mode() {
+    constexpr std::uint32_t kKeys   = 28 * 512;
+    constexpr std::uint64_t kRecord = 3342336; // 3.19 MiB
+    const std::uint64_t all         = std::uint64_t(kKeys) * kRecord;
+    check(parse_nemochonk_expert_mode(nullptr) == NemochonkExpertMode::Auto && parse_nemochonk_expert_mode("") == NemochonkExpertMode::Auto &&
+              parse_nemochonk_expert_mode("auto") == NemochonkExpertMode::Auto,
+          "unset, empty and auto are automatic");
+    check(parse_nemochonk_expert_mode("resident") == NemochonkExpertMode::Resident && parse_nemochonk_expert_mode("file") == NemochonkExpertMode::File,
+          "resident and file force a mode");
+    check(has(refusal([] { (void)parse_nemochonk_expert_mode("vram"); }), "NINFER_NEMOCHONK_EXPERTS"), "any other value is refused, naming the variable");
+
+    // A 64 GB Windows host with about 56 GiB available and 10 GiB of frames: 3,212 records in VRAM, the rest pinned.
+    const NemochonkResidentFit host64 = nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, 56ULL << 30, kNemochonkResidentHeadroomBytes);
+    check(host64.records_bytes == all && host64.frames == (10ULL << 30) / kRecord, "the frames are whole records of the VRAM budget");
+    check(host64.slots == kKeys - host64.frames + kNemochonkSpareSlots && host64.pinned_bytes == std::uint64_t(host64.slots) * kRecord,
+          "the slots are every other record plus the spares");
+    check(host64.frame_bytes + host64.pinned_bytes == all + kNemochonkSpareSlots * kRecord, "nothing is held twice");
+    check(host64.fits(), "34.7 GiB pinned and 4 GiB headroom fit in 56 GiB");
+    const NemochonkExpertChoice chosen = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, host64);
+    check(chosen.resident && has(chosen.reason, "resident") && has(chosen.reason, "GiB"), "auto picks resident when it fits and says why");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::File, host64).resident, "file forces the file-backed mode even when resident fits");
+
+    // WSL's 30 GB: resident does not fit; auto falls back, forced resident is refused with the numbers and the options.
+    const NemochonkResidentFit wsl = nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, 27ULL << 30, kNemochonkResidentHeadroomBytes);
+    check(!wsl.fits(), "34.7 GiB pinned does not fit in 27 GiB");
+    const NemochonkExpertChoice fallback = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, wsl);
+    check(!fallback.resident && has(fallback.reason, "file-backed") && has(fallback.reason, "27.0 GiB"), "auto falls back to file-backed, saying why");
+    const std::string forced = refusal([&] { (void)choose_nemochonk_expert_mode(NemochonkExpertMode::Resident, wsl); });
+    check(has(forced, "NINFER_NEMOCHONK_EXPERTS=resident") && has(forced, "--ram-headroom-mib") && has(forced, "27.0 GiB") &&
+              has(forced, "of pinned RAM") && has(forced, "NemoChonk"),
+          "forced resident that does not fit is refused, naming the variable, the headroom option and the numbers");
+
+    // The headroom decides at the margin; no VRAM means every record pinned; VRAM for every record pins nothing.
+    const std::uint64_t pinned = host64.pinned_bytes;
+    check(nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, pinned + (4ULL << 30), 4ULL << 30).fits() &&
+              !nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, pinned + (4ULL << 30) - 1, 4ULL << 30).fits(),
+          "the pinned slots and the headroom must both fit");
+    check(nemochonk_resident_fit(kKeys, kRecord, 0, 64ULL << 30, 0).pinned_bytes == all + kNemochonkSpareSlots * kRecord, "no frames: every record pinned");
+    const NemochonkResidentFit vram_all = nemochonk_resident_fit(kKeys, kRecord, 64ULL << 30, 0, 0);
+    check(vram_all.frames == kKeys && vram_all.slots == 0 && vram_all.pinned_bytes == 0 && vram_all.fits(), "frames for every record: nothing pinned");
+
+    // The frames' estimate: the free VRAM less everything else, less the tier's headroom, capped.
+    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (10ULL << 30),
+          "24 GiB free less 12 GiB of weights, state and workspace, less 2 GiB headroom: 10 GiB of frames");
+    check(nemochonk_expert_vram_estimate(12ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == 0, "nothing left: no frames");
+
+    // --ram-headroom-mib is resident mode's headroom (and no longer refused as a Flash-Next option).
+    check(plan_nemochonk_options(valid()).ram_headroom_bytes == kNemochonkResidentHeadroomBytes, "the headroom defaults to 4 GiB");
+    EngineOptions headroom                       = valid();
+    headroom.flash_next.ram_headroom_bytes       = 6ULL << 30;
+    headroom.flash_next.ram_headroom_bytes_set   = true;
+    check(plan_nemochonk_options(headroom).ram_headroom_bytes == (6ULL << 30), "--ram-headroom-mib sets it");
+    EngineOptions other                    = valid();
+    other.flash_next.partial_ram_residency = true;
+    check(has(refusal([&] { (void)plan_nemochonk_options(other); }), "--partial-ram-residency"), "Flash-Next's other residency options stay refused");
+}
+
 } // namespace
 
 int main() {
     options();
     device_fit();
     lane_arithmetic();
+    expert_mode();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

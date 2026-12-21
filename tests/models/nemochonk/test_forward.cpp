@@ -13,7 +13,13 @@
 //   * a decode round of three one-token rows (three sequences at different positions, one of them a different prompt)
 //     gives each row the logits it gets alone, so the slots' GDP states and DSA stores stay apart;
 //   * a mixed call (one slot's prompt as a prefill row beside another slot's decode row) gives both their own logits;
-//   * read_logits returns the rows' columns, and a checkpoint is refused by any slot but its own.
+//   * read_logits returns the rows' columns, and a checkpoint is refused by any slot but its own;
+// and in resident expert mode (every record in a device frame or pinned RAM, read through always-complete tables):
+//   * the prompt and the decode steps equal the file-backed forward's (placement invariance; the first decode of a row
+//     count runs eagerly, the second is captured as a CUDA graph, later ones replay it);
+//   * twelve rounds over three slots with the row count changing (3, 2, 1, 3, ...) and positions growing, with records
+//     moving between frames and slots between rounds, equal the file-backed (eager) forward's rounds, each row count
+//     captured once and replayed after.
 // The tolerances are those of BF16 rounding at every projection the reference keeps in FP32; they were set before
 // the test first ran on a GPU and may need calibrating.
 
@@ -21,6 +27,7 @@
 #include "core/device.h"
 #include "models/dsv4/execution/expert_source.h"
 #include "models/nemochonk/execution/forward.h"
+#include "models/nemochonk/execution/resident_experts.h"
 #include "models/nemochonk/model.h"
 
 #include <cuda_runtime.h>
@@ -35,6 +42,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <iterator>
 #include <vector>
 
 namespace nc   = ninfer::models::nemochonk;
@@ -228,6 +236,83 @@ int main() {
         narrow = download(run(forward, {long_prompt.data() + s, n}, static_cast<std::int32_t>(s)), stream);
     }
     compare(wide, narrow, kTolerance, "72 tokens: wide linear tiles against decode tiles");
+
+    // Resident expert mode against the file-backed forward. A quarter of the records in frames, so the placement
+    // moves records while the rounds run.
+    {
+        nc::ResidentExpertOptions resident_options;
+        resident_options.top_k               = config.moe.top_k;
+        resident_options.max_columns         = static_cast<std::int32_t>(kChunk);
+        resident_options.spare_slots         = 2;
+        resident_options.moves_per_call      = 4;
+        resident_options.admissions_per_call = 4;
+        nc::ResidentExperts resident(reader, model->expert_banks(), config.moe.experts, resident_options);
+        resident.allocate(resident.keys() / 4);
+        std::uint64_t loaded = 0;
+        resident.load([&](std::uint64_t done, std::uint64_t) { loaded = done; }, stream);
+        check(loaded == std::uint64_t(resident.keys()) * resident.slot_bytes(), "the load reports every record's bytes");
+        nc::Forward rf(*model, resident, {.max_context = 128, .max_chunk = kChunk, .slots = kSlots}, stream);
+        check(rf.graphs_enabled(), "resident mode decodes with CUDA graphs");
+
+        // The prompt and three decode steps (eager, captured, replayed) against the file-backed forward's.
+        compare(download(run(rf, prompt, 0), stream), prefill, 1e-6, "resident: prompt against file-backed");
+        for (std::size_t i = 0; i < decode.size(); ++i) {
+            const std::int32_t token = decode[i];
+            const std::vector<float> got = download(run(rf, {&token, 1}, rf.position(0)), stream);
+            check(rf.last_call_graphed() == (i >= 1), "resident: the first decode of one row is eager, later ones are graphs");
+            compare(got, steps[i], 1e-5, "resident: decode step " + std::to_string(i + 1) + " against file-backed");
+        }
+        check(rf.graphs_captured() == 1, "resident: one graph for one row");
+
+        // Twelve rounds over three slots, the row count changing, both forwards from the same prompts.
+        std::vector<std::int32_t> prompts[kSlots];
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+            prompts[slot] = prompt;
+            for (auto& token : prompts[slot]) { token = (token + 3 * static_cast<std::int32_t>(slot)) % static_cast<std::int32_t>(config.vocab_size); }
+            prompts[slot].resize(prompts[slot].size() - slot); // different positions
+        }
+        std::int32_t next[kSlots] = {};
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+            const auto slot_id = static_cast<std::int32_t>(slot);
+            const std::vector<float> a = download(run(forward, prompts[slot], 0, slot_id), stream);
+            const std::vector<float> b = download(run(rf, prompts[slot], 0, slot_id), stream);
+            compare(b, a, 1e-6, "resident: slot " + std::to_string(slot) + " prompt");
+            next[slot] = argmax(a);
+        }
+        const std::int32_t widths[] = {3, 2, 1, 3, 2, 1, 3, 3, 2, 2, 1, 3};
+        for (std::size_t round = 0; round < std::size(widths); ++round) {
+            const std::int32_t B = widths[round];
+            std::vector<nc::ForwardRow> file_rows, resident_rows;
+            for (std::int32_t r = 0; r < B; ++r) {
+                const std::int32_t slot = (r + static_cast<std::int32_t>(round)) % static_cast<std::int32_t>(kSlots);
+                file_rows.push_back({.slot = slot, .start = forward.position(slot), .tokens = {&next[slot], 1}});
+                resident_rows.push_back({.slot = slot, .start = rf.position(slot), .tokens = {&next[slot], 1}});
+                check(forward.position(slot) == rf.position(slot), "resident: both forwards at the same positions");
+            }
+            (void)forward.run(file_rows);
+            std::vector<float> want(std::size_t(config.vocab_size) * B), got(want.size());
+            forward.read_logits(std::size_t(B), config.vocab_size, want.data());
+            (void)rf.run(resident_rows);
+            rf.read_logits(std::size_t(B), config.vocab_size, got.data());
+            double worst = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) { worst = std::max(worst, std::abs(double(got[i]) - double(want[i]))); }
+            std::printf("resident round %2zu (B = %d, %s): max |diff| %.6f\n", round, B, rf.last_call_graphed() ? "graph" : "eager", worst);
+            check(worst <= 1e-5, "resident: round " + std::to_string(round) + " equals the file-backed round");
+            for (std::int32_t r = 0; r < B; ++r) {
+                const std::vector<float> column(want.begin() + std::ptrdiff_t(r) * config.vocab_size, want.begin() + std::ptrdiff_t(r + 1) * config.vocab_size);
+                next[file_rows[std::size_t(r)].slot] = argmax(column);
+            }
+        }
+        check(rf.graphs_captured() == 3, "resident: one graph per row count (1, 2 and 3)");
+        resident.drain(stream);
+        const auto stats = resident.stats();
+        std::printf("resident: %llu calls, %llu logs observed, %llu skipped, hits %llu of %llu, %llu promotions, %llu demotions\n",
+                    static_cast<unsigned long long>(stats.calls), static_cast<unsigned long long>(stats.logs_observed),
+                    static_cast<unsigned long long>(stats.logs_skipped), static_cast<unsigned long long>(stats.hits),
+                    static_cast<unsigned long long>(stats.routed), static_cast<unsigned long long>(stats.promotions),
+                    static_cast<unsigned long long>(stats.demotions));
+        check(stats.logs_observed > 0 && stats.routed > 0, "resident: the routes reach the placement");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

@@ -31,22 +31,32 @@
 // positions. A checkpoint (BatchedForward::capture) saves only the slot's GDP states: the DSA stores at positions
 // before the checkpoint are not rewritten by later calls, and a call reads only the positions before its own end.
 //
-// Routed experts: after each MoE block's router the expert ids go to the host (one synchronization per MoE block);
-// dsv4::FileExpertSource reads the records it does not hold into its pinned RAM cache (and keeps the hottest in a
-// device tier) and hands the experts kernel one address per expert: a device frame, or the pinned RAM record
-// read over PCIe in place (zero-copy). The shared expert's work is queued before that synchronization, so it runs
-// while the host reads records. A decode round's rows share each block's expert reads.
+// Routed experts, two modes (the instance picks one at startup; docs/maintainer/nemochonk-model.md, "Runtime"):
+//   resident (ResidentExperts, resident_experts.h): every record is addressable from the device at once (the
+//     hottest in device frames, the rest in pinned mapped RAM), each MoE block's router writes its ids into a fixed
+//     route log and the experts kernel reads the block's always-complete address table. No id goes to the host
+//     during a call; placement moves happen between calls (ResidentExperts::before_call / after_call).
+//   file-backed (dsv4::FileExpertSource): after each MoE block's router the expert ids go to the host (one
+//     synchronization per MoE block); the source reads the records it does not hold into its pinned RAM cache (and
+//     keeps the hottest in a device tier) and hands the experts kernel one address per expert. The shared expert's
+//     work is queued before that synchronization, so it runs while the host reads records.
+// A decode round's rows share each block's expert reads either way.
 //
-// CUDA graphs (not captured yet: the expert path synchronizes per MoE block). The hooks are in place: the tokens and
-// the column metadata are uploaded from one pinned host block into one device block at fixed addresses, the logits
-// are a fixed [vocab, slots] buffer, every grid depends only on the call's shape (T, B, the longest row), and a
-// decode call's shape is keyed by B alone (CallShape::decode). NINFER_NEMOCHONK_PROFILE=1 times the stages of
-// decode calls.
+// CUDA graphs (resident mode only; NINFER_NEMOCHONK_GRAPHS=0 turns them off, NINFER_NEMOCHONK_PROFILE=1 too, since
+// it times stages eagerly). A decode call (B one-token rows, every row continuing its sequence) is captured per B
+// (1 .. slots) on its second use (the first runs eagerly, so the kernels' lazy setup happens outside a capture) and
+// replayed afterwards: the tokens and the column metadata are uploaded from one pinned host block into one device
+// block at fixed addresses before the launch, the logits are a fixed [vocab, slots] buffer, the workspace's
+// allocations repeat call for call, and every grid and workspace depends only on B and on host values fixed for the
+// forward: such a call passes the slot capacity (max_context) to dsa_select as max_keys instead of its rows' own
+// bound, so one graph serves every position. Prefill and mixed calls run eagerly, as does every call in file-backed
+// mode. NINFER_NEMOCHONK_PROFILE=1 times the stages of decode calls.
 
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "models/dsv4/execution/expert_source.h"
 #include "models/dsv4/program/sequence_forward.h"
+#include "models/nemochonk/execution/resident_experts.h"
 #include "models/nemochonk/model.h"
 
 #include <cuda_runtime.h>
@@ -75,12 +85,15 @@ struct ForwardLimits {
 // The most slots (lanes) one forward holds.
 inline constexpr std::uint32_t kMaxSlots = 8;
 
-// A call's shape: what its grids, workspace and launch count depend on (a captured decode graph is keyed by it).
+// A call's shape: what its grids, workspace and launch count depend on. A captured decode graph is keyed by B
+// alone: its columns equal its rows, max_len is 1 and max_keys is the slot capacity (so positions may grow).
 struct CallShape {
     std::int32_t columns = 0; // T
     std::int32_t rows    = 0; // B
     std::int32_t max_len = 0; // the longest row
-    std::int32_t max_keys = 0; // the most keys any column sees (DSA): its slot's position + 1
+    // The DSA selection's host bound of keys any column sees: its slot's position + 1 for an eager call, the slot
+    // capacity (max_context) for a call run as (or captured into) a decode graph.
+    std::int32_t max_keys = 0;
     [[nodiscard]] bool decode() const noexcept { return max_len == 1; }
 };
 
@@ -107,8 +120,11 @@ class Forward final : public dsv4::BatchedForward {
 public:
     // `model` and `experts` must outlive the Forward. `experts` serves the model's banks in MoE-block order
     // (Model::expert_banks()) and takes top_k * limits.columns() entries a call. Allocates the state and workspace
-    // for `limits`.
+    // for `limits`. File-backed mode: eager calls, one synchronization per MoE block.
     Forward(const Model& model, dsv4::FileExpertSource& experts, ForwardLimits limits, cudaStream_t stream);
+    // Resident mode: `experts` (allocated and loaded before the first call; its route log at least
+    // limits.columns() wide) is read through its tables, and decode calls run as CUDA graphs.
+    Forward(const Model& model, ResidentExperts& experts, ForwardLimits limits, cudaStream_t stream);
     ~Forward() override;
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -125,8 +141,13 @@ public:
     void restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) override;
     [[nodiscard]] std::size_t device_bytes() const noexcept override;
     [[nodiscard]] std::size_t checkpoint_bytes() const noexcept override;
-    // The shape of the last call (what a captured decode graph would be keyed by).
+    // The shape of the last call (a captured decode graph is keyed by its rows).
     [[nodiscard]] CallShape last_shape() const noexcept;
+    // Whether decode calls run as CUDA graphs (resident mode, not turned off), whether the last call replayed or
+    // captured one, and how many are captured.
+    [[nodiscard]] bool graphs_enabled() const noexcept;
+    [[nodiscard]] bool last_call_graphed() const noexcept;
+    [[nodiscard]] std::int32_t graphs_captured() const noexcept;
 
     // NINFER_NEMOCHONK_PROFILE=1: per-stage host timing of the decode steps (empty otherwise).
     [[nodiscard]] std::string profile_report() const;

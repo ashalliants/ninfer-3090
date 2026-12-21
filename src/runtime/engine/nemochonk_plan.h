@@ -35,9 +35,99 @@ inline constexpr std::uint32_t kNemochonkDefaultLanes = 4;
 // drops the reply's reasoning, the older one a retry or an edit of the turn before.
 inline constexpr std::uint32_t kNemochonkCheckpointsPerLane = 2;
 
+// Resident expert mode (models/nemochonk/execution/resident_experts.h): every routed-expert record addressable from the
+// device at once, the hottest in device frames and the rest in pinned RAM slots, so no expert id goes to the host
+// during a forward call and decode rounds run as CUDA graphs. It needs RAM for every record no frame holds (about
+// 38 GiB of the 47.9 GiB with 10 GiB of frames): a 64 GB Windows host has it, WSL's 30 GB does not. Otherwise the
+// file-backed cache (FileExpertSource) serves the experts, synchronizing once per MoE block.
+//
+// NINFER_NEMOCHONK_EXPERTS picks the mode: auto (the default: resident when it fits), resident (refused when it does
+// not fit), file.
+inline constexpr const char* kNemochonkExpertModeEnv = "NINFER_NEMOCHONK_EXPERTS";
+enum class NemochonkExpertMode : std::uint8_t { Auto, Resident, File };
+// RAM slots beyond one per record outside the frames: room for records leaving the frames (demotions) while the
+// records taking their frames are still being copied.
+inline constexpr std::uint32_t kNemochonkSpareSlots = 16;
+// Device memory one captured decode graph is planned at (one per lane count).
+inline constexpr std::uint64_t kNemochonkGraphBytes = 16ULL << 20;
+// RAM left free beside the pinned records unless --ram-headroom-mib says otherwise (the OS, the artifact's page cache
+// for the load, the Engine itself).
+inline constexpr std::uint64_t kNemochonkResidentHeadroomBytes = kDsv4HostReserveBytes;
+
 struct NemochonkPlan : Dsv4Plan {
     std::uint32_t lanes = 1;
+    // Resident mode's RAM headroom (--ram-headroom-mib).
+    std::uint64_t ram_headroom_bytes = kNemochonkResidentHeadroomBytes;
 };
+
+// Parses NINFER_NEMOCHONK_EXPERTS (null or empty: auto). Throws std::invalid_argument naming it for any other value.
+inline NemochonkExpertMode parse_nemochonk_expert_mode(const char* value) {
+    const std::string v = value != nullptr ? value : "";
+    if (v.empty() || v == "auto") { return NemochonkExpertMode::Auto; }
+    if (v == "resident") { return NemochonkExpertMode::Resident; }
+    if (v == "file") { return NemochonkExpertMode::File; }
+    throw std::invalid_argument(std::string(kNemochonkName) + ": " + kNemochonkExpertModeEnv + " must be auto, resident or file, not '" + v + "'");
+}
+
+// What resident mode takes for `keys` records of `slot_bytes` with `frames` of them in device frames.
+struct NemochonkResidentFit {
+    std::uint64_t records_bytes   = 0; // every record
+    std::uint32_t frames          = 0; // records in device frames (at most every record)
+    std::uint64_t frame_bytes     = 0;
+    std::uint32_t slots           = 0; // RAM slots: every other record, plus the spare ones
+    std::uint64_t pinned_bytes    = 0;
+    std::uint64_t available_bytes = 0; // physical RAM available now
+    std::uint64_t headroom_bytes  = 0;
+    [[nodiscard]] bool fits() const noexcept { return pinned_bytes + headroom_bytes <= available_bytes; }
+};
+
+[[nodiscard]] inline NemochonkResidentFit nemochonk_resident_fit(std::uint32_t keys, std::uint64_t slot_bytes, std::uint64_t frame_budget_bytes,
+                                                                 std::uint64_t available_bytes, std::uint64_t headroom_bytes) noexcept {
+    NemochonkResidentFit fit;
+    fit.records_bytes   = std::uint64_t(keys) * slot_bytes;
+    fit.frames          = slot_bytes == 0 ? 0 : static_cast<std::uint32_t>(std::min<std::uint64_t>(keys, frame_budget_bytes / slot_bytes));
+    fit.frame_bytes     = std::uint64_t(fit.frames) * slot_bytes;
+    const std::uint32_t outside = keys - fit.frames;
+    fit.slots           = outside + (outside != 0 ? kNemochonkSpareSlots : 0); // ExpertPlacement::slots_needed
+    fit.pinned_bytes    = std::uint64_t(fit.slots) * slot_bytes;
+    fit.available_bytes = available_bytes;
+    fit.headroom_bytes  = headroom_bytes;
+    return fit;
+}
+
+// The device memory the expert frames can take, estimated before anything is allocated: what is free now less the
+// weights, the lanes' state and checkpoints, the forward's workspace and `extra_bytes` (resident mode's tables and
+// decode graphs), less the expert tier's headroom (dsv4_expert_vram_bytes, as the file-backed tier is sized).
+[[nodiscard]] inline std::uint64_t nemochonk_expert_vram_estimate(std::uint64_t free_device_bytes, std::uint64_t dense, std::uint64_t state,
+                                                                  std::uint64_t checkpoints, std::uint64_t workspace, std::uint64_t extra_bytes) noexcept {
+    const std::uint64_t used = dense + state + checkpoints + workspace + extra_bytes;
+    return dsv4_expert_vram_bytes(free_device_bytes > used ? free_device_bytes - used : 0);
+}
+
+struct NemochonkExpertChoice {
+    bool resident = false;
+    std::string reason; // for the startup log
+};
+
+// Picks the expert mode. Throws std::runtime_error, naming NINFER_NEMOCHONK_EXPERTS, --ram-headroom-mib and the memory
+// numbers, when resident mode is forced and does not fit.
+inline NemochonkExpertChoice choose_nemochonk_expert_mode(NemochonkExpertMode mode, const NemochonkResidentFit& fit) {
+    const std::string numbers = "every record " + dsv4_gib(fit.records_bytes) + ", " + std::to_string(fit.frames) + " in VRAM (" +
+                                dsv4_gib(fit.frame_bytes) + "), " + dsv4_gib(fit.pinned_bytes) + " of pinned RAM for the rest, " +
+                                dsv4_gib(fit.headroom_bytes) + " RAM headroom, " + dsv4_gib(fit.available_bytes) + " of RAM available";
+    if (mode == NemochonkExpertMode::File) {
+        return {false, std::string("file-backed (") + kNemochonkExpertModeEnv + "=file)"};
+    }
+    if (fit.fits()) {
+        return {true, std::string("resident (") + numbers + (mode == NemochonkExpertMode::Resident ? "; forced" : "") + ")"};
+    }
+    if (mode == NemochonkExpertMode::Resident) {
+        throw std::runtime_error(std::string(kNemochonkName) + ": " + kNemochonkExpertModeEnv + "=resident does not fit: " + numbers +
+                                 ". Free RAM, lower --ram-headroom-mib, or unset " + kNemochonkExpertModeEnv +
+                                 " to read the experts from the artifact file instead");
+    }
+    return {false, "file-backed: resident mode does not fit (" + numbers + ")"};
+}
 
 // Throws std::invalid_argument naming the flag to change for every option NemoChonk does not serve: more than
 // kNemochonkMaxLanes lanes, the single-lane route's other rules (plan_single_lane_options: no speculation, no
@@ -54,6 +144,9 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     }
     EngineOptions single  = options;
     single.max_concurrency = 1; // the lanes are checked above; the rest are the single-lane route's rules
+    // --ram-headroom-mib is resident expert mode's RAM headroom.
+    single.flash_next.ram_headroom_bytes     = FlashNextOptions{}.ram_headroom_bytes;
+    single.flash_next.ram_headroom_bytes_set = false;
     if (options.max_concurrency > 1) {
         if (options.prefill_schedule.yield_remaining_ms != 0) {
             refuse("never pauses a request, so a prefill cannot yield to the queue: remove --prefill-yield-remaining-ms");
@@ -67,6 +160,9 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     static_cast<Dsv4Plan&>(plan) = plan_single_lane_options(single, kNemochonkName, kNemochonkDefaultExpertCacheBytes);
     plan.prefill_chunk           = std::min(plan.prefill_chunk, kNemochonkMaxPrefillChunk);
     plan.lanes                   = options.max_concurrency;
+    if (options.flash_next.ram_headroom_bytes_set || options.flash_next.ram_headroom_bytes != FlashNextOptions{}.ram_headroom_bytes) {
+        plan.ram_headroom_bytes = options.flash_next.ram_headroom_bytes;
+    }
     return plan;
 }
 

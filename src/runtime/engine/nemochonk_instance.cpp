@@ -1,9 +1,10 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk bring-up). The pattern follows dsv4_instance.cpp.
 //
-// NemoChonk: the dense weights (about 10 GB of BF16) on the device, the routed experts read from the artifact file
-// through a pinned cache (--expert-cache-mib, 8 GiB by default) with a device tier filling the memory left over, one
-// to eight lanes (--max-concurrency) decoded together, no context cache, no speculation (the MTP layer is not
-// loaded).
+// NemoChonk: the dense weights (about 10 GB of BF16) on the device; the routed experts either resident (every record
+// in a VRAM frame or pinned RAM, decode rounds as CUDA graphs: when the RAM holds them, NINFER_NEMOCHONK_EXPERTS) or
+// read from the artifact file through a pinned cache (--expert-cache-mib, 8 GiB by default) with a device tier
+// filling the memory left over; one to eight lanes (--max-concurrency) decoded together, no context cache, no
+// speculation (the MTP layer is not loaded).
 // docs/maintainer/nemochonk-model.md, "Runtime".
 
 #include "runtime/engine/nemochonk_instance.h"
@@ -22,8 +23,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::runtime {
 namespace {
@@ -81,25 +84,44 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     }
     models::nemochonk::check_kernel_support(config);
     const auto banks = plan.file_banks();
+    const NemochonkExpertMode mode = parse_nemochonk_expert_mode(std::getenv(kNemochonkExpertModeEnv));
 
-    // Every check that needs no allocation, before anything is pinned or read: the expert cache against the RAM,
-    // then the dense weights, the forward's state and workspace and the expert tables against the free VRAM.
+    // Every check that needs no allocation, before anything is pinned or read: the expert mode and its RAM, then the
+    // dense weights, the forward's state and workspace and the expert tables against the free VRAM.
     std::vector<std::uint64_t> strides;
     std::uint64_t slot_bytes = 0;
     for (const auto& bank : banks) {
         strides.push_back(bank.record_stride);
         slot_bytes = std::max(slot_bytes, bank.record_stride);
     }
+    const std::uint32_t keys = static_cast<std::uint32_t>(banks.size()) * config.moe.experts;
     const models::nemochonk::ForwardLimits limits{.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk, .slots = wanted.lanes};
-    const std::uint64_t minimum_cache = dsv4_min_expert_cache_bytes(strides, config.moe.experts, limits.columns(), config.moe.top_k);
-    if (!banks.empty()) { check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, host_memory_snapshot().available_physical, kNemochonkName); }
     const models::nemochonk::ForwardBytes forward_bytes = models::nemochonk::forward_bytes(config, limits);
     const NemochonkDeviceNeed need = nemochonk_device_need(
         plan.device_bytes(), forward_bytes.state, forward_bytes.checkpoint,
         forward_bytes.workspace + forward_bytes.other +
             (banks.empty() ? 0 : kStagingSlots * slot_bytes + std::uint64_t(config.moe.experts) * (sizeof(std::int32_t) + sizeof(void*))),
         wanted.lanes);
-    if (const std::uint64_t free_before = device_free(); free_before != 0) { check_nemochonk_device_fit(need, free_before); }
+    // Resident mode's device extras: the address tables, the route log and one decode graph per lane count.
+    const std::uint64_t resident_extra = std::uint64_t(keys) * sizeof(void*) +
+                                         std::uint64_t(banks.size()) * config.moe.top_k * limits.columns() * sizeof(std::int32_t) +
+                                         std::uint64_t(wanted.lanes) * kNemochonkGraphBytes;
+    const std::uint64_t free_before = device_free();
+    std::optional<std::uint64_t> vram_override;
+    if (const char* env = std::getenv("NINFER_NEMOCHONK_EXPERT_VRAM_MIB")) { vram_override = std::strtoull(env, nullptr, 10) << 20; }
+    NemochonkExpertChoice choice;
+    bool fell_back = false;
+    if (!banks.empty()) {
+        const std::uint64_t frame_budget =
+            vram_override.value_or(nemochonk_expert_vram_estimate(free_before, need.dense, need.state, need.checkpoints, need.workspace, resident_extra));
+        choice = choose_nemochonk_expert_mode(
+            mode, nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical, wanted.ram_headroom_bytes));
+    }
+    const std::uint64_t minimum_cache = dsv4_min_expert_cache_bytes(strides, config.moe.experts, limits.columns(), config.moe.top_k);
+    if (!banks.empty() && !choice.resident) {
+        check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, host_memory_snapshot().available_physical, kNemochonkName);
+    }
+    if (free_before != 0) { check_nemochonk_device_fit(need, free_before); }
     auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
     const std::uint64_t after_weights = device_free();
@@ -108,45 +130,111 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     auto instance = std::make_unique<NemochonkInstance>(std::move(reader), std::move(model), options);
     frontend.complete();
 
-    StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
-    models::dsv4::FileExpertOptions expert_options;
-    expert_options.cache_bytes   = wanted.expert_cache_bytes;
-    expert_options.staging_slots = kStagingSlots;
-    expert_options.max_entries   = static_cast<std::int32_t>(config.moe.top_k * limits.columns());
-    // Parallel reads help drives that serve several requests at once and hurt a hard disk: opt-in
-    // (NINFER_NEMOCHONK_READ_THREADS, default 1). The device tier is sized below, once the forward exists.
-    if (const char* env = std::getenv("NINFER_NEMOCHONK_READ_THREADS")) {
-        expert_options.read_threads = static_cast<std::uint32_t>(std::max(1L, std::strtol(env, nullptr, 10)));
-    }
     const std::uint32_t experts = instance->model->config().moe.experts;
-    instance->experts = std::make_unique<models::dsv4::FileExpertSource>(*instance->reader, instance->model->expert_banks(), experts, expert_options);
-    try {
-        instance->forward = std::make_unique<models::nemochonk::Forward>(*instance->model, *instance->experts, limits, device.stream);
-    } catch (const std::invalid_argument&) {
-        throw;
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string(kNemochonkName) + ": the forward's state and workspace for --max-context " +
-                                 std::to_string(wanted.max_context) + ", --prefill-chunk " + std::to_string(wanted.prefill_chunk) +
-                                 " and --max-concurrency " + std::to_string(wanted.lanes) + " do not fit in device memory (" + error.what() +
-                                 "): lower --max-context, --max-concurrency or --prefill-chunk");
-    }
-    models::dsv4::ProgramOptions program_options;
-    program_options.max_context   = wanted.max_context;
-    program_options.prefill_chunk = wanted.prefill_chunk;
-    program_options.token_domain  = instance->model->resources().public_token_count;
-    program_options.model_name    = kNemochonkName;
-    program_options.checkpoints_per_lane = kNemochonkCheckpointsPerLane;
-    program_options.device        = device.device;
-    instance->program = std::make_unique<models::dsv4::Program>(static_cast<models::dsv4::BatchedForward&>(*instance->forward), program_options);
-    program.complete();
-    device.synchronize();
+    const auto forward_refusal = [&](const std::exception& error) {
+        return std::runtime_error(std::string(kNemochonkName) + ": the forward's state and workspace for --max-context " +
+                                  std::to_string(wanted.max_context) + ", --prefill-chunk " + std::to_string(wanted.prefill_chunk) +
+                                  " and --max-concurrency " + std::to_string(wanted.lanes) + " do not fit in device memory (" + error.what() +
+                                  "): lower --max-context, --max-concurrency or --prefill-chunk");
+    };
+    const auto make_program = [&] {
+        models::dsv4::ProgramOptions program_options;
+        program_options.max_context          = wanted.max_context;
+        program_options.prefill_chunk        = wanted.prefill_chunk;
+        program_options.token_domain         = instance->model->resources().public_token_count;
+        program_options.model_name           = kNemochonkName;
+        program_options.checkpoints_per_lane = kNemochonkCheckpointsPerLane;
+        program_options.device               = device.device;
+        instance->program = std::make_unique<models::dsv4::Program>(static_cast<models::dsv4::BatchedForward&>(*instance->forward), program_options);
+    };
+    // Where the routed experts live, and why: LoadSummary::notes, which the startup renderer logs once the engine is
+    // ready (the product logger, docs/maintainer/logging.md).
+    std::vector<std::string> notes;
+    const auto log = [&notes](const std::string& text) { notes.push_back(text); };
 
-    // The device tier takes what is free now (weights, state and workspace are allocated) less the lanes' checkpoints
-    // (allocated as requests leave them) and the headroom; NINFER_NEMOCHONK_EXPERT_VRAM_MIB sets it, 0 turns it off.
-    const std::uint64_t free_now = device_free();
-    std::uint64_t expert_vram    = dsv4_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0);
-    if (const char* env = std::getenv("NINFER_NEMOCHONK_EXPERT_VRAM_MIB")) { expert_vram = std::strtoull(env, nullptr, 10) << 20; }
-    instance->experts->set_device_cache_bytes(expert_vram);
+    // Resident mode: the forward and Program first (their memory is fixed), then the frames from what is left, the
+    // slots for every other record, and the records read into place. A failure to fit or allocate falls back to the
+    // file-backed mode under auto and is refused when resident mode was forced.
+    if (choice.resident) {
+        StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+        models::nemochonk::ResidentExpertOptions resident_options;
+        resident_options.top_k       = config.moe.top_k;
+        resident_options.max_columns = static_cast<std::int32_t>(limits.columns());
+        resident_options.spare_slots = kNemochonkSpareSlots;
+        instance->resident_experts =
+            std::make_unique<models::nemochonk::ResidentExperts>(*instance->reader, instance->model->expert_banks(), experts, resident_options);
+        try {
+            instance->forward = std::make_unique<models::nemochonk::Forward>(*instance->model, *instance->resident_experts, limits, device.stream);
+        } catch (const std::invalid_argument&) {
+            throw;
+        } catch (const std::exception& error) { throw forward_refusal(error); }
+        make_program();
+        program.complete();
+        device.synchronize();
+        const std::uint64_t free_now = device_free();
+        const std::uint64_t graphs   = std::uint64_t(wanted.lanes) * kNemochonkGraphBytes;
+        const std::uint64_t used     = need.checkpoints + graphs;
+        const std::uint64_t frame_budget = vram_override.value_or(dsv4_expert_vram_bytes(free_now > used ? free_now - used : 0));
+        const NemochonkResidentFit fit =
+            nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical, wanted.ram_headroom_bytes);
+        std::string fallback;
+        try {
+            choice = choose_nemochonk_expert_mode(mode, fit); // the real numbers, now the forward exists
+            if (choice.resident) { instance->resident_experts->allocate(fit.frames); }
+        } catch (const std::runtime_error& error) {
+            if (mode == NemochonkExpertMode::Resident) {
+                if (std::string(error.what()).find(kNemochonkExpertModeEnv) != std::string::npos) { throw; }
+                throw std::runtime_error(std::string(error.what()) + " with " + kNemochonkExpertModeEnv +
+                                         "=resident: free memory, or unset it to read the experts from the artifact file instead");
+            }
+            fallback = error.what();
+            choice.resident = false;
+        }
+        if (choice.resident) {
+            log("routed experts: " + choice.reason);
+            StartupPhaseScope load(options.startup_observer, StartupPhase::WeightsMaterialize, StartupProgressUnit::Bytes, fit.records_bytes);
+            instance->resident_experts->load([&](std::uint64_t done, std::uint64_t total) { load.progress(done, total); }, device.stream);
+            load.complete(fit.records_bytes, fit.records_bytes);
+        } else {
+            // Back to the file-backed mode: drop what resident mode built (allocation only, nothing was read yet).
+            log("routed experts: resident mode fell back to file-backed: " + (fallback.empty() ? choice.reason : fallback));
+            instance->program.reset();
+            instance->forward.reset();
+            instance->resident_experts.reset();
+            check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, host_memory_snapshot().available_physical, kNemochonkName);
+            fell_back = true;
+        }
+    }
+    if (!choice.resident) {
+        if (!banks.empty() && !fell_back) { log("routed experts: " + choice.reason); }
+        StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+        models::dsv4::FileExpertOptions expert_options;
+        expert_options.cache_bytes   = wanted.expert_cache_bytes;
+        expert_options.staging_slots = kStagingSlots;
+        expert_options.max_entries   = static_cast<std::int32_t>(config.moe.top_k * limits.columns());
+        // Parallel reads help drives that serve several requests at once and hurt a hard disk: opt-in
+        // (NINFER_NEMOCHONK_READ_THREADS, default 1). The device tier is sized below, once the forward exists.
+        if (const char* env = std::getenv("NINFER_NEMOCHONK_READ_THREADS")) {
+            expert_options.read_threads = static_cast<std::uint32_t>(std::max(1L, std::strtol(env, nullptr, 10)));
+        }
+        instance->experts = std::make_unique<models::dsv4::FileExpertSource>(*instance->reader, instance->model->expert_banks(), experts, expert_options);
+        try {
+            instance->forward = std::make_unique<models::nemochonk::Forward>(*instance->model, *instance->experts, limits, device.stream);
+        } catch (const std::invalid_argument&) {
+            throw;
+        } catch (const std::exception& error) { throw forward_refusal(error); }
+        make_program();
+        program.complete();
+        device.synchronize();
+
+        // The device tier takes what is free now (weights, state and workspace are allocated) less the lanes'
+        // checkpoints (allocated as requests leave them) and the headroom; NINFER_NEMOCHONK_EXPERT_VRAM_MIB sets it, 0
+        // turns it off.
+        const std::uint64_t free_now = device_free();
+        const std::uint64_t expert_vram = vram_override.value_or(dsv4_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
+        instance->experts->set_device_cache_bytes(expert_vram);
+    }
+    device.synchronize();
 
     auto& resolution                         = instance->kv_capacity_resolution;
     resolution.mode                          = KvCapacityMode::Explicit;
@@ -154,7 +242,11 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     resolution.main_page_groups              = instance->program->memory_summary().kv_capacity_page_groups;
     resolution.maximum_main_page_groups      = resolution.main_page_groups;
     resolution.resolved_tokens               = options.max_context;
-    resolution.runtime_reservation_bytes     = instance->forward->device_bytes() + need.checkpoints + instance->experts->device_bytes();
+    resolution.runtime_reservation_bytes =
+        instance->forward->device_bytes() + need.checkpoints +
+        (instance->experts ? instance->experts->device_bytes()
+                           : instance->resident_experts->frame_bytes() + instance->resident_experts->table_bytes() +
+                                 std::uint64_t(wanted.lanes) * kNemochonkGraphBytes);
     resolution.available_after_weights_bytes = after_weights;
     resolution.available_after_startup_bytes = device_free();
     resolution.planned_slack_bytes = after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
@@ -169,10 +261,11 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     summary.artifact_bytes_read  = stats.read_bytes;
     summary.host_to_device_bytes = stats.h2d_bytes;
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
-    summary.pinned_weight_bytes  = stats.pinned_bytes;
+    summary.pinned_weight_bytes  = stats.pinned_bytes + (instance->resident_experts ? instance->resident_experts->pinned_bytes() : 0);
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"mxfp4_up_down_record_v1", "bf16", "fp32"};
+    summary.notes                = std::move(notes);
     return {std::move(instance), std::move(summary)};
 }
 

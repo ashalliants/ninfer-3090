@@ -2,6 +2,7 @@
 
 #include "models/nemochonk/execution/forward.h"
 
+#include "core/pinned_upload.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/embedding.h"
@@ -38,10 +39,20 @@ void cuda_ok(cudaError_t error, const char* what) {
 constexpr std::uint64_t kAlign = 256;
 // The widest K projection_fp32 takes; wider ones run on the tensor cores at every width.
 constexpr std::int32_t kProjectionMaxK = 8192;
-// Queries the indexer scores per group (dsa_select's workspace holds this many rows of scores).
-constexpr std::int32_t kSelectRows = 64;
+// dsa_select scores its columns in groups as wide as its workspace (rows x max_keys x 4 bytes); every group re-reads
+// the slot's whole indexer-key store, so a prefill chunk wants as few groups as fit. The workspace takes every column
+// of the call when that fits in this budget, else the widest multiple of 16 that does (at least 16).
+constexpr std::uint64_t kSelectBudgetBytes = 256ULL << 20;
 
 std::uint64_t aligned(std::uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+
+// The columns one dsa_select group scores for a call of T columns over a store of `capacity` keys a slot. Sized by the
+// capacity (not the call's own bound), so the workspace forward_bytes counts covers every call.
+std::int32_t select_rows(std::int32_t T, std::uint64_t capacity) {
+    const std::uint64_t fit = kSelectBudgetBytes / (std::max<std::uint64_t>(capacity, 1) * 4);
+    if (fit >= static_cast<std::uint64_t>(T)) { return T; }
+    return std::min<std::int32_t>(T, static_cast<std::int32_t>(std::max<std::uint64_t>(16, fit / 16 * 16)));
+}
 
 std::int32_t i32(std::uint64_t v) {
     if (v > 0x7FFFFFFFULL) { throw std::invalid_argument("nemochonk forward: a dimension exceeds 2^31 - 1"); }
@@ -197,7 +208,7 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
         attention.add(iq * T, 2);
         attention.add(std::uint64_t(c.indexer.top_k) * T, 4);
         attention.add(T, 4);
-        attention.total += aligned(dsa::dsa_select_workspace_bytes(i32(std::min<std::uint64_t>(T, kSelectRows)), i32(N)));
+        attention.total += aligned(dsa::dsa_select_workspace_bytes(select_rows(i32(T), N), i32(N)));
         attention.total += aligned(dsa::dsa_attention_workspace_bytes(i32(T), i32(c.indexer.top_k)));
         attention.add(q * T, 2);         // context and its MXFP8 coding
         attention.add(q * T, 2);
@@ -298,7 +309,8 @@ struct CallMetadata {
 
 struct Forward::Impl {
     const Model& model;
-    dsv4::FileExpertSource& experts;
+    dsv4::FileExpertSource* file = nullptr; // file-backed mode
+    ResidentExperts* resident    = nullptr; // resident mode
     ForwardLimits limits;
     cudaStream_t stream;
     const TextConfig& config;
@@ -333,6 +345,15 @@ struct Forward::Impl {
         return v != nullptr && v[0] != '\0' && std::string(v) != "0";
     }();
     bool recording = false;
+    // Decode graphs (resident mode): one per row count B, captured on the second decode call of B and replayed after.
+    bool graphs = false;
+    struct DecodeGraph {
+        bool warmed           = false; // an eager decode call of this B has run
+        cudaGraphExec_t exec  = nullptr;
+    };
+    std::array<DecodeGraph, kMaxSlots> decode_graphs{};
+    cudaStream_t capture_stream = nullptr;
+    bool graphed = false; // the last call ran as a graph
     static constexpr int kStages = 6;
     double stage_seconds[kStages] = {};
     std::int64_t stage_calls       = 0;
@@ -360,8 +381,8 @@ struct Forward::Impl {
     ReaderViews reader(const ReaderWeights& w) const { return {vector(w.logit), vector(w.norm)}; }
     WriterViews writer(const WriterWeights& w) const { return {vector(w.write_logit), vector(w.retention_logit)}; }
 
-    Impl(const Model& m, dsv4::FileExpertSource& e, ForwardLimits l, cudaStream_t s)
-        : model(m), experts(e), limits(l), stream(s), config(m.config()), workspace(forward_bytes(m.config(), l).workspace) {
+    Impl(const Model& m, dsv4::FileExpertSource* f, ResidentExperts* r, ForwardLimits l, cudaStream_t s)
+        : model(m), file(f), resident(r), limits(l), stream(s), config(m.config()), workspace(forward_bytes(m.config(), l).workspace) {
         const TextConfig& c = config;
         check_kernel_support(c);
         if (limits.max_chunk < 1 || limits.max_chunk > kMaxChunk || limits.max_context < 1 || limits.slots < 1 || limits.slots > kMaxSlots) {
@@ -504,10 +525,19 @@ struct Forward::Impl {
         host_row_slot  = host_row_begin + L + 1;
         std::fill(host_tokens, host_tokens + ints, 0);
         cuda_ok(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming), "metadata event");
+        if (resident != nullptr) {
+            const char* v = std::getenv("NINFER_NEMOCHONK_GRAPHS");
+            graphs        = !profile && (v == nullptr || std::string(v) != "0");
+            if (graphs) { cuda_ok(cudaStreamCreateWithFlags(&capture_stream, cudaStreamNonBlocking), "capture stream"); }
+        }
         cuda_ok(cudaStreamSynchronize(stream), "latent norm copies");
     }
 
     ~Impl() {
+        for (DecodeGraph& g : decode_graphs) {
+            if (g.exec != nullptr) { (void)cudaGraphExecDestroy(g.exec); }
+        }
+        if (capture_stream != nullptr) { (void)cudaStreamDestroy(capture_stream); }
         if (uploaded != nullptr) { (void)cudaEventDestroy(uploaded); }
     }
     Impl(const Impl&)            = delete;
@@ -605,8 +635,8 @@ struct Forward::Impl {
         Tensor indices  = workspace.alloc(DType::I32, {i32(c.indexer.top_k), T});
         Tensor counts   = workspace.alloc(DType::I32, {T});
         {
-            // max_keys is the call's own bound; a captured decode graph would pass the capacity instead.
-            const std::size_t bytes = dsa::dsa_select_workspace_bytes(std::min(T, kSelectRows), shape.max_keys);
+            // max_keys: the call's own bound, or the capacity for a decode graph (run() sets shape.max_keys).
+            const std::size_t bytes = dsa::dsa_select_workspace_bytes(select_rows(T, limits.max_context), shape.max_keys);
             auto scope              = workspace.scope();
             Tensor scratch          = workspace.alloc(DType::U8, {i32(bytes)});
             dsa::dsa_select(qi, wi, a.cache, meta.col_slot, meta.col_pos, i32(c.indexer.top_k), shape.max_keys, scratch, indices, counts,
@@ -632,12 +662,20 @@ struct Forward::Impl {
 
     Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs) {
         const TextConfig& c = config;
-        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k), L = i32(c.moe.latent);
+        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
         Tensor router = workspace.alloc(DType::FP32, {E, T});
         project(xs, {&m.router}, router);
-        Tensor ids     = workspace.alloc(DType::I32, {K, T});
+        // Resident mode: the ids land in the route log (fixed addresses, downloaded after the call for the placement
+        // policy) and the experts read the bank's always-complete table: nothing goes to the host.
+        Tensor ids     = resident != nullptr ? resident->route_ids(m.bank, T) : workspace.alloc(DType::I32, {K, T});
         Tensor weights = workspace.alloc(DType::FP32, {K, T});
         ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
+        if (resident != nullptr) {
+            Tensor z      = linear(xs, m.latent_down);
+            Tensor shared = relu2_ffn(xf, m.shared_up, m.shared_down);
+            return routed(m, z, ids, weights, resident->record_table(m.bank), shared);
+        }
+        auto& experts       = *file;
         const auto* id_data = static_cast<const std::int32_t*>(ids.data);
         // The ids start their way to the host; the shared expert and the latent projection are queued before the
         // expert source waits for them, so they run while it reads records from the file.
@@ -650,7 +688,13 @@ struct Forward::Impl {
         const std::uint8_t* const* records = experts.prepare_pointers(m.bank, id_data, K * T, stream);
         end(4);
         begin();
-        const Tensor record_ptrs(const_cast<std::uint8_t**>(records), DType::I64, {E});
+        return routed(m, z, ids, weights, Tensor(const_cast<std::uint8_t**>(records), DType::I64, {E}), shared);
+    }
+
+    // The routed experts of the latent z through `record_ptrs` (I64 [E]), normed, projected up, plus the shared expert.
+    Tensor routed(MoeBlock& m, const Tensor& z, const Tensor& ids, const Tensor& weights, const Tensor& record_ptrs, const Tensor& shared) {
+        const TextConfig& c = config;
+        const std::int32_t T = z.ne[1], L = i32(c.moe.latent);
         Tensor r = workspace.alloc(DType::FP32, {L, T});
         ops::nemochonk_mxfp4_experts(z, ids, weights, record_ptrs, record_geometry, c.relu2_clamp, true, r, workspace, stream);
         Tensor rn = workspace.alloc(DType::BF16, {L, T});
@@ -668,7 +712,18 @@ struct Forward::Impl {
 };
 
 Forward::Forward(const Model& model, dsv4::FileExpertSource& experts, ForwardLimits limits, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(model, experts, limits, stream)) {}
+    : impl_(std::make_unique<Impl>(model, &experts, nullptr, limits, stream)) {}
+
+Forward::Forward(const Model& model, ResidentExperts& experts, ForwardLimits limits, cudaStream_t stream)
+    : impl_(std::make_unique<Impl>(model, nullptr, &experts, limits, stream)) {}
+
+bool Forward::graphs_enabled() const noexcept { return impl_->graphs; }
+bool Forward::last_call_graphed() const noexcept { return impl_->graphed; }
+std::int32_t Forward::graphs_captured() const noexcept {
+    std::int32_t n = 0;
+    for (const auto& g : impl_->decode_graphs) { n += g.exec != nullptr ? 1 : 0; }
+    return n;
+}
 
 Forward::~Forward() = default;
 
@@ -796,18 +851,25 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
         shape.max_keys = std::max(shape.max_keys, static_cast<std::int32_t>(row.start + len));
     }
     const std::int32_t T = shape.columns;
-    cudaStream_t stream  = s.stream;
-    s.shape              = shape;
     bool decode          = shape.decode();
     for (const ForwardRow& row : rows) { decode = decode && row.start >= 1; }
+    // A decode call in resident mode runs as its B's graph (eagerly the first time): its DSA selection takes the
+    // capacity as its key bound so the same graph serves every position.
+    const bool graph_shape = s.graphs && decode;
+    if (graph_shape) { shape.max_keys = static_cast<std::int32_t>(s.limits.max_context); }
+    s.shape     = shape;
+    s.graphed   = false;
     s.recording = s.profile && decode;
     s.workspace.reset();
     // A failed call leaves the rows' states partly advanced: each row's slot must start a new sequence.
     for (const ForwardRow& row : rows) { s.positions[std::size_t(row.slot)] = -1; }
+    cudaStream_t stream = s.stream;
+    // Resident mode: the boundary between calls (the previous routes, finished moves, the table, new moves).
+    if (s.resident != nullptr) { s.resident->before_call(stream); }
 
     s.begin();
     // The metadata, built on the host in the pinned staging block (after the previous call's upload has read it)
-    // and uploaded whole in one copy.
+    // and uploaded whole in one copy (resident mode: by the SMs, so it never queues behind expert copies).
     cuda_ok(cudaEventSynchronize(s.uploaded), "metadata staging");
     {
         std::int32_t t = 0;
@@ -823,7 +885,11 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
         }
         s.host_row_begin[B] = t;
     }
-    cuda_ok(cudaMemcpyAsync(s.metadata.p, s.staging.data(), s.metadata.bytes, cudaMemcpyHostToDevice, stream), "metadata upload");
+    if (s.resident != nullptr) {
+        upload_pinned(s.metadata.p, s.staging.data(), s.metadata.bytes, stream);
+    } else {
+        cuda_ok(cudaMemcpyAsync(s.metadata.p, s.staging.data(), s.metadata.bytes, cudaMemcpyHostToDevice, stream), "metadata upload");
+    }
     cuda_ok(cudaEventRecord(s.uploaded, stream), "metadata event");
     const CallMetadata meta = s.views(T, B);
     // A new sequence's slot starts from zero GDP state.
@@ -833,62 +899,105 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
             if (b.gdp) { ops::nemochonk_gdp_zero_slot(b.gdp->conv_states, b.gdp->states, row.slot, stream); }
         }
     }
-    Tensor streams(s.streams_buffer.p, DType::FP32, {D, S, T});
-    {
-        auto scope = s.workspace.scope();
-        Tensor emb = s.workspace.alloc(DType::BF16, {D, T});
-        ops::embedding(meta.tokens, s.embedding, emb, stream);
-        ops::nemochonk_wide_init(emb, streams, stream);
-    }
     s.end(0);
 
-    for (Block& b : s.blocks) {
-        auto scope         = s.workspace.scope();
-        const Tensor xm    = s.read(streams, b.attention_read);
-        std::optional<Tensor> xs;
-        if (b.moe) { xs = s.read(streams, b.moe->shortcut); } // the router and experts read the pre-mixer streams
-        s.begin();
+    // Everything from the embedding to the logits, on s.stream (the capture stream while a graph is captured).
+    const auto body = [&] {
+        cudaStream_t st = s.stream;
+        Tensor streams(s.streams_buffer.p, DType::FP32, {D, S, T});
         {
-            auto mixer_scope = s.workspace.scope();
-            const Tensor u   = b.gdp ? s.gdp(*b.gdp, xm, meta) : s.attention(*b.dsa, xm, meta);
-            ops::nemochonk_wide_write(streams, u, b.attention_write.write, b.attention_write.retention, c.max_forget, stream);
+            auto scope = s.workspace.scope();
+            Tensor emb = s.workspace.alloc(DType::BF16, {D, T});
+            ops::embedding(meta.tokens, s.embedding, emb, st);
+            ops::nemochonk_wide_init(emb, streams, st);
         }
-        s.end(b.gdp ? 1 : 2);
-        if (!b.ffn_read) { continue; }
-        s.begin();
-        const Tensor xf = s.read(streams, *b.ffn_read);
-        {
-            auto ffn_scope = s.workspace.scope();
-            const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs);
-            ops::nemochonk_wide_write(streams, y, b.ffn_write->write, b.ffn_write->retention, c.max_forget, stream);
+        for (Block& b : s.blocks) {
+            auto scope         = s.workspace.scope();
+            const Tensor xm    = s.read(streams, b.attention_read);
+            std::optional<Tensor> xs;
+            if (b.moe) { xs = s.read(streams, b.moe->shortcut); } // the router and experts read the pre-mixer streams
+            s.begin();
+            {
+                auto mixer_scope = s.workspace.scope();
+                const Tensor u   = b.gdp ? s.gdp(*b.gdp, xm, meta) : s.attention(*b.dsa, xm, meta);
+                ops::nemochonk_wide_write(streams, u, b.attention_write.write, b.attention_write.retention, c.max_forget, st);
+            }
+            s.end(b.gdp ? 1 : 2);
+            if (!b.ffn_read) { continue; }
+            s.begin();
+            const Tensor xf = s.read(streams, *b.ffn_read);
+            {
+                auto ffn_scope = s.workspace.scope();
+                const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs);
+                ops::nemochonk_wide_write(streams, y, b.ffn_write->write, b.ffn_write->retention, c.max_forget, st);
+            }
+            s.end(3);
         }
-        s.end(3);
-    }
 
-    s.begin();
-    {
-        // The readout of each row's last position only, then the head (FP32 logits, one column per row). A call of
-        // one-token rows reads the streams as they are; otherwise the rows' last columns are gathered first (one
-        // copy per row: the count depends only on B).
-        auto scope = s.workspace.scope();
-        const std::size_t column_bytes = std::size_t(D) * S * 4;
-        Tensor last(s.streams_buffer.p, DType::FP32, {D, S, B});
-        if (T != B) {
-            last = Tensor(s.gather_buffer.p, DType::FP32, {D, S, B});
-            std::int32_t end = 0;
-            for (std::int32_t r = 0; r < B; ++r) {
-                end += static_cast<std::int32_t>(rows[std::size_t(r)].tokens.size());
-                cuda_ok(cudaMemcpyAsync(static_cast<std::byte*>(s.gather_buffer.p) + std::size_t(r) * column_bytes,
-                                        static_cast<const std::byte*>(s.streams_buffer.p) + std::size_t(end - 1) * column_bytes, column_bytes,
-                                        cudaMemcpyDeviceToDevice, stream),
-                        "readout gather");
+        s.begin();
+        {
+            // The readout of each row's last position only, then the head (FP32 logits, one column per row). A call
+            // of one-token rows reads the streams as they are; otherwise the rows' last columns are gathered first
+            // (one copy per row: the count depends only on B).
+            auto scope = s.workspace.scope();
+            const std::size_t column_bytes = std::size_t(D) * S * 4;
+            Tensor last(s.streams_buffer.p, DType::FP32, {D, S, B});
+            if (T != B) {
+                last = Tensor(s.gather_buffer.p, DType::FP32, {D, S, B});
+                std::int32_t end = 0;
+                for (std::int32_t r = 0; r < B; ++r) {
+                    end += static_cast<std::int32_t>(rows[std::size_t(r)].tokens.size());
+                    cuda_ok(cudaMemcpyAsync(static_cast<std::byte*>(s.gather_buffer.p) + std::size_t(r) * column_bytes,
+                                            static_cast<const std::byte*>(s.streams_buffer.p) + std::size_t(end - 1) * column_bytes, column_bytes,
+                                            cudaMemcpyDeviceToDevice, st),
+                            "readout gather");
+                }
+            }
+            const Tensor h = s.read(last, s.readout);
+            s.logits       = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
+            s.project(h, {&s.head}, s.logits);
+        }
+        s.end(5);
+    };
+
+    Impl::DecodeGraph* graph = graph_shape ? &s.decode_graphs[std::size_t(B - 1)] : nullptr;
+    if (graph == nullptr || !graph->warmed) {
+        body();
+        if (graph != nullptr) { graph->warmed = true; }
+    } else {
+        if (graph->exec == nullptr) {
+            // Captured on the capture stream (the work stream may be the legacy default stream, which cannot be
+            // captured); the Impl's methods enqueue on s.stream, swapped for the capture.
+            cudaGraph_t captured = nullptr;
+            cuda_ok(cudaStreamBeginCapture(s.capture_stream, cudaStreamCaptureModeRelaxed), "graph capture begin");
+            s.stream = s.capture_stream;
+            try {
+                body();
+            } catch (...) {
+                s.stream = stream;
+                cudaGraph_t partial = nullptr;
+                (void)cudaStreamEndCapture(s.capture_stream, &partial);
+                if (partial != nullptr) { (void)cudaGraphDestroy(partial); }
+                (void)cudaGetLastError();
+                throw;
+            }
+            s.stream                 = stream;
+            cudaError_t status       = cudaStreamEndCapture(s.capture_stream, &captured);
+            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, 0); }
+            if (captured != nullptr) { (void)cudaGraphDestroy(captured); }
+            if (status != cudaSuccess) {
+                (void)cudaGetLastError();
+                graph->exec = nullptr;
+                throw std::runtime_error(std::string("nemochonk forward: CUDA graph capture failed: ") + cudaGetErrorString(status) +
+                                         " (NINFER_NEMOCHONK_GRAPHS=0 decodes without graphs)");
             }
         }
-        const Tensor h = s.read(last, s.readout);
-        s.logits       = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
-        s.project(h, {&s.head}, s.logits);
+        cuda_ok(cudaGraphLaunch(graph->exec, stream), "graph launch");
+        s.logits  = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
+        s.graphed = true;
     }
-    s.end(5);
+    // Resident mode: this call's routes go to the host behind it, for the next boundary.
+    if (s.resident != nullptr) { s.resident->after_call(T, stream); }
     if (s.recording) { ++s.stage_calls; }
     for (const ForwardRow& row : rows) { s.positions[std::size_t(row.slot)] = row.start + static_cast<std::int32_t>(row.tokens.size()); }
     return s.logits;

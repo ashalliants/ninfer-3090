@@ -16,7 +16,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, no context cache, no MTP; see [Runtime](#runtime)); it compiles and its CPU tests pass, but it has **not run on a GPU yet** |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)); it compiles and its CPU tests pass, but it has **not run on a GPU yet** |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -149,7 +149,8 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
   reuses DeepSeek-V4's `Program` (`src/models/dsv4/program/program.{h,cpp}`: host sampling, prefix reuse by
   checkpoint), which drives a `dsv4::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
   per lane, DeepSeek-V4's single-sequence forward is served as a one-slot one (`program_device.cpp`), so DeepSeek-V4
-  keeps one lane and its messages. The file-backed expert cache is DeepSeek-V4's `dsv4::FileExpertSource`, reached
+  keeps one lane and its messages. The routed experts are resident (`execution/resident_experts.{h,cpp}`,
+  `execution/expert_placement.{h,cpp}`) or come from DeepSeek-V4's file-backed `dsv4::FileExpertSource`, reached
   through `prepare_pointers` (below). The kernels are `include/ninfer/ops/nemochonk_*.h`.
 - **Lanes and scheduling.** The Engine (`engine_core.h`) runs one worker cycle at a time: a decode round over every
   lane that is decoding, then at most one prefill step of one lane (rotating between prefilling lanes), so a long
@@ -175,9 +176,16 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
   call's metadata (`col_slot`, `col_pos`, `row_begin`, `row_slot`), uploaded once per call from one pinned block into
   one device block at fixed addresses. The readout of each row's last position and the head give FP32 logits
   `[vocab, B]`. Prompts run in chunks of up to `--prefill-chunk` (at most 2,048).
-- **CUDA graphs.** Not captured yet (the expert path synchronizes once per MoE block). The hooks are in place: fixed
-  metadata, token and logits buffers, grids that depend only on the call's shape, and `CallShape` (a decode call is
-  keyed by B alone).
+- **CUDA graphs.** In resident expert mode (below) a decode call (B one-token rows) runs as a CUDA graph per B
+  (1 to the lanes): the first decode call of a B runs eagerly (the kernels' lazy setup happens outside a capture), the
+  second is captured on a capture stream and every later one replays it. Before the launch the Program's tokens and
+  the column metadata go from one pinned block into one device block at fixed addresses (by the SMs, `upload_pinned`,
+  so they never queue behind expert copies); the logits are a fixed `[vocab, lanes]` buffer and the workspace's
+  allocations repeat call for call. Grids and workspaces depend only on B and on values fixed for the forward: a
+  graphed call passes the slot capacity (`--max-context`) to `dsa_select` as its key bound instead of the rows' own,
+  so one graph serves every position (keys past a column's position exit early). Prefill and mixed calls run eagerly,
+  and so does everything in file-backed mode. `NINFER_NEMOCHONK_GRAPHS=0` turns graphs off; `NINFER_NEMOCHONK_PROFILE=1`
+  does too (it times the stages eagerly).
 - **Linears.** Decode reads about 8.4 GB of dense BF16 weights a token, so it is bound by how close the linears get
   to memory bandwidth and, with several lanes, by whether one weight read serves every column. The BF16 linears
   (GDP q/k/v/gate/output, DSA q/k/v/o, the indexer query, the dense and shared FFNs, the latent projections) run
@@ -195,38 +203,78 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
   block keeps FP8 K and V with a scale per 128 and FP8 indexer keys for `--max-context` positions per slot: 660 bytes
   a token a block, 5,280 for the 8 blocks (1.4 GB a lane at 262,144 positions). Four lanes at the serve default of
   8,192 positions take about 0.5 GB with their checkpoints; at 262,144 about 5.9 GB.
-- **Routed experts.** The banks stay in the artifact file. After each MoE block's router, the expert ids of every
-  column go to the host (one synchronization per MoE block; the shared expert and the latent projection are queued
-  before it so they run meanwhile), so a decode round's lanes share each block's expert reads. `FileExpertSource`
-  reads missing records into a pinned RAM cache (`--expert-cache-mib`, 8 GiB by default; one call may need all 512
-  experts of a block, 1.7 GB) and promotes hot ones to a device tier sized from the memory left once the forward
-  exists, less the lanes' checkpoints (`NINFER_NEMOCHONK_EXPERT_VRAM_MIB` overrides, 0 turns it off).
-  `prepare_pointers` hands the experts kernel one address per expert: its device frame, or else its pinned RAM slot
-  read over PCIe in place (zero-copy; nothing is staged).
-- **Memory plan.** Before anything is pinned or read: the expert cache against the available RAM, then the dense
-  weights (10.0 GB), every lane's state and checkpoints, the forward's workspace and a 1 GiB reserve against the free
-  VRAM (`nemochonk_device_need`, `check_nemochonk_device_fit`); a refusal names `--max-context` and
-  `--max-concurrency`, `--prefill-chunk` or `--expert-cache-mib`. Kernel-size limits (the DSA kernels are built for
-  16 x 256 heads and a 4 x 128 indexer) are checked at load (`check_kernel_support`).
+- **Routed experts: two modes.** 28 banks of 512 MXFP4 records of 3.34 MB, 47.9 GB in all. Startup picks one and logs
+  which and why (`[nemochonk] routed experts: ...`); `NINFER_NEMOCHONK_EXPERTS=auto|resident|file` (auto by default)
+  forces one, and a forced `resident` that does not fit is refused, naming the variable, `--ram-headroom-mib` and the
+  numbers.
+  - **Resident** (when every record not in VRAM fits in the available RAM beside the headroom: a 64 GB Windows host,
+    not WSL's 30 GB). Every record is addressable from the device at once and lives in exactly one place: the hottest
+    in device frames (about 10 GB, 3,200 records on a 24 GB card), every other one in a pinned, mapped RAM slot read
+    over PCIe in place (about 38 GB), plus 16 spare slots. The banks are read once at startup, bank after bank in file
+    order (progress through the startup log). Each MoE block's router writes its ids into a fixed route log and the
+    experts kernel reads the block's address table (`I64 [512]`), which is always complete: no expert id goes to the
+    host during a call, so a decode round is one graph. Between calls (`ResidentExperts::before_call`), with no
+    extra synchronization: the previous call's route log, downloaded behind it and complete once the Program has read
+    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 8
+    new records wanted per call, each only if it outranks the one it replaces); moves whose copies have finished are
+    published (the table names the new place; the old place is free); new moves start into places freed earlier, at
+    most 8 promotions (slot to frame) and 8 demotions (frame to slot) a call, on two copy streams that wait for every
+    call enqueued before the boundary. The table is uploaded on the compute stream before the next call, a record
+    switches place only after its copy has completed, and the kernel reads the same bytes from either place, so the
+    placement never changes a result.
+  - **File-backed** (otherwise, and the fallback). The banks stay in the artifact file. After each MoE block's router,
+    the expert ids of every column go to the host (one synchronization per MoE block; the shared expert and the latent
+    projection are queued before it so they run meanwhile), so a decode round's lanes share each block's expert reads.
+    `FileExpertSource` reads missing records into a pinned RAM cache (`--expert-cache-mib`, 8 GiB by default; one call
+    may need all 512 experts of a block, 1.7 GB) and promotes hot ones to a device tier sized from the memory left
+    once the forward exists, less the lanes' checkpoints (`NINFER_NEMOCHONK_EXPERT_VRAM_MIB` overrides, 0 turns it
+    off; it sets resident mode's frames too). `prepare_pointers` hands the experts kernel one address per expert: its
+    device frame, or else its pinned RAM slot read over PCIe in place (zero-copy; nothing is staged). Calls are eager.
+- **Memory plan.** Before anything is pinned or read: the expert mode, from the frames the free VRAM should leave
+  (the free VRAM less the dense weights, the lanes' state and checkpoints, the workspace, resident mode's tables and
+  a 16 MiB allowance per decode graph, less the 2 GiB tier headroom, at most 16 GiB) and the RAM the other records
+  need (`nemochonk_resident_fit`, `choose_nemochonk_expert_mode`: the pinned slots plus `--ram-headroom-mib`, 4 GiB by
+  default, against the physical RAM available); in file-backed mode the expert cache against the available RAM; then
+  the dense weights (10.0 GB), every lane's state and checkpoints, the forward's workspace and a 1 GiB reserve against
+  the free VRAM (`nemochonk_device_need`, `check_nemochonk_device_fit`); a refusal names `--max-context` and
+  `--max-concurrency`, `--prefill-chunk` or `--expert-cache-mib`. In resident mode the frames are sized again once the
+  forward and Program exist, from the real free memory; if the slots then no longer fit, or an allocation fails, auto
+  falls back to file-backed (logged) before anything is read. Kernel-size limits (the DSA kernels are built for 16 x
+  256 heads and a 4 x 128 indexer) are checked at load (`check_kernel_support`). The DSA selection's workspace scores a
+  call's columns in as few groups as fit in 256 MiB (every column of a chunk at the default 8,192 positions, 256 at
+  262,144), since each group re-reads the slot's whole indexer-key store.
+- **DSA top-k near ties.** The indexer scores a group of 16 or more columns on the tensor cores and smaller groups on
+  the SIMT path, which sum in different FP32 orders, so a key whose score is nearly tied with the 2,048th may be
+  selected for a token when it is decoded and not when the same token is prefilled (or the reverse). Decode and
+  prefill logits of one token can therefore differ by more than rounding; a graph and an eager decode of the same
+  token score their keys alike (the forward test checks graphed rounds against eager ones).
 - **Default lanes.** Without `--max-concurrency`, ninfer-serve asks the Engine for the model's default
   (`artifact_default_max_concurrency`, include/ninfer/engine.h): 4 for NemoChonk (`kNemochonkDefaultLanes`), which fit
   easily at the default context (above); 1 for every other model. An explicit `--max-concurrency` always wins.
 - **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
-  (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4: `--spec`,
+  (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4 (except
+  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec`,
   vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this route would
   ignore.
 - **Tests.** `ninfer_nemochonk_plan_test` (header only, host-only: the options, the lanes, the memory arithmetic and
-  refusals), `ninfer_nemochonk_program_test` (host-only: the Program's lane logic over a fake batched forward:
+  refusals, the expert mode's choice and refusals), `ninfer_nemochonk_expert_placement_test` (host-only: resident
+  mode's placement over a fake device: the initial spread, every record in exactly one place, moves only into places
+  no table entry names, a hot set reaching the frames, random routes with late copies converging on the policy's
+  wanted set), `ninfer_nemochonk_program_test` (host-only: the Program's lane logic over a fake batched forward:
   batched rounds, the slot and reuse choice, cancellation and faults, prefill steps between rounds, DeepSeek-V4's
   single-lane messages), `ninfer_nemochonk_load_test` (cpu: the config and its refusals; with the fixture, every
   parameter's name, shape and format), `ninfer_nemochonk_forward_test` (gpu: the forward against `reference.py`'s
   logits on the tiny fixture, prompt and three decode steps, chunked prefill, checkpoint restore, three slots decoded
-  in one call and a mixed call against each alone, the device tier, tensor-core against FP32 linears). The fixture
+  in one call and a mixed call against each alone, the device tier, tensor-core against FP32 linears; resident mode
+  against file-backed: the prompt, decode steps eager, captured and replayed, and twelve rounds over three slots with B
+  changing and records moving, each B captured once). The fixture
   comes from `tools/nemochonk/make_runtime_fixture.py` (the converter's test checkpoint at the kernels' sizes), which
   CTest runs first when `NINFER_TORCH_PYTHON` names a Python with torch and safetensors. The forward test's
   tolerances (0.04 absolute on logits spread about 0.4) were set before it first ran and may need calibrating.
-- **Next.** Run the GPU tests and a real-artifact smoke test with several lanes; CUDA graphs for decode rounds;
-  decode rows folded into prefill steps; MTP speculation; a batched expert read per call rather than per MoE block.
+- **Next.** Run the GPU tests (the resident and graph cases have only been compiled) and a real-artifact smoke test
+  with several lanes in both expert modes on the 64 GB Windows host; measure the move budget (8 a call) and the PCIe
+  share of the slot reads against the promotions; decode rows folded into prefill steps; MTP speculation; a batched
+  expert read per call rather than per MoE block in file-backed mode.
 
 ## Running the reference
 
