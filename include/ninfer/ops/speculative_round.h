@@ -16,6 +16,21 @@ struct SpeculativeAcceptExecutionEnvelope {
     bool all_rows_greedy_without_penalties = false;
 };
 
+// How a row of a tree-verified round was drafted (SpeculativeDraftTree::rows, written by
+// candidate_selector_tree in ninfer/ops/draft_tree.h).
+inline constexpr std::int32_t kDraftTreeChainRow   = 0; // the chain: column i + 1 follows column i
+inline constexpr std::int32_t kDraftTreeGreedyRow  = 1; // a tree, accepted by the target argmax
+inline constexpr std::int32_t kDraftTreeSampledRow = 2; // a tree, accepted by rejection sampling
+
+// A round whose drafts form a tree over the verify columns (see speculative_accept_sparse_drafts).
+// parents I32 [K,B]: parents[n-1,b] is the column of node n's parent, below n. rows I32 [B]: each
+// row's kDraftTree*Row. path I32 [K+1,B]: written, the accepted path's columns.
+struct SpeculativeDraftTree {
+    Tensor parents;
+    Tensor rows;
+    Tensor path;
+};
+
 // Caller-owned transient capacity for every draft-count and batch-size pair in the inclusive
 // domains. token_domain is the fixed sampling profile; invalid domains throw.
 [[nodiscard]] std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(
@@ -191,6 +206,29 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *   committed only after the caller chooses a final prefix of the licensed output. All other
  *   inputs remain unchanged.
  *
+ * Draft tree (tree != nullptr):
+ *   Column n >= 1 is node n of a tree rooted at column 0: drafts[n-1,b] is its token,
+ *   tree->parents[n-1,b] its parent column, and column n's logits condition on the path to it.
+ *   Column n's children are the nodes whose parent is n, taken in increasing column order.
+ *   - kDraftTreeChainRow: the chain rule above; tree->path[i,b] = i.
+ *   - kDraftTreeGreedyRow (a greedy row without penalties or mask): from column 0, move to the
+ *     lowest child whose draft equals the current column's target token while there is one; the
+ *     terminal is the last column's target token.
+ *   - kDraftTreeSampledRow (a positive-temperature row without penalties or mask, threshold 0):
+ *     recursive rejection sampling. At node n of depth d, r starts as column n's p; n's children
+ *     were drawn from q_n = proposal_q[:,n,b] over candidate_ids[:,d,b] without replacement, in
+ *     column order. Child x is accepted with probability min(1, r(x)/q(x)) under uniform
+ *     (old length + d + 1, accept, j) for the j-th child tested; on its rejection r becomes
+ *     normalize(max(r - q, 0)) and q drops x and is renormalized. The accepted child is the next
+ *     node; with none, the terminal is drawn from r under (old length + A + 1, correction, or
+ *     bonus at a node without children, 0). Its output distribution is the target's, whatever
+ *     the tree's shape, when the children's order and count do not depend on the unseen
+ *     children's tokens.
+ *   Effects as above, with A the path's depth and the accepted drafts the path's tokens; and
+ *   tree->path[i,b] = the path's i-th column for i <= A, i above it (and i throughout for a
+ *   non-finite round). A tree has at most 31 nodes (K <= 15 here). Copy rows, penalised or
+ *   masked rows, and relaxed thresholds take kDraftTreeChainRow.
+ *
  * Execution:
  *   all_rows_greedy_without_penalties=true promises the matching device configs and enables the
  *   raw target_tokens route. A false flag selects the general route and supports mixed rows.
@@ -205,7 +243,7 @@ void speculative_accept_sparse_drafts(
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
     SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
-    Tensor* relaxed_kept = nullptr);
+    Tensor* relaxed_kept = nullptr, const SpeculativeDraftTree* tree = nullptr);
 
 /**
  * Op: speculative_select_accepted_hidden

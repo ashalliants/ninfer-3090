@@ -243,7 +243,7 @@ ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
   LIBRARIES ninfer_ops)
 
-# DFlash2 tree verification: tree selection, linearize, column/KV compaction, tree-masked attention.
+# DFlash2 tree verification: tree selection, tree acceptance, column/KV compaction, tree-masked attention.
 ninfer_add_op_test(ninfer_draft_tree_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_tree.cpp"
   LIBRARIES ninfer_ops)

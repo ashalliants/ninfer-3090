@@ -42,9 +42,9 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const Tensor& current_extents,
-                             const SamplingConfig* configs, Tensor& drafts, Tensor& parents,
-                             Tensor& ancestor_masks, Tensor& rope_positions, Tensor& tree_rows,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& parents, Tensor& ancestor_masks, Tensor& rope_positions,
+                             Tensor& tree_rows, WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* op = "candidate_selector_tree";
     const std::int32_t k     = candidate_ids.ne[1];
     const std::int32_t batch = candidate_ids.ne[2];
@@ -63,6 +63,10 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
     require_matrix(base_positions, DType::I32, batch, 1, op, "base_positions");
     require_matrix(current_extents, DType::I32, batch, 1, op, "current_extents");
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
+    if (proposal_q.dtype != DType::FP32 || proposal_q.ne[0] != kCandidates || proposal_q.ne[1] != k ||
+        proposal_q.ne[2] != batch || !proposal_q.is_contiguous()) {
+        refuse(op, "invalid proposal_q");
+    }
     require_matrix(parents, DType::I32, k, batch, op, "parents");
     require_matrix(ancestor_masks, DType::I64, k + 1, batch, op, "ancestor_masks");
     require_matrix(rope_positions, DType::I32, k + 1, batch, op, "rope_positions");
@@ -71,32 +75,8 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
     Tensor edges = workspace.alloc(DType::FP32, {kCandidates, kCandidates, k, batch});
     detail::candidate_selector_tree_launch(
         candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
-        successor_codebook, base_positions, current_extents, configs, drafts, parents,
+        successor_codebook, base_positions, current_extents, configs, drafts, proposal_q, parents,
         ancestor_masks, rope_positions, tree_rows, static_cast<float*>(edges.data), stream);
-}
-
-void draft_tree_linearize(const Tensor& tree_rows, const Tensor& parents,
-                          const Tensor& current_extents, Tensor& drafts, Tensor& target_tokens,
-                          Tensor& path, std::int32_t token_domain, cudaStream_t stream) {
-    constexpr const char* op = "draft_tree_linearize";
-    const std::int32_t k     = drafts.ne[0];
-    const std::int32_t batch = drafts.ne[1];
-    if (k < 1 || k >= kDraftTreeMaximumColumns) refuse(op, "K must be in [1,63]");
-    require_batch(batch, op);
-    if (token_domain < 2) refuse(op, "token_domain must be at least 2");
-    require_matrix(tree_rows, DType::I32, batch, 1, op, "tree_rows");
-    require_matrix(parents, DType::I32, k, batch, op, "parents");
-    require_matrix(current_extents, DType::I32, batch, 1, op, "current_extents");
-    require_matrix(drafts, DType::I32, k, batch, op, "drafts");
-    require_matrix(target_tokens, DType::I32, k + 1, batch, op, "target_tokens");
-    require_matrix(path, DType::I32, k + 1, batch, op, "path");
-    detail::draft_tree_linearize_launch(
-        {static_cast<const std::int32_t*>(tree_rows.data),
-         static_cast<const std::int32_t*>(parents.data),
-         static_cast<const std::int32_t*>(current_extents.data),
-         static_cast<std::int32_t*>(drafts.data), static_cast<std::int32_t*>(target_tokens.data),
-         static_cast<std::int32_t*>(path.data), token_domain, k},
-        batch, stream);
 }
 
 void draft_tree_compact_columns(const Tensor& path, const Tensor& rows, Tensor& values,
@@ -126,7 +106,7 @@ void draft_tree_compact_columns(const Tensor& path, const Tensor& rows, Tensor& 
 }
 
 void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const Tensor& path,
-                           const Tensor& base_positions, const Tensor& kv_table_rows,
+                           const Tensor& positions, const Tensor& kv_table_rows,
                            cudaStream_t stream) {
     constexpr const char* op = "kv_cache_compact_tree";
     const std::int32_t width = path.ne[0];
@@ -137,7 +117,7 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     if (width < 1 || width > kDraftTreeMaximumColumns) refuse(op, "W must be in [1,64]");
     require_batch(batch, op);
     require_matrix(path, DType::I32, width, batch, op, "path");
-    require_matrix(base_positions, DType::I32, batch, 1, op, "base_positions");
+    require_matrix(positions, DType::I32, width, batch, op, "positions");
     require_matrix(kv_table_rows, DType::I32, batch, 1, op, "kv_table_rows");
     detail::KvCompactTreeArgs args{};
     const Tensor& tables = layers.front().block_tables;
@@ -153,7 +133,7 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     }
     args.tables         = static_cast<const std::int32_t*>(tables.data);
     args.table_rows     = static_cast<const std::int32_t*>(kv_table_rows.data);
-    args.base_positions = static_cast<const std::int32_t*>(base_positions.data);
+    args.positions      = static_cast<const std::int32_t*>(positions.data);
     args.path           = static_cast<const std::int32_t*>(path.data);
     args.table_stride   = tables.ne[0];
     args.width          = width;

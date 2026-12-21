@@ -116,7 +116,7 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
             static_cast<std::int32_t*>(licensed_tokens.data),
             static_cast<std::int32_t*>(licensed_counts.data),
             static_cast<std::int32_t*>(accepted.data), configs, token_domain, cols, partial_blocks,
-            groups, physical_rows, scratch, layout.bytes, relaxed_kept);
+            groups, physical_rows, scratch, layout.bytes, relaxed_kept, SparseDraftTree{});
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -125,8 +125,15 @@ void speculative_accept_sparse_drafts_launch(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    bool raw_greedy, DeviceSpan workspace, cudaStream_t stream, std::int32_t* relaxed_kept) {
+    bool raw_greedy, DeviceSpan workspace, cudaStream_t stream, std::int32_t* relaxed_kept,
+    const SpeculativeDraftTree* draft_tree) {
     const std::int32_t batch         = drafts.ne[1];
+    SparseDraftTree tree;
+    if (draft_tree != nullptr) {
+        tree.parents = static_cast<const int*>(draft_tree->parents.data);
+        tree.rows    = static_cast<const int*>(draft_tree->rows.data);
+        tree.path    = static_cast<int*>(draft_tree->path.data);
+    }
     const std::int32_t k             = drafts.ne[0];
     const std::int32_t cols          = k + 1;
     const std::int32_t physical_rows = logits.ne[0];
@@ -137,7 +144,7 @@ void speculative_accept_sparse_drafts_launch(
             static_cast<const int*>(current_extents.data), static_cast<int*>(round_lengths.data),
             static_cast<int*>(round_anchors.data), static_cast<int*>(licensed_tokens.data),
             static_cast<int*>(licensed_counts.data), static_cast<int*>(accepted_drafts.data), k,
-            physical_rows);
+            physical_rows, tree);
         CUDA_CHECK(cudaGetLastError());
         // Every row is greedy, so the threshold kept nothing.
         if (relaxed_kept != nullptr) {
@@ -177,7 +184,7 @@ void speculative_accept_sparse_drafts_launch(
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data),
         static_cast<std::int32_t*>(accepted_drafts.data), configs, token_domain, cols,
-        partial_blocks, groups, physical_rows, scratch, layout.bytes, relaxed_kept);
+        partial_blocks, groups, physical_rows, scratch, layout.bytes, relaxed_kept, tree);
 
     CUDA_CHECK(cudaGetLastError());
 }

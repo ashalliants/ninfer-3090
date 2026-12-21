@@ -4,17 +4,6 @@
 
 namespace ninfer::ops::detail {
 
-struct DraftTreeLinearizeArgs {
-    const std::int32_t* tree_rows;
-    const std::int32_t* parents;
-    const std::int32_t* extents;
-    std::int32_t* drafts;
-    std::int32_t* targets;
-    std::int32_t* path;
-    std::int32_t token_domain;
-    int k;
-};
-
 struct DraftTreeCompactArgs {
     const std::int32_t* path;
     const std::int32_t* rows;
@@ -32,13 +21,12 @@ struct KvCompactTreeArgs {
     __nv_bfloat16* values[kKvCompactMaximumLayers];
     const std::int32_t* tables;
     const std::int32_t* table_rows;
-    const std::int32_t* base_positions;
+    const std::int32_t* positions; // [W,B]: positions[0,b] is the row's base
     const std::int32_t* path;
     int table_stride;
     int width;
 };
 
-void draft_tree_linearize_launch(const DraftTreeLinearizeArgs& args, int batch, cudaStream_t stream);
 void draft_tree_compact_launch(const DraftTreeCompactArgs& args, int batch, bool vector,
                                cudaStream_t stream);
 void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, int layers, int batch,

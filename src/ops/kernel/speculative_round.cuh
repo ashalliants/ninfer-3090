@@ -7,7 +7,9 @@
 // pipeline and caller-owned workspace. Sparse acceptance and emission use one warp per request.
 
 #include "ops/common/relaxed_accept.h"
+#include "ops/common/warp.cuh"
 #include "ops/kernel/sampling_device.cuh"
+#include "ninfer/ops/speculative_round.h"
 
 #include <cuda_bf16.h>
 
@@ -176,7 +178,8 @@ __device__ __forceinline__ float speculative_sparse_probability(const std::int32
 // a diverged forward pass gives the selected column an all-NaN row, and a round that licenses a
 // plausible-looking token from it is worse than one that fails. Requiring the argument means a new
 // caller cannot compile without stating what it checked.
-__device__ __forceinline__ void speculative_sparse_warp_store(const int* drafts, int k, int row,
+// lane_token is lane i's accepted draft (read for i < accepted_count only).
+__device__ __forceinline__ void speculative_sparse_warp_store(int lane_token, int k, int row,
                                                               int accepted_count, int terminal,
                                                               int* lengths, int* anchors,
                                                               int* licensed_tokens,
@@ -198,7 +201,7 @@ __device__ __forceinline__ void speculative_sparse_warp_store(const int* drafts,
         return;
     }
     if (lane <= k)
-        licensed_tokens[row * (k + 1) + lane] = lane < accepted_count    ? drafts[row * k + lane]
+        licensed_tokens[row * (k + 1) + lane] = lane < accepted_count    ? lane_token
                                                 : lane == accepted_count ? terminal
                                                                          : 0;
     if (lane == 0) {
@@ -209,22 +212,99 @@ __device__ __forceinline__ void speculative_sparse_warp_store(const int* drafts,
     }
 }
 
+// The draft tree of a tree-verified round (see speculative_round.h). rows == nullptr: no tree, every
+// row is a chain. Lane i of a row's warp handles column i, so a tree has at most 31 nodes here.
+struct SparseDraftTree {
+    const int* parents = nullptr;
+    const int* rows    = nullptr;
+    int* path          = nullptr;
+};
+
+__device__ __forceinline__ int speculative_tree_row_kind(const SparseDraftTree& tree, int row) {
+    return tree.rows != nullptr ? tree.rows[row] : kDraftTreeChainRow;
+}
+
+// Writes the row's accepted path: lane i <= a holds the column of the path's i-th node in
+// path_column, and every later column keeps its place. No tree: nothing to write.
+__device__ __forceinline__ void speculative_tree_store_path(const SparseDraftTree& tree, int row,
+                                                            int k, int a, int path_column) {
+    const int lane = threadIdx.x & 31;
+    if (tree.path != nullptr && lane <= k) tree.path[row * (k + 1) + lane] = lane <= a ? path_column : lane;
+}
+
+// One warp draws an entry from up to 64 weights, two a lane (entry lane and entry lane + 32), as
+// one CDF in entry order: the first entry whose CDF passes u * mass; rounding past the end takes
+// the last positive entry, and no mass (a NaN column) takes entry 0. Returns the entry's token
+// and writes the mass.
+__device__ __forceinline__ int speculative_warp_draw(const int (&token)[2], const float (&weight)[2],
+                                                     int n, float u, float* mass_out) {
+    const int lane = threadIdx.x & 31;
+    float cdf[2]   = {weight[0], weight[1]};
+#pragma unroll
+    for (int offset = 1; offset < 32; offset *= 2) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float earlier = __shfl_up_sync(0xffffffffU, cdf[half], offset);
+            if (lane >= offset) cdf[half] += earlier;
+        }
+    }
+    cdf[1] += __shfl_sync(0xffffffffU, cdf[0], 31);
+    const float mass = __shfl_sync(0xffffffffU, cdf[1], 31);
+    const float goal = u * mass;
+    unsigned positive[2], candidates[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const bool live  = lane + 32 * half < n && weight[half] > 0.0f;
+        positive[half]   = __ballot_sync(0xffffffffU, live);
+        candidates[half] = __ballot_sync(0xffffffffU, live && goal < cdf[half]);
+    }
+    const int selected = !(mass > 0.0f)  ? 0
+                         : candidates[0] ? __ffs(candidates[0]) - 1
+                         : candidates[1] ? 32 + __ffs(candidates[1]) - 1
+                         : positive[1]   ? 32 + 31 - __clz(positive[1])
+                         : positive[0]   ? 31 - __clz(positive[0])
+                                         : 0;
+    *mass_out = mass;
+    return __shfl_sync(0xffffffffU, selected < 32 ? token[0] : token[1], selected & 31);
+}
+
 // `logits` is the same verify-logit block the dense greedy path checks, laid out
 // [row][column][physical_rows]; `physical_rows` is its innermost stride. It is read only to test
 // the committed span for finiteness, so the greedy routes all refuse a NaN column alike.
+// A greedy tree row walks its tree instead of the chain: from column 0, to the lowest child column
+// whose draft is the current column's target token, while there is one.
 __device__ __forceinline__ void speculative_sparse_warp_greedy(
     const int* target_tokens, const __nv_bfloat16* logits, const int* drafts, int* lengths,
     int* anchors, int* licensed_tokens, int* licensed_counts, int* accepted, int row, int extent,
-    int k, int physical_rows) {
-    const int lane = threadIdx.x & 31;
-    const bool reject =
-        lane < extent && target_tokens[row * (k + 1) + lane] != drafts[row * k + lane];
-    const unsigned mask = __ballot_sync(0xffffffffU, reject);
-    const int a         = mask ? __ffs(mask) - 1 : extent;
-    const int terminal  = target_tokens[row * (k + 1) + a];
+    int k, int physical_rows, SparseDraftTree tree) {
+    const int lane          = threadIdx.x & 31;
+    const int* row_targets  = target_tokens + row * (k + 1);
+    const int* row_drafts   = drafts + row * k;
+    // Lane i's path column; columns past the accepted span keep their own.
+    int path_column = lane;
+    int a           = 0;
+    if (speculative_tree_row_kind(tree, row) == kDraftTreeGreedyRow) {
+        const bool node   = lane >= 1 && lane <= extent;
+        const int parent  = node ? tree.parents[row * k + lane - 1] : -1;
+        const int token   = node ? row_drafts[lane - 1] : -1;
+        int current       = 0;
+        while (a < extent) {
+            const unsigned match =
+                __ballot_sync(0xffffffffU, node && parent == current && token == row_targets[current]);
+            if (match == 0U) break;
+            current = __ffs(match) - 1;
+            ++a;
+            if (lane == a) path_column = current;
+        }
+    } else {
+        const bool reject   = lane < extent && row_targets[lane] != row_drafts[lane];
+        const unsigned mask = __ballot_sync(0xffffffffU, reject);
+        a                   = mask ? __ffs(mask) - 1 : extent;
+    }
     // `a` and `terminal` are warp-uniform -- `a` comes from a ballot, `terminal` from a uniform
     // load -- so every lane computes the same answer here. That is deliberate: the alternative is
     // computing it on one lane and shuffling, which costs more than the redundant load.
+    const int terminal = row_targets[__shfl_sync(0xffffffffU, path_column, a)];
     const __nv_bfloat16* row_logits =
         logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
     // One lane per column of the committed span, so the whole span costs a single ballot rather
@@ -232,21 +312,126 @@ __device__ __forceinline__ void speculative_sparse_warp_greedy(
     // span always fits inside the warp.
     const bool lane_is_non_finite =
         lane <= a && !sampling_selected_logit_is_finite(
-                         row_logits, static_cast<std::int64_t>(lane) * physical_rows,
-                         target_tokens[row * (k + 1) + lane]);
+                         row_logits, static_cast<std::int64_t>(path_column) * physical_rows,
+                         row_targets[path_column]);
     const bool span_is_finite = __ballot_sync(0xffffffffU, lane_is_non_finite) == 0u;
-    speculative_sparse_warp_store(drafts, k, row, a, terminal, lengths, anchors, licensed_tokens,
+    // Lane i's accepted draft is the draft of the path's (i + 1)-th column.
+    const int next_column = __shfl_down_sync(0xffffffffU, path_column, 1);
+    const int lane_token  = lane < a ? row_drafts[next_column - 1] : 0;
+    speculative_sparse_warp_store(lane_token, k, row, a, terminal, lengths, anchors, licensed_tokens,
                                   licensed_counts, accepted, span_is_finite);
+    speculative_tree_store_path(tree, row, k, span_is_finite ? a : 0, path_column);
 }
 
 __global__ __launch_bounds__(256) void speculative_accept_sparse_warp_greedy_kernel(
     const int* target_tokens, const __nv_bfloat16* logits, const int* drafts,
     const int* current_extents, int* lengths, int* anchors, int* licensed_tokens,
-    int* licensed_counts, int* accepted, int k, int physical_rows) {
+    int* licensed_counts, int* accepted, int k, int physical_rows, SparseDraftTree tree) {
     const int row    = threadIdx.x / 32;
     const int extent = min(k, max(0, current_extents[row]));
     speculative_sparse_warp_greedy(target_tokens, logits, drafts, lengths, anchors, licensed_tokens,
-                                   licensed_counts, accepted, row, extent, k, physical_rows);
+                                   licensed_counts, accepted, row, extent, k, physical_rows, tree);
+}
+
+// A sampled tree row (kDraftTreeSampledRow): recursive rejection sampling down the tree. At node n
+// (column n, depth d) the target distribution r starts as column n's p; node n's children, in
+// column order, were drawn from q_n without replacement (q_n is proposal_q[:, n] over
+// candidate_ids[:, d]). Child x is accepted with probability min(1, r(x) / q(x)); on its rejection
+// r becomes normalize(max(r - q, 0)) and q loses x and is renormalized. An accepted child is the
+// next node; with no child accepted (or none at all) the terminal token is drawn from r.
+// Uniforms: the j-th child tested at depth d takes (old length + d + 1, accept, j); the terminal
+// takes (old length + A + 1, correction or, at a node without children, bonus, 0), so a tree
+// whose nodes each have one child draws exactly as the chain does.
+__device__ __forceinline__ void speculative_sparse_warp_tree_sample(
+    SamplingWorkspace workspace, const int* drafts, const int* candidate_ids,
+    const float* proposal_q, const SamplingConfig& cfg, int k, int row, int extent, int* lengths,
+    int* anchors, int* licensed_tokens, int* licensed_counts, int* accepted, SparseDraftTree tree) {
+    const int lane       = threadIdx.x & 31;
+    const int old_length = lengths[row];
+    const bool node      = lane >= 1 && lane <= extent;
+    const int parent     = node ? tree.parents[row * k + lane - 1] : -1;
+    const int draft      = node ? drafts[row * k + lane - 1] : -1;
+    int path_column      = lane;
+    int current = 0, depth = 0, terminal = 0;
+    float mass = 0.0f;
+    // Every column the walk reads must be finite: a NaN column's residual clamps to zero mass,
+    // which alone would pass for a finite draw.
+    bool columns_finite = true;
+    while (true) {
+        const int n     = workspace.dist_support[current];
+        int token[2]    = {0, 0};
+        float weight[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int entry = lane + 32 * half;
+            if (entry < n) {
+                token[half]  = workspace.dist_idx[sampling_dist_offset(current, entry)];
+                weight[half] = workspace.dist_prob[sampling_dist_offset(current, entry)];
+            }
+        }
+        columns_finite = columns_finite && sampling_value_is_finite(warp_sum(weight[0] + weight[1]));
+        unsigned children   = __ballot_sync(0xffffffffU, node && parent == current);
+        const bool branches = children != 0U;
+        int q_id            = -1;
+        float q             = 0.0f;
+        if (branches && lane < kSparseSpeculativeCandidates) {
+            q_id = candidate_ids[(row * k + depth) * kSparseSpeculativeCandidates + lane];
+            q    = proposal_q[(row * k + current) * kSparseSpeculativeCandidates + lane];
+        }
+        int next = 0;
+        for (int tested = 0; children != 0U; ++tested) {
+            const int child = __ffs(children) - 1;
+            children &= children - 1U;
+            const int x        = __shfl_sync(0xffffffffU, draft, child);
+            const float r_mass = warp_sum(weight[0] + weight[1]);
+            const float r_x =
+                warp_sum((token[0] == x ? weight[0] : 0.0f) + (token[1] == x ? weight[1] : 0.0f));
+            const unsigned at = __ballot_sync(0xffffffffU, q_id == x);
+            const float q_x   = __shfl_sync(0xffffffffU, q, at ? __ffs(at) - 1 : 0);
+            const float p_x   = r_mass > 0.0f ? r_x / r_mass : 0.0f;
+            const float u     = sampling_uniform(cfg.seed, old_length + depth + 1,
+                                                 kSamplePurposeSpeculativeAccept,
+                                                 static_cast<unsigned>(tested));
+            if (at != 0U && (p_x >= q_x || u * q_x < p_x)) {
+                next = child;
+                break;
+            }
+            // Rejected: r <- max(r / mass - q, 0), then q without x, renormalized.
+            float q_token[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int c = 0; c < kSparseSpeculativeCandidates; ++c) {
+                const int id    = __shfl_sync(0xffffffffU, q_id, c);
+                const float val = __shfl_sync(0xffffffffU, q, c);
+                if (token[0] == id) q_token[0] = val;
+                if (token[1] == id) q_token[1] = val;
+            }
+            const float inverse = r_mass > 0.0f ? 1.0f / r_mass : 0.0f;
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+                weight[half] = fmaxf(weight[half] * inverse - q_token[half], 0.0f);
+            if (q_id == x) q = 0.0f;
+            const float q_mass = warp_sum(q);
+            q                  = q_mass > 0.0f ? q / q_mass : 0.0f;
+        }
+        if (next != 0) {
+            current = next;
+            ++depth;
+            if (lane == depth) path_column = current;
+            continue;
+        }
+        const int purpose =
+            branches ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
+        const float u = sampling_uniform(cfg.seed, old_length + depth + 1, purpose, 0);
+        terminal      = speculative_warp_draw(token, weight, n, u, &mass);
+        break;
+    }
+    // mass is what the terminal drew from; a NaN column makes it NaN (see the chain's guard).
+    const bool finite     = columns_finite && sampling_value_is_finite(mass);
+    const int next_column = __shfl_down_sync(0xffffffffU, path_column, 1);
+    const int lane_token  = lane < depth ? drafts[row * k + next_column - 1] : 0;
+    speculative_sparse_warp_store(lane_token, k, row, depth, terminal, lengths, anchors,
+                                  licensed_tokens, licensed_counts, accepted, finite);
+    speculative_tree_store_path(tree, row, k, finite ? depth : 0, path_column);
 }
 
 // Relaxed (relaxed drafting) adds the threshold keep to the sampled rule and has lane 0 write
@@ -256,8 +441,18 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
     SamplingWorkspace workspace, const __nv_bfloat16* logits, const int* drafts,
     const int* candidate_ids, const float* proposal_q, const SamplingConfig& cfg, int k, int row,
     int extent, bool greedy, int* lengths, int* anchors, int* licensed_tokens, int* licensed_counts,
-    int* accepted, int physical_rows, int* relaxed_kept) {
-    const int lane       = threadIdx.x & 31;
+    int* accepted, int physical_rows, int* relaxed_kept, SparseDraftTree tree) {
+    const int lane = threadIdx.x & 31;
+    if (!greedy && speculative_tree_row_kind(tree, row) == kDraftTreeSampledRow) {
+        // A sampled tree row has no relaxed threshold (candidate_selector_tree's eligibility).
+        speculative_sparse_warp_tree_sample(workspace, drafts, candidate_ids, proposal_q, cfg, k, row,
+                                            extent, lengths, anchors, licensed_tokens,
+                                            licensed_counts, accepted, tree);
+        if constexpr (Relaxed) {
+            if (lane == 0) relaxed_kept[row] = 0;
+        }
+        return;
+    }
     const int old_length = lengths[row];
     bool reject          = false;
     // Relaxed only: lane i may relax when drafts[0..i] hold no added token (a ballot over the
@@ -334,67 +529,42 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
                           !sampling_token_licensed(cfg, lane, lane_token));
         terminal_is_finite = __ballot_sync(0xffffffffU, lane_is_non_finite) == 0u;
     } else {
-        // The support holds up to kSamplerCandidateCap = 64 entries, two a lane: entry lane and
-        // entry lane + 32. The draw scans them in entry order, as one 64-entry CDF.
+        // The support holds up to kSamplerCandidateCap = 64 entries, two a lane.
         static_assert(kSamplerCandidateCap == 64, "two support entries a lane");
-        const int n = workspace.dist_support[a];
+        const int n     = workspace.dist_support[a];
         int token[2]    = {0, 0};
         float weight[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int entry = lane + 32 * half;
             if (entry < n) {
-                const int at   = sampling_dist_offset(a, entry);
-                token[half]    = workspace.dist_idx[at];
-                weight[half]   = workspace.dist_prob[at];
+                const int at = sampling_dist_offset(a, entry);
+                token[half]  = workspace.dist_idx[at];
+                weight[half] = workspace.dist_prob[at];
                 if (a < extent) {
                     const int q_at = (row * k + a) * kSparseSpeculativeCandidates;
                     weight[half]   = fmaxf(weight[half] - speculative_sparse_probability(
-                                                            candidate_ids + q_at, proposal_q + q_at,
-                                                            token[half]),
+                                                              candidate_ids + q_at,
+                                                              proposal_q + q_at, token[half]),
                                            0.0f);
                 }
             }
         }
-        float cdf[2] = {weight[0], weight[1]};
-#pragma unroll
-        for (int offset = 1; offset < 32; offset *= 2) {
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const float earlier = __shfl_up_sync(0xffffffffU, cdf[half], offset);
-                if (lane >= offset) cdf[half] += earlier;
-            }
-        }
-        cdf[1] += __shfl_sync(0xffffffffU, cdf[0], 31);
-        const float mass = __shfl_sync(0xffffffffU, cdf[1], 31);
         const int purpose =
             a < extent ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
-        const float u    = sampling_uniform(cfg.seed, old_length + a + 1, purpose, 0);
-        const float goal = u * mass;
-        unsigned positive[2], candidates[2];
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const bool live    = lane + 32 * half < n && weight[half] > 0.0f;
-            positive[half]     = __ballot_sync(0xffffffffU, live);
-            candidates[half]   = __ballot_sync(0xffffffffU, live && goal < cdf[half]);
-        }
-        // The first entry whose CDF passes the goal; rounding past the end takes the last
-        // positive entry; no mass (a NaN column) takes entry 0.
-        const int selected = !(mass > 0.0f)    ? 0
-                             : candidates[0]   ? __ffs(candidates[0]) - 1
-                             : candidates[1]   ? 32 + __ffs(candidates[1]) - 1
-                             : positive[1]     ? 32 + 31 - __clz(positive[1])
-                             : positive[0]     ? 31 - __clz(positive[0])
-                                               : 0;
-        terminal = __shfl_sync(0xffffffffU, selected < 32 ? token[0] : token[1], selected & 31);
+        const float u = sampling_uniform(cfg.seed, old_length + a + 1, purpose, 0);
+        float mass    = 0.0f;
+        terminal      = speculative_warp_draw(token, weight, n, u, &mass);
         // mass is the residual probability the selection drew from, and the stochastic branch does
-        // write dist_prob, so this one is real. A NaN column makes mass NaN, and `!(mass > 0.0f)`
-        // above already forces `selected` to 0 -- committing lane 0's token would be exactly the
+        // write dist_prob, so this one is real. A NaN column makes mass NaN, and the draw then
+        // takes entry 0 -- committing that token would be exactly the
         // arbitrary licence this guard exists to prevent.
         terminal_is_finite = sampling_value_is_finite(mass);
     }
-    speculative_sparse_warp_store(drafts, k, row, a, terminal, lengths, anchors, licensed_tokens,
-                                  licensed_counts, accepted, terminal_is_finite);
+    speculative_sparse_warp_store(lane < k ? drafts[row * k + lane] : 0, k, row, a, terminal,
+                                  lengths, anchors, licensed_tokens, licensed_counts, accepted,
+                                  terminal_is_finite);
+    speculative_tree_store_path(tree, row, k, 0, lane);
     if constexpr (Relaxed) {
         // Only the accepted prefix counts: a <= extent <= 15, so the mask fits.
         if (lane == 0) {
@@ -703,7 +873,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* licensed_counts, std::int32_t* accepted, const SamplingConfig* configs,
     std::int32_t token_domain, std::int32_t cols, std::int32_t partial_blocks,
     std::int32_t group_count, std::int32_t physical_rows, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride, std::int32_t* relaxed_kept) {
+    std::size_t workspace_row_stride, std::int32_t* relaxed_kept, SparseDraftTree tree) {
     const int row   = static_cast<int>(blockIdx.z);
     const int group = static_cast<int>(blockIdx.x);
     const int col   = static_cast<int>(blockIdx.y);
@@ -724,7 +894,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             if (tid < 32 && col == 0 && group == 0)
                 speculative_sparse_warp_greedy(target_tokens, logits, drafts, lengths, anchors,
                                                licensed_tokens, licensed_counts, accepted, row,
-                                               extent, k, physical_rows);
+                                               extent, k, physical_rows, tree);
             if constexpr (Relaxed) {
                 if (tid == 0 && col == 0 && group == 0) { relaxed_kept[row] = 0; }
             }
@@ -793,7 +963,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 speculative_sparse_warp_accept<Relaxed>(
                     workspace, logits, drafts, candidate_ids, proposal_q, cfg, k, row, extent,
                     true, lengths, anchors, licensed_tokens, licensed_counts, accepted,
-                    physical_rows, relaxed_kept);
+                    physical_rows, relaxed_kept, tree);
             if (last_column && tid == 0) *workspace.speculative_finalize_count = 0;
             return;
         }
@@ -814,7 +984,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             speculative_sparse_warp_accept<Relaxed>(workspace, logits, drafts, candidate_ids,
                                                     proposal_q, cfg, k, row, extent, false, lengths,
                                                     anchors, licensed_tokens, licensed_counts,
-                                                    accepted, physical_rows, relaxed_kept);
+                                                    accepted, physical_rows, relaxed_kept, tree);
         if (last_column && tid == 0) *workspace.speculative_finalize_count = 0;
         return;
     } else {

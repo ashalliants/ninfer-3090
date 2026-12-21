@@ -9,6 +9,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/speculative_round.h"
 #include "models/qwen3_5/program/storage/draft_context.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
 #include "models/qwen3_5/execution/text.h"
@@ -187,6 +188,11 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
 void target_verify_forward(ExecutionCore&, TextContext&, TargetVerifyFrameView,
                            ops::CausalAttentionExecutionEnvelope);
 void target_accept(ExecutionCore&, Tensor& continuation_hidden_store, TargetVerifyFrameView);
+// target_accept in two halves, for a tree round that moves its accepted columns in between: the
+// tokens (with the draft tree, when given), then the accepted hidden state.
+void target_accept_tokens(ExecutionCore&, TargetVerifyFrameView,
+                          const ops::SpeculativeDraftTree* tree);
+void target_accept_hidden(ExecutionCore&, Tensor& continuation_hidden_store, TargetVerifyFrameView);
 
 // `rope_positions`: the prompt's axis-0 RoPE positions, or empty for slot + rope_delta.
 [[nodiscard]] PrefillChunkResult

@@ -420,7 +420,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
             weights.selector->predecessor_codebook, weights.selector->successor_codebook, frontiers,
             frame.sampling, drafts, proposal_q, work, stream);
         if (frame.tree_masks.data != nullptr && !state.copy_round) {
-            // Greedy rows replace the walked path with the best-first tree of the same lattice.
+            // Tree rows replace the walked path with a best-first tree of the same lattice.
             Tensor parents   = frame.tree_parents.slice(1, 0, batch);
             Tensor masks     = frame.tree_masks.slice(1, 0, batch);
             Tensor rope      = frame.target_rope_positions.slice(1, 0, batch);
@@ -430,7 +430,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                 projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
                 weights.selector->predecessor_codebook, weights.selector->successor_codebook,
                 frontiers, frame.proposal_extents.slice(0, 0, batch), frame.sampling, drafts,
-                parents, masks, rope, tree_rows, work, stream);
+                proposal_q, parents, masks, rope, tree_rows, work, stream);
         }
         work.reset();
     }
@@ -830,16 +830,20 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 target_verify_forward(state.execution, card, verify, target_envelope);
                 return;
             }
-            if (tree) {
-                // Rewrite each tree row as the chain of the path its target accepts, and move
-                // that path's columns (logits, hidden, drafter features, cache rows) into the
-                // chain's places; acceptance and publication then see an ordinary chain.
+            if (!tree) {
+                target_accept(state.execution, state.continuation_hidden_store, verify);
+            } else {
+                // Acceptance walks each row's tree and writes the path it accepted; that path's
+                // columns (logits, hidden, drafter features, cache rows) then move into the
+                // chain's places, so the accepted hidden state, publication and the host see an
+                // ordinary chain.
                 Tensor path = frame.tree_path.slice(1, 0, batch_size);
-                ops::draft_tree_linearize(
-                    frame.tree_rows.slice(0, 0, batch_size), frame.tree_parents.slice(1, 0, batch_size),
-                    extents, drafts, target_tokens, path,
-                    dimension(state.execution.parameters.model.resources().public_token_count),
-                    state.execution.device.stream);
+                const ops::SpeculativeDraftTree draft_tree{
+                    .parents = frame.tree_parents.slice(1, 0, batch_size),
+                    .rows    = frame.tree_rows.slice(0, 0, batch_size),
+                    .path    = path,
+                };
+                target_accept_tokens(state.execution, verify, &draft_tree);
                 ops::draft_tree_compact_columns(path, Tensor{}, target_logits,
                                                 state.execution.device.stream);
                 ops::draft_tree_compact_columns(path, Tensor{}, target_hidden,
@@ -851,10 +855,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 for (std::uint32_t layer = 0; layer < state.text_cache.layers(); ++layer) {
                     layers.push_back(state.text_cache.batch_layer_view(layer));
                 }
-                ops::kv_cache_compact_tree(layers, path, frontiers, text_rows,
+                // Acceptance has advanced the frontiers; the verify positions still hold the base.
+                ops::kv_cache_compact_tree(layers, path, target_positions, text_rows,
                                            state.execution.device.stream);
+                target_accept_hidden(state.execution, state.continuation_hidden_store, verify);
             }
-            target_accept(state.execution, state.continuation_hidden_store, verify);
         }
         CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data,
                                    sizeof(qwen3_5::DFlashDecodeEgress), cudaMemcpyDeviceToHost,

@@ -2,8 +2,10 @@
 #include "core/device.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
+#include "ninfer/ops/speculative_round.h"
 #include "ops/kernel/sampling_device.cuh"
 #include <cuda_bf16.h>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -163,17 +165,22 @@ struct TreeArgs {
     const std::int32_t* extents;
     const SamplingConfig* configs;
     std::int32_t* drafts;
+    float* q;
     std::int32_t* parents;
     unsigned long long* masks;
     std::int32_t* rope;
     std::int32_t* tree_rows;
     int steps;
+    int siblings; // EXPERIMENT: >= 0 gives sampled rows a fixed shape
 };
 
-// Exactly the rows speculative acceptance decides from the target's raw argmax: their verdict at a
-// node depends on its prefix alone, so any branch can be accepted.
-__device__ bool tree_eligible(const SamplingConfig& c) {
-    return !(c.temperature > 0.0F) && sampling_uses_raw_logits(c);
+// The rows whose acceptance can walk a tree (speculative_accept_sparse_drafts): greedy rows decided
+// by the target's raw argmax, and sampled rows on the raw logits with no relaxed threshold, whose
+// recursive rejection sampling keeps the target's distribution.
+__device__ int tree_kind(const SamplingConfig& c) {
+    if (!sampling_uses_raw_logits(c)) return kDraftTreeChainRow;
+    if (!(c.temperature > 0.0F)) return kDraftTreeGreedyRow;
+    return c.relaxed_threshold > 0.0F ? kDraftTreeChainRow : kDraftTreeSampledRow;
 }
 
 __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
@@ -187,9 +194,11 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
     const int base   = a.positions[batch];
     unsigned long long* masks = a.masks + batch * width;
     std::int32_t* parents     = a.parents + batch * k;
-    const bool tree           = tree_eligible(a.configs[batch]);
-    if (lane == 0) a.tree_rows[batch] = tree ? 1 : 0;
-    if (!tree) {
+    const SamplingConfig& config = a.configs[batch];
+    const int kind               = tree_kind(config);
+    const bool sampled           = kind == kDraftTreeSampledRow;
+    if (lane == 0) a.tree_rows[batch] = kind;
+    if (kind == kDraftTreeChainRow) {
         for (int n = lane; n < width; n += 32) {
             masks[n] = n == 63 ? ~0ull : (2ull << n) - 1ull;
             if (n > 0) parents[n - 1] = n - 1;
@@ -197,21 +206,36 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
         return;
     }
     // log q of each child of (position, predecessor rank), from the edge row; lanes 0..15 hold one.
+    // A sampled row's q is the edge softmax at its temperature, as the chain's draw takes it.
+    const float inverse_temperature = sampled ? 1.0F / config.temperature : 1.0F;
     const auto child_log_q = [&](int position, int predecessor) {
         const float edge =
             lane < kCandidates
                 ? a.edges[((static_cast<std::int64_t>(batch) * k + position) * kCandidates +
-                           predecessor) * kCandidates + lane]
+                           predecessor) * kCandidates + lane] * inverse_temperature
                 : -CUDART_INF_F;
         const float maximum = warp_max(edge);
         const float sum     = warp_sum(lane < kCandidates ? __expf(edge - maximum) : 0.0F);
         return edge - maximum - __logf(sum);
     };
     int open = 0;
+    // A sampled row perturbs each child's log q with Gumbel noise: siblings then come out of the
+    // best-first order as draws from q without replacement, and a child's perturbed value (the
+    // largest among those left) is independent of which token it is, so the tree's shape does not
+    // depend on unseen tokens (speculative_accept_sparse_drafts' condition). q_n is written for
+    // the acceptance.
     const auto open_children = [&](int parent, int position, int predecessor, float parent_value) {
         const float log_q = child_log_q(position, predecessor);
+        float noise       = 0.0F;
+        if (sampled && lane < kCandidates) {
+            const float u = sampling_uniform(config.seed, base + position, kSamplePurposeDraftTree,
+                                             static_cast<unsigned>(parent * kCandidates + lane)) +
+                            0.5F / 16777216.0F;
+            noise = -__logf(-__logf(u));
+            a.q[(batch * k + parent) * kCandidates + lane] = __expf(log_q);
+        }
         if (lane < kCandidates) {
-            value[open + lane]         = parent_value + log_q;
+            value[open + lane]         = parent_value + log_q + noise;
             open_parent[open + lane]   = static_cast<short>(parent);
             open_position[open + lane] = static_cast<unsigned char>(position);
             open_rank[open + lane]     = static_cast<unsigned char>(lane);
@@ -220,6 +244,63 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
         __syncwarp();
     };
     if (lane == 0) column_mask[0] = 1ull;
+    const auto write_node = [&](int n, int parent, int position, int rank) {
+        if (lane == 0) {
+            const auto mask       = column_mask[parent] | (1ull << n);
+            column_mask[n]        = mask;
+            masks[n]              = mask;
+            parents[n - 1]        = parent;
+            a.drafts[batch * k + n - 1] = a.ids[(batch * k + position) * kCandidates + rank];
+            a.rope[batch * width + n]   = base + position + 1;
+        }
+        __syncwarp();
+    };
+    const auto perturbed = [&](int parent, int position, int predecessor) {
+        const float log_q = child_log_q(position, predecessor);
+        float v           = -CUDART_INF_F;
+        if (lane < kCandidates) {
+            const float u = sampling_uniform(config.seed, base + position, kSamplePurposeDraftTree,
+                                             static_cast<unsigned>(parent * kCandidates + lane)) +
+                            0.5F / 16777216.0F;
+            v = log_q - __logf(-__logf(u));
+            a.q[(batch * k + parent) * kCandidates + lane] = __expf(log_q);
+        }
+        return v;
+    };
+    const auto take = [&](float& v) {
+        float best = v;
+        int index  = lane;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_value = __shfl_xor_sync(kFullWarpMask, best, offset);
+            const int other_index   = __shfl_xor_sync(kFullWarpMask, index, offset);
+            if (other_value > best || (other_value == best && other_index < index)) {
+                best  = other_value;
+                index = other_index;
+            }
+        }
+        if (lane == index) v = -CUDART_INF_F;
+        return index;
+    };
+    if (sampled && a.siblings >= 0) {
+        const int roots = min(1 + a.siblings, extent);
+        float v         = extent > 0 ? perturbed(0, 0, 0) : -CUDART_INF_F;
+        int first_rank  = 0;
+        for (int j = 1; j <= roots; ++j) {
+            const int rank = take(v);
+            if (j == 1) first_rank = rank;
+            write_node(j, 0, 0, rank);
+        }
+        int parent = 1, predecessor = first_rank;
+        for (int n = roots + 1; n <= extent; ++n) {
+            const int position = n - roots;
+            float w            = perturbed(parent, position, predecessor);
+            const int rank     = take(w);
+            write_node(n, parent, position, rank);
+            parent      = n;
+            predecessor = rank;
+        }
+    } else {
     if (extent > 0) open_children(0, 0, 0, 0.0F);
     for (int n = 1; n <= extent; ++n) {
         float best = -CUDART_INF_F;
@@ -251,7 +332,9 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
             a.rope[batch * width + n]   = base + position + 1;
         }
         __syncwarp();
-        if (position + 1 < extent) open_children(n, position + 1, rank, best);
+        // The last node's children could never be taken (and its q has no slot: nodes 0..K-1).
+        if (n < extent && position + 1 < extent) open_children(n, position + 1, rank, best);
+    }
     }
     for (int n = lane; n < width; n += 32) {
         if (n == 0) {
@@ -272,7 +355,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     const Tensor& predecessor_codebook,
                                     const Tensor& successor_codebook, const Tensor& base_positions,
                                     const Tensor& current_extents, const SamplingConfig* configs,
-                                    Tensor& drafts, Tensor& parents, Tensor& ancestor_masks,
+                                    Tensor& drafts, Tensor& proposal_q, Tensor& parents,
+                                    Tensor& ancestor_masks,
                                     Tensor& rope_positions, Tensor& tree_rows, float* edges,
                                     cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
@@ -295,11 +379,13 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                         static_cast<const std::int32_t*>(current_extents.data),
                         configs,
                         static_cast<std::int32_t*>(drafts.data),
+                        static_cast<float*>(proposal_q.data),
                         static_cast<std::int32_t*>(parents.data),
                         static_cast<unsigned long long*>(ancestor_masks.data),
                         static_cast<std::int32_t*>(rope_positions.data),
                         static_cast<std::int32_t*>(tree_rows.data),
-                        args.steps};
+                        args.steps,
+                        std::getenv("NINFER_EXP_TREE_SIBLINGS") ? std::atoi(std::getenv("NINFER_EXP_TREE_SIBLINGS")) : -1};
     selector_tree_kernel<<<batch, 32, 0, stream>>>(tree);
     CUDA_CHECK(cudaGetLastError());
 }

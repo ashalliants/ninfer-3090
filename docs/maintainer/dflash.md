@@ -269,8 +269,8 @@ target's; the only variation versus a fixed K is the numerical path of a differe
 
 ### Tree verification
 
-`--draft-tree auto` (the default; Muse Glimmer only, see below) changes what a greedy round verifies,
-not how many columns it verifies. The selector's lattice E_i[p,c] defines a conditional law
+`--draft-tree auto` (the default; Muse Glimmer only, see below) changes what a round verifies, not
+how many columns it verifies. The selector's lattice E_i[p,c] defines a conditional law
 `log q_i(c | p) = log_softmax_c E_i[p,c]` for every predecessor rank p, not just the walked one.
 `candidate_selector_tree` grows a tree from the anchor best first: it keeps the open nodes (the
 anchor's 16 children first), repeatedly takes the one with the largest summed `log q` along its path,
@@ -291,27 +291,41 @@ to its own ancestors only, through the ancestor masks (`CausalAttentionTree`, on
 column, in the BF16 [128,32,2] grouped attention kernel). A column's RoPE position and its window
 are measured from its depth, so it sees exactly what it would see in a chain along its branch.
 
-`draft_tree_linearize` then follows the target's argmax down the tree: from column 0, it moves to
-the child whose token equals the current column's target token, while one exists. With A steps, it
-rewrites the round as the chain `[d at path[1], ..., d at path[A]]`. It sets the next draft to a
-token that cannot match, so acceptance stops at A, and it gathers the target tokens of the path's
-columns. `draft_tree_compact_columns` and `kv_cache_compact_tree` move the path's logits, hidden,
-drafter features and cache rows (all layers, one launch) to columns 1..A. From there the round is an
-ordinary chain: acceptance, publication, logprobs, the host's counters and the next catch-up all run
-unchanged. A chain is the degenerate tree, and every tree Op is the identity on it.
+`speculative_accept_sparse_drafts`, given the tree (`SpeculativeDraftTree`), walks it from column 0
+and writes the path it accepted. Then `draft_tree_compact_columns` and `kv_cache_compact_tree` move
+the path's logits, hidden, drafter features and cache rows (all layers, one launch) to columns
+1..A. From there the round is an ordinary chain: the accepted hidden state, publication, logprobs,
+the host's counters and the next catch-up all run unchanged. A chain is the degenerate tree, and
+every tree Op is the identity on it.
 
+A greedy row's walk follows the target's argmax: from the current column, it moves to the lowest
+child whose token equals that column's target token, while one exists, and the last column's target
+token is the terminal.
 Every committed token is still the target's argmax for its own prefix, so greedy output is the
 target's. It can differ from a chain run at near-ties, as a different verify width can: the masked
 attention sums the same keys in another grouping. On twelve prompts the first differing token had a
 top-1/top-2 logit gap of 0 to 0.25 in both runs (zero to two BF16 steps at that scale; median gap
 4.9).
 
-Only rows whose acceptance compares drafts with the raw argmax take a tree: greedy, no presence or
-frequency penalty, no token mask. Their verdict at a node depends on the node's prefix alone. A
-sampled row's rejection rule is defined for one proposal per position, so sampled, penalised and
-constrained rows keep the walked chain in the same round. Copy rounds keep the chain too. The tree
-needs Glimmer's BF16 cache geometry for its attention route, and one device for its cache
-compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+A sampled row's tree and walk are built so the output keeps the target's distribution exactly
+(recursive rejection sampling without replacement). In the tree, each child's `log q` (at the row's
+temperature) gets independent Gumbel noise before the best-first order. A node's children then come
+out as draws from q without replacement, in draw order. A child's perturbed value is the largest
+among the siblings left, which is independent of which token it is, so the tree's shape never
+depends on a token it has not shown yet. That is the condition the walk needs. At node n the walk
+keeps a residual r, starting at column n's p, and tests the children in column order: child x is
+accepted with probability `min(1, r(x)/q(x))`; on its rejection `r <- normalize(max(r - q, 0))` and
+q loses x and is renormalized. The first accepted child is the next node. With none (or no children)
+the terminal is drawn from r. A tree whose nodes each have one child draws exactly as the chain
+does, uniform for uniform. `ninfer_draft_tree_test` checks the walk against an FP64 oracle, and the
+law itself: with fresh children each trial, 4,800 first tokens fit p (chi-square 4.9 on 5 degrees of
+freedom).
+
+Rows with a presence or frequency penalty, a token mask or a relaxed threshold keep the walked chain
+in the same round: their verdict at a column depends on more than the node's prefix. Copy rounds
+keep the chain too. The tree needs Glimmer's BF16 cache geometry for its attention route, and one
+device for its cache compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps
+the chain.
 
 Sizing: on 12,271 greedy rounds replayed offline from 60 prompts at K=15, the chain accepted 4.23
 tokens a round, the best-first tree of 15 nodes 4.86, of 31 nodes 5.31 and of 63 nodes 5.64. The

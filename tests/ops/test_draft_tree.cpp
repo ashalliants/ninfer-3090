@@ -1,7 +1,9 @@
 // Tree verification for DFlash2 (ninfer/ops/draft_tree.h and CausalAttentionTree):
 //   - candidate_selector_tree against an FP64 best-first reference (tree rows, chain rows, short
 //     extents), allowing only near-tie disagreements;
-//   - draft_tree_linearize against a host walk, including the forced mismatch at the accepted end;
+//   - speculative_accept_sparse_drafts with a draft tree against an FP64 walk (greedy rows, sampled
+//     rows by recursive rejection sampling, chain rows), and the sampled tree's law: with children
+//     drawn from q without replacement, the first token follows the target's p;
 //   - draft_tree_compact_columns over strided tensors and a row map, and kv_cache_compact_tree over
 //     a shuffled page table;
 //   - causal_softmax_attention with ancestor masks ([128,32,2], BF16, global and windowed) against
@@ -13,6 +15,7 @@
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/draft_tree.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -56,14 +59,31 @@ int fail(const std::string& label, const std::string& what) {
     return 1;
 }
 
+std::uint64_t host_splitmix64(std::uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// sampling_uniform (src/ops/kernel/sampling_device.cuh), on the host.
+float host_uniform(std::uint64_t seed, int position, int purpose, unsigned sub) {
+    std::uint64_t key = host_splitmix64(
+        seed ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(position)) * 0xD1B54A32D192ED03ull));
+    key = host_splitmix64(key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(purpose)) << 21) ^
+                          (static_cast<std::uint64_t>(sub) * 0x2545F4914F6CDD1Dull));
+    return static_cast<float>(static_cast<std::uint32_t>(key >> 40)) * (1.0f / 16777216.0f);
+}
+
 // ---- candidate_selector_tree ---------------------------------------------------------------
 
 struct TreeCase {
     std::string name;
     int k;
-    std::vector<int> extents;      // per row
+    std::vector<int> extents;       // per row
     std::vector<float> temperature; // per row
     std::uint64_t seed;
+    std::vector<float> presence = {}; // per row when given: a penalty keeps the chain
 };
 
 int run_tree_case(const TreeCase& c) {
@@ -91,7 +111,12 @@ int run_tree_case(const TreeCase& c) {
         bases[b]   = 100 + 37 * b;
     }
     std::vector<ops::SamplingConfig> configs(batch);
-    for (int b = 0; b < batch; ++b) configs[b].temperature = c.temperature[b];
+    for (int b = 0; b < batch; ++b) {
+        configs[b].temperature      = c.temperature[b];
+        configs[b].seed             = c.seed * 131 + b;
+        configs[b].presence_penalty = c.presence.empty() ? 0.0f : c.presence[b];
+    }
+    std::vector<float> q_sentinel(static_cast<std::size_t>(kCandidates) * k * batch, -3.0f);
     // Sentinels where the Op must leave a chain row's drafts and RoPE positions alone.
     std::vector<int> drafts(static_cast<std::size_t>(k) * batch, -7), rope(static_cast<std::size_t>(width) * batch, -9);
 
@@ -105,6 +130,7 @@ int run_tree_case(const TreeCase& c) {
     auto d_extents = to_device(c.extents);
     auto d_configs = to_device(configs);
     auto d_drafts = to_device(drafts);
+    auto d_q = to_device(q_sentinel);
     DeviceBuffer d_parents(static_cast<std::size_t>(k) * batch * 4);
     DeviceBuffer d_masks(static_cast<std::size_t>(width) * batch * 8);
     auto d_rope = to_device(rope);
@@ -121,26 +147,32 @@ int run_tree_case(const TreeCase& c) {
     Tensor t_bases(d_bases.p, DType::I32, {batch});
     Tensor t_extents(d_extents.p, DType::I32, {batch});
     Tensor t_drafts(d_drafts.p, DType::I32, {k, batch});
+    Tensor t_q(d_q.p, DType::FP32, {kCandidates, k, batch});
     Tensor t_parents(d_parents.p, DType::I32, {k, batch});
     Tensor t_masks(d_masks.p, DType::I64, {width, batch});
     Tensor t_rope(d_rope.p, DType::I32, {width, batch});
     Tensor t_tree_rows(d_tree_rows.p, DType::I32, {batch});
     ops::candidate_selector_tree(t_ids, t_unary, t_hidden, t_anchors, t_pred, t_succ, t_bases,
                                  t_extents, static_cast<const ops::SamplingConfig*>(d_configs.p),
-                                 t_drafts, t_parents, t_masks, t_rope, t_tree_rows, workspace, nullptr);
+                                 t_drafts, t_q, t_parents, t_masks, t_rope, t_tree_rows, workspace,
+                                 nullptr);
     cuda_synchronize();
     const auto got_drafts  = from_device<int>(d_drafts, drafts.size());
     const auto got_parents = from_device<int>(d_parents, static_cast<std::size_t>(k) * batch);
     const auto got_masks   = from_device<unsigned long long>(d_masks, static_cast<std::size_t>(width) * batch);
     const auto got_rope    = from_device<int>(d_rope, rope.size());
     const auto got_rows    = from_device<int>(d_tree_rows, batch);
+    const auto got_q       = from_device<float>(d_q, q_sentinel.size());
 
     int failures = 0, ties = 0;
     for (int b = 0; b < batch; ++b) {
         const int extent = std::clamp(c.extents[b], 0, k);
-        const bool tree  = !(c.temperature[b] > 0.0f);
+        const bool sampled = c.temperature[b] > 0.0f;
+        const bool tree    = c.presence.empty() || c.presence[b] == 0.0f;
+        const int want_row = !tree ? ops::kDraftTreeChainRow
+                             : sampled ? ops::kDraftTreeSampledRow : ops::kDraftTreeGreedyRow;
         const auto mask_at = [&](int n) { return got_masks[static_cast<std::size_t>(b) * width + n]; };
-        if (got_rows[b] != (tree ? 1 : 0)) failures += fail(label, "tree_rows of row " + std::to_string(b));
+        if (got_rows[b] != want_row) failures += fail(label, "tree_rows of row " + std::to_string(b));
         if (!tree) {
             for (int n = 0; n < width; ++n) {
                 if (mask_at(n) != (2ull << n) - 1ull) failures += fail(label, "chain mask");
@@ -148,6 +180,8 @@ int run_tree_case(const TreeCase& c) {
                 if (got_rope[b * width + n] != -9) failures += fail(label, "chain row RoPE was written");
                 if (n > 0 && got_drafts[b * k + n - 1] != -7) failures += fail(label, "chain row draft was written");
             }
+            for (int i = 0; i < kCandidates * k; ++i)
+                if (got_q[static_cast<std::size_t>(b) * kCandidates * k + i] != -3.0f) failures += fail(label, "chain row q was written");
             continue;
         }
         // FP64 log q of each child of (position, predecessor rank).
@@ -164,6 +198,8 @@ int run_tree_case(const TreeCase& c) {
                            successor[static_cast<std::size_t>(token) * kRank + r];
                 edge[s] = unary[column * kCandidates + s] + sum;
             }
+            if (sampled)
+                for (double& e : edge) e /= c.temperature[b];
             const double m = *std::max_element(edge.begin(), edge.end());
             double z       = 0;
             for (double e : edge) z += std::exp(e - m);
@@ -175,7 +211,21 @@ int run_tree_case(const TreeCase& c) {
         std::vector<int> node_position(width, -1), node_rank(width, -1);
         const auto add_children = [&](int parent, int position, int rank, double value) {
             const auto q = log_q(position, rank);
-            for (int s = 0; s < kCandidates; ++s) open.push_back({value + q[s], parent, position, s});
+            for (int s = 0; s < kCandidates; ++s) {
+                double noise = 0;
+                if (sampled) {
+                    const double u = host_uniform(configs[b].seed, bases[b] + position,
+                                                  ops::kSamplePurposeDraftTree,
+                                                  static_cast<unsigned>(parent * kCandidates + s)) +
+                                     0.5 / 16777216.0;
+                    noise = -std::log(-std::log(u));
+                    const float got = got_q[(static_cast<std::size_t>(b) * k + parent) * kCandidates + s];
+                    if (std::abs(got - std::exp(q[s])) > 1e-5 * std::max(1.0, std::exp(q[s]) * 16))
+                        failures += fail(label, "q of node " + std::to_string(parent) + " child " + std::to_string(s) +
+                                                    " got " + std::to_string(got) + " want " + std::to_string(std::exp(q[s])));
+                }
+                open.push_back({value + q[s] + noise, parent, position, s});
+            }
         };
         if (extent > 0) add_children(0, 0, 0, 0.0);
         bool tied = false;
@@ -202,7 +252,8 @@ int run_tree_case(const TreeCase& c) {
             if (got_rope[b * width + n] != bases[b] + chosen.position + 1) failures += fail(label, "RoPE of node");
             if (std::popcount(mask_at(n)) - 1 != chosen.position + 1) failures += fail(label, "depth");
             open[best].value = -INFINITY;
-            if (chosen.position + 1 < extent) add_children(n, chosen.position + 1, chosen.rank, chosen.value);
+            if (n < extent && chosen.position + 1 < extent)
+                add_children(n, chosen.position + 1, chosen.rank, chosen.value);
         }
         if (tied) continue;
         if (mask_at(0) != 1ull || got_rope[b * width] != bases[b]) failures += fail(label, "anchor column");
@@ -216,67 +267,389 @@ int run_tree_case(const TreeCase& c) {
     return failures;
 }
 
-// ---- draft_tree_linearize ------------------------------------------------------------------
+// ---- speculative_accept_sparse_drafts with a draft tree --------------------------------------
 
-int run_linearize_case(std::uint64_t seed) {
-    const std::string label = "draft_tree_linearize seed=" + std::to_string(seed);
-    constexpr int k = 15, width = k + 1, batch = 3, kDomain = 1000;
-    Random random(seed);
-    std::vector<int> tree_rows = {1, 0, 1}, extents = {15, 15, 9};
-    std::vector<int> parents(k * batch), drafts(k * batch), targets(width * batch);
-    for (int b = 0; b < batch; ++b) {
-        for (int n = 1; n <= k; ++n) {
-            parents[b * k + n - 1] = tree_rows[b] ? random.below(n) : n - 1;
-            // Few distinct tokens so siblings collide and walks go deep.
-            drafts[b * k + n - 1] = random.below(4);
-        }
-        for (int n = 0; n < width; ++n) targets[b * width + n] = random.below(4);
+constexpr int kGlimmerRows = 202048; // Muse Glimmer's logit rows, every one a token
+
+// One tree-verified acceptance: K drafts over B rows at Glimmer's vocabulary. Each column holds a
+// handful of finite logits (every other token is -inf), so its sampled distribution at temperature
+// 1, top_k 64, top_p 1 is the softmax over them, in descending order.
+struct TreeRound {
+    int k, batch;
+    std::vector<std::uint16_t> logits;   // [R, K+1, B]
+    std::vector<int> targets;            // [K+1, B], each column's argmax
+    std::vector<int> drafts, parents;    // [K, B]
+    std::vector<int> ids;                // [16, K, B]
+    std::vector<float> q;                // [16, K, B]
+    std::vector<int> extents, rows, lengths;
+    std::vector<ops::SamplingConfig> configs;
+
+    TreeRound(int k_, int batch_)
+        : k(k_), batch(batch_),
+          logits(static_cast<std::size_t>(kGlimmerRows) * (k_ + 1) * batch_, 0xFF80u),
+          targets(static_cast<std::size_t>(k_ + 1) * batch_), drafts(static_cast<std::size_t>(k_) * batch_),
+          parents(drafts.size()), ids(static_cast<std::size_t>(kCandidates) * k_ * batch_),
+          q(ids.size()), extents(batch_), rows(batch_), lengths(batch_), configs(batch_) {}
+
+    std::uint16_t& logit(int b, int column, int token) {
+        return logits[(static_cast<std::size_t>(b) * (k + 1) + column) * kGlimmerRows + token];
     }
-    // Host walk.
-    std::vector<int> want_path(width * batch), want_drafts = drafts, want_targets = targets;
-    for (int b = 0; b < batch; ++b) {
-        int* path = &want_path[b * width];
-        std::iota(path, path + width, 0);
-        if (!tree_rows[b]) continue;
-        int current = 0, steps = 0;
-        while (steps < extents[b]) {
-            int next = 0;
-            for (int n = current + 1; n <= extents[b]; ++n)
-                if (parents[b * k + n - 1] == current && drafts[b * k + n - 1] == targets[b * width + current]) {
-                    next = n;
-                    break;
+    // Column c's distribution: tokens by descending probability.
+    std::vector<std::pair<int, double>> distribution(int b, int column) const {
+        std::vector<std::pair<int, double>> d;
+        const std::size_t base = (static_cast<std::size_t>(b) * (k + 1) + column) * kGlimmerRows;
+        for (int v = 0; v < kGlimmerRows; ++v) {
+            const float x = bf16_to_f32(logits[base + v]);
+            if (std::isfinite(x)) d.emplace_back(v, x);
+        }
+        std::sort(d.begin(), d.end(), [](const auto& l, const auto& r) {
+            return l.second != r.second ? l.second > r.second : l.first < r.first;
+        });
+        const double top = d.front().second;
+        double z         = 0;
+        for (auto& e : d) z += (e.second = std::exp(e.second - top));
+        for (auto& e : d) e.second /= z;
+        return d;
+    }
+};
+
+struct TreeExpected {
+    std::vector<int> licensed, counts, accepted, lengths, anchors, path;
+};
+
+// The Op's contract, in FP64: the greedy walk, and recursive rejection sampling for sampled rows.
+TreeExpected tree_oracle(const TreeRound& r) {
+    const int k = r.k, width = k + 1;
+    TreeExpected e{std::vector<int>(static_cast<std::size_t>(width) * r.batch, 0),
+                   std::vector<int>(r.batch), std::vector<int>(r.batch), r.lengths,
+                   std::vector<int>(r.batch), std::vector<int>(static_cast<std::size_t>(width) * r.batch)};
+    for (int b = 0; b < r.batch; ++b) {
+        const int extent = std::clamp(r.extents[b], 0, k);
+        const auto children = [&](int column) {
+            std::vector<int> c;
+            for (int n = column + 1; n <= extent; ++n)
+                if (r.parents[b * k + n - 1] == column) c.push_back(n);
+            return c;
+        };
+        std::vector<int> path = {0};
+        int terminal          = 0;
+        if (r.rows[b] == ops::kDraftTreeGreedyRow) {
+            int current = 0;
+            while (true) {
+                int next = 0;
+                for (int c : children(current))
+                    if (r.drafts[b * k + c - 1] == r.targets[b * width + current]) { next = c; break; }
+                if (next == 0) break;
+                path.push_back(current = next);
+            }
+            terminal = r.targets[b * width + current];
+        } else {
+            const auto& cfg = r.configs[b];
+            int current = 0, depth = 0;
+            while (true) {
+                auto p = r.distribution(b, current);
+                std::vector<double> residual(p.size());
+                for (std::size_t i = 0; i < p.size(); ++i) residual[i] = p[i].second;
+                const auto kids = children(current);
+                std::vector<double> qq(kCandidates);
+                const int* q_ids = &r.ids[(static_cast<std::size_t>(b) * k + depth) * kCandidates];
+                for (int c = 0; c < kCandidates && !kids.empty(); ++c)
+                    qq[c] = r.q[(static_cast<std::size_t>(b) * k + current) * kCandidates + c];
+                int next = 0;
+                for (std::size_t j = 0; j < kids.size(); ++j) {
+                    const int x = r.drafts[b * k + kids[j] - 1];
+                    double mass = 0, rx = 0, qx = 0;
+                    for (std::size_t i = 0; i < p.size(); ++i) {
+                        mass += residual[i];
+                        if (p[i].first == x) rx = residual[i];
+                    }
+                    int xc = -1;
+                    for (int c = 0; c < kCandidates; ++c)
+                        if (q_ids[c] == x) xc = c;
+                    qx              = xc >= 0 ? qq[xc] : 0;
+                    const double px = mass > 0 ? rx / mass : 0;
+                    const double u  = host_uniform(cfg.seed, r.lengths[b] + depth + 1,
+                                                   ops::kSamplePurposeSpeculativeAccept, static_cast<unsigned>(j));
+                    if (xc >= 0 && (px >= qx || u * qx < px)) { next = kids[j]; break; }
+                    for (std::size_t i = 0; i < p.size(); ++i) {
+                        double qt = 0;
+                        for (int c = 0; c < kCandidates; ++c)
+                            if (q_ids[c] == p[i].first) qt = qq[c];
+                        residual[i] = std::max(residual[i] / mass - qt, 0.0);
+                    }
+                    if (xc >= 0) qq[xc] = 0;
+                    double qs = 0;
+                    for (double v : qq) qs += v;
+                    for (double& v : qq) v = qs > 0 ? v / qs : 0;
                 }
-            if (!next) break;
-            path[++steps] = next;
-            current       = next;
+                if (next != 0) {
+                    path.push_back(current = next);
+                    ++depth;
+                    continue;
+                }
+                const int purpose = kids.empty() ? ops::kSamplePurposeSpeculativeBonus
+                                                 : ops::kSamplePurposeSpeculativeCorrection;
+                double mass = 0;
+                for (double v : residual) mass += v;
+                const double goal = host_uniform(cfg.seed, r.lengths[b] + depth + 1, purpose, 0) * mass;
+                double cdf = 0;
+                terminal   = -1;
+                for (std::size_t i = 0; i < p.size(); ++i) {
+                    if (!(residual[i] > 0)) continue;
+                    cdf += residual[i];
+                    terminal = p[i].first;
+                    if (goal < cdf) break;
+                }
+                break;
+            }
         }
-        for (int i = 0; i <= steps; ++i) want_targets[b * width + i] = targets[b * width + path[i]];
-        for (int i = 0; i < steps; ++i) want_drafts[b * k + i] = drafts[b * k + path[i + 1] - 1];
-        if (steps < k) want_drafts[b * k + steps] = (want_targets[b * width + steps] + 1) % kDomain;
+        const int a = static_cast<int>(path.size()) - 1;
+        for (int i = 0; i < a; ++i) e.licensed[b * width + i] = r.drafts[b * k + path[i + 1] - 1];
+        e.licensed[b * width + a] = terminal;
+        e.counts[b]   = a + 1;
+        e.accepted[b] = a;
+        e.lengths[b] += a + 1;
+        e.anchors[b] = terminal;
+        for (int i = 0; i < width; ++i) e.path[b * width + i] = i <= a ? path[i] : i;
     }
-    auto d_rows = to_device(tree_rows);
-    auto d_parents = to_device(parents);
-    auto d_extents = to_device(extents);
-    auto d_drafts = to_device(drafts);
-    auto d_targets = to_device(targets);
-    DeviceBuffer d_path(static_cast<std::size_t>(width) * batch * 4);
-    Tensor t_rows(d_rows.p, DType::I32, {batch});
-    Tensor t_parents(d_parents.p, DType::I32, {k, batch});
-    Tensor t_extents(d_extents.p, DType::I32, {batch});
-    Tensor t_drafts(d_drafts.p, DType::I32, {k, batch});
-    Tensor t_targets(d_targets.p, DType::I32, {width, batch});
-    Tensor t_path(d_path.p, DType::I32, {width, batch});
-    ops::draft_tree_linearize(t_rows, t_parents, t_extents, t_drafts, t_targets, t_path, kDomain, nullptr);
-    cuda_synchronize();
+    return e;
+}
+
+struct TreeResult {
+    std::vector<int> licensed, counts, accepted, lengths, anchors, path;
+};
+
+// Runs the Op on the round (general route, as Muse Glimmer's DFlash2 does). Logits are uploaded
+// once and drafts/parents/configs on every call, for the sampling-law loop.
+struct TreeRunner {
+    const TreeRound& r;
+    DeviceBuffer d_logits, d_targets, d_ids, d_q, d_extents, d_rows;
+    DeviceBuffer d_workspace;
+    explicit TreeRunner(const TreeRound& round)
+        : r(round), d_logits(to_device(round.logits)), d_targets(to_device(round.targets)),
+          d_ids(to_device(round.ids)), d_q(to_device(round.q)), d_extents(to_device(round.extents)),
+          d_rows(to_device(round.rows)),
+          d_workspace(ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+              kGlimmerRows, {false}, round.k, round.k, round.batch, round.batch)) {}
+    TreeResult run() {
+        const int k = r.k, width = k + 1, batch = r.batch;
+        auto d_drafts  = to_device(r.drafts);
+        auto d_parents = to_device(r.parents);
+        auto d_configs = to_device(r.configs);
+        auto d_lengths = to_device(r.lengths);
+        DeviceBuffer d_anchors(batch * 4), d_licensed(static_cast<std::size_t>(width) * batch * 4),
+            d_counts(batch * 4), d_accepted(batch * 4), d_path(static_cast<std::size_t>(width) * batch * 4);
+        Tensor t_drafts(d_drafts.p, DType::I32, {k, batch});
+        Tensor t_lengths(d_lengths.p, DType::I32, {batch}), t_anchors(d_anchors.p, DType::I32, {batch});
+        Tensor t_licensed(d_licensed.p, DType::I32, {width, batch});
+        Tensor t_counts(d_counts.p, DType::I32, {batch}), t_accepted(d_accepted.p, DType::I32, {batch});
+        const ops::SpeculativeDraftTree tree{Tensor(d_parents.p, DType::I32, {k, batch}),
+                                             Tensor(d_rows.p, DType::I32, {batch}),
+                                             Tensor(d_path.p, DType::I32, {width, batch})};
+        WorkspaceArena workspace(DeviceSpan{d_workspace.p, d_workspace.bytes});
+        ops::speculative_accept_sparse_drafts(
+            Tensor(d_targets.p, DType::I32, {width, batch}),
+            Tensor(d_logits.p, DType::BF16, {kGlimmerRows, width, batch}), t_drafts,
+            Tensor(d_ids.p, DType::I32, {kCandidates, k, batch}),
+            Tensor(d_q.p, DType::FP32, {kCandidates, k, batch}),
+            Tensor(d_extents.p, DType::I32, {batch}), t_lengths, t_anchors, t_licensed, t_counts,
+            t_accepted, kGlimmerRows, static_cast<const ops::SamplingConfig*>(d_configs.p), {false},
+            workspace, nullptr, nullptr, &tree);
+        cuda_synchronize();
+        return {from_device<int>(d_licensed, static_cast<std::size_t>(width) * batch),
+                from_device<int>(d_counts, batch), from_device<int>(d_accepted, batch),
+                from_device<int>(d_lengths, batch), from_device<int>(d_anchors, batch),
+                from_device<int>(d_path, static_cast<std::size_t>(width) * batch)};
+    }
+};
+
+// A random tree per row (each node's parent an earlier column), siblings distinct candidates of
+// their depth, columns with finite logits on most of the next depth's candidates and on a few other
+// tokens. Rows alternate greedy tree, sampled tree and chain kinds.
+TreeRound random_tree_round(int k, int batch, std::uint64_t seed) {
+    Random random(seed);
+    TreeRound r(k, batch);
+    for (int b = 0; b < batch; ++b) {
+        const int kind = b % 3 == 0 ? ops::kDraftTreeSampledRow
+                         : b % 3 == 1 ? ops::kDraftTreeGreedyRow : ops::kDraftTreeChainRow;
+        r.rows[b]       = kind;
+        r.extents[b]    = b == batch - 1 ? k : std::max(0, k - random.below(4));
+        r.lengths[b]    = 5000 + 101 * b;
+        r.configs[b].temperature = kind == ops::kDraftTreeGreedyRow ? 0.0f : 1.0f;
+        r.configs[b].top_k       = 64;
+        r.configs[b].seed        = seed * 977 + b;
+        for (int d = 0; d < k; ++d) {
+            std::vector<int> pool(4096);
+            std::iota(pool.begin(), pool.end(), 1000 + 4096 * (b * k + d) % 150000);
+            for (int c = 0; c < kCandidates; ++c) {
+                std::swap(pool[c], pool[c + random.below(4096 - c)]);
+                r.ids[(static_cast<std::size_t>(b) * k + d) * kCandidates + c] = pool[c];
+            }
+        }
+        std::vector<int> depth(k + 1, 0), used_rank(static_cast<std::size_t>(k + 1) * kCandidates, 0);
+        for (int n = 1; n <= k; ++n) {
+            int parent = kind == ops::kDraftTreeChainRow ? n - 1 : random.below(n);
+            // Keep a node's depth below K so its token has a candidate position.
+            while (depth[parent] >= k) parent = random.below(n);
+            int rank = random.below(kCandidates);
+            while (used_rank[parent * kCandidates + rank]) rank = (rank + 1) % kCandidates;
+            used_rank[parent * kCandidates + rank] = 1;
+            depth[n]                     = depth[parent] + 1;
+            r.parents[b * k + n - 1]     = parent;
+            r.drafts[b * k + n - 1]      = r.ids[(static_cast<std::size_t>(b) * k + depth[parent]) * kCandidates + rank];
+        }
+        for (int n = 0; n < k; ++n) {
+            double z = 0;
+            std::vector<double> w(kCandidates);
+            for (auto& x : w) z += (x = 0.05 + random.unit());
+            for (int c = 0; c < kCandidates; ++c)
+                r.q[(static_cast<std::size_t>(b) * k + n) * kCandidates + c] = static_cast<float>(w[c] / z);
+        }
+        for (int column = 0; column <= k; ++column) {
+            // Distinct BF16 logits: 2 - j / 32 for the j-th token chosen.
+            const int d = std::min(depth[column], k - 1);
+            std::vector<int> tokens;
+            for (int c = 0; c < kCandidates; ++c)
+                if (random.below(4) != 0) tokens.push_back(r.ids[(static_cast<std::size_t>(b) * k + d) * kCandidates + c]);
+            for (int extra = 0; extra < 3 + random.below(30); ++extra) tokens.push_back(190000 + random.below(10000));
+            std::sort(tokens.begin(), tokens.end());
+            tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
+            for (std::size_t i = tokens.size(); i > 1; --i) std::swap(tokens[i - 1], tokens[random.below(static_cast<int>(i))]);
+            for (std::size_t j = 0; j < tokens.size(); ++j)
+                r.logit(b, column, tokens[j]) = f32_to_bf16(2.0f - static_cast<float>(j) / 32.0f);
+            r.targets[b * (k + 1) + column] = tokens.front();
+        }
+        // Greedy rows: make the target follow some child often, so the walk goes deep.
+        if (kind == ops::kDraftTreeGreedyRow) {
+            for (int column = 0; column <= k; ++column) {
+                std::vector<int> kids;
+                for (int n = column + 1; n <= k; ++n)
+                    if (r.parents[b * k + n - 1] == column) kids.push_back(n);
+                if (kids.empty() || random.below(5) == 0) continue;
+                const int token = r.drafts[b * k + kids[random.below(static_cast<int>(kids.size()))] - 1];
+                r.logit(b, column, token)        = f32_to_bf16(3.0f);
+                r.targets[b * (k + 1) + column] = token;
+            }
+        }
+    }
+    return r;
+}
+
+int run_accept_tree_case(int k, int batch, std::uint64_t seed) {
+    const std::string label =
+        "speculative_accept_sparse_drafts tree K=" + std::to_string(k) + " B=" + std::to_string(batch) +
+        " seed=" + std::to_string(seed);
+    const TreeRound round = random_tree_round(k, batch, seed);
+    const TreeExpected want = tree_oracle(round);
+    TreeRunner runner(round);
+    const TreeResult got = runner.run();
     int failures = 0;
-    failures += verify_exact("linearize path", from_device<int>(d_path, want_path.size()), want_path);
-    failures += verify_exact("linearize targets", from_device<int>(d_targets, want_targets.size()), want_targets);
-    failures += verify_exact("linearize drafts", from_device<int>(d_drafts, want_drafts.size()), want_drafts);
+    failures += verify_exact((label + " licensed").c_str(), got.licensed, want.licensed);
+    failures += verify_exact((label + " counts").c_str(), got.counts, want.counts);
+    failures += verify_exact((label + " accepted").c_str(), got.accepted, want.accepted);
+    failures += verify_exact((label + " lengths").c_str(), got.lengths, want.lengths);
+    failures += verify_exact((label + " anchors").c_str(), got.anchors, want.anchors);
+    failures += verify_exact((label + " path").c_str(), got.path, want.path);
+    int deep = 0;
+    for (int a : want.accepted) deep = std::max(deep, a);
+    std::cout << (failures ? "FAIL " : "PASS ") << label << " (deepest path " << deep << ")\n";
+    return failures;
+}
+
+// A sampled tree row whose root column diverged (NaN logits) licenses the non-finite sentinel, not
+// a token: one licensed kSamplerNonFiniteToken, nothing accepted, the path left in place. The
+// greedy and chain rows of the same round decide normally.
+int run_accept_tree_non_finite_case() {
+    const std::string label = "speculative_accept_sparse_drafts tree non-finite";
+    TreeRound r = random_tree_round(7, 3, 99);
+    const int k = r.k, width = k + 1;
+    TreeExpected want = tree_oracle(r);
+    for (int v = 0; v < kGlimmerRows; ++v)
+        if (std::isfinite(bf16_to_f32(r.logit(0, 0, v)))) r.logit(0, 0, v) = 0x7FC0u; // row 0 is sampled
+    for (int i = 0; i < width; ++i) {
+        want.licensed[i] = i == 0 ? ops::kSamplerNonFiniteToken : 0;
+        want.path[i]     = i;
+    }
+    want.counts[0]   = 1;
+    want.accepted[0] = 0;
+    want.lengths[0]  = r.lengths[0] + 1;
+    want.anchors[0]  = ops::kSamplerNonFiniteToken;
+    TreeRunner runner(r);
+    const TreeResult got = runner.run();
+    int failures = 0;
+    failures += verify_exact((label + " licensed").c_str(), got.licensed, want.licensed);
+    failures += verify_exact((label + " counts").c_str(), got.counts, want.counts);
+    failures += verify_exact((label + " accepted").c_str(), got.accepted, want.accepted);
+    failures += verify_exact((label + " lengths").c_str(), got.lengths, want.lengths);
+    failures += verify_exact((label + " anchors").c_str(), got.anchors, want.anchors);
+    failures += verify_exact((label + " path").c_str(), got.path, want.path);
     std::cout << (failures ? "FAIL " : "PASS ") << label << '\n';
     return failures;
 }
 
-// ---- draft_tree_compact_columns / kv_cache_compact_tree --------------------------------------
+// The law: with a node's children drawn from q without replacement, the first licensed token is
+// distributed as the target's p at that node, whatever q is. Column 0 has p over 6 tokens; its
+// three children are drawn fresh each trial (host Gumbel top-3 over q, which covers 4 of p's
+// tokens and 12 others); over 8 rows x 600 trials, the counts must fit p (chi-square, 6 cells).
+int run_accept_tree_law_case() {
+    const std::string label = "speculative_accept_sparse_drafts sampled tree law";
+    constexpr int k = 3, batch = 8, trials = 600;
+    TreeRound r(k, batch);
+    const std::vector<int> support = {500, 501, 502, 503, 504, 505};
+    const std::vector<float> logit = {1.0f, 0.75f, 0.5f, 0.0f, -0.5f, -1.0f};
+    std::vector<int> q_ids(kCandidates);
+    for (int c = 0; c < kCandidates; ++c) q_ids[c] = c < 4 ? 502 - c + 1 : 900 + c; // 503, 502, 501, 500
+    std::vector<double> q(kCandidates);
+    double z = 0;
+    for (int c = 0; c < kCandidates; ++c) z += (q[c] = c < 4 ? 0.2 * (c + 1) : 0.05);
+    for (auto& x : q) x /= z;
+    for (int b = 0; b < batch; ++b) {
+        r.rows[b] = ops::kDraftTreeSampledRow;
+        r.extents[b] = k;
+        r.configs[b].temperature = 1.0f;
+        r.configs[b].top_k       = 64;
+        for (int column = 0; column <= k; ++column)
+            for (std::size_t j = 0; j < support.size(); ++j) r.logit(b, column, support[j]) = f32_to_bf16(logit[j]);
+        for (int d = 0; d < k; ++d)
+            for (int c = 0; c < kCandidates; ++c) {
+                r.ids[(static_cast<std::size_t>(b) * k + d) * kCandidates + c] = q_ids[c];
+                r.q[(static_cast<std::size_t>(b) * k + d) * kCandidates + c]   = static_cast<float>(q[c]);
+            }
+        for (int n = 1; n <= k; ++n) r.parents[b * k + n - 1] = 0;
+    }
+    TreeRunner runner(r);
+    std::vector<double> p(support.size());
+    double pz = 0;
+    for (std::size_t j = 0; j < support.size(); ++j) pz += (p[j] = std::exp(static_cast<double>(logit[j])));
+    for (auto& x : p) x /= pz;
+    std::vector<int> counts(support.size(), 0);
+    int other = 0;
+    Random random(2026);
+    for (int trial = 0; trial < trials; ++trial) {
+        for (int b = 0; b < batch; ++b) {
+            std::vector<std::pair<double, int>> keys(kCandidates);
+            for (int c = 0; c < kCandidates; ++c)
+                keys[c] = {std::log(q[c]) - std::log(-std::log(random.unit() + 1e-300)), c};
+            std::sort(keys.begin(), keys.end(), std::greater<>());
+            for (int n = 1; n <= k; ++n) r.drafts[b * k + n - 1] = q_ids[keys[n - 1].second];
+            r.configs[b].seed = random.next();
+            r.lengths[b]      = 1000 + trial;
+        }
+        const TreeResult got = runner.run();
+        for (int b = 0; b < batch; ++b) {
+            const auto it = std::find(support.begin(), support.end(), got.licensed[b * (k + 1)]);
+            if (it == support.end()) ++other;
+            else ++counts[it - support.begin()];
+        }
+    }
+    const double n = static_cast<double>(trials) * batch;
+    double chi2    = 0;
+    for (std::size_t j = 0; j < support.size(); ++j) chi2 += std::pow(counts[j] - n * p[j], 2) / (n * p[j]);
+    // 5 degrees of freedom: P(chi2 > 25.7) = 1e-4.
+    const bool ok = other == 0 && chi2 < 25.7;
+    std::cout << (ok ? "PASS " : "FAIL ") << label << " chi2=" << chi2 << " over " << n << " draws\n";
+    return ok ? 0 : 1;
+}
 
 std::vector<int> increasing_path(Random& random, int width) {
     std::vector<int> path(width);
@@ -378,7 +751,11 @@ int run_kv_compact_case(std::uint64_t seed) {
             }
     auto d_tables = to_device(tables);
     auto d_path = to_device(path);
-    auto d_bases = to_device(bases);
+    // The verify's cache positions: column 0 is the base the Op reads.
+    std::vector<int> positions(static_cast<std::size_t>(width) * batch);
+    for (int b = 0; b < batch; ++b)
+        for (int i = 0; i < width; ++i) positions[b * width + i] = bases[b] + i;
+    auto d_positions = to_device(positions);
     auto d_table_rows = to_device(table_rows);
     std::vector<PagedKVBatchLayerView> views(layers);
     for (int l = 0; l < layers; ++l) {
@@ -390,7 +767,7 @@ int run_kv_compact_case(std::uint64_t seed) {
         views[l].storage      = KvCacheStorage::BFloat16;
     }
     ops::kv_cache_compact_tree(views, Tensor(d_path.p, DType::I32, {width, batch}),
-                               Tensor(d_bases.p, DType::I32, {batch}),
+                               Tensor(d_positions.p, DType::I32, {width, batch}),
                                Tensor(d_table_rows.p, DType::I32, {batch}), nullptr);
     cuda_synchronize();
     int failures = 0;
@@ -554,10 +931,18 @@ int run_all() {
     for (std::uint64_t seed = 1; seed <= 4; ++seed) {
         failures += run_tree_case({"greedy", 15, {15}, {0.0f}, seed});
         failures += run_tree_case({"mixed rows", 7, {7, 7, 3, 0}, {0.0f, 1.0f, 0.0f, 0.0f}, seed + 10});
+        failures += run_tree_case({"sampled", 15, {15, 15, 9}, {1.0f, 0.6f, 1.3f}, seed + 20});
+        failures += run_tree_case({"penalised rows keep the chain", 7, {7, 7, 7, 7},
+                                   {0.0f, 1.0f, 0.0f, 1.0f}, seed + 30, {0.0f, 0.0f, 0.5f, 0.5f}});
     }
     failures += run_tree_case({"short extents", 15, {15, 4, 1, 9, 15, 2, 15, 15},
                                {0, 0, 0, 0, 0.7f, 0, 0, 0}, 99});
-    for (std::uint64_t seed = 1; seed <= 6; ++seed) failures += run_linearize_case(seed);
+    for (std::uint64_t seed = 1; seed <= 4; ++seed) {
+        failures += run_accept_tree_case(15, 8, seed);
+        failures += run_accept_tree_case(7, 3, seed + 10);
+    }
+    failures += run_accept_tree_non_finite_case();
+    failures += run_accept_tree_law_case();
     failures += run_compact_case(1, 6656, false);
     failures += run_compact_case(2, 33280, true);
     failures += run_compact_case(3, 201, true);

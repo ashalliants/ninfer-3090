@@ -27,6 +27,7 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeCorrection = 3,
     kSamplePurposeSpeculativeBonus      = 4,
     kSamplePurposeDFlash2Proposal       = 5,
+    kSamplePurposeDraftTree             = 6,
 };
 
 // Borrowed round operand. Positions are contiguous packed vocabulary masks; null disables it.
