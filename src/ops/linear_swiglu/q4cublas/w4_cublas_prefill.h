@@ -29,6 +29,25 @@ namespace ninfer::ops::detail {
 // this fork has twice declined, at 1.2e-2 rising to 1.29e-1 on outlier-heavy inputs. Whether the
 // two together are affordable is a perplexity question, which is why nothing here is on by default.
 
+// THE ROTATED FORM, GGML Q4_K (Muse Glimmer 1.5), IS ON BY DEFAULT, because it costs no accuracy.
+// Both sides of the product are rotated block by block before the int8 rounding: each 256-value
+// block (a Q4_K block's width) is multiplied by H D / 16, with H the Walsh-Hadamard matrix and D a
+// fixed sign pattern, which leaves the product unchanged and spreads the outliers a single scale
+// per row or token cannot hold. The signs matter for Q4_K: its blocks are affine (d * sc * q - dmin
+// * m), and without them the shared offset lands in one coefficient and sets the row's scale (6.5%
+// relative L2 on random blocks, 2.0% with them). No channel equalisation: with the rotation it
+// measured worse. Glimmer KLD against BF16 over 1,024 tokens (the first half of each chunk
+// prefilled), RTX 3090:
+//
+//   route                                  KLD mean   KLD p99   same top-1
+//   MMQ (Q8_1 activations)                 0.000807
+//   Q4_K prefill GEMM (ggml_q4k_gemm.cu)   0.000757
+//   this route, equalised, unrotated       0.001284   0.006495   97.46%
+//   this route, rotated                    0.000757   0.003556   97.26%
+//
+// The GGML dispatch (ops/linear/ggml/ggml_dispatch.cpp) hands it the prefill GEMM's shapes from
+// kGgmlQ4kCublasMinTokens columns, so it is not reached through LinearPolicy::AllowPrefillCublas.
+
 // WHAT THE ROUTE COVERS, AND WHAT EACH PART COSTS. Measured at pp4096, chunk 4096, kv int8, against
 // a 1,736 tok/s baseline with the route off, and perplexity on the 1M corpus against 4.343155:
 //

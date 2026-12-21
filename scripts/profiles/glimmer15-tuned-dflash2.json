@@ -1,5 +1,6 @@
 {
   "kv-dtype": "bf16",
+  "prefill-chunk": 4096,
   "spec": "dflash2",
   "draft-tokens": 15,
   "adaptive-draft-tokens": 7,

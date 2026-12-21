@@ -3,7 +3,7 @@
 // Shared implementation primitives for include/ninfer/ops/sampling.h and
 // include/ninfer/ops/speculative_round.h. The ordering key is exact for finite BF16
 // logits (including numeric-zero ties); candidate storage is bounded by the
-// semantic top-20 cap and all global staging is supplied by the caller.
+// semantic top-k cap (kSamplerCandidateCap) and all global staging is supplied by the caller.
 
 #include "ops/common/math.h"
 #include "ops/common/sampling_workspace.h"
@@ -11,7 +11,6 @@
 #include "ops/common/warp.cuh"
 #include "ninfer/ops/sampling.h"
 
-#include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
 
 #include <cuda_bf16.h>
@@ -21,10 +20,6 @@
 
 namespace ninfer::ops {
 
-using SamplingPartialSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerBlock, kSamplerItemsPerThread>;
-using SamplingGroupSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerGroupBlock, kSamplerGroupItemsPerThread>;
 inline constexpr int kSamplingTileWarps              = kSamplerBlock / 32;
 inline constexpr int kSamplingTileIndexBits          = 9;
 inline constexpr unsigned int kSamplingTileIndexMask = (1u << kSamplingTileIndexBits) - 1u;
@@ -240,8 +235,155 @@ __device__ inline void sampling_store_bf16_tile_topk(unsigned int (&keys)[kSampl
     }
 }
 
+// One warp: a and b each hold 64 keys in descending order; a becomes their best 64, in order. Those are
+// max(a[i], b[63 - i]) (a bitonic sequence), put in order by a bitonic merge across the warp's lanes
+// (positions lane and lane + 32). Keys are distinct (the token id is part of each), so the result is
+// exact; an empty slot is 0, below every real key.
+__device__ inline void sampling_warp_merge_top64(unsigned long long* a, const unsigned long long* b) {
+    const int lane        = static_cast<int>(threadIdx.x) & 31;
+    unsigned long long lo = a[lane] > b[63 - lane] ? a[lane] : b[63 - lane];
+    unsigned long long hi = a[lane + 32] > b[31 - lane] ? a[lane + 32] : b[31 - lane];
+    if (hi > lo) {
+        const unsigned long long t = lo;
+        lo                         = hi;
+        hi                         = t;
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const unsigned long long other_lo = __shfl_xor_sync(0xffffffffu, lo, d);
+        const unsigned long long other_hi = __shfl_xor_sync(0xffffffffu, hi, d);
+        const bool upper                  = (lane & d) != 0;
+        lo = upper ? (lo < other_lo ? lo : other_lo) : (lo > other_lo ? lo : other_lo);
+        hi = upper ? (hi < other_hi ? hi : other_hi) : (hi > other_hi ? hi : other_hi);
+    }
+    __syncwarp();
+    a[lane]      = lo;
+    a[lane + 32] = hi;
+    __syncwarp();
+}
+
+// Merges `lists` sorted runs of 64 keys at runs[0..lists * 64) pairwise until runs[0..64) holds the
+// best 64 of them all, in order. All threads of the block call; each warp takes its share of a level.
+__device__ inline void sampling_merge_runs_top64(unsigned long long* runs, int lists) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    for (int stride = 1; stride < lists; stride <<= 1) {
+        __syncthreads();
+        for (int first = 2 * stride * warp; first + stride < lists; first += 2 * stride * kSamplingTileWarps) {
+            sampling_warp_merge_top64(runs + first * 64, runs + (first + stride) * 64);
+        }
+    }
+    __syncthreads();
+}
+
+// The best 64 of a 512-key tile (two keys a thread), sorted descending into storage.candidates[0..64):
+// each warp sorts its 64 keys, then the eight sorted runs merge pairwise. All threads of the block call.
+__device__ inline void sampling_tile_top64(unsigned long long (&keys)[kSamplerItemsPerThread],
+                                           SamplingTileTopKStorage& storage) {
+    static_assert(kSamplingTileWarps == 8 && kSamplerItemsPerThread == 2 && kSamplerCandidateCap == 64,
+                  "eight warp runs of 64 keys");
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    SamplingTileWarpSort(storage.warp[warp]).Sort(keys, SamplingKeyGreater{});
+    storage.candidates[warp * 64 + 2 * lane]     = keys[0];
+    storage.candidates[warp * 64 + 2 * lane + 1] = keys[1];
+    sampling_merge_runs_top64(storage.candidates, kSamplingTileWarps);
+}
+
+// A tile's best `cap` above kSamplerWarpSelectMaxCap into partial slot `partial`, in order: the
+// bitonic top 64, whose cost does not grow with the cap (the warp merge's does).
+__device__ inline void sampling_store_tile_wide(unsigned long long (&keys)[kSamplerItemsPerThread], int cap,
+                                                const SamplingWorkspace& workspace, int col, int partial,
+                                                SamplingTileTopKStorage& storage) {
+    sampling_tile_top64(keys, storage);
+    if (static_cast<int>(threadIdx.x) < cap) {
+        workspace.partial_keys[sampling_partial_offset(workspace, col, partial, static_cast<int>(threadIdx.x))] =
+            storage.candidates[threadIdx.x];
+    }
+}
+
 __device__ __forceinline__ int sampling_dist_offset(int col, int j) {
     return col * kSamplerCandidateCap + j;
+}
+
+__device__ __forceinline__ int* sampling_merge_counter(const SamplingWorkspace& workspace, int col, int index) {
+    return workspace.group_done + col * kSamplerMergeCounters + index;
+}
+
+// The best `cap` of keys[] (one 512-key tile, kSamplerGroupItemsPerThread a thread) into partial
+// slot `slot` in descending order. All threads of the block call. Every key is distinct (the token
+// id is part of it), so both selections give the same keys.
+using SamplingMergeStorage = SamplingTileTopKStorage;
+
+__device__ inline void sampling_store_best(unsigned long long (&keys)[kSamplerGroupItemsPerThread], int cap,
+                                           const SamplingWorkspace& workspace, int col, int slot,
+                                           SamplingMergeStorage& storage) {
+    static_assert(kSamplerGroupItemsPerThread == kSamplerItemsPerThread && kSamplerGroupBlock == kSamplerBlock,
+                  "merge nodes and partial tiles share the 512-key tile");
+    if (cap <= kSamplerWarpSelectMaxCap) {
+        sampling_store_tile_topk(keys, cap, workspace, col, slot, storage);
+    } else {
+        sampling_store_tile_wide(keys, cap, workspace, col, slot, storage);
+    }
+}
+
+// Merges this row's partial tiles up the tree (sampling_workspace.h), starting as level-1 node
+// `group`. A node's last arriving child goes on to merge it, so each level runs in the block that
+// finished the level below last. Returns the root's slot in the block that merged it, -1 in every
+// other block (which must then return). All threads of the block call.
+__device__ inline int sampling_tree_merge(const SamplingWorkspace& workspace, int col, int partial_blocks, int cap,
+                                          int group, SamplingMergeStorage& storage, int* arrived) {
+    const int fan     = sampler_tree_fan(cap);
+    int in_base       = 0;
+    int n             = partial_blocks;
+    int out_base      = partial_blocks;
+    int node          = group;
+    int counter_base  = 0;
+    for (;;) {
+        const int first = node * fan;
+        int lists       = n - first;
+        if (lists > fan) { lists = fan; }
+        const int items = lists * cap;
+        unsigned long long keys[kSamplerGroupItemsPerThread];
+#pragma unroll
+        for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+            const int p = item * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+            if (p < items) {
+                const int list = p / cap;
+                keys[item] =
+                    workspace.partial_keys[sampling_partial_offset(workspace, col, in_base + first + list, p - list * cap)];
+            } else {
+                keys[item] = 0ull;
+            }
+        }
+        sampling_store_best(keys, cap, workspace, col, out_base + node, storage);
+        const int n_out = div_up(n, fan);
+        if (n_out == 1) {
+            __syncthreads();
+            return out_base + node;
+        }
+        const int parent   = node / fan;
+        int siblings       = n_out - parent * fan;
+        if (siblings > fan) { siblings = fan; }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const int done = atomicAdd(sampling_merge_counter(workspace, col, counter_base + parent), 1) + 1;
+            *arrived       = done == siblings ? 1 : 0;
+        }
+        __syncthreads();
+        if (*arrived == 0) { return -1; }
+        __threadfence();
+        counter_base += div_up(n_out, fan);
+        in_base = out_base;
+        out_base += n_out;
+        n    = n_out;
+        node = parent;
+    }
+}
+
+// Clears a column's merge counters for the next launch (the root's block, once every node merged).
+__device__ __forceinline__ void sampling_clear_merge_counters(const SamplingWorkspace& workspace, int col) {
+    for (int i = 0; i < kSamplerMergeCounters; ++i) { *sampling_merge_counter(workspace, col, i) = 0; }
 }
 
 // Whether mask position `column` of this decision may select token v (sampling.h SamplingMask).
@@ -414,51 +556,51 @@ sampling_build_truncated_small(const __nv_bfloat16* logits, std::int64_t base, s
 }
 
 // Single-block fallback for large columns when the finite multi-block workspace
-// route cannot represent the launch. It still reads each vocab entry once and
-// keeps a bounded per-thread top-20, so it avoids a top_k*vocab global reread.
+// route cannot represent the launch. It still reads each vocab entry once: every thread keeps its
+// own best `cap` (at most kSamplerCandidateCap) in order, and the threads' lists merge as sorted
+// runs of 64 keys, kSamplerFallbackMergeThreads at a time, through `merge_keys`
+// (kSamplerFallbackMergeKeys) into a running best 64.
 __device__ inline void sampling_build_truncated_block_fast(
     const __nv_bfloat16* logits, std::int64_t base, std::int32_t vocab, const SamplingConfig& cfg,
-    float* merge_val, int* merge_idx, float* cand_val, int* cand_idx, float* prob, int* n_support,
+    unsigned long long* merge_keys, float* cand_val, int* cand_idx, float* prob, int* n_support,
     const std::int32_t* overlay = nullptr, int column = 0) {
+    static_assert(kSamplerCandidateCap == 64, "the fallback merges runs of 64 keys");
     const int tid = threadIdx.x;
-    const int cap = sampling_candidate_cap(cfg, vocab); // always <= kSamplerFastCandidates
+    const int cap = sampling_candidate_cap(cfg, vocab); // always <= kSamplerCandidateCap
 
-    float local_val[kSamplerFastCandidates];
-    int local_idx[kSamplerFastCandidates];
-#pragma unroll
-    for (int j = 0; j < kSamplerFastCandidates; ++j) {
+    float local_val[kSamplerCandidateCap];
+    int local_idx[kSamplerCandidateCap];
+    for (int j = 0; j < cap; ++j) {
         local_val[j] = -CUDART_INF_F;
         local_idx[j] = INT_MAX;
     }
 
-    const int fast_cap = cap;
     for (int v = tid; v < vocab; v += blockDim.x) {
         const float x = sampling_adjusted_logit(__bfloat162float(logits[base + v]), v, cfg, overlay,
                                                 column);
-        sampling_insert_candidate(local_val, local_idx, fast_cap, x, v);
+        sampling_insert_candidate(local_val, local_idx, cap, x, v);
     }
 
-    for (int j = 0; j < kSamplerFastCandidates; ++j) {
-        const int off  = tid * kSamplerFastCandidates + j;
-        merge_val[off] = local_val[j];
-        merge_idx[off] = local_idx[j];
+    // Run 0 is the running best; runs 1..kSamplerFallbackMergeThreads take the next threads' lists.
+    unsigned long long* running = merge_keys;
+    for (int j = tid; j < 64; j += blockDim.x) { running[j] = 0ull; }
+    for (int first = 0; first < static_cast<int>(blockDim.x); first += kSamplerFallbackMergeThreads) {
+        __syncthreads();
+        if (tid >= first && tid < first + kSamplerFallbackMergeThreads) {
+            unsigned long long* run = merge_keys + (1 + tid - first) * 64;
+            for (int j = 0; j < 64; ++j) {
+                run[j] = j < cap && local_idx[j] != INT_MAX ? sampling_sort_key(local_val[j], local_idx[j]) : 0ull;
+            }
+        }
+        sampling_merge_runs_top64(merge_keys, 1 + kSamplerFallbackMergeThreads);
+    }
+    if (tid < cap) {
+        const unsigned long long key = running[tid];
+        cand_val[tid]                = key != 0ull ? sampling_key_float(key) : -CUDART_INF_F;
+        cand_idx[tid]                = key != 0ull ? sampling_key_index(key) : INT_MAX;
     }
     __syncthreads();
-
-    if (tid == 0) {
-        for (int j = 0; j < cap; ++j) {
-            cand_val[j] = -CUDART_INF_F;
-            cand_idx[j] = INT_MAX;
-        }
-        const int merge_n = blockDim.x * kSamplerFastCandidates;
-        for (int p = 0; p < merge_n; ++p) {
-            const int idx = merge_idx[p];
-            if (idx == INT_MAX) { continue; }
-            sampling_insert_candidate(cand_val, cand_idx, fast_cap, merge_val[p], idx);
-        }
-    }
-    __syncthreads();
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, fast_cap);
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, cap);
 }
 
 // thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,

@@ -40,10 +40,18 @@ int main() {
     const auto dense = default_sampling(Architecture::Qwen3_5);
     const auto moe   = default_sampling(Architecture::Qwen3_5Moe);
     const auto dsv4  = default_sampling(Architecture::Dsv4);
-    // DeepSeek-V4: temperature 1, top-20 (the pipeline's candidate cap, stated), no nucleus cut or penalties.
+    // DeepSeek-V4: temperature 1, top-20, no nucleus cut or penalties.
     if (dsv4.thinking.temperature != 1.0F || dsv4.thinking.top_k != 20 || dsv4.thinking.top_p != 1.0F ||
-        dsv4.thinking.presence_penalty != 0.0F || dsv4.non_thinking.top_k != 20 || dsv4.non_thinking.presence_penalty != 0.0F) {
+        dsv4.thinking.presence_penalty != 0.0F || dsv4.non_thinking.top_k != 20 ||
+        dsv4.non_thinking.presence_penalty != 0.0F) {
         std::cerr << "FAILED: DeepSeek-V4 sampling defaults\n";
+        return 1;
+    }
+    // Muse Glimmer 1.5: its generation_config.json exactly (temperature 1, top_p 0.95, top_k 64), both modes.
+    const auto glimmer = default_sampling(Architecture::Glimmer);
+    if (glimmer.thinking.temperature != 1.0F || glimmer.thinking.top_k != 64 || glimmer.thinking.top_p != 0.95F ||
+        glimmer.non_thinking.top_k != 64 || glimmer.non_thinking.top_p != 0.95F) {
+        std::cerr << "FAILED: Muse Glimmer sampling defaults\n";
         return 1;
     }
 
@@ -93,12 +101,15 @@ int main() {
     overrides.seed              = 123;
     const ninfer::ResolvedSamplingParameters overridden =
         ninfer::runtime::resolve_sampling(dense, ninfer::SamplingMode::NonThinking, overrides);
-    failures += check(overridden.temperature == 0.0F && overridden.top_k == 20 &&
+    failures += check(overridden.temperature == 0.0F && overridden.top_k == ninfer::kMaximumTopK &&
                           overridden.top_p == 0.0F && overridden.presence_penalty == 0.0F &&
                           overridden.frequency_penalty == -1.0F && overridden.seed == 123,
                       "explicit zero sampling overrides were not normalized to the target cap");
 
-    overrides.top_k = 21;
+    overrides.top_k = 64;
+    failures += check(ninfer::runtime::resolve_sampling(dense, ninfer::SamplingMode::Thinking, overrides).top_k == 64,
+                      "the widest top_k (64) was not kept");
+    overrides.top_k = 65;
     failures += check(throws_invalid([&] {
                           (void)ninfer::runtime::resolve_sampling(
                               dense, ninfer::SamplingMode::Thinking, overrides);

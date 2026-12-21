@@ -895,10 +895,15 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     const int T    = x.ne[1];
 
     const auto projection        = workspace::text_attention_projection(work_, config_, T);
-    Tensor h                     = projection.hidden;
+    if (config_.glimmer && glimmer_hidden_.data == nullptr) {
+        throw std::logic_error("Glimmer attention inputs run inside a layer loop (GlimmerLoop)");
+    }
+    Tensor h                     = config_.glimmer ? glimmer_hidden_.view({x.ne[0], T}) : projection.hidden;
     const Tensor& input_signs    = projection_signs(p.projection);
     const InputBasis input_basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
-    if (input_basis == InputBasis::Rotated) {
+    if (config_.glimmer && glimmer_hidden_normed_) {
+        glimmer_hidden_normed_ = false; // the previous FFN's post-norm wrote this layer's input norm
+    } else if (input_basis == InputBasis::Rotated) {
         ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s);
     } else {
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
@@ -1001,15 +1006,20 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const ops::CausalAttentionTree tree{active_tree_masks_ != nullptr ? *active_tree_masks_
+                                                                          : Tensor{}};
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
-            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)},
+            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)}, tree,
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
+        if (active_tree_masks_ != nullptr) {
+            throw std::logic_error("tree verification needs a sequence batch binding");
+        }
         ops::causal_softmax_attention(
             qn, kn, v, cache_positions, Tensor{}, kv_table_rows,
             {dimension(config_.attention->head_dim),
@@ -1039,7 +1049,10 @@ void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor
                         ph == Phase::Prefill ? ops::prefill_phase_policy(p.output.policy) : p.output.policy,
                         work_, s);
         }
-        ops::rmsnorm_residual_add(output, w.attention_output_norm, config_.glimmer->post_norm_eps, x, s);
+        // The post-norm joins the residual and writes the FFN's pre-norm in the same pass.
+        Tensor h = glimmer_hidden_.view({x.ne[0], T});
+        ops::rmsnorm_residual_add_rmsnorm(output, w.attention_output_norm, config_.glimmer->post_norm_eps, x,
+                                          w.post_attention_norm, config_.rms_norm_eps, h, s);
         return;
     }
     if (rotated(p.output.hadamard_signs)) {
@@ -1331,15 +1344,16 @@ std::uint32_t TextContext::attention_window(int layer) const {
                : 0;
 }
 
-void TextContext::glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase) {
+void TextContext::glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
+                                   const Tensor* next_input_norm) {
     const auto& p        = std::get<DenseParameters>(weights.ffn);
     cudaStream_t s       = ctx_.stream;
     const int T          = x.ne[1];
-    Tensor h             = workspace::post_mixer_hidden(work_, config_, T);
+    // attention_output's post-norm wrote this FFN's pre-norm into the loop's hidden.
+    Tensor h             = glimmer_hidden_.view({x.ne[0], T});
     Tensor output        = workspace::glimmer_ffn_output(work_, config_, T);
     const bool prefill   = phase == Phase::Prefill;
     const auto& gu       = p.gate_up.weight;
-    ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, s);
     {
         auto scope        = work_.scope();
         Tensor activation = work_.alloc(DType::BF16, {gu.n / 2, T});
@@ -1353,13 +1367,35 @@ void TextContext::glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Ph
         ops::linear(activation, p.down.weight, output,
                     prefill ? ops::prefill_phase_policy(p.down.policy) : p.down.policy, work_, s);
     }
-    ops::rmsnorm_residual_add(output, weights.ffn_output_norm, config_.glimmer->post_norm_eps, x, s);
+    if (next_input_norm != nullptr) {
+        ops::rmsnorm_residual_add_rmsnorm(output, weights.ffn_output_norm, config_.glimmer->post_norm_eps, x,
+                                          *next_input_norm, config_.rms_norm_eps, h, s);
+        glimmer_hidden_normed_ = true;
+    } else {
+        ops::rmsnorm_residual_add(output, weights.ffn_output_norm, config_.glimmer->post_norm_eps, x, s);
+    }
+}
+
+TextContext::GlimmerLoop::GlimmerLoop(TextContext& text, WorkspaceArena& work, std::int32_t tokens)
+    : text_(text), scope_(work.scope()) {
+    text_.glimmer_hidden_        = workspace::glimmer_layer_hidden(work, text_.config_, tokens);
+    text_.glimmer_hidden_normed_ = false;
+}
+
+TextContext::GlimmerLoop::~GlimmerLoop() {
+    text_.glimmer_hidden_        = Tensor{};
+    text_.glimmer_hidden_normed_ = false;
+}
+
+const Tensor* TextContext::glimmer_next_input_norm(std::uint32_t layer, std::uint32_t run_end) const {
+    if (!config_.glimmer || layer + 1 >= run_end || parameters_.steering != nullptr) { return nullptr; }
+    return &parameters_.text.layers[layer + 1].input_norm;
 }
 
 void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
-                           const ops::SparseMoeHints& hints) {
+                           const ops::SparseMoeHints& hints, const Tensor* glimmer_next_input_norm) {
     if (config_.glimmer) {
-        glimmer_mlp_tail(weights, x, phase);
+        glimmer_mlp_tail(weights, x, phase, glimmer_next_input_norm);
         return;
     }
     Tensor h = workspace::post_mixer_hidden(work_, config_, x.ne[1]);
@@ -1438,6 +1474,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     if (!scout_layers_.empty() && (ph != Phase::Prefill || run_end > scout_layers_.size())) {
         throw std::logic_error("the scout's int4 layer parameters reached a non-scout pass");
     }
+    const GlimmerLoop glimmer_loop(*this, work_, x.ne[1]);
     for (std::uint32_t layer = run_begin; layer < run_end; ++layer) {
         const auto& block  = scout_layers_.empty() ? parameters_.text.layers[layer]
                                                    : scout_layers_[layer];
@@ -1475,7 +1512,8 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 // layer of a stage exactly as it is at the last layer of the model.
                 mlp_tail(block, x, ph,
                          layer + 1 < end ? next_projection_hints(static_cast<int>(layer))
-                                         : ops::SparseMoeHints{});
+                                         : ops::SparseMoeHints{},
+                         glimmer_next_input_norm(layer, run_end));
             }
             // Control vectors act on the post-layer residual stream (the block's attention and
             // MLP writes both added). The scout's int4 ranking pass runs unsteered.
@@ -2324,6 +2362,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
         const TextParameters& text  = lead.parameters_.text;
         const std::uint32_t first   = text.stage_begin[0];
         const std::uint32_t end     = text.stage_end(0);
+        const GlimmerLoop glimmer_loop(lead, work, x.ne[1]);
         for (std::uint32_t layer = first; layer < end; ++layer) {
             const auto& block  = text.layers[layer];
             const bool full    = lead.config_.layer_types[layer] == MixerKind::FullAttention;
@@ -2388,7 +2427,8 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
                 lead.lora_layer_ = layer;
                 lead.mlp_tail(block, x, Phase::Prefill,
                               layer + 1 < end ? lead.next_projection_hints(static_cast<int>(layer))
-                                              : ops::SparseMoeHints{});
+                                              : ops::SparseMoeHints{},
+                              lead.glimmer_next_input_norm(layer, end));
             } catch (const std::exception& error) {
                 throw std::runtime_error("text/layers/" + std::to_string(layer) +
                                          " batched prefill columns=" + std::to_string(columns) +

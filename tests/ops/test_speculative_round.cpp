@@ -1,4 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/types.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -102,7 +103,7 @@ constexpr int kSparseTokenDomain  = 248077;
 // tokens), so its registered domains are [16,202048] with no padding rows at the full domain.
 constexpr int kGlimmerPhysicalRows = 202048;
 constexpr int kSparseCandidates   = 16;
-constexpr int kTargetCandidateCap = 20;
+constexpr int kTargetCandidateCap = ninfer::kMaximumTopK;
 
 struct SparseAcceptSuite {
     const int kSparseDrafts;
@@ -784,7 +785,7 @@ struct SparseAcceptSuite {
             const int kind        = (row + kSparseDrafts) % 4;
             auto& cfg             = configs[row];
             cfg.temperature       = (kind == 1 || kind == 2) ? 0.0f : 0.75f;
-            cfg.top_k             = kind == 3 ? 13 : 20;
+            cfg.top_k             = kind == 3 ? 13 : kind == 0 ? ninfer::kMaximumTopK : 20;
             cfg.top_p             = kind == 3 ? 0.78f : 1.0f;
             cfg.min_p             = kind == 3 ? 0.3f : 0.0f;
             cfg.presence_penalty  = kind == 1 || kind == 3 ? 0.5f : 0.0f;
@@ -831,6 +832,51 @@ struct SparseAcceptSuite {
         }
         return execute_sparse_accept_case("sparse general K=" + std::to_string(kSparseDrafts) +
                                               " B=" + std::to_string(kSparseBatch),
+                                          targets, logits, drafts, ids, q, extents, lengths,
+                                          anchors, configs, history, {false});
+    }
+
+    // A support wider than one warp's 32 lanes: top_k 64 over 60 descending logits, with seeds whose
+    // draw lands past entry 32. bonus: extent 0, so the bonus draws from p itself; otherwise the
+    // first draft is outside the support (p = 0), so it is rejected and the correction draws from
+    // the residual, which is p again (q sits on tokens p does not have).
+    int wide_support_case(bool bonus) {
+        constexpr int kSupport = 60;
+        std::vector<int> targets(kSparseColumns * kSparseBatch, 5000),
+            drafts(kSparseDrafts * kSparseBatch, 300),
+            ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
+            extents(kSparseBatch, bonus ? 0 : kSparseDrafts), lengths(kSparseBatch),
+            anchors(kSparseBatch, -1);
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
+                                              kSparseColumns * kSparseBatch,
+                                          f32_to_bf16(-20.0f));
+        std::vector<float> q(ids.size(), 1.0f / 16.0f);
+        std::vector<ops::SamplingConfig> configs(kSparseBatch);
+        std::vector<int> history(token_domain * kSparseBatch, 0);
+        const int purpose =
+            bonus ? ops::kSamplePurposeSpeculativeBonus : ops::kSamplePurposeSpeculativeCorrection;
+        for (int row = 0; row < kSparseBatch; ++row) {
+            auto& cfg       = configs[row];
+            cfg.temperature = 1.0f;
+            cfg.top_k       = ninfer::kMaximumTopK;
+            lengths[row]    = 4000 + 13 * row;
+            // A draw in the support's last quarter: entries 45..59.
+            cfg.seed = find_seed_for_uniform(lengths[row] + 1, purpose, 0.75f, 0.99f);
+            for (int col = 0; col < kSparseDrafts; ++col) {
+                const int base = sparse_candidate_index(row, col, 0);
+                for (int c = 0; c < 16; ++c) ids[base + c] = 300 + c;
+            }
+            for (int col = 0; col < kSparseColumns; ++col) {
+                for (int j = 0; j < kSupport; ++j)
+                    logits[sparse_logit_index(row, col, 5000 + j)] =
+                        f32_to_bf16(2.0f - 0.0078125f * static_cast<float>(j));
+                for (int v = token_domain; v < physical_rows; ++v)
+                    logits[sparse_logit_index(row, col, v)] = f32_to_bf16(100.0f);
+            }
+        }
+        return execute_sparse_accept_case(std::string("sparse wide support ") +
+                                              (bonus ? "bonus" : "correction") +
+                                              " K=" + std::to_string(kSparseDrafts),
                                           targets, logits, drafts, ids, q, extents, lengths,
                                           anchors, configs, history, {false});
     }
@@ -2379,6 +2425,8 @@ int main(int argc, char** argv) {
             }
             failures += SparseAcceptSuite(k, 8, domain).grammar_mask_case();
             failures += SparseAcceptSuite(k, 1, domain).repeated_history_case(true);
+            for (bool bonus : {false, true})
+                failures += SparseAcceptSuite(k, 8, domain).wide_support_case(bonus);
         }
         for (bool raw : {true, false})
             failures += SparseAcceptSuite(7, 8, domain).sparse_non_finite_terminal_case(raw, 0);

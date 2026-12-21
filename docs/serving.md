@@ -1535,7 +1535,7 @@ The endpoint supports:
   processing without generation, and omitting both applies the
   [default output limit](#default-output-limit);
 - `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
-- the compatible `top_k` (`0..20`) and `min_p` (`0..1`) sampler extensions;
+- the compatible `top_k` (`0..64`; 0 means no limit, which is the 64-token cap) and `min_p` (`0..1`) sampler extensions;
 - the NInfer `relaxed_drafting` extension (a number in `[0,1]`, `true` for 0.5, `false` for
   exact), which CHANGES THE OUTPUT DISTRIBUTION; see [Relaxed drafting](#relaxed-drafting);
 - up to four non-empty stop strings, applied to both reasoning and answer output;
@@ -1976,6 +1976,9 @@ values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) reach the template o
 - `minimal` and `low` run as `low`;
 - `medium` and `high` run as `high`;
 - `xhigh` and `max` run as `xhigh`.
+
+Muse Glimmer 1.5 cannot turn thinking off: `none`, `minimal`, `--no-thinking` and
+`enable_thinking: false` all run as `low`, so a reply may still contain reasoning.
 
 `--reasoning-effort minimal|low|medium|high|xhigh|max` sets the effort of every thinking-enabled
 request that states none on any endpoint, collapsed onto the same rungs. A request effort
@@ -3298,6 +3301,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
 | `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2` (or `--spec mtp` on Qwen4-35B-A3B): when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run when a round holds one or two requests (at two only for copies of 12 or more tokens, and only while the other request, whose row pays the copy width too, has the balance for it: about 3% of its round time if it never copies); see [the CLI guide](cli.md#n-gram-copy-drafting) | `0` (off) |
 | `--adaptive-draft-tokens 0\|N` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [the CLI guide](cli.md#adaptive-draft-window) | `0` (off) |
+| `--draft-tree auto\|on\|off` | Muse Glimmer with `--spec dflash2`: a greedy request's round verifies the best tree of the drafter's candidates (as many as the chain had drafts, at the same verify width) instead of one chain, and accepts the longest branch the target agrees with. Every token is still the target's own choice; the text can differ from a chain run at a near-tie, as it can between draft lengths. Sampled, penalised and constrained requests keep the chain. `auto` uses it where it is supported (BF16 KV cache, one device); `on` refuses to start elsewhere; `off` keeps the chain. Measured on an RTX 3090: 12-16% faster greedy decode; see [DFlash maintainer notes](maintainer/dflash.md#tree-verification) | `auto` |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |
 | `--relaxed-drafting [P]` | [relaxed drafting](#relaxed-drafting), opt-in and it CHANGES THE OUTPUT DISTRIBUTION: under sampling, keep a draft the model gives probability `P` or more (`0..1`; `0.5` without a value) even where exact speculative sampling would draw another token. The default `P` of requests that do not set `relaxed_drafting`; `0` leaves requests exact unless they ask. Needs `--spec` (refused otherwise) | off (exact; requests asking for it are refused) |
 | `--draft-context-rows N` | [draft-head context rows](#draft-head-context-rows): up to `N` (`0..2048`) ids the requests' prompts and outputs hold that the reduced draft head lacks are scored from the full output head and may be drafted; drafts only, so output is unchanged. Needs `--spec`; refused on Qwen3.8-Flash-Next and with `--max-concurrency` above 1. Measured on an RTX 3090 (2026-11-11), N=512, 27B DFlash2, greedy, one lane: output unchanged, B/A median +0.40%, 12/12 positive | `0` (off) |
@@ -3379,7 +3383,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--cors` | permissive browser CORS headers | off |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (`0..20`; zero selects the top-20 cap) | unset |
+| `--top-k N` | process-level top-k override (`0..64`; zero selects the top-64 cap) | unset |
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |

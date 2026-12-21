@@ -50,6 +50,12 @@ bf16_kv_load_grouped_tile(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
 // Windowed: query position p sees keys [max(0, p - partition.sliding_window + 1), p]. The row's
 // partition starts at its first query's window start (Bf16KvPartition::row_range), and each CTA
 // starts at its own first query's window start, so key tiles before a window are never read.
+//
+// Tree verification (tree_masks non-null, one 64-bit mask per column): column j's new keys are the
+// block columns i with bit i of tree_masks[j] set (its ancestors and itself) rather than every
+// column up to j, and its depth, popcount - 1, places it at position positions[0] + depth for the
+// window. A shallow column can sit at a later slot than its position, so each CTA starts at the
+// block's first window instead of its own first query's.
 template <class G, class S, bool MultiBatch, bool Masked, class Input, bool Windowed = false>
 __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     void bf16_kv_grouped_mma_kernel(const __nv_bfloat16* q, Input input, const int* positions,
@@ -57,7 +63,8 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
                                     typename Bf16KvCacheView<Input::writes_cache>::Value* cache_v,
                                     const int* tables, const int* validity, const int* table_rows,
                                     int table_stride, int runtime_width, float scale,
-                                    Bf16KvPartition partition, CausalPartialView partial) {
+                                    Bf16KvPartition partition, CausalPartialView partial,
+                                    const unsigned long long* tree_masks) {
     const int width = S::kFixedWidth ? S::kFixedWidth : runtime_width;
     constexpr int D = G::kHeadDim, M = S::kQueryRows, N = S::kKeyRows;
     constexpr int NK = N / S::kWarpsKV, QKNt = NK / 8, QKKs = D / 16;
@@ -87,6 +94,7 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     const int live = Masked ? min(max(validity[batch], 0), width) : width;
     q += static_cast<std::int64_t>(batch) * width * D * G::QHeads;
     positions += batch * width;
+    if (tree_masks) tree_masks += batch * width;
     if constexpr (Input::writes_cache) {
         input.k += static_cast<std::int64_t>(batch) * width * D * G::KVHeads;
         input.v += static_cast<std::int64_t>(batch) * width * D * G::KVHeads;
@@ -141,7 +149,8 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     // and a tile never straddles a page.
     int lower = 0, begin = start;
     if constexpr (Windowed) {
-        lower = max(0, positions[row_begin / G::GroupSize] - partition.sliding_window + 1);
+        lower = max(0, positions[tree_masks ? 0 : row_begin / G::GroupSize] -
+                           partition.sliding_window + 1);
         begin = max(start, lower - lower % N);
     }
     if (begin >= end) {
@@ -177,8 +186,13 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     const int tokens[2] = {rows[0] / G::GroupSize, rows[1] / G::GroupSize};
     const int qabs[2]   = {tokens[0] < live ? positions[tokens[0]] : -1,
                          tokens[1] < live ? positions[tokens[1]] : -1};
-    [[maybe_unused]] const int qlow[2] = {qabs[0] - partition.sliding_window + 1,
-                                          qabs[1] - partition.sliding_window + 1};
+    const unsigned long long qtree[2] = {tree_masks && tokens[0] < live ? tree_masks[tokens[0]] : 0ull,
+                                         tree_masks && tokens[1] < live ? tree_masks[tokens[1]] : 0ull};
+    // A tree column's window is measured from its position, first + depth, not from its slot.
+    const int qpos[2] = {tree_masks ? first + __popcll(qtree[0]) - 1 : qabs[0],
+                         tree_masks ? first + __popcll(qtree[1]) - 1 : qabs[1]};
+    [[maybe_unused]] const int qlow[2] = {qpos[0] - partition.sliding_window + 1,
+                                          qpos[1] - partition.sliding_window + 1};
     int page_window = -Storage::kPageWindow;
     for (int k0 = begin; k0 < end; k0 += N) {
         const int logical_page = k0 >> kPagedKVPageShift;
@@ -217,7 +231,8 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int key = k0 + warp_kv * NK + n * 8 + 2 * lid + (j & 1);
-                if (key >= end || key > qabs[j / 2] || (Windowed && key < qlow[j / 2]))
+                if (key >= end || key > qabs[j / 2] || (Windowed && key < qlow[j / 2]) ||
+                    (tree_masks && key >= first && !((qtree[j / 2] >> (key - first)) & 1ull)))
                     score[n][j] = -CUDART_INF_F;
                 maximum[j / 2] = fmaxf(maximum[j / 2], score[n][j]);
             }

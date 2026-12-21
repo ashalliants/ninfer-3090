@@ -903,6 +903,17 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               PagedKVBatchLayerView cache,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                               Tensor& out, DeviceExecutionView execution) {
+    causal_softmax_attention(q, k, v, positions, valid_columns, kv_table_rows, geometry, scale, window,
+                             CausalAttentionTree{}, cache, envelope, workspace, out, execution);
+}
+
+void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Tensor& positions, const Tensor& valid_columns,
+                              const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                              float scale, CausalAttentionWindow window, CausalAttentionTree tree,
+                              PagedKVBatchLayerView cache,
+                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                              Tensor& out, DeviceExecutionView execution) {
     constexpr const char* op = "causal_softmax_attention";
     if (execution.multiprocessor_count <= 0) {
         throw std::invalid_argument(std::string(op) + ": SM count must be positive");
@@ -920,9 +931,20 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     require_contiguous_nonnull(k, op, "k");
     require_contiguous_nonnull(v, op, "v");
 
+    const Tensor& masks = tree.ancestor_masks;
+    if (masks.data != nullptr) {
+        if (cache.storage != KvCacheStorage::BFloat16 || geometry.head_dim != 128 || width > 64 ||
+            masks.dtype != DType::I64 || !masks.is_contiguous() || masks.ne[0] != width ||
+            masks.ne[1] != batch || masks.ne[2] != 1 || masks.ne[3] != 1) {
+            throw std::invalid_argument(
+                "causal_softmax_attention: tree masks need the BF16 [128,32,2] route, I64 [W,B], W <= 64");
+        }
+    }
     if (cache.storage == KvCacheStorage::BFloat16) {
-        detail::bf16_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows, scale,
-                                         window.keys, cache, envelope, workspace, out, execution);
+        detail::bf16_kv_append_attention(
+            q, k, v, positions, valid_columns, kv_table_rows, scale, window.keys, cache, envelope,
+            workspace, out, execution,
+            static_cast<const unsigned long long*>(masks.data));
         return;
     }
 

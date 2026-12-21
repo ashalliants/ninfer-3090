@@ -1,8 +1,9 @@
 // Muse Glimmer 1.5's row ops (include/ninfer/ops/glimmer.h) against FP64 oracles: the weightless RMS
 // normalization (embedding and query/key heads, in place and out of place), the sandwich post-norm that joins
-// the residual, and the logit softcap in FP32 and BF16.
+// the residual (alone, and with the next sublayer's pre-norm fused), and the logit softcap in FP32 and BF16.
 
 #include "ninfer/ops/glimmer.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rope.h"
 #include "core/device.h"
 
@@ -173,6 +174,44 @@ bool residual_case(std::int64_t d, std::int64_t rows, std::uint32_t seed) {
                    widen(xd.read()), ideal, d, kStep, 3e-3);
 }
 
+// The fused junction: x must be rmsnorm_residual_add's bits at every width (it is the same arithmetic), out the
+// FP64 pre-norm of that x within a BF16 step, and at Glimmer's 6656, where rmsnorm takes the 256-thread row
+// route, out must be the bits of rmsnorm_residual_add followed by rmsnorm.
+bool fused_case(std::int64_t d, std::int64_t rows, bool bit_exact, std::uint32_t seed) {
+    const auto y    = random_bf16(static_cast<std::size_t>(d * rows), seed, -30.0F, 30.0F);
+    const auto x    = random_bf16(static_cast<std::size_t>(d * rows), seed + 1, -8.0F, 8.0F);
+    const auto post = random_bf16(static_cast<std::size_t>(d), seed + 2, -0.9F, 2.0F);
+    const auto pre  = random_bf16(static_cast<std::size_t>(d), seed + 3, -0.9F, 2.0F);
+    const std::vector<std::uint16_t> poison(x.size(), 0xffff);
+    DeviceBuffer<std::uint16_t> yd(y), xd(x), xs(x), postd(post), pred(pre), out(poison), separate(poison);
+    const std::int32_t D = static_cast<std::int32_t>(d), R = static_cast<std::int32_t>(rows);
+    Tensor yt(yd.data, DType::BF16, {D, R}), xt(xd.data, DType::BF16, {D, R}), xst(xs.data, DType::BF16, {D, R});
+    Tensor pt(postd.data, DType::BF16, {D}), wt(pred.data, DType::BF16, {D});
+    Tensor ot(out.data, DType::BF16, {D, R}), st(separate.data, DType::BF16, {D, R});
+    ops::rmsnorm_residual_add_rmsnorm(yt, pt, 1e-8F, xt, wt, 1e-5F, ot, nullptr);
+    ops::rmsnorm_residual_add(yt, pt, 1e-8F, xst, nullptr);
+    ops::rmsnorm(xst, wt, 1e-5F, true, st, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const std::string label = "rmsnorm_residual_add_rmsnorm D=" + std::to_string(d) + " rows=" + std::to_string(rows);
+    if (yd.read() != y) {
+        std::fprintf(stderr, "FAIL %s changed y\n", label.c_str());
+        return false;
+    }
+    const auto updated = xd.read();
+    if (updated != xs.read()) {
+        std::fprintf(stderr, "FAIL %s: x differs from rmsnorm_residual_add's\n", label.c_str());
+        return false;
+    }
+    const auto actual = out.read();
+    if (bit_exact && actual != separate.read()) {
+        std::fprintf(stderr, "FAIL %s: out differs from rmsnorm_residual_add + rmsnorm\n", label.c_str());
+        return false;
+    }
+    auto ideal = rms_oracle(updated, d, 1e-5);
+    for (std::size_t i = 0; i < ideal.size(); ++i) { ideal[i] *= 1.0 + from_bf16(pre[i % d]); }
+    return compare(label + (bit_exact ? " (bits of the two ops)" : ""), widen(actual), ideal, d, kStep, 3e-3);
+}
+
 bool softcap_fp32_case(std::int64_t count, std::uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-400.0F, 400.0F);
@@ -290,6 +329,20 @@ int main() {
     ok &= residual_case(6656, 16, 11);
     ok &= residual_case(6656, 257, 12);
     ok &= residual_case(128, 5, 13);
+    // The same post-norm fused with the next sublayer's pre-norm (decode, verify and prefill widths).
+    ok &= fused_case(6656, 1, true, 40);
+    ok &= fused_case(6656, 16, true, 41);
+    ok &= fused_case(6656, 64, true, 42);
+    ok &= fused_case(6656, 1031, true, 43);
+    ok &= fused_case(128, 9, false, 44);
+    ok &= fused_case(16384, 3, false, 45);
+    ok &= refuses("rmsnorm_residual_add_rmsnorm with out over x", [] {
+        Tensor y(reinterpret_cast<void*>(0x100000), DType::BF16, {128, 2});
+        Tensor x(reinterpret_cast<void*>(0x200000), DType::BF16, {128, 2});
+        Tensor w(reinterpret_cast<void*>(0x300000), DType::BF16, {128});
+        Tensor o(reinterpret_cast<void*>(0x200080), DType::BF16, {128, 2});
+        ops::rmsnorm_residual_add_rmsnorm(y, w, 1e-8F, x, w, 1e-5F, o, nullptr);
+    });
     // The fused attention-head norm and rotation (sliding layers rotate, global layers do not).
     ok &= qk_case(32, 2, 1, true, 30);
     ok &= qk_case(32, 2, 1, false, 31);

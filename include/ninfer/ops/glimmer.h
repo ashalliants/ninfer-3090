@@ -36,6 +36,22 @@ void rms_normalize(const Tensor& x, float eps, Tensor& out, cudaStream_t stream)
 void rmsnorm_residual_add(const Tensor& y, const Tensor& weight, float eps, Tensor& x, cudaStream_t stream);
 
 /**
+ * rmsnorm_residual_add, then the next sublayer's centred pre-norm of the updated residual, in one pass:
+ *
+ *   x[d,r]   = rmsnorm_residual_add's update (post_weight, post_eps)
+ *   out[d,r] = BF16(x[d,r] * inv_r * (1 + pre_weight[d])),  inv_r = rsqrt((1/D) * sum_d x[d,r]^2 + pre_eps)
+ *
+ * where the second norm reads the updated BF16 x. Its sum of squares is taken in FP32 in the order of rmsnorm's
+ * 256-thread row route (each thread's pairs d/2 = t + 256 k in order, then the block), which is the route
+ * rmsnorm takes at Glimmer's D = 6656: there the result is bit-identical to rmsnorm_residual_add followed by
+ * rmsnorm(x, pre_weight, pre_eps, unit_offset = true, out). y, x and out are same-shaped contiguous BF16
+ * [D, rows] tensors that do not overlap; both weights are contiguous BF16 [D]. D is even and at most 16384 and
+ * every tensor 4-byte aligned. x is updated in place; y is unchanged. No workspace or state.
+ */
+void rmsnorm_residual_add_rmsnorm(const Tensor& y, const Tensor& post_weight, float post_eps, Tensor& x,
+                                  const Tensor& pre_weight, float pre_eps, Tensor& out, cudaStream_t stream);
+
+/**
  * The attention heads' weightless RMS normalization and, when `positions` is given, rotate-half RoPE over the
  * whole 128-wide head, for q [128, Hq, T] and k [128, Hk, T] (contiguous BF16) into qn and kn (same shapes, may
  * not alias the other input):

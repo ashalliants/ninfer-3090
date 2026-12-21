@@ -1,0 +1,68 @@
+{#- Written for NInfer-3090: Mistral 5 (NemoChonk) chat format, as mistral_common's InstructTokenizerV15 renders it.
+    Mistral 5 reasoning efforts: low, high and max (high is the default; the model always reasons).
+    Layout: <s>, the leading system prompt, the tool list, the model settings, then the turns:
+    [INST]user[/INST], [THINK]reasoning[/THINK]answer[TOOL_CALLS]name[ARGS]{json}...</s>, [TOOL_RESULTS]result[/TOOL_RESULTS].
+    Consecutive user messages join with a blank line. A system or developer message after the first turn (which
+    mistral_common refuses) is kept where it is, as its own [SYSTEM_PROMPT] block. -#}
+{%- set ns = namespace(start=0, system='', has_system=false) -%}
+{%- for message in messages -%}
+    {%- if ns.start == loop.index0 and message.role in ['system', 'developer'] -%}
+        {%- if ns.has_system -%}{%- set ns.system = ns.system ~ '\n\n' -%}{%- endif -%}
+        {%- set ns.system = ns.system ~ message.content -%}
+        {%- set ns.has_system = true -%}
+        {%- set ns.start = loop.index0 + 1 -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort else 'high' -%}
+{%- if effort not in ['low', 'high', 'max'] -%}
+    {{- raise_exception('Unsupported reasoning effort ' ~ effort ~ '. Expected one of: low, high, max.') -}}
+{%- endif -%}
+{{- bos_token -}}
+{%- if ns.has_system -%}{{- '[SYSTEM_PROMPT]' ~ ns.system ~ '[/SYSTEM_PROMPT]' -}}{%- endif -%}
+{%- if tools is defined and tools -%}
+    {%- set listed = [] -%}
+    {%- for tool in tools -%}
+        {%- set function = tool.function if tool.function is defined else tool -%}
+        {#- mistral_common's Function: description defaults to "", parameters is always written. -#}
+        {%- set description = function.description if function.description is defined and function.description is not none else '' -%}
+        {%- set parameters = function.parameters if function.parameters is defined and function.parameters is not none else {} -%}
+        {%- set entry = {'name': function.name, 'description': description, 'parameters': parameters} -%}
+        {%- set listed = listed.append({'type': 'function', 'function': entry}) -%}
+    {%- endfor -%}
+    {{- '[AVAILABLE_TOOLS]' ~ (listed | tojson) ~ '[/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' ~ effort ~ '"}[/MODEL_SETTINGS]' -}}
+{%- set state = namespace(open_user=false) -%}
+{%- for message in messages[ns.start:] -%}
+    {%- set last = loop.last -%}
+    {%- if message.role == 'user' -%}
+        {%- if message.content is not string -%}
+            {{- raise_exception('Mistral 5 messages take text content only.') -}}
+        {%- endif -%}
+        {%- if state.open_user -%}{{- '\n\n' -}}{%- else -%}{{- '[INST]' -}}{%- endif -%}
+        {{- message.content -}}
+        {%- set state.open_user = true -%}
+        {%- if last or messages[ns.start + loop.index0 + 1].role != 'user' -%}
+            {{- '[/INST]' -}}
+            {%- set state.open_user = false -%}
+        {%- endif -%}
+    {%- elif message.role in ['system', 'developer'] -%}
+        {{- '[SYSTEM_PROMPT]' ~ message.content ~ '[/SYSTEM_PROMPT]' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- if message.reasoning_content is defined and message.reasoning_content -%}
+            {{- '[THINK]' ~ message.reasoning_content ~ '[/THINK]' -}}
+        {%- endif -%}
+        {%- if message.content is defined and message.content -%}{{- message.content -}}{%- endif -%}
+        {%- if message.tool_calls is defined and message.tool_calls -%}
+            {%- for call in message.tool_calls -%}
+                {%- set arguments = call.function.arguments -%}
+                {{- '[TOOL_CALLS]' ~ call.function.name ~ '[ARGS]' ~ (arguments if arguments is string else arguments | tojson) -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if not (last and continue_final_message is defined and continue_final_message) -%}{{- eos_token -}}{%- endif -%}
+    {%- elif message.role == 'tool' -%}
+        {{- '[TOOL_RESULTS]' ~ message.content ~ '[/TOOL_RESULTS]' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.role) -}}
+    {%- endif -%}
+{%- endfor -%}

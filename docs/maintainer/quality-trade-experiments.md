@@ -639,7 +639,7 @@ two-lane profile has 1.19 GiB free at 262K, so it would need a shorter context t
 2-bit copy and rescores only a short list. Applied to the 27B's Text head on decode and
 verification rounds, it would read about 0.4 GB of copy instead of the 1.27 GB Q8 head, plus the
 rows rescored exactly. Sampling would stay exact as long as every row the sampler reads (at most its
-top 20, `kSamplerCandidateCap`) is rescored.
+top 64, `kSamplerCandidateCap`) is rescored.
 
 **A fixed margin cannot be proven.** The first version rescored every row whose 2-bit score was
 within a fixed 4-logit margin of a bound on the 64th best. On a synthetic Gaussian head

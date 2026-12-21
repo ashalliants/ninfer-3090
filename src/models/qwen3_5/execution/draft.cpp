@@ -16,6 +16,7 @@
 #include "ninfer/ops/rmsnorm_pack_tail.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/candidate_selector.h"
+#include "ninfer/ops/draft_tree.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/kv_cache_append.h"
@@ -39,6 +40,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -412,11 +414,26 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
         project(hidden, weights.selector->hidden_projection, projected, work, stream);
         Tensor drafts     = frame.draft_tokens.slice(1, 0, batch);
         Tensor proposal_q = frame.proposal_q.slice(2, 0, batch);
-        ops::candidate_selector_path(
-            candidates, scores.view({dimension(config.dflash2->selector_top_k), k, batch}),
-            projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
-            weights.selector->predecessor_codebook, weights.selector->successor_codebook, frontiers,
-            frame.sampling, drafts, proposal_q, work, stream);
+        if (frame.tree_masks.data != nullptr && !state.copy_round) {
+            // Greedy rows replace the walked path with the best-first tree of the same lattice; the
+            // Op walks every row's path first, so it stands in for candidate_selector_path.
+            Tensor parents   = frame.tree_parents.slice(1, 0, batch);
+            Tensor masks     = frame.tree_masks.slice(1, 0, batch);
+            Tensor rope      = frame.target_rope_positions.slice(1, 0, batch);
+            Tensor tree_rows = frame.tree_rows.slice(0, 0, batch);
+            ops::candidate_selector_tree(
+                candidates, scores.view({dimension(config.dflash2->selector_top_k), k, batch}),
+                projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
+                weights.selector->predecessor_codebook, weights.selector->successor_codebook,
+                frontiers, frame.proposal_extents.slice(0, 0, batch), frame.sampling, drafts,
+                proposal_q, parents, masks, rope, tree_rows, work, stream);
+        } else {
+            ops::candidate_selector_path(
+                candidates, scores.view({dimension(config.dflash2->selector_top_k), k, batch}),
+                projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
+                weights.selector->predecessor_codebook, weights.selector->successor_codebook,
+                frontiers, frame.sampling, drafts, proposal_q, work, stream);
+        }
         work.reset();
     }
 }
@@ -751,6 +768,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             } else {
                 state.drafts_ready.record(state.execution.device.stream);
             }
+            // A tree round too: column n's input is node n's own token (drafts[n-1]), whose logits
+            // score node n's children. The prefix comes from attention: frame.tree_masks lets
+            // column n see only its ancestors' columns, and frame.target_rope_positions puts it at
+            // its depth. Feeding a node its parent's token instead would evaluate the parent twice.
             ops::speculative_prepare_verify_inputs(anchors, drafts, frontiers, extents, verify_ids,
                                                    target_positions, state.execution.device.stream);
         }
@@ -773,6 +794,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         Tensor pending_features = dflash_state(state).pending_features.slice(1, 0, width);
         DFlashFeatureSink sink  = batch_feature_sink_impl(state, pending_features, active_lanes,
                                                           valid_columns, width, batch_size);
+        // A neural round with tree verification attends each column's ancestors only.
+        const bool tree    = frame.tree_masks.data != nullptr && !state.copy_round;
+        Tensor tree_masks  = tree ? frame.tree_masks.slice(1, 0, batch_size) : Tensor{};
+        if (tree) card.set_tree_masks(&tree_masks);
         {
             nvtx::ScopedRange target_range(nvtx::Name::DecodeDFlashTarget, nvtx::Category::DFlash,
                                            static_cast<std::uint64_t>(width) * batch_size);
@@ -810,6 +835,30 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             if (phase == SpeculativePhase::Forward) {
                 target_verify_forward(state.execution, card, verify, target_envelope);
                 return;
+            }
+            if (tree) {
+                // Rewrite each tree row as the chain of the path its target accepts, and move
+                // that path's columns (logits, hidden, drafter features, cache rows) into the
+                // chain's places; acceptance and publication then see an ordinary chain.
+                Tensor path = frame.tree_path.slice(1, 0, batch_size);
+                ops::draft_tree_linearize(
+                    frame.tree_rows.slice(0, 0, batch_size), frame.tree_parents.slice(1, 0, batch_size),
+                    extents, drafts, target_tokens, path,
+                    dimension(state.execution.parameters.model.resources().public_token_count),
+                    state.execution.device.stream);
+                ops::draft_tree_compact_columns(path, Tensor{}, target_logits,
+                                                state.execution.device.stream);
+                ops::draft_tree_compact_columns(path, Tensor{}, target_hidden,
+                                                state.execution.device.stream);
+                ops::draft_tree_compact_columns(path, active_lanes, pending_features,
+                                                state.execution.device.stream);
+                std::vector<PagedKVBatchLayerView> layers;
+                layers.reserve(state.text_cache.layers());
+                for (std::uint32_t layer = 0; layer < state.text_cache.layers(); ++layer) {
+                    layers.push_back(state.text_cache.batch_layer_view(layer));
+                }
+                ops::kv_cache_compact_tree(layers, path, frontiers, text_rows,
+                                           state.execution.device.stream);
             }
             target_accept(state.execution, state.continuation_hidden_store, verify);
         }
