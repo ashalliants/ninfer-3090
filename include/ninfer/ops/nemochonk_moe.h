@@ -74,7 +74,11 @@ struct NemochonkMxfp4RecordGeometry {
  */
 [[nodiscard]] NemochonkMxfp4RecordGeometry nemochonk_mxfp4_record_geometry(const WeightGeometry& bank);
 
-/** Workspace bytes nemochonk_mxfp4_experts takes from `work` for L, I, top_k and T (256-byte aligned parts). */
+/**
+ * Workspace bytes nemochonk_mxfp4_experts takes from `work` for L, I, top_k and T (256-byte aligned parts):
+ * g (BF16 [I, top_k T]) and the weighted pair outputs (FP32 [L, top_k T]); for T >= 2 also the coded activations
+ * (BF16 [L, T]), the pairs sorted by expert and the tile list. Non-decreasing in T.
+ */
 [[nodiscard]] std::size_t nemochonk_mxfp4_experts_workspace_bytes(int latent, int intermediate, int top_k,
                                                                   int tokens);
 
@@ -111,13 +115,23 @@ struct NemochonkMxfp4RecordGeometry {
  * differently. The activations enter the MMA as BF16: x and g with act_mxfp8 are E4M3 values times a power of two
  * and so exact in BF16 (except values below 2^-133 in a group whose amax is below about 2^-115, which flush);
  * without act_mxfp8, z is already BF16 and h is rounded to BF16 (as vLLM's BF16 expert backends do; the CPU
- * reference keeps h in FP32). The slots are summed in j order, deterministically.
+ * reference keeps h in FP32). The slots are summed in j order, deterministically. Every (token, slot) pair is
+ * computed with the same per-row K order on both paths below, so a token's output is bit-identical whatever T is,
+ * which other tokens share the call, and whether its records sit in device or mapped host memory.
  *
- * Cost: every (token, slot) pair reads its expert's record once; nothing is shared between pairs, so T tokens
- * read T * top_k records (decode, T = 1, reads top_k records once each). Prefill is correct but not tuned.
+ * Cost, by T (chosen on the host):
+ *   T = 1   reads each slot's record once (top_k record reads; memory-bound, three launches).
+ *   T >= 2  groups the pairs by expert on the device (four launches): each distinct expert's record is read once
+ *           per 32 of its pairs, and every K step of it multiplies all those pairs on the tensor cores. B decode
+ *           lanes sharing experts read each shared record once instead of once per lane; prefill at T = 2048,
+ *           top 10, E = 512 reads at most 832 records instead of 20,480 (an expert's tiles are adjacent in the
+ *           grid, so its repeat reads can hit L2; not measured yet). This matters most for records in mapped
+ *           host memory, where every read that misses L2 crosses PCIe.
+ * The grid and workspace depend only on T, top_k and E (the tile list is sized for the worst case and unused
+ * entries exit at once), so one captured graph serves every routing.
  *
- * Limits: L and I multiples of 32 in [32, 16384], 1 <= top_k <= 64, E <= 2^31 - 1; offsets 16-byte aligned and
- * the parts inside the record (checked against nothing: the geometry is trusted).
+ * Limits: L and I multiples of 32 in [32, 16384], 1 <= top_k <= 64, 1 <= E <= 4096, top_k * T < 2^30; offsets
+ * 16-byte aligned and the parts inside the record (checked against nothing: the geometry is trusted).
  *
  * Workspace: nemochonk_mxfp4_experts_workspace_bytes(L, I, top_k, T) bytes from `work` (released on return,
  * stream ordered). out must not overlap any input. No allocation or host synchronization: graph capturable.

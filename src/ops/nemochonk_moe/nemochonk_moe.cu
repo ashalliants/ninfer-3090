@@ -1,7 +1,9 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
 // Implements: include/ninfer/ops/nemochonk_moe.h
 //
-// The routed experts run as three launches per call:
+// The routed experts take one of two paths, chosen on the host by T.
+//
+// T = 1 (single-lane decode), three launches:
 //   up      grid (pairs, I/128): one warp per 32 rows of W1 (one MXFP8 group of h), 4 warps per block. The
 //           block codes q(z_t) into shared memory first; each warp streams its 32 rows' codes once, decodes
 //           them to BF16 in registers and multiplies on the tensor cores (m16n8k16, the token in column 0),
@@ -14,6 +16,20 @@
 // block shape; g is 8 KB per pair and stays in L2 between the launches, and the launches are graph-captured
 // by the model. At decode (T = 1, top 10) the up kernel runs 320 blocks and the down kernel 240, each reading
 // the 1.67 MB halves of 10 records once: about 33 MB, memory-bound.
+//
+// T >= 2 (batched decode, prefill), grouped by expert, four launches:
+//   group   one block groups the (token, slot) pairs by expert into tiles of up to 32 pairs of one expert (a
+//           tile list sized from T, top_k and E only, unused entries empty, so the grid is graph-safe); the
+//           other blocks code q(z) for every token once into xq.
+//   up      grid (tiles, I/128): per tile, 4 warps x 32 rows of the tile's expert's W1, the tile's pairs as the
+//           MMA's N (4 column tiles of 8); the codes stream from the record once per (tile, row block) and each
+//           K step's activations are staged in shared memory for the four warps. Epilogue as the T = 1 kernel.
+//   down    grid (tiles, L/128): the same for W2 and g, writing weight * (W2 g) per pair.
+//   combine as above.
+// An expert named by n pairs is read ceil(n / 32) times per call instead of n times: at T = 2048, top 10 and
+// E = 512 at most 832 record reads instead of 20,480 (the tiles of one expert are adjacent in the grid and run
+// together, so the repeat reads can hit L2; not measured yet). Each pair's rows keep the T = 1 path's K order,
+// so a token's output is bit-identical whichever path, T or batch it runs in.
 //
 // Tensor-core layout. The MMA's K order is free as long as A and B agree, so each lane c (= lane % 4) of a
 // row owns a whole MX group G = 4q + c of that row: one 16-byte load of 32 codes. Word i of the load holds
@@ -34,6 +50,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -336,6 +353,295 @@ __global__ void combine_kernel(const float* __restrict__ partial, int latent, in
     }
 }
 
+// ------------------------------------------------------------------------------------------------ grouped experts
+
+constexpr int kTileTokens   = 32;                     // pairs per tile: the grouped GEMM's N
+constexpr int kTileNt       = kTileTokens / 8;        // m16n8 column tiles per warp
+constexpr int kStepChunks   = kTileTokens * 16;       // 16-byte B chunks per K step (4 groups x 64 B per pair)
+constexpr int kChunksPerThr = kStepChunks / kThreads; // B chunks each thread stages per step
+constexpr int kGroupThreads = 1024;
+static_assert(kNemochonkMoeMaxExperts % kGroupThreads == 0, "the scan gives each thread whole experts");
+static_assert(kStepChunks % kThreads == 0 && kThreads % 16 == 0, "B staging covers the step exactly");
+
+// Where chunk k (0..3) of MX group `group` (0..3 within the step) of tile pair n sits in the step's shared B tile:
+// pair n's 64-byte groups in order, the chunks of a group XOR-swizzled so the 8 lanes of a 16-byte load phase
+// (pairs n, n + 1 of one column tile x the four groups) hit 8 different 16-byte bank quads.
+__host__ __device__ __forceinline__ int b_chunk(int n, int group, int k) {
+    return n * 16 + 4 * group + (k ^ ((group >> 1) | ((n & 1) << 1)));
+}
+
+// Block 0 groups the pairs by expert; blocks 1.. code the activations.
+//
+// Grouping: count[e] = pairs naming e; the pairs are scattered into `sorted` by expert (ascending ids; the order of
+// one expert's pairs is unspecified: every pair is a column of its own, so it changes no result), and `tiles`
+// gets one entry {expert, first index into sorted, pairs (1..32), 0} per 32 pairs of an expert, ascending, then
+// {0, 0, 0, 0} up to max_tiles. sum_e ceil(n_e / 32) <= min(E, P) + P / 32 = max_tiles, so the list always fits.
+//
+// Coding: xq[t] = q(z[:, t]) (or z) as BF16, permuted per MX group as the T = 1 up kernel stores it in shared
+// memory, one warp per group of 32.
+__global__ void __launch_bounds__(kGroupThreads)
+    group_quant_kernel(const std::int32_t* __restrict__ ids, int pairs, int experts, int max_tiles,
+                       std::int32_t* __restrict__ sorted, int4* __restrict__ tiles,
+                       const __nv_bfloat16* __restrict__ z, std::int64_t z_groups, bool act_mxfp8,
+                       __nv_bfloat16* __restrict__ xq) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (blockIdx.x > 0) {
+        const std::int64_t stride = static_cast<std::int64_t>(gridDim.x - 1) * (kGroupThreads / 32);
+        for (std::int64_t group = static_cast<std::int64_t>(blockIdx.x - 1) * (kGroupThreads / 32) + warp;
+             group < z_groups; group += stride) {
+            float v = __bfloat162float(z[group * 32 + lane]);
+            if (act_mxfp8) { v = mx_code(v, mx_scale_exponent(warp_max(fabsf(v)))); }
+            xq[group * 32 + pair_position(lane)] = __float2bfloat16_rn(v); // exact (see the header)
+        }
+        return;
+    }
+
+    __shared__ int count[kNemochonkMoeMaxExperts];
+    __shared__ int cursor[kNemochonkMoeMaxExperts];
+    __shared__ int2 warp_total[kGroupThreads / 32];
+    for (int e = threadIdx.x; e < kNemochonkMoeMaxExperts; e += kGroupThreads) { count[e] = 0; }
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs; p += kGroupThreads) {
+        const std::int32_t id = ids[p];
+        if (id < 0 || id >= experts) { __trap(); }
+        atomicAdd(&count[id], 1);
+    }
+    __syncthreads();
+
+    // Exclusive scan of (pairs, tiles) per expert; thread i owns experts kPer * i .. kPer * i + kPer - 1.
+    constexpr int kPer = kNemochonkMoeMaxExperts / kGroupThreads;
+    const int e0       = threadIdx.x * kPer;
+    int n[kPer];
+    int2 local = make_int2(0, 0);
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+        n[i] = count[e0 + i];
+        local.x += n[i];
+        local.y += (n[i] + kTileTokens - 1) / kTileTokens;
+    }
+    int2 incl = local;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const int x = __shfl_up_sync(0xffffffffu, incl.x, offset), y = __shfl_up_sync(0xffffffffu, incl.y, offset);
+        if (lane >= offset) {
+            incl.x += x;
+            incl.y += y;
+        }
+    }
+    if (lane == 31) { warp_total[warp] = incl; }
+    __syncthreads();
+    if (warp == 0) {
+        int2 v = warp_total[lane];
+#pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, v.x, offset), y = __shfl_up_sync(0xffffffffu, v.y, offset);
+            if (lane >= offset) {
+                v.x += x;
+                v.y += y;
+            }
+        }
+        warp_total[lane] = v;
+    }
+    __syncthreads();
+    int2 start = make_int2(incl.x - local.x, incl.y - local.y);
+    if (warp > 0) {
+        start.x += warp_total[warp - 1].x;
+        start.y += warp_total[warp - 1].y;
+    }
+    const int used_tiles = warp_total[kGroupThreads / 32 - 1].y;
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+        cursor[e0 + i] = start.x;
+        for (int k = 0; k * kTileTokens < n[i]; ++k) {
+            tiles[start.y + k] = make_int4(e0 + i, start.x + k * kTileTokens, min(kTileTokens, n[i] - k * kTileTokens), 0);
+        }
+        start.x += n[i];
+        start.y += (n[i] + kTileTokens - 1) / kTileTokens;
+    }
+    for (int t = used_tiles + threadIdx.x; t < max_tiles; t += kGroupThreads) { tiles[t] = make_int4(0, 0, 0, 0); }
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs; p += kGroupThreads) { sorted[atomicAdd(&cursor[ids[p]], 1)] = p; }
+}
+
+// Lane c's MX group of one K step for its four rows (as load_stage, without the activations).
+struct AStage {
+    uint4 codes[4];
+    __nv_bfloat162 scale[4];
+};
+
+__device__ __forceinline__ void load_a(AStage& st, const unsigned char* codes, const unsigned char* scales,
+                                       const int (&row)[4], int code_row_bytes, int groups, int group, bool valid) {
+    valid = valid && group < groups;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (valid) {
+            st.codes[k] = *reinterpret_cast<const uint4*>(codes + static_cast<std::int64_t>(row[k]) * code_row_bytes +
+                                                          static_cast<std::int64_t>(group) * 16);
+            st.scale[k] = scale_pair(scales[static_cast<std::int64_t>(row[k]) * groups + group]);
+        } else {
+            st.codes[k] = make_uint4(0, 0, 0, 0);
+            st.scale[k] = scale_pair(127);
+        }
+    }
+}
+
+// The 8 MMA tiles of one K step for the warp's 32 rows (two m16 tiles) and every used column tile. Lane (r, c)
+// takes the B operand of tile pair nt * 8 + r, group c: the same K slots as its A operand (see the file comment).
+// Each accumulator sees tiles t = 0..7 in order, as mma_stage does.
+__device__ __forceinline__ void mma_step_grouped(const AStage& a, const uint4* bsm, int r, int c, int count,
+                                                 float (&acc)[2][kTileNt][4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint4 bv[kTileNt];
+#pragma unroll
+        for (int nt = 0; nt < kTileNt; ++nt) { bv[nt] = bsm[b_chunk(nt * 8 + r, c, i)]; }
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+            const int j = 2 * jj;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const unsigned w0 = word_of(a.codes[2 * m], i), w1 = word_of(a.codes[2 * m + 1], i);
+                const unsigned a0 = decode_pair(w0, j, a.scale[2 * m]), a1 = decode_pair(w1, j, a.scale[2 * m + 1]);
+                const unsigned a2 = decode_pair(w0, j + 1, a.scale[2 * m]);
+                const unsigned a3 = decode_pair(w1, j + 1, a.scale[2 * m + 1]);
+#pragma unroll
+                for (int nt = 0; nt < kTileNt; ++nt) {
+                    if (nt * 8 < count) { // block-uniform
+                        mma_bf16(acc[m][nt][0], acc[m][nt][1], acc[m][nt][2], acc[m][nt][3], a0, a1, a2, a3,
+                                 word_of(bv[nt], 2 * jj), word_of(bv[nt], 2 * jj + 1));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One tile (an expert and up to 32 of its pairs) x 128 rows of the expert's up (kUp: W1, K = L, B = xq of the
+// pairs' tokens, out g) or down matrix (W2, K = I, B = g of the pairs, out weight * W2 g into partial). The
+// expert's codes stream from its record once per tile and row block (double buffered in registers); the B
+// operand of each K step is staged in shared memory (double buffered) for the four warps.
+//
+// Every output row runs the same K order as the T = 1 kernels (up: steps in order; down: even steps and odd
+// steps in two accumulators, summed at the end, as the down kernel's two K halves), so a pair's result does not
+// depend on which tile or column it lands in, nor on T.
+template <bool kUp>
+__global__ void __launch_bounds__(kThreads)
+    grouped_kernel(const __nv_bfloat16* __restrict__ act, const std::int32_t* __restrict__ sorted,
+                   const int4* __restrict__ tiles, int top_k, RecordArgs rec, const float* __restrict__ weights,
+                   float clamp, bool act_mxfp8, __nv_bfloat16* __restrict__ g, float* __restrict__ partial) {
+    __shared__ __align__(16) uint4 bsm[2][kStepChunks];
+    const int4 tile  = tiles[blockIdx.x];
+    const int count  = tile.z;
+    if (count == 0) { return; } // an unused tile entry (block-uniform)
+    const int L = rec.latent, I = rec.inter;
+    const int K = kUp ? L : I, rows = kUp ? I : L;
+    const int groups = K / 32, steps = (groups + 3) / 4;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, r = lane >> 2, c = lane & 3;
+    const int base    = (blockIdx.y * kWarps + warp) * 32;
+    const bool active = base < rows; // warp-uniform; inactive warps still stage B and join the barriers
+
+    const auto address = static_cast<unsigned long long>(rec.records[tile.x]);
+    if (address == 0 || (address & 15ull) != 0) { __trap(); }
+    const auto* record          = reinterpret_cast<const unsigned char*>(address);
+    const unsigned char* codes  = record + (kUp ? rec.up_code : rec.down_code);
+    const unsigned char* scales = record + (kUp ? rec.up_scale : rec.down_scale);
+    const int row[4]            = {base + r, base + r + 8, base + 16 + r, base + 24 + r};
+
+    // This thread stages chunk sk of group sg of pairs n = threadIdx.x / 16 + 8 s, s = 0..kChunksPerThr - 1.
+    const int sg = (threadIdx.x >> 2) & 3, sk = threadIdx.x & 3;
+    const __nv_bfloat16* src[kChunksPerThr];
+#pragma unroll
+    for (int s = 0; s < kChunksPerThr; ++s) {
+        const int n = (threadIdx.x >> 4) + (kThreads / 16) * s;
+        src[s]      = nullptr;
+        if (n < count) {
+            const std::int32_t pair = sorted[tile.y + n];
+            src[s] = kUp ? act + static_cast<std::int64_t>(pair / top_k) * L : act + static_cast<std::int64_t>(pair) * I;
+        }
+    }
+    const auto load_b = [&](int q, uint4 (&v)[kChunksPerThr]) {
+        const int group = 4 * q + sg;
+#pragma unroll
+        for (int s = 0; s < kChunksPerThr; ++s) {
+            v[s] = src[s] != nullptr && group < groups ? reinterpret_cast<const uint4*>(src[s] + 32 * group)[sk]
+                                                       : make_uint4(0, 0, 0, 0);
+        }
+    };
+    const auto store_b = [&](uint4* buf, const uint4 (&v)[kChunksPerThr]) {
+#pragma unroll
+        for (int s = 0; s < kChunksPerThr; ++s) { buf[b_chunk((threadIdx.x >> 4) + (kThreads / 16) * s, sg, sk)] = v[s]; }
+    };
+
+    float acc[kUp ? 1 : 2][2][kTileNt][4] = {};
+    AStage a_next;
+    uint4 b_next[kChunksPerThr];
+    load_a(a_next, codes, scales, row, K / 2, groups, c, active);
+    load_b(0, b_next);
+    store_b(bsm[0], b_next);
+    __syncthreads();
+    for (int q = 0; q < steps; ++q) {
+        const AStage a_cur = a_next;
+        const bool more    = q + 1 < steps;
+        if (more) {
+            load_a(a_next, codes, scales, row, K / 2, groups, 4 * (q + 1) + c, active);
+            load_b(q + 1, b_next);
+        }
+        if (active) {
+            if constexpr (kUp) {
+                mma_step_grouped(a_cur, bsm[q & 1], r, c, count, acc[0]);
+            } else {
+                if ((q & 1) == 0) { mma_step_grouped(a_cur, bsm[0], r, c, count, acc[0]); }
+                else { mma_step_grouped(a_cur, bsm[1], r, c, count, acc[1]); }
+            }
+        }
+        if (more) { store_b(bsm[(q + 1) & 1], b_next); }
+        __syncthreads();
+    }
+    if (!active) { return; }
+
+    // Accumulator (m, nt): c0, c1 = rows (r, r + 8 of m-tile m), column 2c, 2c + 1 ... as the MMA lays them out:
+    // element col of column pair 2c + col is acc[..][col] (row r) and acc[..][2 + col] (row r + 8).
+    const int within[4] = {r, r + 8, 16 + r, 24 + r};
+#pragma unroll
+    for (int nt = 0; nt < kTileNt; ++nt) {
+        if (nt * 8 >= count) { break; } // block-uniform
+#pragma unroll
+        for (int col = 0; col < 2; ++col) {
+            const int n = nt * 8 + 2 * c + col;
+            if constexpr (kUp) {
+                // The warp's 32 rows are one MX group of h for each column: lanes with the same c hold it.
+                float h[4] = {relu2_clamp_f(acc[0][0][nt][col], clamp), relu2_clamp_f(acc[0][0][nt][2 + col], clamp),
+                              relu2_clamp_f(acc[0][1][nt][col], clamp), relu2_clamp_f(acc[0][1][nt][2 + col], clamp)};
+                if (act_mxfp8) {
+                    float amax = fmaxf(fmaxf(h[0], h[1]), fmaxf(h[2], h[3]));
+#pragma unroll
+                    for (int offset = 4; offset < 32; offset <<= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+                    }
+                    const int e = mx_scale_exponent(amax);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) { h[k] = mx_code(h[k], e); }
+                }
+                if (n < count) {
+                    __nv_bfloat16* out = g + static_cast<std::int64_t>(sorted[tile.y + n]) * I + base;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) { out[pair_position(within[k])] = __float2bfloat16_rn(h[k]); }
+                }
+            } else {
+                if (n < count) {
+                    const std::int32_t pair = sorted[tile.y + n];
+                    const float w           = weights[pair];
+                    float* out              = partial + static_cast<std::int64_t>(pair) * L + base;
+                    out[within[0]]          = (acc[0][0][nt][col] + acc[1][0][nt][col]) * w;
+                    out[within[1]]          = (acc[0][0][nt][2 + col] + acc[1][0][nt][2 + col]) * w;
+                    out[within[2]]          = (acc[0][1][nt][col] + acc[1][1][nt][col]) * w;
+                    out[within[3]]          = (acc[0][1][nt][2 + col] + acc[1][1][nt][2 + col]) * w;
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ elementwise
 
 template <class T> __device__ __forceinline__ float load_value(const T* p, std::int64_t i);
@@ -469,7 +775,12 @@ std::size_t nemochonk_mxfp4_experts_workspace_bytes(int latent, int intermediate
     require(latent > 0 && intermediate > 0 && top_k > 0 && tokens >= 0, "nemochonk_mxfp4_experts_workspace_bytes",
             "sizes must be positive");
     const auto pairs = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(tokens);
-    return align256(pairs * intermediate * sizeof(__nv_bfloat16)) + align256(pairs * latent * sizeof(float));
+    std::size_t bytes = align256(pairs * intermediate * sizeof(__nv_bfloat16)) + align256(pairs * latent * sizeof(float));
+    if (tokens >= 2) { // the grouped path: xq, the sorted pairs and the tile list (min(E, P) <= P bounds the tiles)
+        bytes += align256(static_cast<std::size_t>(tokens) * latent * sizeof(__nv_bfloat16)) +
+                 align256(pairs * sizeof(std::int32_t)) + align256((pairs + pairs / kTileTokens) * sizeof(int4));
+    }
+    return bytes;
 }
 
 void nemochonk_mxfp4_experts(const Tensor& z, const Tensor& ids, const Tensor& weights, const Tensor& record_ptrs,
@@ -488,14 +799,15 @@ void nemochonk_mxfp4_experts(const Tensor& z, const Tensor& ids, const Tensor& w
     require(shape_is(z, L, tokens), op, "z must be [L, T] with L = geometry.latent");
     require(top_k >= 1 && top_k <= kNemochonkMoeMaxTopK, op, "top_k must be in [1, 64]");
     require(shape_is(ids, top_k, tokens) && shape_is(weights, top_k, tokens), op, "ids and weights must be [top_k, T]");
-    require(shape_is(record_ptrs, experts, 1) && experts >= 1, op, "record_ptrs must be [E], E >= 1");
+    require(shape_is(record_ptrs, experts, 1) && experts >= 1 && experts <= kNemochonkMoeMaxExperts, op,
+            "record_ptrs must be [E], 1 <= E <= 4096");
     require(shape_is(out, L, tokens), op, "out must be [L, T]");
     require(std::isfinite(clamp) && clamp > 0, op, "clamp must be positive and finite");
     if (tokens == 0) { return; }
     require(z.data && ids.data && weights.data && record_ptrs.data && out.data, op, "data must be non-null");
 
     const std::int64_t pairs = static_cast<std::int64_t>(top_k) * tokens;
-    require(pairs <= INT_MAX, op, "top_k * T must fit in int");
+    require(pairs <= INT_MAX / 2, op, "top_k * T must be below 2^30");
     auto scope        = work.scope();
     const auto g_span = work.alloc_bytes(align256(static_cast<std::size_t>(pairs) * I * sizeof(__nv_bfloat16)));
     const auto p_span = work.alloc_bytes(align256(static_cast<std::size_t>(pairs) * L * sizeof(float)));
@@ -506,14 +818,39 @@ void nemochonk_mxfp4_experts(const Tensor& z, const Tensor& ids, const Tensor& w
                          geometry.up_scale_offset, geometry.down_code_offset, geometry.down_scale_offset};
     const auto* ids_p = static_cast<const std::int32_t*>(ids.data);
 
-    const dim3 up_grid(static_cast<unsigned>(pairs), static_cast<unsigned>((I + 32 * kWarps - 1) / (32 * kWarps)));
-    mxfp4_up_kernel<<<up_grid, kThreads, static_cast<std::size_t>(L) * sizeof(__nv_bfloat16), stream>>>(
-        static_cast<const __nv_bfloat16*>(z.data), ids_p, top_k, rec, clamp, act_mxfp8, g);
-    CUDA_CHECK(cudaGetLastError());
-    const dim3 down_grid(static_cast<unsigned>(pairs), static_cast<unsigned>(L / 32));
-    mxfp4_down_kernel<<<down_grid, kThreads, 0, stream>>>(g, ids_p, static_cast<const float*>(weights.data), rec,
-                                                          partial);
-    CUDA_CHECK(cudaGetLastError());
+    const auto* weights_p = static_cast<const float*>(weights.data);
+    if (tokens >= 2) {
+        const auto x_span     = work.alloc_bytes(align256(static_cast<std::size_t>(tokens) * L * sizeof(__nv_bfloat16)));
+        const auto s_span     = work.alloc_bytes(align256(static_cast<std::size_t>(pairs) * sizeof(std::int32_t)));
+        const int max_tiles   = static_cast<int>(std::min<std::int64_t>(experts, pairs) + pairs / kTileTokens);
+        const auto t_span     = work.alloc_bytes(align256(static_cast<std::size_t>(max_tiles) * sizeof(int4)));
+        auto* xq              = static_cast<__nv_bfloat16*>(x_span.data);
+        auto* sorted          = static_cast<std::int32_t*>(s_span.data);
+        auto* tiles           = static_cast<int4*>(t_span.data);
+        const std::int64_t zg = static_cast<std::int64_t>(tokens) * (L / 32);
+        const auto zblocks    = static_cast<unsigned>(std::min<std::int64_t>((zg + 31) / 32, 1024));
+        group_quant_kernel<<<1 + zblocks, kGroupThreads, 0, stream>>>(ids_p, static_cast<int>(pairs), experts, max_tiles,
+                                                                       sorted, tiles,
+                                                                       static_cast<const __nv_bfloat16*>(z.data), zg,
+                                                                       act_mxfp8, xq);
+        CUDA_CHECK(cudaGetLastError());
+        const unsigned row_blocks_up = static_cast<unsigned>((I + 32 * kWarps - 1) / (32 * kWarps));
+        grouped_kernel<true><<<dim3(static_cast<unsigned>(max_tiles), row_blocks_up), kThreads, 0, stream>>>(
+            xq, sorted, tiles, top_k, rec, nullptr, clamp, act_mxfp8, g, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        const unsigned row_blocks_down = static_cast<unsigned>((L + 32 * kWarps - 1) / (32 * kWarps));
+        grouped_kernel<false><<<dim3(static_cast<unsigned>(max_tiles), row_blocks_down), kThreads, 0, stream>>>(
+            g, sorted, tiles, top_k, rec, weights_p, clamp, act_mxfp8, nullptr, partial);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        const dim3 up_grid(static_cast<unsigned>(pairs), static_cast<unsigned>((I + 32 * kWarps - 1) / (32 * kWarps)));
+        mxfp4_up_kernel<<<up_grid, kThreads, static_cast<std::size_t>(L) * sizeof(__nv_bfloat16), stream>>>(
+            static_cast<const __nv_bfloat16*>(z.data), ids_p, top_k, rec, clamp, act_mxfp8, g);
+        CUDA_CHECK(cudaGetLastError());
+        const dim3 down_grid(static_cast<unsigned>(pairs), static_cast<unsigned>(L / 32));
+        mxfp4_down_kernel<<<down_grid, kThreads, 0, stream>>>(g, ids_p, weights_p, rec, partial);
+        CUDA_CHECK(cudaGetLastError());
+    }
     const std::int64_t total = static_cast<std::int64_t>(L) * tokens;
     combine_kernel<<<grid_for(total, 256), 256, 0, stream>>>(partial, L, top_k, total, static_cast<float*>(out.data));
     CUDA_CHECK(cudaGetLastError());
