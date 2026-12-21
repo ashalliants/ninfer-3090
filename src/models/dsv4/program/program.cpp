@@ -17,8 +17,11 @@ namespace {
 // Accounting unit for the KV pages the Engine's ledgers count (the forward owns the real layout).
 constexpr std::uint32_t kPageTokens = 256;
 
-void cuda_ok(cudaError_t error, const char* what) {
-    if (error != cudaSuccess) { throw std::runtime_error(std::string("program: ") + what + ": " + cudaGetErrorString(error)); }
+// "<model> program: <what>: <CUDA error>", the prefix every other Program error uses, so a failure names its route.
+void cuda_ok(const std::string& model_name, cudaError_t error, const char* what) {
+    if (error != cudaSuccess) {
+        throw std::runtime_error(model_name + " program: " + what + ": " + cudaGetErrorString(error));
+    }
 }
 
 double seconds_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -256,7 +259,7 @@ void Program::run_forward(std::size_t from, std::size_t to) {
                          lane_.history.begin() + static_cast<std::ptrdiff_t>(at + width));
             at += width;
         }
-        cuda_ok(cudaStreamSynchronize(device_.stream), "forward");
+        cuda_ok(options_.model_name, cudaStreamSynchronize(device_.stream), "forward");
     } catch (...) {
         drop_held(); // the state is partly advanced
         throw;
@@ -267,9 +270,9 @@ void Program::run_forward(std::size_t from, std::size_t to) {
 TokenId Program::sample_next(runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure) {
     // The forward's logits are the last call's (run() returns the same device tensor every time).
     if (logits_ == nullptr) { throw std::logic_error(options_.model_name + " program: sampling before any forward call"); }
-    cuda_ok(cudaMemcpyAsync(host_logits_.data(), logits_->data, host_logits_.size() * sizeof(float), cudaMemcpyDeviceToHost, device_.stream),
+    cuda_ok(options_.model_name, cudaMemcpyAsync(host_logits_.data(), logits_->data, host_logits_.size() * sizeof(float), cudaMemcpyDeviceToHost, device_.stream),
             "logits download");
-    cuda_ok(cudaStreamSynchronize(device_.stream), "logits sync");
+    cuda_ok(options_.model_name, cudaStreamSynchronize(device_.stream), "logits sync");
     std::span<const std::uint32_t> mask;
     constraint_failed = false;
     numerical_failure = false;

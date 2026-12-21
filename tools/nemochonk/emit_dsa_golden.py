@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import reference as ref  # noqa: E402  (asserts CUDA_VISIBLE_DEVICES is empty)
+import reference as ref  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -160,6 +160,7 @@ def dsa_case(g: torch.Generator, kv_fp8: bool, indexer_fp8: bool, chunks: list[i
 
 
 def main() -> None:
+    ref.require_cpu_only()
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "tests/fixtures/nemochonk/dsa_golden.json"
     g = torch.Generator().manual_seed(20261221)
     golden = {

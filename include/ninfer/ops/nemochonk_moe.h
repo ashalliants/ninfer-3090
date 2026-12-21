@@ -43,6 +43,10 @@ inline constexpr int kNemochonkMoeMaxDim     = 16384; // L and I
  *                   expert id (+0 and -0 tie)
  *   weights[j, t] = s[ids[j, t]] / sum_j' s[ids[j', t]] * routed_scale   (sum in j order, FP32)
  *
+ * When a selected s is below FLT_MIN (its logit below about -87: 0 or subnormal in FP32), the same ratio is
+ * computed from log s = logit - log1p(e^logit) instead, as exp(log s_j - max_j' log s_j') normalised, so the
+ * weights keep FP32 precision and finite logits never give NaN.
+ *
  * The bias only picks experts; the weights use the unbiased s. torch.topk (the reference) leaves the order of
  * exact ties unspecified and on CPU picked higher ids in a test (tests/ops/nemochonk_moe_reference_test.cpp), so
  * the two agree whenever the k-th and (k+1)-th keys differ, which is every practical case for FP32 sums.
