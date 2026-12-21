@@ -2,10 +2,15 @@
 
 // Written for NInfer-3090.
 //
-// What the single-lane Program (program.h) needs of a model's forward pass: run a chunk of one sequence's tokens
-// from its next position and return the last position's FP32 logits, and save and restore the sequence's state at
-// a position so a later prompt that shares a prefix skips it. DeepSeek-V4.1-Flash's execution/forward.h and
-// NemoChonk's models/nemochonk/execution/forward.h implement it; each keeps its own state in a checkpoint.
+// What the Program (program.h) needs of a model's forward pass. BatchedForward is the general form: the forward
+// holds the state of `slots()` sequences at once (one per lane), and one call runs rows of tokens, each row a
+// contiguous run of one slot's sequence from that slot's next position, returning each row's last FP32 logits. It
+// saves and restores a slot's state at a position so a later prompt that shares a prefix skips it. NemoChonk's
+// models/nemochonk/execution/forward.h implements it with one slot per lane.
+//
+// SequenceForward is the single-sequence form (DeepSeek-V4.1-Flash's execution/forward.h); the Program serves it
+// as a one-slot BatchedForward (SingleSequenceForward, program_device.cpp). Each keeps its own state in a
+// checkpoint.
 
 #include "core/tensor.h"
 
@@ -54,6 +59,45 @@ public:
 
 private:
     std::unique_ptr<State> state_;
+};
+
+// One row of a BatchedForward call: `tokens` of slot `slot`'s sequence at positions start .. start + size - 1.
+struct ForwardRow {
+    std::int32_t slot  = 0;
+    std::int32_t start = 0;
+    std::span<const std::int32_t> tokens;
+};
+
+class BatchedForward {
+public:
+    virtual ~BatchedForward() = default;
+
+    // The sequences the forward holds at once (the Program's lanes).
+    [[nodiscard]] virtual std::int32_t slots() const noexcept = 0;
+    // Runs the rows (distinct slots, at most slots() of them, together at most the forward's widest call of
+    // tokens) and returns FP32 logits [vocab, rows.size()]: column r is row r's last position's (valid until the
+    // next call). Each row's start must equal its slot's position(), or be 0 (a new sequence in that slot). The
+    // work may still be running on the forward's stream when it returns. A call that throws leaves every row's
+    // slot with no valid position.
+    virtual const Tensor& run(std::span<const ForwardRow> rows) = 0;
+    // Copies the first `domain` values of each of the last call's first `columns` logit columns to `host` (column c
+    // at host + c * domain) and waits for the forward's stream.
+    virtual void read_logits(std::size_t columns, std::uint32_t domain, float* host) = 0;
+    // Waits for the forward's queued work; throws on a device fault.
+    virtual void synchronize() = 0;
+    // The number of tokens of slot `slot`'s sequence the state holds: the `start` its next row continues from
+    // (-1 after a failed call).
+    [[nodiscard]] virtual std::int32_t position(std::int32_t slot) const noexcept = 0;
+    // Saves slot `slot`'s state at its position() into `into` (stream-ordered; reuses its storage once allocated).
+    // Throws when the device has no room for the copy.
+    virtual void capture(std::int32_t slot, ForwardCheckpoint& into) = 0;
+    // Returns slot `slot`'s sequence to the captured position. The checkpoint must have been captured from the same
+    // slot, and the caller guarantees the slot's tokens before that position are the ones run when it was captured.
+    virtual void restore(std::int32_t slot, const ForwardCheckpoint& from) = 0;
+    // Device memory the forward holds (its state and workspace).
+    [[nodiscard]] virtual std::size_t device_bytes() const noexcept = 0;
+    // Device memory one capture() allocates (what the memory plan reserves per checkpoint).
+    [[nodiscard]] virtual std::size_t checkpoint_bytes() const noexcept { return 0; }
 };
 
 class SequenceForward {

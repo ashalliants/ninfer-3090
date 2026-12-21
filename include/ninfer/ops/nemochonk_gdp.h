@@ -18,6 +18,8 @@
 #include <cuda_runtime.h> // cudaStream_t
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 
 namespace ninfer::ops {
 
@@ -36,10 +38,15 @@ struct NemochonkGdpDims {
 long long nemochonk_gdp_conv_channels(const NemochonkGdpDims& dims);
 
 /**
- * The GDP core over one sequence's T tokens, in order, continuing its state. For each token t (the state is
- * updated token by token; c_t is the token's conv input, the concatenation q_in | k_in | v_in):
+ * The GDP core over a batch of rows. A call processes T columns (tokens) grouped into B rows; row r is the
+ * contiguous columns row_begin[r] .. row_begin[r+1]-1 of one sequence, held in lane slot row_slot[r], at the
+ * positions that follow whatever that slot has already processed. Each row continues its slot's state (conv window
+ * and recurrent state) and leaves it advanced past its columns, so splitting a sequence into rows across calls in
+ * any way gives the same result as one call over all of it. For each token t of a row, in order (c_t is the
+ * token's conv input, the concatenation q_in | k_in | v_in):
  *
- *   u_t        = silu( sum_{j=0..K-1} w_conv[c, j] * c_{t-K+1+j}[c] )      per channel c; c_{<0} from conv_state
+ *   u_t        = silu( sum_{j=0..K-1} w_conv[c, j] * c_{t-K+1+j}[c] )      per channel c; c before the row from
+ *                                                                          the slot's conv state
  *   q          = l2norm(u_q[h])                                           [dk]
  *   k_i        = l2norm(u_k[h, i]),  v_i = u_v[h, i]                      i = 0..n-1, [dk] / [dv]
  *   g          = max(-exp(A_log[h]) * softplus(decay_in[h, t] + dt_bias[h]), decay_lower_bound)
@@ -59,26 +66,44 @@ long long nemochonk_gdp_conv_channels(const NemochonkGdpDims& dims);
  *   decay_in BF16 [H, T] (= W_decay x),  beta_in BF16 [H*n, T] (= W_beta x)
  *   A_log, dt_bias  contiguous BF16 [H]
  *
- * State (one sequence; updated in place; zero both for a new sequence, see nemochonk_gdp_zero_state):
- *   conv_state  contiguous BF16 [C, K-1] (ne[0] = C: channel fastest; row j is the (j+1)-th oldest of the last
- *               K-1 conv inputs, row K-2 the newest). BF16 is lossless: the conv inputs are the BF16 projection
- *               outputs themselves, so storing them wider would only double the traffic.
- *   state       contiguous FP32 [dk, dv, H] (ne[0] = dk fastest), i.e. S_h[r][j] at j + dk*(r + dv*h).
+ * Batch metadata (device, contiguous I32; read on the device only, so a CUDA graph can capture the call):
+ *   row_begin [B+1]  column offsets: 0 = row_begin[0] <= row_begin[1] <= ... <= row_begin[B] = T (empty rows allowed)
+ *   row_slot  [B]    the slot of each row, in [0, slots); no slot may appear twice in one call
+ *   max_len          a host upper bound of every row's length (1 for decode). Grid and workspace sizes depend only
+ *                    on T, B and max_len, never on the metadata's contents. A row longer than max_len traps the
+ *                    kernel (the launch count is planned from it, so such a row could not be run whole).
  *
- * out is contiguous BF16 or FP32 [H*dv, T] (BF16 rounds to nearest once). No argument may overlap another.
+ * State, per slot (updated in place; zero a new sequence's slot first with nemochonk_gdp_zero_slot):
+ *   conv_states contiguous BF16 [C, K-1, slots] (ne[0] = C: channel fastest; row j of a slot is the (j+1)-th oldest
+ *               of its last K-1 conv inputs, row K-2 the newest). BF16 is lossless: the conv inputs are the BF16
+ *               projection outputs themselves.
+ *   states      contiguous FP32 [dk, dv, H, slots] (ne[0] = dk fastest), i.e. S_h[r][j] of slot s at
+ *               j + dk*(r + dv*(h + H*s)).
  *
- * Execution: one block per (head, 16 rows of S_h); grid H * ceil(dv/16) (96 blocks at the model's shape). The
- * rows of S_h evolve independently given q, k_i, v_i, so each block owns its rows in registers for the whole
- * call and walks the T tokens serially inside the kernel, recomputing the head's conv / l2norm for every token
- * (the q and k channels are recomputed by each of the head's row blocks). This is the decode route and the
- * correctness-first prefill route: prefill cost grows linearly in T with a serial per-token step. A chunked
- * (WY / UT-transform) prefill is future work. The conv state is advanced by a second small kernel after the
- * recurrence, on the same stream.
+ * out is contiguous BF16 or FP32 [H*dv, T] (BF16 rounds to nearest once). workspace is U8 with at least
+ * nemochonk_gdp_workspace_bytes(dims, T, B, max_len) bytes (it may be an empty tensor when that is 0). No argument
+ * may overlap another.
+ *
+ * Execution. Rows shorter than nemochonk_gdp_chunk_threshold() (decode, MTP verify, short tails) run the recurrent
+ * kernel: one block per (head, 64 rows of S_h, row), the head's state slice in registers, the row's tokens walked
+ * serially with conv, silu, l2norm, decay, the n updates and the readout fused; the slot's state is read and written
+ * once per call. Longer rows (prefill) run the chunkwise form: DeltaProduct over T tokens is a gated DeltaNet over
+ * n*T virtual tokens (the decay on each token's first virtual step, an output after its last), solved per chunk
+ * of 16 tokens with the WY / UT transform (chunk-parallel), then a short serial scan over chunks carries the FP32
+ * state. The conv states are advanced at the end of the call.
  */
 void nemochonk_gdp(const Tensor& q_in, const Tensor& k_in, const Tensor& v_in, const Tensor& q_conv,
                    const Tensor& k_conv, const Tensor& v_conv, const Tensor& decay_in, const Tensor& beta_in,
-                   const Tensor& A_log, const Tensor& dt_bias, const NemochonkGdpDims& dims, Tensor& conv_state,
-                   Tensor& state, Tensor& out, cudaStream_t stream);
+                   const Tensor& A_log, const Tensor& dt_bias, const NemochonkGdpDims& dims, const Tensor& row_begin,
+                   const Tensor& row_slot, std::int32_t max_len, Tensor& conv_states, Tensor& states, Tensor& out,
+                   Tensor& workspace, cudaStream_t stream);
+
+/** The workspace nemochonk_gdp needs for a call of T columns in B rows, no row longer than max_len (bytes; may be 0). */
+std::size_t nemochonk_gdp_workspace_bytes(const NemochonkGdpDims& dims, std::int32_t T, std::int32_t B,
+                                          std::int32_t max_len);
+
+/** Rows of at least this many columns take the chunkwise (prefill) route; shorter ones the recurrent kernel. */
+std::int32_t nemochonk_gdp_chunk_threshold();
 
 /**
  * The gated RMSNorm in front of Wo, per head h and token t, over the head's dv values:
@@ -95,9 +120,13 @@ void nemochonk_gdp_gated_norm(const Tensor& o, const Tensor& gate, const Tensor&
                               Tensor& out, cudaStream_t stream);
 
 /**
- * Zeroes one sequence's GDP state (conv_state and state, as nemochonk_gdp takes them) on `stream`: two
- * cudaMemsetAsync calls. All-zero bits are the start state (zeros before t = 0, S = 0) in both dtypes.
+ * Zeroes one slot's GDP state (its conv window in conv_states and its recurrent state in states, as nemochonk_gdp
+ * takes them) on `stream`: two cudaMemsetAsync calls. All-zero bits are the start state (zeros before t = 0, S = 0).
+ * slot is a host value in [0, slots).
  */
+void nemochonk_gdp_zero_slot(Tensor& conv_states, Tensor& states, std::int32_t slot, cudaStream_t stream);
+
+/** Zeroes every slot's GDP state (both tensors whole) on `stream`. */
 void nemochonk_gdp_zero_state(Tensor& conv_state, Tensor& state, cudaStream_t stream);
 
 } // namespace ninfer::ops

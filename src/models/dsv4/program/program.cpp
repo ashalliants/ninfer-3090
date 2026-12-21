@@ -1,10 +1,10 @@
 // Written for NInfer-3090. See program.h.
+//
+// No CUDA here: the forward owns its stream, and the Program reaches the device only through BatchedForward
+// (run, read_logits, synchronize). The one-slot adapter over a SequenceForward and the constructor that takes a
+// DeviceContext are in program_device.cpp, so the lane logic builds and is tested without a GPU.
 
 #include "models/dsv4/program/program.h"
-
-#include "core/device.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -17,10 +17,15 @@ namespace {
 // Accounting unit for the KV pages the Engine's ledgers count (the forward owns the real layout).
 constexpr std::uint32_t kPageTokens = 256;
 
-// "<model> program: <what>: <CUDA error>", the prefix every other Program error uses, so a failure names its route.
-void cuda_ok(const std::string& model_name, cudaError_t error, const char* what) {
-    if (error != cudaSuccess) {
-        throw std::runtime_error(model_name + " program: " + what + ": " + cudaGetErrorString(error));
+std::uint32_t pages(std::uint32_t tokens) { return (tokens + kPageTokens - 1) / kPageTokens; }
+
+// Runs a forward call that reports CUDA errors as "program: <what>: <error>" and names the route in front of it, the
+// prefix every other Program error uses.
+template <typename Call> void named(const std::string& model_name, Call&& call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error(model_name + " " + error.what());
     }
 }
 
@@ -49,18 +54,30 @@ RequestBasePlan::~RequestBasePlan()                                     = defaul
 const runtime::RequestPlanSummary& RequestBasePlan::summary() const noexcept { return impl_->summary; }
 const qwen3_5::PreparedContextCache& RequestBasePlan::context_cache() const noexcept { return impl_->context_cache; }
 
-Program::Program(SequenceForward& forward, DeviceContext& device, ProgramOptions options)
-    : forward_(forward), device_(device), options_(options) {
+Program::Program(BatchedForward& forward, ProgramOptions options) : Program(nullptr, &forward, std::move(options)) {}
+
+Program::Program(std::unique_ptr<BatchedForward> owned, BatchedForward* forward, ProgramOptions options)
+    : owned_forward_(std::move(owned)), forward_(forward != nullptr ? forward : owned_forward_.get()), options_(std::move(options)) {
+    if (forward_ == nullptr) { throw std::invalid_argument("program: no forward"); }
     if (options_.max_context == 0 || options_.prefill_chunk == 0 || options_.token_domain == 0) {
         throw std::invalid_argument(options_.model_name + " program: max_context, prefill_chunk and token_domain must be nonzero");
     }
-    host_logits_.resize(options_.token_domain);
+    const std::int32_t lanes = forward_->slots();
+    if (lanes < 1 || lanes > static_cast<std::int32_t>(kMaximumConcurrency)) {
+        throw std::invalid_argument(options_.model_name + " program: the forward must hold 1 to " + std::to_string(kMaximumConcurrency) +
+                                    " sequences");
+    }
+    slots_.resize(static_cast<std::size_t>(lanes));
+    host_logits_.resize(static_cast<std::size_t>(options_.token_domain) * slots_.size());
     mask_words_.resize((options_.token_domain + 31U) / 32U);
 }
 
 Program::~Program() noexcept {
     // Nothing of the forward's work may still be reading the buffers the Engine frees after this.
-    (void)cudaStreamSynchronize(device_.stream);
+    try {
+        forward_->synchronize();
+    } catch (...) {
+    }
 }
 
 // ---------------------------------------------------------------------------------------- admission
@@ -102,40 +119,73 @@ std::optional<SourceCandidate> Program::inspect_source(const RequestBasePlan& ba
                                                        std::span<const CheckpointHandle>, std::span<const CheckpointHandle>) const {
     if (checkpoint) { return std::nullopt; } // no checkpoint handle exists
     SourceCandidate out;
-    out.reused_tokens  = plan_reuse(*base.impl_).tokens;
+    const auto chosen  = choose_slot(*base.impl_);
+    out.reused_tokens  = chosen ? chosen->second.tokens : 0;
     out.remaining_work = prefill_work(base, out.reused_tokens, base.summary().prompt_tokens);
     return out;
 }
 
-PrefixReuse Program::plan_reuse(const RequestBasePlan::Impl& base) const {
-    if (!base.reuse || held_.empty() || held_.size() != static_cast<std::size_t>(forward_.position())) { return {}; }
+PrefixReuse Program::plan_reuse(const RequestBasePlan::Impl& base, std::uint32_t slot) const {
+    const Slot& s = slots_[slot];
+    if (!base.reuse || s.held.empty() || s.held.size() != static_cast<std::size_t>(forward_->position(static_cast<std::int32_t>(slot)))) {
+        return {};
+    }
     std::vector<std::uint32_t> positions;
-    positions.reserve(checkpoints_.size());
-    for (const auto& checkpoint : checkpoints_) { positions.push_back(checkpoint.position); }
-    return plan_prefix_reuse(base.prompt, held_, positions);
+    positions.reserve(s.checkpoints.size());
+    for (const auto& checkpoint : s.checkpoints) { positions.push_back(checkpoint.position); }
+    return plan_prefix_reuse(base.prompt, s.held, positions);
 }
 
-void Program::drop_held() noexcept {
-    held_.clear();
-    checkpoints_.clear();
+std::optional<std::pair<std::uint32_t, PrefixReuse>> Program::choose_slot(const RequestBasePlan::Impl& base) const {
+    std::optional<std::pair<std::uint32_t, PrefixReuse>> best;
+    for (std::uint32_t slot = 0; slot < lanes(); ++slot) {
+        const Slot& s = slots_[slot];
+        if (s.lane.phase != Phase::Free || binding_ == slot) { continue; }
+        PrefixReuse reuse = plan_reuse(base, slot);
+        if (!best) {
+            best.emplace(slot, reuse);
+            continue;
+        }
+        const Slot& b = slots_[best->first];
+        // The most reused tokens; then (equal reuse, so nothing of either is kept beyond it) the slot whose held
+        // sequence is worth least to a later request: an empty one, else the one released longest ago.
+        bool better = false;
+        if (reuse.tokens != best->second.tokens) {
+            better = reuse.tokens > best->second.tokens;
+        } else if (s.held.empty() != b.held.empty()) {
+            better = s.held.empty();
+        } else {
+            better = s.released < b.released;
+        }
+        if (better) { best.emplace(slot, reuse); }
+    }
+    return best;
 }
 
-void Program::capture_checkpoint(std::uint32_t position) noexcept {
-    if (position == 0 || forward_.position() != static_cast<std::int32_t>(position)) { return; }
-    for (const auto& checkpoint : checkpoints_) {
+void Program::drop_held(std::uint32_t slot) noexcept {
+    slots_[slot].held.clear();
+    slots_[slot].checkpoints.clear();
+}
+
+void Program::capture_checkpoint(std::uint32_t slot, std::uint32_t position) noexcept {
+    Slot& s = slots_[slot];
+    if (position == 0 || options_.checkpoints_per_lane == 0 || forward_->position(static_cast<std::int32_t>(slot)) != static_cast<std::int32_t>(position)) {
+        return;
+    }
+    for (const auto& checkpoint : s.checkpoints) {
         if (checkpoint.position == position) { return; }
     }
     try {
-        HeldCheckpoint slot;
-        if (checkpoints_.size() >= kMaxCheckpoints) { // the oldest goes; its storage serves the new one
-            slot = std::move(checkpoints_.front());
-            checkpoints_.erase(checkpoints_.begin());
+        HeldCheckpoint held;
+        if (s.checkpoints.size() >= options_.checkpoints_per_lane) { // the oldest goes; its storage serves the new one
+            held = std::move(s.checkpoints.front());
+            s.checkpoints.erase(s.checkpoints.begin());
         }
-        forward_.capture(slot.state);
-        slot.position = position;
-        checkpoints_.push_back(std::move(slot));
+        forward_->capture(static_cast<std::int32_t>(slot), held.state);
+        held.position = position;
+        s.checkpoints.push_back(std::move(held));
     } catch (const std::exception&) {
-        // No room for a few MiB: this request leaves no checkpoint, which only costs a later request its reuse.
+        // No room for the copy: this request leaves no checkpoint, which only costs a later request its reuse.
     }
 }
 
@@ -156,25 +206,28 @@ BindingReservation Program::start_binding(const RequestBasePlan& plan, runtime::
         out.source_valid = false; // nothing is ever paused or stored here
         return out;
     }
-    if (lane.value != 0 || lane_.phase != Phase::Free || binding_ || pending_ != 0) {
-        throw std::logic_error(options_.model_name + ": binding on a busy lane (it serves one request at a time)");
+    const auto& base   = *plan.impl_;
+    const auto chosen  = binding_ || pending_ != 0 || lane.value >= lanes() ? std::nullopt : choose_slot(base);
+    if (!chosen) {
+        throw std::logic_error(single() ? options_.model_name + ": binding on a busy lane (it serves one request at a time)"
+                                        : options_.model_name + ": binding with every lane busy");
     }
-    const auto& base  = *plan.impl_;
-    PrefixReuse reuse = plan_reuse(base);
-    // The Engine priced the source when the held sequence was what it is now; a different one is not the source
-    // it chose (the Engine asks again).
+    const auto [slot, reuse] = *chosen;
+    // The Engine priced the source when the held sequences were what they are now; a different reuse is not the
+    // source it chose (the Engine asks again).
     if (source.reused_tokens != reuse.tokens) {
         out.source_valid = false;
         return out;
     }
-    lane_            = Lane{};
-    lane_.reuse      = reuse;
-    lane_.phase      = Phase::Binding;
-    lane_.base       = plan.impl_;
-    lane_.extent     = std::min(options_.max_context, base.summary.prompt_tokens + base.summary.effective_output_tokens);
-    lane_.admitted   = Clock::now();
-    ++epoch_;
-    binding_     = true;
+    Lane& l    = slots_[slot].lane;
+    l          = Lane{};
+    l.reuse    = reuse;
+    l.phase    = Phase::Binding;
+    l.base     = plan.impl_;
+    l.extent   = std::min(options_.max_context, base.summary.prompt_tokens + base.summary.effective_output_tokens);
+    l.admitted = Clock::now();
+    l.epoch    = ++epoch_;
+    binding_     = slot;
     out.reserved = true;
     return out;
 }
@@ -183,34 +236,37 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation
     ContextProgress out;
     out.kind = ContextOperationKind::Bind;
     if (!binding_) { return out; }
-    binding_     = false;
-    out.advanced = true;
-    out.complete = true;
+    const std::uint32_t slot = *binding_;
+    binding_                 = std::nullopt;
+    out.advanced             = true;
+    out.complete             = true;
     if (cancellation.requested()) {
-        release_lane();
+        release_slot(slot);
         return out; // not published: the Engine completes the request as cancelled
     }
-    const auto& base   = *lane_.base;
-    lane_.history      = base.prompt;
-    lane_.prompt_tokens = base.summary.prompt_tokens;
-    lane_.state_tokens = lane_.reuse.tokens;
-    if (lane_.reuse.tokens != 0) { // the forward's state is brought to the reused position
+    Slot& s             = slots_[slot];
+    Lane& l             = s.lane;
+    const auto& base    = *l.base;
+    l.history           = base.prompt;
+    l.prompt_tokens     = base.summary.prompt_tokens;
+    l.state_tokens      = l.reuse.tokens;
+    if (l.reuse.tokens != 0) { // the slot's state is brought to the reused position
         try {
-            if (lane_.reuse.checkpoint) { forward_.restore(checkpoints_.at(*lane_.reuse.checkpoint).state); }
+            if (l.reuse.checkpoint) { forward_->restore(static_cast<std::int32_t>(slot), s.checkpoints.at(*l.reuse.checkpoint).state); }
         } catch (...) {
-            drop_held();
-            release_lane();
+            drop_held(slot);
+            release_slot(slot);
             throw;
         }
-        held_.resize(lane_.reuse.tokens);
+        s.held.resize(l.reuse.tokens);
     }
-    lane_.rng.seed(base.sampling.seed != 0 ? base.sampling.seed : entropy_seed());
-    lane_.begin = {.prompt_tokens        = lane_.prompt_tokens,
-                   .reused_prompt_tokens = lane_.reuse.tokens,
-                   .prefix_reuse_path    = lane_.reuse.tokens != 0 ? PrefixReusePath::Checkpoint : PrefixReusePath::Root};
-    lane_.phase = Phase::Prefill;
+    l.rng.seed(base.sampling.seed != 0 ? base.sampling.seed : entropy_seed());
+    l.begin = {.prompt_tokens        = l.prompt_tokens,
+               .reused_prompt_tokens = l.reuse.tokens,
+               .prefix_reuse_path    = l.reuse.tokens != 0 ? PrefixReusePath::Checkpoint : PrefixReusePath::Root};
+    l.phase       = Phase::Prefill;
     out.published = true;
-    out.sequence  = handle();
+    out.sequence  = handle(slot);
     return out;
 }
 
@@ -219,70 +275,105 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
         require_sequence(unit.sequence);
         if (unit.kind == ExecutionUnitKind::Replay) { throw std::logic_error(options_.model_name + " does not pause, so it never replays"); }
     }
-    return {.reserved = true}; // the whole extent belongs to the one lane
+    return {.reserved = true}; // each lane's whole extent belongs to it
 }
 
 // ---------------------------------------------------------------------------------------- execution
-SequenceHandle Program::handle() const noexcept {
+SequenceHandle Program::handle(std::uint32_t slot) const noexcept {
     SequenceHandle out;
     out.owner_ = this;
-    out.epoch_ = epoch_;
+    out.epoch_ = slots_[slot].lane.epoch;
+    out.slot_  = slot;
     return out;
 }
 
 bool Program::valid(SequenceHandle sequence) const noexcept {
-    return sequence.owner_ == this && sequence.epoch_ == epoch_ && lane_.phase != Phase::Free;
+    if (sequence.owner_ != this || sequence.slot_ >= lanes()) { return false; }
+    const Lane& l = slots_[sequence.slot_].lane;
+    return l.phase != Phase::Free && l.epoch == sequence.epoch_;
 }
 
 void Program::require_sequence(SequenceHandle sequence) const {
     if (!valid(sequence)) { throw std::logic_error(options_.model_name + ": unknown or released sequence"); }
 }
 
-void Program::release_lane() noexcept {
-    if (lane_.base && !lane_.base->reuse) { drop_held(); } // an opt-out request leaves nothing for a later one
-    lane_ = Lane{};
-    ++epoch_; // handles to the released request go stale
-    binding_ = false;
+bool Program::in_pending(std::uint32_t slot) const noexcept {
+    if (pending_ == 0) { return false; }
+    return std::find(pending_slots_.begin(), pending_slots_.begin() + static_cast<std::ptrdiff_t>(pending_rows_), slot) !=
+           pending_slots_.begin() + static_cast<std::ptrdiff_t>(pending_rows_);
 }
 
-void Program::run_forward(std::size_t from, std::size_t to) {
-    // Running from `from` rewrites the state after it: checkpoints of later positions are no longer the sequence's.
-    std::erase_if(checkpoints_, [&](const HeldCheckpoint& checkpoint) { return checkpoint.position > from; });
-    if (from == 0) { drop_held(); }
-    held_.resize(std::min(held_.size(), from));
-    std::size_t at = from;
+void Program::release_slot(std::uint32_t slot) noexcept {
+    Slot& s = slots_[slot];
+    if (s.lane.base && !s.lane.base->reuse) { drop_held(slot); } // an opt-out request leaves nothing for a later one
+    s.lane     = Lane{}; // epoch 0: handles to the released request go stale
+    s.released = ++release_clock_;
+    if (binding_ == slot) { binding_ = std::nullopt; }
+}
+
+void Program::run_forward(std::span<const SlotRun> runs) {
+    for (const SlotRun& run : runs) {
+        Slot& s = slots_[run.slot];
+        // Running from `from` rewrites the slot's state after it: checkpoints of later positions are no longer its
+        // sequence's.
+        std::erase_if(s.checkpoints, [&](const HeldCheckpoint& checkpoint) { return checkpoint.position > run.from; });
+        if (run.from == 0) { drop_held(run.slot); }
+        s.held.resize(std::min(s.held.size(), run.from));
+    }
     try {
-        while (at < to) {
-            const std::size_t width = std::min<std::size_t>(to - at, options_.prefill_chunk);
-            logits_ = &forward_.run(std::span<const std::int32_t>(lane_.history.data() + at, width), static_cast<std::int32_t>(at));
-            held_.insert(held_.end(), lane_.history.begin() + static_cast<std::ptrdiff_t>(at),
-                         lane_.history.begin() + static_cast<std::ptrdiff_t>(at + width));
-            at += width;
+        if (runs.size() == 1) {
+            // One sequence: chunks of up to prefill_chunk tokens, one call each.
+            const SlotRun& run = runs.front();
+            Lane& l            = slots_[run.slot].lane;
+            std::size_t at     = run.from;
+            while (at < run.to) {
+                const std::size_t width = std::min<std::size_t>(run.to - at, options_.prefill_chunk);
+                const ForwardRow row{.slot   = static_cast<std::int32_t>(run.slot),
+                                     .start  = static_cast<std::int32_t>(at),
+                                     .tokens = std::span<const std::int32_t>(l.history.data() + at, width)};
+                (void)forward_->run(std::span<const ForwardRow>(&row, 1));
+                slots_[run.slot].held.insert(slots_[run.slot].held.end(), l.history.begin() + static_cast<std::ptrdiff_t>(at),
+                                             l.history.begin() + static_cast<std::ptrdiff_t>(at + width));
+                at += width;
+            }
+        } else if (!runs.empty()) {
+            // Several sequences: one call, one row each (the caller keeps the rows within one call's width).
+            std::array<ForwardRow, kMaximumConcurrency> rows{};
+            for (std::size_t r = 0; r < runs.size(); ++r) {
+                const Lane& l = slots_[runs[r].slot].lane;
+                rows[r]       = {.slot   = static_cast<std::int32_t>(runs[r].slot),
+                                 .start  = static_cast<std::int32_t>(runs[r].from),
+                                 .tokens = std::span<const std::int32_t>(l.history.data() + runs[r].from, runs[r].to - runs[r].from)};
+            }
+            (void)forward_->run(std::span<const ForwardRow>(rows.data(), runs.size()));
+            for (const SlotRun& run : runs) {
+                const Lane& l = slots_[run.slot].lane;
+                slots_[run.slot].held.insert(slots_[run.slot].held.end(), l.history.begin() + static_cast<std::ptrdiff_t>(run.from),
+                                             l.history.begin() + static_cast<std::ptrdiff_t>(run.to));
+            }
         }
-        cuda_ok(options_.model_name, cudaStreamSynchronize(device_.stream), "forward");
+        named(options_.model_name, [&] { forward_->synchronize(); });
     } catch (...) {
-        drop_held(); // the state is partly advanced
+        for (const SlotRun& run : runs) { drop_held(run.slot); } // the states are partly advanced
         throw;
     }
-    lane_.state_tokens = static_cast<std::uint32_t>(to);
+    for (const SlotRun& run : runs) { slots_[run.slot].lane.state_tokens = static_cast<std::uint32_t>(run.to); }
 }
 
-TokenId Program::sample_next(runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure) {
-    // The forward's logits are the last call's (run() returns the same device tensor every time).
-    if (logits_ == nullptr) { throw std::logic_error(options_.model_name + " program: sampling before any forward call"); }
-    cuda_ok(options_.model_name, cudaMemcpyAsync(host_logits_.data(), logits_->data, host_logits_.size() * sizeof(float), cudaMemcpyDeviceToHost, device_.stream),
-            "logits download");
-    cuda_ok(options_.model_name, cudaStreamSynchronize(device_.stream), "logits sync");
+TokenId Program::sample_row(std::uint32_t slot, std::size_t row, runtime::TokenMaskProvider* masks, bool& constraint_failed,
+                            bool& numerical_failure) {
+    Lane& l = slots_[slot].lane;
     std::span<const std::uint32_t> mask;
     constraint_failed = false;
     numerical_failure = false;
-    if (masks != nullptr && masks->constrained(0)) {
-        const std::uint32_t dead = masks->fill(0, {}, std::span<std::uint32_t>(mask_words_));
-        masks->uploaded(0, mask_words_.size() * 4);
+    if (masks != nullptr && masks->constrained(row)) {
+        const std::uint32_t dead = masks->fill(row, {}, std::span<std::uint32_t>(mask_words_));
+        masks->uploaded(row, mask_words_.size() * 4);
         constraint_failed = (dead & 1U) != 0;
         mask              = mask_words_;
     }
-    const TokenId token = sample_host(host_logits_, lane_.base->sampling, lane_.generated, mask, lane_.rng);
+    const std::span<const float> logits(host_logits_.data() + row * options_.token_domain, options_.token_domain);
+    const TokenId token = sample_host(logits, l.base->sampling, l.generated, mask, l.rng);
     if (token == kNonFiniteLogit) {
         numerical_failure = true; // the Engine ends the request with a numerical failure
         return 0;
@@ -296,49 +387,76 @@ TokenId Program::sample_next(runtime::TokenMaskProvider* masks, bool& constraint
     return token;
 }
 
+PendingBatch Program::open_pending(std::span<const std::uint32_t> slots, std::span<const TokenId> tokens, std::span<const bool> constraint_failed,
+                                   std::span<const bool> numerical, runtime::ExecutionTiming timing) {
+    pending_      = ++transaction_;
+    pending_rows_ = slots.size();
+    PendingBatch batch;
+    batch.owner_       = this;
+    batch.transaction_ = pending_;
+    batch.rows_        = slots.size();
+    batch.timing_      = timing;
+    for (std::size_t r = 0; r < slots.size(); ++r) {
+        pending_slots_[r]                 = slots[r];
+        batch.slots_[r]                   = slots[r];
+        batch.tokens_[r]                  = tokens[r];
+        batch.constraint_failed_[r]       = constraint_failed[r];
+        batch.token_domain_failed_[r]     = numerical[r];
+        slots_[slots[r]].lane.pending_token = tokens[r];
+        slots_[slots[r]].lane.phase         = Phase::Pending;
+    }
+    return batch;
+}
+
 PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing,
-                                         runtime::TokenMaskProvider* masks, std::uint32_t, std::uint32_t) {
+                                         runtime::TokenMaskProvider* masks, std::uint32_t max_tokens, std::uint32_t) {
     const auto start = Clock::now();
     require_sequence(sequence);
-    if (lane_.phase != Phase::Prefill || pending_ != 0) { throw std::logic_error(options_.model_name + ": prefill on a lane that is not prefilling"); }
+    const std::uint32_t slot = sequence.slot_;
+    Slot& s                  = slots_[slot];
+    Lane& l                  = s.lane;
+    if (l.phase != Phase::Prefill || pending_ != 0) { throw std::logic_error(options_.model_name + ": prefill on a lane that is not prefilling"); }
     PrefillProgress out;
-    out.summary = lane_.begin;
+    out.summary = l.begin;
     try {
-        const std::uint32_t remaining = lane_.prompt_tokens - lane_.state_tokens;
+        const std::uint32_t remaining = l.prompt_tokens - l.state_tokens;
         std::uint32_t width           = std::min(remaining, options_.prefill_chunk);
+        // The Engine's pacing cap (a step that would stall the decoding lanes too long is cut down).
+        if (max_tokens != 0 && max_tokens < width) {
+            width           = max_tokens;
+            out.cap_applied = true;
+        }
         // A later request that agrees with this prompt up to its last token (a follow-up turn whose template
         // rewrites the end of this one, or a retry) restarts there: the chunk stops one token short of the end and
         // the state at that position is saved. The single token that follows is one decode-sized step.
-        const std::uint32_t last = lane_.prompt_tokens - 1;
-        const bool keep_last     = lane_.base->reuse && last != 0;
-        if (keep_last && lane_.state_tokens < last && lane_.state_tokens + width > last) { width = last - lane_.state_tokens; }
-        if (keep_last && lane_.state_tokens == last) { capture_checkpoint(last); }
-        out.processed_prompt_tokens   = width;
-        out.complete                  = width == remaining;
-        const auto wait               = Clock::now();
-        run_forward(lane_.state_tokens, lane_.state_tokens + width);
+        const std::uint32_t last = l.prompt_tokens - 1;
+        const bool keep_last     = l.base->reuse && last != 0;
+        if (keep_last && l.state_tokens < last && l.state_tokens + width > last) {
+            width           = last - l.state_tokens;
+            out.cap_applied = false; // the checkpoint, not the cap, ended this step
+        }
+        if (keep_last && l.state_tokens == last) { capture_checkpoint(slot, last); }
+        out.processed_prompt_tokens = width;
+        out.complete                = width == remaining;
+        const auto wait             = Clock::now();
+        const SlotRun run{.slot = slot, .from = l.state_tokens, .to = l.state_tokens + width};
+        run_forward(std::span<const SlotRun>(&run, 1));
         out.timing.device_wait_ns = elapsed_ns(wait);
-        if (keep_last && lane_.state_tokens == last) { capture_checkpoint(last); }
+        if (keep_last && l.state_tokens == last) { capture_checkpoint(slot, last); }
         if (out.complete) {
+            named(options_.model_name, [&] { forward_->read_logits(1, options_.token_domain, host_logits_.data()); });
             bool failed = false, numerical = false;
-            pending_token_    = sample_next(masks, failed, numerical);
-            pending_          = ++transaction_;
-            lane_.phase       = Phase::Pending;
-            PendingBatch batch;
-            batch.owner_              = this;
-            batch.transaction_        = pending_;
-            batch.token_              = pending_token_;
-            batch.constraint_failed_  = failed;
-            batch.token_domain_failed_ = numerical;
-            batch.timing_             = out.timing;
-            out.pending.emplace(std::move(batch));
+            const TokenId token = sample_row(slot, 0, masks, failed, numerical);
+            out.pending.emplace(open_pending(std::span<const std::uint32_t>(&slot, 1), std::span<const TokenId>(&token, 1),
+                                             std::span<const bool>(&failed, 1), std::span<const bool>(&numerical, 1), out.timing));
         }
         out.timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), out.timing.device_wait_ns);
-        lane_.prefill_seconds += seconds_between(start, Clock::now());
+        l.prefill_seconds += seconds_between(start, Clock::now());
         return out;
     } catch (...) {
         if (failed_timing != nullptr) { failed_timing->submit_host_ns += elapsed_ns(start); }
-        release_lane();
+        if (pending_ != 0 && in_pending(slot)) { pending_ = 0; }
+        release_slot(slot);
         throw;
     }
 }
@@ -350,33 +468,46 @@ ReplayProgress Program::advance_replay(SequenceHandle, runtime::ExecutionTiming*
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
     const auto start = Clock::now();
-    if (sequences.size() != 1 || budgets.size() != 1) { throw std::invalid_argument(options_.model_name + ": a decode round has one row (one lane)"); }
-    require_sequence(sequences[0]);
-    if (lane_.phase != Phase::Decode || pending_ != 0 || lane_.history.size() != lane_.state_tokens + 1ULL) {
-        throw std::logic_error(options_.model_name + ": decode row is not at a committed frontier");
+    if (single() && (sequences.size() != 1 || budgets.size() != 1)) {
+        throw std::invalid_argument(options_.model_name + ": a decode round has one row (one lane)");
     }
+    if (sequences.empty() || sequences.size() != budgets.size() || sequences.size() > lanes()) {
+        throw std::invalid_argument(options_.model_name + ": a decode round has one row per decoding lane, 1 to " + std::to_string(lanes()));
+    }
+    std::array<SlotRun, kMaximumConcurrency> runs{};
+    std::array<std::uint32_t, kMaximumConcurrency> row_slots{};
+    for (std::size_t r = 0; r < sequences.size(); ++r) {
+        require_sequence(sequences[r]);
+        const std::uint32_t slot = sequences[r].slot_;
+        const Lane& l            = slots_[slot].lane;
+        if (l.phase != Phase::Decode || pending_ != 0 || l.history.size() != l.state_tokens + 1ULL) {
+            throw std::logic_error(options_.model_name + ": decode row is not at a committed frontier");
+        }
+        if (std::find(row_slots.begin(), row_slots.begin() + static_cast<std::ptrdiff_t>(r), slot) != row_slots.begin() + static_cast<std::ptrdiff_t>(r)) {
+            throw std::invalid_argument(options_.model_name + ": a decode round names a lane twice");
+        }
+        row_slots[r] = slot;
+        runs[r]      = {.slot = slot, .from = l.state_tokens, .to = l.state_tokens + 1ULL}; // the last committed token is the input
+    }
+    const std::span<const std::uint32_t> slots(row_slots.data(), sequences.size());
     try {
         runtime::ExecutionTiming timing;
         const auto wait = Clock::now();
-        run_forward(lane_.state_tokens, lane_.state_tokens + 1); // the last committed token is the input
+        run_forward(std::span<const SlotRun>(runs.data(), sequences.size()));
+        named(options_.model_name, [&] { forward_->read_logits(sequences.size(), options_.token_domain, host_logits_.data()); });
         timing.device_wait_ns = elapsed_ns(wait);
-        bool failed = false, numerical = false;
-        pending_token_        = sample_next(masks, failed, numerical);
-        pending_              = ++transaction_;
-        lane_.phase           = Phase::Pending;
+        std::array<TokenId, kMaximumConcurrency> tokens{};
+        std::array<bool, kMaximumConcurrency> failed{}, numerical{};
+        for (std::size_t r = 0; r < slots.size(); ++r) { tokens[r] = sample_row(slots[r], r, masks, failed[r], numerical[r]); }
         timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
-        lane_.decode_seconds += seconds_between(start, Clock::now());
-        PendingBatch batch;
-        batch.owner_             = this;
-        batch.transaction_       = pending_;
-        batch.token_             = pending_token_;
-        batch.constraint_failed_ = failed;
-        batch.token_domain_failed_ = numerical;
-        batch.timing_            = timing;
-        return batch;
+        const double seconds  = seconds_between(start, Clock::now());
+        for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
+        return open_pending(slots, std::span<const TokenId>(tokens.data(), slots.size()), std::span<const bool>(failed.data(), slots.size()),
+                            std::span<const bool>(numerical.data(), slots.size()), timing);
     } catch (...) {
         if (failed_timing != nullptr) { failed_timing->submit_host_ns += elapsed_ns(start); }
-        release_lane();
+        pending_ = 0;
+        for (const std::uint32_t slot : slots) { release_slot(slot); }
         throw;
     }
 }
@@ -385,39 +516,62 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
                                                        std::uint32_t stride, std::span<const std::optional<std::uint32_t>>,
                                                        runtime::ExecutionTiming* failed_timing) {
     const auto start = Clock::now();
-    if (sequences.size() != 1 || stride == 0 || tokens.size() != stride) {
+    if (sequences.empty() || sequences.size() > lanes() || stride == 0 || tokens.size() != std::size_t{stride} * sequences.size() ||
+        (single() && sequences.size() != 1)) {
         throw std::invalid_argument(options_.model_name + ": forced tokens do not match their row");
     }
-    require_sequence(sequences[0]);
-    if (lane_.phase != Phase::Decode || pending_ != 0 || lane_.history.size() != lane_.state_tokens + 1ULL ||
-        lane_.state_tokens + stride > options_.max_context) {
-        throw std::logic_error(options_.model_name + ": forced tokens on a lane that is not at a committed frontier");
+    std::array<SlotRun, kMaximumConcurrency> runs{};
+    std::array<std::uint32_t, kMaximumConcurrency> row_slots{};
+    for (std::size_t r = 0; r < sequences.size(); ++r) {
+        require_sequence(sequences[r]);
+        const std::uint32_t slot = sequences[r].slot_;
+        const Lane& l            = slots_[slot].lane;
+        if (l.phase != Phase::Decode || pending_ != 0 || l.history.size() != l.state_tokens + 1ULL ||
+            l.state_tokens + stride > options_.max_context) {
+            throw std::logic_error(options_.model_name + ": forced tokens on a lane that is not at a committed frontier");
+        }
+        if (std::find(row_slots.begin(), row_slots.begin() + static_cast<std::ptrdiff_t>(r), slot) != row_slots.begin() + static_cast<std::ptrdiff_t>(r)) {
+            throw std::invalid_argument(options_.model_name + ": forced tokens name a lane twice");
+        }
+        row_slots[r] = slot;
+        runs[r]      = {.slot = slot, .from = l.state_tokens, .to = l.state_tokens + std::size_t{stride}};
     }
     for (const TokenId token : tokens) {
         if (token < 0 || static_cast<std::uint32_t>(token) >= options_.token_domain) { throw std::invalid_argument("forced token outside the domain"); }
     }
+    const std::span<const std::uint32_t> slots(row_slots.data(), sequences.size());
     try {
         // The model reads the pending input token and every forced token but the last, which becomes the
         // next decode input.
-        lane_.history.insert(lane_.history.end(), tokens.begin(), tokens.end());
-        for (const TokenId token : tokens) { ++lane_.generated[token]; }
-        run_forward(lane_.state_tokens, lane_.state_tokens + stride);
+        for (std::size_t r = 0; r < slots.size(); ++r) {
+            Lane& l         = slots_[slots[r]].lane;
+            const auto row = tokens.subspan(r * stride, stride);
+            l.history.insert(l.history.end(), row.begin(), row.end());
+            for (const TokenId token : row) { ++l.generated[token]; }
+        }
+        if (std::size_t{stride} * slots.size() <= options_.prefill_chunk) {
+            run_forward(std::span<const SlotRun>(runs.data(), slots.size()));
+        } else {
+            for (std::size_t r = 0; r < slots.size(); ++r) { run_forward(std::span<const SlotRun>(&runs[r], 1)); }
+        }
         runtime::ExecutionTiming timing;
         timing.submit_host_ns = elapsed_ns(start);
-        lane_.decode_seconds += seconds_between(start, Clock::now());
+        const double seconds  = seconds_between(start, Clock::now());
+        for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
         return timing;
     } catch (...) {
         if (failed_timing != nullptr) { failed_timing->submit_host_ns += elapsed_ns(start); }
-        release_lane();
+        for (const std::uint32_t slot : slots) { release_slot(slot); }
         throw;
     }
 }
 
-GenerationTimings Program::timings() const {
+GenerationTimings Program::timings(std::uint32_t slot) const {
+    const Lane& l = slots_[slot].lane;
     GenerationTimings out;
-    out.prefill_seconds     = lane_.prefill_seconds;
-    out.decode_seconds      = lane_.decode_seconds;
-    out.first_token_seconds = lane_.first_token_seconds;
+    out.prefill_seconds     = l.prefill_seconds;
+    out.decode_seconds      = l.decode_seconds;
+    out.first_token_seconds = l.first_token_seconds;
     return out;
 }
 
@@ -427,32 +581,44 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
     if (pending.owner_ != this || pending.transaction_ != pending_ || pending_ == 0) {
         throw std::logic_error(options_.model_name + ": commit of a foreign or stale pending batch");
     }
-    if (decisions.size() != 1) { throw std::logic_error(options_.model_name + ": commit decisions are not row aligned"); }
-    const auto& d                = decisions[0];
-    const bool constraint_failed = pending.constraint_failed_ || pending.token_domain_failed_;
-    pending.owner_               = nullptr;
-    pending_                     = 0;
-    CommitResult out;
-    out.row_count = 1;
-    if (d.cancelled || d.failed) {
-        if ((d.cancelled && d.failed) || (!d.cancelled && d.failed != constraint_failed) || d.accepted_tokens != 0 || !d.terminal) {
-            release_lane();
-            throw std::logic_error(options_.model_name + ": pending decision is invalid");
-        }
-        out.rows[0].timings     = timings();
-        out.rows[0].disposition = d.failed ? runtime::CommitDisposition::FailedReleased : runtime::CommitDisposition::CancelledReleased;
-        release_lane();
-    } else {
-        if (d.accepted_tokens != 1) {
-            release_lane();
+    const std::size_t rows = pending.rows_;
+    if (decisions.size() != rows) { throw std::logic_error(options_.model_name + ": commit decisions are not row aligned"); }
+    pending.owner_ = nullptr;
+    pending_       = 0;
+    const auto release_all = [&] {
+        for (std::size_t r = 0; r < rows; ++r) { release_slot(pending.slots_[r]); }
+    };
+    for (std::size_t r = 0; r < rows; ++r) {
+        const auto& d                = decisions[r];
+        const bool constraint_failed = pending.constraint_failed_[r] || pending.token_domain_failed_[r];
+        if (d.cancelled || d.failed) {
+            if ((d.cancelled && d.failed) || (!d.cancelled && d.failed != constraint_failed) || d.accepted_tokens != 0 || !d.terminal) {
+                release_all();
+                throw std::logic_error(options_.model_name + ": pending decision is invalid");
+            }
+        } else if (d.accepted_tokens != 1) {
+            release_all();
             throw std::logic_error(options_.model_name + ": a row commits exactly one token");
         }
-        if (lane_.history.size() == lane_.prompt_tokens) { lane_.first_token_seconds = seconds_between(lane_.admitted, Clock::now()); }
-        lane_.history.push_back(pending_token_);
-        ++lane_.generated[pending_token_];
-        lane_.phase             = d.terminal ? Phase::Finishable : Phase::Decode;
-        out.rows[0].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
-        out.rows[0].timings     = timings();
+    }
+    CommitResult out;
+    out.row_count = rows;
+    for (std::size_t r = 0; r < rows; ++r) {
+        const auto& d            = decisions[r];
+        const std::uint32_t slot = pending.slots_[r];
+        Lane& l                  = slots_[slot].lane;
+        if (d.cancelled || d.failed) {
+            out.rows[r].timings     = timings(slot);
+            out.rows[r].disposition = d.failed ? runtime::CommitDisposition::FailedReleased : runtime::CommitDisposition::CancelledReleased;
+            release_slot(slot);
+            continue;
+        }
+        if (l.history.size() == l.prompt_tokens) { l.first_token_seconds = seconds_between(l.admitted, Clock::now()); }
+        l.history.push_back(l.pending_token);
+        ++l.generated[l.pending_token];
+        l.phase                 = d.terminal ? Phase::Finishable : Phase::Decode;
+        out.rows[r].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
+        out.rows[r].timings     = timings(slot);
     }
     out.timing.post_host_ns = elapsed_ns(start);
     return out;
@@ -460,62 +626,75 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
 
 DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
     DiscardResult out;
-    if (pending.owner_ != this || pending.transaction_ != pending_) { return out; }
+    if (pending.owner_ != this || pending.transaction_ != pending_ || pending_ == 0) { return out; }
     pending.owner_ = nullptr;
     pending_       = 0;
-    out.row_count  = 1;
-    release_lane();
+    out.row_count  = pending.rows_;
+    for (std::size_t r = 0; r < pending.rows_; ++r) { release_slot(pending.slots_[r]); }
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
 }
 
 FinishResult Program::finish(SequenceHandle sequence) noexcept {
     FinishResult out;
-    if (!valid(sequence) || lane_.phase != Phase::Finishable || pending_ != 0) { return out; }
-    out.timings = timings();
-    release_lane();
+    if (!valid(sequence) || slots_[sequence.slot_].lane.phase != Phase::Finishable || in_pending(sequence.slot_)) { return out; }
+    out.timings = timings(sequence.slot_);
+    release_slot(sequence.slot_);
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
 }
 
 AbortResult Program::abort(SequenceHandle sequence) noexcept {
     AbortResult out;
-    if (!valid(sequence) || pending_ != 0) { return out; }
-    out.timings = timings();
-    (void)cudaStreamSynchronize(device_.stream);
-    release_lane();
+    if (!valid(sequence) || in_pending(sequence.slot_)) { return out; }
+    out.timings = timings(sequence.slot_);
+    try {
+        forward_->synchronize();
+    } catch (...) {
+        drop_held(sequence.slot_); // a device fault: the slot's state is not what its held tokens say
+    }
+    release_slot(sequence.slot_);
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
 }
 
 void Program::fail_all_cleanup() noexcept {
-    (void)cudaStreamSynchronize(device_.stream);
-    drop_held();
-    pending_ = 0;
-    release_lane();
+    try {
+        forward_->synchronize();
+    } catch (...) {
+    }
+    pending_  = 0;
+    binding_  = std::nullopt;
+    for (std::uint32_t slot = 0; slot < lanes(); ++slot) {
+        drop_held(slot);
+        release_slot(slot);
+    }
 }
 
 PhysicalUsageSnapshot Program::physical_usage() const noexcept {
     PhysicalUsageSnapshot out;
-    out.capacity.state_slots   = 1;
-    out.capacity.main_kv_pages = (options_.max_context + kPageTokens - 1) / kPageTokens;
-    if (lane_.phase != Phase::Free) {
-        out.occupied.state_slots   = 1;
-        out.occupied.main_kv_pages = (std::max(lane_.extent, 1U) + kPageTokens - 1) / kPageTokens;
+    out.capacity.state_slots   = lanes();
+    out.capacity.main_kv_pages = pages(options_.max_context) * lanes();
+    for (const Slot& s : slots_) {
+        if (s.lane.phase == Phase::Free) { continue; }
+        ++out.occupied.state_slots;
+        out.occupied.main_kv_pages += pages(std::max(s.lane.extent, 1U));
     }
     return out;
 }
 
 MemorySummary Program::memory_summary() const noexcept {
     MemorySummary out;
-    out.device                      = device_.device;
+    out.device                      = options_.device;
     out.max_context                 = options_.max_context;
-    out.kv_capacity                 = options_.max_context;
-    out.kv_capacity_page_groups     = (options_.max_context + kPageTokens - 1) / kPageTokens;
+    out.kv_capacity                 = options_.max_context * lanes();
+    out.kv_capacity_page_groups     = pages(options_.max_context) * lanes();
     out.kv_capacity_max_page_groups = out.kv_capacity_page_groups;
     out.kv_cache                    = KvCacheStorage::BFloat16;
-    out.kv_payload_bytes            = forward_.device_bytes();
-    for (const auto& checkpoint : checkpoints_) { out.kv_payload_bytes += checkpoint.state.device_bytes(); }
+    out.kv_payload_bytes            = forward_->device_bytes();
+    for (const Slot& s : slots_) {
+        for (const auto& checkpoint : s.checkpoints) { out.kv_payload_bytes += checkpoint.state.device_bytes(); }
+    }
     return out;
 }
 

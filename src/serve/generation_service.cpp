@@ -335,6 +335,10 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.fit_context_floor        = options.fit_context_floor;
     engine_options.max_concurrency          = options.max_concurrency;
+    // NemoChonk batches decode across lanes, so without --max-concurrency it serves several requests at once.
+    if (!options.max_concurrency_given) {
+        engine_options.max_concurrency = std::max(options.max_concurrency, ninfer::artifact_default_max_concurrency(options.artifact_path));
+    }
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;

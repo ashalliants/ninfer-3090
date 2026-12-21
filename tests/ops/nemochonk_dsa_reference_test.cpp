@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 
@@ -265,6 +266,228 @@ void check_dsa(const json& c, int index) {
                 label.c_str(), selected.size(), worst);
 }
 
+// The batched oracle (forward_columns: per-column slot and position) against the single-sequence oracle (forward):
+// three sequences in two lane slots (the third reuses a slot from position 0, overwriting it), split into calls that
+// mix prefill rows and decode columns of different slots. Both are FP64 through the same functions, so selections
+// and outputs must agree exactly.
+void check_batched_equivalence() {
+    ref::Dims d;
+    d.top_k = 8;
+    const bool kv_fp8 = true, indexer_fp8 = true;
+    const int lens[3] = {30, 21, 17};
+    const int slot_of[3] = {0, 1, 1}; // sequence 2 reuses slot 1 after sequence 1
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    auto bf16_round = [](double x) { return bf16_of(static_cast<std::uint32_t>(codec::float_to_bits(static_cast<float>(x)) >> 16)); };
+    const std::size_t wq = static_cast<std::size_t>(d.n_heads) * d.head_dim, wk = static_cast<std::size_t>(d.head_dim),
+                      wqi = static_cast<std::size_t>(d.index_heads) * d.index_dim,
+                      wwi = static_cast<std::size_t>(d.index_heads), wik = static_cast<std::size_t>(d.index_dim);
+    struct Seq { ref::Vec q, k, v, qi, wi, ik; };
+    Seq seq[3];
+    for (int i = 0; i < 3; ++i) {
+        auto fill = [&](ref::Vec& x, std::size_t n) {
+            x.resize(n);
+            for (double& e : x) { e = bf16_round(dist(rng)); }
+        };
+        const auto n = static_cast<std::size_t>(lens[i]);
+        fill(seq[i].q, n * wq);
+        fill(seq[i].k, n * wk);
+        fill(seq[i].v, n * wk);
+        fill(seq[i].qi, n * wqi);
+        fill(seq[i].wi, n * wwi);
+        fill(seq[i].ik, n * wik);
+    }
+    // The single-sequence oracle, each sequence in one call.
+    ref::Vec want_out[3];
+    std::vector<std::vector<std::int32_t>> want_sel[3];
+    for (int i = 0; i < 3; ++i) {
+        ref::State st;
+        want_out[i] = ref::forward(st, seq[i].q, seq[i].k, seq[i].v, seq[i].qi, seq[i].wi, seq[i].ik, lens[i], kv_fp8,
+                                   indexer_fp8, d, &want_sel[i]);
+    }
+    // Calls: (sequence, first position, tokens) rows.
+    struct Row { int s, start, n; };
+    const std::vector<std::vector<Row>> calls = {
+        {{0, 0, 12}, {1, 0, 5}},          // two prefill rows
+        {{0, 12, 1}, {1, 5, 1}},          // decode of both lanes
+        {{1, 6, 15}, {0, 13, 1}},         // a prefill row and a decode column
+        {{0, 14, 16}},                    // sequence 0 to the end
+        {{2, 0, 9}},                      // sequence 2 takes slot 1 from position 0
+        {{2, 9, 1}},
+        {{2, 10, 7}},
+    };
+    ref::SlotCache cache = ref::make_slot_cache(2, 32, d);
+    bool good = true;
+    for (const auto& call : calls) {
+        ref::Vec q, k, v, qi, wi, ik;
+        std::vector<std::int32_t> col_slot, col_pos;
+        auto take = [](ref::Vec& dst, const ref::Vec& src, int from, int n, std::size_t w) {
+            dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(from * w), src.begin() + static_cast<std::ptrdiff_t>((from + n) * w));
+        };
+        for (const Row& r : call) {
+            take(q, seq[r.s].q, r.start, r.n, wq);
+            take(k, seq[r.s].k, r.start, r.n, wk);
+            take(v, seq[r.s].v, r.start, r.n, wk);
+            take(qi, seq[r.s].qi, r.start, r.n, wqi);
+            take(wi, seq[r.s].wi, r.start, r.n, wwi);
+            take(ik, seq[r.s].ik, r.start, r.n, wik);
+            for (int t = 0; t < r.n; ++t) {
+                col_slot.push_back(slot_of[r.s]);
+                col_pos.push_back(r.start + t);
+            }
+        }
+        std::vector<std::vector<std::int32_t>> sel;
+        const ref::Vec out = ref::forward_columns(cache, q, k, v, qi, wi, ik, col_slot, col_pos, kv_fp8, indexer_fp8, d, &sel);
+        std::size_t col = 0;
+        for (const Row& r : call) {
+            for (int t = 0; t < r.n; ++t, ++col) {
+                const auto p = static_cast<std::size_t>(r.start + t);
+                good &= sel[col] == want_sel[r.s][p];
+                good &= std::equal(out.begin() + static_cast<std::ptrdiff_t>(col * wq), out.begin() + static_cast<std::ptrdiff_t>((col + 1) * wq),
+                                   want_out[r.s].begin() + static_cast<std::ptrdiff_t>(p * wq));
+            }
+        }
+    }
+    // A column outside the cache is skipped: nothing stored, nothing selected.
+    {
+        std::vector<std::vector<std::int32_t>> sel;
+        const ref::Vec z(wq, 0.0);
+        const ref::Vec before = cache.k[0];
+        const ref::Vec out = ref::forward_columns(cache, z, ref::Vec(wk, 1.0), ref::Vec(wk, 1.0), ref::Vec(wqi, 1.0),
+                                                  ref::Vec(wwi, 1.0), ref::Vec(wik, 1.0), {0}, {32}, kv_fp8, indexer_fp8, d, &sel);
+        good &= sel.size() == 1 && sel[0].empty() && cache.k[0] == before &&
+                std::all_of(out.begin(), out.end(), [](double x) { return x == 0.0; });
+    }
+    if (!good) {
+        fail("batched oracle (forward_columns) differs from the single-sequence oracle");
+        return;
+    }
+    ok("batched oracle: 3 sequences in 2 slots, mixed prefill/decode calls, slot reuse = single-sequence oracle exactly");
+}
+
+// The kernels' fast E4M3 read (e4m3x4_scaled / e4m3x4_half_scaled in nemochonk_dsa.cu): the code's low 7 bits at
+// FP16 bits 7..13 and its sign at bit 15 are an FP16 equal to the code's value times 2^-8. Every code but NaN.
+double fp16_value(std::uint16_t h) {
+    const int e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    const double mag = e == 0 ? std::ldexp(m, -24) : std::ldexp(1024 + m, e - 25);
+    return (h & 0x8000) ? -mag : mag;
+}
+
+void check_fast_e4m3_read() {
+    for (int c = 0; c < 256; ++c) {
+        if ((c & 0x7f) == 0x7f) { continue; }
+        // The kernel builds the word with __byte_perm(w, 0, 0x1404) (code at bits 8..15), then
+        // (x & 0x8000) | ((x & 0x7f00) >> 1).
+        const std::uint32_t x = static_cast<std::uint32_t>(c) << 8;
+        const auto h          = static_cast<std::uint16_t>((x & 0x8000u) | ((x & 0x7f00u) >> 1));
+        if (fp16_value(h) != std::ldexp(ref::e4m3_value(static_cast<std::uint8_t>(c)), -8) ||
+            std::signbit(fp16_value(h)) != ((c & 0x80) != 0)) {
+            fail("fast E4M3 read at code " + std::to_string(c));
+            return;
+        }
+    }
+    ok("fast E4M3 read: every code's FP16 image is its value * 2^-8 exactly (sign included)");
+}
+
+// FP32 round toward zero of an exactly representable double sum (the tensor-core model below).
+float round_to_zero(double x) {
+    float f = static_cast<float>(x);
+    if (std::abs(static_cast<double>(f)) > std::abs(x)) { f = std::nextafter(f, 0.0f); }
+    return f;
+}
+
+// The pessimistic adder: every term truncated (toward zero) to the FP32 grid of the largest one (24 significant
+// bits at its exponent, no guard bits), then summed exactly.
+double aligned_sum(const double* terms, int n) {
+    double big = 0.0;
+    for (int i = 0; i < n; ++i) { big = std::max(big, std::abs(terms[i])); }
+    if (big == 0.0) { return 0.0; }
+    int e = 0;
+    (void)std::frexp(big, &e);
+    const double ulp = std::ldexp(1.0, e - 24);
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) { sum += std::trunc(terms[i] / ulp) * ulp; }
+    return sum;
+}
+
+// The indexer scores in the two FP32 evaluation orders the kernels use, against the FP64 oracle, at the model's
+// shapes over FP8-coded random data: the SIMT order (fmaf over the 128 dims of each head, query values times key
+// codes, then the scales) and a pessimistic model of the tensor-core order (per head, groups of 8 exact products of
+// the codes and the FP32 accumulator aligned to the largest of them with truncation, summed, and truncated toward
+// zero to FP32 after each group: coarser than published analyses of Ampere's FP32-accumulating HMMA find; then the
+// power-of-two scales). Both must stay inside the GPU test's
+// score bound, 132 * 2^-24 * (sum of |terms|); the selections they lead to are compared to the FP64 top-k.
+void check_score_orders() {
+    ref::Dims d;
+    const int n = 6000, top_k = 2048;
+    std::mt19937 rng(31);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    auto bf16_round = [](double x) { return bf16_of(static_cast<std::uint32_t>(codec::float_to_bits(static_cast<float>(x)) >> 16)); };
+    ref::Vec qi(static_cast<std::size_t>(d.index_heads) * d.index_dim), wi(static_cast<std::size_t>(d.index_heads)),
+        keys(static_cast<std::size_t>(n) * d.index_dim);
+    for (double& x : qi) { x = bf16_round(normal(rng)); }
+    for (double& x : wi) { x = bf16_round(normal(rng)); }
+    for (int s = 0; s < n; ++s) {
+        const double row_scale = std::exp(normal(rng)); // keys of varied magnitude
+        for (int i = 0; i < d.index_dim; ++i) { keys[static_cast<std::size_t>(s) * d.index_dim + i] = bf16_round(row_scale * normal(rng)); }
+    }
+    const ref::Coded qc = ref::code_blocks(qi, static_cast<std::size_t>(d.index_dim), ref::kIndexerAmaxFloor);
+    const ref::Coded kc = ref::code_blocks(keys, static_cast<std::size_t>(d.index_dim), ref::kIndexerAmaxFloor);
+    const ref::Vec qd = ref::dequantize(qc, static_cast<std::size_t>(d.index_dim));
+    const ref::Vec kd = ref::dequantize(kc, static_cast<std::size_t>(d.index_dim));
+    const ref::Vec want = ref::index_scores(qd.data(), wi.data(), kd, n, d);
+    const ref::Vec mags = ref::index_score_magnitudes(qd.data(), wi.data(), kd, n, d);
+    const float inv_sqrt = 22.627416997969522f;
+    ref::Vec simt(static_cast<std::size_t>(n)), tc(static_cast<std::size_t>(n));
+    double worst_simt = 0.0, worst_tc = 0.0;
+    for (int s = 0; s < n; ++s) {
+        const auto ss = static_cast<std::size_t>(s);
+        const float key_scale = static_cast<float>(std::ldexp(1.0, kc.exponents[ss]));
+        float score_simt = 0.0f, score_tc = 0.0f;
+        for (int h = 0; h < d.index_heads; ++h) {
+            const float w = static_cast<float>(wi[static_cast<std::size_t>(h)]) / inv_sqrt;
+            const float q_scale = static_cast<float>(std::ldexp(1.0, qc.exponents[static_cast<std::size_t>(h)]));
+            float acc_simt = 0.0f, acc_tc = 0.0f;
+            for (int g = 0; g < d.index_dim; g += 8) {
+                double terms[9]; // 8 exact products of two E4M3 values, and the accumulator
+                for (int i = g; i < g + 8; ++i) {
+                    const double qv = ref::e4m3_value(qc.codes[static_cast<std::size_t>(h) * d.index_dim + i]);
+                    const double kv = std::ldexp(ref::e4m3_value(kc.codes[ss * d.index_dim + i]), -8);
+                    acc_simt = std::fma(static_cast<float>(kv), static_cast<float>(qv) * q_scale, acc_simt);
+                    terms[i - g] = qv * kv;
+                }
+                terms[8] = acc_tc;
+                acc_tc   = round_to_zero(aligned_sum(terms, 9));
+            }
+            const float dot_simt = acc_simt * (key_scale * 256.0f);
+            const float dot_tc   = acc_tc * q_scale * (key_scale * 256.0f);
+            score_simt = std::fma(w, std::max(dot_simt, 0.0f), score_simt);
+            score_tc   = std::fma(w, std::max(dot_tc, 0.0f), score_tc);
+        }
+        simt[ss] = score_simt;
+        tc[ss]   = score_tc;
+        const double unit = std::ldexp(1.0, -24) * mags[ss] + 1e-300;
+        worst_simt = std::max(worst_simt, std::abs(score_simt - want[ss]) / unit);
+        worst_tc   = std::max(worst_tc, std::abs(score_tc - want[ss]) / unit);
+    }
+    const std::vector<std::int32_t> sel_want = ref::select_top_k(want, n, top_k);
+    const std::vector<std::int32_t> sel_simt = ref::select_top_k(simt, n, top_k);
+    const std::vector<std::int32_t> sel_tc   = ref::select_top_k(tc, n, top_k);
+    auto differ = [&](const std::vector<std::int32_t>& a) {
+        std::vector<std::int32_t> common;
+        std::set_intersection(a.begin(), a.end(), sel_want.begin(), sel_want.end(), std::back_inserter(common));
+        return static_cast<int>(a.size() - common.size());
+    };
+    if (worst_simt > 132.0 || worst_tc > 132.0) {
+        fail("FP32 score orders: worst error " + std::to_string(worst_simt) + " (SIMT), " + std::to_string(worst_tc) +
+             " (tensor-core model) units of 2^-24 * magnitude, bound 132");
+        return;
+    }
+    std::printf("ok   FP32 score orders vs FP64 (6000 FP8 keys): worst %.2f (SIMT) and %.2f (tensor-core model) of 2^-24 x "
+                "magnitude (bound 132); top-%d differs from FP64 in %d / %d positions\n",
+                worst_simt, worst_tc, top_k, differ(sel_simt), differ(sel_tc));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -289,6 +512,9 @@ int main(int argc, char** argv) {
     check_blocks(g["fp8"]["blocks"]);
     check_codec_exhaustive();
     check_tie_rule();
+    check_batched_equivalence();
+    check_fast_e4m3_read();
+    check_score_orders();
     int index = 0;
     for (const auto& c : g["dsa"]) { check_dsa(c, index++); }
     std::printf("%s nemochonk_dsa_reference\n", failures ? "FAIL" : "OK");

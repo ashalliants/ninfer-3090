@@ -1,0 +1,227 @@
+#pragma once
+
+// Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
+//
+// Resident expert mode: every routed-expert record is addressable from the device at once, so a forward call never
+// sends expert ids to the host and a decode round can be one CUDA graph. The hottest records live in device frames,
+// every other one in pinned, mapped host memory (a RAM slot the experts kernel reads over PCIe in place). Nothing is
+// kept twice (expert_placement.h). The alternative, when the RAM does not hold every record, is the file-backed cache
+// (dsv4::FileExpertSource), which synchronizes once per MoE block.
+//
+// Device side:
+//   table      I64 [banks][experts]: each record's address (its frame, or its slot's mapped address); always complete.
+//              The experts kernel reads table + bank * experts as its record_ptrs.
+//   route log  I32 [banks][top_k * max_columns]: the router of bank b writes its ids [top_k, T] at b's row, in place
+//              (graph-safe: fixed addresses, no copy); after the call the used part goes to a pinned host twin.
+//
+// Round boundaries (before_call, at the start of every forward call; after_call at its end):
+//   1. the previous call's route log, if its download has completed (the Program reads the logits, which waits for
+//      the call, so a decode round's always has), steps the placement policy; a log not yet downloaded is skipped;
+//   2. moves whose copies have completed are published: the host table switches the record to its new place and the
+//      old place becomes free;
+//   3. new moves are planned into places freed at this or an earlier boundary;
+//   4. the table, if it changed, is uploaded on the compute stream by the SMs (upload_pinned: it does not queue behind
+//      the copy engines' promotions); an event recorded after it is what the copies wait for, so they start only
+//      after every call enqueued before this boundary (the last readers of the places they write) has finished;
+//   5. promotions copy slot -> frame on one copy stream, demotions frame -> slot on another (disjoint places, both
+//      directions of the bus at once); an event per stream marks the batch, published at a later boundary.
+// A record is visible at its new place only after its copy has completed, and outputs are placement-invariant (the
+// kernel reads the same bytes from either place), so the timing of a move never changes a result.
+//
+// Partial residency (allocate() pinned fewer slots than records outside the frames): the other records stay in the
+// artifact file with a null table entry, and the forward calls fault_in() after each MoE block's router. Its kernel
+// (ops::nemochonk_expert_faults) returns at once when every routed record has a place; otherwise it posts the missing
+// ones to a mailbox in mapped pinned memory and waits on the device while a host thread here (the fault server)
+// evicts a slot's record for each (ExpertPlacement::fault), reads it from the file into that slot, and replies with
+// the table updates, which the kernel writes before the experts read the table. So a decode round stays one CUDA
+// graph with no host synchronization, and only a round that routes a record from the file waits for it.
+//   The server writes slots on the host, not in stream order, so it only ever takes a slot it has just evicted: when a
+//   request arrives every call before it on the stream has finished and the evicted record's entry is nulled before
+//   the stream goes on, so nothing can still read that slot. Slots freed at a boundary (a completed promotion) could
+//   still be read by a call enqueued before it; only the moves, whose copies wait for those calls, use them.
+//   The server spins only while a call is in flight (between before_call and the completion of the last after_call's
+//   event) and sleeps otherwise.
+
+#include "artifact/reader.h"
+#include "core/arena.h"
+#include "core/tensor.h"
+#include "models/dsv4/model.h"
+#include "models/nemochonk/execution/expert_placement.h"
+
+#include <cuda_runtime.h>
+
+#include "ninfer/ops/nemochonk_moe.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ninfer::models::nemochonk {
+
+struct ResidentExpertOptions {
+    std::uint32_t top_k       = 0; // routed entries per column
+    std::int32_t max_columns  = 0; // the widest forward call (sizes the route log)
+    // Moves per boundary and the slots they cycle through. A promotion's slot is free only once its copy completes,
+    // so the moves run at about spare_slots / 2 a call. On the real model 16 spare slots capped one lane at 8 moves a
+    // round and 80% VRAM hits; one lane needs 32 to 40 moves a round. Four lanes asking different questions need 128:
+    // 36%, 56% and 70% of routed records in VRAM with 8, 64 and 128 (190, 140 and 108 ms a round); 256 and 512 moved
+    // more records for 73% but ran slower (117 and 119 ms).
+    std::uint32_t spare_slots         = 256;
+    std::uint32_t moves_per_call      = 128;
+    std::uint32_t admissions_per_call = 128;
+    std::uint32_t halving_period      = 0;
+    // Partial residency: threads that read one fault's records from the artifact (the server is one of them).
+    std::uint32_t read_threads = 4;
+};
+
+// How many RAM slots allocate() pins.
+struct ResidentSlotBudget {
+    std::uint32_t max_slots = 0;     // at most this many (0: one per record outside the frames, plus the spare ones)
+    // When pinning fails part way: keep what was pinned, less give_back_bytes for the rest of the system, as a partial
+    // placement (if that is at least ExpertPlacement::min_partial_slots) instead of throwing.
+    bool partial_on_failure      = false;
+    std::uint64_t give_back_bytes = 0;
+};
+
+class ResidentExperts {
+public:
+    struct Stats {
+        std::uint64_t calls = 0, logs_observed = 0, logs_skipped = 0;
+        std::uint64_t routed = 0, hits = 0, promotions = 0, demotions = 0, drops = 0;
+        std::uint64_t fault_requests = 0, faults = 0; // partial residency: requests served, records read from the file
+        double fault_seconds = 0;                      // host time serving them (the stream waited as long)
+    };
+
+    // Allocates the table and the route log only (small); allocate() and load() add the records. `reader` and the
+    // banks' file layout (artifact_offset, record_stride) must outlive this.
+    ResidentExperts(const artifact::Reader& reader, std::span<const dsv4::ExpertBank> banks, std::uint32_t experts,
+                    const ResidentExpertOptions& options);
+    ~ResidentExperts();
+    ResidentExperts(const ResidentExperts&)            = delete;
+    ResidentExperts& operator=(const ResidentExperts&) = delete;
+
+    // The record stride of the largest bank: what a frame and a slot hold.
+    [[nodiscard]] std::uint64_t slot_bytes() const noexcept { return slot_bytes_; }
+    [[nodiscard]] std::uint32_t keys() const noexcept { return banks_count_ * experts_; }
+    // Pinned bytes of the slots for `frames` frames (whole slots: what allocate(frames) pins).
+    [[nodiscard]] std::uint64_t pinned_bytes_for(std::uint32_t frames) const noexcept;
+
+    // Allocates `frames` device frames (clamped to the record count) and the RAM slots for every other record, or as
+    // `budget` allows (a partial placement, which starts the fault server). Throws std::runtime_error naming the size
+    // when an allocation fails beyond what the budget accepts (nothing stays allocated then).
+    void allocate(std::uint32_t frames, const ResidentSlotBudget& budget = {});
+    // Reads every record from the artifact into its initial place, bank after bank in file order, then uploads the
+    // complete table. `progress(done, total)` reports bytes. Synchronizes `stream`.
+    void load(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream);
+
+    // The forward's views. route_ids: where bank b's router writes its ids for a call of T columns (I32 [top_k, T]).
+    // record_table: bank b's I64 [experts] addresses (fixed; contents change only at boundaries).
+    [[nodiscard]] Tensor route_ids(std::uint32_t bank, std::int32_t columns) const;
+    [[nodiscard]] Tensor record_table(std::uint32_t bank) const;
+
+    // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
+    // the table lacks (see above). Nothing to enqueue when every record has a place.
+    void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+    [[nodiscard]] bool partial() const noexcept { return placement_ && placement_->partial(); }
+
+    // The boundary before a call (see above) and the route log's download after it. A call that fails between the
+    // two ends with abandon_call instead, so the fault server does not wait for an end that never comes.
+    void before_call(cudaStream_t stream);
+    void after_call(std::int32_t columns, cudaStream_t stream);
+    void abandon_call(cudaStream_t stream) noexcept;
+    // Waits for every copy in flight and publishes it (shutdown, tests). Uploads the table on `stream` if it changed.
+    void drain(cudaStream_t stream);
+
+    [[nodiscard]] std::uint32_t frames() const noexcept { return placement_ ? placement_->frames() : 0; }
+    [[nodiscard]] std::uint32_t slots() const noexcept { return placement_ ? placement_->slots() : 0; }
+    [[nodiscard]] std::uint64_t frame_bytes() const noexcept { return std::uint64_t(frames()) * slot_bytes_; }
+    [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return std::uint64_t(slots()) * slot_bytes_; }
+    // Device bytes besides the frames: the table and the route log.
+    [[nodiscard]] std::uint64_t table_bytes() const noexcept { return table_device_.bytes + route_device_.bytes; }
+    [[nodiscard]] Stats stats() const;
+    [[nodiscard]] const ExpertPlacement* placement() const noexcept { return placement_.get(); }
+
+private:
+    struct Batch {
+        std::vector<ExpertPlacement::Move> moves;
+        cudaEvent_t up   = nullptr; // promotions done
+        cudaEvent_t down = nullptr; // demotions done
+    };
+    void release() noexcept;
+    const std::uint8_t* frame_address(std::uint32_t frame) const noexcept;
+    std::uint8_t* slot_host(std::uint32_t slot) const noexcept;
+    const std::uint8_t* slot_device(std::uint32_t slot) const noexcept;
+    void set_entry(std::uint32_t key);
+    [[nodiscard]] const std::uint8_t* address(std::uint32_t key) const noexcept;
+    void serve_faults();
+    void serve(std::uint32_t request);
+    void stop_server() noexcept;
+    void publish();
+    void start_copies(cudaStream_t stream); // the planned moves' copies, after every call enqueued so far
+    void queue_settling(cudaStream_t stream); // freed_ behind the table upload just enqueued
+    void settle_ready();                      // the settling slots whose event has completed (mutex_ held)
+    void upload_table(cudaStream_t stream);
+    cudaEvent_t take_event();
+
+    const artifact::Reader& reader_;
+    std::vector<dsv4::ExpertBank> banks_;
+    std::uint32_t banks_count_ = 0, experts_ = 0;
+    ResidentExpertOptions options_;
+    std::uint64_t slot_bytes_ = 0;
+    std::size_t route_stride_ = 0; // ints per bank in the route log
+    std::unique_ptr<ExpertPlacement> placement_;
+
+    // Frames and slots come in chunks (one huge pinned or device allocation is what drivers refuse first).
+    static constexpr std::uint32_t kChunkRecords = 256;
+    std::vector<DeviceBuffer> frame_chunks_;
+    struct SlotChunk {
+        std::uint8_t* host   = nullptr;
+        std::uint8_t* device = nullptr;
+    };
+    std::vector<SlotChunk> slot_chunks_;
+
+    DeviceBuffer table_device_;
+    PinnedHostBuffer table_host_;
+    bool table_dirty_ = false;
+    DeviceBuffer route_device_;
+    PinnedHostBuffer route_host_;
+    std::int32_t route_columns_ = 0; // the columns of the download in flight (0: none)
+    cudaEvent_t route_event_ = nullptr, table_event_ = nullptr, boundary_event_ = nullptr;
+    cudaStream_t up_stream_ = nullptr, down_stream_ = nullptr;
+    std::vector<Batch> in_flight_;
+    std::vector<cudaEvent_t> spare_events_;
+    // Slots completed promotions freed (slot, release serial): the faults may write them once every call that could
+    // read them has finished, which an event after the next table upload tells (ExpertPlacement::settle).
+    struct Settling {
+        cudaEvent_t event = nullptr;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> slots;
+    };
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> freed_;
+    std::vector<Settling> settling_; // oldest first
+    std::vector<ExpertPlacement::Move> planned_;
+    Stats stats_;
+
+    // The placement, the host table and the stats are shared with the fault server.
+    mutable std::mutex mutex_;
+    // Partial residency's fault server.
+    ops::NemochonkExpertFaultMailbox* mailbox_host_   = nullptr; // mapped pinned
+    ops::NemochonkExpertFaultMailbox* mailbox_device_ = nullptr;
+    DeviceBuffer sequence_;                                       // the kernel's request counter
+    std::uint32_t served_ = 0;                                    // the last request answered
+    std::thread server_;
+    std::atomic<bool> stop_{false};
+    std::mutex wake_mutex_;
+    std::condition_variable wake_;
+    std::atomic<std::uint64_t> started_{0}, recorded_{0}; // calls begun; calls whose end event is recorded
+    cudaEvent_t call_end_ = nullptr;
+    std::string fault_error_; // the server's failure, rethrown by the next before_call (guarded by mutex_)
+};
+
+} // namespace ninfer::models::nemochonk
