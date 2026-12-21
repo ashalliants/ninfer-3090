@@ -46,6 +46,8 @@ struct Args {
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
     bool resident = false, profile = false;
     std::uint32_t verify = 0; // --verify T: replay the timed rounds' tokens T to a call (one lane)
+    std::uint32_t mtp    = 0; // --mtp K: greedy decoding with K MTP drafts a round (resident)
+    bool greedy          = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
     std::string prompt_ids;
@@ -81,13 +83,21 @@ Args parse(int argc, char** argv) {
         else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
         else if (arg == "--profile") { a.profile = true; }
         else if (arg == "--verify") { a.verify = std::stoul(next()); }
+        else if (arg == "--mtp") { a.mtp = std::stoul(next()); }
+        else if (arg == "--greedy") { a.greedy = true; }
         else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
         else { throw std::invalid_argument("unknown argument " + arg); }
     }
     if (a.artifact.empty()) { throw std::invalid_argument("usage: ninfer_nemochonk_decode_bench <model.ninfer> [options]"); }
     if (a.lanes < 1 || a.lanes > nc::kMaxSlots) { throw std::invalid_argument("--lanes must be 1 to 8"); }
     if (a.verify != 0 && (a.lanes != 1 || a.verify > 16)) { throw std::invalid_argument("--verify T takes one lane and T of 1 to 16"); }
+    if (a.mtp != 0 && (!a.resident || a.mtp > nc::kMaxDrafts || a.verify != 0)) { throw std::invalid_argument("--mtp K takes resident experts, K of 1 to 4"); }
+    if (a.mtp != 0) { a.greedy = true; }
     return a;
+}
+
+std::int32_t greedy_pick(const float* logits, std::int32_t vocab) {
+    return static_cast<std::int32_t>(std::max_element(logits, logits + vocab) - logits);
 }
 
 std::int32_t sample(const float* logits, std::int32_t vocab, std::mt19937& rng) {
@@ -120,7 +130,7 @@ int main(int argc, char** argv) try {
     }
 
     ninfer::artifact::Reader reader(args.artifact);
-    auto plan = nc::plan_load(reader);
+    auto plan = nc::plan_load(reader, args.mtp != 0);
     ninfer::DeviceContext device(0);
     const auto t_load = std::chrono::steady_clock::now();
     auto model          = nc::materialize_model(std::move(plan), device, nullptr);
@@ -128,8 +138,8 @@ int main(int argc, char** argv) try {
     cudaStream_t stream = device.stream;
     std::printf("weights loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count());
 
-    const nc::ForwardLimits limits{.max_context = args.prompt + args.warmup + args.rounds + 16, .max_chunk = std::max({args.prompt, args.lanes, args.verify}),
-                                   .slots = args.lanes};
+    const nc::ForwardLimits limits{.max_context = args.prompt + (args.warmup + args.rounds) * (args.mtp + 1) + 16, .max_chunk = std::max({args.prompt, args.lanes, args.verify}),
+                                   .slots = args.lanes, .drafts = args.mtp};
     const auto free_vram = [] {
         std::size_t free = 0, total = 0;
         cudaMemGetInfo(&free, &total);
@@ -215,10 +225,52 @@ int main(int argc, char** argv) try {
         const nc::ForwardRow row{.slot = std::int32_t(lane), .start = 0, .tokens = prompt};
         const ninfer::Tensor& out = forward->run(std::span<const nc::ForwardRow>(&row, 1));
         download(out, std::size_t(vocab));
-        next[lane] = sample(logits.data(), vocab, rng.back());
+        next[lane] = args.greedy ? greedy_pick(logits.data(), vocab) : sample(logits.data(), vocab, rng.back());
+    }
+
+    // --mtp: each lane's drafts for its next round, from the token it will run next.
+    const std::uint32_t K = args.mtp;
+    std::vector<std::int32_t> drafts(std::size_t(args.lanes) * K);
+    std::vector<std::uint64_t> accepted(K + 1, 0);
+    std::uint64_t produced = 0;
+    const auto draft_all = [&] {
+        std::vector<std::int32_t> slots(args.lanes);
+        for (std::uint32_t lane = 0; lane < args.lanes; ++lane) { slots[lane] = std::int32_t(lane); }
+        forward->draft(slots, next, std::int32_t(K), drafts.data());
+    };
+    if (K != 0) {
+        draft_all();
+        logits.resize(std::size_t(vocab) * args.lanes * (K + 1));
     }
 
     const auto round = [&] {
+        if (K != 0) {
+            // A verify row per lane, the greedy picks against its drafts, the accepted columns kept, new drafts.
+            std::vector<std::vector<std::int32_t>> tokens(args.lanes);
+            std::vector<nc::ForwardRow> rows;
+            for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
+                tokens[lane].push_back(next[lane]);
+                tokens[lane].insert(tokens[lane].end(), drafts.begin() + std::ptrdiff_t(lane * K), drafts.begin() + std::ptrdiff_t((lane + 1) * K));
+                rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = tokens[lane]});
+            }
+            const ninfer::Tensor& out = forward->verify(rows);
+            download(out, std::size_t(vocab) * args.lanes * (K + 1));
+            for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
+                const float* column = logits.data() + std::size_t(lane) * (K + 1) * vocab;
+                std::uint32_t a = 0;
+                for (;; ++a) {
+                    const std::int32_t pick = greedy_pick(column + std::size_t(a) * vocab, vocab);
+                    if (a < K && pick == drafts[lane * K + a]) { continue; }
+                    next[lane] = pick;
+                    break;
+                }
+                forward->keep(std::int32_t(lane), std::int32_t(a + 1));
+                ++accepted[a];
+                produced += a + 1;
+            }
+            draft_all();
+            return;
+        }
         std::vector<nc::ForwardRow> rows;
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
             rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = std::span(&next[lane], 1)});
@@ -226,11 +278,15 @@ int main(int argc, char** argv) try {
         const ninfer::Tensor& out = forward->run(rows);
         download(out, logits.size());
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
-            next[lane] = sample(logits.data() + std::size_t(lane) * vocab, vocab, rng[lane]);
+            const float* column = logits.data() + std::size_t(lane) * vocab;
+            next[lane]          = args.greedy ? greedy_pick(column, vocab) : sample(column, vocab, rng[lane]);
         }
+        produced += args.lanes;
     };
     for (std::uint32_t i = 0; i < args.warmup; ++i) { round(); }
     if (file) { file->reset_stats(); }
+    produced = 0;
+    std::fill(accepted.begin(), accepted.end(), 0);
     const nc::ResidentExperts::Stats before = resident ? resident->stats() : nc::ResidentExperts::Stats{};
     // --verify: the tokens the timed rounds run, from a checkpoint before them.
     dsv4::ForwardCheckpoint start;
@@ -264,6 +320,15 @@ int main(int argc, char** argv) try {
     double total = 0;
     for (double v : ms) { total += v; }
     const double median = sorted[sorted.size() / 2];
+    if (K != 0 || args.greedy) {
+        std::printf("greedy%s: %.2f tokens a round, %.2f tok/s in total (mean round)", K != 0 ? " with MTP" : "",
+                    double(produced) / double(ms.size()), 1000.0 * double(produced) / total);
+        if (K != 0) {
+            std::printf("; drafts accepted per lane-round:");
+            for (std::uint32_t a = 0; a <= K; ++a) { std::printf(" %u: %llu", a, static_cast<unsigned long long>(accepted[a])); }
+        }
+        std::printf("\n");
+    }
     std::printf("lanes %u, %u rounds: median %.2f ms (p10 %.2f, p90 %.2f), mean %.2f ms; %.2f tok/s per lane, %.2f tok/s total "
                 "(median)%s\n",
                 args.lanes, args.rounds, median, sorted[sorted.size() / 10], sorted[sorted.size() * 9 / 10], total / double(ms.size()),
