@@ -113,7 +113,9 @@ sha256sum --check SHA256SUMS
 
 The repository also holds
 [`nemochonk-mxfp4.ninfer.conversion.json`](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090/blob/cf8e8183b97d1158ed2d73a0025a08dcf0506689/nemochonk-mxfp4.ninfer.conversion.json),
-the converter's report (every object, its source tensors, format and method), and
+the converter's report (every object, its source tensors, format and method; not fetched by the download
+scripts, so not in `SHA256SUMS`: its SHA-256 is
+`32cf51c4df6a7e8f0830183aec3a7f9265d9d8c968db941aa4b570da66510bef`), and
 [`artifact-manifest.json`](artifact-manifest.json), the inventory and provenance.
 
 ## Run it

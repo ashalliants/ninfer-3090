@@ -822,7 +822,7 @@ exit /b 2
 :nemochonk_spec_done
 set "LANES=4"
 if "%NINFER_CONCURRENCY%"=="" goto :nemochonk_lanes_done
-for %%L in (1 2 3 4 5 6 7 8) do if "%NINFER_CONCURRENCY%"=="%%L" set "LANES=%%L" & goto :nemochonk_lanes_done
+for %%L in (1 2 3 4 5 6 7 8) do if "%NINFER_CONCURRENCY%"=="%%L" (set "LANES=%%L" & goto :nemochonk_lanes_done)
 echo nemochonk serves 1 to 8 requests at once: NINFER_CONCURRENCY must be 1 to 8, got %NINFER_CONCURRENCY% 1>&2
 exit /b 2
 :nemochonk_lanes_done
@@ -835,6 +835,17 @@ if /i "%NINFER_VISION%"=="on" (
 echo NINFER_VISION must be on or off, got %NINFER_VISION% 1>&2
 exit /b 2
 :nemochonk_vision_done
+rem The tuned block's variables would be dropped without a word here; the route refuses what they turn on
+rem (plan_single_lane_options), so the launcher refuses them first. `if defined` leaves a path unexpanded.
+for %%V in (NINFER_CONTEXT_STORE NINFER_CONTEXT_STORE_MAX_GIB NINFER_HOST_CONTEXT_MIB NINFER_HOST_CACHE_PERCENT NINFER_HOST_CACHE_RESERVE_MIB NINFER_HOST_CACHE_MAX_MIB NINFER_CONTEXT_NVME_MIB) do (
+  if defined %%V (
+    echo nemochonk has no context cache or context store: clear %%V 1>&2
+    exit /b 2
+  )
+)
+for %%V in (NINFER_AUTO_HOST_CACHE NINFER_MLP_A8_DECODE NINFER_NUMERIC_TRIPWIRE) do (
+  if defined %%V call :nemochonk_off_only %%V || exit /b 2
+)
 set "PROFILE_FILE=%PROFILES_DIR%\nemochonk-tuned.json"
 call :read_profile || exit /b 1
 set "CONTEXT=32768"
@@ -846,6 +857,7 @@ exit /b 2
 :nemochonk_kv_done
 call :tuned_overrides
 set "PROFILE_ARGS=--max-concurrency %LANES% --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%"
+if not "%NINFER_MAX_OUTPUT_TOKENS%"=="" set "PROFILE_ARGS=%PROFILE_ARGS% --max-output-tokens %NINFER_MAX_OUTPUT_TOKENS%"
 set "LABEL=%LANES% requests at once  ^|  context %CONTEXT% each  ^|  FP8 attention  ^|  no speculation  ^|  text only"
 set "PREFILL_NOTE=Routed experts (44.6 GiB) are pinned in VRAM and RAM as far as the RAM allows (the startup log says how many); the rest are read from the model file when routed: keep the model on NVMe"
 call :reasoning_loop_guard || exit /b 2
@@ -1264,6 +1276,13 @@ if not "%NINFER_KV_DTYPE%"=="" set "OVERRIDE_ARGS=%OVERRIDE_ARGS% --kv-dtype %NI
 if /i not "%SPEC%"=="none" if not "%NINFER_DRAFT_TOKENS%"=="" set "OVERRIDE_ARGS=%OVERRIDE_ARGS% --draft-tokens %NINFER_DRAFT_TOKENS%"
 if not "%NINFER_PREFILL_CHUNK%"=="" set "OVERRIDE_ARGS=%OVERRIDE_ARGS% --prefill-chunk %NINFER_PREFILL_CHUNK%"
 exit /b 0
+
+:nemochonk_off_only
+rem %1 names an on/off variable nemochonk does not support: off passes, anything else stops the launch.
+call set "NEMOCHONK_SWITCH=%%%1%%"
+if /i "%NEMOCHONK_SWITCH%"=="off" exit /b 0
+echo nemochonk does not support %1 ^(got %NEMOCHONK_SWITCH%^): clear it 1>&2
+exit /b 2
 
 :reasoning_loop_guard
 rem Reasoning-loop guard (--reasoning-loop): off unless asked for, on every model's tuned profile. It

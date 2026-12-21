@@ -1977,6 +1977,9 @@ values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) reach the template o
 - `medium` and `high` run as `high`;
 - `xhigh` and `max` run as `xhigh`.
 
+Muse Glimmer 1.5 cannot turn thinking off: `none`, `minimal`, `--no-thinking` and
+`enable_thinking: false` all run as `low`, so a reply may still contain reasoning.
+
 `--reasoning-effort minimal|low|medium|high|xhigh|max` sets the effort of every thinking-enabled
 request that states none on any endpoint, collapsed onto the same rungs. A request effort
 (`reasoning_effort`, Responses `reasoning.effort`, Anthropic `output_config.effort`, or

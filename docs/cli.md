@@ -93,6 +93,10 @@ Omitted thinking and effort options use the selected template's defaults. `--no-
 `--reasoning-effort none` requests disabled thinking; other effort values cannot be combined with
 `--no-thinking`. The template interprets the selected effort.
 
+Muse Glimmer 1.5 cannot turn thinking off. With `--no-thinking` or `--reasoning-effort none` it runs at
+its lowest effort, `low`, and may still reason before it answers. The CLI prints a warning when the
+selected chat template has no way to disable thinking.
+
 `--thinking-budget N` places a positive upper bound on accepted model-origin tokens while the
 new-turn Qwen thinking block remains open. If the model has not emitted `</think>` at that exact
 boundary, Engine appends [Qwen's canonical early-close guidance](https://github.com/QwenLM/Qwen3/blob/main/docs/source/getting_started/thinking_budget.md)

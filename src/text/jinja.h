@@ -59,6 +59,9 @@ public:
     explicit JinjaTemplate(std::string source, std::string source_name);
     TemplateOutput render(const nlohmann::ordered_json& context,
                           const TemplateRenderOptions& options = {}) const;
+    // Whether an expression in the template reads the variable from the render input. Comments, plain text, string
+    // literals, and names the template itself binds (assignments, loop variables, macro parameters) do not count.
+    [[nodiscard]] bool reads_variable(const std::string& name) const;
 
 private:
     struct Impl;
