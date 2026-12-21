@@ -85,6 +85,76 @@ void inspect_glimmer_messages(const text::TemplateOutput& output, PromptLayout& 
     }
 }
 
+// Mistral 5 (tools/chat_templates/mistral5.jinja): `[SYSTEM_PROMPT]..[/SYSTEM_PROMPT]`, `[INST]..[/INST]` and
+// `[TOOL_RESULTS]..[/TOOL_RESULTS]` blocks, and the assistant's turn between an `[/INST]` or `[/TOOL_RESULTS]`
+// and its `</s>`. The generation prompt is the bare end of a user or tool block: the model writes `[THINK]`
+// itself, so a new turn does not start in reasoning; a continued turn does only when its `[THINK]` is open.
+constexpr std::string_view kMistralSystem      = "[SYSTEM_PROMPT]";
+constexpr std::string_view kMistralSystemClose = "[/SYSTEM_PROMPT]";
+constexpr std::string_view kMistralUser        = "[INST]";
+constexpr std::string_view kMistralUserClose   = "[/INST]";
+constexpr std::string_view kMistralTool        = "[TOOL_RESULTS]";
+constexpr std::string_view kMistralToolClose   = "[/TOOL_RESULTS]";
+constexpr std::string_view kMistralEos         = "</s>";
+constexpr std::string_view kMistralThink       = "[THINK]";
+constexpr std::string_view kMistralThinkClose  = "[/THINK]";
+
+void inspect_mistral_messages(const text::TemplateOutput& output, PromptLayout& result) {
+    const std::string_view source = output.text;
+    struct Block {
+        std::string_view open;
+        std::string_view close;
+        ChatRole role;
+    };
+    constexpr Block kBlocks[] = {{kMistralSystem, kMistralSystemClose, ChatRole::System},
+                                 {kMistralUser, kMistralUserClose, ChatRole::User},
+                                 {kMistralTool, kMistralToolClose, ChatRole::Tool}};
+    const auto next_block = [&](std::size_t from) {
+        std::size_t best = std::string::npos;
+        const Block* kind = nullptr;
+        for (const Block& block : kBlocks) {
+            const auto at = find_marker(output, block.open, from);
+            if (at < best) {
+                best = at;
+                kind = &block;
+            }
+        }
+        return std::pair{best, kind};
+    };
+    // The assistant turn that follows a user or tool block ending at `from`, if any.
+    const auto assistant_after = [&](std::size_t from, std::size_t next) {
+        const auto limit = next == std::string::npos ? source.size() : next;
+        const auto eos   = find_marker(output, kMistralEos, from);
+        const bool closed = eos != std::string::npos && eos < limit;
+        if (!closed && next != std::string::npos) return; // a tool block straight after: no assistant text
+        const auto content_end = closed ? eos : limit;
+        const auto end         = closed ? eos + kMistralEos.size() : content_end;
+        result.messages.push_back({ChatRole::Assistant, from, from, content_end, end, closed});
+        result.execution_boundaries.push_back(from);
+        const auto body       = source.substr(from, content_end - from);
+        const bool opens      = body.starts_with(kMistralThink) && template_bytes(output, from, from + kMistralThink.size());
+        const auto think_end  = opens ? find_marker(output, kMistralThinkClose, from) : std::string::npos;
+        const bool think_done = think_end != std::string::npos && think_end < content_end;
+        if (think_done) result.execution_boundaries.push_back(think_end + kMistralThinkClose.size());
+        if (!closed) result.starts_in_reasoning = opens && !think_done;
+    };
+    for (auto [pos, kind] = next_block(0); kind != nullptr;) {
+        const auto content_begin = pos + kind->open.size();
+        const auto close         = find_marker(output, kind->close, content_begin);
+        auto [next, next_kind]   = next_block(content_begin);
+        const bool closed        = close != std::string::npos && (next == std::string::npos || close < next);
+        const auto content_end   = closed ? close : next == std::string::npos ? source.size() : next;
+        const auto end           = closed ? close + kind->close.size() : content_end;
+        result.messages.push_back({kind->role, pos, content_begin, content_end, end, closed});
+        if (closed && kind->role != ChatRole::System) {
+            // After a user or tool block, the text up to the next block (or the end) is the assistant's turn.
+            if (next_kind == nullptr || next > end) assistant_after(end, next);
+        }
+        pos  = next;
+        kind = next_kind;
+    }
+}
+
 } // namespace
 
 std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& output,
@@ -185,6 +255,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         result.starts_in_reasoning = true;
     }
     if (result.messages.empty()) inspect_glimmer_messages(output, result);
+    if (result.messages.empty()) inspect_mistral_messages(output, result);
 
     // Each media input contributes one complete Qwen placeholder in input order.
     for (std::size_t pos = 0; pos < source.size();) {

@@ -152,6 +152,9 @@ public:
         // Muse Glimmer 1.5: low, medium, high and xhigh ("Reasoning strength" 8, 32, 256, 512; xhigh is its
         // default). It always reasons: none and minimal map to low, as does enable_thinking false with no effort.
         Glimmer,
+        // Mistral 5: low, high and max (high is its default). It always reasons: none, minimal and low map to low,
+        // medium and high to high, xhigh and max to max; enable_thinking false with no effort gets low.
+        Mistral5,
     };
 
 private:

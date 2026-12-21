@@ -87,6 +87,24 @@ void map_glimmer_efforts(Json& context) {
     }
 }
 
+// Mistral 5's template knows low, high and max (high is its default) and has no way to turn reasoning off.
+void map_mistral5_efforts(Json& context) {
+    if (!context.contains("reasoning_effort")) {
+        if (context.contains("enable_thinking") && context["enable_thinking"] == false) {
+            context["reasoning_effort"] = "low";
+        }
+        return;
+    }
+    const std::string effort = context["reasoning_effort"].get<std::string>();
+    if (effort == "none" || effort == "minimal" || effort == "low") {
+        context["reasoning_effort"] = "low";
+    } else if (effort == "medium" || effort == "high") {
+        context["reasoning_effort"] = "high";
+    } else {
+        context["reasoning_effort"] = "max";
+    }
+}
+
 using EffortVocabulary = CompiledChatTemplate::EffortVocabulary;
 
 Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
@@ -139,6 +157,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         if (efforts == EffortVocabulary::Qwen4) map_four_efforts(context);
     }
     if (efforts == EffortVocabulary::Glimmer) map_glimmer_efforts(context);
+    if (efforts == EffortVocabulary::Mistral5) map_mistral5_efforts(context);
     context.update(special_tokens);
     return context;
 }
@@ -192,6 +211,8 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
         efforts = EffortVocabulary::Qwen4;
     } else if (source.find("Expected one of: low, medium, high, xhigh.") != std::string_view::npos) {
         efforts = EffortVocabulary::Glimmer;
+    } else if (source.find("Expected one of: low, high, max.") != std::string_view::npos) {
+        efforts = EffortVocabulary::Mistral5;
     }
     return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
                                 std::move(special_tokens), efforts);

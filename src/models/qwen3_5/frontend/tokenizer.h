@@ -134,9 +134,15 @@ struct BoundaryEncodedText {
 // regex (case runs, contractions, digits in threes) and byte level, and BPE with ignore_merges (a word that is a
 // vocabulary token is that token); Muse Glimmer 1.5's tokenizer is the same pipeline (plus a BOS post-processor
 // its chat template makes redundant), so it loads as Inkling2 too. Qwen4 (Qwen4's tiktoken-derived tokenizer): Qwen's split regex and byte level
-// with no normalizer (no NFC), and BPE with ignore_merges, like Inkling2. Anything else is refused when the
-// tokenizer is loaded.
-enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4 };
+// with no normalizer (no NFC), and BPE with ignore_merges, like Inkling2. Tekken (Mistral 5 NemoChonk, from its
+// tekken.json): Inkling2's pipeline with Tekken's word regex (no contractions, digits in threes from the right).
+// Anything else is refused when the tokenizer is loaded.
+enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4, Tekken };
+
+// Whether the BPE looks a whole word up in the vocabulary before merging (tokenizer.json ignore_merges).
+[[nodiscard]] constexpr bool whole_word_lookup(Pipeline pipeline) noexcept {
+    return pipeline == Pipeline::Inkling2 || pipeline == Pipeline::Qwen4 || pipeline == Pipeline::Tekken;
+}
 
 // Where the pipeline's pre-tokenizer ends each piece of `text` (byte offsets, increasing, the last is
 // text.size()); the encoder runs BPE inside each piece. NFC is NOT applied first. Public for tests.

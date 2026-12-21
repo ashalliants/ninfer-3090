@@ -10,13 +10,16 @@
 # -CpuOnly runs all of them).
 set(NINFER_HOST_ONLY_TESTS
   ninfer_a4_g64_reference_test
+  ninfer_artifact_mxfp4_test
   ninfer_artifact_reader_test
   ninfer_basalt_gpu_verify_test
   ninfer_bench_rows_check_test
   ninfer_chat_templates_test
   ninfer_glimmer_chat_template_test
+  ninfer_mistral5_chat_template_test
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
+  ninfer_nemochonk_tokenizer_test
   ninfer_chunked_reservation_test
   ninfer_cli_dispatch_test
   ninfer_cli_options_test

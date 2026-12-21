@@ -21,6 +21,7 @@ from .formats import (
     Fp8RowFormat,
     GgmlBlockFormat,
     GgmlExpertRecordFormat,
+    Mxfp4Format,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
@@ -121,6 +122,45 @@ class GgmlExpertRecordGeometry:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Mxfp4RecordGeometry:
+    """``mxfp4_up_down_record_v1``: expert e's record starts at ``e * record_stride``.
+
+    A record holds four parts, each on a 256-byte boundary with zero gaps: up codes
+    ``[intermediate, hidden / 2]`` at 0, up scales ``[intermediate, hidden / 32]`` at
+    ``up_scale_offset``, down codes ``[hidden, intermediate / 2]`` at ``down_offset`` and down
+    scales ``[hidden, intermediate / 32]`` at ``down_scale_offset``. Up is K = hidden, down K =
+    intermediate; there is no gate matrix.
+    """
+
+    experts: int
+    hidden: int
+    intermediate: int
+    up_code_row_bytes: int
+    up_scale_row_bytes: int
+    down_code_row_bytes: int
+    down_scale_row_bytes: int
+    up_code_bytes: int
+    up_scale_offset: int
+    up_scale_bytes: int
+    down_offset: int
+    down_code_bytes: int
+    down_scale_offset: int
+    down_scale_bytes: int
+    record_bytes: int
+    record_stride: int
+    payload_bytes: int
+
+    def parts(self) -> tuple[tuple[str, int, int, int], ...]:
+        """``(role, offset, rows, row_bytes)`` of the four parts of one record, in record order."""
+        return (
+            ("up_codes", 0, self.intermediate, self.up_code_row_bytes),
+            ("up_scales", self.up_scale_offset, self.intermediate, self.up_scale_row_bytes),
+            ("down_codes", self.down_offset, self.hidden, self.down_code_row_bytes),
+            ("down_scales", self.down_scale_offset, self.hidden, self.down_scale_row_bytes),
+        )
+
+
 CONTIGUOUS_LE_V1 = Layout("contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32")))
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",
@@ -141,6 +181,7 @@ GGML_BLOCKS_V1 = Layout("ggml_blocks_v1", 256, frozenset(GGML_BLOCK_FORMATS))
 GGML_EXPERT_RECORD_V1 = Layout(
     "ggml_expert_record_v1", PLANE_ALIGNMENT, frozenset(GGML_RECORD_FORMATS)
 )
+MXFP4_UP_DOWN_RECORD_V1 = Layout("mxfp4_up_down_record_v1", PLANE_ALIGNMENT, frozenset(("mxfp4",)))
 
 LAYOUTS = MappingProxyType(
     {
@@ -152,6 +193,7 @@ LAYOUTS = MappingProxyType(
             ROW_SCALE_V1,
             GGML_BLOCKS_V1,
             GGML_EXPERT_RECORD_V1,
+            MXFP4_UP_DOWN_RECORD_V1,
         )
     }
 )
@@ -369,6 +411,57 @@ def ggml_expert_record_geometry(
     )
 
 
+def mxfp4_record_geometry(
+    format: str | Mxfp4Format, shape: Sequence[int]
+) -> Mxfp4RecordGeometry:
+    """One record per expert of a gateless MXFP4 routed bank ``[experts, hidden, intermediate]``.
+
+    Both K axes (hidden for up, intermediate for down) must be whole 32-value scale groups. The
+    stride is the record rounded up to 256 bytes.
+    """
+    spec = _format(format)
+    if not isinstance(spec, Mxfp4Format):
+        raise ValueError("mxfp4_up_down_record_v1 requires MXFP4")
+    experts, hidden, intermediate = _shape(shape, rank=3)
+    if hidden % spec.group_size or intermediate % spec.group_size:
+        raise ValueError(
+            f"mxfp4_up_down_record_v1 requires hidden and intermediate divisible by "
+            f"{spec.group_size}, got {hidden} and {intermediate}"
+        )
+    up_code_row_bytes = hidden // 2
+    up_scale_row_bytes = hidden // spec.group_size
+    down_code_row_bytes = intermediate // 2
+    down_scale_row_bytes = intermediate // spec.group_size
+    up_code_bytes = intermediate * up_code_row_bytes
+    up_scale_offset = align_up(up_code_bytes, PLANE_ALIGNMENT)
+    up_scale_bytes = intermediate * up_scale_row_bytes
+    down_offset = align_up(up_scale_offset + up_scale_bytes, PLANE_ALIGNMENT)
+    down_code_bytes = hidden * down_code_row_bytes
+    down_scale_offset = align_up(down_offset + down_code_bytes, PLANE_ALIGNMENT)
+    down_scale_bytes = hidden * down_scale_row_bytes
+    record_bytes = down_scale_offset + down_scale_bytes
+    record_stride = align_up(record_bytes, PLANE_ALIGNMENT)
+    return Mxfp4RecordGeometry(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        up_code_row_bytes=up_code_row_bytes,
+        up_scale_row_bytes=up_scale_row_bytes,
+        down_code_row_bytes=down_code_row_bytes,
+        down_scale_row_bytes=down_scale_row_bytes,
+        up_code_bytes=up_code_bytes,
+        up_scale_offset=up_scale_offset,
+        up_scale_bytes=up_scale_bytes,
+        down_offset=down_offset,
+        down_code_bytes=down_code_bytes,
+        down_scale_offset=down_scale_offset,
+        down_scale_bytes=down_scale_bytes,
+        record_bytes=record_bytes,
+        record_stride=record_stride,
+        payload_bytes=experts * record_stride,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -403,4 +496,6 @@ def encoded_size(
         return ggml_blocks_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is GGML_EXPERT_RECORD_V1:
         return ggml_expert_record_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is MXFP4_UP_DOWN_RECORD_V1:
+        return mxfp4_record_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

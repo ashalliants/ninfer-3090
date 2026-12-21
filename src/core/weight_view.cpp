@@ -111,6 +111,36 @@ WeightGeometry ggml_record_geometry(WeightGeometry out) {
     return out;
 }
 
+// [experts, hidden, intermediate] in MXFP4: up codes [intermediate, hidden / 2], up scales
+// [intermediate, hidden / 32], down codes [hidden, intermediate / 2], down scales
+// [hidden, intermediate / 32], each part on a 256-byte boundary and the stride rounded up to 256.
+WeightGeometry mxfp4_record_geometry(WeightGeometry out) {
+    if (out.format != QType::MXFP4) {
+        throw std::invalid_argument("mxfp4_up_down_record_v1 requires MXFP4");
+    }
+    if (out.shape.size() != 3) {
+        throw std::invalid_argument(
+            "mxfp4_up_down_record_v1 requires [experts, hidden, intermediate]");
+    }
+    const auto experts = out.shape[0], hidden = out.shape[1], inter = out.shape[2];
+    if (hidden % kMxfp4GroupSize || inter % kMxfp4GroupSize) {
+        throw std::invalid_argument("MXFP4 expert hidden and intermediate must be multiples of 32");
+    }
+    out.group_size                   = kMxfp4GroupSize;
+    const auto up_code_bytes         = mul(inter, hidden / 2);
+    const auto up_scale_bytes        = mul(inter, hidden / kMxfp4GroupSize);
+    const auto down_code_bytes       = mul(hidden, inter / 2);
+    const auto down_scale_bytes      = mul(hidden, inter / kMxfp4GroupSize);
+    out.record_up_offset             = 0;
+    out.record_up_scale_offset       = aligned(up_code_bytes, 256);
+    out.record_down_offset           = aligned(add(out.record_up_scale_offset, up_scale_bytes), 256);
+    out.record_down_scale_offset     = aligned(add(out.record_down_offset, down_code_bytes), 256);
+    out.record_bytes                 = add(out.record_down_scale_offset, down_scale_bytes);
+    out.record_stride                = aligned(out.record_bytes, 256);
+    out.bytes = out.code_bytes = mul(experts, out.record_stride);
+    return out;
+}
+
 } // namespace
 
 std::uint64_t ggml_row_offset(const WeightGeometry& geometry, std::uint64_t row) {
@@ -142,6 +172,25 @@ GgmlRecordPart ggml_record_part(const WeightGeometry& geometry, std::uint64_t ex
     return out;
 }
 
+Mxfp4RecordPart mxfp4_record_part(const WeightGeometry& geometry, std::uint64_t expert,
+                                  ExpertPart part) {
+    if (geometry.layout != QuantLayout::Mxfp4UpDownRecord || geometry.shape.size() != 3 ||
+        expert >= geometry.shape[0] || (part != ExpertPart::Up && part != ExpertPart::Down)) {
+        throw std::invalid_argument("MXFP4 expert record coordinate exceeds its parent");
+    }
+    const bool is_down = part == ExpertPart::Down;
+    Mxfp4RecordPart out;
+    out.rows             = is_down ? geometry.shape[1] : geometry.shape[2];
+    out.k                = is_down ? geometry.shape[2] : geometry.shape[1];
+    out.code_row_bytes   = out.k / 2;
+    out.scale_row_bytes  = out.k / kMxfp4GroupSize;
+    const auto base      = expert * geometry.record_stride;
+    out.code_offset      = base + (is_down ? geometry.record_down_offset : geometry.record_up_offset);
+    out.scale_offset     = base + (is_down ? geometry.record_down_scale_offset
+                                           : geometry.record_up_scale_offset);
+    return out;
+}
+
 std::uint64_t weight_element_count(std::span<const std::uint64_t> shape) {
     if (shape.size() > 16) { throw std::invalid_argument("weight rank exceeds 16"); }
     std::uint64_t count = 1;
@@ -169,6 +218,10 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
     }
     if (layout == QuantLayout::GgmlBlocks) { return ggml_geometry(std::move(out)); }
     if (layout == QuantLayout::GgmlExpertRecord) { return ggml_record_geometry(std::move(out)); }
+    if (layout == QuantLayout::Mxfp4UpDownRecord) { return mxfp4_record_geometry(std::move(out)); }
+    if (format == QType::MXFP4) {
+        throw std::invalid_argument("MXFP4 is stored only in mxfp4_up_down_record_v1");
+    }
     if (shape.size() != 2) { throw std::invalid_argument("quantized weight must be a matrix"); }
     const auto n       = shape[0];
     const auto k       = shape[1];
@@ -270,6 +323,9 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
     if (geometry.layout == QuantLayout::GgmlBlocks ||
         geometry.layout == QuantLayout::GgmlExpertRecord) {
         throw std::invalid_argument("GGML blocks carry their scales inside each block");
+    }
+    if (geometry.layout == QuantLayout::Mxfp4UpDownRecord) {
+        throw std::invalid_argument("MXFP4 expert scales are addressed by mxfp4_record_part");
     }
     if (geometry.shape.size() != 2 || !geometry.group_size || row >= geometry.shape[0] ||
         group >= geometry.padded_columns / geometry.group_size) {
