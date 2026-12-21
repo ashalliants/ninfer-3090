@@ -979,6 +979,7 @@ PromptSummary PreparedPrompt::summary() const {
                           .prompt_tokens       = checked_token_count(data_->token_ids.size()),
                           .has_media           = data_->has_media()};
     summary.product_prompt_unbounded = data_->context_cache.product_prompt_unbounded;
+    summary.thinking_off_unsupported = data_->thinking_off_unsupported;
     summary.vision_items = static_cast<std::uint32_t>(data_->vision_items.size());
     for (const auto& item : data_->vision_items) { summary.vision_patches += item.patch_count; }
     return summary;
@@ -1138,6 +1139,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
         result.starts_in_reasoning  = processed.starts_in_reasoning;
+        result.thinking_off_unsupported = processed.thinking_off_unsupported;
         result.continuation_content = std::move(processed.continuation_content);
         result.token_types          = std::move(processed.token_types);
         result.positions            = std::move(processed.positions);
@@ -1171,6 +1173,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, rendered_markers), control);
         result.starts_in_reasoning  = rendered.starts_in_reasoning;
+        result.thinking_off_unsupported = rendered.thinking_off_unsupported;
         result.continuation_content = rendered.continuation_content;
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(

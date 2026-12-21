@@ -168,6 +168,32 @@ void bad_effort_is_refused(const fi::CompiledChatTemplate& chat_template) {
     expect(refused, "an effort outside the protocol's vocabulary is refused");
 }
 
+// Glimmer always reasons, so a request to turn thinking off is reported as one it cannot honour (#816).
+void thinking_off_is_reported() {
+    const auto unsupported = [](const fi::CompiledChatTemplate& chat_template, std::optional<bool> thinking,
+                                std::optional<ninfer::ReasoningEffort> effort) {
+        fi::ChatRenderOptions options;
+        options.enable_thinking  = thinking;
+        options.reasoning_effort = effort;
+        return chat_template.render(hello(), options).thinking_off_unsupported;
+    };
+    using Effort       = ninfer::ReasoningEffort;
+    const auto glimmer = compile();
+    expect(unsupported(glimmer, false, {}), "Glimmer: enable_thinking false is unsupported");
+    expect(unsupported(glimmer, {}, Effort::None), "Glimmer: effort none is unsupported");
+    expect(!unsupported(glimmer, {}, {}), "Glimmer: the default asks for nothing unsupported");
+    expect(!unsupported(glimmer, {}, Effort::Low), "Glimmer: effort low is supported");
+
+    const std::string turn = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+                             "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    const auto toggle = fi::CompiledChatTemplate::resolve(turn + "{%- if enable_thinking is false -%}<think>\n\n</think>\n\n{%- endif -%}");
+    expect(!unsupported(toggle, false, {}), "a template that reads enable_thinking supports it");
+    const auto effort = fi::CompiledChatTemplate::resolve("{%- set e = reasoning_effort | default('high') -%}" + turn);
+    expect(!unsupported(effort, {}, Effort::None), "a template that reads the effort is given none");
+    expect(unsupported(effort, false, {}), "a template that reads only the effort does not see enable_thinking");
+    expect(unsupported(fi::CompiledChatTemplate::resolve(turn), false, {}), "a template with neither cannot turn thinking off");
+}
+
 void history_boundaries_are_found(const fi::CompiledChatTemplate& chat_template) {
     // [system, user, assistant(reasoning + answer), user]: the prefix renders give every message boundary.
     std::vector<fi::ChatMessage> messages(4);
@@ -205,6 +231,7 @@ int main() {
         default_date_is_today(chat_template);
         bad_effort_is_refused(chat_template);
         history_boundaries_are_found(chat_template);
+        thinking_off_is_reported();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: unexpected exception: " << error.what() << '\n';
         ++g_failures;

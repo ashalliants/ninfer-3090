@@ -194,7 +194,9 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
         efforts = EffortVocabulary::Glimmer;
     }
     return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens), efforts);
+                                std::move(special_tokens), efforts,
+                                source.find("enable_thinking") != std::string_view::npos,
+                                source.find("reasoning_effort") != std::string_view::npos);
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
@@ -214,6 +216,11 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                                         "assistant message and disabled thinking");
         }
     }
+    // Thinking was asked off, and nothing the template reads says so. An effort of none reaches a template with the
+    // protocol's vocabulary as "none"; Glimmer's gets "low" instead.
+    const bool thinking_off_unsupported =
+        context.contains("enable_thinking") && context["enable_thinking"] == false && !reads_enable_thinking_ &&
+        !(efforts_ == EffortVocabulary::Protocol && reads_effort_ && context.contains("reasoning_effort"));
     context["continue_final_message"] = continuation;
     context["messages"]               = Json::array();
     context["add_generation_prompt"]  = !continuation && options.add_generation_prompt;
@@ -411,6 +418,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     RenderedChat result;
     result.continuation_content         = std::move(continuation_content);
     result.starts_in_reasoning          = layout.starts_in_reasoning;
+    result.thinking_off_unsupported     = thinking_off_unsupported;
     result.media_placeholders           = layout.media_placeholders;
     result.rewrite_execution_boundaries = layout.execution_boundaries;
     result.message_boundaries.resize(messages.size() + 1);
