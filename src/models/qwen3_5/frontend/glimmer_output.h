@@ -15,6 +15,7 @@
 // ends, as the Qwen decoder does; a tool message that does not parse (or names an undeclared tool, or comes
 // when tools are off) is published as content text instead.
 
+#include "models/qwen3_5/frontend/framed_output.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_contract.h"
 #include "ninfer/types.h"
@@ -42,10 +43,7 @@ struct GlimmerControlTokens {
     [[nodiscard]] static GlimmerControlTokens find(const Tokenizer& tokenizer);
 };
 
-struct GlimmerSegment {
-    OutputChannel channel = OutputChannel::Content;
-    std::string text;
-};
+using GlimmerSegment = OutputSegment;
 
 struct GlimmerToolCallParse {
     std::vector<GeneratedToolCall> calls;
@@ -77,7 +75,7 @@ struct GlimmerToolCallParse {
 
 // One request's generated tokens to channels and tool calls. Copyable: the output session previews a
 // round on a copy and keeps it only when the round commits.
-class GlimmerOutputDecoder {
+class GlimmerOutputDecoder final : public FramedOutputDecoder {
 public:
     // `prompt` is the whole prompt; its tail decides where the reply starts: after `<|start|>assistant`
     // (a new turn: the model writes the header), inside an assistant message's body (a continued
@@ -89,22 +87,24 @@ public:
                          std::shared_ptr<const ToolCallOutputContract> tools,
                          std::size_t max_tool_name_length, bool preserve_special);
 
+    GlimmerOutputDecoder(const GlimmerOutputDecoder&)            = default;
+    GlimmerOutputDecoder& operator=(const GlimmerOutputDecoder&) = default;
+
+    [[nodiscard]] std::unique_ptr<FramedOutputDecoder> clone() const override {
+        return std::make_unique<GlimmerOutputDecoder>(*this);
+    }
     // One generated token. A stop token is not fed: finish() closes the message it ends.
-    void feed(TokenId token, std::vector<GlimmerSegment>& out);
+    void feed(TokenId token, std::vector<GlimmerSegment>& out) override;
     // Whether the next body token is reasoning (the open message is addressed to self).
-    [[nodiscard]] bool in_reasoning() const noexcept;
+    [[nodiscard]] bool in_reasoning() const noexcept override;
     // Whether a tool message has been opened (its call is held until the turn ends).
     [[nodiscard]] bool in_tool_region() const noexcept { return tool_seen_; }
 
-    struct Terminal {
-        std::vector<GlimmerSegment> segments;
-        std::vector<GeneratedToolCall> tool_calls;
-        ToolCallParseDiagnostics diagnostics;
-    };
+    using Terminal = FramedOutputTerminal;
     // The turn ended (a stop token, a stop string, a limit). The open message is closed: a tool message
     // is parsed like one closed by `<|eom|>`, so one cut by a limit keeps its calls only when every invoke
     // in it closed, and is content text otherwise. Returns the held text and every structured call.
-    [[nodiscard]] Terminal finish();
+    [[nodiscard]] Terminal finish() override;
 
 private:
     enum class Phase : std::uint8_t { Text, Between, Header, Body };

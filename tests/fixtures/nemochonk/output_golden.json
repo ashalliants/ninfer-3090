@@ -1,0 +1,446 @@
+{
+ "source": "vllm.parser.mistral.MistralParser (vLLM 0.34), tools declared, tool_choice auto",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string"
+      },
+      "filters": {
+       "type": "object"
+      }
+     }
+    }
+   }
+  }
+ ],
+ "count": 10,
+ "cases": [
+  {
+   "name": "reasoning_then_answer",
+   "pieces": [
+    "[THINK]",
+    "Let me think: 2 + 2.",
+    "[/THINK]",
+    "The answer is 4."
+   ],
+   "ids": [
+    34,
+    18722,
+    1775,
+    4413,
+    1058,
+    1032,
+    1050,
+    1677,
+    1032,
+    1050,
+    1046,
+    35,
+    2599,
+    5873,
+    1460,
+    1032,
+    1052,
+    1046
+   ],
+   "reasoning": "Let me think: 2 + 2.",
+   "content": "The answer is 4.",
+   "calls": []
+  },
+  {
+   "name": "whitespace_around_markers",
+   "pieces": [
+    "[THINK]",
+    "\nplan\n\n",
+    "[/THINK]",
+    "\n\nAnswer\n"
+   ],
+   "ids": [
+    34,
+    1010,
+    11619,
+    1266,
+    35,
+    1266,
+    22566,
+    1010
+   ],
+   "reasoning": "\nplan",
+   "content": "\n\nAnswer\n",
+   "calls": []
+  },
+  {
+   "name": "no_reasoning",
+   "pieces": [
+    "Just an answer, no thinking."
+   ],
+   "ids": [
+    35632,
+    1351,
+    5873,
+    1044,
+    1770,
+    24609,
+    1046
+   ],
+   "reasoning": "",
+   "content": "Just an answer, no thinking.",
+   "calls": []
+  },
+  {
+   "name": "one_call",
+   "pieces": [
+    "[THINK]",
+    "Need the weather.",
+    "[/THINK]",
+    "[TOOL_CALLS]",
+    "get_weather",
+    "[ARGS]",
+    "{\"city\": \"Paris\", \"days\": 3}"
+   ],
+   "ids": [
+    34,
+    60332,
+    1327,
+    29317,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    1588,
+    1418,
+    48897,
+    1557,
+    1032,
+    1051,
+    1125
+   ],
+   "reasoning": "Need the weather.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Paris\", \"days\": 3}"
+    }
+   ]
+  },
+  {
+   "name": "call_straight_from_reasoning",
+   "pieces": [
+    "[THINK]",
+    "hmm",
+    "[TOOL_CALLS]",
+    "get_weather",
+    "[ARGS]",
+    "{\"city\": \"Paris\"}"
+   ],
+   "ids": [
+    34,
+    1104,
+    4734,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665
+   ],
+   "reasoning": "hmm",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Paris\"}"
+    }
+   ]
+  },
+  {
+   "name": "answer_then_two_calls",
+   "pieces": [
+    "[THINK]",
+    "Both.",
+    "[/THINK]",
+    "Checking both.\n\n",
+    "[TOOL_CALLS]",
+    "get_weather",
+    "[ARGS]",
+    "{\"city\": \"Zürich\"}",
+    "[TOOL_CALLS]",
+    "web_search",
+    "[ARGS]",
+    "{\"query\": \"日本の天気 😀\", \"filters\": {\"site\": [\"a.example\", {\"b\": null}], \"strict\": true, \"n\": 2.5}}"
+   ],
+   "ids": [
+    34,
+    82212,
+    1046,
+    35,
+    142785,
+    5582,
+    1369,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1090,
+    2335,
+    1748,
+    23665,
+    9,
+    6917,
+    9105,
+    32,
+    3745,
+    5376,
+    1557,
+    1418,
+    261673,
+    7641,
+    49443,
+    55793,
+    1128,
+    1588,
+    1418,
+    84518,
+    1557,
+    6333,
+    31552,
+    1557,
+    10003,
+    1097,
+    17049,
+    1588,
+    6333,
+    1098,
+    1557,
+    3165,
+    1125,
+    3681,
+    1418,
+    135804,
+    1557,
+    2879,
+    1044,
+    1418,
+    1110,
+    1557,
+    1032,
+    1050,
+    1046,
+    1053,
+    3500
+   ],
+   "reasoning": "Both.",
+   "content": "Checking both.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Zürich\"}"
+    },
+    {
+     "name": "web_search",
+     "arguments": "{\"query\": \"日本の天気 😀\", \"filters\": {\"site\": [\"a.example\", {\"b\": null}], \"strict\": true, \"n\": 2.5}}"
+    }
+   ]
+  },
+  {
+   "name": "three_calls_no_reasoning",
+   "pieces": [
+    "[TOOL_CALLS]",
+    "get_weather",
+    "[ARGS]",
+    "{\"city\": \"Oslo\"}",
+    "[TOOL_CALLS]",
+    "get_weather",
+    "[ARGS]",
+    "{\"city\": \"Rome\"}",
+    "[TOOL_CALLS]",
+    "web_search",
+    "[ARGS]",
+    "{\"query\": \"a \\\"quoted\\\" \\\\ path\\nnext\"}"
+   ],
+   "ids": [
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    13508,
+    1471,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    9,
+    6917,
+    9105,
+    32,
+    3745,
+    5376,
+    1557,
+    1418,
+    1097,
+    5975,
+    27884,
+    1321,
+    1893,
+    3124,
+    5336,
+    2246,
+    6661,
+    23665
+   ],
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Oslo\"}"
+    },
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Rome\"}"
+    },
+    {
+     "name": "web_search",
+     "arguments": "{\"query\": \"a \\\"quoted\\\" \\\\ path\\nnext\"}"
+    }
+   ]
+  },
+  {
+   "name": "brace_without_args",
+   "pieces": [
+    "[TOOL_CALLS]",
+    "get_weather{\"city\": \"Lima\"}"
+   ],
+   "ids": [
+    9,
+    1751,
+    1095,
+    45333,
+    3745,
+    27348,
+    1557,
+    1418,
+    1076,
+    3573,
+    23665
+   ],
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Lima\"}"
+    }
+   ]
+  },
+  {
+   "name": "reasoning_cut_by_a_limit",
+   "pieces": [
+    "[THINK]",
+    "partial reas"
+   ],
+   "ids": [
+    34,
+    8643,
+    1370,
+    1290
+   ],
+   "reasoning": "partial reas",
+   "content": "",
+   "calls": []
+  },
+  {
+   "name": "quoted_markers_in_text",
+   "pieces": [
+    "[THINK]",
+    "The tag is written as [/THINK] in docs.",
+    "[/THINK]",
+    "Write [TOOL_CALLS] literally."
+   ],
+   "ids": [
+    34,
+    2599,
+    9711,
+    1460,
+    13762,
+    1569,
+    108237,
+    10339,
+    46300,
+    1093,
+    1320,
+    47604,
+    1046,
+    35,
+    19089,
+    1638,
+    6360,
+    4450,
+    91696,
+    1083,
+    1093,
+    87828,
+    1046
+   ],
+   "reasoning": "The tag is written as [/THINK] in docs.",
+   "content": "Write [TOOL_CALLS] literally.",
+   "calls": []
+  }
+ ]
+}

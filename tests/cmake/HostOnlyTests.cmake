@@ -17,6 +17,8 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_chat_templates_test
   ninfer_glimmer_chat_template_test
   ninfer_mistral5_chat_template_test
+  ninfer_mistral5_output_test
+  ninfer_nemochonk_frontend_test
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
   ninfer_nemochonk_tokenizer_test
@@ -31,6 +33,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_dashboard_page_test
   ninfer_effective_thinking_budget_test
   ninfer_dsv4_engine_plan_test
+  ninfer_nemochonk_plan_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
   ninfer_inkling2_reasoning_loop_test

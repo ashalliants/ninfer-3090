@@ -1,0 +1,696 @@
+// Written for NInfer-3090 (Mistral 5 NemoChonk bring-up). See forward.h.
+
+#include "models/nemochonk/execution/forward.h"
+
+#include "core/weight_view.h"
+#include "ninfer/ops/cast.h"
+#include "ninfer/ops/embedding.h"
+#include "ninfer/ops/fp32_rows.h"
+#include "ninfer/ops/layer_norm.h"
+#include "ninfer/ops/nemochonk_dsa.h"
+#include "ninfer/ops/nemochonk_gdp.h"
+#include "ninfer/ops/nemochonk_moe.h"
+#include "ninfer/ops/nemochonk_residual.h"
+#include "ninfer/ops/projection_fp32.h"
+#include "ninfer/ops/tensor_core_fp32.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ninfer::models::nemochonk {
+namespace dsa = ops::nemochonk;
+namespace {
+
+void cuda_ok(cudaError_t error, const char* what) {
+    if (error != cudaSuccess) { throw std::runtime_error(std::string("nemochonk forward: ") + what + ": " + cudaGetErrorString(error)); }
+}
+
+constexpr std::uint64_t kAlign = 256;
+// The widest K projection_fp32 takes; wider ones run on the tensor cores at every width.
+constexpr std::int32_t kProjectionMaxK = 8192;
+// Queries the indexer scores per group (dsa_select's workspace holds this many rows of scores).
+constexpr std::int32_t kSelectRows = 64;
+
+std::uint64_t aligned(std::uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+
+std::int32_t i32(std::uint64_t v) {
+    if (v > 0x7FFFFFFFULL) { throw std::invalid_argument("nemochonk forward: a dimension exceeds 2^31 - 1"); }
+    return static_cast<std::int32_t>(v);
+}
+
+// A running byte count of 256-aligned allocations (the workspace plan mirrors the calls' allocations).
+struct Bytes {
+    std::uint64_t total = 0;
+    void add(std::uint64_t elements, std::uint64_t width) { total += aligned(elements * width); }
+};
+
+std::uint64_t tc_bytes(std::uint64_t k, std::uint64_t rows, std::uint64_t cols) {
+    return aligned(ops::projection_tc_workspace_bytes(i32(k), i32(rows), i32(cols)));
+}
+
+// Is a projection of K inputs over `cols` columns run on the tensor cores?
+bool tensor_cores(std::int32_t k, std::int32_t cols) { return cols >= kTensorCoreColumns || k > kProjectionMaxK; }
+
+// The tensor-core workspace the widest projection of each K needs (0 when none takes that route).
+std::uint64_t projection_workspace(const TextConfig& c, std::uint64_t T) {
+    const std::uint64_t D = c.hidden_size;
+    std::uint64_t out     = 0;
+    const auto need       = [&](std::uint64_t k, std::uint64_t rows) {
+        if (tensor_cores(i32(k), i32(T))) { out = std::max(out, tc_bytes(k, rows, T)); }
+    };
+    const std::uint64_t widest_from_d = std::max<std::uint64_t>(
+        {c.gdp.key_rows(), c.gdp.query_rows(), c.gdp.value_rows(), c.attention.query_rows(), c.ffn_intermediate, c.moe.experts,
+         c.moe.latent, c.shared_intermediate, std::uint64_t(c.indexer.heads) * c.indexer.head_dim});
+    need(D, widest_from_d);
+    need(c.gdp.output_rows(), D);
+    need(c.attention.query_rows(), D);
+    need(c.ffn_intermediate, D);
+    if (c.moe_blocks() != 0) {
+        need(c.moe.latent, D);
+        need(c.shared_intermediate, D);
+    }
+    return out;
+}
+
+} // namespace
+
+void check_kernel_support(const TextConfig& c) {
+    const auto refuse = [](const std::string& why) { throw std::invalid_argument("NemoChonk: " + why); };
+    if (c.dsa_blocks() != 0) {
+        if (c.attention.heads != dsa::kDsaHeads || c.attention.head_dim != dsa::kDsaHeadDim) {
+            refuse("the DSA kernels take 16 query heads of 256, not " + std::to_string(c.attention.heads) + " of " +
+                   std::to_string(c.attention.head_dim));
+        }
+        if (c.indexer.heads != dsa::kDsaIndexHeads || c.indexer.head_dim != dsa::kDsaIndexDim) {
+            refuse("the DSA indexer kernels take 4 heads of 128");
+        }
+        if (c.indexer.top_k > static_cast<std::uint32_t>(dsa::kDsaMaxTopK)) { refuse("indexer top_k above 4096"); }
+    }
+    if (c.hidden_size % 32 != 0 || c.ffn_intermediate % 32 != 0 || c.shared_intermediate % 32 != 0) {
+        refuse("the MXFP8 activation coding needs the hidden and FFN widths to be multiples of 32");
+    }
+    if (c.gdp.key_dim % 32 != 0 || c.gdp.key_dim > 256 || c.gdp.value_dim > 1024 || c.gdp.householder > 4 ||
+        c.gdp.conv_kernel > 8) {
+        refuse("the GDP kernel takes key_dim a multiple of 32 up to 256, value_dim up to 1024, householder up to 4, conv up to 8");
+    }
+    if (c.moe_blocks() != 0 && (c.moe.top_k > static_cast<std::uint32_t>(ops::kNemochonkMoeMaxTopK) ||
+                                c.moe.experts > static_cast<std::uint32_t>(ops::kNemochonkMoeMaxExperts))) {
+        refuse("the MoE kernels take at most 4096 experts and top 64");
+    }
+    for (const std::uint64_t k : {std::uint64_t(c.hidden_size), c.gdp.output_rows(), c.attention.query_rows(),
+                                  std::uint64_t(c.moe.latent), std::uint64_t(c.shared_intermediate), std::uint64_t(c.ffn_intermediate)}) {
+        if (k % 8 != 0) { refuse("every linear's input width must be a multiple of 8"); }
+    }
+    if (c.streams > static_cast<std::uint32_t>(ops::kNemochonkResidualMaxStreams) ||
+        c.hidden_size > static_cast<std::uint32_t>(ops::kNemochonkResidualMaxDim)) {
+        refuse("the wide residual takes at most 16 streams of 16384");
+    }
+}
+
+ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
+    const std::uint64_t D = c.hidden_size, S = c.streams, T = limits.max_chunk, N = limits.max_context;
+    ForwardBytes out;
+    // State: per GDP block the conv window (BF16) and the recurrent state (FP32); per DSA block the FP8 K and V with
+    // a scale per 128, the FP8 indexer keys with a scale per token.
+    Bytes state;
+    for (std::uint32_t i = 0; i < c.gdp_blocks(); ++i) {
+        state.add(c.gdp.conv_channels() * (c.gdp.conv_kernel - 1), 2);
+        state.add(std::uint64_t(c.gdp.key_dim) * c.gdp.value_dim * c.gdp.heads, 4);
+    }
+    for (std::uint32_t i = 0; i < c.dsa_blocks(); ++i) {
+        const std::uint64_t d = c.attention.head_dim, scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
+        state.add(d * N, 1);
+        state.add(d * N, 1);
+        state.add(scales * N, 4);
+        state.add(scales * N, 4);
+        state.add(std::uint64_t(c.indexer.head_dim) * N, 1);
+        state.add(N, 4);
+    }
+    out.state = state.total;
+
+    // Workspace: the block's reads, then the largest of its mixer's and FFN's scratch (mirrors run()).
+    Bytes block;
+    block.add(D * T, 2); // xm
+    block.add(D * T, 2); // xs
+    block.add(D * T, 2); // xf
+    const std::uint64_t proj = projection_workspace(c, T);
+    Bytes gdp;
+    const std::uint64_t ng = c.gdp.query_rows() + c.gdp.key_rows() + c.gdp.value_rows() + c.gdp.output_rows() + c.gdp.heads +
+                             std::uint64_t(c.gdp.heads) * c.gdp.householder;
+    gdp.add(ng * T, 4);
+    gdp.add(ng * T, 2);
+    gdp.add(c.gdp.output_rows() * T, 4);
+    gdp.add(c.gdp.output_rows() * T, 2);
+    gdp.add(D * T, 4);
+    Bytes attention;
+    if (c.dsa_blocks() != 0) {
+        const std::uint64_t q = c.attention.query_rows(), d = c.attention.head_dim, iq = std::uint64_t(c.indexer.heads) * c.indexer.head_dim;
+        attention.add(D * T, 2);         // MXFP8 x
+        attention.add(q * T, 4);         // q
+        attention.add(q * T, 2);
+        attention.add(2 * d * T, 4);     // k | v
+        attention.add(2 * d * T, 2);
+        attention.add(c.indexer.head_dim * T, 4); // indexer key
+        attention.add(c.indexer.head_dim * T, 2);
+        attention.add(c.indexer.head_dim * T, 2);
+        attention.add(c.indexer.heads * T, 4);    // indexer weights
+        attention.add(c.indexer.heads * T, 2);
+        attention.add(D * T, 2);         // indexer query input norm and its MXFP8 coding
+        attention.add(D * T, 2);
+        attention.add(iq * T, 4);        // indexer query
+        attention.add(iq * T, 2);
+        attention.add(std::uint64_t(c.indexer.top_k) * T, 4);
+        attention.add(T, 4);
+        attention.total += aligned(dsa::dsa_select_workspace_bytes(i32(std::min<std::uint64_t>(T, kSelectRows)), i32(N)));
+        attention.total += aligned(dsa::dsa_attention_workspace_bytes(i32(T), i32(c.indexer.top_k)));
+        attention.add(q * T, 2);         // context and its MXFP8 coding
+        attention.add(q * T, 2);
+        attention.add(D * T, 4);
+    }
+    Bytes dense;
+    if (c.ffn_intermediate != 0) {
+        dense.add(D * T, 2);
+        dense.add(std::uint64_t(c.ffn_intermediate) * T, 4);
+        dense.add(std::uint64_t(c.ffn_intermediate) * T, 2);
+        dense.add(D * T, 4);
+    }
+    Bytes moe;
+    if (c.moe_blocks() != 0) {
+        const std::uint64_t E = c.moe.experts, K = c.moe.top_k, L = c.moe.latent, Sh = c.shared_intermediate;
+        moe.add(E * T, 4);
+        moe.add(K * T, 4);
+        moe.add(K * T, 4);
+        moe.add(L * T, 4);
+        moe.add(L * T, 2);
+        moe.add(D * T, 2); // shared: MXFP8 x, its up and coded activation, its down
+        moe.add(Sh * T, 4);
+        moe.add(Sh * T, 2);
+        moe.add(D * T, 4);
+        moe.add(L * T, 4); // routed sum, its norm, the latent up
+        moe.add(L * T, 2);
+        moe.add(D * T, 4);
+        moe.total += aligned(ops::nemochonk_mxfp4_experts_workspace_bytes(i32(L), i32(c.moe.expert_intermediate), i32(K), i32(T)));
+    }
+    const std::uint64_t mixer = std::max(gdp.total, attention.total), ffn = std::max(dense.total, moe.total);
+    // The final read of the last position and the latent norm weights' FP32 copies live beside it; 1 MiB slack per
+    // part covers the alignment of what this count rounds differently.
+    out.workspace = block.total + std::max(mixer, ffn) + proj + aligned(D * 2) + (8ULL << 20);
+    out.other     = aligned(D * S * T * 4) + aligned(std::uint64_t(c.vocab_size) * 4) + aligned(T * 4) +
+                aligned(std::uint64_t(c.moe_blocks()) * c.moe.latent * 4);
+    return out;
+}
+
+namespace {
+
+struct ReaderViews {
+    Tensor logit, norm;
+};
+struct WriterViews {
+    Tensor write, retention;
+};
+struct GdpBlock {
+    Tensor query, key, value, gate, decay, beta, output; // [K, N] views
+    Tensor query_conv, key_conv, value_conv, a_log, dt_bias, output_norm;
+    Tensor conv_state, state;
+};
+struct DsaBlock {
+    Tensor query, key, value, output, index_query, index_key, index_weights;
+    Tensor index_query_norm, index_query_norm_bias, index_key_norm, index_key_norm_bias;
+    dsa::DsaCache cache;
+};
+struct DenseBlock {
+    Tensor up, down;
+};
+struct MoeBlock {
+    ReaderViews shortcut;
+    Tensor router, router_bias, latent_down, latent_up, shared_up, shared_down;
+    Tensor latent_norm; // FP32 copy (rmsnorm_fp32 takes an FP32 gain)
+    std::uint32_t bank = 0;
+};
+struct Block {
+    ReaderViews attention_read;
+    WriterViews attention_write;
+    std::optional<GdpBlock> gdp;
+    std::optional<DsaBlock> dsa;
+    std::optional<ReaderViews> ffn_read;
+    std::optional<WriterViews> ffn_write;
+    std::optional<DenseBlock> dense;
+    std::optional<MoeBlock> moe;
+};
+
+// A checkpoint: the GDP states (one copy of the state block) at a position.
+struct NemochonkCheckpoint final : dsv4::ForwardCheckpoint::State {
+    DeviceBuffer gdp;
+    [[nodiscard]] std::size_t device_bytes() const noexcept override { return gdp.bytes; }
+};
+
+} // namespace
+
+struct Forward::Impl {
+    const Model& model;
+    dsv4::FileExpertSource& experts;
+    ForwardLimits limits;
+    cudaStream_t stream;
+    const TextConfig& config;
+    ops::NemochonkGdpDims gdp_dims;
+    ops::NemochonkMxfp4RecordGeometry record_geometry;
+
+    std::vector<Block> blocks;
+    Weight embedding;
+    Tensor head; // BF16 [D, vocab]
+    ReaderViews readout;
+    DeviceBuffer gdp_state;   // every GDP block's conv window and recurrent state
+    DeviceBuffer dsa_state;   // every DSA block's stores
+    DeviceBuffer latent_norms; // FP32 copies of the MoE blocks' latent norms
+    DeviceBuffer streams_buffer, logits_buffer, tokens_buffer;
+    DeviceArena workspace;
+    Tensor logits;
+    std::int32_t position = 0;
+
+    bool profile = [] {
+        const char* v = std::getenv("NINFER_NEMOCHONK_PROFILE");
+        return v != nullptr && v[0] != '\0' && std::string(v) != "0";
+    }();
+    bool recording = false;
+    static constexpr int kStages = 6;
+    double stage_seconds[kStages] = {};
+    std::int64_t stage_calls       = 0;
+    std::chrono::steady_clock::time_point mark;
+    void begin() {
+        if (!recording) { return; }
+        cudaStreamSynchronize(stream);
+        mark = std::chrono::steady_clock::now();
+    }
+    void end(int stage) {
+        if (!recording) { return; }
+        cudaStreamSynchronize(stream);
+        stage_seconds[stage] += std::chrono::duration<double>(std::chrono::steady_clock::now() - mark).count();
+    }
+
+    Tensor view(WeightId id, std::initializer_list<std::int32_t> shape) const { return weight_tensor(model.weight(id).view, shape); }
+    // A weight [rows, K] as the projections take it: BF16 [K, rows].
+    Tensor matrix(WeightId id) const {
+        const auto& shape = model.weight(id).view.shape;
+        return weight_tensor(model.weight(id).view, {i32(shape.at(1)), i32(shape.at(0))});
+    }
+    Tensor vector(WeightId id) const { return weight_tensor(model.weight(id).view, {i32(model.weight(id).view.shape.at(0))}); }
+    ReaderViews reader(const ReaderWeights& w) const { return {vector(w.logit), vector(w.norm)}; }
+    WriterViews writer(const WriterWeights& w) const { return {vector(w.write_logit), vector(w.retention_logit)}; }
+
+    Impl(const Model& m, dsv4::FileExpertSource& e, ForwardLimits l, cudaStream_t s)
+        : model(m), experts(e), limits(l), stream(s), config(m.config()), workspace(forward_bytes(m.config(), l).workspace) {
+        const TextConfig& c = config;
+        check_kernel_support(c);
+        if (limits.max_chunk < 1 || limits.max_chunk > kMaxChunk || limits.max_context < 1) {
+            throw std::invalid_argument("nemochonk forward: max_chunk must be in [1, 2048] and max_context positive");
+        }
+        gdp_dims.heads       = i32(c.gdp.heads);
+        gdp_dims.key_dim     = i32(c.gdp.key_dim);
+        gdp_dims.value_dim   = i32(c.gdp.value_dim);
+        gdp_dims.householder = i32(c.gdp.householder);
+        gdp_dims.conv_kernel = i32(c.gdp.conv_kernel);
+        if (c.moe_blocks() != 0) {
+            const std::uint64_t shape[3] = {c.moe.experts, c.moe.latent, c.moe.expert_intermediate};
+            record_geometry = ops::nemochonk_mxfp4_record_geometry(weight_geometry(QType::MXFP4, QuantLayout::Mxfp4UpDownRecord, shape));
+            if (model.expert_banks().size() != c.moe_blocks()) { throw std::invalid_argument("nemochonk forward: one expert bank per MoE block is required"); }
+            for (const auto& bank : model.expert_banks()) {
+                if (bank.record_stride == 0 || bank.experts != c.moe.experts) { throw std::invalid_argument("nemochonk forward: an expert bank does not match the config"); }
+            }
+        }
+
+        // State: one block for the GDP states (a checkpoint copies it whole), one for the DSA stores.
+        const std::int32_t C = i32(c.gdp.conv_channels()), Kc = i32(c.gdp.conv_kernel - 1);
+        const std::uint64_t conv_bytes = aligned(c.gdp.conv_channels() * (c.gdp.conv_kernel - 1) * 2);
+        const std::uint64_t rec_bytes  = aligned(std::uint64_t(c.gdp.key_dim) * c.gdp.value_dim * c.gdp.heads * 4);
+        if (c.gdp_blocks() != 0) { gdp_state = DeviceBuffer((conv_bytes + rec_bytes) * c.gdp_blocks()); }
+        const std::uint64_t N = limits.max_context, d = c.attention.head_dim, scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
+        const std::uint64_t dsa_bytes = 2 * aligned(d * N) + 2 * aligned(scales * N * 4) + aligned(std::uint64_t(c.indexer.head_dim) * N) + aligned(N * 4);
+        if (c.dsa_blocks() != 0) { dsa_state = DeviceBuffer(dsa_bytes * c.dsa_blocks()); }
+        if (c.moe_blocks() != 0) { latent_norms = DeviceBuffer(aligned(std::uint64_t(c.moe.latent) * 4) * c.moe_blocks()); }
+
+        const TextWeights& w = model.weights();
+        for (std::size_t b = 0; b < c.blocks.size(); ++b) {
+            const BlockPlan& plan  = c.blocks[b];
+            const BlockWeights& bw = w.blocks[b];
+            Block block;
+            block.attention_read  = reader(bw.attention_read);
+            block.attention_write = writer(bw.attention_write);
+            if (bw.gdp) {
+                const GdpWeights& g = *bw.gdp;
+                GdpBlock out;
+                out.query       = matrix(g.query);
+                out.key         = matrix(g.key);
+                out.value       = matrix(g.value);
+                out.gate        = matrix(g.gate);
+                out.decay       = matrix(g.decay);
+                out.beta        = matrix(g.beta);
+                out.output      = matrix(g.output);
+                out.query_conv  = matrix(g.query_conv); // [rows, K] stored: [K, rows] as the kernel reads it
+                out.key_conv    = matrix(g.key_conv);
+                out.value_conv  = matrix(g.value_conv);
+                out.a_log       = vector(g.a_log);
+                out.dt_bias     = vector(g.dt_bias);
+                out.output_norm = vector(g.output_norm);
+                auto* base     = static_cast<std::byte*>(gdp_state.p) + plan.mixer_index * (conv_bytes + rec_bytes);
+                out.conv_state = Tensor(base, DType::BF16, {C, Kc});
+                out.state      = Tensor(base + conv_bytes, DType::FP32, {i32(c.gdp.key_dim), i32(c.gdp.value_dim), i32(c.gdp.heads)});
+                block.gdp      = out;
+            }
+            if (bw.dsa) {
+                const DsaWeights& a = *bw.dsa;
+                DsaBlock out;
+                out.query                 = matrix(a.query);
+                out.key                   = matrix(a.key);
+                out.value                 = matrix(a.value);
+                out.output                = matrix(a.output);
+                out.index_query           = matrix(a.index_query);
+                out.index_key             = matrix(a.index_key);
+                out.index_weights         = matrix(a.index_weights);
+                out.index_query_norm      = vector(a.index_query_norm);
+                out.index_query_norm_bias = vector(a.index_query_norm_bias);
+                out.index_key_norm        = vector(a.index_key_norm);
+                out.index_key_norm_bias   = vector(a.index_key_norm_bias);
+                auto* p = static_cast<std::byte*>(dsa_state.p) + plan.mixer_index * dsa_bytes;
+                const std::int32_t cap = i32(N);
+                out.cache.k       = Tensor(p, DType::FP8_E4M3FN, {i32(d), cap});
+                p += aligned(d * N);
+                out.cache.v       = Tensor(p, DType::FP8_E4M3FN, {i32(d), cap});
+                p += aligned(d * N);
+                out.cache.k_scale = Tensor(p, DType::FP32, {i32(scales), cap});
+                p += aligned(scales * N * 4);
+                out.cache.v_scale = Tensor(p, DType::FP32, {i32(scales), cap});
+                p += aligned(scales * N * 4);
+                out.cache.index_k = Tensor(p, DType::FP8_E4M3FN, {i32(c.indexer.head_dim), cap});
+                p += aligned(std::uint64_t(c.indexer.head_dim) * N);
+                out.cache.index_scale = Tensor(p, DType::FP32, {cap});
+                block.dsa = out;
+            }
+            if (bw.ffn_read) { block.ffn_read = reader(*bw.ffn_read); }
+            if (bw.ffn_write) { block.ffn_write = writer(*bw.ffn_write); }
+            if (bw.dense) { block.dense = DenseBlock{matrix(bw.dense->up), matrix(bw.dense->down)}; }
+            if (bw.moe) {
+                const MoeWeights& mw = *bw.moe;
+                MoeBlock out;
+                out.shortcut    = reader(mw.shortcut);
+                out.router      = matrix(mw.router);
+                out.router_bias = vector(mw.router_bias);
+                out.latent_down = matrix(mw.latent_down);
+                out.latent_up   = matrix(mw.latent_up);
+                out.shared_up   = matrix(mw.shared_up);
+                out.shared_down = matrix(mw.shared_down);
+                out.latent_norm = Tensor(static_cast<std::byte*>(latent_norms.p) + plan.moe_index * aligned(std::uint64_t(c.moe.latent) * 4),
+                                         DType::FP32, {i32(c.moe.latent)});
+                ops::cast_bf16_to_fp32(vector(mw.latent_norm), out.latent_norm, stream);
+                out.bank  = plan.moe_index;
+                block.moe = out;
+            }
+            blocks.push_back(std::move(block));
+        }
+        embedding = native_weight(model.weight(w.token_embedding).view);
+        head      = matrix(w.output_head);
+        readout   = reader(w.readout);
+
+        const std::int32_t D = i32(c.hidden_size), S = i32(c.streams), T = i32(limits.max_chunk);
+        streams_buffer = DeviceBuffer(std::size_t(D) * S * T * 4);
+        logits_buffer  = DeviceBuffer(std::size_t(c.vocab_size) * 4);
+        logits         = Tensor(logits_buffer.p, DType::FP32, {i32(c.vocab_size), 1});
+        tokens_buffer  = DeviceBuffer(std::size_t(T) * 4);
+        cuda_ok(cudaStreamSynchronize(stream), "latent norm copies");
+    }
+
+    // out FP32 [sum rows, T] = the weights (BF16 [K, rows_i], concatenated) by x BF16 [K, T].
+    void project(const Tensor& x, std::initializer_list<const Tensor*> weights, Tensor& out) {
+        const std::span<const Tensor* const> w(weights.begin(), weights.size());
+        if (tensor_cores(x.ne[0], x.ne[1])) {
+            const Tensor* inputs[] = {&x};
+            ops::projection_tc_fp32(inputs, w, out, workspace, stream);
+        } else {
+            ops::projection_fp32(x, w, out, stream);
+        }
+    }
+
+    // A projection whose consumer takes BF16: the FP32 result rounded once.
+    Tensor project_bf16(const Tensor& x, std::initializer_list<const Tensor*> weights) {
+        std::int32_t rows = 0;
+        for (const Tensor* t : weights) { rows += t->ne[1]; }
+        Tensor wide = workspace.alloc(DType::FP32, {rows, x.ne[1]});
+        project(x, weights, wide);
+        Tensor out = workspace.alloc(DType::BF16, {rows, x.ne[1]});
+        ops::cast_fp32_to_bf16(wide, out, stream);
+        return out;
+    }
+
+    // The trained MXFP8 coding of an activation (BF16 or FP32 in), as BF16 (exact).
+    Tensor mxfp8(const Tensor& x) {
+        Tensor out = workspace.alloc(DType::BF16, {x.ne[0], x.ne[1]});
+        ops::nemochonk_mxfp8_fake_quant(x, out, stream);
+        return out;
+    }
+
+    // Rows [begin, begin + n) of a [rows, T] tensor, keeping its column stride.
+    static Tensor rows(const Tensor& t, std::int32_t begin, std::int32_t n) { return t.slice(0, begin, n); }
+
+    Tensor gdp(GdpBlock& g, const Tensor& x) {
+        const TextConfig& c = config;
+        const std::int32_t T = x.ne[1];
+        const std::int32_t cq = i32(c.gdp.query_rows()), ck = i32(c.gdp.key_rows()), cv = i32(c.gdp.value_rows());
+        const std::int32_t go = i32(c.gdp.output_rows()), h = i32(c.gdp.heads), hb = i32(std::uint64_t(c.gdp.heads) * c.gdp.householder);
+        // One projection of every GDP input (all BF16 linears of x, unquantized), rounded to BF16 as the kernels take it.
+        Tensor all = project_bf16(x, {&g.query, &g.key, &g.value, &g.gate, &g.decay, &g.beta});
+        const Tensor q_in = rows(all, 0, cq), k_in = rows(all, cq, ck), v_in = rows(all, cq + ck, cv);
+        const Tensor gate = rows(all, cq + ck + cv, go), decay = rows(all, cq + ck + cv + go, h), beta = rows(all, cq + ck + cv + go + h, hb);
+        Tensor o = workspace.alloc(DType::FP32, {go, T});
+        ops::nemochonk_gdp(q_in, k_in, v_in, g.query_conv, g.key_conv, g.value_conv, decay, beta, g.a_log, g.dt_bias, gdp_dims, g.conv_state,
+                           g.state, o, stream);
+        Tensor gated = workspace.alloc(DType::BF16, {go, T});
+        ops::nemochonk_gdp_gated_norm(o, gate, g.output_norm, h, c.rms_norm_eps, gated, stream);
+        Tensor y = workspace.alloc(DType::FP32, {i32(c.hidden_size), T});
+        project(gated, {&g.output}, y);
+        return y;
+    }
+
+    Tensor attention(DsaBlock& a, const Tensor& x, std::int32_t start) {
+        const TextConfig& c = config;
+        const std::int32_t T = x.ne[1], D = i32(c.hidden_size), d = i32(c.attention.head_dim), H = i32(c.attention.heads);
+        const float eps = c.indexer.norm_eps;
+        // The MXFP8 linears read x coded MXFP8; the indexer's BF16 key and weights projections read x itself.
+        const Tensor xq = mxfp8(x);
+        Tensor q        = project_bf16(xq, {&a.query});
+        Tensor kv       = project_bf16(xq, {&a.key, &a.value});
+        Tensor ik       = project_bf16(x, {&a.index_key});
+        Tensor ki       = workspace.alloc(DType::BF16, {i32(c.indexer.head_dim), T});
+        ops::layer_norm(ik, a.index_key_norm, a.index_key_norm_bias, eps, ki, stream);
+        Tensor wi = project_bf16(x, {&a.index_weights});
+        dsa::dsa_store(rows(kv, 0, d), rows(kv, d, d), ki, start, a.cache, stream);
+        // The indexer query: Wq_b (MXFP8) of LayerNorm(x; q_input_norm).
+        Tensor qn = workspace.alloc(DType::BF16, {D, T});
+        ops::layer_norm(x, a.index_query_norm, a.index_query_norm_bias, eps, qn, stream);
+        Tensor qi_flat = project_bf16(mxfp8(qn), {&a.index_query});
+        const Tensor qi = Tensor(qi_flat.data, DType::BF16, {i32(c.indexer.head_dim), i32(c.indexer.heads), T});
+        Tensor indices  = workspace.alloc(DType::I32, {i32(c.indexer.top_k), T});
+        Tensor counts   = workspace.alloc(DType::I32, {T});
+        {
+            const std::size_t bytes = dsa::dsa_select_workspace_bytes(std::min(T, kSelectRows), start + T);
+            auto scope              = workspace.scope();
+            Tensor scratch          = workspace.alloc(DType::U8, {i32(bytes)});
+            dsa::dsa_select(qi, wi, a.cache, start, i32(c.indexer.top_k), scratch, indices, counts, stream);
+        }
+        Tensor context = workspace.alloc(DType::BF16, {d * H, T});
+        {
+            const std::size_t bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, i32(c.indexer.top_k)), 1);
+            auto scope              = workspace.scope();
+            Tensor scratch          = workspace.alloc(DType::U8, {i32(bytes)});
+            const Tensor qh         = Tensor(q.data, DType::BF16, {d, H, T});
+            dsa::dsa_attention(qh, a.cache, indices, counts, scratch, context, stream);
+        }
+        Tensor y = workspace.alloc(DType::FP32, {D, T});
+        project(mxfp8(context), {&a.output}, y);
+        return y;
+    }
+
+    // relu(c tanh(W_up q(x) / c))^2, coded MXFP8, through W_down: the dense FFN and the shared expert.
+    Tensor relu2_ffn(const Tensor& x, const Tensor& up, const Tensor& down) {
+        const std::int32_t T = x.ne[1];
+        Tensor h = workspace.alloc(DType::FP32, {up.ne[1], T});
+        project(mxfp8(x), {&up}, h);
+        ops::nemochonk_relu2_clamp(h, config.relu2_clamp, h, stream);
+        Tensor y = workspace.alloc(DType::FP32, {i32(config.hidden_size), T});
+        project(mxfp8(h), {&down}, y);
+        return y;
+    }
+
+    Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs) {
+        const TextConfig& c = config;
+        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k), L = i32(c.moe.latent);
+        Tensor router = workspace.alloc(DType::FP32, {E, T});
+        project(xs, {&m.router}, router);
+        Tensor ids     = workspace.alloc(DType::I32, {K, T});
+        Tensor weights = workspace.alloc(DType::FP32, {K, T});
+        ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
+        const auto* id_data = static_cast<const std::int32_t*>(ids.data);
+        // The ids start their way to the host; the shared expert and the latent projection are queued before the
+        // expert source waits for them, so they run while it reads records from the file.
+        experts.begin(m.bank, id_data, K * T, stream);
+        Tensor z = project_bf16(xs, {&m.latent_down});
+        Tensor shared = relu2_ffn(xf, m.shared_up, m.shared_down);
+        // Profiled apart from the FFN stage it interrupts (stage 3 resumes after it).
+        end(3);
+        begin();
+        const std::uint8_t* const* records = experts.prepare_pointers(m.bank, id_data, K * T, stream);
+        end(4);
+        begin();
+        const Tensor record_ptrs(const_cast<std::uint8_t**>(records), DType::I64, {E});
+        Tensor r = workspace.alloc(DType::FP32, {L, T});
+        ops::nemochonk_mxfp4_experts(z, ids, weights, record_ptrs, record_geometry, c.relu2_clamp, true, r, workspace, stream);
+        Tensor rn = workspace.alloc(DType::BF16, {L, T});
+        ops::rmsnorm_fp32(r, &m.latent_norm, c.rms_norm_eps, rn, stream);
+        Tensor y = workspace.alloc(DType::FP32, {i32(c.hidden_size), T});
+        project(rn, {&m.latent_up}, y);
+        ops::add_fp32(y, shared, y, stream);
+        return y;
+    }
+
+    Tensor read(const Tensor& streams, const ReaderViews& r) {
+        Tensor out = workspace.alloc(DType::BF16, {streams.ne[0], streams.ne[2]});
+        ops::nemochonk_wide_read(streams, r.logit, r.norm, config.rms_norm_eps, out, stream);
+        return out;
+    }
+};
+
+Forward::Forward(const Model& model, dsv4::FileExpertSource& experts, ForwardLimits limits, cudaStream_t stream)
+    : impl_(std::make_unique<Impl>(model, experts, limits, stream)) {}
+
+Forward::~Forward() = default;
+
+std::int32_t Forward::position() const noexcept { return impl_->position; }
+
+std::size_t Forward::device_bytes() const noexcept {
+    const Impl& i = *impl_;
+    return i.gdp_state.bytes + i.dsa_state.bytes + i.latent_norms.bytes + i.streams_buffer.bytes + i.logits_buffer.bytes +
+           i.tokens_buffer.bytes + i.workspace.capacity();
+}
+
+void Forward::capture(dsv4::ForwardCheckpoint& into) {
+    Impl& s = *impl_;
+    auto* c = into.state_as<NemochonkCheckpoint>();
+    if (c == nullptr) {
+        auto fresh = std::make_unique<NemochonkCheckpoint>();
+        c          = fresh.get();
+        into.reset(std::move(fresh));
+    }
+    if (c->gdp.bytes != s.gdp_state.bytes) { c->gdp = DeviceBuffer(s.gdp_state.bytes); }
+    if (s.gdp_state.bytes != 0) {
+        cuda_ok(cudaMemcpyAsync(c->gdp.p, s.gdp_state.p, s.gdp_state.bytes, cudaMemcpyDeviceToDevice, s.stream), "checkpoint capture");
+    }
+    c->position = s.position;
+    c->owner    = &s;
+}
+
+void Forward::restore(const dsv4::ForwardCheckpoint& from) {
+    Impl& s       = *impl_;
+    const auto* c = from.state_as<NemochonkCheckpoint>();
+    if (c == nullptr || c->gdp.bytes != s.gdp_state.bytes || c->position < 1 || c->position > s.position || c->owner != &s) {
+        throw std::invalid_argument("nemochonk forward: restore of an empty, foreign or later checkpoint");
+    }
+    if (s.gdp_state.bytes != 0) {
+        cuda_ok(cudaMemcpyAsync(s.gdp_state.p, c->gdp.p, s.gdp_state.bytes, cudaMemcpyDeviceToDevice, s.stream), "checkpoint restore");
+    }
+    s.position = c->position;
+}
+
+std::string Forward::profile_report() const {
+    const Impl& s = *impl_;
+    std::string out;
+    if (!s.profile || s.stage_calls == 0) { return out; }
+    static const char* names[Impl::kStages] = {"embedding", "GDP mixers", "DSA mixers", "FFNs (dense and MoE, GPU)",
+                                               "expert ids wait + record reads (host)", "readout and head"};
+    for (int i = 0; i < Impl::kStages; ++i) {
+        char line[160];
+        std::snprintf(line, sizeof line, "nemochonk profile: %-40s %9.3f ms per decoded token\n", names[i],
+                      1000.0 * s.stage_seconds[i] / double(s.stage_calls));
+        out += line;
+    }
+    return out;
+}
+
+const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t start) {
+    Impl& s              = *impl_;
+    const TextConfig& c  = s.config;
+    const std::int32_t T = static_cast<std::int32_t>(tokens.size());
+    const std::int32_t D = i32(c.hidden_size), S = i32(c.streams);
+    if (T < 1 || T > static_cast<std::int32_t>(s.limits.max_chunk)) { throw std::invalid_argument("nemochonk forward: chunk length outside [1, max_chunk]"); }
+    if (start != 0 && start != s.position) { throw std::invalid_argument("nemochonk forward: start is not the next position"); }
+    if (std::int64_t(start) + T > std::int64_t(s.limits.max_context)) { throw std::invalid_argument("nemochonk forward: context exceeds max_context"); }
+    for (const std::int32_t id : tokens) {
+        if (id < 0 || static_cast<std::uint32_t>(id) >= c.vocab_size) { throw std::invalid_argument("nemochonk forward: token id outside the vocabulary"); }
+    }
+    cudaStream_t stream = s.stream;
+    s.recording         = s.profile && T == 1 && start >= 1;
+    s.workspace.reset();
+    // A failed call leaves the state partly advanced: the next call must start a new sequence.
+    s.position = -1;
+
+    s.begin();
+    if (start == 0) {
+        for (Block& b : s.blocks) {
+            if (b.gdp) { ops::nemochonk_gdp_zero_state(b.gdp->conv_state, b.gdp->state, stream); }
+        }
+    }
+    cuda_ok(cudaMemcpyAsync(s.tokens_buffer.p, tokens.data(), std::size_t(T) * 4, cudaMemcpyHostToDevice, stream), "token upload");
+    const Tensor ids(s.tokens_buffer.p, DType::I32, {T});
+    Tensor streams(s.streams_buffer.p, DType::FP32, {D, S, T});
+    {
+        auto scope = s.workspace.scope();
+        Tensor emb = s.workspace.alloc(DType::BF16, {D, T});
+        ops::embedding(ids, s.embedding, emb, stream);
+        ops::nemochonk_wide_init(emb, streams, stream);
+    }
+    s.end(0);
+
+    for (Block& b : s.blocks) {
+        auto scope         = s.workspace.scope();
+        const Tensor xm    = s.read(streams, b.attention_read);
+        std::optional<Tensor> xs;
+        if (b.moe) { xs = s.read(streams, b.moe->shortcut); } // the router and experts read the pre-mixer streams
+        s.begin();
+        {
+            auto mixer_scope = s.workspace.scope();
+            const Tensor u   = b.gdp ? s.gdp(*b.gdp, xm) : s.attention(*b.dsa, xm, start);
+            ops::nemochonk_wide_write(streams, u, b.attention_write.write, b.attention_write.retention, c.max_forget, stream);
+        }
+        s.end(b.gdp ? 1 : 2);
+        if (!b.ffn_read) { continue; }
+        s.begin();
+        const Tensor xf = s.read(streams, *b.ffn_read);
+        {
+            auto ffn_scope = s.workspace.scope();
+            const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs);
+            ops::nemochonk_wide_write(streams, y, b.ffn_write->write, b.ffn_write->retention, c.max_forget, stream);
+        }
+        s.end(3);
+    }
+
+    s.begin();
+    {
+        // The readout of the last position only, then the head (FP32 logits).
+        auto scope = s.workspace.scope();
+        const Tensor last(static_cast<std::byte*>(s.streams_buffer.p) + std::size_t(T - 1) * D * S * 4, DType::FP32, {D, S, 1});
+        const Tensor h = s.read(last, s.readout);
+        const Tensor* weights[] = {&s.head};
+        ops::projection_fp32(h, weights, s.logits, stream);
+    }
+    s.end(5);
+    if (s.recording) { ++s.stage_calls; }
+    s.position = start + T;
+    return s.logits;
+}
+
+} // namespace ninfer::models::nemochonk

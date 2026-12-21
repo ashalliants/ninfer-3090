@@ -324,7 +324,8 @@ ninfer::StopPolicy stop_policy() {
 q::OutputSession session(const std::string& prompt, ninfer::StopPolicy policy = stop_policy(),
                          std::shared_ptr<const fi::ToolCallOutputContract> tools = declared_tools()) {
     const std::vector<TokenId> ids = encode(prompt);
-    return q::OutputSessionTestAccess::make(make_tokenizer(), std::move(policy), {}, ids, std::move(tools), true);
+    return q::OutputSessionTestAccess::make(make_tokenizer(), std::move(policy), {}, ids, std::move(tools),
+                                            q::OutputSessionTestAccess::Format::Glimmer);
 }
 
 void take(SessionRun& run, q::PublishedOutput output) {

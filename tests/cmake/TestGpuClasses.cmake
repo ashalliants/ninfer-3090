@@ -24,6 +24,8 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_chat_templates_test
   ninfer_glimmer_chat_template_test
   ninfer_mistral5_chat_template_test
+  ninfer_mistral5_output_test
+  ninfer_nemochonk_frontend_test
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
   ninfer_nemochonk_tokenizer_test
@@ -42,6 +44,8 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_effective_thinking_budget_test
   ninfer_engine_scheduling_test
   ninfer_dsv4_engine_plan_test
+  ninfer_nemochonk_plan_test
+  ninfer_nemochonk_load_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
   ninfer_inkling2_reasoning_loop_test
@@ -192,6 +196,10 @@ get_property(ninfer_all_tests DIRECTORY PROPERTY TESTS)
 # Pure-Python, registered only where NumPy imports (BenchSupportTests.cmake), so never a stale name.
 if("ninfer_dsv4_tools_test" IN_LIST ninfer_all_tests)
   list(APPEND NINFER_CPU_ONLY_TESTS ninfer_dsv4_tools_test)
+endif()
+# Registered only where NINFER_TORCH_PYTHON imports torch (models/nemochonk/tests.cmake); CPU only by construction.
+if("ninfer_nemochonk_fixture" IN_LIST ninfer_all_tests)
+  list(APPEND NINFER_CPU_ONLY_TESTS ninfer_nemochonk_fixture)
 endif()
 foreach(test IN LISTS NINFER_CPU_ONLY_TESTS)
   # A stale name must not silently turn into "no test", leaving it on the GPU list unnoticed.
