@@ -249,10 +249,18 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
     slot for each (a clock), reads the record from the file into that slot and replies with the table updates, which
     the kernel writes before the experts read the table. A decode round stays one graph; only a round that routes a
     record from the file waits for it (a 10.7 us round trip plus the read). The server writes slots on the host, out of
-    stream order, so it only takes slots it has just evicted (nothing can still read them: every earlier call has
-    finished and the evicted entry is nulled before the stream goes on); slots a boundary frees go to the moves, whose
-    copies wait for the calls that could read them. Unwanted frame records drop to the file when no slot is free. The
-    server spins only while a call is in flight. A pin the OS refuses part way keeps what it got, less the headroom.
+    stream order, so it takes only a slot no call can still read: one it evicts (every earlier call has finished, and
+    the entry is nulled before the stream goes on), or a free slot once it has settled. A slot a promotion freed goes
+    to the moves at once (their copies wait for the calls that could read it) and settles when an event behind the
+    next table upload completes, a per-slot release serial ignoring stale notices. The moves may hold at most
+    `spare + 4 x moves` slots (in transit, or freed and not settled); past that a frame record drops to the file
+    rather than being demoted, and promotions wait. So a fault always finds a victim when there are
+    `min_partial_slots` (a bank's experts, those, and one: about 4.2 GiB at the defaults). Nothing on the host waits
+    for the GPU while holding the lock the server needs, since a call may be waiting for the server: a boundary whose
+    last table upload has not run publishes its finished moves later. The server spins only while a call is in
+    flight. A pin the OS refuses part way keeps what it got, less the headroom. On the real model with 19.3 GiB of
+    slots, a 7,713-token prompt prefilled in four back-to-back chunks at 291 tok/s (TTFT 26.5 s, against 0.35 to 0.8 s
+    for a short prompt): prefill routes most of each bank, so its chunks fault many records in.
   - **File-backed** (otherwise, and the fallback). The banks stay in the artifact file. After each MoE block's router,
     the expert ids of every column go to the host (one synchronization per MoE block; the shared expert and the latent
     projection are queued before it so they run meanwhile), so a decode round's lanes share each block's expert reads.
