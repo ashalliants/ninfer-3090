@@ -1023,6 +1023,27 @@ int main() {
     failures += check(kv_help.find("--ngram-draft-tokens") != std::string::npos &&
                           kv_help.find("--ngram-min-match") != std::string::npos,
                       "serve help omits the n-gram copy controls");
+    // Tree verification: auto unless asked, each form carried into the Engine options.
+    using DraftTree = ninfer::SpeculativeOptions::DraftTree;
+    failures += check(default_engine.speculative.draft_tree == DraftTree::Auto,
+                      "--draft-tree is not auto by default");
+    for (const auto& [form, mode] : {std::pair{"auto", DraftTree::Auto}, std::pair{"on", DraftTree::On},
+                                     std::pair{"off", DraftTree::Off}}) {
+        failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                                     "--draft-tokens", "15", "--draft-tree", form}))
+                                  .speculative.draft_tree == mode,
+                          "--draft-tree did not reach the Engine options");
+    }
+    {
+        bool refused = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--draft-tree", "yes"});
+        } catch (const std::invalid_argument& error) {
+            refused = std::string(error.what()).find("--draft-tree") != std::string::npos;
+        }
+        failures += check(refused, "--draft-tree accepted a form other than auto, on or off");
+    }
+    failures += check(kv_help.find("--draft-tree") != std::string::npos, "serve help omits --draft-tree");
     // Adaptive draft window: off unless asked, 3 beside DFlash2 K above it, carried into the Engine.
     const ServeOptions adaptive =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",

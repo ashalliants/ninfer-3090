@@ -171,16 +171,26 @@ when it does not.
 
 ## Performance
 
-RTX 3090 (315 W cap, WSL), one request, BF16 KV, greedy, measured 2026-12-20 with the throttle state
-sampled every second (power cap only, no thermal slowdown during a timed run):
+RTX 3090 (315 W cap, WSL), one request, BF16 KV, greedy, with the throttle state sampled every second
+(power cap only, no thermal slowdown during a timed run). DFlash2 decode measured 2026-12-21 with tree
+verification (`--draft-tree auto`, the default; [DFlash notes](dflash.md#tree-verification)), the rest
+2026-12-20:
 
 | | plain | DFlash2 (`--draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15`) |
 |---|---|---|
-| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 49.2 tok/s (49.0 in a second pass) | **142.9 tok/s** (141.7), 28% of drafts accepted, 3.65 tokens a round |
-| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **218.1 tok/s** (217.9): see below |
-| Prose: a 300-word explanation, effort `low` | | 171.6 tok/s (163.7), 1,354 tokens |
+| Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 49.2 tok/s (49.0 in a second pass) | **162.5 tok/s** (162.3), 32% of drafts accepted, 4.16 tokens a round |
+| Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **253.1 tok/s** (252.5): see below |
+| Prose: a 300-word explanation, effort `low` | | 197.9 tok/s (197.8), 817 tokens |
 | Prefill, served (`--prefill-chunk 4096`) | 2.61k tok/s at 4.5K, 2.61k at 17K | 2.52k tok/s at 4.5K, 2.55k at 17K |
 | Context (`--fit-context 32768`) | 134,144 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
+
+Tree verification, against `--draft-tree off` in the same A B B A session (the chain's figures first):
+chat 146.0 / 145.2 -> 162.5 / 162.3 tok/s (3.66 -> 4.16 tokens a round), code 227.7 / 225.5 -> 253.1 /
+252.5, prose 171.4 / 170.2 -> 197.9 / 197.8. Over 60 greedy prompts (20 each of HumanEval, GSM8K and
+MT-Bench, effort `high`, 1,024 tokens) the tree accepted 5.58 / 5.93 / 3.41 tokens a round against the
+chain's 4.97 / 5.20 / 3.03, and decoded 202.4 / 208.5 / 131.3 tok/s against 187.2 / 189.2 / 118.5.
+Sampled requests keep the chain, so the temperature-1 figures below are unchanged; four greedy lanes
+gained about 5%.
 
 The fused residual norms (below) took chat from 48.3 to 49.1 tok/s plain and 141.1 to 142.3 with DFlash2,
 code from 215.6 to 218.0, all with the same tokens. The code prompt runs greedy, so its answer, and with it how many drafts DFlash2 gets accepted, changes whenever a route sums in another order: on this prompt 41.8% of drafts were accepted since the prefill GEMM, against 50.4% for the 235.9 tok/s measured just before it (and 47.3% one build earlier). A round costs the same; the figure moves with the answer.

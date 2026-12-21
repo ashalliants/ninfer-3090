@@ -1006,15 +1006,20 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const ops::CausalAttentionTree tree{active_tree_masks_ != nullptr ? *active_tree_masks_
+                                                                          : Tensor{}};
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
-            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)},
+            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)}, tree,
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
+        if (active_tree_masks_ != nullptr) {
+            throw std::logic_error("tree verification needs a sequence batch binding");
+        }
         ops::causal_softmax_attention(
             qn, kn, v, cache_positions, Tensor{}, kv_table_rows,
             {dimension(config_.attention->head_dim),
