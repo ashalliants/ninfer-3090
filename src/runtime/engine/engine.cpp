@@ -310,6 +310,21 @@ EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
     }
     return options;
 }
+// --draft-tree on is refused, not ignored, off the one route that builds draft trees: generation on the Qwen3.5
+// Program with --spec dflash2 (its planner then refuses a model or setup other than Muse Glimmer's, see
+// draft_tree_enabled). Like the check above, this runs before normalize_engine_options clears a scoring Engine's
+// speculative options.
+EngineOptions refuse_off_route_draft_tree(EngineOptions options) {
+    if (options.speculative.draft_tree != SpeculativeOptions::DraftTree::On) { return options; }
+    const bool other_program = runtime::artifact_is_inkling2(options.artifact_path) ||
+                               runtime::artifact_is_qwen4_exp(options.artifact_path) ||
+                               runtime::artifact_is_dsv4(options.artifact_path);
+    if (options.purpose != EnginePurpose::Generation || options.speculative.backend != SpeculativeBackend::DFlash2 ||
+        other_program) {
+        throw std::invalid_argument("--draft-tree on needs Muse Glimmer generation with --spec dflash2");
+    }
+    return options;
+}
 } // namespace
 
 class Engine::Impl {
@@ -338,7 +353,8 @@ public:
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Dsv4Core>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(refuse_off_route_dspark_options(refuse_inkling2_cache_tiers(std::move(engine_options))))),
+        : options(runtime::normalize_engine_options(refuse_off_route_draft_tree(
+              refuse_off_route_dspark_options(refuse_inkling2_cache_tiers(std::move(engine_options)))))),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         if (options.dense_q8 != DenseQ8::Off && !runtime::artifact_is_inkling2(options.artifact_path)) {

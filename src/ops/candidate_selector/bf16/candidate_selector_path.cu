@@ -272,9 +272,9 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     const Tensor& predecessor_codebook,
                                     const Tensor& successor_codebook, const Tensor& base_positions,
                                     const Tensor& current_extents, const SamplingConfig* configs,
-                                    Tensor& drafts, Tensor& parents, Tensor& ancestor_masks,
-                                    Tensor& rope_positions, Tensor& tree_rows, float* edges,
-                                    cudaStream_t stream) {
+                                    Tensor& drafts, Tensor& proposal_q, Tensor& parents,
+                                    Tensor& ancestor_masks, Tensor& rope_positions,
+                                    Tensor& tree_rows, float* edges, cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
                           static_cast<const __nv_bfloat16*>(projected_hidden.data),
@@ -283,11 +283,15 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                           static_cast<const __nv_bfloat16*>(successor_codebook.data),
                           static_cast<const std::int32_t*>(base_positions.data),
                           configs,
-                          nullptr,
-                          nullptr,
+                          static_cast<std::int32_t*>(drafts.data),
+                          static_cast<float*>(proposal_q.data),
                           candidate_ids.ne[1]};
     const int batch = candidate_ids.ne[2];
+    // The lattice once: the path walk (every row's chain, as candidate_selector_path's lattice route
+    // writes it) and the tree both read it.
     selector_lattice_kernel<<<dim3(args.steps * batch, kCandidates), 512, 0, stream>>>(args, edges);
+    CUDA_CHECK(cudaGetLastError());
+    selector_lattice_walk_kernel<<<batch, 32, 0, stream>>>(args, edges);
     CUDA_CHECK(cudaGetLastError());
     const TreeArgs tree{static_cast<const std::int32_t*>(candidate_ids.data),
                         edges,

@@ -83,8 +83,12 @@ int run_tree_case(const TreeCase& c) {
     std::vector<float> unary(ids.size());
     for (auto& u : unary) u = random.uniform(-3.0f, 3.0f);
     const auto hidden      = bf16_values(random, static_cast<std::size_t>(kRank) * k * batch, -1.0f, 1.0f);
-    const auto predecessor = bf16_values(random, static_cast<std::size_t>(kRank) * kVocab, -0.25f, 0.25f);
-    const auto successor   = bf16_values(random, static_cast<std::size_t>(kRank) * kVocab, -0.25f, 0.25f);
+    // Glimmer's codebook rows (the Op's registered vocabulary); the candidates use the first kVocab.
+    constexpr int kCodebookRows = 202048;
+    auto predecessor = bf16_values(random, static_cast<std::size_t>(kRank) * kVocab, -0.25f, 0.25f);
+    auto successor   = bf16_values(random, static_cast<std::size_t>(kRank) * kVocab, -0.25f, 0.25f);
+    predecessor.resize(static_cast<std::size_t>(kRank) * kCodebookRows, 0.0f);
+    successor.resize(static_cast<std::size_t>(kRank) * kCodebookRows, 0.0f);
     std::vector<int> anchors(batch), bases(batch);
     for (int b = 0; b < batch; ++b) {
         anchors[b] = random.below(kVocab);
@@ -92,7 +96,7 @@ int run_tree_case(const TreeCase& c) {
     }
     std::vector<ops::SamplingConfig> configs(batch);
     for (int b = 0; b < batch; ++b) configs[b].temperature = c.temperature[b];
-    // Sentinels where the Op must leave a chain row's drafts and RoPE positions alone.
+    // Sentinels where the Op must leave a chain row's RoPE positions alone.
     std::vector<int> drafts(static_cast<std::size_t>(k) * batch, -7), rope(static_cast<std::size_t>(width) * batch, -9);
 
     auto d_ids = to_device(ids);
@@ -105,6 +109,7 @@ int run_tree_case(const TreeCase& c) {
     auto d_extents = to_device(c.extents);
     auto d_configs = to_device(configs);
     auto d_drafts = to_device(drafts);
+    DeviceBuffer d_q(static_cast<std::size_t>(kCandidates) * k * batch * 4);
     DeviceBuffer d_parents(static_cast<std::size_t>(k) * batch * 4);
     DeviceBuffer d_masks(static_cast<std::size_t>(width) * batch * 8);
     auto d_rope = to_device(rope);
@@ -116,26 +121,45 @@ int run_tree_case(const TreeCase& c) {
     Tensor t_unary(d_unary.p, DType::FP32, {kCandidates, k, batch});
     Tensor t_hidden(d_hidden.p, DType::BF16, {kRank, k, batch});
     Tensor t_anchors(d_anchors.p, DType::I32, {batch});
-    Tensor t_pred(d_pred.p, DType::BF16, {kRank, kVocab});
-    Tensor t_succ(d_succ.p, DType::BF16, {kRank, kVocab});
+    Tensor t_pred(d_pred.p, DType::BF16, {kRank, kCodebookRows});
+    Tensor t_succ(d_succ.p, DType::BF16, {kRank, kCodebookRows});
     Tensor t_bases(d_bases.p, DType::I32, {batch});
     Tensor t_extents(d_extents.p, DType::I32, {batch});
     Tensor t_drafts(d_drafts.p, DType::I32, {k, batch});
+    Tensor t_q(d_q.p, DType::FP32, {kCandidates, k, batch});
     Tensor t_parents(d_parents.p, DType::I32, {k, batch});
     Tensor t_masks(d_masks.p, DType::I64, {width, batch});
     Tensor t_rope(d_rope.p, DType::I32, {width, batch});
     Tensor t_tree_rows(d_tree_rows.p, DType::I32, {batch});
     ops::candidate_selector_tree(t_ids, t_unary, t_hidden, t_anchors, t_pred, t_succ, t_bases,
                                  t_extents, static_cast<const ops::SamplingConfig*>(d_configs.p),
-                                 t_drafts, t_parents, t_masks, t_rope, t_tree_rows, workspace, nullptr);
+                                 t_drafts, t_q, t_parents, t_masks, t_rope, t_tree_rows, workspace,
+                                 nullptr);
     cuda_synchronize();
+    // candidate_selector_path on the same inputs: every row's walked path, which chain rows keep.
+    auto d_path_drafts = to_device(drafts);
+    DeviceBuffer d_path_q(d_q.bytes);
+    {
+        Tensor drafts_out(d_path_drafts.p, DType::I32, {k, batch});
+        Tensor q_out(d_path_q.p, DType::FP32, {kCandidates, k, batch});
+        DeviceBuffer path_storage(ops::candidate_selector_path_workspace_capacity_bytes(k, k, batch, batch));
+        WorkspaceArena path_workspace(DeviceSpan{path_storage.p, path_storage.bytes});
+        ops::candidate_selector_path(t_ids, t_unary, t_hidden, t_anchors, t_pred, t_succ, t_bases,
+                                     static_cast<const ops::SamplingConfig*>(d_configs.p), drafts_out,
+                                     q_out, path_workspace, nullptr);
+        cuda_synchronize();
+    }
+    const auto walked_drafts = from_device<int>(d_path_drafts, drafts.size());
+    const auto walked_q      = from_device<float>(d_path_q, static_cast<std::size_t>(kCandidates) * k * batch);
     const auto got_drafts  = from_device<int>(d_drafts, drafts.size());
     const auto got_parents = from_device<int>(d_parents, static_cast<std::size_t>(k) * batch);
     const auto got_masks   = from_device<unsigned long long>(d_masks, static_cast<std::size_t>(width) * batch);
     const auto got_rope    = from_device<int>(d_rope, rope.size());
     const auto got_rows    = from_device<int>(d_tree_rows, batch);
+    const auto got_q       = from_device<float>(d_q, walked_q.size());
 
     int failures = 0, ties = 0;
+    if (got_q != walked_q) failures += fail(label, "proposal_q is not the walked path's");
     for (int b = 0; b < batch; ++b) {
         const int extent = std::clamp(c.extents[b], 0, k);
         const bool tree  = !(c.temperature[b] > 0.0f);
@@ -146,7 +170,8 @@ int run_tree_case(const TreeCase& c) {
                 if (mask_at(n) != (2ull << n) - 1ull) failures += fail(label, "chain mask");
                 if (n > 0 && got_parents[b * k + n - 1] != n - 1) failures += fail(label, "chain parent");
                 if (got_rope[b * width + n] != -9) failures += fail(label, "chain row RoPE was written");
-                if (n > 0 && got_drafts[b * k + n - 1] != -7) failures += fail(label, "chain row draft was written");
+                if (n > 0 && got_drafts[b * k + n - 1] != walked_drafts[b * k + n - 1])
+                    failures += fail(label, "chain row draft is not the walked path's");
             }
             continue;
         }

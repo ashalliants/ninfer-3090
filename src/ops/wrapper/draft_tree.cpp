@@ -42,9 +42,9 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const Tensor& current_extents,
-                             const SamplingConfig* configs, Tensor& drafts, Tensor& parents,
-                             Tensor& ancestor_masks, Tensor& rope_positions, Tensor& tree_rows,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& parents, Tensor& ancestor_masks, Tensor& rope_positions,
+                             Tensor& tree_rows, WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* op = "candidate_selector_tree";
     const std::int32_t k     = candidate_ids.ne[1];
     const std::int32_t batch = candidate_ids.ne[2];
@@ -56,13 +56,20 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
         projected_hidden.dtype != DType::BF16 || projected_hidden.ne[0] != kRank ||
         projected_hidden.ne[1] != k || projected_hidden.ne[2] != batch ||
         predecessor_codebook.ne[0] != kRank || successor_codebook.ne[0] != kRank ||
-        predecessor_codebook.ne[1] != successor_codebook.ne[1] || configs == nullptr) {
+        predecessor_codebook.ne[1] != successor_codebook.ne[1] ||
+        // candidate_selector_path's registered vocabularies: Qwen3.5's 248320 rows, Glimmer's 202048.
+        (predecessor_codebook.ne[1] != 248320 && predecessor_codebook.ne[1] != 202048) ||
+        configs == nullptr) {
         refuse(op, "inputs must be those of candidate_selector_path");
     }
     require_matrix(anchors, DType::I32, batch, 1, op, "anchors");
     require_matrix(base_positions, DType::I32, batch, 1, op, "base_positions");
     require_matrix(current_extents, DType::I32, batch, 1, op, "current_extents");
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
+    if (proposal_q.dtype != DType::FP32 || proposal_q.ne[0] != kCandidates || proposal_q.ne[1] != k ||
+        proposal_q.ne[2] != batch || !proposal_q.is_contiguous()) {
+        refuse(op, "invalid proposal_q");
+    }
     require_matrix(parents, DType::I32, k, batch, op, "parents");
     require_matrix(ancestor_masks, DType::I64, k + 1, batch, op, "ancestor_masks");
     require_matrix(rope_positions, DType::I32, k + 1, batch, op, "rope_positions");
@@ -71,7 +78,7 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
     Tensor edges = workspace.alloc(DType::FP32, {kCandidates, kCandidates, k, batch});
     detail::candidate_selector_tree_launch(
         candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
-        successor_codebook, base_positions, current_extents, configs, drafts, parents,
+        successor_codebook, base_positions, current_extents, configs, drafts, proposal_q, parents,
         ancestor_masks, rope_positions, tree_rows, static_cast<float*>(edges.data), stream);
 }
 

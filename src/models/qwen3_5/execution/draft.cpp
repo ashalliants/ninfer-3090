@@ -414,13 +414,9 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
         project(hidden, weights.selector->hidden_projection, projected, work, stream);
         Tensor drafts     = frame.draft_tokens.slice(1, 0, batch);
         Tensor proposal_q = frame.proposal_q.slice(2, 0, batch);
-        ops::candidate_selector_path(
-            candidates, scores.view({dimension(config.dflash2->selector_top_k), k, batch}),
-            projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
-            weights.selector->predecessor_codebook, weights.selector->successor_codebook, frontiers,
-            frame.sampling, drafts, proposal_q, work, stream);
         if (frame.tree_masks.data != nullptr && !state.copy_round) {
-            // Greedy rows replace the walked path with the best-first tree of the same lattice.
+            // Greedy rows replace the walked path with the best-first tree of the same lattice; the
+            // Op walks every row's path first, so it stands in for candidate_selector_path.
             Tensor parents   = frame.tree_parents.slice(1, 0, batch);
             Tensor masks     = frame.tree_masks.slice(1, 0, batch);
             Tensor rope      = frame.target_rope_positions.slice(1, 0, batch);
@@ -430,7 +426,13 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                 projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
                 weights.selector->predecessor_codebook, weights.selector->successor_codebook,
                 frontiers, frame.proposal_extents.slice(0, 0, batch), frame.sampling, drafts,
-                parents, masks, rope, tree_rows, work, stream);
+                proposal_q, parents, masks, rope, tree_rows, work, stream);
+        } else {
+            ops::candidate_selector_path(
+                candidates, scores.view({dimension(config.dflash2->selector_top_k), k, batch}),
+                projected.view({dimension(config.dflash2->selector_rank), k, batch}), anchors,
+                weights.selector->predecessor_codebook, weights.selector->successor_codebook,
+                frontiers, frame.sampling, drafts, proposal_q, work, stream);
         }
         work.reset();
     }

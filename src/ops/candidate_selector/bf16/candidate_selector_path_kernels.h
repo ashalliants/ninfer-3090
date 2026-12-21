@@ -15,7 +15,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     const Tensor& predecessor_codebook,
                                     const Tensor& successor_codebook, const Tensor& base_positions,
                                     const Tensor& current_extents, const SamplingConfig* configs,
-                                    Tensor& drafts, Tensor& parents, Tensor& ancestor_masks,
-                                    Tensor& rope_positions, Tensor& tree_rows, float* edges,
+                                    Tensor& drafts, Tensor& proposal_q, Tensor& parents,
+                                    Tensor& ancestor_masks, Tensor& rope_positions,
+                                    Tensor& tree_rows, float* edges,
                                     cudaStream_t stream);
 }

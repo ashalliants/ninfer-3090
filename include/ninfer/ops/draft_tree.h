@@ -41,6 +41,10 @@ inline constexpr std::int32_t kDraftTreeMaximumColumns = 64;
  * i after predecessor p (the anchor at i = 0, candidate rank p of position i - 1 after it), and
  * log q_i(c | p) its log-softmax over the 16 candidates.
  *
+ * The Op replaces candidate_selector_path for a tree round, from one lattice: every row first gets
+ * that Op's walked drafts and proposal_q, as its lattice route writes them (any K); then each tree
+ * row's drafts are replaced as below.
+ *
  * A tree row (configs[b]: temperature <= 0, both penalties 0, no mask) takes N = P nodes best
  * first: starting from the anchor's 16 children, repeatedly the open node of largest summed log q
  * along its path (ties to the earlier opened, then the lower rank), opening its 16 children at the
@@ -48,11 +52,12 @@ inline constexpr std::int32_t kDraftTreeMaximumColumns = 64;
  * drafts[n-1] = the node's token, parents[n-1] = its parent column, ancestor_masks[n] its mask
  * (ancestor_masks[0] = 1), rope_positions[n] = F + depth (rope_positions[0] = F), tree_rows[b] = 1.
  * Columns above N keep the sequential mask (bits 0..n) and RoPE position F + P.
- * Any other row gets tree_rows[b] = 0, parents[n-1] = n-1 and the sequential masks; its drafts and
- * rope_positions are left as they are.
+ * Any other row gets tree_rows[b] = 0, parents[n-1] = n-1 and the sequential masks, and keeps the
+ * walked drafts; its rope_positions are left as they are.
  *
- * drafts/parents I32 [K,B], ancestor_masks I64 [K+1,B], rope_positions I32 [K+1,B] (each
- * contiguous over its leading K or K+1 elements a row), tree_rows I32 [B]. Workspace:
+ * drafts/parents I32 [K,B], proposal_q FP32 [16,K,B], ancestor_masks I64 [K+1,B], rope_positions
+ * I32 [K+1,B] (each contiguous over its leading K or K+1 elements a row), tree_rows I32 [B].
+ * Workspace:
  * candidate_selector_tree_workspace_bytes(K, B).
  */
 [[nodiscard]] std::size_t candidate_selector_tree_workspace_bytes(std::int32_t k,
@@ -61,9 +66,9 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const Tensor& current_extents,
-                             const SamplingConfig* configs, Tensor& drafts, Tensor& parents,
-                             Tensor& ancestor_masks, Tensor& rope_positions, Tensor& tree_rows,
-                             WorkspaceArena& workspace, cudaStream_t stream);
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& parents, Tensor& ancestor_masks, Tensor& rope_positions,
+                             Tensor& tree_rows, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Op: draft_tree_linearize
