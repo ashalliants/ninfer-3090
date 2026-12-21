@@ -17,6 +17,53 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
+
+A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at
+each of 15 positions and a score for every (previous candidate, candidate) pair. The chain verified the
+one path the selector walked; the round now verifies the 15 most probable nodes of that lattice, best
+first, in the same 16 target columns, and accepts the longest branch the target's argmax follows
+(`--draft-tree auto`, the default; [how it works](maintainer/dflash.md#tree-verification)). Each column
+attends to its ancestors only, through a 64-bit ancestor mask per column in the BF16 attention kernel,
+and the accepted path's logits, hidden, drafter features and cache rows then move into the chain's
+places, so acceptance and publication are unchanged. Sampled, penalised and constrained requests keep
+the chain.
+
+One RTX 3090 at its 315 W cap under WSL, BF16 KV, one request, greedy, `--spec dflash2 --draft-tokens 15
+--adaptive-draft-tokens 7 --ngram-draft-tokens 15`, A B B A against `--draft-tree off` on the same binary,
+throttle sampled every second (the one thermal-slowdown sample fell in the last two seconds of B2):
+
+| | chain (A1 / A2) | tree (B1 / B2) | |
+|---|---:|---:|---:|
+| Chat, syv-ai's eight thinking-off prompts, 1,024 tokens | 146.0 / 145.2 tok/s | **162.5 / 162.3** | +11% |
+| tokens a round (drafts accepted) | 3.66 (29%) | 4.16 (32%) | |
+| Code, an ISO 8601 parser with tests, 1,536 tokens | 227.7 / 225.5 | **253.1 / 252.5** | +12% |
+| Prose, a 300-word explanation | 171.4 / 170.2 | **197.9 / 197.8** | +16% |
+
+Over 60 greedy prompts (20 each of HumanEval, GSM8K and MT-Bench, effort `high`, up to 1,024 tokens):
+
+| | HumanEval | GSM8K | MT-Bench |
+|---|---:|---:|---:|
+| tokens a round, chain | 4.97 | 5.20 | 3.03 |
+| tokens a round, tree | **5.58** | **5.93** | **3.41** |
+| decode, chain | 187.2 tok/s | 189.2 | 118.5 |
+| decode, tree | **202.4** | **208.5** | **131.3** |
+
+Several lanes (the LRU prompt, launcher flags): four greedy lanes measured 463-476 tok/s in all
+against 423-455 with the chain. Sampled requests keep the chain, so the temperature-1 figures in the
+next section are unchanged (measured the same within noise at 2 and 4 lanes).
+
+Every token is still the target's argmax for its own prefix. Text can differ from a chain run where
+two candidates are tied, as it does between draft lengths (K = 7 and K = 15 chains gave the same text
+on 4 of 12 prompts). The masked attention sums the same keys in another grouping. A logit dump showed
+the target's top-1/top-2 gap at each of 12 first differing tokens was 0 to 0.25, in both runs: zero to
+two BF16 steps at that scale, against a median gap of 4.9.
+
+Offline, on 12,271 recorded greedy rounds at K = 15, the chain accepted 4.23 tokens a round, a 15-node
+tree 4.86, 31 nodes 5.31 and 63 nodes 5.64; the best path through the whole lattice would accept 6.74.
+Wider trees need a wider verify: each verify linear costs 37-44% more at 32 columns than at 16 (the
+table in the next section), against 9% more tokens a round, so the tree stays at the chain's width.
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, several requests at once (2026-12-20)
 
 Glimmer now serves several requests at once, prefill and decode, through the same engine scheduler and

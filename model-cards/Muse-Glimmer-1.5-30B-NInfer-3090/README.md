@@ -77,20 +77,23 @@ converter's report (every object, its sources, format and method).
 
 ## Measurements
 
-One RTX 3090 (24 GB) at a 315 W power limit, Linux under WSL, 2026-12-20, one request, BF16 KV, greedy.
-The throttle state was sampled every second; the figures below are from runs with no thermal slowdown.
+One RTX 3090 (24 GB) at a 315 W power limit, Linux under WSL, one request, BF16 KV, greedy: DFlash2
+decode on 2026-12-21 with tree verification (the engine's default), the rest on 2026-12-20. The throttle
+state was sampled every second; the figures below are from runs with no thermal slowdown.
 
-| | Plain | DFlash2 (15 drafts, adaptive 7, n-gram copies) |
+| | Plain | DFlash2 (15 drafts, adaptive 7, n-gram copies, tree verification) |
 |---|---:|---:|
-| Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **142.9 tok/s** (28% of drafts accepted, 3.65 tokens a round) |
-| Code: an ISO 8601 parser with tests, 1,536 tokens | | **218.1 tok/s** (217.9 in a second pass) |
+| Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **162.5 tok/s** (32% of drafts accepted, 4.16 tokens a round) |
+| Code: an ISO 8601 parser with tests, 1,536 tokens | | **253.1 tok/s** (252.5 in a second pass) |
 | Prefill, served | **2.61k tok/s** at 4.5K tokens, 2.61k at 17K | 2.52k at 4.5K, 2.55k at 17K |
 | Context | 134,144 tokens (with 1 GiB of the card kept free) | 65,536 tokens |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
 most, open-ended prose the least. Prefill runs in 4,096-token chunks through cuBLAS int8 with both sides
 rotated block by block (a Hadamard transform), which measured the same KL divergence from the BF16 model
-as the slower route before it (0.000757). These figures need an engine build from 2026-12-20 or later;
+as the slower route before it (0.000757). For a greedy request DFlash2 verifies a tree of the drafter's
+best candidates rather than a single chain, at the same cost a round, so more drafts survive (12-16%
+faster than the chain on these prompts). These figures need an engine build from 2026-12-21 or later;
 the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context
 (146,432 tokens without DFlash2).
 

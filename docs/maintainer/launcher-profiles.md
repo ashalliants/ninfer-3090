@@ -552,6 +552,8 @@ WSL and Windows, and prefill measured a quarter of its speed as allocations move
 prefill in 4,096-token chunks: 2.6k tok/s against 1.97k at 1,024. With the
 headroom it starts at 134,144 tokens (146,432 with `NINFER_PREFILL_CHUNK=1024`: the cuBLAS prefill
 route's workspace grows with the chunk). DFlash2's 65,536 tokens fit on both systems with room to spare. The
+engine's tree verification (`--draft-tree auto`, its default) applies to every lane count with no
+launcher flag: greedy requests verify a tree, sampled ones the chain. The
 measurements are in [the Glimmer notes](glimmer-model.md#performance).
 
 ## Pinned Host context on Windows
