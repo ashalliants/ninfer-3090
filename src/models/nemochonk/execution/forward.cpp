@@ -4,6 +4,7 @@
 
 #include "core/pinned_upload.h"
 #include "core/weight_view.h"
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/fp32_rows.h"
@@ -15,6 +16,7 @@
 #include "ninfer/ops/nemochonk_residual.h"
 #include "ninfer/ops/projection_fp32.h"
 #include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/tensor_core_fp32.h"
 
 #include <algorithm>
@@ -115,8 +117,20 @@ std::uint64_t gdp_workspace(const TextConfig& c, ForwardLimits limits) {
     return out;
 }
 
-// The call metadata, I32: tokens, col_slot, col_pos [columns]; row_begin [slots + 1]; row_slot [slots].
-std::uint64_t metadata_ints(ForwardLimits limits) { return 3ULL * limits.columns() + 2ULL * limits.slots + 1; }
+// The call metadata, I32: tokens, col_slot, col_pos [columns]; row_begin [slots + 1]; row_slot [slots]. With MTP
+// also the MTP pass's: tokens, slot, pos, src [columns]; keep_src, keep_dst [slots]; the draft positions
+// [kMaxDrafts][slots].
+std::uint64_t metadata_ints(ForwardLimits limits) {
+    const std::uint64_t base = 3ULL * limits.columns() + 2ULL * limits.slots + 1;
+    return limits.drafts == 0 ? base : base + 4ULL * limits.columns() + 2ULL * limits.slots + std::uint64_t(kMaxDrafts) * limits.slots;
+}
+
+// One DSA store of `N` positions (all slots): FP8 K and V with a scale per 128, FP8 indexer keys with a scale per
+// position.
+std::uint64_t dsa_store_bytes(const TextConfig& c, std::uint64_t N) {
+    const std::uint64_t d = c.attention.head_dim, scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
+    return 2 * aligned(d * N) + 2 * aligned(scales * N * 4) + aligned(std::uint64_t(c.indexer.head_dim) * N) + aligned(N * 4);
+}
 
 } // namespace
 
@@ -163,17 +177,15 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
         state.add(gdp_conv_slot_bytes(c) * L, 1);
         state.add(gdp_state_slot_bytes(c) * L, 1);
     }
-    for (std::uint32_t i = 0; i < c.dsa_blocks(); ++i) {
-        const std::uint64_t d = c.attention.head_dim, scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
-        state.add(d * N * L, 1);
-        state.add(d * N * L, 1);
-        state.add(scales * N * L, 4);
-        state.add(scales * N * L, 4);
-        state.add(std::uint64_t(c.indexer.head_dim) * N * L, 1);
-        state.add(N * L, 4);
+    state.total += dsa_store_bytes(c, N * L) * c.dsa_blocks();
+    const bool mtp = limits.drafts != 0;
+    if (mtp) {
+        // The MTP layer's store, and every GDP block's snapshots of each slot's verify columns but the last.
+        state.total += dsa_store_bytes(c, N * L);
+        state.total += std::uint64_t(c.gdp_blocks()) * (aligned(gdp_conv_slot_bytes(c) * limits.drafts * L) + aligned(gdp_state_slot_bytes(c) * limits.drafts * L));
     }
     out.state      = state.total;
-    out.checkpoint = std::uint64_t(c.gdp_blocks()) * (gdp_conv_slot_bytes(c) + gdp_state_slot_bytes(c));
+    out.checkpoint = std::uint64_t(c.gdp_blocks()) * (gdp_conv_slot_bytes(c) + gdp_state_slot_bytes(c)) + (mtp ? D * 2 : 0);
 
     // Workspace: the block's reads, then the largest of its mixer's and FFN's scratch (mirrors run()).
     Bytes block;
@@ -240,13 +252,32 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
         moe.total += aligned(ops::nemochonk_mxfp4_experts_workspace_bytes(i32(L), i32(c.moe.expert_intermediate), i32(K), i32(T)));
     }
     const std::uint64_t mixer = std::max(gdp.total, attention.total), ffn = std::max(dense.total, moe.total);
+    std::uint64_t peak = block.total + std::max(mixer, ffn);
+    if (mtp) {
+        // The MTP layer over every column: its inputs (the gathered hidden, the embedding, two norms, their
+        // concatenation and its coding, x, the attention norm, r, the FFN reads, the output: at most 12 [D, T]
+        // BF16 and two [2D, T]) and the larger of its attention's and its MoE's scratch.
+        Bytes inputs;
+        for (int i = 0; i < 12; ++i) { inputs.add(D * T, 2); }
+        inputs.add(2 * D * T, 2);
+        inputs.add(2 * D * T, 2);
+        peak = std::max(peak, inputs.total + std::max(attention.total, moe.total));
+    }
     // The final read of each row's last position and the latent norm weights' FP32 copies live beside it; 8 MiB of
     // slack covers the alignment of what this count rounds differently.
-    out.workspace = block.total + std::max(mixer, ffn) + proj + aligned(D * L * 2) + (8ULL << 20);
+    out.workspace = peak + proj + aligned(D * L * 2) + (8ULL << 20);
     // The streams, the rows' last columns gathered for the readout, the logits, the call metadata (and its pinned
     // host twin, not device memory), the latent norms' FP32 copies.
-    out.other = aligned(D * S * T * 4) + aligned(D * S * L * 4) + aligned(std::uint64_t(c.vocab_size) * L * 4) +
-                aligned(metadata_ints(limits) * 4) + aligned(std::uint64_t(c.moe_blocks()) * c.moe.latent * 4);
+    const std::uint64_t logit_columns = std::max<std::uint64_t>(L, limits.verify_columns());
+    out.other = aligned(D * S * T * 4) + aligned(D * S * L * 4) + aligned(std::uint64_t(c.vocab_size) * logit_columns * 4) +
+                aligned(metadata_ints(limits) * 4) + aligned(std::uint64_t(c.moe_blocks() + (mtp ? 1 : 0)) * c.moe.latent * 4);
+    if (mtp) {
+        // Every column's final hidden, each slot's last one and its verify row's, the drafts' logits (FP32 and their
+        // BF16 copy for the argmax) and draft ids.
+        out.other += aligned(D * T * 2) + aligned(D * L * 2) + aligned(D * limits.verify_columns() * 2) +
+                     aligned(std::uint64_t(c.vocab_size) * L * 4) + aligned(std::uint64_t(c.vocab_size) * L * 2) +
+                     aligned(std::uint64_t(kMaxDrafts) * L * 4);
+    }
     return out;
 }
 
@@ -263,6 +294,7 @@ struct GdpBlock {
     Weight query_w, key_w, value_w, gate_w, output_w;    // the same matrices as ops::linear takes them
     Tensor query_conv, key_conv, value_conv, a_log, dt_bias, output_norm;
     Tensor conv_states, states; // every slot's: BF16 [C, K-1, slots], FP32 [dk, dv, H, slots]
+    ops::NemochonkGdpSnapshots snapshots; // MTP: each slot's verify columns but the last (empty without MTP)
 };
 struct DsaBlock {
     Tensor query, key, value, output, index_query, index_key, index_weights;
@@ -291,12 +323,21 @@ struct Block {
     std::optional<MoeBlock> moe;
 };
 
+// The MTP draft layer's device views (forward.h, "MTP").
+struct MtpLayer {
+    Tensor embed_norm, hidden_norm, attention_norm, ffn_norm, final_norm;
+    Weight projection;
+    DsaBlock dsa;
+    MoeBlock moe;
+};
+
 // A checkpoint: one slot's GDP states at a position (every block's conv windows, then every block's recurrent
-// states, each packed densely).
+// states, each packed densely) and, with MTP, the slot's last final hidden.
 struct NemochonkCheckpoint final : dsv4::ForwardCheckpoint::State {
     DeviceBuffer gdp;
+    DeviceBuffer hidden;
     std::int32_t slot = 0;
-    [[nodiscard]] std::size_t device_bytes() const noexcept override { return gdp.bytes; }
+    [[nodiscard]] std::size_t device_bytes() const noexcept override { return gdp.bytes + hidden.bytes; }
 };
 
 // The device views of one call's metadata (fixed addresses: views into the metadata block).
@@ -304,6 +345,15 @@ struct CallMetadata {
     Tensor tokens, col_slot, col_pos; // I32 [T]
     Tensor row_begin;                 // I32 [B + 1]
     Tensor row_slot;                  // I32 [B]
+};
+
+// The MTP pass's metadata: its T' columns (tokens = each position's next token, src = where its hidden comes from:
+// a column of the call's hiddens, or -1 - slot for the slot's kept one) and, per row, the column whose hidden the
+// slot keeps.
+struct MtpMetadata {
+    CallMetadata columns; // tokens, col_slot, col_pos [T']
+    Tensor src;           // I32 [T']
+    Tensor keep_src, keep_dst; // I32 [B]
 };
 
 } // namespace
@@ -340,6 +390,23 @@ struct Forward::Impl {
     Tensor logits;
     std::vector<std::int32_t> positions; // each slot's next position (-1: not valid after a failed call)
     CallShape shape;
+
+    // MTP (limits.drafts > 0).
+    std::optional<MtpLayer> mtp;
+    DeviceBuffer mtp_state;                 // the MTP layer's DSA store
+    DeviceBuffer hidden_all;                // BF16 [D, columns]: every column's final hidden of the last call
+    DeviceBuffer hidden_kept;               // BF16 [D, slots]: each slot's hidden at its last position
+    DeviceBuffer hidden_rows;               // BF16 [D, drafts + 1, slots]: each slot's verify row's hiddens
+    DeviceBuffer gdp_snapshots;             // per GDP block: conv [C, K-1, drafts, slots] then states
+    std::uint64_t snapshot_conv_bytes = 0, snapshot_block_stride = 0;
+    DeviceBuffer draft_logits, draft_logits_bf16, draft_ids;
+    std::int32_t *host_mtp_tokens = nullptr, *host_mtp_slot = nullptr, *host_mtp_pos = nullptr, *host_mtp_src = nullptr;
+    std::int32_t *host_keep_src = nullptr, *host_keep_dst = nullptr, *host_draft_pos = nullptr;
+    struct VerifyRow {
+        std::int32_t start = -1, length = 0; // the slot's row in the last verify call (start -1: none)
+    };
+    std::vector<VerifyRow> verify_rows;
+    bool verifying = false; // the call being run is a verify call (GDP snapshots on)
 
     bool profile = [] {
         const char* v = std::getenv("NINFER_NEMOCHONK_PROFILE");
@@ -378,6 +445,59 @@ struct Forward::Impl {
     }
 
     Tensor view(WeightId id, std::initializer_list<std::int32_t> shape) const { return weight_tensor(model.weight(id).view, shape); }
+
+    // A DSA block's views of its weights, its store at `p` (dsa_store_bytes of max_context x slots positions).
+    DsaBlock dsa_block(const DsaWeights& a, std::byte* p) const {
+        const TextConfig& c = config;
+        const std::uint64_t N = limits.max_context * std::uint64_t(limits.slots), d = c.attention.head_dim,
+                            scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
+        const std::int32_t L = i32(limits.slots), cap = i32(limits.max_context);
+        DsaBlock out;
+        out.query                 = matrix(a.query);
+        out.key                   = matrix(a.key);
+        out.value                 = matrix(a.value);
+        out.output                = matrix(a.output);
+        out.index_query           = matrix(a.index_query);
+        out.query_w               = linear_weight(a.query);
+        out.key_w                 = linear_weight(a.key);
+        out.value_w               = linear_weight(a.value);
+        out.output_w              = linear_weight(a.output);
+        out.index_query_w         = linear_weight(a.index_query);
+        out.index_key             = matrix(a.index_key);
+        out.index_weights         = matrix(a.index_weights);
+        out.index_query_norm      = vector(a.index_query_norm);
+        out.index_query_norm_bias = vector(a.index_query_norm_bias);
+        out.index_key_norm        = vector(a.index_key_norm);
+        out.index_key_norm_bias   = vector(a.index_key_norm_bias);
+        out.cache.k       = Tensor(p, DType::FP8_E4M3FN, {i32(d), cap, L});
+        p += aligned(d * N);
+        out.cache.v       = Tensor(p, DType::FP8_E4M3FN, {i32(d), cap, L});
+        p += aligned(d * N);
+        out.cache.k_scale = Tensor(p, DType::FP32, {i32(scales), cap, L});
+        p += aligned(scales * N * 4);
+        out.cache.v_scale = Tensor(p, DType::FP32, {i32(scales), cap, L});
+        p += aligned(scales * N * 4);
+        out.cache.index_k = Tensor(p, DType::FP8_E4M3FN, {i32(c.indexer.head_dim), cap, L});
+        p += aligned(std::uint64_t(c.indexer.head_dim) * N);
+        out.cache.index_scale = Tensor(p, DType::FP32, {cap, L});
+        return out;
+    }
+
+    // A MoE block's views; its latent norm's FP32 copy at `latent_norm` (queued on the stream).
+    MoeBlock moe_block(const MoeWeights& mw, std::byte* latent_norm, std::uint32_t bank) const {
+        MoeBlock out;
+        if (mw.shortcut.logit.valid()) { out.shortcut = reader(mw.shortcut); } else { out.shortcut.norm = vector(mw.shortcut.norm); }
+        out.router      = matrix(mw.router);
+        out.router_bias = vector(mw.router_bias);
+        out.latent_down = linear_weight(mw.latent_down);
+        out.latent_up   = linear_weight(mw.latent_up);
+        out.shared_up   = linear_weight(mw.shared_up);
+        out.shared_down = linear_weight(mw.shared_down);
+        out.latent_norm = Tensor(latent_norm, DType::FP32, {i32(config.moe.latent)});
+        ops::cast_bf16_to_fp32(vector(mw.latent_norm), out.latent_norm, stream);
+        out.bank = bank;
+        return out;
+    }
     // A weight [rows, K] as the projections take it: BF16 [K, rows].
     Tensor matrix(WeightId id) const {
         const auto& shape = model.weight(id).view.shape;
@@ -401,10 +521,18 @@ struct Forward::Impl {
         }
         gdp_dims = gdp_dims_of(c);
         positions.assign(limits.slots, 0);
+        const bool with_mtp = limits.drafts != 0;
+        if (with_mtp) {
+            if (limits.drafts > kMaxDrafts) { throw std::invalid_argument("nemochonk forward: at most 4 drafts a verify row"); }
+            if (resident == nullptr) { throw std::invalid_argument("nemochonk forward: MTP needs resident experts"); }
+            if (!model.weights().mtp) { throw std::invalid_argument("nemochonk forward: MTP needs the model loaded with its MTP layer"); }
+        }
         if (c.moe_blocks() != 0) {
             const std::uint64_t shape[3] = {c.moe.experts, c.moe.latent, c.moe.expert_intermediate};
             record_geometry = ops::nemochonk_mxfp4_record_geometry(weight_geometry(QType::MXFP4, QuantLayout::Mxfp4UpDownRecord, shape));
-            if (model.expert_banks().size() != c.moe_blocks()) { throw std::invalid_argument("nemochonk forward: one expert bank per MoE block is required"); }
+            if (model.expert_banks().size() != c.moe_blocks() + (model.weights().mtp ? 1 : 0)) {
+                throw std::invalid_argument("nemochonk forward: one expert bank per MoE block (and the MTP layer's) is required");
+            }
             for (const auto& bank : model.expert_banks()) {
                 if (bank.record_stride == 0 || bank.experts != c.moe.experts) { throw std::invalid_argument("nemochonk forward: an expert bank does not match the config"); }
             }
@@ -420,11 +548,15 @@ struct Forward::Impl {
             gdp_state = DeviceBuffer(gdp_block_stride * c.gdp_blocks());
             cuda_ok(cudaMemsetAsync(gdp_state.p, 0, gdp_state.bytes, stream), "GDP state zero");
         }
-        const std::uint64_t N = limits.max_context * std::uint64_t(limits.slots), d = c.attention.head_dim,
-                            scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
-        const std::uint64_t dsa_bytes = 2 * aligned(d * N) + 2 * aligned(scales * N * 4) + aligned(std::uint64_t(c.indexer.head_dim) * N) + aligned(N * 4);
+        const std::uint64_t dsa_bytes = dsa_store_bytes(c, limits.max_context * std::uint64_t(limits.slots));
         if (c.dsa_blocks() != 0) { dsa_state = DeviceBuffer(dsa_bytes * c.dsa_blocks()); }
-        if (c.moe_blocks() != 0) { latent_norms = DeviceBuffer(aligned(std::uint64_t(c.moe.latent) * 4) * c.moe_blocks()); }
+        const std::uint64_t latent_stride = aligned(std::uint64_t(c.moe.latent) * 4);
+        if (c.moe_blocks() != 0) { latent_norms = DeviceBuffer(latent_stride * (c.moe_blocks() + (with_mtp ? 1 : 0))); }
+        if (with_mtp && c.gdp_blocks() != 0) {
+            snapshot_conv_bytes   = aligned(gdp_conv_slot * limits.drafts * limits.slots);
+            snapshot_block_stride = snapshot_conv_bytes + aligned(gdp_state_slot * limits.drafts * limits.slots);
+            gdp_snapshots         = DeviceBuffer(snapshot_block_stride * c.gdp_blocks());
+        }
 
         const TextWeights& w = model.weights();
         for (std::size_t b = 0; b < c.blocks.size(); ++b) {
@@ -457,61 +589,20 @@ struct Forward::Impl {
                 auto* base      = static_cast<std::byte*>(gdp_state.p) + plan.mixer_index * gdp_block_stride;
                 out.conv_states = Tensor(base, DType::BF16, {C, Kc, L});
                 out.states      = Tensor(base + gdp_conv_all, DType::FP32, {i32(c.gdp.key_dim), i32(c.gdp.value_dim), i32(c.gdp.heads), L});
+                if (with_mtp) {
+                    auto* snap = static_cast<std::byte*>(gdp_snapshots.p) + plan.mixer_index * snapshot_block_stride;
+                    const std::int32_t cols = i32(limits.drafts);
+                    out.snapshots.conv   = Tensor(snap, DType::BF16, {C, Kc, cols, L});
+                    out.snapshots.states = Tensor(snap + snapshot_conv_bytes, DType::FP32,
+                                                  {i32(std::uint64_t(c.gdp.key_dim) * c.gdp.value_dim), i32(c.gdp.heads), cols, L});
+                }
                 block.gdp      = out;
             }
-            if (bw.dsa) {
-                const DsaWeights& a = *bw.dsa;
-                DsaBlock out;
-                out.query                 = matrix(a.query);
-                out.key                   = matrix(a.key);
-                out.value                 = matrix(a.value);
-                out.output                = matrix(a.output);
-                out.index_query           = matrix(a.index_query);
-                out.query_w               = linear_weight(a.query);
-                out.key_w                 = linear_weight(a.key);
-                out.value_w               = linear_weight(a.value);
-                out.output_w              = linear_weight(a.output);
-                out.index_query_w         = linear_weight(a.index_query);
-                out.index_key             = matrix(a.index_key);
-                out.index_weights         = matrix(a.index_weights);
-                out.index_query_norm      = vector(a.index_query_norm);
-                out.index_query_norm_bias = vector(a.index_query_norm_bias);
-                out.index_key_norm        = vector(a.index_key_norm);
-                out.index_key_norm_bias   = vector(a.index_key_norm_bias);
-                auto* p = static_cast<std::byte*>(dsa_state.p) + plan.mixer_index * dsa_bytes;
-                const std::int32_t cap = i32(limits.max_context);
-                out.cache.k       = Tensor(p, DType::FP8_E4M3FN, {i32(d), cap, L});
-                p += aligned(d * N);
-                out.cache.v       = Tensor(p, DType::FP8_E4M3FN, {i32(d), cap, L});
-                p += aligned(d * N);
-                out.cache.k_scale = Tensor(p, DType::FP32, {i32(scales), cap, L});
-                p += aligned(scales * N * 4);
-                out.cache.v_scale = Tensor(p, DType::FP32, {i32(scales), cap, L});
-                p += aligned(scales * N * 4);
-                out.cache.index_k = Tensor(p, DType::FP8_E4M3FN, {i32(c.indexer.head_dim), cap, L});
-                p += aligned(std::uint64_t(c.indexer.head_dim) * N);
-                out.cache.index_scale = Tensor(p, DType::FP32, {cap, L});
-                block.dsa = out;
-            }
+            if (bw.dsa) { block.dsa = dsa_block(*bw.dsa, static_cast<std::byte*>(dsa_state.p) + plan.mixer_index * dsa_bytes); }
             if (bw.ffn_read) { block.ffn_read = reader(*bw.ffn_read); }
             if (bw.ffn_write) { block.ffn_write = writer(*bw.ffn_write); }
             if (bw.dense) { block.dense = DenseBlock{linear_weight(bw.dense->up), linear_weight(bw.dense->down)}; }
-            if (bw.moe) {
-                const MoeWeights& mw = *bw.moe;
-                MoeBlock out;
-                out.shortcut    = reader(mw.shortcut);
-                out.router      = matrix(mw.router);
-                out.router_bias = vector(mw.router_bias);
-                out.latent_down = linear_weight(mw.latent_down);
-                out.latent_up   = linear_weight(mw.latent_up);
-                out.shared_up   = linear_weight(mw.shared_up);
-                out.shared_down = linear_weight(mw.shared_down);
-                out.latent_norm = Tensor(static_cast<std::byte*>(latent_norms.p) + plan.moe_index * aligned(std::uint64_t(c.moe.latent) * 4),
-                                         DType::FP32, {i32(c.moe.latent)});
-                ops::cast_bf16_to_fp32(vector(mw.latent_norm), out.latent_norm, stream);
-                out.bank  = plan.moe_index;
-                block.moe = out;
-            }
+            if (bw.moe) { block.moe = moe_block(*bw.moe, static_cast<std::byte*>(latent_norms.p) + plan.moe_index * latent_stride, plan.moe_index); }
             blocks.push_back(std::move(block));
         }
         embedding = native_weight(model.weight(w.token_embedding).view);
@@ -519,9 +610,31 @@ struct Forward::Impl {
         readout   = reader(w.readout);
 
         const std::int32_t D = i32(c.hidden_size), S = i32(c.streams), T = i32(limits.columns());
+        if (with_mtp) {
+            const MtpWeights& mw = *w.mtp;
+            MtpLayer layer;
+            layer.embed_norm     = vector(mw.embed_norm);
+            layer.hidden_norm    = vector(mw.hidden_norm);
+            layer.attention_norm = vector(mw.attention_norm);
+            layer.ffn_norm       = vector(mw.ffn_norm);
+            layer.final_norm     = vector(mw.final_norm);
+            layer.projection     = linear_weight(mw.projection);
+            mtp_state            = DeviceBuffer(dsa_bytes);
+            layer.dsa            = dsa_block(mw.dsa, static_cast<std::byte*>(mtp_state.p));
+            layer.moe            = moe_block(mw.moe, static_cast<std::byte*>(latent_norms.p) + c.moe_blocks() * latent_stride, c.moe_blocks());
+            mtp                  = layer;
+            hidden_all           = DeviceBuffer(std::size_t(D) * T * 2);
+            hidden_kept          = DeviceBuffer(std::size_t(D) * L * 2);
+            hidden_rows          = DeviceBuffer(std::size_t(D) * limits.verify_columns() * 2);
+            draft_logits         = DeviceBuffer(std::size_t(c.vocab_size) * L * 4);
+            draft_logits_bf16    = DeviceBuffer(std::size_t(c.vocab_size) * L * 2);
+            draft_ids            = DeviceBuffer(std::size_t(kMaxDrafts) * L * 4);
+            cuda_ok(cudaMemsetAsync(hidden_kept.p, 0, hidden_kept.bytes, stream), "MTP hidden zero");
+        }
+        verify_rows.assign(limits.slots, {});
         streams_buffer = DeviceBuffer(std::size_t(D) * S * T * 4);
         gather_buffer  = DeviceBuffer(std::size_t(D) * S * L * 4);
-        logits_buffer  = DeviceBuffer(std::size_t(c.vocab_size) * L * 4);
+        logits_buffer  = DeviceBuffer(std::size_t(c.vocab_size) * std::max<std::uint32_t>(limits.slots, limits.verify_columns()) * 4);
         logits         = Tensor(logits_buffer.p, DType::FP32, {i32(c.vocab_size), 1});
         const std::size_t ints = metadata_ints(limits);
         metadata       = DeviceBuffer(ints * 4);
@@ -531,6 +644,15 @@ struct Forward::Impl {
         host_col_pos   = host_col_slot + T;
         host_row_begin = host_col_pos + T;
         host_row_slot  = host_row_begin + L + 1;
+        if (with_mtp) {
+            host_mtp_tokens = host_row_slot + L;
+            host_mtp_slot   = host_mtp_tokens + T;
+            host_mtp_pos    = host_mtp_slot + T;
+            host_mtp_src    = host_mtp_pos + T;
+            host_keep_src   = host_mtp_src + T;
+            host_keep_dst   = host_keep_src + L;
+            host_draft_pos  = host_keep_dst + L;
+        }
         std::fill(host_tokens, host_tokens + ints, 0);
         cuda_ok(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming), "metadata event");
         if (resident != nullptr) {
@@ -557,6 +679,25 @@ struct Forward::Impl {
         const std::int32_t cols = i32(limits.columns()), L = i32(limits.slots);
         return {Tensor(base, DType::I32, {T}), Tensor(base + cols, DType::I32, {T}), Tensor(base + 2 * cols, DType::I32, {T}),
                 Tensor(base + 3 * cols, DType::I32, {B + 1}), Tensor(base + 3 * cols + L + 1, DType::I32, {B})};
+    }
+
+    // The device views of the MTP pass's metadata: T' columns, B rows (the same addresses every call).
+    MtpMetadata mtp_views(std::int32_t Tm, std::int32_t B) const {
+        auto* base = static_cast<std::int32_t*>(metadata.p) + (host_mtp_tokens - host_tokens);
+        const std::int32_t cols = i32(limits.columns()), L = i32(limits.slots);
+        MtpMetadata out;
+        out.columns.tokens   = Tensor(base, DType::I32, {Tm});
+        out.columns.col_slot = Tensor(base + cols, DType::I32, {Tm});
+        out.columns.col_pos  = Tensor(base + 2 * cols, DType::I32, {Tm});
+        out.src              = Tensor(base + 3 * cols, DType::I32, {Tm});
+        out.keep_src         = Tensor(base + 4 * cols, DType::I32, {B});
+        out.keep_dst         = Tensor(base + 4 * cols + L, DType::I32, {B});
+        return out;
+    }
+    // Draft step k's positions [B] (device).
+    Tensor draft_positions(std::int32_t k, std::int32_t B) const {
+        auto* base = static_cast<std::int32_t*>(metadata.p) + (host_draft_pos - host_tokens);
+        return Tensor(base + k * i32(limits.slots), DType::I32, {B});
     }
 
     // out FP32 [sum rows, T] = the weights (BF16 [K, rows_i], concatenated) by x BF16 [K, T].
@@ -614,28 +755,36 @@ struct Forward::Impl {
             auto scope              = workspace.scope();
             Tensor scratch          = bytes != 0 ? workspace.alloc(DType::U8, {i32(bytes)}) : Tensor{};
             ops::nemochonk_gdp(q_in, k_in, v_in, g.query_conv, g.key_conv, g.value_conv, decay, beta, g.a_log, g.dt_bias, gdp_dims,
-                               meta.row_begin, meta.row_slot, shape.max_len, g.conv_states, g.states, o, scratch, stream);
+                               meta.row_begin, meta.row_slot, shape.max_len, g.conv_states, g.states, o, scratch, stream,
+                               verifying ? &g.snapshots : nullptr);
         }
         Tensor gated = workspace.alloc(DType::BF16, {go, T});
         ops::nemochonk_gdp_gated_norm(o, gate, g.output_norm, h, c.rms_norm_eps, gated, stream);
         return linear(gated, g.output_w);
     }
 
+    // A DSA block's stores of its columns: K and V (the MXFP8 linears of x coded MXFP8) and the indexer keys.
+    void attention_store(DsaBlock& a, const Tensor& x, const Tensor& xq, const CallMetadata& meta) {
+        const TextConfig& c = config;
+        const std::int32_t T = x.ne[1];
+        auto scope = workspace.scope();
+        const Tensor k = linear(xq, a.key_w), v = linear(xq, a.value_w);
+        // The indexer's key (128 rows of x): an exact FP32 projection rounded to BF16, contiguous for its LayerNorm.
+        const Tensor ik = project_bf16(x, {&a.index_key});
+        Tensor ki       = workspace.alloc(DType::BF16, {i32(c.indexer.head_dim), T});
+        ops::layer_norm(ik, a.index_key_norm, a.index_key_norm_bias, c.indexer.norm_eps, ki, stream);
+        dsa::dsa_store(k, v, ki, meta.col_slot, meta.col_pos, a.cache, stream);
+    }
+
     Tensor attention(DsaBlock& a, const Tensor& x, const CallMetadata& meta) {
         const TextConfig& c = config;
         const std::int32_t T = x.ne[1], D = i32(c.hidden_size), d = i32(c.attention.head_dim), H = i32(c.attention.heads);
         const float eps = c.indexer.norm_eps;
-        // The MXFP8 linears read x coded MXFP8; the indexer's BF16 key and weights projections read x itself.
+        // The MXFP8 linears read x coded MXFP8; the indexer's BF16 key and head-weights projections read x itself.
         const Tensor xq = mxfp8(x);
         Tensor q        = linear(xq, a.query_w);
-        const Tensor k  = linear(xq, a.key_w), v = linear(xq, a.value_w);
-        // The indexer's key and head weights (128 and 4 rows of x): exact FP32 projections rounded to BF16, separate so
-        // the key is contiguous for its LayerNorm (a row slice of one [132, T] output is strided once T > 1).
-        const Tensor ik = project_bf16(x, {&a.index_key});
+        attention_store(a, x, xq, meta);
         const Tensor wi = project_bf16(x, {&a.index_weights});
-        Tensor ki       = workspace.alloc(DType::BF16, {i32(c.indexer.head_dim), T});
-        ops::layer_norm(ik, a.index_key_norm, a.index_key_norm_bias, eps, ki, stream);
-        dsa::dsa_store(k, v, ki, meta.col_slot, meta.col_pos, a.cache, stream);
         // The indexer query: Wq_b (MXFP8) of LayerNorm(x; q_input_norm).
         Tensor qn = workspace.alloc(DType::BF16, {D, T});
         ops::layer_norm(x, a.index_query_norm, a.index_query_norm_bias, eps, qn, stream);
@@ -714,6 +863,58 @@ struct Forward::Impl {
         return y;
     }
 
+    Tensor norm(const Tensor& x, const Tensor& weight) {
+        Tensor out = workspace.alloc(DType::BF16, {x.ne[0], x.ne[1]});
+        ops::rmsnorm(x, weight, config.rms_norm_eps, false, out, stream);
+        return out;
+    }
+
+    // The MTP layer's input x = W [norm(embed(tokens)); norm(hidden)] (BF16 [D, T']).
+    Tensor mtp_input(const Tensor& hidden, const Tensor& tokens) {
+        const std::int32_t D = i32(config.hidden_size), T = hidden.ne[1];
+        Tensor emb = workspace.alloc(DType::BF16, {D, T});
+        ops::embedding(tokens, embedding, emb, stream);
+        const Tensor ne = norm(emb, mtp->embed_norm), nh = norm(hidden, mtp->hidden_norm);
+        Tensor cat      = workspace.alloc(DType::BF16, {2 * D, T});
+        const std::size_t half = std::size_t(D) * 2;
+        cuda_ok(cudaMemcpy2DAsync(cat.data, 2 * half, ne.data, half, half, std::size_t(T), cudaMemcpyDeviceToDevice, stream), "MTP input");
+        cuda_ok(cudaMemcpy2DAsync(static_cast<std::byte*>(cat.data) + half, 2 * half, nh.data, half, half, std::size_t(T),
+                                  cudaMemcpyDeviceToDevice, stream),
+                "MTP input");
+        return linear(mxfp8(cat), mtp->projection);
+    }
+
+    // The MTP pass of a call: the MTP layer's K/V and indexer keys at its T' positions (forward.h, "MTP").
+    void mtp_store(const MtpMetadata& m) {
+        auto scope = workspace.scope();
+        const std::int32_t D = i32(config.hidden_size), Tm = m.src.ne[0];
+        Tensor hidden = workspace.alloc(DType::BF16, {D, Tm});
+        const Tensor all(hidden_all.p, DType::BF16, {D, i32(limits.columns())}), kept(hidden_kept.p, DType::BF16, {D, i32(limits.slots)});
+        ops::nemochonk_copy_columns(all, kept, m.src, nullptr, hidden, stream);
+        const Tensor x  = mtp_input(hidden, m.columns.tokens);
+        const Tensor xa = norm(x, mtp->attention_norm);
+        attention_store(mtp->dsa, xa, mxfp8(xa), m.columns);
+    }
+
+    // The whole MTP layer over T' columns (a draft step): its final hidden h' (BF16 [D, T']).
+    Tensor mtp_layer(const Tensor& hidden, const Tensor& tokens, const CallMetadata& meta) {
+        Tensor x  = mtp_input(hidden, tokens);
+        Tensor r  = workspace.alloc(DType::BF16, {x.ne[0], x.ne[1]});
+        cuda_ok(cudaMemcpyAsync(r.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, stream), "MTP residual");
+        {
+            auto scope     = workspace.scope();
+            const Tensor a = attention(mtp->dsa, norm(x, mtp->attention_norm), meta);
+            ops::residual_add(a, r, stream);
+        }
+        Tensor f;
+        {
+            const Tensor xf = norm(r, mtp->ffn_norm), xs = norm(x, mtp->moe.shortcut.norm);
+            f = moe(mtp->moe, xf, xs);
+        }
+        ops::residual_add(r, f, stream);
+        return norm(f, mtp->final_norm);
+    }
+
     Tensor read(const Tensor& streams, const ReaderViews& r) {
         Tensor out = workspace.alloc(DType::BF16, {streams.ne[0], streams.ne[2]});
         ops::nemochonk_wide_read(streams, r.logit, r.norm, config.rms_norm_eps, out, stream);
@@ -748,12 +949,14 @@ CallShape Forward::last_shape() const noexcept { return impl_->shape; }
 std::size_t Forward::device_bytes() const noexcept {
     const Impl& i = *impl_;
     return i.gdp_state.bytes + i.dsa_state.bytes + i.latent_norms.bytes + i.streams_buffer.bytes + i.gather_buffer.bytes +
-           i.logits_buffer.bytes + i.metadata.bytes + i.workspace.capacity();
+           i.logits_buffer.bytes + i.metadata.bytes + i.workspace.capacity() + i.mtp_state.bytes + i.hidden_all.bytes +
+           i.hidden_kept.bytes + i.hidden_rows.bytes + i.gdp_snapshots.bytes + i.draft_logits.bytes + i.draft_logits_bf16.bytes +
+           i.draft_ids.bytes;
 }
 
 std::size_t Forward::checkpoint_bytes() const noexcept {
     const Impl& i = *impl_;
-    return std::size_t(i.config.gdp_blocks()) * (i.gdp_conv_slot + i.gdp_state_slot);
+    return std::size_t(i.config.gdp_blocks()) * (i.gdp_conv_slot + i.gdp_state_slot) + (i.mtp ? std::size_t(i.config.hidden_size) * 2 : 0);
 }
 
 void Forward::synchronize() { cuda_ok(cudaStreamSynchronize(impl_->stream), "forward"); }
@@ -781,8 +984,16 @@ void Forward::capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) {
         c          = fresh.get();
         into.reset(std::move(fresh));
     }
-    const std::size_t bytes = checkpoint_bytes();
+    const std::size_t hidden = s.mtp ? std::size_t(s.config.hidden_size) * 2 : 0;
+    const std::size_t bytes  = checkpoint_bytes() - hidden;
     if (c->gdp.bytes != bytes) { c->gdp = DeviceBuffer(bytes); }
+    if (c->hidden.bytes != hidden) { c->hidden = hidden != 0 ? DeviceBuffer(hidden) : DeviceBuffer(); }
+    if (hidden != 0) {
+        // The MTP pass of the next call takes the slot's hidden at the checkpoint's last position.
+        cuda_ok(cudaMemcpyAsync(c->hidden.p, static_cast<const std::byte*>(s.hidden_kept.p) + std::size_t(slot) * hidden, hidden,
+                                cudaMemcpyDeviceToDevice, s.stream),
+                "checkpoint capture");
+    }
     const std::size_t blocks = s.config.gdp_blocks();
     if (blocks != 0) {
         auto* base = static_cast<std::byte*>(s.gdp_state.p);
@@ -802,7 +1013,7 @@ void Forward::capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) {
 void Forward::restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) {
     Impl& s       = *impl_;
     const auto* c = from.state_as<NemochonkCheckpoint>();
-    if (slot < 0 || slot >= slots() || c == nullptr || c->gdp.bytes != checkpoint_bytes() || c->owner != &s || c->slot != slot ||
+    if (slot < 0 || slot >= slots() || c == nullptr || c->gdp.bytes + c->hidden.bytes != checkpoint_bytes() || c->owner != &s || c->slot != slot ||
         c->position < 1 || c->position > s.positions[std::size_t(slot)]) {
         throw std::invalid_argument("nemochonk forward: restore of an empty, foreign, other slot's or later checkpoint");
     }
@@ -817,7 +1028,13 @@ void Forward::restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) {
                                   s.gdp_state_slot, s.gdp_state_slot, blocks, cudaMemcpyDeviceToDevice, s.stream),
                 "checkpoint restore");
     }
+    if (c->hidden.bytes != 0) {
+        cuda_ok(cudaMemcpyAsync(static_cast<std::byte*>(s.hidden_kept.p) + std::size_t(slot) * c->hidden.bytes, c->hidden.p, c->hidden.bytes,
+                                cudaMemcpyDeviceToDevice, s.stream),
+                "checkpoint restore");
+    }
     s.positions[std::size_t(slot)] = c->position;
+    s.verify_rows[std::size_t(slot)] = {};
 }
 
 std::string Forward::profile_report() const {
@@ -835,7 +1052,143 @@ std::string Forward::profile_report() const {
     return out;
 }
 
-const Tensor& Forward::run(std::span<const ForwardRow> rows) {
+const Tensor& Forward::run(std::span<const ForwardRow> rows) { return call(rows, false); }
+
+std::uint32_t Forward::max_drafts() const noexcept { return impl_->limits.drafts; }
+
+void Forward::read_draft_logits(std::size_t rows, float* host) {
+    Impl& s = *impl_;
+    if (!s.mtp || rows < 1 || rows > s.limits.slots) { throw std::invalid_argument("nemochonk forward: draft logits outside [vocab, slots]"); }
+    cuda_ok(cudaMemcpyAsync(host, s.draft_logits.p, rows * s.config.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, s.stream), "draft logits");
+    cuda_ok(cudaStreamSynchronize(s.stream), "draft logits");
+}
+
+const Tensor& Forward::verify(std::span<const ForwardRow> rows) {
+    Impl& s = *impl_;
+    if (!s.mtp) { throw std::logic_error("nemochonk forward: verify() without MTP"); }
+    std::size_t longest = 0;
+    for (const ForwardRow& row : rows) {
+        if (row.start < 1 || row.tokens.size() > std::size_t(s.limits.drafts) + 1) {
+            throw std::invalid_argument("nemochonk forward: a verify row continues its slot with at most drafts + 1 tokens");
+        }
+        longest = std::max(longest, row.tokens.size());
+    }
+    // Rows of one token need no snapshots and give the same logits as a decode call (and may run as its graph).
+    return call(rows, longest > 1);
+}
+
+void Forward::keep(std::int32_t slot, std::int32_t kept) {
+    Impl& s = *impl_;
+    if (slot < 0 || slot >= slots() || !s.mtp) { throw std::invalid_argument("nemochonk forward: keep() of no MTP slot"); }
+    Impl::VerifyRow& v = s.verify_rows[std::size_t(slot)];
+    if (v.start < 0 || kept < 1 || kept > v.length || s.positions[std::size_t(slot)] != v.start + v.length) {
+        throw std::invalid_argument("nemochonk forward: keep() of columns the slot's last verify row does not have");
+    }
+    if (kept < v.length) {
+        // The slot's GDP states after column kept - 1 (every block's snapshot, two strided copies) and its hidden there.
+        const std::size_t blocks = s.config.gdp_blocks();
+        const std::size_t at     = std::size_t(slot) * s.limits.drafts + std::size_t(kept - 1);
+        if (blocks != 0) {
+            auto* base       = static_cast<std::byte*>(s.gdp_state.p);
+            const auto* snap = static_cast<const std::byte*>(s.gdp_snapshots.p);
+            cuda_ok(cudaMemcpy2DAsync(base + std::size_t(slot) * s.gdp_conv_slot, s.gdp_block_stride, snap + at * s.gdp_conv_slot,
+                                      s.snapshot_block_stride, s.gdp_conv_slot, blocks, cudaMemcpyDeviceToDevice, s.stream),
+                    "verify rollback");
+            cuda_ok(cudaMemcpy2DAsync(base + s.gdp_conv_all + std::size_t(slot) * s.gdp_state_slot, s.gdp_block_stride,
+                                      snap + s.snapshot_conv_bytes + at * s.gdp_state_slot, s.snapshot_block_stride, s.gdp_state_slot, blocks,
+                                      cudaMemcpyDeviceToDevice, s.stream),
+                    "verify rollback");
+        }
+        const std::size_t D = s.config.hidden_size;
+        cuda_ok(cudaMemcpyAsync(static_cast<std::byte*>(s.hidden_kept.p) + std::size_t(slot) * D * 2,
+                                static_cast<const std::byte*>(s.hidden_rows.p) + (std::size_t(slot) * (s.limits.drafts + 1) + std::size_t(kept - 1)) * D * 2,
+                                D * 2, cudaMemcpyDeviceToDevice, s.stream),
+                "verify rollback");
+        s.positions[std::size_t(slot)] = v.start + kept;
+    }
+    v = {};
+}
+
+void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out) {
+    Impl& s             = *impl_;
+    const TextConfig& c = s.config;
+    if (!s.mtp) { throw std::logic_error("nemochonk forward: draft() without MTP"); }
+    const std::int32_t B = static_cast<std::int32_t>(slots_.size()), L = slots(), D = i32(c.hidden_size);
+    if (B < 1 || B > L || next.size() != slots_.size() || depth < 1 || depth > std::int32_t(s.limits.drafts)) {
+        throw std::invalid_argument("nemochonk forward: draft() takes 1 to slots rows, a next token each, depth 1 to drafts");
+    }
+    std::uint32_t seen = 0;
+    std::int32_t max_keys = 0;
+    for (std::int32_t r = 0; r < B; ++r) {
+        const std::int32_t slot = slots_[std::size_t(r)];
+        if (slot < 0 || slot >= L || (seen & (1U << slot)) != 0 || s.positions[std::size_t(slot)] < 1) {
+            throw std::invalid_argument("nemochonk forward: draft() rows must name distinct slots holding a sequence");
+        }
+        seen |= 1U << slot;
+        if (next[std::size_t(r)] < 0 || std::uint32_t(next[std::size_t(r)]) >= c.vocab_size) { throw std::invalid_argument("nemochonk forward: token id outside the vocabulary"); }
+        // Step k writes the MTP layer's position positions - 1 + k.
+        const std::int32_t last = s.positions[std::size_t(slot)] - 1 + depth - 1;
+        if (last >= std::int32_t(s.limits.max_context)) { throw std::invalid_argument("nemochonk forward: drafts beyond max_context"); }
+        max_keys = std::max(max_keys, last + 1);
+    }
+    CallShape shape{.columns = B, .rows = B, .max_len = 1, .max_keys = max_keys};
+    s.shape     = shape;
+    s.graphed   = false;
+    s.recording = false;
+    s.workspace.reset();
+    cudaStream_t stream = s.stream;
+    s.resident->before_call(stream);
+    struct CallEnd {
+        ResidentExperts* resident;
+        cudaStream_t stream;
+        bool ended = false;
+        ~CallEnd() {
+            if (!ended) { resident->abandon_call(stream); }
+        }
+    } call_end{s.resident, stream};
+    cuda_ok(cudaEventSynchronize(s.uploaded), "metadata staging");
+    for (std::int32_t r = 0; r < B; ++r) {
+        const std::int32_t slot = slots_[std::size_t(r)];
+        s.host_mtp_tokens[r] = next[std::size_t(r)];
+        s.host_mtp_slot[r]   = slot;
+        s.host_mtp_src[r]    = -1 - slot;
+        for (std::int32_t k = 0; k < depth; ++k) { s.host_draft_pos[k * L + r] = s.positions[std::size_t(slot)] - 1 + k; }
+    }
+    upload_pinned(s.metadata.p, s.staging.data(), s.metadata.bytes, stream);
+    cuda_ok(cudaEventRecord(s.uploaded, stream), "metadata event");
+    // Only the MTP layer's experts are routed: the other banks' logs say nothing for this call.
+    for (std::uint32_t bank = 0; bank < c.moe_blocks(); ++bank) {
+        const Tensor ids = s.resident->route_ids(bank, B);
+        cuda_ok(cudaMemsetAsync(ids.data, 0xFF, ids.bytes(), stream), "route log");
+    }
+    const MtpMetadata m = s.mtp_views(B, B);
+    const Tensor kept(s.hidden_kept.p, DType::BF16, {D, L});
+    Tensor hidden = s.workspace.alloc(DType::BF16, {D, B});
+    ops::nemochonk_copy_columns(kept, kept, m.src, nullptr, hidden, stream);
+    Tensor tokens = m.columns.tokens;
+    for (std::int32_t k = 0; k < depth; ++k) {
+        CallMetadata meta = m.columns;
+        meta.col_pos      = s.draft_positions(k, B);
+        hidden            = s.mtp_layer(hidden, tokens, meta);
+        Tensor logits(s.draft_logits.p, DType::FP32, {i32(c.vocab_size), B});
+        s.project(hidden, {&s.head}, logits);
+        Tensor narrow(s.draft_logits_bf16.p, DType::BF16, {i32(c.vocab_size), B});
+        ops::cast_fp32_to_bf16(logits, narrow, stream);
+        Tensor ids(static_cast<std::int32_t*>(s.draft_ids.p) + k * L, DType::I32, {B});
+        ops::argmax(narrow, ids, i32(c.vocab_size), stream);
+        tokens = ids;
+    }
+    s.resident->after_call(B, stream);
+    call_end.ended = true;
+    std::vector<std::int32_t> ids(std::size_t(kMaxDrafts) * L);
+    cuda_ok(cudaMemcpyAsync(ids.data(), s.draft_ids.p, ids.size() * 4, cudaMemcpyDeviceToHost, stream), "draft download");
+    cuda_ok(cudaStreamSynchronize(stream), "draft sync");
+    for (std::int32_t r = 0; r < B; ++r) {
+        for (std::int32_t k = 0; k < depth; ++k) { out[r * depth + k] = ids[std::size_t(k) * L + r]; }
+    }
+}
+
+const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
     Impl& s             = *impl_;
     const TextConfig& c = s.config;
     const std::int32_t D = i32(c.hidden_size), S = i32(c.streams), L = slots();
@@ -861,7 +1214,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
         shape.max_keys = std::max(shape.max_keys, static_cast<std::int32_t>(row.start + len));
     }
     const std::int32_t T = shape.columns;
-    bool decode          = shape.decode();
+    bool decode          = shape.decode() && !verify;
     for (const ForwardRow& row : rows) { decode = decode && row.start >= 1; }
     // A decode call in resident mode runs as its B's graph (eagerly the first time): its DSA selection takes the
     // capacity as its key bound so the same graph serves every position.
@@ -870,6 +1223,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
     s.shape     = shape;
     s.graphed   = false;
     s.recording = s.profile && decode;
+    s.verifying = verify;
     s.workspace.reset();
     // A failed call leaves the rows' states partly advanced: each row's slot must start a new sequence.
     for (const ForwardRow& row : rows) { s.positions[std::size_t(row.slot)] = -1; }
@@ -903,6 +1257,22 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
             }
         }
         s.host_row_begin[B] = t;
+    }
+    // The MTP pass: position start + i - 1 of each row takes token i and the hidden before it (forward.h, "MTP").
+    std::int32_t mtp_columns = 0;
+    if (s.mtp) {
+        for (std::int32_t r = 0; r < B; ++r) {
+            const ForwardRow& row = rows[std::size_t(r)];
+            const std::int32_t first = s.host_row_begin[r], len = static_cast<std::int32_t>(row.tokens.size());
+            for (std::int32_t i = row.start == 0 ? 1 : 0; i < len; ++i, ++mtp_columns) {
+                s.host_mtp_tokens[mtp_columns] = row.tokens[std::size_t(i)];
+                s.host_mtp_slot[mtp_columns]   = row.slot;
+                s.host_mtp_pos[mtp_columns]    = row.start + i - 1;
+                s.host_mtp_src[mtp_columns]    = i == 0 ? -1 - row.slot : first + i - 1;
+            }
+            s.host_keep_src[r] = first + len - 1;
+            s.host_keep_dst[r] = row.slot;
+        }
     }
     if (s.resident != nullptr) {
         upload_pinned(s.metadata.p, s.staging.data(), s.metadata.bytes, stream);
@@ -975,7 +1345,29 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
         }
 
         s.begin();
-        {
+        if (s.mtp) {
+            // Every column's final hidden; the MTP pass; each row's last hidden kept for its slot; the head over the
+            // rows' last columns (a verify call: over every column). The readout is per column, so these logits are
+            // the bits the path below gives.
+            Tensor all(s.hidden_all.p, DType::BF16, {D, T});
+            ops::nemochonk_wide_read(streams, s.readout.logit, s.readout.norm, c.rms_norm_eps, all, st);
+            const MtpMetadata m = s.mtp_views(std::max(mtp_columns, 1), B);
+            const Tensor mtp_ids = s.resident->route_ids(c.moe_blocks(), T); // the pass routes no expert
+            cuda_ok(cudaMemsetAsync(mtp_ids.data, 0xFF, mtp_ids.bytes(), st), "route log");
+            if (mtp_columns > 0) { s.mtp_store(m); }
+            Tensor kept(s.hidden_kept.p, DType::BF16, {D, L});
+            ops::nemochonk_copy_columns(all, all, m.keep_src, &m.keep_dst, kept, st);
+            auto scope = s.workspace.scope();
+            if (verify) {
+                s.logits = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), T});
+                s.project(all, {&s.head}, s.logits);
+            } else {
+                Tensor last = s.workspace.alloc(DType::BF16, {D, B});
+                ops::nemochonk_copy_columns(all, all, m.keep_src, nullptr, last, st);
+                s.logits = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
+                s.project(last, {&s.head}, s.logits);
+            }
+        } else {
             // The readout of each row's last position only, then the head (FP32 logits, one column per row). A call
             // of one-token rows reads the streams as they are; otherwise the rows' last columns are gathered first
             // (one copy per row: the count depends only on B).
@@ -1040,7 +1432,27 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
     if (s.resident != nullptr) { s.resident->after_call(T, stream); }
     call_end.ended = true;
     if (s.recording) { ++s.stage_calls; }
-    for (const ForwardRow& row : rows) { s.positions[std::size_t(row.slot)] = row.start + static_cast<std::int32_t>(row.tokens.size()); }
+    for (const ForwardRow& row : rows) {
+        const std::int32_t len = static_cast<std::int32_t>(row.tokens.size());
+        s.positions[std::size_t(row.slot)] = row.start + len;
+        if (!s.mtp) { continue; }
+        // A verify row's hiddens, for keep(); any other call ends the slot's verify row.
+        Impl::VerifyRow& v = s.verify_rows[std::size_t(row.slot)];
+        v                  = {};
+        if (verify || (decode && s.limits.drafts != 0)) {
+            const std::size_t Dz = std::size_t(D) * 2;
+            std::int32_t first   = 0;
+            for (const ForwardRow& other : rows) {
+                if (&other == &row) { break; }
+                first += static_cast<std::int32_t>(other.tokens.size());
+            }
+            cuda_ok(cudaMemcpyAsync(static_cast<std::byte*>(s.hidden_rows.p) + std::size_t(row.slot) * (s.limits.drafts + 1) * Dz,
+                                    static_cast<const std::byte*>(s.hidden_all.p) + std::size_t(first) * Dz, std::size_t(len) * Dz,
+                                    cudaMemcpyDeviceToDevice, stream),
+                    "verify hiddens");
+            v = {row.start, len};
+        }
+    }
     return s.logits;
 }
 

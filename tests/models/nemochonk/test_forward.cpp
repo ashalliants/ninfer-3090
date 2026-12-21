@@ -370,6 +370,90 @@ int main() {
     resident_case(false);
     resident_case(true);
 
+    // MTP (the forward loaded with its MTP layer, resident experts, two drafts a verify row). Slot 0 decodes the
+    // golden tokens one by one, drafting before each; slot 1 runs them through verify rows, with wrong drafts cut
+    // back by keep(), and must arrive at the same logits and drafts.
+    {
+        auto mtp_model = nc::materialize_model(nc::plan_load(reader, true), device, nullptr);
+        nc::ResidentExpertOptions o;
+        o.top_k               = config.moe.top_k;
+        o.max_columns         = static_cast<std::int32_t>(kChunk);
+        o.spare_slots         = 2;
+        o.moves_per_call      = 4;
+        o.admissions_per_call = 4;
+        o.read_threads        = 2;
+        nc::ResidentExperts resident(reader, mtp_model->expert_banks(), config.moe.experts, o);
+        check(resident.keys() == (config.moe_blocks() + 1) * config.moe.experts, "MTP: the MTP layer's bank is resident too");
+        resident.allocate(resident.keys() / 4);
+        resident.load([](std::uint64_t, std::uint64_t) {}, stream);
+        nc::Forward mf(*mtp_model, resident, {.max_context = 128, .max_chunk = kChunk, .slots = kSlots, .drafts = 2}, stream);
+        check(mf.max_drafts() == 2, "MTP: two drafts a verify row");
+        const std::size_t vocab = config.vocab_size;
+        const auto draft = [&](std::int32_t slot, std::int32_t next, std::int32_t depth, std::vector<std::int32_t>* ids = nullptr) {
+            std::vector<std::int32_t> out(static_cast<std::size_t>(depth));
+            mf.draft({&slot, 1}, {&next, 1}, depth, out.data());
+            if (ids != nullptr) { *ids = out; }
+            std::vector<float> logits(vocab);
+            mf.read_draft_logits(1, logits.data());
+            return logits;
+        };
+
+        // Slot 0: the MTP pass changes no trunk logit, and each draft against the reference's.
+        compare(download(run(mf, prompt, 0), stream), prefill, 1e-6, "MTP: prompt against file-backed");
+        dsv4::ForwardCheckpoint after_prompt;
+        mf.capture(0, after_prompt);
+        std::vector<std::vector<float>> drafted;
+        for (std::size_t i = 0; i < decode.size(); ++i) {
+            std::vector<std::int32_t> one, two;
+            drafted.push_back(draft(0, decode[i], 1, &one));
+            compare_reference(drafted.back(), floats(golden.at("mtp_draft_logits").at(i)), "MTP: draft " + std::to_string(i));
+            (void)draft(0, decode[i], 2, &two);
+            check(two[0] == one[0], "MTP: a depth-2 draft starts with the depth-1 draft");
+            const std::vector<float> got = download(run(mf, {&decode[i], 1}, mf.position(0)), stream);
+            compare(got, steps[i], 1e-5, "MTP: decode step " + std::to_string(i + 1) + " against file-backed");
+        }
+        check(mf.last_call_graphed(), "MTP: decode calls still run as graphs");
+
+        // Slot 1: the prompt, then [decode 0, two wrong drafts] cut back to its first column.
+        (void)run(mf, prompt, 0, 1);
+        const std::int32_t P = mf.position(1);
+        std::vector<std::int32_t> row = {decode[0], 7, 9};
+        const nc::ForwardRow verify_row{.slot = 1, .start = P, .tokens = row};
+        const ninfer::Tensor& logits = mf.verify({&verify_row, 1});
+        check(logits.ne[1] == 3, "MTP: a verify call returns every column's logits");
+        compare(download(logits, stream, 0), steps[0], kTolerance, "MTP: verify column 0 against decode step 1");
+        check(mf.position(1) == P + 3, "MTP: until keep() the slot stands after the whole row");
+        mf.keep(1, 1);
+        check(mf.position(1) == P + 1, "MTP: keep(1) leaves the slot after the row's first column");
+        compare(draft(1, decode[1], 1), drafted[1], kTolerance, "MTP: draft after a cut-back row against slot 0's");
+        // [decode 1, decode 2]: both columns kept.
+        row = {decode[1], decode[2]};
+        const nc::ForwardRow second{.slot = 1, .start = mf.position(1), .tokens = {row.data(), 2}};
+        const ninfer::Tensor& both = mf.verify({&second, 1});
+        compare(download(both, stream, 0), steps[1], kTolerance, "MTP: verify column 0 against decode step 2");
+        compare(download(both, stream, 1), steps[2], kTolerance, "MTP: verify column 1 against decode step 3");
+        mf.keep(1, 2);
+        check(mf.position(1) == mf.position(0), "MTP: both slots at the same position");
+        const std::int32_t probe = 1111;
+        const std::vector<float> a = draft(0, probe, 1), b = draft(1, probe, 1);
+        compare(b, a, kTolerance, "MTP: slot 1's next draft against slot 0's");
+        // A one-token verify row runs as a decode call: the logits of slot 0's plain row, and keep(1) keeps it.
+        const std::vector<float> plain = download(run(mf, {&probe, 1}, mf.position(0), 0), stream);
+        const nc::ForwardRow single{.slot = 1, .start = mf.position(1), .tokens = {&probe, 1}};
+        compare(download(mf.verify({&single, 1}), stream), plain, kTolerance, "MTP: a one-token verify row against a plain row");
+        mf.keep(1, 1);
+        bool again = false;
+        try {
+            mf.keep(1, 1);
+        } catch (const std::invalid_argument&) { again = true; }
+        check(again, "MTP: keep() of a row already kept is refused");
+
+        // A checkpoint carries the slot's last hidden: restored, the next draft is the one taken after the prompt.
+        mf.restore(0, after_prompt);
+        compare(draft(0, decode[0], 1), drafted[0], 1e-5, "MTP: draft after a restored checkpoint");
+        resident.drain(stream);
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

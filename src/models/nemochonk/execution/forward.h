@@ -42,6 +42,16 @@
 //     work is queued before that synchronization, so it runs while the host reads records.
 // A decode round's rows share each block's expert reads either way.
 //
+// MTP (ForwardLimits::drafts > 0; resident mode, the model loaded with its MTP layer). The MTP layer attends over
+// its own K/V of every earlier position, so every call keeps it complete one position behind the trunk: position j
+// of the MTP takes the trunk's final hidden h_j and the token at j + 1, so a call's columns give it positions
+// start - 1 .. end - 2 (the first from the hidden the slot kept from its previous call). That pass only stores the
+// MTP's K/V and indexer keys (its projection, attention norm and the K/V/index-key projections; no attention, no
+// experts). draft() then runs the whole layer from a slot's last position with the token that follows it, and again
+// from each draft (the layer was trained to be applied up to `depth` times), with the head's argmax as each draft.
+// verify() runs rows of [the last token, drafts...] as run() does, returns every column's logits and keeps GDP
+// snapshots per column, so keep() can cut a slot back to the columns the sampler accepted.
+//
 // CUDA graphs (resident mode only; NINFER_NEMOCHONK_GRAPHS=0 turns them off, NINFER_NEMOCHONK_PROFILE=1 too, since
 // it times stages eagerly). A decode call (B one-token rows, every row continuing its sequence) is captured per B
 // (1 .. slots) on its second use (the first runs eagerly, so the kernels' lazy setup happens outside a capture) and
@@ -78,9 +88,18 @@ struct ForwardLimits {
     std::uint32_t max_context = 0; // positions each slot's DSA stores hold
     std::uint32_t max_chunk   = 0; // tokens one prefill row takes, at most kMaxChunk
     std::uint32_t slots       = 1; // sequences held at once (the lanes), 1 to kMaxSlots
-    // The columns one call takes: the widest prefill row, and at least one column per slot (a decode round).
-    [[nodiscard]] std::uint32_t columns() const noexcept { return max_chunk > slots ? max_chunk : slots; }
+    std::uint32_t drafts      = 0; // MTP: the most drafts a verify row carries, 0 to kMaxDrafts (0: no MTP)
+    // The tokens a verify call takes at most: a row of the last token and its drafts per slot.
+    [[nodiscard]] std::uint32_t verify_columns() const noexcept { return drafts != 0 ? slots * (drafts + 1) : 0; }
+    // The columns one call takes: the widest prefill row, a decode round (one column per slot), a verify call.
+    [[nodiscard]] std::uint32_t columns() const noexcept {
+        const std::uint32_t round = slots > verify_columns() ? slots : verify_columns();
+        return max_chunk > round ? max_chunk : round;
+    }
 };
+
+// The most drafts a verify row carries (the GDP snapshots take up to 30 columns; the layer was trained for 3).
+inline constexpr std::uint32_t kMaxDrafts = 4;
 
 // The most slots (lanes) one forward holds.
 inline constexpr std::uint32_t kMaxSlots = 8;
@@ -149,10 +168,24 @@ public:
     [[nodiscard]] bool last_call_graphed() const noexcept;
     [[nodiscard]] std::int32_t graphs_captured() const noexcept;
 
+    // MTP (limits.drafts > 0). verify(): the rows as run() takes them (each row's start the slot's next position,
+    // at most drafts + 1 tokens) with every column's logits [vocab, T] in call order; until keep(), each row's slot
+    // stands after all its columns. keep(slot, kept): the slot keeps the first `kept` (1 .. row length) columns of
+    // its row in the last verify call, as if the call had run only those. draft(): for each slot, its next token
+    // (the one after the slot's last position, not yet run) and `depth` (1 .. drafts) drafts written to `out`
+    // (row-major [slots.size()][depth]); slots and next have one entry per row.
+    const Tensor& verify(std::span<const ForwardRow> rows);
+    void keep(std::int32_t slot, std::int32_t kept);
+    void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out);
+    [[nodiscard]] std::uint32_t max_drafts() const noexcept;
+    // The last draft step's FP32 logits [vocab, rows] (for tests and diagnostics; the drafts are their argmax).
+    void read_draft_logits(std::size_t rows, float* host);
+
     // NINFER_NEMOCHONK_PROFILE=1: per-stage host timing of the decode steps (empty otherwise).
     [[nodiscard]] std::string profile_report() const;
 
 private:
+    const Tensor& call(std::span<const ForwardRow> rows, bool verify);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

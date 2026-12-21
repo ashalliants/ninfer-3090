@@ -106,6 +106,26 @@ __global__ void __launch_bounds__(kBlock) wide_write_kernel(float* __restrict__ 
     }
 }
 
+__global__ void copy_columns_kernel(const __nv_bfloat16* __restrict__ a, int a_cols, const __nv_bfloat16* __restrict__ b,
+                                    int b_cols, const std::int32_t* __restrict__ src_index,
+                                    const std::int32_t* __restrict__ dst_index, __nv_bfloat16* __restrict__ dst, int dst_cols,
+                                    int dim) {
+    const int i   = blockIdx.x;
+    const int src = src_index[i];
+    const int to  = dst_index != nullptr ? dst_index[i] : i;
+    const __nv_bfloat16* from;
+    if (src >= 0) {
+        if (src >= a_cols) { __trap(); }
+        from = a + static_cast<std::int64_t>(src) * dim;
+    } else {
+        if (-1 - src >= b_cols) { __trap(); }
+        from = b + static_cast<std::int64_t>(-1 - src) * dim;
+    }
+    if (to < 0 || to >= dst_cols) { __trap(); }
+    __nv_bfloat16* out = dst + static_cast<std::int64_t>(to) * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) { out[d] = from[d]; }
+}
+
 void require(bool ok, const char* op, const char* what) {
     if (!ok) { throw std::invalid_argument(std::string(op) + ": " + what); }
 }
@@ -200,6 +220,28 @@ void nemochonk_wide_write(Tensor& streams, const Tensor& update, const Tensor& w
         wide_write_kernel<<<grid, kBlock, 0, stream>>>(s, static_cast<const float*>(update.data), wl, rl, max_forget,
                                                        dim, nstreams, tokens);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nemochonk_copy_columns(const Tensor& a, const Tensor& b, const Tensor& src_index, const Tensor* dst_index, Tensor& dst,
+                            cudaStream_t stream) {
+    constexpr const char* op = "nemochonk_copy_columns";
+    const auto matrix = [&](const Tensor& t, const char* what) {
+        require(t.dtype == DType::BF16 && t.data != nullptr && t.is_contiguous() && t.ne[2] == 1 && t.ne[3] == 1, op, what);
+        require(t.ne[0] == dst.ne[0], op, "a, b and dst must have one D");
+    };
+    matrix(dst, "dst must be contiguous BF16 [D, columns]");
+    matrix(a, "a must be contiguous BF16 [D, columns]");
+    matrix(b, "b must be contiguous BF16 [D, columns]");
+    const std::int64_t n = src_index.ne[0];
+    require(n >= 1 && n <= 65535 && contiguous_vector(src_index, DType::I32, n), op, "src_index must be contiguous I32 [n], 1 <= n <= 65535");
+    require(dst_index == nullptr || contiguous_vector(*dst_index, DType::I32, n), op, "dst_index must be contiguous I32 [n]");
+    require(!overlaps(dst, a) && !overlaps(dst, b) && !overlaps(dst, src_index) && (dst_index == nullptr || !overlaps(dst, *dst_index)), op,
+            "dst must not overlap a, b or the indices");
+    copy_columns_kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a.data), a.ne[1], static_cast<const __nv_bfloat16*>(b.data), b.ne[1],
+        static_cast<const std::int32_t*>(src_index.data), dst_index != nullptr ? static_cast<const std::int32_t*>(dst_index->data) : nullptr,
+        static_cast<__nv_bfloat16*>(dst.data), dst.ne[1], dst.ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
 
