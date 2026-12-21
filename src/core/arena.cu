@@ -17,6 +17,15 @@ std::string cuda_error_message(const char* prefix, cudaError_t err) {
     return std::string(prefix) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err);
 }
 
+// Before an allocator throws `err`: a refusal for lack of room is not left pending on the thread. The exception
+// reports it, and a caller that handles it (a smaller size, another route) goes on to launch kernels, whose checks
+// read cudaGetLastError() and would fail with this error under their own name (#815). Any other error stays pending:
+// it can mean the device is gone, which an Engine's fault check looks for. cudaErrorAlreadyMapped is how WDDM
+// refuses a pin on a nearly full card (see PinnedHostBuffer).
+void clear_refused_allocation(cudaError_t err) noexcept {
+    if (err == cudaErrorMemoryAllocation || err == cudaErrorAlreadyMapped) { (void)cudaGetLastError(); }
+}
+
 void log_cuda_error(const char* op, cudaError_t err) noexcept {
     if (err != cudaSuccess) {
         std::fprintf(stderr, "CUDA cleanup failed during %s: %s: %s\n", op, cudaGetErrorName(err),
@@ -78,6 +87,7 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
     if (err != cudaSuccess) {
+        clear_refused_allocation(err);
         throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
     }
     p = ptr;
@@ -212,6 +222,7 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
     if (err != cudaSuccess) {
+        clear_refused_allocation(err);
         throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
     }
 
@@ -442,6 +453,7 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
             prefix += cudaGetErrorName(pending);
             prefix += ")";
         }
+        clear_refused_allocation(err);
         throw std::runtime_error(cuda_error_message(prefix.c_str(), err));
     }
 

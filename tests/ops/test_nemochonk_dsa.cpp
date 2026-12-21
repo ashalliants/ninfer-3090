@@ -30,6 +30,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -636,6 +637,69 @@ void layer_norm_case(int d, int rows, std::uint32_t seed) {
     std::printf("ok layer_norm [%d, %d] eps 1e-6 (the indexer norms)\n", d, rows);
 }
 
+// ------------------------------------------------------------------------------------------- cache validation
+
+// dsa_store and dsa_select refuse a cache whose tensors are shaped right but unallocated (null data) or not packed,
+// before anything is launched. Each case breaks one tensor of an otherwise valid FP8 cache.
+void invalid_cache_case() {
+    constexpr std::int32_t cap = 16, T = 1, top_k = 4;
+    DeviceBuffer<std::uint16_t> k(static_cast<std::size_t>(kD) * T), v(k.count), ik(static_cast<std::size_t>(kI) * T);
+    DeviceBuffer<std::uint16_t> qi(static_cast<std::size_t>(kI) * kIH * T), wi(static_cast<std::size_t>(kIH) * T);
+    DeviceBuffer<std::int32_t> idx(static_cast<std::size_t>(top_k) * T), cnt(T);
+    DeviceBuffer<std::uint8_t> ws(std::max<std::size_t>(dsa::dsa_select_workspace_bytes(T, cap), 1));
+    for (auto* b : {&k, &v, &ik, &qi, &wi}) { CHECK_CUDA(cudaMemset(b->data, 0, b->count * 2)); }
+    const Tensor tk(k.data, DType::BF16, {kD, T}), tv(v.data, DType::BF16, {kD, T}), tik(ik.data, DType::BF16, {kI, T});
+    const Tensor tqi(qi.data, DType::BF16, {kI, kIH, T}), twi(wi.data, DType::BF16, {kIH, T});
+    Tensor tidx(idx.data, DType::I32, {top_k, T}), tcnt(cnt.data, DType::I32, {T});
+    Tensor tws(ws.data, DType::U8, {static_cast<std::int32_t>(ws.count)});
+    const std::function<void(dsa::DsaCache&)> breaks[] = {
+        [](dsa::DsaCache& c) { c.k.data = nullptr; },
+        [](dsa::DsaCache& c) { c.v.data = nullptr; },
+        [](dsa::DsaCache& c) { c.index_k.data = nullptr; },
+        [](dsa::DsaCache& c) { c.index_scale.nb[0] = 8; }, // every other float: shaped [capacity], not packed
+    };
+    const char* names[] = {"null k", "null v", "null index_k", "strided index_scale"};
+    for (int i = 0; i < 4; ++i) {
+        Cache cache(cap, true, true);
+        breaks[i](cache.view);
+        bool store_refused = false, select_refused = false;
+        try {
+            dsa::dsa_store(tk, tv, tik, 0, cache.view, nullptr);
+        } catch (const std::invalid_argument&) { store_refused = true; }
+        try {
+            dsa::dsa_select(tqi, twi, cache.view, 0, top_k, tws, tidx, tcnt, nullptr);
+        } catch (const std::invalid_argument&) { select_refused = true; }
+        // dsa_select reads only the indexer half of the cache, so a broken k or v is dsa_store's alone to refuse.
+        const bool select_reads = i >= 2;
+        expect(store_refused && select_refused == select_reads,
+               std::string("cache validation: ") + names[i] + " refused by dsa_store" +
+                   (select_reads ? " and dsa_select" : ""));
+    }
+
+    // A null indices or counts output (select) or input (attention), with a valid cache.
+    DeviceBuffer<std::uint16_t> q(static_cast<std::size_t>(kD) * kH * T), out(static_cast<std::size_t>(kD) * kH * T);
+    DeviceBuffer<std::uint8_t> aws(std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, top_k), 1));
+    const Tensor tq(q.data, DType::BF16, {kD, kH, T});
+    Tensor tout(out.data, DType::BF16, {kD * kH, T});
+    Tensor taws(aws.data, DType::U8, {static_cast<std::int32_t>(aws.count)});
+    Cache cache(cap, true, true);
+    for (const bool null_indices : {true, false}) {
+        Tensor bad_idx = tidx, bad_cnt = tcnt;
+        (null_indices ? bad_idx : bad_cnt).data = nullptr;
+        bool select_refused = false, attention_refused = false;
+        try {
+            dsa::dsa_select(tqi, twi, cache.view, 0, top_k, tws, bad_idx, bad_cnt, nullptr);
+        } catch (const std::invalid_argument&) { select_refused = true; }
+        try {
+            dsa::dsa_attention(tq, cache.view, bad_idx, bad_cnt, taws, tout, nullptr);
+        } catch (const std::invalid_argument&) { attention_refused = true; }
+        expect(select_refused && attention_refused, std::string("null ") + (null_indices ? "indices" : "counts") +
+                                                        " refused by dsa_select and dsa_attention");
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::printf("ok cache and selection validation (null and strided tensors refused)\n");
+}
+
 } // namespace
 
 int main() {
@@ -644,6 +708,7 @@ int main() {
         std::printf("SKIP: no usable CUDA device\n");
         return 77;
     }
+    invalid_cache_case();
     layer_norm_case(3072, 37, 1);
     layer_norm_case(128, 300, 2);
     store_edge_case(true);

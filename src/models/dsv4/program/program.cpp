@@ -19,6 +19,16 @@ constexpr std::uint32_t kPageTokens = 256;
 
 std::uint32_t pages(std::uint32_t tokens) { return (tokens + kPageTokens - 1) / kPageTokens; }
 
+// Runs a forward call that reports CUDA errors as "program: <what>: <error>" and names the route in front of it, the
+// prefix every other Program error uses.
+template <typename Call> void named(const std::string& model_name, Call&& call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error(model_name + " " + error.what());
+    }
+}
+
 double seconds_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
     return std::chrono::duration<double>(b - a).count();
 }
@@ -342,7 +352,7 @@ void Program::run_forward(std::span<const SlotRun> runs) {
                                              l.history.begin() + static_cast<std::ptrdiff_t>(run.to));
             }
         }
-        forward_->synchronize();
+        named(options_.model_name, [&] { forward_->synchronize(); });
     } catch (...) {
         for (const SlotRun& run : runs) { drop_held(run.slot); } // the states are partly advanced
         throw;
@@ -434,7 +444,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
         out.timing.device_wait_ns = elapsed_ns(wait);
         if (keep_last && l.state_tokens == last) { capture_checkpoint(slot, last); }
         if (out.complete) {
-            forward_->read_logits(1, options_.token_domain, host_logits_.data());
+            named(options_.model_name, [&] { forward_->read_logits(1, options_.token_domain, host_logits_.data()); });
             bool failed = false, numerical = false;
             const TokenId token = sample_row(slot, 0, masks, failed, numerical);
             out.pending.emplace(open_pending(std::span<const std::uint32_t>(&slot, 1), std::span<const TokenId>(&token, 1),
@@ -484,7 +494,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
         runtime::ExecutionTiming timing;
         const auto wait = Clock::now();
         run_forward(std::span<const SlotRun>(runs.data(), sequences.size()));
-        forward_->read_logits(sequences.size(), options_.token_domain, host_logits_.data());
+        named(options_.model_name, [&] { forward_->read_logits(sequences.size(), options_.token_domain, host_logits_.data()); });
         timing.device_wait_ns = elapsed_ns(wait);
         std::array<TokenId, kMaximumConcurrency> tokens{};
         std::array<bool, kMaximumConcurrency> failed{}, numerical{};

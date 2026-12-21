@@ -99,8 +99,9 @@ CacheView check_cache(const char* op, const DsaCache& c, bool need_kv, bool need
         if (!shape_is(c.k, {kDsaHeadDim, view.cap, view.slots}) || !shape_is(c.v, {kDsaHeadDim, view.cap, view.slots})) {
             reject(op, "cache k and v must be [256, capacity, slots]");
         }
-        if (!c.k.is_contiguous() || !c.v.is_contiguous() || !aligned(c.k.data, 16) || !aligned(c.v.data, 16)) {
-            reject(op, "cache k and v must be contiguous and 16-byte aligned");
+        if (c.k.data == nullptr || c.v.data == nullptr || !c.k.is_contiguous() || !c.v.is_contiguous() ||
+            !aligned(c.k.data, 16) || !aligned(c.v.data, 16)) {
+            reject(op, "cache k and v must be allocated, contiguous and 16-byte aligned");
         }
         if (view.kv_fp8) {
             for (const Tensor* s : {&c.k_scale, &c.v_scale}) {
@@ -116,10 +117,10 @@ CacheView check_cache(const char* op, const DsaCache& c, bool need_kv, bool need
         if (c.index_k.dtype != DType::FP8_E4M3FN && c.index_k.dtype != DType::BF16) {
             reject(op, "cache index_k must be FP8_E4M3FN or BF16");
         }
-        if (!shape_is(c.index_k, {kDsaIndexDim, view.cap, view.slots}) || !c.index_k.is_contiguous() ||
-            !aligned(c.index_k.data, 16)) {
-            reject(op, "cache index_k must be [128, capacity, slots] (the k capacity and slots), contiguous and "
-                       "16-byte aligned");
+        if (!shape_is(c.index_k, {kDsaIndexDim, view.cap, view.slots}) || c.index_k.data == nullptr ||
+            !c.index_k.is_contiguous() || !aligned(c.index_k.data, 16)) {
+            reject(op, "cache index_k must be [128, capacity, slots] (the k capacity and slots), allocated, contiguous "
+                       "and 16-byte aligned");
         }
         if (view.idx_fp8 && (c.index_scale.dtype != DType::FP32 || !shape_is(c.index_scale, {view.cap, view.slots}) ||
                              !c.index_scale.is_contiguous() || c.index_scale.data == nullptr)) {
@@ -1151,11 +1152,13 @@ void dsa_select(const Tensor& qi, const Tensor& wi, const DsaCache& cache, const
     }
     const std::int64_t ws = token_stride(op, "wi", wi, kDsaIndexHeads, T);
     if (top_k < 1 || top_k > kDsaMaxTopK) { reject(op, "top_k must be in [1, " + std::to_string(kDsaMaxTopK) + "]"); }
-    if (indices.dtype != DType::I32 || !shape_is(indices, {top_k, T}) || !indices.is_contiguous()) {
-        reject(op, "indices must be contiguous I32 [top_k, T]");
+    if (indices.dtype != DType::I32 || !shape_is(indices, {top_k, T}) || !indices.is_contiguous() ||
+        (T > 0 && indices.data == nullptr)) {
+        reject(op, "indices must be allocated, contiguous I32 [top_k, T]");
     }
-    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous()) {
-        reject(op, "counts must be contiguous I32 [T]");
+    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous() ||
+        (T > 0 && counts.data == nullptr)) {
+        reject(op, "counts must be allocated, contiguous I32 [T]");
     }
     check_columns(op, col_slot, "col_slot", T);
     check_columns(op, col_pos, "col_pos", T);
@@ -1261,11 +1264,13 @@ void dsa_attention(const Tensor& q, const DsaCache& cache, const Tensor& col_slo
     }
     const std::int64_t top_k = indices.ne[0];
     if (indices.dtype != DType::I32 || !shape_is(indices, {top_k, T}) || !indices.is_contiguous() || top_k < 1 ||
-        top_k > kDsaMaxTopK) {
-        reject(op, "indices must be contiguous I32 [top_k, T] with 1 <= top_k <= " + std::to_string(kDsaMaxTopK));
+        top_k > kDsaMaxTopK || (T > 0 && indices.data == nullptr)) {
+        reject(op, "indices must be allocated, contiguous I32 [top_k, T] with 1 <= top_k <= " +
+                       std::to_string(kDsaMaxTopK));
     }
-    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous()) {
-        reject(op, "counts must be contiguous I32 [T]");
+    if (counts.dtype != DType::I32 || !shape_is(counts, {T}) || !counts.is_contiguous() ||
+        (T > 0 && counts.data == nullptr)) {
+        reject(op, "counts must be allocated, contiguous I32 [T]");
     }
     check_columns(op, col_slot, "col_slot", T);
     const CacheView view = check_cache(op, cache, true, false);
