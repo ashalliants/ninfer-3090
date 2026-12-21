@@ -36,6 +36,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_cuda_device_cache_test
   ninfer_dashboard_page_test
   ninfer_device_sync_invalid_test
+  ninfer_display_outputs_test
   ninfer_effective_thinking_budget_test
   ninfer_engine_scheduling_test
   ninfer_dsv4_engine_plan_test

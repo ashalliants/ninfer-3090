@@ -26,6 +26,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_cooperative_kernels_env_test
   ninfer_cuda_device_cache_test
   ninfer_dashboard_page_test
+  ninfer_display_outputs_test
   ninfer_effective_thinking_budget_test
   ninfer_dsv4_engine_plan_test
   ninfer_inkling2_prefill_plan_test
