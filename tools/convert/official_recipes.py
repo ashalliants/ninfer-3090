@@ -404,6 +404,31 @@ def glimmer_1_5_int4(model, recipe, sources):
             method=import_encoded,
             activation_policy="AllowA8" if parameter.projection else None,
         )
+def nanbeige_bf16(model, recipe, sources):
+    """Nanbeige in BF16 (direct): every projection and the embedding/head are stored as BF16.
+
+    Intended for numerical verification against the HF reference, not for serving.
+    """
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Nanbeige dense mathematics")
+    for name, parameter in model.parameters.items():
+        if parameter.projection:
+            recipe.assign(name, format="bf16", method=cast_direct)
+
+
+def nanbeige(model, recipe, sources):
+    """Nanbeige for serving on one GPU: every projection stored BF16 direct.
+
+    Q8 quantization, where used, is a load-time requantization (#800), not a stored
+    representation: the stored tensors must stay resident BF16 because the program
+    binds them through weight_tensor() (direct views only). The embedding and head are
+    likewise BF16 direct; the non-projection norms stay direct BF16.
+    """
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Nanbeige dense mathematics")
+    for name, parameter in model.parameters.items():
+        if parameter.projection:
+            recipe.assign(name, format="bf16", method=cast_direct)
 
 
 RECIPES = {
@@ -418,4 +443,6 @@ RECIPES = {
     "inkling2_gguf": inkling2_gguf,
     "glimmer_1_5_int4": glimmer_1_5_int4,
     "nemochonk": nemochonk,
+    "nanbeige": nanbeige,
+    "nanbeige_bf16": nanbeige_bf16,
 }
