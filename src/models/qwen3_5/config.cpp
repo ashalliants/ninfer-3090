@@ -375,7 +375,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         out.text = text(directory.component("text").config, out.mtp);
         if (out.text.architecture == Architecture::Glimmer) {
             // What the Glimmer path implements (docs/maintainer/glimmer-model.md): text, optionally DFlash2,
-            // the artifact's own head and table, one device.
+            // the artifact's own head and table, optionally layer pipelines.
             if (options.vision) { throw ArtifactError("Muse Glimmer's vision tower is not supported yet"); }
             if (options.speculative != SpeculativeBackend::None &&
                 options.speculative != SpeculativeBackend::DFlash2) {
@@ -386,7 +386,6 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 throw ArtifactError("Muse Glimmer keeps its stored head and token table (no --lm-head-q*, "
                                     "--embedding-q* or --hot-embedding-rows)");
             }
-            if (options.ranks > 1) { throw ArtifactError("Muse Glimmer runs on one device"); }
         }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {

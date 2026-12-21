@@ -1,7 +1,8 @@
 # Muse Glimmer 1.5
 
 Meta's Muse Glimmer 1.5 (released 2026-12-18) is a 30B dense text model. NInfer runs Meta's INT4 QAT
-checkpoint (`Muse-Glimmer-1.5-30B-INT4`) on one RTX 3090, through the Qwen3.5 model code
+checkpoint (`Muse-Glimmer-1.5-30B-INT4`) on one RTX 3090, or split across a layer pipeline with
+`--devices A,B`, through the Qwen3.5 model code
 (`src/models/qwen3_5`) as `Architecture::Glimmer`, beside Qwen3.5/3.6/3.8 and DSV4.
 
 ## Architecture
