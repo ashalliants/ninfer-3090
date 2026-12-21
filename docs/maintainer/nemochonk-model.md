@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090 and it serves the real artifact under WSL (file-backed experts), with greedy output equal to `reference.py`'s; no speed figures are published yet |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 32 tok/s for one stream, 30 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -331,13 +331,22 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   total; 18.5 misses). `ninfer-serve` (four lanes, greedy, 400-token answers after one 400-token warm-up request):
   23.0 tok/s for one stream, 28.7 tok/s in total for four at once (7.5 each), TTFT 0.7 to 2.9 s for 22-36-token
   prompts; the cache was still warming, which the bench's warm rounds hide. Greedy output equals the WSL build's.
-- **Resident mode on Windows** is not measured yet. Pinning its 32.8 GiB of slots succeeded twice, then failed part
-  way (22 to 29.5 GiB) with 34 to 41 GB reported free: Windows lets a process lock about the free memory less 12 GB,
-  so it needs about 45 GB free on this desktop. Auto mode falls back to file-backed when the pin fails.
-- **Next.** Clean speed figures on an idle card; resident mode and CUDA graphs on the real artifact (the 64 GB Windows
-  host: a native build); measure the move budget (8 a call) and the PCIe
-  share of the slot reads against the promotions; decode rows folded into prefill steps; MTP speculation; a batched
-  expert read per call rather than per MoE block in file-backed mode.
+- **Native Windows, resident** (same card and conditions, 2026-12-21, published). `run.bat nemochonk` (four lanes,
+  32,768 tokens each; 3,157 records in VRAM, 35.6 GiB pinned): 32.2-32.4 tok/s for one stream (36.1-36.4 decode on a
+  400-token answer) and 30.3 tok/s in total for four different questions (7.9 each), in two fresh sessions; TTFT
+  0.35-0.8 s alone, 1.9-2.2 s for four arriving together. At 8,192 tokens a lane (3,430 records in VRAM) the four
+  served 32.8 in total. Bench, one lane, golden capital prompt: 18.6 ms a round fully resident (54 tok/s), 19.8 ms
+  with 20 GiB of slots (partial: 1.2 records a round from the file, 1.8 ms serving them), against 24.5 ms
+  file-backed. Four lanes with one prompt each (`--prompt-ids a,b,c,d`, the four smoke questions): 140 ms a round
+  at 64 moves, 108 ms at 128 (70% of routed records in VRAM). Pinning: Windows lets a process lock about its free
+  memory less 7 to 10 GB, so full residency needed about 47 GB free; with less the startup now pins what fits.
+- **Where four lanes lose.** A round of four different questions routes roughly 1,000 distinct records over the
+  28 banks; with about 30% of them in RAM, the experts kernel reads about 1 GB over PCIe in place, and the moves
+  copy another 0.4 GB, so four lanes take about four times one lane's round and add no throughput. More VRAM for
+  frames (a shorter context) or misses staged on the copy engines rather than read in place are the levers; the
+  second is not tried yet.
+- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; MTP speculation (the
+  layer is in the artifact); decode rows folded into prefill steps; the PCIe levers above.
 
 ## Running the reference
 

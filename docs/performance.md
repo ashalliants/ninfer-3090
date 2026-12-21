@@ -17,6 +17,41 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B, first figures (2026-12-21)
+
+Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 10 GB of dense weights
+live on the card. The 44.6 GiB of routed experts are **resident**: the most-used in VRAM, the rest in pinned
+RAM read over PCIe in place, each record moved between the two as routing shifts, so a decode round runs as one
+CUDA graph with no host synchronization. When the RAM cannot pin them all, the startup pins what fits and the
+GPU faults the rest in from the model file as they are routed (partial residency). Below that the experts are
+read through a pinned file cache, as before.
+
+Served through `run.bat nemochonk` (4 lanes, 32,768 tokens of context each, 2,048-token prefill chunks), native
+Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two server sessions, each
+fresh; the throttle state was sampled every 2 s with no thermal or power-cap flag (peak 64 C). Greedy, effort
+`low`, 400-token answers to different questions:
+
+| | 1 stream | 4 at once (total) | 4 at once (each) |
+|---|---:|---:|---:|
+| resident (all 44.6 GiB, 3,157 records in VRAM) | **32.2-32.4 tok/s** (36.1-36.4 decode on the 400-token answer) | **30.3 tok/s** | 7.9 |
+| file-backed, 20 GiB cache (before this change, 8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
+
+TTFT is 0.35-0.8 s for one 22-36-token prompt and 1.9-2.2 s for four arriving together. Greedy output matches
+`reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt in both sessions.
+
+Four lanes do not yet add throughput over one: each lane's different question routes different experts, and
+about 30% of a round's routed records then come from pinned RAM over PCIe. The move budget is what decides it.
+Below the engine (`ninfer_nemochonk_decode_bench`, one prompt per lane), 8, 64, 128 and 256 promotions a round
+give 36%, 56%, 70% and 73% of routed records in VRAM and 190, 140, 108 and 117 ms a round, so 128 is the
+default. One lane needs 32 to 40 a round: 18.6 ms a round (54 tok/s) on the capital prompt, 27 ms on a longer
+explanation. At 8,192 tokens of context (more VRAM for experts) the four streams served 32.8 tok/s in total.
+
+Partial residency, measured below the engine (one lane, 20 GiB of slots, the rest from the file): 19.8 ms a round
+against 18.6 ms fully resident and 24.5 ms file-backed with the same 20 GiB cache; 1.2 records a round come from
+the file. Windows lets a process pin only about its free memory less 7 to 10 GB, so on a 64 GB desktop full
+residency needs about 47 GB free at startup, and the startup logs which mode it chose and why
+([nemochonk-model.md](maintainer/nemochonk-model.md)).
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at
