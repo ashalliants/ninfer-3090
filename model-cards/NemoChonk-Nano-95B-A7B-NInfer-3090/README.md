@@ -51,8 +51,8 @@ sessions with matching results, no thermal throttling:
 
 | | tok/s |
 |---|---:|
-| one stream | **32.2-32.4** (36.1-36.4 decode on the 400-token answer) |
-| four different questions at once, total | **30.3** (7.9 each) |
+| one stream | **32.4** (36.5 decode on the 400-token answer) |
+| four different questions at once, total | **30.3-30.5** (7.9 each) |
 
 TTFT is 0.35-0.8 s for a short prompt. The routed experts were fully resident (3,157 in VRAM, the rest pinned in
 RAM). Four lanes do not add throughput over one yet: their different routes read about 30% of a round's experts

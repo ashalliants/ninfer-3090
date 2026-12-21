@@ -33,7 +33,7 @@ fresh; the throttle state was sampled every 2 s with no thermal or power-cap fla
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| resident (all 44.6 GiB, 3,157 records in VRAM) | **32.2-32.4 tok/s** (36.1-36.4 decode on the 400-token answer) | **30.3 tok/s** | 7.9 |
+| resident (all 44.6 GiB, 3,157 records in VRAM) | **32.4 tok/s** (36.5 decode on the 400-token answer) | **30.3-30.5 tok/s** | 7.9 |
 | file-backed, 20 GiB cache (before this change, 8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
 TTFT is 0.35-0.8 s for one 22-36-token prompt and 1.9-2.2 s for four arriving together. Greedy output matches
