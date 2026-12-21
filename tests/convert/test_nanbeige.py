@@ -1,3 +1,5 @@
+"""Nanbeige converter contract: BF16-direct recipe and the fixed attention geometry."""
+
 from __future__ import annotations
 
 import pytest
@@ -9,7 +11,7 @@ from tools.convert.model import Model, Parameter
 from tools.convert.nanbeige import text_config
 from tools.convert.official_recipes import RECIPES
 from tools.convert.recipe import Recipe, default_layout
-from tools.convert.sources.logical import array_source
+from tools.convert.sources.logical import LogicalSource, array_source
 
 
 def _model():
@@ -82,6 +84,7 @@ def test_nanbeige_text_config_accepts_supported_geometry():
         48,
         8,
     )
+    assert result["num_layer_visits"] == 22
 
 
 @pytest.mark.parametrize(
@@ -97,3 +100,27 @@ def test_nanbeige_text_config_rejects_unsupported_geometry(overrides):
     # reject at conversion instead of failing late at load/execution.
     with pytest.raises(ValueError, match="supports only head_dim=128"):
         text_config(_source_config(**overrides), mtp=False)
+
+def test_nanbeige_recipe_stores_projections_bf16_direct():
+    # The forward binds weights through weight_tensor() (resident contiguous direct only)
+    # and requantizes layer projections to Q8_0 at load, so the stored recipe must not
+    # assign a grouped format such as q8_g32_fp16.
+    model = Model({"text": {"config": {}}})
+    for name, inputs in (
+        ("text/token_embedding", ()),
+        ("text/output_head", ("text/final_hidden",)),
+        ("text/layers/0/attention/query", ("text/layers/0/mixer_input",)),
+        ("text/layers/0/input_norm", ()),
+    ):
+        model.add(
+            Parameter(
+                name,
+                (4, 4),
+                LogicalSource((4, 4), name, lambda begin, end: None),
+                inputs=inputs,
+            )
+        )
+    recipe = Recipe(model)
+    RECIPES["nanbeige"](model, recipe, {})
+    for selections in recipe.selections.values():
+        assert [selection.format for selection in selections] == ["bf16"]

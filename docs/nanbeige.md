@@ -140,8 +140,8 @@ Caveats:
 
 ## Known limits
 
-- **NB-004 — engine/serve wiring.** The Nanbeige `TextProgram` is not yet wired into the
-  engine's serve/streaming path (registry → `plan_load` → `materialize_model` → engine
-  program → serve). A read-only design for the wiring is in progress.
-
-Tracked in the backlog; remaining work before the model can be served end-to-end.
+The engine/serve wiring (NB-004) is in place: the registry routes Nanbeige artifacts to
+`construct_nanbeige` (`plan_load` → `materialize_model` → `Forward` + engine `Program`),
+so the model serves end-to-end through the common engine core. NB-003 (workspace sizing
+for `max_context > 32`) is fixed: the workspace capacity query sizes every width in the
+interval, tiled instances included.

@@ -200,6 +200,22 @@ const Pack kQwen4RoutedPack{"Qwen4-35B-A3B",
                             false};
 // Unsloth's Q8_0 GGUF of the 35B-A3B (unsloth/Qwen4-35B-A3B-GGUF, Q8_0/): every dense projection, the
 // output head and the token embedding Q8_0. Its pairs are Q8_0 x Q8_0 at K = 2048 (kGgmlPairShapesQ8).
+// Nanbeige (NB-015): hidden 3072, Q8_0 requantize-on-load shapes registered in ggml_shapes.h.
+// The lm_head shape [166144, 3072] is registered as a Linear problem even though the Forward
+// keeps lm_head on its BF16 route for now.
+constexpr Family kNbQ{"attn_q", 6144, 3072, false};
+constexpr Family kNbKv{"attn_k / attn_v", 1024, 3072, false};
+constexpr Family kNbOut{"attn_output", 3072, 6144, false};
+constexpr Family kNbGateUp{"ffn_gate / ffn_up", 10752, 3072, false};
+constexpr Family kNbDown{"ffn_down", 3072, 10752, false};
+constexpr Family kNbHead{"lm_head", 166144, 3072, false};
+const Pack kNanbeigeQ8Pack{"Nanbeige Q8_0",
+                           {{&kNbQ, {Q80}}, {&kNbKv, {Q80}}, {&kNbOut, {Q80}},
+                            {&kNbGateUp, {Q80}}, {&kNbDown, {Q80}}, {&kNbHead, {Q80}}},
+                           {},
+                           {},
+                           false};
+
 const Pack kQwen4Q8Pack{"Qwen4-35B-A3B Q8_0",
                         {{&kQ35QkvQ, {Q80}}, {&kQ35Gate, {Q80}}, {&kQ35Narrow, {Q80}}, {&kQ35Out, {Q80}}, {&kQ35Down, {Q80}}},
                         {Q80},
@@ -275,6 +291,7 @@ int run() {
         d::ggml_swiglu_registered(Q6K, 39936, 6656) || d::ggml_linear_registered(Q4K, 202048, 6656, true)) {
         fail("an unregistered Glimmer parent, format or LinearAdd is admitted");
     }
+    packs.push_back(kNanbeigeQ8Pack);
     // The Q8_0 pack's pairs, head and embedding (its pairs are not kPairs' Flash-Next families).
     for (const auto& [n1, n2] : {std::pair{8192, 4096}, std::pair{512, 512}}) {
         if (!d::ggml_pair_registered(Q80, Q80, n1, n2, 2048)) { fail("Qwen4-35B-A3B Q8_0 pair: no linear_pair"); }
