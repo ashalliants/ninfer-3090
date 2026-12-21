@@ -1,0 +1,475 @@
+// Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
+// NemoChonk's latent MoE Ops (include/ninfer/ops/nemochonk_moe.h) against the FP64 oracles of
+// tests/ops/nemochonk_moe_ref.h (themselves checked against the Python reference by
+// ninfer_nemochonk_moe_reference_test), at the model's shapes: 512 experts, top 10, L = 768, I = 4096.
+//
+//   * nemochonk_mxfp8_fake_quant, BF16 and FP32, bit-exact (edge groups included);
+//   * nemochonk_relu2_clamp, BF16 and FP32;
+//   * nemochonk_moe_route at E = 512, T = 7, and its tie-break;
+//   * nemochonk_mxfp4_experts at T = 1 and T = 7 (tokens sharing experts), act_mxfp8 on and off, records in
+//     device memory; one record in mapped pinned host memory, which must give the same bits as the device copy.
+//
+// Only the routed experts' records are allocated (the bank's other record_ptrs entries are null), as an
+// expert-offloading caller would do; the Op reads only the records its slots name.
+
+#include "ninfer/ops/nemochonk_moe.h"
+
+#include "core/arena.h"
+#include "core/weight_view.h"
+#include "ops/mxfp4_decode.h"
+#include "ops/nemochonk_moe_ref.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+using namespace ninfer;
+namespace ref = ninfer::test::nemochonk_moe_ref;
+
+namespace {
+
+#define CHECK_CUDA(call)                                                                           \
+    do {                                                                                           \
+        const cudaError_t status_ = (call);                                                        \
+        if (status_ != cudaSuccess) {                                                              \
+            std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(status_), __FILE__, \
+                         __LINE__);                                                                \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (0)
+
+constexpr int kE = 512, kTopK = 10, kL = 768, kI = 4096;
+constexpr float kClamp = 16.0f, kRoutedScale = 3.16f;
+
+int failures = 0;
+
+std::uint16_t to_bf16(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7fffffffU) > 0x7f800000U) { return 0x7fc0; }
+    bits += 0x7fffU + ((bits >> 16) & 1U);
+    return static_cast<std::uint16_t>(bits >> 16);
+}
+
+float from_bf16(std::uint16_t value) {
+    const std::uint32_t bits = static_cast<std::uint32_t>(value) << 16;
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+template <class T> struct DeviceBuffer {
+    T* data           = nullptr;
+    std::size_t count = 0;
+    explicit DeviceBuffer(std::size_t n) : count(n) {
+        CHECK_CUDA(cudaMalloc(&data, std::max<std::size_t>(count, 1) * sizeof(T)));
+        CHECK_CUDA(cudaMemset(data, 0, std::max<std::size_t>(count, 1) * sizeof(T)));
+    }
+    explicit DeviceBuffer(const std::vector<T>& host) : DeviceBuffer(host.size()) {
+        CHECK_CUDA(cudaMemcpy(data, host.data(), count * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    DeviceBuffer(const DeviceBuffer&)            = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    ~DeviceBuffer() { cudaFree(data); }
+    [[nodiscard]] std::vector<T> read() const {
+        std::vector<T> host(count);
+        CHECK_CUDA(cudaMemcpy(host.data(), data, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return host;
+    }
+};
+
+void report(const std::string& label, bool ok, const std::string& detail) {
+    std::printf("%s %s: %s\n", ok ? "PASS" : "FAIL", label.c_str(), detail.c_str());
+    failures += ok ? 0 : 1;
+}
+
+// Relative L2 error and the largest error relative to the largest ideal magnitude.
+void compare(const std::string& label, const std::vector<double>& actual, const std::vector<double>& ideal,
+             double max_relative_l2, double max_relative_element) {
+    double err2 = 0, ref2 = 0, max_err = 0, max_ref = 0;
+    std::size_t worst = 0;
+    for (std::size_t i = 0; i < ideal.size(); ++i) {
+        const double e = actual[i] - ideal[i];
+        err2 += e * e;
+        ref2 += ideal[i] * ideal[i];
+        max_ref = std::max(max_ref, std::abs(ideal[i]));
+        if (!(std::abs(e) <= max_err)) {
+            max_err = std::abs(e);
+            worst   = i;
+        }
+    }
+    const double rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-300));
+    const double rel_el = max_err / std::max(max_ref, 1e-300);
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "rel L2 %.3g (<= %.3g), max |err| / max |ideal| %.3g (<= %.3g) at %zu: %.9g vs %.9g",
+                  rel_l2, max_relative_l2, rel_el, max_relative_element, worst, actual[worst], ideal[worst]);
+    report(label, std::isfinite(rel_l2) && rel_l2 <= max_relative_l2 && rel_el <= max_relative_element, detail);
+}
+
+// ------------------------------------------------------------------------------------------------ elementwise
+
+std::vector<float> edge_values(std::mt19937& rng, std::size_t groups) {
+    std::normal_distribution<float> normal(0.0f, 3.0f);
+    std::vector<float> x(groups * 32);
+    for (auto& v : x) { v = normal(rng); }
+    const float tiny = std::ldexp(1.0f, -149);
+    const std::vector<std::vector<float>> edge = {
+        {0.0f, -0.0f},                                     // amax 0
+        {448.0f, -448.0f, 447.0f, 1.0f, -3.0f},            // scale exactly 1
+        {449.0f, 1.0f, 2.0f, -7.0f, 0.25f},                // scale 2
+        {448.0f, 1.0625f, 1.1875f, -1.0625f, 1.3125f, 0.0009765625f, 0.0029296875f},  // E4M3 ties
+        {3.0e38f, -1.0e38f, 1.0f, 2.0e37f, 1.0e30f},      // scale 2^120
+        {tiny, 3 * tiny, 1.0e-40f, -2.0e-39f, 1.17549435e-38f},  // subnormals
+    };
+    for (std::size_t g = 0; g < edge.size() && g < groups; ++g) {
+        std::fill(x.begin() + g * 32, x.begin() + (g + 1) * 32, 0.0f);
+        std::copy(edge[g].begin(), edge[g].end(), x.begin() + g * 32);
+    }
+    return x;
+}
+
+bool same_bits(double a, double b) { return a == b && std::signbit(a) == std::signbit(b); }
+
+void test_mxfp8() {
+    std::mt19937 rng(11);
+    constexpr int D = 3072, T = 5;
+    const std::vector<float> x = edge_values(rng, static_cast<std::size_t>(D) * T / 32);
+    const std::vector<double> ideal = ref::mxfp8_fake_quant(std::vector<double>(x.begin(), x.end()));
+
+    // FP32 in, FP32 out.
+    DeviceBuffer<float> dx(x), dy(x.size());
+    Tensor tx(dx.data, DType::FP32, {D, T}), ty(dy.data, DType::FP32, {D, T});
+    ops::nemochonk_mxfp8_fake_quant(tx, ty, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<float> y = dy.read();
+    std::size_t bad = 0, first = 0;
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        if (!same_bits(y[i], ideal[i]) && bad++ == 0) { first = i; }
+    }
+    report("mxfp8_fake_quant fp32", bad == 0,
+           bad ? "first mismatch at " + std::to_string(first) + ": " + std::to_string(y[first]) + " vs " +
+                     std::to_string(ideal[first])
+               : "bit-exact (" + std::to_string(y.size()) + " values)");
+
+    // BF16 in, BF16 out, in place: the BF16 values of x (the subnormal and huge groups round to BF16 first).
+    std::vector<std::uint16_t> xb(x.size());
+    std::vector<double> xbd(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        xb[i]  = to_bf16(x[i]);
+        xbd[i] = from_bf16(xb[i]);
+    }
+    const std::vector<double> ideal_b = ref::mxfp8_fake_quant(xbd);
+    DeviceBuffer<std::uint16_t> dxb(xb);
+    Tensor tb(dxb.data, DType::BF16, {D, T});
+    ops::nemochonk_mxfp8_fake_quant(tb, tb, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const std::vector<std::uint16_t> yb = dxb.read();
+    bad = 0;
+    for (std::size_t i = 0; i < yb.size(); ++i) {
+        if (!same_bits(from_bf16(yb[i]), ideal_b[i]) && bad++ == 0) { first = i; }
+    }
+    report("mxfp8_fake_quant bf16 in place", bad == 0,
+           bad ? "first mismatch at " + std::to_string(first) : "bit-exact (" + std::to_string(yb.size()) + " values)");
+}
+
+void test_relu2() {
+    std::vector<float> x;
+    for (int i = -400; i <= 400; ++i) { x.push_back(static_cast<float>(i) * 0.125f); }  // [-50, 50]
+    for (const float v : {-1e4f, -0.0f, 1e-20f, 1e-3f, 1e4f, 3e38f}) { x.push_back(v); }
+    while (x.size() % 32) { x.push_back(0.5f); }
+    const int n = static_cast<int>(x.size());
+    std::vector<double> ideal(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) { ideal[i] = ref::clamped_relu2(x[i], kClamp); }
+
+    DeviceBuffer<float> dx(x), dy(x.size());
+    Tensor tx(dx.data, DType::FP32, {n}), ty(dy.data, DType::FP32, {n});
+    ops::nemochonk_relu2_clamp(tx, kClamp, ty, nullptr);
+    DeviceBuffer<std::uint16_t> db(x.size());
+    Tensor tb(db.data, DType::BF16, {n});
+    ops::nemochonk_relu2_clamp(tx, kClamp, tb, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const std::vector<float> y = dy.read();
+    const std::vector<std::uint16_t> yb = db.read();
+    // FP32: x / c, tanhf (CUDA: 2 ulp), c * t and the square each round once: |err| <= 8 ulp of the result.
+    // BF16 output: that plus one BF16 rounding (half a step, 2^-9 relative).
+    double worst32 = 0, worst16 = 0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const double scale = std::max(std::abs(ideal[i]), 1e-30);
+        worst32            = std::max(worst32, std::abs(y[i] - ideal[i]) / scale);
+        worst16            = std::max(worst16, std::abs(from_bf16(yb[i]) - ideal[i]) / scale);
+    }
+    report("relu2_clamp fp32", worst32 <= 8 * 0x1p-24, "max relative error " + std::to_string(worst32));
+    report("relu2_clamp fp32 -> bf16", worst16 <= 0x1p-9 + 8 * 0x1p-24, "max relative error " + std::to_string(worst16));
+}
+
+// ------------------------------------------------------------------------------------------------ router
+
+struct Routing {
+    std::vector<std::int32_t> ids;
+    std::vector<float> weights;
+};
+
+Routing run_route(const std::vector<float>& logits, const std::vector<float>& bias, int experts, int tokens,
+                  int top_k) {
+    DeviceBuffer<float> dl(logits), db(bias), dw(static_cast<std::size_t>(top_k) * tokens);
+    DeviceBuffer<std::int32_t> di(static_cast<std::size_t>(top_k) * tokens);
+    Tensor tl(dl.data, DType::FP32, {experts, tokens}), tb(db.data, DType::FP32, {experts});
+    Tensor ti(di.data, DType::I32, {top_k, tokens}), tw(dw.data, DType::FP32, {top_k, tokens});
+    ops::nemochonk_moe_route(tl, tb, top_k, kRoutedScale, ti, tw, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    return {di.read(), dw.read()};
+}
+
+std::vector<float> random_logits(std::mt19937& rng, int tokens) {
+    std::normal_distribution<float> normal(0.0f, 2.0f);
+    std::vector<float> logits(static_cast<std::size_t>(kE) * tokens);
+    for (auto& v : logits) { v = normal(rng); }
+    return logits;
+}
+
+std::vector<float> random_bias(std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 0.05f);
+    std::vector<float> bias(kE);
+    for (auto& v : bias) { v = normal(rng); }
+    return bias;
+}
+
+void test_route() {
+    std::mt19937 rng(21);
+    constexpr int T = 7;
+    const std::vector<float> logits = random_logits(rng, T), bias = random_bias(rng);
+    const Routing got = run_route(logits, bias, kE, T, kTopK);
+    const ref::Route want = ref::moe_route(std::vector<double>(logits.begin(), logits.end()),
+                                           std::vector<double>(bias.begin(), bias.end()), kE, T, kTopK, kRoutedScale);
+    // The GPU's sigmoid is FP32 (expf); a slot whose key is within 1e-6 of the next candidate's may legitimately
+    // order differently, so ids are compared only for tokens whose top_k + 1 keys are 1e-6 apart.
+    int compared = 0, id_mismatch = 0;
+    double worst_w = 0;
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> keys(kE);
+        for (int e = 0; e < kE; ++e) { keys[e] = ref::sigmoid(logits[t * kE + e]) + bias[e]; }
+        std::vector<double> sorted = keys;
+        std::sort(sorted.begin(), sorted.end(), std::greater<>());
+        bool separated = true;
+        for (int j = 0; j < kTopK; ++j) { separated = separated && sorted[j] - sorted[j + 1] > 1e-6; }
+        if (!separated) { continue; }
+        ++compared;
+        for (int j = 0; j < kTopK; ++j) {
+            const std::size_t s = static_cast<std::size_t>(t) * kTopK + j;
+            id_mismatch += got.ids[s] != want.ids[s];
+            worst_w = std::max(worst_w, std::abs(got.weights[s] - want.weights[s]) / want.weights[s]);
+        }
+    }
+    // Weights: an FP32 sigmoid (a few ulp), an FP32 sum of 10 and a division: well under 1e-5 relative.
+    report("moe_route E=512 top10 T=7", compared >= 5 && id_mismatch == 0 && worst_w <= 1e-5,
+           std::to_string(compared) + " tokens compared, " + std::to_string(id_mismatch) +
+               " id mismatches, max relative weight error " + std::to_string(worst_w));
+
+    // Exact ties: equal logits and zero bias give equal keys; the lower ids must win, in order.
+    std::vector<float> tie_logits(kE, -4.0f), zero_bias(kE, 0.0f);
+    for (const int e : {7, 100, 300}) { tie_logits[e] = 2.0f; }
+    for (const int e : {3, 50, 51, 200, 400, 511, 9, 10}) { tie_logits[e] = 1.0f; }
+    const Routing tie = run_route(tie_logits, zero_bias, kE, 1, kTopK);
+    const std::vector<std::int32_t> expected = {7, 100, 300, 3, 9, 10, 50, 51, 200, 400};
+    bool weights_ok = true;
+    for (int j = 0; j < kTopK; ++j) { weights_ok = weights_ok && std::abs(tie.weights[j] - (j < 3 ? tie.weights[0] : tie.weights[3])) == 0; }
+    report("moe_route ties go to the lower id", tie.ids == expected && weights_ok, "ids 7 100 300 3 9 10 50 51 200 400");
+}
+
+// ------------------------------------------------------------------------------------------------ experts
+
+struct Bank {
+    WeightGeometry geometry;
+    ops::NemochonkMxfp4RecordGeometry parts;
+    std::map<int, ref::ExpertBytes> experts;  // only the routed ones
+};
+
+// The record of one expert, laid out as storage-layouts.md Section 8 (zero gaps).
+std::vector<std::uint8_t> record_bytes(const Bank& bank, const ref::ExpertBytes& b) {
+    std::vector<std::uint8_t> r(bank.geometry.record_stride, 0);
+    std::copy(b.up_codes.begin(), b.up_codes.end(), r.begin() + static_cast<std::ptrdiff_t>(bank.parts.up_code_offset));
+    std::copy(b.up_scales.begin(), b.up_scales.end(), r.begin() + static_cast<std::ptrdiff_t>(bank.parts.up_scale_offset));
+    std::copy(b.down_codes.begin(), b.down_codes.end(), r.begin() + static_cast<std::ptrdiff_t>(bank.parts.down_code_offset));
+    std::copy(b.down_scales.begin(), b.down_scales.end(),
+              r.begin() + static_cast<std::ptrdiff_t>(bank.parts.down_scale_offset));
+    return r;
+}
+
+Bank make_bank(const std::vector<std::int32_t>& ids, std::uint64_t seed, int scale_lo, int scale_span) {
+    Bank bank;
+    const std::uint64_t shape[3] = {kE, kL, kI};
+    bank.geometry = weight_geometry(QType::MXFP4, QuantLayout::Mxfp4UpDownRecord, shape);
+    bank.parts    = ops::nemochonk_mxfp4_record_geometry(bank.geometry);
+    for (const int id : ids) {
+        if (bank.experts.count(id)) { continue; }
+        ref::SplitMix64 rng{seed + static_cast<std::uint64_t>(id) * 0x9E37ull};
+        bank.experts.emplace(id, ref::synthetic_expert(rng, kL, kI, scale_lo, scale_span));
+    }
+    return bank;
+}
+
+void check_geometry(const Bank& bank) {
+    const auto& p = bank.parts;
+    const bool ok = p.latent == kL && p.intermediate == kI && p.up_code_offset == 0 && p.up_scale_offset == 1572864 &&
+                    p.down_code_offset == 1671168 && p.down_scale_offset == 3244032 &&
+                    bank.geometry.record_stride == 3342336;
+    report("record geometry [512, 768, 4096]", ok, "offsets 0 / 1572864 / 1671168 / 3244032, stride 3342336");
+    // The oracle's decoding of a record against the exact host decoder of the format (mxfp4_decode.h), on a
+    // one-expert bank of the same record geometry.
+    const auto& b = bank.experts.begin()->second;
+    const std::uint64_t one_shape[3] = {1, kL, kI};
+    const WeightGeometry one = weight_geometry(QType::MXFP4, QuantLayout::Mxfp4UpDownRecord, one_shape);
+    const std::vector<std::uint8_t> payload = record_bytes(bank, b);
+    const auto bytes = std::as_bytes(std::span(payload));
+    const std::vector<float> up   = test::mxfp4::decode_record_part(one, bytes, 0, ExpertPart::Up);
+    const std::vector<float> down = test::mxfp4::decode_record_part(one, bytes, 0, ExpertPart::Down);
+    const ref::ExpertWeights w    = ref::decode_expert(b, kL, kI);
+    bool same = one.bytes == payload.size() && up.size() == w.w1.size() && down.size() == w.w2.size();
+    for (std::size_t i = 0; same && i < up.size(); ++i) { same = same_bits(up[i], w.w1[i]); }
+    for (std::size_t i = 0; same && i < down.size(); ++i) { same = same_bits(down[i], w.w2[i]); }
+    report("oracle decode = mxfp4_decode.h on a record", same, "expert " + std::to_string(bank.experts.begin()->first));
+}
+
+struct ExpertCase {
+    std::string name;
+    int tokens;
+    std::vector<float> z;  // BF16 values [L, T]
+    Routing routing;
+    Bank bank;
+};
+
+std::vector<double> run_experts(const ExpertCase& c, bool act_mxfp8, int pinned_expert = -1) {
+    // Device copies of the routed records; the rest of record_ptrs stays null.
+    std::vector<long long> ptrs(kE, 0);
+    std::vector<void*> device_records, host_records;
+    for (const auto& [id, b] : c.bank.experts) {
+        const std::vector<std::uint8_t> rec = record_bytes(c.bank, b);
+        void* p                              = nullptr;
+        if (id == pinned_expert) {
+            CHECK_CUDA(cudaHostAlloc(&p, rec.size(), cudaHostAllocMapped));
+            std::memcpy(p, rec.data(), rec.size());
+            host_records.push_back(p);
+            void* device_view = nullptr;
+            CHECK_CUDA(cudaHostGetDevicePointer(&device_view, p, 0));
+            ptrs[id] = reinterpret_cast<long long>(device_view);
+        } else {
+            CHECK_CUDA(cudaMalloc(&p, rec.size()));
+            CHECK_CUDA(cudaMemcpy(p, rec.data(), rec.size(), cudaMemcpyHostToDevice));
+            device_records.push_back(p);
+            ptrs[id] = reinterpret_cast<long long>(p);
+        }
+    }
+    std::vector<std::uint16_t> zb(c.z.size());
+    for (std::size_t i = 0; i < zb.size(); ++i) { zb[i] = to_bf16(c.z[i]); }
+    DeviceBuffer<std::uint16_t> dz(zb);
+    DeviceBuffer<std::int32_t> di(c.routing.ids);
+    DeviceBuffer<float> dw(c.routing.weights), dout(static_cast<std::size_t>(kL) * c.tokens);
+    DeviceBuffer<long long> dp(ptrs);
+    Tensor tz(dz.data, DType::BF16, {kL, c.tokens}), ti(di.data, DType::I32, {kTopK, c.tokens});
+    Tensor tw(dw.data, DType::FP32, {kTopK, c.tokens}), tp(dp.data, DType::I64, {kE});
+    Tensor tout(dout.data, DType::FP32, {kL, c.tokens});
+    WorkspaceArena work(ops::nemochonk_mxfp4_experts_workspace_bytes(kL, kI, kTopK, c.tokens));
+    ops::nemochonk_mxfp4_experts(tz, ti, tw, tp, c.bank.parts, kClamp, act_mxfp8, tout, work, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const std::vector<float> out = dout.read();
+    for (void* p : device_records) { CHECK_CUDA(cudaFree(p)); }
+    for (void* p : host_records) { CHECK_CUDA(cudaFreeHost(p)); }
+    return {out.begin(), out.end()};
+}
+
+std::vector<double> oracle_experts(const ExpertCase& c, bool act_mxfp8) {
+    std::vector<double> out(static_cast<std::size_t>(kL) * c.tokens, 0.0);
+    for (int t = 0; t < c.tokens; ++t) {
+        const std::vector<double> zt(c.z.begin() + static_cast<std::ptrdiff_t>(t) * kL,
+                                     c.z.begin() + static_cast<std::ptrdiff_t>(t + 1) * kL);
+        for (int j = 0; j < kTopK; ++j) {
+            const std::size_t s = static_cast<std::size_t>(t) * kTopK + j;
+            const std::vector<double> y =
+                ref::expert_forward_bytes(c.bank.experts.at(c.routing.ids[s]), kL, kI, zt, kClamp, act_mxfp8, true);
+            for (int m = 0; m < kL; ++m) { out[static_cast<std::size_t>(t) * kL + m] += c.routing.weights[s] * y[m]; }
+        }
+    }
+    return out;
+}
+
+ExpertCase make_case(const std::string& name, int tokens, std::uint32_t seed, float z_sigma, int scale_lo,
+                     int scale_span, bool share_experts) {
+    std::mt19937 rng(seed);
+    ExpertCase c;
+    c.name   = name;
+    c.tokens = tokens;
+    std::vector<float> logits = random_logits(rng, tokens);
+    if (share_experts && tokens >= 4) {
+        // Token 3 routes exactly like token 1, so their experts repeat across tokens.
+        std::copy(logits.begin() + kE, logits.begin() + 2 * kE, logits.begin() + 3 * kE);
+    }
+    c.routing = run_route(logits, random_bias(rng), kE, tokens, kTopK);
+    std::normal_distribution<float> normal(0.0f, z_sigma);
+    c.z.resize(static_cast<std::size_t>(kL) * tokens);
+    for (auto& v : c.z) { v = from_bf16(to_bf16(normal(rng))); }
+    c.bank = make_bank(c.routing.ids, 0xC0FFEEull + seed, scale_lo, scale_span);
+    return c;
+}
+
+void test_experts() {
+    // T = 1 with checkpoint-like weights (layer 12 expert 0 has |W| <= 0.125: scale words 117..122 give 2^-10..2^-5
+    // times E2M1 up to 6); T = 7 with larger weights so h reaches the clamp (|W1 q(z)| up to ~100 > c = 16).
+    ExpertCase decode = make_case("T=1", 1, 31, 1.0f, 117, 6, false);
+    ExpertCase prefill = make_case("T=7", 7, 32, 1.5f, 119, 9, true);
+    check_geometry(decode.bank);
+    report("T=7 tokens share experts", prefill.bank.experts.size() < static_cast<std::size_t>(kTopK) * 7,
+           std::to_string(prefill.bank.experts.size()) + " distinct experts for 70 slots");
+
+    // Tolerances.
+    //   act_mxfp8 off: products are exact; each sum accumulates in FP32 on the tensor cores (relative error about
+    //   K * 2^-24 of sum |terms|), h is rounded to BF16 on both sides, and a value within that FP32 error of a
+    //   BF16 rounding boundary may round to the neighbouring BF16 value (2^-8 relative of one h). Expected rel L2
+    //   ~1e-6; 1e-4 leaves room for a few such h flips while any layout or scale bug is O(1).
+    //   act_mxfp8 on: q(z) is exact on both sides; an h within FP32 accumulation error of an E4M3 rounding boundary
+    //   codes one E4M3 step (up to 12.5 % of that h) differently. One such flip moves the output by about
+    //   0.125 / sqrt(4096) ~ 2e-3 of its L2 norm; the expected number of flips per case is well below one, so 5e-3
+    //   allows two, and the element bound 2e-2 of max |ideal| one.
+    for (ExpertCase* c : {&decode, &prefill}) {
+        for (const bool act : {true, false}) {
+            const std::vector<double> ideal = oracle_experts(*c, act);
+            const std::vector<double> got   = run_experts(*c, act);
+            compare("mxfp4_experts " + c->name + (act ? " act_mxfp8" : " bf16 act"), got, ideal, act ? 5e-3 : 1e-4,
+                    act ? 2e-2 : 1e-3);
+        }
+    }
+
+    // One record in mapped pinned host memory: the same computation over PCIe, so the same bits.
+    const int pinned = decode.routing.ids[3];
+    const std::vector<double> device_only = run_experts(decode, true);
+    const std::vector<double> with_pinned = run_experts(decode, true, pinned);
+    bool same = device_only.size() == with_pinned.size();
+    for (std::size_t i = 0; same && i < device_only.size(); ++i) { same = same_bits(device_only[i], with_pinned[i]); }
+    report("mxfp4_experts T=1 with expert " + std::to_string(pinned) + " in mapped pinned host memory", same,
+           same ? "bit-identical to the device-memory run" : "differs from the device-memory run");
+}
+
+} // namespace
+
+int main() {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        std::fprintf(stderr, "FAIL: no CUDA device\n");
+        return 1;
+    }
+    test_mxfp8();
+    test_relu2();
+    test_route();
+    test_experts();
+    std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
+    return failures ? 1 : 0;
+}

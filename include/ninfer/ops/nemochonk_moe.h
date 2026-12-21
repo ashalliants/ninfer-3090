@@ -1,0 +1,152 @@
+// Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
+#pragma once
+
+// Mistral 5 NemoChonk's shortcut latent MoE (tools/nemochonk/reference.py: MoE, clamped_relu2,
+// mxfp8_fake_quant, dequant_mxfp4) and the small elementwise ops its FFNs share.
+//
+//   s   = sigmoid(router logits)                       nemochonk_moe_route
+//   ids = top_k of s + bias;  p = routed_scale * s[ids] / sum s[ids]
+//   r   = sum_j p_j W2_e(j) q(relu(c tanh(W1_e(j) q(z) / c))^2)     nemochonk_mxfp4_experts
+//
+// The routed experts are a `mxfp4` bank in the `mxfp4_up_down_record_v1` layout
+// (docs/maintainer/tensor-formats.md Section 3.7, storage-layouts.md Section 8): one record per expert holding
+// the up matrix W1 [I, L] (K = L) and the down matrix W2 [L, I] (K = I), each as E2M1 code bytes (element 2j in
+// the low nibble of byte j) and one E8M0 scale byte per 32 K elements. At NemoChonk's [512, 768, 4096] a record
+// is 3,342,336 bytes. q is the trained MXFP8 activation coding (nemochonk_mxfp8_fake_quant).
+//
+// Layout: activations are [features, T] with the features of a token contiguous (ne[0] fastest); T tokens of one
+// sequence. Routing is [top_k, T] (a token's top_k slots contiguous).
+
+#include "core/arena.h"
+#include "core/tensor.h"
+#include "core/weight_view.h"
+
+#include <cuda_runtime.h> // cudaStream_t
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ninfer::ops {
+
+/** Limits of the NemoChonk MoE ops. */
+inline constexpr int kNemochonkMoeMaxExperts = 4096;
+inline constexpr int kNemochonkMoeMaxTopK    = 64;
+inline constexpr int kNemochonkMoeMaxDim     = 16384; // L and I
+
+/**
+ * The sigmoid router with a selection-only bias (renorm_strategy NORMALIZED_SIGMOID, router_bias_space score).
+ * For each token t, over the E experts:
+ *
+ *   s[e]          = sigmoid(logits[e, t])                         = 1 / (1 + expf(-logit)), FP32
+ *   key[e]        = s[e] + bias[e]                                FP32 add
+ *   ids[:, t]     = the top_k experts by key, in descending key order; an exact tie of keys goes to the lower
+ *                   expert id (+0 and -0 tie)
+ *   weights[j, t] = s[ids[j, t]] / sum_j' s[ids[j', t]] * routed_scale   (sum in j order, FP32)
+ *
+ * The bias only picks experts; the weights use the unbiased s. torch.topk (the reference) leaves the order of
+ * exact ties unspecified and on CPU picked higher ids in a test (tests/ops/nemochonk_moe_reference_test.cpp), so
+ * the two agree whenever the k-th and (k+1)-th keys differ, which is every practical case for FP32 sums.
+ *
+ * logits is contiguous FP32 [E, T] (the router linear's output x W_gate^T), bias contiguous FP32 [E]; ids is
+ * contiguous I32 [top_k, T] and weights contiguous FP32 [top_k, T]. 1 <= top_k <= min(E, 64), E <= 4096,
+ * routed_scale finite. Non-finite logits or bias give unspecified ids. No workspace or state.
+ */
+void nemochonk_moe_route(const Tensor& logits, const Tensor& bias, int top_k, float routed_scale, Tensor& ids,
+                         Tensor& weights, cudaStream_t stream);
+
+/**
+ * Where one expert's four parts sit inside its `mxfp4_up_down_record_v1` record (byte offsets from the record's
+ * first byte), and the bank's latent size L (= the layout's H) and intermediate size I.
+ */
+struct NemochonkMxfp4RecordGeometry {
+    std::int32_t latent       = 0; // L: W1's K and W2's rows
+    std::int32_t intermediate = 0; // I: W1's rows and W2's K
+    std::uint64_t up_code_offset    = 0; // W1 codes  [I, L/2]
+    std::uint64_t up_scale_offset   = 0; // W1 scales [I, L/32]
+    std::uint64_t down_code_offset  = 0; // W2 codes  [L, I/2]
+    std::uint64_t down_scale_offset = 0; // W2 scales [L, I/32]
+};
+
+/**
+ * The record geometry of an `mxfp4` bank in the `mxfp4_up_down_record_v1` layout (shape [E, L, I]), derived from
+ * mxfp4_record_part. Throws std::invalid_argument for any other format or layout, or a shape the experts op
+ * does not accept (L, I multiples of 32 in [32, 16384]).
+ */
+[[nodiscard]] NemochonkMxfp4RecordGeometry nemochonk_mxfp4_record_geometry(const WeightGeometry& bank);
+
+/** Workspace bytes nemochonk_mxfp4_experts takes from `work` for L, I, top_k and T (256-byte aligned parts). */
+[[nodiscard]] std::size_t nemochonk_mxfp4_experts_workspace_bytes(int latent, int intermediate, int top_k,
+                                                                  int tokens);
+
+/**
+ * The routed experts of the latent MoE, weighted and summed per token:
+ *
+ *   for each token t and slot j, e = ids[j, t]:
+ *     x        = q(z[:, t])                                            (L values)
+ *     y[n]     = sum_k W1_e[n, k] x[k]                                 n in [0, I)
+ *     h[n]     = relu(clamp * tanhf(y[n] / clamp))^2
+ *     g        = q(h)                                                  (I values)
+ *     out[m,t] = sum_j weights[j, t] * sum_k W2_e[m, k] g[k]           m in [0, L)
+ *
+ * q is nemochonk_mxfp8_fake_quant's MXFP8 coding (one power-of-two scale per 32 consecutive values) when
+ * act_mxfp8 is set (the trained numerics, vLLM's SM100 path), else the identity. W1_e and W2_e are expert e's
+ * MXFP4 matrices, W = e2m1(code) * 2^(scale - 127), exact.
+ *
+ * Inputs: z contiguous BF16 [L, T] (the latent W_down x_shortcut); ids contiguous I32 [top_k, T] and weights
+ * contiguous FP32 [top_k, T] as nemochonk_moe_route writes them (a token's experts may repeat across tokens;
+ * a repeat within one token is summed twice). record_ptrs is contiguous I64 [E]: entry e is the address of
+ * expert e's record, readable by the device: device memory, or pinned host memory mapped into the device's
+ * address space (cudaHostAlloc with cudaHostAllocMapped, or registered with cudaHostRegisterMapped; with
+ * unified addressing the host pointer is the device pointer). geometry gives the parts' offsets inside a record.
+ * out is contiguous FP32 [L, T].
+ *
+ * The caller guarantees residency: every record a slot names is valid and stays readable until the call's work
+ * finishes on `stream`. The device cannot report a bad slot to the host, so an id outside [0, E), a null
+ * record address or one not 16-byte aligned traps the kernel (the context then fails with a launch error) rather
+ * than producing silent garbage. Scale words must be <= 252 (the format's rule; the loader checks it).
+ *
+ * Numerics: the products are exact; each output of W1 and W2 accumulates in FP32 (BF16 tensor-core MMA with
+ * FP32 accumulation, K order unspecified), so h and out differ from an FP64 evaluation by FP32 rounding of the
+ * sums, and with act_mxfp8 a value of h within that rounding of an E4M3 rounding boundary may code one E4M3 step
+ * differently. The activations enter the MMA as BF16: x and g with act_mxfp8 are E4M3 values times a power of two
+ * and so exact in BF16 (except values below 2^-133 in a group whose amax is below about 2^-115, which flush);
+ * without act_mxfp8, z is already BF16 and h is rounded to BF16 (as vLLM's BF16 expert backends do; the CPU
+ * reference keeps h in FP32). The slots are summed in j order, deterministically.
+ *
+ * Cost: every (token, slot) pair reads its expert's record once; nothing is shared between pairs, so T tokens
+ * read T * top_k records (decode, T = 1, reads top_k records once each). Prefill is correct but not tuned.
+ *
+ * Limits: L and I multiples of 32 in [32, 16384], 1 <= top_k <= 64, E <= 2^31 - 1; offsets 16-byte aligned and
+ * the parts inside the record (checked against nothing: the geometry is trusted).
+ *
+ * Workspace: nemochonk_mxfp4_experts_workspace_bytes(L, I, top_k, T) bytes from `work` (released on return,
+ * stream ordered). out must not overlap any input. No allocation or host synchronization: graph capturable.
+ */
+void nemochonk_mxfp4_experts(const Tensor& z, const Tensor& ids, const Tensor& weights, const Tensor& record_ptrs,
+                             const NemochonkMxfp4RecordGeometry& geometry, float clamp, bool act_mxfp8, Tensor& out,
+                             WorkspaceArena& work, cudaStream_t stream);
+
+/**
+ * Elementwise clamped ReLU^2 (the dense and expert FFN activation):
+ *
+ *   out = relu(clamp * tanhf(x / clamp))^2         (FP32 maths; the reference's order of operations)
+ *
+ * so outputs lie in [0, clamp^2). x and out are contiguous, same element count, each BF16 or FP32 (a BF16 output
+ * is rounded to nearest even); out may be x itself (same dtype). clamp positive and finite. No workspace.
+ */
+void nemochonk_relu2_clamp(const Tensor& x, float clamp, Tensor& out, cudaStream_t stream);
+
+/**
+ * The trained MXFP8 activation coding, one power-of-two scale per 32 consecutive values along ne[0]:
+ *
+ *   s      = 2^ceil(log2(amax / 448)), exponent clamped to [-127, 127]; amax = 0 gives 2^-127
+ *   out[i] = e4m3(x[i] / s) * s                  e4m3: round to nearest even, saturating at +-448
+ *
+ * amax / 448 is evaluated in FP64 so the ceiling is exact (an exact power of two keeps its exponent).
+ * x and out are contiguous with the same shape, each BF16 or FP32, ne[0] % 32 == 0; out may be x itself (same
+ * dtype). Exact: the coded value is representable in FP32, and in BF16 when x is BF16 (signed zeros kept).
+ * Non-finite inputs give unspecified results. No workspace.
+ */
+void nemochonk_mxfp8_fake_quant(const Tensor& x, Tensor& out, cudaStream_t stream);
+
+} // namespace ninfer::ops
