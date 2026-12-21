@@ -50,8 +50,9 @@ inline constexpr std::int32_t kDraftTreeMaximumColumns = 64;
  * along its path (ties to the earlier opened, then the lower rank), opening its 16 children at the
  * next position while that position is below P. Node n is column n. The Op writes, for that row:
  * drafts[n-1] = the node's token, parents[n-1] = its parent column, ancestor_masks[n] its mask
- * (ancestor_masks[0] = 1), rope_positions[n] = F + depth (rope_positions[0] = F), tree_rows[b] = 1.
- * Columns above N keep the sequential mask (bits 0..n) and RoPE position F + P.
+ * (ancestor_masks[0] = 1), rope_positions[n] = R + depth, tree_rows[b] = 1, where R is
+ * rope_positions[0] as given: the anchor's RoPE position (F plus the sequence's position offset),
+ * left as it is. Columns above N keep the sequential mask (bits 0..n) and RoPE position R + P.
  * Any other row gets tree_rows[b] = 0, parents[n-1] = n-1 and the sequential masks, and keeps the
  * walked drafts; its rope_positions are left as they are.
  *

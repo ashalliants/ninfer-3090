@@ -184,7 +184,9 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
     __shared__ int column_position[16], column_rank[16];
     const int lane = threadIdx.x, batch = blockIdx.x, k = a.steps, width = k + 1;
     const int extent = min(k, max(0, a.extents[batch]));
-    const int base   = a.positions[batch];
+    // The anchor's RoPE position as the host wrote it (frontier plus the sequence's offset); the
+    // frontier in a.positions only places the lattice.
+    const int base   = a.rope[batch * width];
     unsigned long long* masks = a.masks + batch * width;
     std::int32_t* parents     = a.parents + batch * k;
     const bool tree           = tree_eligible(a.configs[batch]);
@@ -256,7 +258,6 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
     for (int n = lane; n < width; n += 32) {
         if (n == 0) {
             masks[0]                = 1ull;
-            a.rope[batch * width] = base;
         } else if (n > extent) {
             masks[n]                  = n == 63 ? ~0ull : (2ull << n) - 1ull;
             parents[n - 1]            = n - 1;

@@ -96,8 +96,15 @@ int run_tree_case(const TreeCase& c) {
     }
     std::vector<ops::SamplingConfig> configs(batch);
     for (int b = 0; b < batch; ++b) configs[b].temperature = c.temperature[b];
-    // Sentinels where the Op must leave a chain row's RoPE positions alone.
+    // Sentinels where the Op must leave a chain row's RoPE positions alone. Column 0 holds the anchor's RoPE
+    // position as the host writes it: the frontier plus the sequence's offset (nonzero after compressed media
+    // positions), which a tree row's positions must keep.
     std::vector<int> drafts(static_cast<std::size_t>(k) * batch, -7), rope(static_cast<std::size_t>(width) * batch, -9);
+    std::vector<int> rope_base(batch);
+    for (int b = 0; b < batch; ++b) {
+        rope_base[b]                              = bases[b] + (b % 3 == 0 ? 0 : 1000 * b - 2500);
+        rope[static_cast<std::size_t>(b) * width] = rope_base[b];
+    }
 
     auto d_ids = to_device(ids);
     auto d_unary = to_device(unary);
@@ -169,7 +176,8 @@ int run_tree_case(const TreeCase& c) {
             for (int n = 0; n < width; ++n) {
                 if (mask_at(n) != (2ull << n) - 1ull) failures += fail(label, "chain mask");
                 if (n > 0 && got_parents[b * k + n - 1] != n - 1) failures += fail(label, "chain parent");
-                if (got_rope[b * width + n] != -9) failures += fail(label, "chain row RoPE was written");
+                if (got_rope[b * width + n] != rope[static_cast<std::size_t>(b) * width + n])
+                    failures += fail(label, "chain row RoPE was written");
                 if (n > 0 && got_drafts[b * k + n - 1] != walked_drafts[b * k + n - 1])
                     failures += fail(label, "chain row draft is not the walked path's");
             }
@@ -224,16 +232,16 @@ int run_tree_case(const TreeCase& c) {
             }
             const unsigned long long want_mask = mask_at(chosen.parent) | (1ull << n);
             if (mask_at(n) != want_mask) failures += fail(label, "mask of node " + std::to_string(n));
-            if (got_rope[b * width + n] != bases[b] + chosen.position + 1) failures += fail(label, "RoPE of node");
+            if (got_rope[b * width + n] != rope_base[b] + chosen.position + 1) failures += fail(label, "RoPE of node");
             if (std::popcount(mask_at(n)) - 1 != chosen.position + 1) failures += fail(label, "depth");
             open[best].value = -INFINITY;
             if (chosen.position + 1 < extent) add_children(n, chosen.position + 1, chosen.rank, chosen.value);
         }
         if (tied) continue;
-        if (mask_at(0) != 1ull || got_rope[b * width] != bases[b]) failures += fail(label, "anchor column");
+        if (mask_at(0) != 1ull || got_rope[b * width] != rope_base[b]) failures += fail(label, "anchor column");
         for (int n = extent + 1; n < width; ++n) {
             if (mask_at(n) != (2ull << n) - 1ull) failures += fail(label, "tail mask");
-            if (got_rope[b * width + n] != bases[b] + extent) failures += fail(label, "tail RoPE");
+            if (got_rope[b * width + n] != rope_base[b] + extent) failures += fail(label, "tail RoPE");
         }
     }
     std::cout << (failures ? "FAIL " : "PASS ") << label << " K=" << k << " B=" << batch
