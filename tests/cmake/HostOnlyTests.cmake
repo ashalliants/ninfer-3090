@@ -10,6 +10,7 @@
 # -CpuOnly runs all of them).
 set(NINFER_HOST_ONLY_TESTS
   ninfer_a4_g64_reference_test
+  ninfer_artifact_mxfp4_test
   ninfer_artifact_reader_test
   ninfer_basalt_gpu_verify_test
   ninfer_bench_rows_check_test

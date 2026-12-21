@@ -459,7 +459,7 @@ To serve the BF16 table, `tools.convert.ngram_reencode` writes a second volume f
 byte-identical in a 6,656-row sample). It checks every row against the Q8_0 volume (each Q8_0 value within
 0.6 |d| of the BF16 one, so a GGUF of another table is refused) and gives the new volume the old one's id.
 The artifact is not rewritten: the server reads the volume's header and serves the rows in the volume's own
-format ([storage layouts Section 11](maintainer/storage-layouts.md#11-the-n-gram-volume-outside-the-artifact)).
+format ([storage layouts Section 12](maintainer/storage-layouts.md#12-the-n-gram-volume-outside-the-artifact)).
 
 ```bash
 python -m tools.convert.ngram_reencode out/qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-ngram-BF16.gguf \
@@ -528,7 +528,7 @@ prints how many values it touched, and `tests/convert/qwen4_exp_verify.py` check
 against its own integer rounding of the GGUF's values. Everything else is still byte for byte.
 
 The PLE n-gram table is not stored in the artifact. The converter writes it after the artifact as
-a separate n-gram volume (storage layouts Section 11), by default `OUT.ngram`; `--ngram-out PATH`
+a separate n-gram volume (storage layouts Section 12), by default `OUT.ngram`; `--ngram-out PATH`
 places it elsewhere, for example on another NVMe drive, and refuses to replace an existing file.
 The artifact records the volume's geometry and a random 16-byte volume id in its text config
 (`ngram_table`). To convert again without rewriting the 29 GB volume, pass `--ngram-reuse PATH`:

@@ -16,6 +16,7 @@
 set(NINFER_CPU_ONLY_TESTS
   ninfer_a4_g64_reference_test
   ninfer_anthropic_schema_test
+  ninfer_artifact_mxfp4_test
   ninfer_artifact_reader_test
   ninfer_basalt_gpu_verify_test
   ninfer_bench_rows_check_test
