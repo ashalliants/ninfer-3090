@@ -16,7 +16,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)); it compiles and its CPU tests pass, but it has **not run on a GPU yet** |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090 and it serves the real artifact under WSL (file-backed experts), with greedy output equal to `reference.py`'s; no speed figures are published yet |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -142,7 +142,8 @@ NemoChonk is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend
 
 `ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type` `nemochonk_text`) and
 serves it with one to eight lanes (`--max-concurrency`, 4 when not given), no context cache and no
-speculation (the MTP layer is converted but not loaded). Not yet measured on a GPU: no speed figures exist.
+speculation (the MTP layer is converted but not loaded). No speed figures are published yet: the first measurements
+(below, under Tests) ran beside other GPU work.
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
   `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
@@ -239,7 +240,10 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
     may need all 512 experts of a block, 1.7 GB) and promotes hot ones to a device tier sized from the memory left
     once the forward exists, less the lanes' checkpoints (`NINFER_NEMOCHONK_EXPERT_VRAM_MIB` overrides, 0 turns it
     off; it sets resident mode's frames too). `prepare_pointers` hands the experts kernel one address per expert: its
-    device frame, or else its pinned RAM slot read over PCIe in place (zero-copy; nothing is staged). Calls are eager.
+    device frame, or else its pinned RAM slot read over PCIe in place (zero-copy; nothing is staged). Four threads read
+    a call's missing records (`NINFER_NEMOCHONK_READ_THREADS`; 1 for a hard disk). Calls are eager. Under WSL's ~30 GB
+    the misses dominate a decode round, and a larger pinned cache is slower, not faster: it takes the page cache the
+    reads go through (a 20 GiB cache read its fewer misses slower than 12 GiB did).
 - **Memory plan.** Before anything is pinned or read: the expert mode, from the frames the free VRAM should leave
   (the free VRAM less the dense weights, the lanes' state and checkpoints, the workspace, resident mode's tables and
   a 16 MiB allowance per decode graph, less the 2 GiB tier headroom, at most 16 GiB) and the RAM the other records
@@ -277,12 +281,29 @@ speculation (the MTP layer is converted but not loaded). Not yet measured on a G
   logits on the tiny fixture, prompt and three decode steps, chunked prefill, checkpoint restore, three slots decoded
   in one call and a mixed call against each alone, the device tier, wide linear tiles against decode tiles; resident mode
   against file-backed: the prompt, decode steps eager, captured and replayed, and twelve rounds over three slots with B
-  changing and records moving, each B captured once). The fixture
+  changing and records moving, each B captured once), `ninfer_nemochonk_streams_check` (gpu, after the forward test:
+  `tools/nemochonk/check_streams.py` runs each reference sublayer on the prompt's wide streams the forward wrote after
+  every sublayer, with `NINFER_NEMOCHONK_DUMP_STREAMS`, and holds the forward's error relative to the sublayer's update
+  to 3x what rounding the reference's linear outputs to BF16 costs, + 0.01). The fixture
   comes from `tools/nemochonk/make_runtime_fixture.py` (the converter's test checkpoint at the kernels' sizes), which
-  CTest runs first when `NINFER_TORCH_PYTHON` names a Python with torch and safetensors. The forward test's
-  tolerances (0.04 absolute on logits spread about 0.4) were set before it first ran and may need calibrating.
-- **Next.** Run the GPU tests (the resident and graph cases have only been compiled) and a real-artifact smoke test
-  with several lanes in both expert modes on the 64 GB Windows host; measure the move budget (8 a call) and the PCIe
+  CTest runs first when `NINFER_TORCH_PYTHON` names a Python with torch and safetensors.
+- **Why a per-sublayer check.** The tiny random fixture amplifies rounding: a few BF16 steps move an MXFP8-coded
+  activation a whole E4M3 step. With only its linear outputs rounded to BF16 (as the runtime serves them),
+  `reference.py` moves its own logits by up to 0.6 and changes its top-1, and the forward's logits differ from it by
+  up to 0.91 with every sublayer correct: fed the forward's streams, each sublayer is within 1.0x to 2.4x of that
+  rounding (2026-12-21). End to end the forward test therefore checks only gross errors (centred cosine >= 0.7, max
+  |diff| <= 1.5; K and V swapped give 0.07 to 0.37), and the streams check catches a sublayer off by 10% (0.10 against
+  bounds of 0.02 to 0.07). On the real artifact, greedy decoding through `ninfer-serve` reproduces `reference.py`'s
+  30 tokens for "What is the capital of France?" and its first 26 for the Fibonacci prompt (`~/ninfer-models/nemochonk/
+  golden`), then takes a near-tied word differently.
+- **Benchmark.** `ninfer_nemochonk_decode_bench <model.ninfer> --lanes B` (`bench/models/nemochonk`; build it with
+  `-DNINFER_BUILD_BENCHMARKS=ON -DNINFER_STANDALONE_BENCHES=ninfer_nemochonk_decode_bench`) runs decode rounds below the
+  Engine and reports their time, the expert reads and, with `--profile`, per-stage times. First measurements (RTX 3090,
+  WSL, file-backed, 12 GiB RAM cache, four read threads, a video playing on the same card, so not published): about
+  23 ms a round with one lane (about 43 tok/s) of which 8 to 9 ms is disk reads, and about 58 ms with four lanes
+  (about 69 tok/s in total).
+- **Next.** Clean speed figures on an idle card; resident mode and CUDA graphs on the real artifact (the 64 GB Windows
+  host: a native build); measure the move budget (8 a call) and the PCIe
   share of the slot reads against the promotions; decode rows folded into prefill steps; MTP speculation; a batched
   expert read per call rather than per MoE block in file-backed mode.
 

@@ -1,0 +1,211 @@
+// Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
+//
+// NemoChonk decode rounds over a real artifact, below the Engine: B lanes each prefill a short prompt, then N decode
+// rounds of B one-token rows run with the tokens sampled on the host (temperature 0.8, a seed per lane, so the lanes'
+// routes differ as real requests' do). Reports the rounds' time, tokens per second, and the expert source's reads;
+// with --profile (NINFER_NEMOCHONK_PROFILE=1) the forward's per-stage times, which synchronise after every stage.
+//
+//   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
+//                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
+//                                 [--profile]
+//
+// file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
+// free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
+// rounds as CUDA graphs; it needs RAM for every other record.
+
+#include "artifact/reader.h"
+#include "core/device.h"
+#include "models/dsv4/execution/expert_source.h"
+#include "models/nemochonk/execution/forward.h"
+#include "models/nemochonk/execution/resident_experts.h"
+#include "models/nemochonk/model.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace nc   = ninfer::models::nemochonk;
+namespace dsv4 = ninfer::models::dsv4;
+
+namespace {
+
+struct Args {
+    std::string artifact;
+    std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
+    bool resident = false, profile = false;
+    std::uint64_t ram_cache_mib = 8192;
+    std::uint32_t read_threads  = 1;
+    long long vram_cache_mib    = -1; // -1: what is free less 1.5 GiB
+};
+
+Args parse(int argc, char** argv) {
+    Args a;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto next = [&]() -> std::string {
+            if (i + 1 >= argc) { throw std::invalid_argument(arg + " needs a value"); }
+            return argv[++i];
+        };
+        if (arg == "--lanes") { a.lanes = std::stoul(next()); }
+        else if (arg == "--rounds") { a.rounds = std::stoul(next()); }
+        else if (arg == "--warmup") { a.warmup = std::stoul(next()); }
+        else if (arg == "--prompt") { a.prompt = std::stoul(next()); }
+        else if (arg == "--experts") {
+            const std::string v = next();
+            if (v != "file" && v != "resident") { throw std::invalid_argument("--experts file|resident"); }
+            a.resident = v == "resident";
+        }
+        else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
+        else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
+        else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
+        else if (arg == "--profile") { a.profile = true; }
+        else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
+        else { throw std::invalid_argument("unknown argument " + arg); }
+    }
+    if (a.artifact.empty()) { throw std::invalid_argument("usage: ninfer_nemochonk_decode_bench <model.ninfer> [options]"); }
+    if (a.lanes < 1 || a.lanes > nc::kMaxSlots) { throw std::invalid_argument("--lanes must be 1 to 8"); }
+    return a;
+}
+
+std::int32_t sample(const float* logits, std::int32_t vocab, std::mt19937& rng) {
+    float top = logits[0];
+    for (std::int32_t i = 1; i < vocab; ++i) { top = std::max(top, logits[i]); }
+    std::vector<double> p(static_cast<std::size_t>(vocab));
+    double sum = 0;
+    for (std::int32_t i = 0; i < vocab; ++i) { sum += p[std::size_t(i)] = std::exp((double(logits[i]) - top) / 0.8); }
+    std::uniform_real_distribution<double> u(0.0, sum);
+    double r = u(rng);
+    for (std::int32_t i = 0; i < vocab; ++i) {
+        if ((r -= p[std::size_t(i)]) <= 0) { return i; }
+    }
+    return vocab - 1;
+}
+
+double gib(std::uint64_t bytes) { return double(bytes) / double(1ULL << 30); }
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    const Args args = parse(argc, argv);
+    if (args.profile) { setenv("NINFER_NEMOCHONK_PROFILE", "1", 1); }
+
+    ninfer::artifact::Reader reader(args.artifact);
+    auto plan = nc::plan_load(reader);
+    ninfer::DeviceContext device(0);
+    const auto t_load = std::chrono::steady_clock::now();
+    auto model          = nc::materialize_model(std::move(plan), device, nullptr);
+    const auto& config  = model->config();
+    cudaStream_t stream = device.stream;
+    std::printf("weights loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count());
+
+    const nc::ForwardLimits limits{.max_context = args.prompt + args.warmup + args.rounds + 16, .max_chunk = std::max(args.prompt, args.lanes),
+                                   .slots = args.lanes};
+    const auto free_vram = [] {
+        std::size_t free = 0, total = 0;
+        cudaMemGetInfo(&free, &total);
+        return std::uint64_t(free);
+    };
+    const auto vram_budget = [&](std::uint64_t free) -> std::uint64_t {
+        if (args.vram_cache_mib >= 0) { return std::uint64_t(args.vram_cache_mib) << 20; }
+        const std::uint64_t margin = 1536ULL << 20;
+        return free > margin ? free - margin : 0;
+    };
+
+    std::unique_ptr<dsv4::FileExpertSource> file;
+    std::unique_ptr<nc::ResidentExperts> resident;
+    std::unique_ptr<nc::Forward> forward;
+    if (args.resident) {
+        nc::ResidentExpertOptions options;
+        options.top_k       = config.moe.top_k;
+        options.max_columns = static_cast<std::int32_t>(limits.columns());
+        resident            = std::make_unique<nc::ResidentExperts>(reader, model->expert_banks(), config.moe.experts, options);
+        forward             = std::make_unique<nc::Forward>(*model, *resident, limits, stream);
+        const std::uint32_t frames = static_cast<std::uint32_t>(vram_budget(free_vram()) / resident->slot_bytes());
+        resident->allocate(std::min<std::uint32_t>(frames, resident->keys()));
+        const auto t0 = std::chrono::steady_clock::now();
+        resident->load([](std::uint64_t, std::uint64_t) {}, stream);
+        cudaStreamSynchronize(stream);
+        std::printf("resident experts: %u records, read in %.1f s\n", resident->keys(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    } else {
+        dsv4::FileExpertOptions options;
+        options.cache_bytes   = args.ram_cache_mib << 20;
+        options.staging_slots = 2;
+        options.read_threads  = std::max(1U, args.read_threads);
+        options.max_entries   = static_cast<std::int32_t>(config.moe.top_k * limits.columns());
+        file                  = std::make_unique<dsv4::FileExpertSource>(reader, model->expert_banks(), config.moe.experts, options);
+        forward               = std::make_unique<nc::Forward>(*model, *file, limits, stream);
+        file->set_device_cache_bytes(vram_budget(free_vram()));
+        std::printf("file-backed experts: RAM cache %.2f GiB (%u records), VRAM tier %u frames\n", gib(options.cache_bytes),
+                    file->cache_slots(), file->device_frames());
+    }
+
+    const std::int32_t vocab = static_cast<std::int32_t>(config.vocab_size);
+    std::vector<std::mt19937> rng;
+    std::vector<std::int32_t> next(args.lanes);
+    std::vector<float> logits(std::size_t(vocab) * args.lanes);
+    for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
+        rng.emplace_back(1234 + lane);
+        std::uniform_int_distribution<std::int32_t> token(1000, vocab - 1);
+        std::vector<std::int32_t> prompt(args.prompt);
+        prompt[0] = 1;
+        for (std::size_t i = 1; i < prompt.size(); ++i) { prompt[i] = token(rng.back()); }
+        const nc::ForwardRow row{.slot = std::int32_t(lane), .start = 0, .tokens = prompt};
+        const ninfer::Tensor& out = forward->run(std::span<const nc::ForwardRow>(&row, 1));
+        cudaMemcpy(logits.data(), out.data, std::size_t(vocab) * 4, cudaMemcpyDeviceToHost);
+        next[lane] = sample(logits.data(), vocab, rng.back());
+    }
+
+    const auto round = [&] {
+        std::vector<nc::ForwardRow> rows;
+        for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
+            rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = std::span(&next[lane], 1)});
+        }
+        const ninfer::Tensor& out = forward->run(rows);
+        cudaMemcpy(logits.data(), out.data, logits.size() * 4, cudaMemcpyDeviceToHost);
+        for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
+            next[lane] = sample(logits.data() + std::size_t(lane) * vocab, vocab, rng[lane]);
+        }
+    };
+    for (std::uint32_t i = 0; i < args.warmup; ++i) { round(); }
+    if (file) { file->reset_stats(); }
+    std::vector<double> ms;
+    for (std::uint32_t i = 0; i < args.rounds; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        round();
+        ms.push_back(1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::vector<double> sorted = ms;
+    std::sort(sorted.begin(), sorted.end());
+    double total = 0;
+    for (double v : ms) { total += v; }
+    const double median = sorted[sorted.size() / 2];
+    std::printf("lanes %u, %u rounds: median %.2f ms (p10 %.2f, p90 %.2f), mean %.2f ms; %.2f tok/s per lane, %.2f tok/s total "
+                "(median)%s\n",
+                args.lanes, args.rounds, median, sorted[sorted.size() / 10], sorted[sorted.size() * 9 / 10], total / double(ms.size()),
+                1000.0 / median, 1000.0 * args.lanes / median, forward->last_call_graphed() ? ", CUDA graphs" : "");
+    if (file) {
+        const auto& s = file->stats();
+        std::printf("experts per round: %.1f vram hits, %.1f ram hits, %.1f misses (%.1f MiB read), reads %.2f ms, id waits %.2f ms\n",
+                    double(s.vram_hits) / args.rounds, double(s.ram_hits) / args.rounds, double(s.misses) / args.rounds,
+                    double(s.bytes_read) / args.rounds / double(1 << 20), 1000.0 * s.read_seconds / args.rounds,
+                    1000.0 * s.sync_seconds / args.rounds);
+    }
+    std::fputs(forward->profile_report().c_str(), stdout);
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "ninfer_nemochonk_decode_bench: %s\n", error.what());
+    return 1;
+}

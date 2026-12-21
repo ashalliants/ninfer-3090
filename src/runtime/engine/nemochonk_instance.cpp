@@ -212,8 +212,11 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         expert_options.cache_bytes   = wanted.expert_cache_bytes;
         expert_options.staging_slots = kStagingSlots;
         expert_options.max_entries   = static_cast<std::int32_t>(config.moe.top_k * limits.columns());
-        // Parallel reads help drives that serve several requests at once and hurt a hard disk: opt-in
-        // (NINFER_NEMOCHONK_READ_THREADS, default 1). The device tier is sized below, once the forward exists.
+        // Four reader threads: a decode round's missing records (5 to 20, 3.3 MB each) read in parallel. On the
+        // RTX 3090 host's SSD under WSL that cut the reads' time by a third to a half and the mean round by 15-20%
+        // (ninfer_nemochonk_decode_bench, 2026-12-21). A hard disk wants NINFER_NEMOCHONK_READ_THREADS=1. The device
+        // tier is sized below, once the forward exists.
+        expert_options.read_threads = 4;
         if (const char* env = std::getenv("NINFER_NEMOCHONK_READ_THREADS")) {
             expert_options.read_threads = static_cast<std::uint32_t>(std::max(1L, std::strtol(env, nullptr, 10)));
         }
