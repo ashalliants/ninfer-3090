@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -49,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
+    # Regenerate from scratch: the checkpoint writer and the converter refuse to overwrite what a previous run left.
+    shutil.rmtree(out / "ckpt", ignore_errors=True)
+    for stale in out.glob("tiny.ninfer*"):
+        stale.unlink()
     kernel_sizes()
     ckpt = fixture.write(out / "ckpt")
     artifact = out / "tiny.ninfer"

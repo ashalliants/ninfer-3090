@@ -7,8 +7,13 @@
 //   * the prompt in two chunks gives the same logits as in one;
 //   * a checkpoint restored after a decode step replays that step exactly;
 //   * the device expert tier serves the same logits as the pinned RAM records;
-//   * a 72-token prompt in one call (the tensor-core linears) against the same prompt in chunks of 16 (the exact
-//     FP32 linears).
+//   * a 72-token prompt in one call (the BF16 linears' wide MMA tiles, the router's tensor-core projection) against
+//     the same prompt in chunks of 16 (the linears' decode tile, the exact FP32 router);
+// and, with three slots (lanes):
+//   * a decode round of three one-token rows (three sequences at different positions, one of them a different prompt)
+//     gives each row the logits it gets alone, so the slots' GDP states and DSA stores stay apart;
+//   * a mixed call (one slot's prompt as a prefill row beside another slot's decode row) gives both their own logits;
+//   * read_logits returns the rows' columns, and a checkpoint is refused by any slot but its own.
 // The tolerances are those of BF16 rounding at every projection the reference keeps in FP32; they were set before
 // the test first ran on a GPU and may need calibrating.
 
@@ -26,7 +31,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -48,11 +55,19 @@ void check(bool ok, const std::string& what) {
 constexpr double kTolerance = 0.04; // absolute, on logits whose spread is about 0.4
 constexpr double kClearGap  = 0.08; // the reference's top-1 must match where it leads by this much
 
-std::vector<float> download(const ninfer::Tensor& logits, cudaStream_t stream) {
+// Column `column` of a call's logits [vocab, B].
+std::vector<float> download(const ninfer::Tensor& logits, cudaStream_t stream, std::int32_t column = 0) {
     std::vector<float> out(static_cast<std::size_t>(logits.ne[0]));
-    cudaMemcpyAsync(out.data(), logits.data, out.size() * 4, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(out.data(), static_cast<const float*>(logits.data) + std::size_t(column) * out.size(), out.size() * 4,
+                    cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
     return out;
+}
+
+// One row of `slot`.
+const ninfer::Tensor& run(nc::Forward& forward, std::span<const std::int32_t> tokens, std::int32_t start, std::int32_t slot = 0) {
+    const nc::ForwardRow row{.slot = slot, .start = start, .tokens = tokens};
+    return forward.run(std::span<const nc::ForwardRow>(&row, 1));
 }
 
 int argmax(const std::vector<float>& v) { return static_cast<int>(std::max_element(v.begin(), v.end()) - v.begin()); }
@@ -114,51 +129,105 @@ int main() {
     options.staging_slots = 1;
     options.max_entries   = static_cast<std::int32_t>(config.moe.top_k * kChunk);
     dsv4::FileExpertSource experts(reader, model->expert_banks(), config.moe.experts, options);
-    nc::Forward forward(*model, experts, {.max_context = 128, .max_chunk = kChunk}, stream);
+    constexpr std::uint32_t kSlots = 3;
+    nc::Forward forward(*model, experts, {.max_context = 128, .max_chunk = kChunk, .slots = kSlots}, stream);
+    check(forward.slots() == static_cast<std::int32_t>(kSlots), "the forward holds three slots");
 
     // The reference: the prompt, then each decode token.
-    const std::vector<float> prefill = download(forward.run(prompt, 0), stream);
+    const std::vector<float> prefill = download(run(forward, prompt, 0), stream);
     compare(prefill, floats(golden.at("prefill_logits")), kTolerance, "prompt (one chunk)");
     std::vector<std::vector<float>> steps;
     for (std::size_t i = 0; i < decode.size(); ++i) {
         const std::int32_t token = decode[i];
-        steps.push_back(download(forward.run({&token, 1}, forward.position()), stream));
+        steps.push_back(download(run(forward, {&token, 1}, forward.position(0)), stream));
         compare(steps.back(), floats(golden.at("decode_logits").at(i)), kTolerance, "decode step " + std::to_string(i + 1));
     }
-    check(forward.position() == static_cast<std::int32_t>(prompt.size() + decode.size()), "the position counts every token");
+    check(forward.position(0) == static_cast<std::int32_t>(prompt.size() + decode.size()), "the position counts every token");
 
     // Two chunks: the GDP and DSA state carry across calls.
     const std::size_t split = 5;
-    (void)forward.run({prompt.data(), split}, 0);
-    const std::vector<float> chunked = download(forward.run({prompt.data() + split, prompt.size() - split}, static_cast<std::int32_t>(split)), stream);
+    (void)run(forward, {prompt.data(), split}, 0);
+    const std::vector<float> chunked = download(run(forward, {prompt.data() + split, prompt.size() - split}, static_cast<std::int32_t>(split)), stream);
     compare(chunked, prefill, 1e-3, "prompt (5 + 7) against one chunk");
 
-    // A checkpoint after the prompt replays the first decode step exactly.
+    // A checkpoint after the prompt replays the first decode step exactly; another slot cannot restore it.
     dsv4::ForwardCheckpoint checkpoint;
-    forward.capture(checkpoint);
+    forward.capture(0, checkpoint);
     const std::int32_t first = decode[0];
-    const std::vector<float> once = download(forward.run({&first, 1}, forward.position()), stream);
-    forward.restore(checkpoint);
-    const std::vector<float> again = download(forward.run({&first, 1}, forward.position()), stream);
+    const std::vector<float> once = download(run(forward, {&first, 1}, forward.position(0)), stream);
+    forward.restore(0, checkpoint);
+    const std::vector<float> again = download(run(forward, {&first, 1}, forward.position(0)), stream);
     compare(again, once, 1e-5, "decode after restore against before");
+    bool refused = false;
+    try {
+        forward.restore(1, checkpoint);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "a checkpoint restores only into its own slot");
+
+    // Three lanes. Slot 1 runs a different prompt (the same tokens shifted by one), slot 2 the prompt; slot 0 stands
+    // after the prompt and the first decode token. A decode round of one row each gives every row its own logits.
+    {
+        std::vector<std::int32_t> other = prompt;
+        for (auto& token : other) { token = (token + 1) % static_cast<std::int32_t>(config.vocab_size); }
+        const std::vector<float> other_alone = download(run(forward, other, 0, 1), stream);
+        const std::int32_t other_next        = argmax(other_alone);
+        const std::vector<float> other_step  = download(run(forward, {&other_next, 1}, forward.position(1), 1), stream);
+        (void)run(forward, other, 0, 1); // back to the end of its prompt
+        (void)run(forward, prompt, 0, 2);
+        (void)run(forward, prompt, 0, 0);
+        (void)run(forward, {&decode[0], 1}, forward.position(0), 0);
+        const std::int32_t second = decode[1];
+        const nc::ForwardRow rows[] = {{.slot = 1, .start = forward.position(1), .tokens = {&other_next, 1}},
+                                       {.slot = 0, .start = forward.position(0), .tokens = {&second, 1}},
+                                       {.slot = 2, .start = forward.position(2), .tokens = {&first, 1}}};
+        const ninfer::Tensor& logits = forward.run(rows);
+        check(logits.ne[1] == 3, "a decode round's logits have one column per row");
+        check(forward.last_shape().decode() && forward.last_shape().rows == 3, "a round of one-token rows has the decode shape");
+        std::vector<float> host(std::size_t(config.vocab_size) * 3);
+        forward.read_logits(3, config.vocab_size, host.data());
+        const auto column = [&](int c) { return std::vector<float>(host.begin() + std::ptrdiff_t(c) * config.vocab_size,
+                                                                   host.begin() + std::ptrdiff_t(c + 1) * config.vocab_size); };
+        compare(column(0), other_step, 1e-3, "round row 0 (slot 1, other prompt) against alone");
+        compare(column(1), steps[1], 1e-3, "round row 1 (slot 0, step 2) against alone");
+        compare(column(2), once, 1e-3, "round row 2 (slot 2, step 1) against alone");
+        check(forward.position(0) == static_cast<std::int32_t>(prompt.size() + 2) && forward.position(1) == static_cast<std::int32_t>(prompt.size() + 1) &&
+                  forward.position(2) == static_cast<std::int32_t>(prompt.size() + 1),
+              "each slot advances by its own row");
+
+        // A mixed call: slot 1 starts the prompt afresh beside slot 0's third decode step.
+        const std::int32_t third = decode[2];
+        const nc::ForwardRow mixed[] = {{.slot = 1, .start = 0, .tokens = prompt},
+                                        {.slot = 0, .start = forward.position(0), .tokens = {&third, 1}}};
+        const ninfer::Tensor& mixed_logits = forward.run(mixed);
+        compare(download(mixed_logits, stream, 0), prefill, kTolerance, "mixed call: the prefill row against alone");
+        compare(download(mixed_logits, stream, 1), steps[2], kTolerance, "mixed call: the decode row against alone");
+        check(!forward.last_shape().decode(), "a call with a prefill row is not the decode shape");
+
+        bool twice = false;
+        try {
+            const nc::ForwardRow same[] = {{.slot = 0, .start = 0, .tokens = {&first, 1}}, {.slot = 0, .start = 0, .tokens = {&first, 1}}};
+            (void)forward.run(same);
+        } catch (const std::invalid_argument&) { twice = true; }
+        check(twice, "two rows of one slot are refused");
+    }
 
     // The device tier serves the same records.
     experts.set_device_cache_bytes(16ULL << 20);
-    (void)forward.run(prompt, 0); // fills the tier
-    const std::vector<float> tiered = download(forward.run(prompt, 0), stream);
+    (void)run(forward, prompt, 0); // fills the tier
+    const std::vector<float> tiered = download(run(forward, prompt, 0), stream);
     std::printf("device frames: %u; VRAM hits %llu\n", experts.device_frames(), static_cast<unsigned long long>(experts.stats().vram_hits));
     compare(tiered, prefill, 1e-3, "prompt with the device tier");
 
-    // 72 tokens: one call runs the tensor-core linears, chunks of 16 the FP32 ones.
+    // 72 tokens: one call runs the linears' wide tiles, chunks of 16 their decode tile.
     std::vector<std::int32_t> long_prompt;
     for (int i = 0; i < 72; ++i) { long_prompt.push_back(prompt[std::size_t(i) % prompt.size()] + (i / 12)); }
-    const std::vector<float> wide = download(forward.run(long_prompt, 0), stream);
+    const std::vector<float> wide = download(run(forward, long_prompt, 0), stream);
     std::vector<float> narrow;
     for (std::size_t s = 0; s < long_prompt.size(); s += 16) {
         const std::size_t n = std::min<std::size_t>(16, long_prompt.size() - s);
-        narrow = download(forward.run({long_prompt.data() + s, n}, static_cast<std::int32_t>(s)), stream);
+        narrow = download(run(forward, {long_prompt.data() + s, n}, static_cast<std::int32_t>(s)), stream);
     }
-    compare(wide, narrow, kTolerance, "72 tokens: tensor cores against FP32 linears");
+    compare(wide, narrow, kTolerance, "72 tokens: wide linear tiles against decode tiles");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

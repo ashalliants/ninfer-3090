@@ -4,7 +4,7 @@
 //
 // The NemoChonk model instance behind the public Engine: the artifact (kept open: the routed experts are read from
 // it on demand), the dense weights on the device, the Qwen3.5 frontend (Tekken tokenizer, Mistral 5 chat template),
-// the file-backed expert cache, the forward and DeepSeek-V4's single-lane Program over it.
+// the file-backed expert cache, the forward (one slot per lane) and DeepSeek-V4's Program over it.
 
 #include "artifact/reader.h"
 #include "models/dsv4/execution/expert_source.h"
@@ -25,7 +25,7 @@ struct DeviceContext;
 namespace ninfer::runtime {
 
 struct NemochonkInstance {
-    // The Program, and so every type the Engine core sees, is DeepSeek-V4's single-lane one.
+    // The Program, and so every type the Engine core sees, is DeepSeek-V4's (here with one lane per forward slot).
     using ModelContract = models::dsv4::RuntimeTypes;
     using Device        = DeviceContext;
 

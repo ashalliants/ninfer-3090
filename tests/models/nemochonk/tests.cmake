@@ -7,6 +7,40 @@ ninfer_add_test(ninfer_nemochonk_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
+# The Program's lane logic (models/dsv4/program, shared with DeepSeek-V4) over a fake batched forward: batched decode
+# rounds, admission's slot and reuse choice, cancellation and faults, prefill steps between decode rounds, the
+# single-lane messages. STANDALONE with the Program and frontend sources, so it builds and runs without the kernels.
+set(_ninfer_nc_frontend "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend")
+ninfer_add_test(ninfer_nemochonk_program_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_program.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/dsv4/program/program.cpp"
+          "${_ninfer_nc_frontend}/frontend.cpp" "${_ninfer_nc_frontend}/output_session.cpp"
+          "${_ninfer_nc_frontend}/reasoning_loop.cpp" "${_ninfer_nc_frontend}/chat_template.cpp"
+          "${_ninfer_nc_frontend}/preparation_control.cpp" "${_ninfer_nc_frontend}/bundled_templates.cpp"
+          "${_ninfer_nc_frontend}/prompt_layout.cpp" "${_ninfer_nc_frontend}/digest.cpp" "${_ninfer_nc_frontend}/graft.cpp"
+          "${_ninfer_nc_frontend}/control_vector.cpp" "${_ninfer_nc_frontend}/processor.cpp"
+          "${_ninfer_nc_frontend}/media_cache.cpp" "${_ninfer_nc_frontend}/tool_call_parser.cpp"
+          "${_ninfer_nc_frontend}/glimmer_output.cpp" "${_ninfer_nc_frontend}/framed_output.cpp"
+          "${_ninfer_nc_frontend}/mistral_output.cpp" "${_ninfer_nc_frontend}/tool_contract.cpp"
+          "${_ninfer_nc_frontend}/tool_grammar.cpp" "${_ninfer_nc_frontend}/tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_media_decode ninfer_jinja ninfer_grammar ninfer_xgrammar ninfer_text ninfer_core ninfer_artifact
+            ninfer::json)
+if(TARGET ninfer_nemochonk_program_test)
+  include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
+  target_include_directories(ninfer_nemochonk_program_test PRIVATE "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp")
+  target_include_directories(ninfer_nemochonk_program_test SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson")
+  ninfer_embed_file(ninfer_nemochonk_program_test "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_6.jinja"
+                    qwen3_6_chat_template)
+  ninfer_embed_file(ninfer_nemochonk_program_test "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_8.jinja"
+                    qwen3_8_chat_template)
+endif()
+
 # The config parse and its refusals; with NINFER_NEMOCHONK_FIXTURE every parameter binds against the tiny converted
 # artifact (names, shapes, formats per block kind, banks in the file). CPU only.
 ninfer_add_test(ninfer_nemochonk_load_test

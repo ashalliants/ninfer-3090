@@ -16,7 +16,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime version one written (one lane, no context cache, no MTP; see [Runtime](#runtime)); it compiles and its CPU tests pass, but it has **not run on a GPU yet** |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, no context cache, no MTP; see [Runtime](#runtime)); it compiles and its CPU tests pass, but it has **not run on a GPU yet** |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -140,52 +140,93 @@ NemoChonk is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend
 
 ## Runtime
 
-Version one: `ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type`
-`nemochonk_text`) and serves it with one lane, no context cache and no speculation (the MTP layer is converted but
-not loaded). Not yet measured on a GPU: no speed figures exist.
+`ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type` `nemochonk_text`) and
+serves it with one to eight lanes (`--max-concurrency`, 4 when not given), no context cache and no
+speculation (the MTP layer is converted but not loaded). Not yet measured on a GPU: no speed figures exist.
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
   `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
-  reuses DeepSeek-V4's single-lane `Program` (host sampling, prefix reuse by checkpoint) through
-  `dsv4::SequenceForward` (`src/models/dsv4/program/sequence_forward.h`), and its file-backed expert cache
-  `dsv4::FileExpertSource` through `prepare_pointers` (below). The kernels are `include/ninfer/ops/nemochonk_*.h`.
+  reuses DeepSeek-V4's `Program` (`src/models/dsv4/program/program.{h,cpp}`: host sampling, prefix reuse by
+  checkpoint), which drives a `dsv4::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
+  per lane, DeepSeek-V4's single-sequence forward is served as a one-slot one (`program_device.cpp`), so DeepSeek-V4
+  keeps one lane and its messages. The file-backed expert cache is DeepSeek-V4's `dsv4::FileExpertSource`, reached
+  through `prepare_pointers` (below). The kernels are `include/ninfer/ops/nemochonk_*.h`.
+- **Lanes and scheduling.** The Engine (`engine_core.h`) runs one worker cycle at a time: a decode round over every
+  lane that is decoding, then at most one prefill step of one lane (rotating between prefilling lanes), so a long
+  prompt never starves the lanes that decode: they get a token between each of its chunks. The Program runs a decode
+  round as one forward call of one-token rows (one per decoding lane), downloads the `[vocab, B]` logits in one copy
+  and samples each row on the host under its own sampling and grammar mask. A prefill step is one lane's next chunk of
+  up to `--prefill-chunk` tokens, cut down to the Engine's step cap when `--prefill-stall-budget-ms` asks for one
+  (served with more than one lane, as are `--prefill-decode-share` and `--prefill-order`). The forward also takes
+  mixed calls (decode rows beside a prefill row); the Program does not issue them yet, since the Engine's contract
+  keeps decode rounds and prefill steps apart: folding the round into the step would save one decode round per
+  prefill chunk, a few percent of a 2,048-token chunk's time.
+- **Admission and prefix reuse.** The Engine's lane id only says a lane is free; the Program picks the forward slot.
+  Each slot keeps its last sequence after the request ends (the tokens its state covers) and two checkpoints of it
+  (`kNemochonkCheckpointsPerLane`), the last at the prompt's end less its last token. A new request takes the free
+  slot that skips the most prompt tokens (`prefix_reuse.h`: the slot's whole sequence, or a checkpoint where the
+  prompts part), else an empty slot, else the slot released longest ago, so the agent sessions that resend their
+  whole conversation each turn keep landing on their own slot and run only the new tokens. A request with
+  `allow_prefix_reuse` off reuses nothing and leaves its slot empty.
 - **Forward** (`forward.cpp`, as `reference.py`'s `DecoderBlock`): per block `xm = read(attn)`, for a MoE block
   also `xs = read(shortcut)` before the mixer, the mixer (GDP or DSA), `write(attn)`; then, with an FFN,
-  `xf = read(ffn)`, the dense FFN or the MoE of `(xf, xs)`, `write(ffn)`. The readout of the last position and the
-  head give FP32 logits. Prompts run in chunks of up to `--prefill-chunk` (at most 2,048), decode one token a call.
-- **Linears.** The BF16 weights run through `projection_fp32` (exact FP32 dot products) for calls under 64
-  columns, or `projection_tc_fp32` (FP16 tensor cores, FP32 accumulation) for 64 columns or more and for K above
-  8,192 (the dense FFN's down projection). Their FP32 results are rounded to BF16 where a kernel takes BF16. The
-  MXFP8 linears' inputs (DSA q/k/v/o, the indexer query, the dense and shared FFNs) go through
-  `nemochonk_mxfp8_fake_quant` first; the routed experts code theirs inside the kernel (`act_mxfp8`); the GDP,
-  router, latent and indexer key/weights projections read their input as it is.
-- **State.** Each GDP block's conv window and recurrent state live in one device block, so a checkpoint is one
-  device copy (the DSA stores need no copy: a call writes only its own positions and reads only earlier ones).
-  Each DSA block keeps FP8 K and V with a scale per 128 and FP8 indexer keys for `--max-context` positions:
-  660 bytes a token a block, 5,280 for the 8 blocks (1.4 GB at 262,144 positions). The GDP states are 28 MB.
-- **Routed experts.** The banks stay in the artifact file. After each MoE block's router, the expert ids go to the
-  host (one synchronization per MoE block; the shared expert and the latent projection are queued before it so they
-  run meanwhile). `FileExpertSource` reads missing records into a pinned RAM cache (`--expert-cache-mib`, 8 GiB by
-  default; one call may need all 512 experts of a block, 1.7 GB) and promotes hot ones to a device tier sized from
-  the memory left once the forward exists (`NINFER_NEMOCHONK_EXPERT_VRAM_MIB` overrides, 0 turns it off).
-  `prepare_pointers` hands the experts kernel one address per expert: its device frame, or else its pinned RAM
-  slot read over PCIe in place (zero-copy; nothing is staged).
+  `xf = read(ffn)`, the dense FFN or the MoE of `(xf, xs)`, `write(ffn)`. A call runs T columns in B rows (each row
+  one slot's tokens from its next position); every per-token part runs over all T columns, and the mixers take the
+  call's metadata (`col_slot`, `col_pos`, `row_begin`, `row_slot`), uploaded once per call from one pinned block into
+  one device block at fixed addresses. The readout of each row's last position and the head give FP32 logits
+  `[vocab, B]`. Prompts run in chunks of up to `--prefill-chunk` (at most 2,048).
+- **CUDA graphs.** Not captured yet (the expert path synchronizes once per MoE block). The hooks are in place: fixed
+  metadata, token and logits buffers, grids that depend only on the call's shape, and `CallShape` (a decode call is
+  keyed by B alone).
+- **Linears.** Decode reads about 8.4 GB of dense BF16 weights a token, so it is bound by how close the linears get
+  to memory bandwidth and, with several lanes, by whether one weight read serves every column. The BF16 linears
+  (GDP q/k/v/gate/output, DSA q/k/v/o, the indexer query, the dense and shared FFNs, the latent projections) run
+  through `ops::linear` on NemoChonk's registered shapes (`src/ops/linear/bf16/shapes/nemochonk_*`): up to 16
+  columns one sliced-K MMA tile that reads each weight row once for all columns and gives a column the same bits
+  at every width (batch invariance), wider calls MMA tiles; BF16 outputs, as vLLM serves them. FP32 outputs stay
+  where they decide something: the router (`projection_fp32`, tensor cores from 64 columns), the GDP decay and beta
+  controls and the indexer's key and head weights (small exact projections, rounded to BF16), and the head
+  (`projection_fp32`'s head route: weights read once for up to 16 columns, FP32 logits as trained). The MXFP8 linears' inputs (DSA q/k/v/o, the indexer query,
+  the dense and shared FFNs) go through `nemochonk_mxfp8_fake_quant` first; the routed experts code theirs inside
+  the kernel (`act_mxfp8`); the GDP, router, latent and indexer key/weights projections read their input as it is.
+- **State, per lane.** Each GDP block's conv windows and recurrent states hold every slot (`[C, K-1, slots]`,
+  `[dk, dv, H, slots]`); a slot's slices across the blocks are two strided copies, so a checkpoint is two device copies
+  (28 MB). The DSA stores need no copy (a call writes only its own positions and reads only earlier ones). Each DSA
+  block keeps FP8 K and V with a scale per 128 and FP8 indexer keys for `--max-context` positions per slot: 660 bytes
+  a token a block, 5,280 for the 8 blocks (1.4 GB a lane at 262,144 positions). Four lanes at the serve default of
+  8,192 positions take about 0.5 GB with their checkpoints; at 262,144 about 5.9 GB.
+- **Routed experts.** The banks stay in the artifact file. After each MoE block's router, the expert ids of every
+  column go to the host (one synchronization per MoE block; the shared expert and the latent projection are queued
+  before it so they run meanwhile), so a decode round's lanes share each block's expert reads. `FileExpertSource`
+  reads missing records into a pinned RAM cache (`--expert-cache-mib`, 8 GiB by default; one call may need all 512
+  experts of a block, 1.7 GB) and promotes hot ones to a device tier sized from the memory left once the forward
+  exists, less the lanes' checkpoints (`NINFER_NEMOCHONK_EXPERT_VRAM_MIB` overrides, 0 turns it off).
+  `prepare_pointers` hands the experts kernel one address per expert: its device frame, or else its pinned RAM slot
+  read over PCIe in place (zero-copy; nothing is staged).
 - **Memory plan.** Before anything is pinned or read: the expert cache against the available RAM, then the dense
-  weights (10.0 GB), the forward's state and workspace and a 1 GiB reserve against the free VRAM; a refusal names
-  `--max-context`, `--prefill-chunk` or `--expert-cache-mib`. Kernel-size limits (the DSA kernels are built for
+  weights (10.0 GB), every lane's state and checkpoints, the forward's workspace and a 1 GiB reserve against the free
+  VRAM (`nemochonk_device_need`, `check_nemochonk_device_fit`); a refusal names `--max-context` and
+  `--max-concurrency`, `--prefill-chunk` or `--expert-cache-mib`. Kernel-size limits (the DSA kernels are built for
   16 x 256 heads and a 4 x 128 indexer) are checked at load (`check_kernel_support`).
-- **Refused options** (`plan_nemochonk_options`, the single-lane rules shared with DeepSeek-V4): more than one lane,
-  `--spec`, vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this
-  route would ignore.
-- **Tests.** `ninfer_nemochonk_plan_test` (header only, host-only), `ninfer_nemochonk_load_test` (cpu: the config
-  and its refusals; with the fixture, every parameter's name, shape and format), `ninfer_nemochonk_forward_test`
-  (gpu: the forward against `reference.py`'s logits on the tiny fixture, prompt and three decode steps, chunked
-  prefill, checkpoint restore, the device tier, tensor-core against FP32 linears). The fixture comes from
-  `tools/nemochonk/make_runtime_fixture.py` (the converter's test checkpoint at the kernels' sizes), which CTest
-  runs first when `NINFER_TORCH_PYTHON` names a Python with torch and safetensors. The forward test's tolerances
-  (0.04 absolute on logits spread about 0.4) were set before it first ran and may need calibrating.
-- **Next.** Run the GPU test and a real-artifact smoke test; CUDA graphs for decode; MTP speculation; a batched
-  expert read per call rather than per MoE block.
+- **Default lanes.** Without `--max-concurrency`, ninfer-serve asks the Engine for the model's default
+  (`artifact_default_max_concurrency`, include/ninfer/engine.h): 4 for NemoChonk (`kNemochonkDefaultLanes`), which fit
+  easily at the default context (above); 1 for every other model. An explicit `--max-concurrency` always wins.
+- **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
+  (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4: `--spec`,
+  vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this route would
+  ignore.
+- **Tests.** `ninfer_nemochonk_plan_test` (header only, host-only: the options, the lanes, the memory arithmetic and
+  refusals), `ninfer_nemochonk_program_test` (host-only: the Program's lane logic over a fake batched forward:
+  batched rounds, the slot and reuse choice, cancellation and faults, prefill steps between rounds, DeepSeek-V4's
+  single-lane messages), `ninfer_nemochonk_load_test` (cpu: the config and its refusals; with the fixture, every
+  parameter's name, shape and format), `ninfer_nemochonk_forward_test` (gpu: the forward against `reference.py`'s
+  logits on the tiny fixture, prompt and three decode steps, chunked prefill, checkpoint restore, three slots decoded
+  in one call and a mixed call against each alone, the device tier, tensor-core against FP32 linears). The fixture
+  comes from `tools/nemochonk/make_runtime_fixture.py` (the converter's test checkpoint at the kernels' sizes), which
+  CTest runs first when `NINFER_TORCH_PYTHON` names a Python with torch and safetensors. The forward test's
+  tolerances (0.04 absolute on logits spread about 0.4) were set before it first ran and may need calibrating.
+- **Next.** Run the GPU tests and a real-artifact smoke test with several lanes; CUDA graphs for decode rounds;
+  decode rows folded into prefill steps; MTP speculation; a batched expert read per call rather than per MoE block.
 
 ## Running the reference
 
