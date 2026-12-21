@@ -18,8 +18,9 @@
 #                                             request (NINFER_CONCURRENCY=N: N), text only, DFlash2
 #                                             (NINFER_SPEC=none: longest context)
 #   nemochonk         tuned (default)      <- Mistral 5 NemoChonk-Nano-95B-A7B from the official MXFP4
-#                                             weights (preview): one request, text only, no speculation;
-#                                             routed experts streamed from the artifact (keep it on NVMe)
+#                                             weights (preview): four requests at once, text only, no
+#                                             speculation; routed experts in VRAM and pinned RAM, the
+#                                             rest read from the artifact (keep it on NVMe)
 #
 # `tuned` is the recommended profile: rk4v4 KV, speculation plus the draft head, the memory flags,
 # vision in overlay residency, and an 8 GiB pinned Host context budget for the cache. `int8` and
@@ -201,7 +202,7 @@ usage() {
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
   printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
   printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)\n'
-  printf '  nemochonk        tuned (default)      (Mistral 5 NemoChonk-Nano-95B-A7B, preview: one request, text only)\n'
+  printf '  nemochonk        tuned (default)      (Mistral 5 NemoChonk-Nano-95B-A7B, preview: four requests at once, text only)\n'
 }
 
 model_key="${1:-}"
@@ -757,21 +758,24 @@ case "$model_key/$profile" in
 
   nemochonk/tuned)
     # Mistral 5 NemoChonk-Nano-95B-A7B (docs/maintainer/nemochonk-model.md), the official MXFP4 experts
-    # unchanged. Its route serves one request at a time, text only, BF16 KV and no speculation, and refuses
-    # every option it would ignore (--fit-context among them), so the launcher passes only the context, the
-    # KV pool equal to it and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense
-    # weights live on the card; the 44.6 GiB of routed experts stay in the artifact and are read through a
-    # pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB sizes it) into a VRAM tier sized from what
-    # is left. 65,536 tokens of context cost about 0.35 GB of FP8 attention stores (5,280 bytes a token),
-    # which the expert tier would otherwise use; NINFER_CONTEXT changes it. Mistral's sampling presets stay
-    # unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
+    # unchanged. Its route decodes up to eight requests together (four here; NINFER_CONCURRENCY sets 1 to 8),
+    # text only, FP8 attention stores and no speculation, and refuses every option it would ignore
+    # (--fit-context among them), so the launcher passes only the lanes, the context, the KV pool equal to
+    # it and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense weights live on
+    # the card. The 44.6 GiB of routed experts are resident when the RAM can pin them: the hottest in VRAM,
+    # the rest in pinned RAM (about 35 GiB), or as much as fits with the coldest read from the model file when
+    # routed; otherwise they are read through a pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB
+    # sizes it). Each lane's 32,768 tokens of context cost about 0.17 GB (5,280 bytes a token), which the
+    # experts' VRAM would otherwise use; NINFER_CONTEXT changes it. Mistral's sampling presets stay unless
+    # NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
     case "${NINFER_SPEC:-none}" in
       none) SPEC=none ;;
       *) printf 'nemochonk has no speculative decoding yet: clear NINFER_SPEC (got %s)\n' "$NINFER_SPEC" >&2; exit 2 ;;
     esac
-    case "${NINFER_CONCURRENCY:-1}" in
-      1) ;;
-      *) printf 'nemochonk serves one request at a time: NINFER_CONCURRENCY must be 1, got %s\n' "$NINFER_CONCURRENCY" >&2
+    case "${NINFER_CONCURRENCY:-4}" in
+      [1-8]) LANES="${NINFER_CONCURRENCY:-4}" ;;
+      *) printf 'nemochonk serves 1 to 8 requests at once: NINFER_CONCURRENCY must be 1 to 8, got %s\n' \
+           "$NINFER_CONCURRENCY" >&2
          exit 2 ;;
     esac
     case "${NINFER_VISION:-off}" in
@@ -780,15 +784,15 @@ case "$model_key/$profile" in
       *) printf 'NINFER_VISION must be on or off, got %s\n' "$NINFER_VISION" >&2; exit 2 ;;
     esac
     use_profile nemochonk-tuned
-    CONTEXT="${NINFER_CONTEXT:-65536}"
+    CONTEXT="${NINFER_CONTEXT:-32768}"
     if [[ -n "${NINFER_KV_CAPACITY:-}" && "$NINFER_KV_CAPACITY" != "$CONTEXT" ]]; then
-      printf 'nemochonk keeps one context: NINFER_KV_CAPACITY must equal the context (%s); set NINFER_CONTEXT instead\n' \
+      printf 'nemochonk keeps one context a lane: NINFER_KV_CAPACITY must equal the context (%s); set NINFER_CONTEXT instead\n' \
         "$CONTEXT" >&2
       exit 2
     fi
-    profile_args=(--max-concurrency 1 --max-context "$CONTEXT" --kv-capacity "$CONTEXT")
+    profile_args=(--max-concurrency "$LANES" --max-context "$CONTEXT" --kv-capacity "$CONTEXT")
     tuned_overrides
-    label="one request  |  context $CONTEXT  |  BF16 KV  |  no speculation  |  text only"
+    label="$LANES requests at once  |  context $CONTEXT each  |  FP8 attention  |  no speculation  |  text only"
     reasoning_loop_guard
     fn_sampling=()
     [[ -z "${NINFER_MIN_P:-}" || "$NINFER_MIN_P" == 'default' ]] || fn_sampling+=(--min-p "$NINFER_MIN_P")
@@ -798,7 +802,7 @@ case "$model_key/$profile" in
       profile_args+=("${fn_sampling[@]}")
       fn_sampling_note="Sampling: ${fn_sampling[*]}  (NINFER_MIN_P, NINFER_PRESENCE_PENALTY)"
     fi
-    prefill_note="Routed experts (44.6 GiB) are read from the model file as tokens need them, through a pinned RAM cache (${NINFER_EXPERT_CACHE_MIB:-8192} MiB, NINFER_EXPERT_CACHE_MIB) and a VRAM tier: keep the model on NVMe"
+    prefill_note="Routed experts (44.6 GiB) are pinned in VRAM and RAM as far as the RAM allows (the startup log says how many); the rest are read from the model file when routed: keep the model on NVMe"
     # Not the shared tuned profile: no vision, host-cache or sampling-guard block below, no host-pin
     # retry at the bottom (renamed as for Flash-Next).
     profile='nemochonk' ;;

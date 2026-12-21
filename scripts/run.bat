@@ -12,7 +12,7 @@ rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
 rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): text only, one request (NINFER_CONCURRENCY=1-8: that many)
-rem   nemochonk         tuned (default)      <- Mistral 5 NemoChonk-Nano-95B-A7B, official MXFP4 (preview): one request, text only
+rem   nemochonk         tuned (default)      <- Mistral 5 NemoChonk-Nano-95B-A7B, official MXFP4 (preview): four requests at once, text only
 rem
 rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
 rem measured on a Tesla V100 under Linux only (scripts/run-v100.sh), never on Windows or an RTX 3090,
@@ -263,7 +263,7 @@ echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINF
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
 echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
-echo   7  Mistral 5 NemoChonk-Nano-95B-A7B  (preview: one request at a time, text only; keep the model on NVMe)
+echo   7  Mistral 5 NemoChonk-Nano-95B-A7B  (preview: four requests at once, text only; keep the model on NVMe)
 choice /c 1234567 /n /m "Choose 1-7: "
 if errorlevel 255 exit /b 2
 if errorlevel 7 (
@@ -803,13 +803,15 @@ goto :launch
 
 :profile_nemochonk
 rem Mistral 5 NemoChonk-Nano-95B-A7B (docs\maintainer\nemochonk-model.md), the official MXFP4 experts
-rem unchanged. Its route serves one request at a time, text only, BF16 KV and no speculation, and refuses
-rem every option it would ignore (--fit-context among them), so the launcher passes only the context, the
-rem KV pool equal to it and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense
-rem weights live on the card; the 44.6 GiB of routed experts stay in the model file and are read through
-rem a pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB sizes it) into a VRAM tier sized from
-rem what is left. 65,536 tokens of context cost about 0.35 GB of FP8 attention stores; NINFER_CONTEXT
-rem changes it. Mistral's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
+rem unchanged. Its route decodes up to eight requests together (four here; NINFER_CONCURRENCY sets 1 to 8),
+rem text only, FP8 attention stores and no speculation, and refuses every option it would ignore
+rem (--fit-context among them), so the launcher passes only the lanes, the context, the KV pool equal to it
+rem and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense weights live on the
+rem card. The 44.6 GiB of routed experts are resident when the RAM can pin them: the hottest in VRAM, the
+rem rest in pinned RAM (about 35 GiB), or as much as fits with the coldest read from the model file when
+rem routed; otherwise they are read through a pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB
+rem sizes it). Each lane's 32,768 tokens of context cost about 0.17 GB; NINFER_CONTEXT changes it.
+rem Mistral's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
 rem PROFILE is renamed so the tuned block's vision, host cache and sampling guard are not applied.
 set "PROFILE=nemochonk"
 set "SPEC=none"
@@ -818,9 +820,10 @@ if /i "%NINFER_SPEC%"=="none" goto :nemochonk_spec_done
 echo nemochonk has no speculative decoding yet: clear NINFER_SPEC ^(got %NINFER_SPEC%^) 1>&2
 exit /b 2
 :nemochonk_spec_done
+set "LANES=4"
 if "%NINFER_CONCURRENCY%"=="" goto :nemochonk_lanes_done
-if "%NINFER_CONCURRENCY%"=="1" goto :nemochonk_lanes_done
-echo nemochonk serves one request at a time: NINFER_CONCURRENCY must be 1, got %NINFER_CONCURRENCY% 1>&2
+for %%L in (1 2 3 4 5 6 7 8) do if "%NINFER_CONCURRENCY%"=="%%L" set "LANES=%%L" & goto :nemochonk_lanes_done
+echo nemochonk serves 1 to 8 requests at once: NINFER_CONCURRENCY must be 1 to 8, got %NINFER_CONCURRENCY% 1>&2
 exit /b 2
 :nemochonk_lanes_done
 if "%NINFER_VISION%"=="" goto :nemochonk_vision_done
@@ -834,19 +837,17 @@ exit /b 2
 :nemochonk_vision_done
 set "PROFILE_FILE=%PROFILES_DIR%\nemochonk-tuned.json"
 call :read_profile || exit /b 1
-set "CONTEXT=65536"
+set "CONTEXT=32768"
 if not "%NINFER_CONTEXT%"=="" set "CONTEXT=%NINFER_CONTEXT%"
 if "%NINFER_KV_CAPACITY%"=="" goto :nemochonk_kv_done
 if "%NINFER_KV_CAPACITY%"=="%CONTEXT%" goto :nemochonk_kv_done
-echo nemochonk keeps one context: NINFER_KV_CAPACITY must equal the context ^(%CONTEXT%^); set NINFER_CONTEXT instead 1>&2
+echo nemochonk keeps one context a lane: NINFER_KV_CAPACITY must equal the context ^(%CONTEXT%^); set NINFER_CONTEXT instead 1>&2
 exit /b 2
 :nemochonk_kv_done
 call :tuned_overrides
-set "PROFILE_ARGS=--max-concurrency 1 --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%"
-set "LABEL=one request  ^|  context %CONTEXT%  ^|  BF16 KV  ^|  no speculation  ^|  text only"
-set "NEMOCHONK_CACHE_MIB=8192"
-if not "%NINFER_EXPERT_CACHE_MIB%"=="" set "NEMOCHONK_CACHE_MIB=%NINFER_EXPERT_CACHE_MIB%"
-set "PREFILL_NOTE=Routed experts (44.6 GiB) are read from the model file as tokens need them, through a pinned RAM cache (%NEMOCHONK_CACHE_MIB% MiB, NINFER_EXPERT_CACHE_MIB) and a VRAM tier: keep the model on NVMe"
+set "PROFILE_ARGS=--max-concurrency %LANES% --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%"
+set "LABEL=%LANES% requests at once  ^|  context %CONTEXT% each  ^|  FP8 attention  ^|  no speculation  ^|  text only"
+set "PREFILL_NOTE=Routed experts (44.6 GiB) are pinned in VRAM and RAM as far as the RAM allows (the startup log says how many); the rest are read from the model file when routed: keep the model on NVMe"
 call :reasoning_loop_guard || exit /b 2
 if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"
 if not "%NINFER_MIN_P%"=="" if /i not "%NINFER_MIN_P%"=="default" set "FN_SAMPLING_ARGS=--min-p %NINFER_MIN_P%"

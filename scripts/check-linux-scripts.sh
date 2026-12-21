@@ -717,20 +717,21 @@ expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISI
 expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \
   "$root/run.sh" glimmer15
-# NemoChonk-Nano-95B-A7B: its route serves one request, BF16 KV, no speculation, text only, and refuses every
-# option it would ignore, --fit-context among them. So the launcher passes the context, a KV pool equal to it
-# and the 2,048-token chunk, and nothing else unless asked.
+# NemoChonk-Nano-95B-A7B: its route decodes 1 to 8 requests together (four by default), FP8 attention, no
+# speculation, text only, and refuses every option it would ignore, --fit-context among them. So the launcher
+# passes the lanes, the context, a KV pool equal to it and the 2,048-token chunk, and nothing else unless asked.
 nemochonk_common=(--host 127.0.0.1 --port 8080 --prefill-chunk 2048 --max-pending-requests 16
-  --pending-timeout-ms 600000 --max-concurrency 1)
+  --pending-timeout-ms 600000)
 recorded="$(record nemochonk_default -- nemochonk)"
 expect_config 'NemoChonk default' "$recorded" nemochonk-tuned
-expect_options 'NemoChonk default' "$recorded" "${nemochonk_common[@]}" --max-context 65536 --kv-capacity 65536
-recorded="$(record nemochonk_own NINFER_CONTEXT=32768 NINFER_KV_CAPACITY=32768 NINFER_EXPERT_CACHE_MIB=12288 \
+expect_options 'NemoChonk default' "$recorded" "${nemochonk_common[@]}" --max-concurrency 4 --max-context 32768 \
+  --kv-capacity 32768
+recorded="$(record nemochonk_own NINFER_CONTEXT=65536 NINFER_KV_CAPACITY=65536 NINFER_EXPERT_CACHE_MIB=12288 \
   NINFER_MIN_P=0.05 NINFER_SPEC=none NINFER_CONCURRENCY=1 NINFER_VISION=off -- nemochonk)"
-expect_options 'NemoChonk own context, cache and min-p' "$recorded" "${nemochonk_common[@]}" --max-context 32768 \
-  --kv-capacity 32768 --expert-cache-mib 12288 --min-p 0.05
+expect_options 'NemoChonk own lanes, context, cache and min-p' "$recorded" "${nemochonk_common[@]}" \
+  --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --expert-cache-mib 12288 --min-p 0.05
 expect_exit 2 'NemoChonk NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" nemochonk
-expect_exit 2 'NemoChonk NINFER_CONCURRENCY=2' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_KV_CAPACITY not the context' clear_env "${serve_env[@]}" NINFER_KV_CAPACITY=1024 \
   "$root/run.sh" nemochonk
