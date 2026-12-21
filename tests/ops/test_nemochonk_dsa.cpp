@@ -646,6 +646,8 @@ void invalid_cache_case() {
     DeviceBuffer<std::uint16_t> k(static_cast<std::size_t>(kD) * T), v(k.count), ik(static_cast<std::size_t>(kI) * T);
     DeviceBuffer<std::uint16_t> qi(static_cast<std::size_t>(kI) * kIH * T), wi(static_cast<std::size_t>(kIH) * T);
     DeviceBuffer<std::int32_t> idx(static_cast<std::size_t>(top_k) * T), cnt(T);
+    DeviceBuffer<std::int32_t> dslot(std::vector<std::int32_t>(T, 0)), dpos(std::vector<std::int32_t>(T, 0));
+    const Tensor tslot = i32_tensor(dslot, T), tpos = i32_tensor(dpos, T);
     DeviceBuffer<std::uint8_t> ws(std::max<std::size_t>(dsa::dsa_select_workspace_bytes(T, cap), 1));
     for (auto* b : {&k, &v, &ik, &qi, &wi}) { CHECK_CUDA(cudaMemset(b->data, 0, b->count * 2)); }
     const Tensor tk(k.data, DType::BF16, {kD, T}), tv(v.data, DType::BF16, {kD, T}), tik(ik.data, DType::BF16, {kI, T});
@@ -656,18 +658,18 @@ void invalid_cache_case() {
         [](dsa::DsaCache& c) { c.k.data = nullptr; },
         [](dsa::DsaCache& c) { c.v.data = nullptr; },
         [](dsa::DsaCache& c) { c.index_k.data = nullptr; },
-        [](dsa::DsaCache& c) { c.index_scale.nb[0] = 8; }, // every other float: shaped [capacity], not packed
+        [](dsa::DsaCache& c) { c.index_scale.nb[0] = 8; }, // every other float: shaped [capacity, slots], not packed
     };
     const char* names[] = {"null k", "null v", "null index_k", "strided index_scale"};
     for (int i = 0; i < 4; ++i) {
-        Cache cache(cap, true, true);
+        Cache cache(cap, 1, true, true);
         breaks[i](cache.view);
         bool store_refused = false, select_refused = false;
         try {
-            dsa::dsa_store(tk, tv, tik, 0, cache.view, nullptr);
+            dsa::dsa_store(tk, tv, tik, tslot, tpos, cache.view, nullptr);
         } catch (const std::invalid_argument&) { store_refused = true; }
         try {
-            dsa::dsa_select(tqi, twi, cache.view, 0, top_k, tws, tidx, tcnt, nullptr);
+            dsa::dsa_select(tqi, twi, cache.view, tslot, tpos, top_k, cap, tws, tidx, tcnt, nullptr);
         } catch (const std::invalid_argument&) { select_refused = true; }
         // dsa_select reads only the indexer half of the cache, so a broken k or v is dsa_store's alone to refuse.
         const bool select_reads = i >= 2;
@@ -682,16 +684,16 @@ void invalid_cache_case() {
     const Tensor tq(q.data, DType::BF16, {kD, kH, T});
     Tensor tout(out.data, DType::BF16, {kD * kH, T});
     Tensor taws(aws.data, DType::U8, {static_cast<std::int32_t>(aws.count)});
-    Cache cache(cap, true, true);
+    Cache cache(cap, 1, true, true);
     for (const bool null_indices : {true, false}) {
         Tensor bad_idx = tidx, bad_cnt = tcnt;
         (null_indices ? bad_idx : bad_cnt).data = nullptr;
         bool select_refused = false, attention_refused = false;
         try {
-            dsa::dsa_select(tqi, twi, cache.view, 0, top_k, tws, bad_idx, bad_cnt, nullptr);
+            dsa::dsa_select(tqi, twi, cache.view, tslot, tpos, top_k, cap, tws, bad_idx, bad_cnt, nullptr);
         } catch (const std::invalid_argument&) { select_refused = true; }
         try {
-            dsa::dsa_attention(tq, cache.view, bad_idx, bad_cnt, taws, tout, nullptr);
+            dsa::dsa_attention(tq, cache.view, tslot, bad_idx, bad_cnt, taws, tout, nullptr);
         } catch (const std::invalid_argument&) { attention_refused = true; }
         expect(select_refused && attention_refused, std::string("null ") + (null_indices ? "indices" : "counts") +
                                                         " refused by dsa_select and dsa_attention");
