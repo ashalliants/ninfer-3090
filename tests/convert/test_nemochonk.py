@@ -69,6 +69,10 @@ def test_config_is_read_and_variants_are_refused():
         (("moe", "renorm_strategy"), "SOFTMAX", "normalized sigmoid"),
         (("gdp", "decay"), {"activation": "softplus", "lower_bound": -5.0}, "lower bound"),
         (("tied_embeddings",), True, "tied"),
+        (("dsa", "ssmax_scaling"), True, "dsa variant"),
+        (("mtp", "dsa", "match_nope"), False, "mtp.dsa variant"),
+        (("mtp", "dsa", "ssmax_scaling"), True, "mtp.dsa variant"),
+        (("mtp", "nope"), "rope", "mtp: only NoPE"),
     ):
         params = fixture.params()
         target = params

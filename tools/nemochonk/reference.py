@@ -51,8 +51,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-assert os.environ.get("CUDA_VISIBLE_DEVICES", None) == "", "run with CUDA_VISIBLE_DEVICES= (CPU only)"
-
 DT = torch.float32  # compute dtype; set_precision() switches to float64
 
 
@@ -143,6 +141,9 @@ class Config:
         assert moe["shortcut_moe_pos1"] and moe["expert_latent_rms_norm"] and moe["num_shared_experts"] == 1
         assert p["nope"] == "nope" and dsa["rope_head_dim"] == 0 and p["ffn_type"] == "squared_relu"
         assert mtp["norm_strategy"] == "megatron" and mtp["target_activation_layers"] == "-1"
+        # The trunk and the MTP layer run the same NoPE DSA math (tools/convert/nemochonk.py refuses the same).
+        for d in (dsa, mtp["dsa"]):
+            assert d["match_nope"] is True and d["ssmax_scaling"] is False and d["rope_head_dim"] == 0, d
         return Config(
             dim=p["dim"], vocab=p["vocab_size"], eps=p["norm_eps"], n_heads=p["n_heads"],
             head_dim=p["head_dim"], hidden_dim=p["hidden_dim"], clamp=float(p["squared_relu_tanh_clamp_scale"]),
@@ -263,6 +264,10 @@ def quantize_weight_mxfp8(w: torch.Tensor, qscale: torch.Tensor) -> tuple[torch.
     return q.view(n, k), s
 
 
+# The artifact contract's highest UE8M0 scale word (tools/artifact/formats.py MXFP4_MAX_SCALE_WORD, src/core/weight.h).
+# Restated rather than imported so this file still runs as a plain script; a test keeps the two equal.
+MXFP4_MAX_SCALE_WORD = 252
+
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float64)
 
 
@@ -272,7 +277,9 @@ def dequant_mxfp4(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     n = codes.shape[0]
     c = codes.long()
     vals = torch.stack((E2M1[c & 0xF], E2M1[c >> 4]), dim=-1).view(n, scales.shape[1], 32)
-    assert int(scales.max()) < 255, "E8M0 0xFF is NaN"
+    if scales.numel() and int(scales.max()) > MXFP4_MAX_SCALE_WORD:
+        raise ValueError(f"MXFP4 scale word {int(scales.max())} is not admitted (0..{MXFP4_MAX_SCALE_WORD}: 255 is NaN "
+                         "and 253..254 overflow FP32 for the largest E2M1 codes)")
     return (vals * torch.exp2(scales.double() - 127.0)[..., None]).view(n, -1).to(DT)
 
 
@@ -804,6 +811,9 @@ def stream_summary(streams: torch.Tensor, positions: int) -> np.ndarray:
 
 
 def main() -> None:
+    # The command line stays off the GPU (a shared card); importing the helpers needs no such setup.
+    if os.environ.get("CUDA_VISIBLE_DEVICES", None) != "":
+        sys.exit("run with CUDA_VISIBLE_DEVICES= (CPU only)")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", type=Path, default=Path("/home/ash/ninfer-models/nemochonk/source"))
     ap.add_argument("--prompt", required=True)
