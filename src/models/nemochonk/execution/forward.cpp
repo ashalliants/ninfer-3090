@@ -876,6 +876,15 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
     cudaStream_t stream = s.stream;
     // Resident mode: the boundary between calls (the previous routes, finished moves, the table, new moves).
     if (s.resident != nullptr) { s.resident->before_call(stream); }
+    // A call that throws from here ends its fault window (resident mode) without after_call.
+    struct CallEnd {
+        ResidentExperts* resident;
+        cudaStream_t stream;
+        bool ended = false;
+        ~CallEnd() {
+            if (resident != nullptr && !ended) { resident->abandon_call(stream); }
+        }
+    } call_end{s.resident, stream};
 
     s.begin();
     // The metadata, built on the host in the pinned staging block (after the previous call's upload has read it)
@@ -1029,6 +1038,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
     }
     // Resident mode: this call's routes go to the host behind it, for the next boundary.
     if (s.resident != nullptr) { s.resident->after_call(T, stream); }
+    call_end.ended = true;
     if (s.recording) { ++s.stage_calls; }
     for (const ForwardRow& row : rows) { s.positions[std::size_t(row.slot)] = row.start + static_cast<std::int32_t>(row.tokens.size()); }
     return s.logits;

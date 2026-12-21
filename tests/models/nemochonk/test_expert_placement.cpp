@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -80,6 +81,13 @@ struct Fake {
               when + ": frames are named, free or being filled");
         check(slots.size() + p.free_slots() + moving_into(nc::ExpertPlacement::Kind::Demote) == p.slots(),
               when + ": slots are named, free or being filled");
+        if (p.partial()) {
+            const std::size_t held = moving_into(nc::ExpertPlacement::Kind::Promote) + moving_into(nc::ExpertPlacement::Kind::Demote) +
+                                     unsettled_count();
+            check(p.held_slots() == held, when + ": the slots the moves hold are counted (in transit, freed and not settled)");
+            check(held <= p.options().spare_slots + nc::ExpertPlacement::kHeldMoves * p.options().moves_per_call,
+                  when + ": the moves hold no more slots than min_partial_slots allows for");
+        }
     }
     // Whether a copy in flight reads or writes slot `slot` (a promotion's source, a demotion's destination).
     bool slot_in_flight(std::uint32_t slot) const {
@@ -105,12 +113,19 @@ struct Fake {
             const std::uint32_t key = bank * experts + static_cast<std::uint32_t>(e);
             if (!p.absent(key)) { continue; }
             const auto f = p.fault(key, routed);
-            const std::uint32_t victim_expert = f.evicted % experts;
-            check(slot_holds[f.slot] == static_cast<std::int32_t>(f.evicted), when + ": a fault takes the slot of the record it evicts");
             check(!slot_in_flight(f.slot), when + ": a fault never takes a slot a copy reads or writes");
-            check(f.evicted / experts != bank || ((routed[victim_expert / 64] >> (victim_expert % 64)) & 1U) == 0,
-                  when + ": a fault never evicts a record its own call routes");
-            check(p.absent(f.evicted) && p.in_slot(key) && p.slot(key) == f.slot, when + ": the evicted record is in the file, the faulted one in its slot");
+            check(p.in_slot(key) && p.slot(key) == f.slot, when + ": the faulted record is in its slot");
+            if (f.evicted == nc::ExpertPlacement::kNoEviction) {
+                check(slot_holds[f.slot] == kEmpty, when + ": a fault without an eviction takes a free slot");
+                check(!unsettled.count(f.slot), when + ": a fault never takes a slot a call may still read (not settled)");
+                ++free_faults;
+            } else {
+                const std::uint32_t victim_expert = f.evicted % experts;
+                check(slot_holds[f.slot] == static_cast<std::int32_t>(f.evicted), when + ": a fault takes the slot of the record it evicts");
+                check(f.evicted / experts != bank || ((routed[victim_expert / 64] >> (victim_expert % 64)) & 1U) == 0,
+                      when + ": a fault never evicts a record its own call routes");
+                check(p.absent(f.evicted), when + ": the evicted record is in the file");
+            }
             slot_holds[f.slot] = static_cast<std::int32_t>(key); // read from the file
             ++faults;
         }
@@ -121,7 +136,17 @@ struct Fake {
         }
     }
     std::uint32_t banks = 1;
-    std::uint64_t faults = 0;
+    std::uint64_t faults = 0, free_faults = 0;
+    // Slots completed promotions freed: released at the boundary after the next one (the calls that could read them
+    // have finished by then), and until then not for a fault.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> freed, settling;
+    std::map<std::uint32_t, std::uint32_t> unsettled; // slot -> its latest release
+    // Freed slots not settled and still free (a demotion's destination is counted as in transit instead).
+    std::size_t unsettled_count() const {
+        std::size_t n = 0;
+        for (const auto& [slot, release] : unsettled) { n += slot_holds[slot] == kEmpty ? 1 : 0; }
+        return n;
+    }
     std::size_t moving_into(nc::ExpertPlacement::Kind kind) const {
         std::size_t n = 0;
         for (const auto& b : in_flight) {
@@ -132,6 +157,13 @@ struct Fake {
 
     // A boundary: plan; the planned copies "run" (their destinations must not be named by any key, and get the bytes).
     void boundary(const std::string& when) {
+        for (const auto& [slot, release] : settling) {
+            p.settle(slot, release);
+            const auto it = unsettled.find(slot);
+            if (it != unsettled.end() && it->second == release) { unsettled.erase(it); }
+        }
+        settling = std::move(freed);
+        freed.clear();
         std::vector<nc::ExpertPlacement::Move> moves;
         p.plan(moves);
         std::uint64_t promotions = 0, demotions = 0;
@@ -166,6 +198,10 @@ struct Fake {
             // The old place is free now: forget its bytes, so a stale read would be caught by invariants().
             if (m.kind == nc::ExpertPlacement::Kind::Promote) {
                 slot_holds[m.from] = kEmpty;
+                if (p.partial()) {
+                    freed.emplace_back(m.from, p.release_serial(m.from));
+                    unsettled[m.from] = p.release_serial(m.from);
+                }
             } else {
                 frame_holds[m.from] = kEmpty; // a demotion's or a drop's frame
             }
@@ -291,7 +327,7 @@ void partial() {
     // 4 banks x 24 experts, 12 frames: 84 records outside them; 52 slots (2 spare) leave 34 in the file.
     const nc::ExpertPlacementOptions options{.banks = 4, .experts = 24, .frames = 12, .spare_slots = 2, .moves_per_call = 2,
                                              .admissions_per_call = 4, .slots = 52};
-    check(nc::ExpertPlacement::min_partial_slots(24, 2, 2) == 31, "min_partial_slots: a bank's experts, two boundaries' moves, spares and one");
+    check(nc::ExpertPlacement::min_partial_slots(24, 2, 2) == 35, "min_partial_slots: a bank's experts, the moves' held slots, spares and one");
     nc::ExpertPlacement p(options);
     check(p.partial() && p.slots() == 52 && p.free_slots() == 2, "a partial placement keeps its slot count and spare slots");
     std::uint32_t in_slots[4] = {0, 0, 0, 0}, absent = 0;
@@ -306,7 +342,7 @@ void partial() {
     bool refused = false;
     try {
         nc::ExpertPlacementOptions small = options;
-        small.slots                      = 30;
+        small.slots                      = 34;
         nc::ExpertPlacement none(small);
     } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "a partial placement below min_partial_slots is refused");
@@ -316,12 +352,12 @@ void partial() {
     } catch (const std::logic_error&) { not_absent = true; }
     check(not_absent, "faulting a record that is not in the file is refused");
 
-    Fake fake(p);
-    fake.banks = 4;
-    std::mt19937 rng(77);
+    // Random rounds: `lag` batches may be in flight before the oldest lands (copies slower than a round).
+    const auto simulate = [](nc::ExpertPlacement& p, Fake& fake, std::size_t lag, unsigned seed, const std::string& label) {
+    std::mt19937 rng(seed);
     std::uniform_real_distribution<double> unit(0, 1);
     for (int round = 0; round < 800; ++round) {
-        const std::string when = "partial round " + std::to_string(round);
+        const std::string when = label + " round " + std::to_string(round);
         std::vector<std::vector<std::int32_t>> ids(4);
         // Skewed routes, and every 50th round a wide call (a prefill chunk: most of a bank).
         const int width = round % 50 == 0 ? 20 : 5;
@@ -332,14 +368,19 @@ void partial() {
         fake.invariants(when);
         const int lands = static_cast<int>(rng() % 3);
         for (int i = 0; i < lands; ++i) { fake.complete_oldest(); }
-        if (fake.in_flight.size() > 3) { fake.complete_oldest(); }
+        if (fake.in_flight.size() > lag) { fake.complete_oldest(); }
         p.observe(log_of(ids, 20), 20, 20);
         fake.boundary(when);
         fake.invariants(when);
         if (failures != 0) { return; }
     }
     fake.complete_all();
-    fake.invariants("partial drained");
+    fake.invariants(label + " drained");
+    };
+    Fake fake(p);
+    fake.banks = 4;
+    simulate(p, fake, 3, 77, "partial");
+    if (failures != 0) { return; }
     check(fake.faults == p.stats().faults && p.stats().faults > 100, "records were faulted in, and counted");
     check(p.stats().promotions > 0 && p.stats().drops + p.stats().demotions > 0, "records moved into and out of the frames");
     std::uint32_t hot_present = 0;
@@ -347,6 +388,24 @@ void partial() {
         for (std::uint32_t e = 0; e < 3; ++e) { hot_present += p.absent(b * 24 + e) ? 0 : 1; }
     }
     check(hot_present == 12, "the hottest records (lowest ids) are not in the file after the routes");
+
+    // At exactly min_partial_slots, with copies lagging up to six boundaries: the moves must never hold so many slots
+    // that a fault finds nothing to evict (fault() throws then, which a real call turns into a trap).
+    nc::ExpertPlacementOptions tight = options;
+    tight.slots                      = nc::ExpertPlacement::min_partial_slots(24, 2, 2);
+    nc::ExpertPlacement q(tight);
+    Fake tight_fake(q);
+    tight_fake.banks = 4;
+    bool threw       = false;
+    try {
+        simulate(q, tight_fake, 6, 91, "tight");
+    } catch (const std::runtime_error& e) {
+        threw = true;
+        std::fprintf(stderr, "tight: %s\n", e.what());
+    }
+    check(!threw && q.stats().faults > 100 && q.stats().promotions > 0,
+          "at min_partial_slots with lagging copies every fault finds a victim, and records still move");
+    check(tight_fake.free_faults > 0, "faults reuse free slots once they have settled");
 }
 
 } // namespace

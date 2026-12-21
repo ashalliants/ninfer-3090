@@ -54,7 +54,7 @@ struct ExpertPlacementOptions {
     // RAM slots when fewer than slots_needed(keys, frames, spare_slots) can be pinned (partial residency; spare
     // slots included). 0: slots_needed, every record has a place. A partial placement needs at least
     // min_partial_slots(): a fault must find a record to evict outside the calling bank's routed experts and the
-    // records in transit.
+    // slots the moves hold (plan() keeps those within spare_slots + kHeldMoves * moves_per_call).
     std::uint32_t slots = 0;
 };
 
@@ -75,9 +75,12 @@ public:
         std::uint64_t faults = 0; // records brought in from the file, each evicting one in a slot
     };
     // A fault's outcome: the record's slot, and the record that left it for the file.
+    static constexpr std::uint32_t kNoEviction = 0xFFFFFFFFU;
+    // Slots a partial placement's moves may hold, in moves_per_call (min_partial_slots, plan()).
+    static constexpr std::uint32_t kHeldMoves = 4;
     struct Fault {
         std::uint32_t slot    = 0;
-        std::uint32_t evicted = 0;
+        std::uint32_t evicted = kNoEviction; // the record sent to the file, or kNoEviction when a settled free slot was used
     };
 
     explicit ExpertPlacement(const ExpertPlacementOptions& options);
@@ -113,6 +116,16 @@ public:
     void plan(std::vector<Move>& out);
     // A planned move's copy has completed: the record is in its new place and its old place is free.
     void complete(const Move& move);
+    // A slot a completed promotion freed is free for the moves at once (their copies follow every earlier call), but a
+    // fault writes it from the host while calls run: only once every call that could read it has finished does the
+    // owner settle() it, naming the release (release_serial() when complete() freed it): a slot taken and freed again
+    // since is left for its newer release's notice.
+    void settle(std::uint32_t slot, std::uint32_t release);
+    [[nodiscard]] std::uint32_t release_serial(std::uint32_t slot) const noexcept { return released_[slot]; }
+    // Slots no fault may take while the moves hold them (in transit, or freed and not settled); a partial placement
+    // keeps them within spare_slots + kHeldMoves * moves_per_call.
+    [[nodiscard]] std::uint32_t held_slots() const noexcept { return promoting_ + demoting_ + unsettled_; }
+    [[nodiscard]] const ExpertPlacementOptions& options() const noexcept { return options_; }
     // An absent record routed by bank `bank`'s call (`routed`: that call's experts, one bit each, experts / 64 words
     // rounded up): takes the slot of the least recently used record in a slot that is not in transit and not one of
     // `routed` (a clock over the slots: a record observed or faulted since the hand last passed gets another round),
@@ -136,6 +149,11 @@ private:
     std::vector<std::uint8_t> referenced_;         // per slot: observed or faulted since the clock hand passed
     std::uint32_t hand_ = 0;
     std::vector<std::uint8_t> moving_;
+    // Promotions (each holding its source slot) and demotions (each holding its destination) planned, not completed;
+    // free slots that calls before their release may still read (see settle()).
+    std::uint32_t promoting_ = 0, demoting_ = 0, unsettled_ = 0;
+    std::vector<std::uint8_t> settled_;   // per free slot: no call can read it any more (a fault may take it)
+    std::vector<std::uint32_t> released_; // per slot: promotions that have freed it
     std::vector<std::uint32_t> free_frames_, free_slots_;
     std::deque<std::uint32_t> want_frame_, want_slot_; // candidates for promotion and demotion, re-checked when planned
     std::vector<std::uint8_t> seen_;

@@ -15,9 +15,11 @@ std::uint32_t ExpertPlacement::slots_needed(std::uint32_t keys, std::uint32_t fr
 }
 
 std::uint32_t ExpertPlacement::min_partial_slots(std::uint32_t experts, std::uint32_t moves_per_call, std::uint32_t spare_slots) noexcept {
-    // A fault may not evict the calling bank's routed records (at most every expert of the bank) nor records in transit
-    // (about two boundaries' moves); one more is the victim. The real model has thousands of slots beyond this.
-    return experts + 2 * moves_per_call + spare_slots + 1;
+    // A fault may not evict the calling bank's routed records (at most every expert of the bank) nor take a slot the
+    // moves hold: a promotion's source, a demotion's destination, or one freed and not yet settled, which plan() keeps
+    // within spare_slots + 4 * moves_per_call in a partial placement (room for about two boundaries of each). One
+    // more is the victim.
+    return experts + kHeldMoves * moves_per_call + spare_slots + 1;
 }
 
 ExpertPlacement::ExpertPlacement(const ExpertPlacementOptions& options)
@@ -73,6 +75,8 @@ ExpertPlacement::ExpertPlacement(const ExpertPlacementOptions& options)
         }
     }
     for (std::uint32_t s = static_cast<std::uint32_t>(slot); s < slots_; ++s) { free_slots_.push_back(s); }
+    settled_.assign(slots_, 1); // the spare slots: never read by any call
+    released_.assign(slots_, 0);
     std::reverse(free_slots_.begin(), free_slots_.end()); // the lowest spare slot is used first
     policy_.seed(resident, {});
 }
@@ -118,8 +122,13 @@ void ExpertPlacement::recheck(std::uint32_t key) {
 }
 
 void ExpertPlacement::plan(std::vector<Move>& out) {
-    std::uint32_t started = 0;
-    while (started < options_.moves_per_call && !want_frame_.empty() && !free_frames_.empty()) {
+    // A partial placement's faults evict from the slots no move holds. Promotions are what free slots (on completion),
+    // so they wait while the slots held by moves are at the bound min_partial_slots() assumes; demotions and drops
+    // only take free slots or none.
+    const std::uint32_t held_bound = options_.spare_slots + kHeldMoves * options_.moves_per_call;
+    const auto room                = [&] { return !partial_ || promoting_ + demoting_ + unsettled_ < held_bound; };
+    std::uint32_t started          = 0;
+    while (started < options_.moves_per_call && !want_frame_.empty() && !free_frames_.empty() && room()) {
         const std::uint32_t key = want_frame_.front();
         want_frame_.pop_front();
         // Stale (completion re-checks a moving record, a fault an absent one).
@@ -128,6 +137,7 @@ void ExpertPlacement::plan(std::vector<Move>& out) {
         free_frames_.pop_back();
         moving_[key] = 1;
         out.push_back({Kind::Promote, key, slot(key), to});
+        ++promoting_;
         ++started;
     }
     started = 0;
@@ -137,12 +147,15 @@ void ExpertPlacement::plan(std::vector<Move>& out) {
         want_slot_.pop_front();
         if (wanted(key) || moving(key) || !in_frame(key)) { continue; }
         moving_[key] = 1;
-        if (free_slots_.empty()) {
+        if (free_slots_.empty() || !room()) { // a partial placement's moves may not hold more slots: to the file
             out.push_back({Kind::Drop, key, frame(key), 0});
         } else {
             const std::uint32_t to = free_slots_.back();
             free_slots_.pop_back();
+            if (settled_[to] == 0) { --unsettled_; } // still held, now by the demotion
+            settled_[to] = 0;
             out.push_back({Kind::Demote, key, frame(key), to});
+            ++demoting_;
         }
         ++started;
     }
@@ -157,12 +170,17 @@ void ExpertPlacement::complete(const Move& move) {
         slot_of_[key]  = -1;
         slot_key_[move.from] = -1;
         free_slots_.push_back(move.from);
+        settled_[move.from] = 0; // calls before this boundary may still read it
+        ++released_[move.from];
+        ++unsettled_;
+        --promoting_;
         ++stats_.promotions;
     } else if (move.kind == Kind::Demote) {
         slot_of_[key]      = static_cast<std::int32_t>(move.to);
         slot_key_[move.to] = static_cast<std::int32_t>(key);
         frame_of_[key]     = -1;
         free_frames_.push_back(move.from);
+        --demoting_;
         ++stats_.demotions;
     } else {
         frame_of_[key] = -1;
@@ -176,6 +194,19 @@ ExpertPlacement::Fault ExpertPlacement::fault(std::uint32_t key, std::span<const
     if (key >= keys() || !absent(key)) { throw std::logic_error("nemochonk expert placement: faulting a record that is not in the file"); }
     if (routed.size() * 64 < experts_) { throw std::invalid_argument("nemochonk expert placement: the routed mask is shorter than a bank"); }
     const std::uint32_t bank = key / experts_;
+    // A settled free slot first: nothing to evict.
+    for (std::size_t i = free_slots_.size(); i-- > 0;) {
+        const std::uint32_t s = free_slots_[i];
+        if (settled_[s] == 0) { continue; }
+        free_slots_.erase(free_slots_.begin() + static_cast<std::ptrdiff_t>(i));
+        settled_[s]    = 0;
+        slot_of_[key]  = static_cast<std::int32_t>(s);
+        slot_key_[s]   = static_cast<std::int32_t>(key);
+        referenced_[s] = 1;
+        ++stats_.faults;
+        recheck(key);
+        return {s, kNoEviction};
+    }
     // Two turns of the hand: the first clears the reference bits it passes, so the second finds a victim unless
     // every slot is free, in transit or routed by this call.
     for (std::uint64_t step = 0; step < 2ULL * slots_; ++step) {
@@ -199,6 +230,14 @@ ExpertPlacement::Fault ExpertPlacement::fault(std::uint32_t key, std::span<const
         return {s, v};
     }
     throw std::runtime_error("nemochonk expert placement: no slot to fault a record into (every slot is free, in transit or routed)");
+}
+
+void ExpertPlacement::settle(std::uint32_t slot, std::uint32_t release) {
+    if (slot >= slots_) { throw std::logic_error("nemochonk expert placement: settling a slot that does not exist"); }
+    if (release != released_[slot] || settled_[slot] != 0) { return; } // freed again since, or settled
+    if (std::find(free_slots_.begin(), free_slots_.end(), slot) == free_slots_.end()) { return; } // taken meanwhile
+    settled_[slot] = 1;
+    --unsettled_;
 }
 
 } // namespace ninfer::models::nemochonk

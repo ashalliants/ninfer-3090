@@ -99,6 +99,9 @@ void ResidentExperts::release() noexcept {
         cudaEventDestroy(b.down);
     }
     in_flight_.clear();
+    for (Settling& s : settling_) { cudaEventDestroy(s.event); }
+    settling_.clear();
+    freed_.clear();
     for (cudaEvent_t e : spare_events_) { cudaEventDestroy(e); }
     spare_events_.clear();
     for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_}) {
@@ -331,19 +334,48 @@ void ResidentExperts::publish() {
             ++it;
             continue;
         }
-        // The host table is rewritten below: the last upload (an SM read of it) must have run.
+        // The host table is rewritten below: the last upload (an SM read of it) must have run. It follows the call
+        // before the previous boundary, which may be waiting for the fault server, and the server needs mutex_ (held
+        // here): so never wait for it; publish at a later boundary instead.
         if (!waited) {
-            cuda_ok(cudaEventSynchronize(table_event_), "table upload");
+            const cudaError_t status = cudaEventQuery(table_event_);
+            if (status == cudaErrorNotReady) { return; }
+            cuda_ok(status, "table upload");
             waited = true;
         }
         for (const ExpertPlacement::Move& move : it->moves) {
             placement_->complete(move);
             set_entry(move.key);
+            if (move.kind == ExpertPlacement::Kind::Promote && placement_->partial()) {
+                freed_.emplace_back(move.from, placement_->release_serial(move.from));
+            }
         }
         spare_events_.push_back(it->up);
         spare_events_.push_back(it->down);
         it = in_flight_.erase(it);
     }
+}
+
+void ResidentExperts::queue_settling(cudaStream_t stream) {
+    if (freed_.empty()) { return; }
+    Settling s;
+    s.event = take_event();
+    cuda_ok(cudaEventRecord(s.event, stream), "settle event");
+    s.slots = std::move(freed_);
+    freed_.clear();
+    settling_.push_back(std::move(s));
+}
+
+void ResidentExperts::settle_ready() {
+    std::size_t done = 0;
+    for (; done < settling_.size(); ++done) {
+        const cudaError_t status = cudaEventQuery(settling_[done].event);
+        if (status == cudaErrorNotReady) { break; }
+        cuda_ok(status, "settle event");
+        for (const auto& [slot, release] : settling_[done].slots) { placement_->settle(slot, release); }
+        spare_events_.push_back(settling_[done].event);
+    }
+    settling_.erase(settling_.begin(), settling_.begin() + static_cast<std::ptrdiff_t>(done));
 }
 
 void ResidentExperts::upload_table(cudaStream_t stream) {
@@ -354,13 +386,6 @@ void ResidentExperts::upload_table(cudaStream_t stream) {
 
 void ResidentExperts::before_call(cudaStream_t stream) {
     if (!placement_) { throw std::logic_error("nemochonk resident experts: a call before allocate() and load()"); }
-    if (server_.joinable()) {
-        {
-            const std::lock_guard wake(wake_mutex_);
-            started_.fetch_add(1);
-        }
-        wake_.notify_one(); // the call may fault: the server spins until it has finished
-    }
     const std::lock_guard lock(mutex_);
     if (!fault_error_.empty()) { throw std::runtime_error(fault_error_); }
     ++stats_.calls;
@@ -379,12 +404,26 @@ void ResidentExperts::before_call(cudaStream_t stream) {
         }
         route_columns_ = 0;
     }
-    // 2. Moves whose copies have completed; 3. new ones; 4. the table.
+    // 2. Moves whose copies have completed (their freed slots settle behind the table that stops naming them) and
+    // slots settled since; 3. new moves; 4. the table; 5. the copies.
     publish();
+    settle_ready();
     planned_.clear();
     placement_->plan(planned_);
     if (table_dirty_) { upload_table(stream); }
-    if (planned_.empty()) { return; }
+    queue_settling(stream);
+    if (!planned_.empty()) { start_copies(stream); }
+    // Last, once nothing here can throw: the call may fault, so the server spins until it has finished.
+    if (server_.joinable()) {
+        {
+            const std::lock_guard wake(wake_mutex_);
+            started_.fetch_add(1);
+        }
+        wake_.notify_one();
+    }
+}
+
+void ResidentExperts::start_copies(cudaStream_t stream) {
     // 5. The copies, after every call enqueued so far (the last readers of the places they write).
     cuda_ok(cudaEventRecord(boundary_event_, stream), "boundary event");
     Batch batch;
@@ -420,6 +459,14 @@ void ResidentExperts::after_call(std::int32_t columns, cudaStream_t stream) {
         cuda_ok(cudaEventRecord(call_end_, stream), "call event");
         recorded_.store(started_.load());
     }
+}
+
+void ResidentExperts::abandon_call(cudaStream_t stream) noexcept {
+    if (!server_.joinable() || recorded_.load() == started_.load()) { return; }
+    // Whatever the failed call enqueued ends with this event (it may fail too, on a broken stream: the server then
+    // sees an error rather than "not ready" and sleeps).
+    (void)cudaEventRecord(call_end_, stream);
+    recorded_.store(started_.load());
 }
 
 void ResidentExperts::fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
@@ -466,6 +513,7 @@ void ResidentExperts::serve(std::uint32_t request) {
     try {
         {
             const std::lock_guard lock(mutex_);
+            settle_ready();
             const std::uint32_t bank = box.bank, count = box.count;
             if (bank >= banks_count_ || count > experts_) { throw std::logic_error("a fault request outside the banks"); }
             const std::span<const std::uint64_t> routed(box.routed, (experts_ + 63) / 64);
@@ -478,8 +526,10 @@ void ResidentExperts::serve(std::uint32_t request) {
                     continue;
                 }
                 const ExpertPlacement::Fault f = placement_->fault(key, routed);
-                table[f.evicted] = nullptr;
-                update(f.evicted, nullptr);
+                if (f.evicted != ExpertPlacement::kNoEviction) {
+                    table[f.evicted] = nullptr;
+                    update(f.evicted, nullptr);
+                }
                 reads.emplace_back(key, f.slot);
             }
         }
@@ -534,11 +584,15 @@ void ResidentExperts::serve(std::uint32_t request) {
 
 void ResidentExperts::drain(cudaStream_t stream) {
     if (!placement_) { return; }
-    const std::lock_guard lock(mutex_);
+    // Wait before taking mutex_: the copies follow calls that may be waiting for the fault server, which needs it.
+    // Only this thread starts copies or records the table event, so nothing new is in flight once the lock is held.
     cuda_ok(cudaStreamSynchronize(up_stream_), "promotions");
     cuda_ok(cudaStreamSynchronize(down_stream_), "demotions");
+    cuda_ok(cudaEventSynchronize(table_event_), "table upload");
+    const std::lock_guard lock(mutex_);
     publish();
     if (table_dirty_) { upload_table(stream); }
+    queue_settling(stream);
 }
 
 ResidentExperts::Stats ResidentExperts::stats() const {

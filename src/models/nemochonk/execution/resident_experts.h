@@ -131,9 +131,11 @@ public:
     void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
     [[nodiscard]] bool partial() const noexcept { return placement_ && placement_->partial(); }
 
-    // The boundary before a call (see above) and the route log's download after it.
+    // The boundary before a call (see above) and the route log's download after it. A call that fails between the
+    // two ends with abandon_call instead, so the fault server does not wait for an end that never comes.
     void before_call(cudaStream_t stream);
     void after_call(std::int32_t columns, cudaStream_t stream);
+    void abandon_call(cudaStream_t stream) noexcept;
     // Waits for every copy in flight and publishes it (shutdown, tests). Uploads the table on `stream` if it changed.
     void drain(cudaStream_t stream);
 
@@ -162,6 +164,9 @@ private:
     void serve(std::uint32_t request);
     void stop_server() noexcept;
     void publish();
+    void start_copies(cudaStream_t stream); // the planned moves' copies, after every call enqueued so far
+    void queue_settling(cudaStream_t stream); // freed_ behind the table upload just enqueued
+    void settle_ready();                      // the settling slots whose event has completed (mutex_ held)
     void upload_table(cudaStream_t stream);
     cudaEvent_t take_event();
 
@@ -192,6 +197,14 @@ private:
     cudaStream_t up_stream_ = nullptr, down_stream_ = nullptr;
     std::vector<Batch> in_flight_;
     std::vector<cudaEvent_t> spare_events_;
+    // Slots completed promotions freed (slot, release serial): the faults may write them once every call that could
+    // read them has finished, which an event after the next table upload tells (ExpertPlacement::settle).
+    struct Settling {
+        cudaEvent_t event = nullptr;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> slots;
+    };
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> freed_;
+    std::vector<Settling> settling_; // oldest first
     std::vector<ExpertPlacement::Move> planned_;
     Stats stats_;
 
