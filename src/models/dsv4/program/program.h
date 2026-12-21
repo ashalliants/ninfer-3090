@@ -439,6 +439,14 @@ private:
         std::vector<TokenId> held;
         std::vector<HeldCheckpoint> checkpoints;
         std::uint64_t released = 0; // when its last request ended (a counter): the oldest is replaced first
+
+        // Move-only, said explicitly: MSVC instantiates an implicit copy constructor of std::vector<HeldCheckpoint>
+        // (move-only checkpoints) and fails to compile it, where GCC and Clang leave it unused.
+        Slot()                       = default;
+        Slot(Slot&&)                 = default;
+        Slot& operator=(Slot&&)      = default;
+        Slot(const Slot&)            = delete;
+        Slot& operator=(const Slot&) = delete;
     };
     // A slot's next forward rows: tokens history[from, to) of its lane.
     struct SlotRun {
