@@ -65,6 +65,16 @@ struct MoeConfig {
     std::uint32_t latent              = 0;
 };
 
+// The MTP draft layer (params.json mtp): `depth` is how often it was trained to be applied in a row. Its
+// attention's K/V were trained BF16 (kv_fp8 false); the forward stores them FP8 as the trunk's, which only moves
+// the drafts (every drafted token is verified by the trunk).
+struct MtpConfig {
+    std::uint32_t layers = 0; // 0: the config names no MTP layer
+    std::uint32_t depth  = 0;
+    bool kv_fp8          = false;
+    bool indexer_fp8     = false;
+};
+
 struct TextConfig {
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
@@ -84,6 +94,7 @@ struct TextConfig {
     // plan_load sets it from the artifact's moe/shared_up rows (0 before that, and without MoE blocks).
     std::uint32_t shared_intermediate = 0;
     bool unembedding_fp32 = false;
+    MtpConfig mtp;
 
     std::vector<BlockPlan> blocks;
 

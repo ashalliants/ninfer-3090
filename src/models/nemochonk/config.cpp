@@ -88,6 +88,14 @@ TextConfig text(const Json& value) {
     out.moe.latent              = dimension(moe, "latent");
     if (out.moe.top_k > out.moe.experts) { throw ArtifactError("moe.top_k exceeds moe.experts"); }
     if (!out.unembedding_fp32) { throw ArtifactError("BF16 logits are not implemented (unembedding_fp32 must be true)"); }
+    if (value.contains("mtp")) {
+        const auto& mtp     = value.at("mtp");
+        out.mtp.layers      = dimension(mtp, "layers");
+        out.mtp.depth       = dimension(mtp, "depth");
+        out.mtp.kv_fp8      = flag(mtp, "kv_fp8");
+        out.mtp.indexer_fp8 = flag(mtp, "indexer_fp8");
+        if (out.mtp.layers > 1) { throw ArtifactError("mtp: one MTP layer is implemented"); }
+    }
 
     const auto& blocks = value.at("blocks");
     if (!blocks.is_array() || blocks.empty()) { throw ArtifactError("blocks must be a non-empty list"); }
