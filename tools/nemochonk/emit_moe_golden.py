@@ -170,6 +170,7 @@ def golden() -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ref.require_cpu_only()
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, default=root / "tests/fixtures/nemochonk/moe_golden.json")

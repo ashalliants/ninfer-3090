@@ -69,8 +69,9 @@ CacheView check_cache(const char* op, const DsaCache& c, bool need_kv, bool need
         if (!shape_is(c.k, {kDsaHeadDim, view.cap}) || !shape_is(c.v, {kDsaHeadDim, view.cap}) || view.cap < 1) {
             reject(op, "cache k and v must be [256, capacity]");
         }
-        if (!c.k.is_contiguous() || !c.v.is_contiguous() || !aligned(c.k.data, 16) || !aligned(c.v.data, 16)) {
-            reject(op, "cache k and v must be contiguous and 16-byte aligned");
+        if (c.k.data == nullptr || c.v.data == nullptr || !c.k.is_contiguous() || !c.v.is_contiguous() ||
+            !aligned(c.k.data, 16) || !aligned(c.v.data, 16)) {
+            reject(op, "cache k and v must be allocated, contiguous and 16-byte aligned");
         }
         if (view.kv_fp8) {
             for (const Tensor* s : {&c.k_scale, &c.v_scale}) {
@@ -87,13 +88,13 @@ CacheView check_cache(const char* op, const DsaCache& c, bool need_kv, bool need
         if (c.index_k.dtype != DType::FP8_E4M3FN && c.index_k.dtype != DType::BF16) {
             reject(op, "cache index_k must be FP8_E4M3FN or BF16");
         }
-        if (!shape_is(c.index_k, {kDsaIndexDim, icap}) || icap < 1 || !c.index_k.is_contiguous() ||
-            !aligned(c.index_k.data, 16)) {
-            reject(op, "cache index_k must be [128, capacity], contiguous and 16-byte aligned");
+        if (!shape_is(c.index_k, {kDsaIndexDim, icap}) || icap < 1 || c.index_k.data == nullptr ||
+            !c.index_k.is_contiguous() || !aligned(c.index_k.data, 16)) {
+            reject(op, "cache index_k must be [128, capacity], allocated, contiguous and 16-byte aligned");
         }
         if (view.idx_fp8 && (c.index_scale.dtype != DType::FP32 || !shape_is(c.index_scale, {icap}) ||
-                             c.index_scale.data == nullptr)) {
-            reject(op, "an FP8 index_k needs index_scale FP32 [capacity]");
+                             !c.index_scale.is_contiguous() || c.index_scale.data == nullptr)) {
+            reject(op, "an FP8 index_k needs index_scale FP32 [capacity], contiguous");
         }
         if (need_kv && icap != view.cap) { reject(op, "cache k and index_k capacities differ"); }
         if (!need_kv) { view.cap = icap; }

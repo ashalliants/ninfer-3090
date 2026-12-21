@@ -139,6 +139,9 @@ def text_config(params: Mapping) -> dict:
     mtp_dsa = mtp.get("dsa") or {}
     for key in ("topk", "n_heads", "head_dim", "rope_head_dim", "norm_eps"):
         _require(mtp_dsa.get(key) == dsa.get(key), f"mtp.dsa.{key} must equal dsa.{key}")
+    # The MTP attention runs the same NoPE math as the main DSA, and the emitted config carries no flag for it.
+    _require(mtp_dsa.get("match_nope") is True and mtp_dsa.get("ssmax_scaling") is False, "mtp.dsa variant")
+    _require(mtp.get("nope") == "nope", "mtp: only NoPE attention is implemented")
     householder = _positive_int(gdp.get("num_householder"), "gdp.num_householder")
     return {
         "architectures": [ARCHITECTURE],

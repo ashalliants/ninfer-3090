@@ -201,7 +201,7 @@ void test_relu2() {
     const std::vector<float> y = dy.read();
     const std::vector<std::uint16_t> yb = db.read();
     // FP32: x / c, tanhf (CUDA: 2 ulp), c * t and the square each round once: |err| <= 8 ulp of the result.
-    // BF16 output: that plus one BF16 rounding (half a step, 2^-9 relative).
+    // BF16 output: that plus one BF16 rounding (7 explicit mantissa bits: half a step is up to 2^-8 relative).
     double worst32 = 0, worst16 = 0;
     for (std::size_t i = 0; i < x.size(); ++i) {
         const double scale = std::max(std::abs(ideal[i]), 1e-30);
@@ -209,7 +209,7 @@ void test_relu2() {
         worst16            = std::max(worst16, std::abs(from_bf16(yb[i]) - ideal[i]) / scale);
     }
     report("relu2_clamp fp32", worst32 <= 8 * 0x1p-24, "max relative error " + std::to_string(worst32));
-    report("relu2_clamp fp32 -> bf16", worst16 <= 0x1p-9 + 8 * 0x1p-24, "max relative error " + std::to_string(worst16));
+    report("relu2_clamp fp32 -> bf16", worst16 <= 0x1p-8 + 8 * 0x1p-24, "max relative error " + std::to_string(worst16));
 }
 
 // ------------------------------------------------------------------------------------------------ router
@@ -244,9 +244,8 @@ std::vector<float> random_bias(std::mt19937& rng) {
     return bias;
 }
 
-void test_route() {
-    std::mt19937 rng(21);
-    constexpr int T = 7;
+void test_route_tokens(std::uint32_t seed, int T) {
+    std::mt19937 rng(seed);
     const std::vector<float> logits = random_logits(rng, T), bias = random_bias(rng);
     const Routing got = run_route(logits, bias, kE, T, kTopK);
     const ref::Route want = ref::moe_route(std::vector<double>(logits.begin(), logits.end()),
@@ -271,9 +270,14 @@ void test_route() {
         }
     }
     // Weights: an FP32 sigmoid (a few ulp), an FP32 sum of 10 and a division: well under 1e-5 relative.
-    report("moe_route E=512 top10 T=7", compared >= 5 && id_mismatch == 0 && worst_w <= 1e-5,
+    report("moe_route E=512 top10 T=" + std::to_string(T), compared >= T * 5 / 7 && id_mismatch == 0 && worst_w <= 1e-5,
            std::to_string(compared) + " tokens compared, " + std::to_string(id_mismatch) +
                " id mismatches, max relative weight error " + std::to_string(worst_w));
+}
+
+void test_route() {
+    test_route_tokens(21, 7);
+    test_route_tokens(46, 2048);  // a prefill chunk: every token's ids, not just a decode step's
 
     // Exact ties: equal logits and zero bias give equal keys; the lower ids must win, in order.
     std::vector<float> tie_logits(kE, -4.0f), zero_bias(kE, 0.0f);
