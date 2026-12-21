@@ -14,7 +14,7 @@ from .official_recipes import RECIPES
 from .pipeline import convert, discard
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from .qwen3_5 import build_model
-from . import dsv4, dsv4_engram, dsv4_model, glimmer, inkling2, inkling2_model, qwen4_exp
+from . import dsv4, dsv4_engram, dsv4_model, glimmer, inkling2, inkling2_model, nemochonk, qwen4_exp
 from .recipe import Recipe
 from .sources.gguf import GgufModel
 from .sources.gguf_ternary import GGUFFile
@@ -262,7 +262,10 @@ def main(argv=None):
                 if qwen4_exp.has_ple(model.config):
                     qwen4_exp.bind_ngram_volume(model, volume_id)
         else:
-            base = stack.enter_context(SafetensorsSource(args.model))
+            # Mistral's consolidated checkpoints (NemoChonk) index their shards in consolidated.safetensors.index.json.
+            mistral = isinstance(args.model, Path) and args.model.is_dir() and nemochonk.is_nemochonk(args.model)
+            opened = args.model / "consolidated.safetensors.index.json" if mistral else args.model
+            base = stack.enter_context(SafetensorsSource(opened))
             sources = SourceInputs(base, paths, stack)
             companions = {
                 key: sources[key] for key in ("dflash", "dflash2") if key in components
@@ -270,7 +273,12 @@ def main(argv=None):
             if "mtp" in components and "mtp" in paths:
                 companions["mtp"] = sources["mtp"]
             # Muse Glimmer (Meta's INT4 checkpoint) has its own adapter; every other safetensors model is Qwen3.5's.
-            builder = glimmer.build_model if glimmer.is_glimmer(base.config) else build_model
+            if mistral:
+                builder = nemochonk.build_model
+            elif glimmer.is_glimmer(base.config):
+                builder = glimmer.build_model
+            else:
+                builder = build_model
             model = builder(
                 base,
                 components=components,

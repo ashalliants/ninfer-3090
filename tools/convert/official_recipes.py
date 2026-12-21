@@ -5,6 +5,7 @@ from __future__ import annotations
 from .dsv4_model import dsv4_gguf
 from . import glimmer
 from .inkling2_model import inkling2_gguf
+from .nemochonk import nemochonk
 from .methods import cast_direct, fp8_row_maxabs, ggml_q4_k_quantize, grouped_absmax, import_encoded
 from .qwen4_exp import (
     bound_volume_id,
@@ -416,4 +417,5 @@ RECIPES = {
     "dsv4_gguf": dsv4_gguf,
     "inkling2_gguf": inkling2_gguf,
     "glimmer_1_5_int4": glimmer_1_5_int4,
+    "nemochonk": nemochonk,
 }
