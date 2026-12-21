@@ -2,12 +2,13 @@
 //
 // NemoChonk decode rounds over a real artifact, below the Engine: B lanes each prefill a short prompt, then N decode
 // rounds of B one-token rows run with the tokens sampled on the host (temperature 0.8, a seed per lane, so the lanes'
-// routes differ as real requests' do). Reports the rounds' time, tokens per second, and the expert source's reads;
+// routes differ as real requests' do). Use --prompt-ids with a real prompt's ids (a chat-templated question): random
+// ids lead the model into degenerate text whose routes repeat, so the expert caches hit far more than on real text. Reports the rounds' time, tokens per second, and the expert source's reads;
 // with --profile (NINFER_NEMOCHONK_PROFILE=1) the forward's per-stage times, which synchronise after every stage.
 //
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
-//                                 [--profile]
+//                                 [--prompt-ids FILE] [--profile]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
@@ -46,6 +47,7 @@ struct Args {
     bool resident = false, profile = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
+    std::string prompt_ids; // a file of whitespace-separated token ids: every lane's prompt (random ids otherwise)
     long long vram_cache_mib    = -1; // -1: what is free less 1.5 GiB
 };
 
@@ -68,6 +70,7 @@ Args parse(int argc, char** argv) {
         }
         else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
         else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
+        else if (arg == "--prompt-ids") { a.prompt_ids = next(); }
         else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
         else if (arg == "--profile") { a.profile = true; }
         else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
@@ -162,6 +165,14 @@ int main(int argc, char** argv) try {
         std::vector<std::int32_t> prompt(args.prompt);
         prompt[0] = 1;
         for (std::size_t i = 1; i < prompt.size(); ++i) { prompt[i] = token(rng.back()); }
+        if (!args.prompt_ids.empty()) {
+            std::FILE* f = std::fopen(args.prompt_ids.c_str(), "r");
+            if (f == nullptr) { throw std::runtime_error("cannot read " + args.prompt_ids); }
+            prompt.clear();
+            for (int id = 0; std::fscanf(f, "%d", &id) == 1;) { prompt.push_back(id); }
+            std::fclose(f);
+            if (prompt.empty() || prompt.size() > limits.max_chunk) { throw std::invalid_argument("--prompt-ids: 1 to --prompt ids"); }
+        }
         const nc::ForwardRow row{.slot = std::int32_t(lane), .start = 0, .tokens = prompt};
         const ninfer::Tensor& out = forward->run(std::span<const nc::ForwardRow>(&row, 1));
         cudaMemcpy(logits.data(), out.data, std::size_t(vocab) * 4, cudaMemcpyDeviceToHost);

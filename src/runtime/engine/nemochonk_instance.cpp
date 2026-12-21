@@ -236,6 +236,10 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         const std::uint64_t free_now = device_free();
         const std::uint64_t expert_vram = vram_override.value_or(dsv4_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
         instance->experts->set_device_cache_bytes(expert_vram);
+        log("expert cache: " + dsv4_gib(std::uint64_t(instance->experts->cache_slots()) * strides.front()) + " RAM (" +
+            std::to_string(instance->experts->cache_slots()) + " records), " + std::to_string(instance->experts->device_frames()) +
+            " VRAM frames (" + dsv4_gib(std::uint64_t(instance->experts->device_frames()) * strides.front()) + "), " +
+            std::to_string(expert_options.read_threads) + " read threads");
     }
     device.synchronize();
 

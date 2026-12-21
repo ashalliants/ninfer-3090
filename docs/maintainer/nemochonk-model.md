@@ -298,10 +298,13 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   golden`), then takes a near-tied word differently.
 - **Benchmark.** `ninfer_nemochonk_decode_bench <model.ninfer> --lanes B` (`bench/models/nemochonk`; build it with
   `-DNINFER_BUILD_BENCHMARKS=ON -DNINFER_STANDALONE_BENCHES=ninfer_nemochonk_decode_bench`) runs decode rounds below the
-  Engine and reports their time, the expert reads and, with `--profile`, per-stage times. First measurements (RTX 3090,
-  WSL, file-backed, 12 GiB RAM cache, four read threads, a video playing on the same card, so not published): about
-  23 ms a round with one lane (about 43 tok/s) of which 8 to 9 ms is disk reads, and about 58 ms with four lanes
-  (about 69 tok/s in total).
+  Engine and reports their time, the expert reads and, with `--profile`, per-stage times. Give it a real prompt
+  (`--prompt-ids`, e.g. a golden dump's `prompt_ids`): from random ids the model drifts into degenerate text whose routes
+  repeat, and the caches then hit far more than on real text (43 tok/s against 22 with one lane, under WSL).
+  Under WSL (file-backed, 12 GiB RAM cache, four read threads, idle RTX 3090, 2026-12-21, not published): a real
+  prompt decodes at about 22 tok/s with one lane and 28 tok/s in total with four, the misses' disk reads taking about
+  half of each round; `ninfer-serve` measured 16 tok/s for one stream. WSL's RAM holds about half the experts, so this
+  mode is disk-bound there; resident mode needs the 64 GB Windows host.
 - **Next.** Clean speed figures on an idle card; resident mode and CUDA graphs on the real artifact (the 64 GB Windows
   host: a native build); measure the move budget (8 a call) and the PCIe
   share of the slot reads against the promotions; decode rows folded into prefill steps; MTP speculation; a batched
