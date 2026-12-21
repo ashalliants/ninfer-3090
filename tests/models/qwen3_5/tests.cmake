@@ -32,6 +32,14 @@ ninfer_add_test(ninfer_glimmer_tokenizer_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_text ninfer::json)
 
+# The NemoChonk tokenizer test compares with the converted files only when NINFER_NEMOCHONK_TOKENIZER_DIR names them.
+ninfer_add_test(ninfer_nemochonk_tokenizer_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text ninfer::json)
+
 ninfer_add_test(ninfer_glimmer_chat_template_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_chat_template.cpp"
