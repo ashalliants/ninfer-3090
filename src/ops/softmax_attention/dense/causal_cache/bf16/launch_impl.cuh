@@ -1,7 +1,7 @@
 #pragma once
 
 // The BF16 causal routes for one head geometry. launch.cu dispatches on the geometry and
-// instantiates the D256 ones; launch_d128.cu instantiates [128,32,2], so the two compile in
+// instantiates the D256 ones; launch_d128.cu instantiates the D128 ones, so they compile in
 // parallel.
 
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
@@ -17,9 +17,10 @@ template <class G>
 using MergeSchedule = Bf16KvMergeSchedule<(G::kHeadDim < 256 ? G::kHeadDim : 256)>;
 
 // Global attention instantiates only the unwindowed kernels; a geometry that admits a sliding
-// window (Windowable) also instantiates the windowed ones.
+// window (Windowable) also instantiates the windowed ones. Only Glimmer's [128,32,2] is
+// windowed; Nanbeige's [128,48,8] is global-only, so a windowed plan for it throws below.
 template <class G>
-inline constexpr bool kWindowable = G::kHeadDim == 128;
+inline constexpr bool kWindowable = G::kHeadDim == 128 && G::QHeads == 32;
 
 template <class G, Bf16KvInstance Instance, bool Writable, class Input>
 void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, Input input,

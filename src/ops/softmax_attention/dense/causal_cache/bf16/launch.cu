@@ -1,10 +1,13 @@
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch_impl.cuh"
 
+#include <stdexcept>
+
 namespace ninfer::ops::detail {
 
 NINFER_BF16_KV_DECLARE_GEOMETRY(, CausalD256H24Kv4);
 NINFER_BF16_KV_DECLARE_GEOMETRY(, CausalD256H16Kv2);
 NINFER_BF16_KV_DECLARE_GEOMETRY(extern, CausalD128H32Kv2); // launch_d128.cu
+NINFER_BF16_KV_DECLARE_GEOMETRY(extern, CausalD128H48Kv8); // launch_d128.cu
 
 void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               const Tensor& positions, const Tensor& valid_columns,
@@ -24,8 +27,12 @@ void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         run.template operator()<CausalD256H24Kv4>();
     else if (q.ne[1] == 16)
         run.template operator()<CausalD256H16Kv2>();
-    else
+    else if (q.ne[1] == 32)
         run.template operator()<CausalD128H32Kv2>();
+    else if (q.ne[1] == 48)
+        run.template operator()<CausalD128H48Kv8>();
+    else
+        throw std::logic_error("BF16 causal attention: unregistered query-head geometry");
 }
 
 void bf16_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,
@@ -43,8 +50,12 @@ void bf16_kv_cached_attention(const Tensor& q, const Tensor& positions, float sc
         run.template operator()<CausalD256H24Kv4>();
     else if (q.ne[1] == 16)
         run.template operator()<CausalD256H16Kv2>();
-    else
+    else if (q.ne[1] == 32)
         run.template operator()<CausalD128H32Kv2>();
+    else if (q.ne[1] == 48)
+        run.template operator()<CausalD128H48Kv8>();
+    else
+        throw std::logic_error("BF16 causal attention: unregistered query-head geometry");
 }
 
 } // namespace ninfer::ops::detail
