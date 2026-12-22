@@ -863,11 +863,6 @@ struct Forward::Impl {
         return y;
     }
 
-    // The ids the draft head scores.
-    std::int32_t draft_vocab() const {
-        return limits.draft_vocab == 0 || limits.draft_vocab > config.vocab_size ? i32(config.vocab_size) : i32(limits.draft_vocab);
-    }
-
     Tensor norm(const Tensor& x, const Tensor& weight) {
         Tensor out = workspace.alloc(DType::BF16, {x.ne[0], x.ne[1]});
         ops::rmsnorm(x, weight, config.rms_norm_eps, false, out, stream);
@@ -1064,11 +1059,7 @@ std::uint32_t Forward::max_drafts() const noexcept { return impl_->limits.drafts
 void Forward::read_draft_logits(std::size_t rows, float* host) {
     Impl& s = *impl_;
     if (!s.mtp || rows < 1 || rows > s.limits.slots) { throw std::invalid_argument("nemochonk forward: draft logits outside [vocab, slots]"); }
-    const std::size_t V = std::size_t(s.draft_vocab());
-    std::fill(host, host + rows * s.config.vocab_size, -INFINITY);
-    cuda_ok(cudaMemcpy2DAsync(host, s.config.vocab_size * sizeof(float), s.draft_logits.p, V * sizeof(float), V * sizeof(float), rows,
-                              cudaMemcpyDeviceToHost, s.stream),
-            "draft logits");
+    cuda_ok(cudaMemcpyAsync(host, s.draft_logits.p, rows * s.config.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, s.stream), "draft logits");
     cuda_ok(cudaStreamSynchronize(s.stream), "draft logits");
 }
 
@@ -1179,14 +1170,12 @@ void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::i
         CallMetadata meta = m.columns;
         meta.col_pos      = s.draft_positions(k, B);
         hidden            = s.mtp_layer(hidden, tokens, meta);
-        const std::int32_t V = s.draft_vocab();
-        const Tensor head(s.head.data, DType::BF16, {D, V});
-        Tensor logits(s.draft_logits.p, DType::FP32, {V, B});
-        s.project(hidden, {&head}, logits);
-        Tensor narrow(s.draft_logits_bf16.p, DType::BF16, {V, B});
+        Tensor logits(s.draft_logits.p, DType::FP32, {i32(c.vocab_size), B});
+        s.project(hidden, {&s.head}, logits);
+        Tensor narrow(s.draft_logits_bf16.p, DType::BF16, {i32(c.vocab_size), B});
         ops::cast_fp32_to_bf16(logits, narrow, stream);
         Tensor ids(static_cast<std::int32_t*>(s.draft_ids.p) + k * L, DType::I32, {B});
-        ops::argmax(narrow, ids, V, stream);
+        ops::argmax(narrow, ids, i32(c.vocab_size), stream);
         tokens = ids;
     }
     s.resident->after_call(B, stream);

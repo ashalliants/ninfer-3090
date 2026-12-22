@@ -47,7 +47,6 @@ struct Args {
     bool resident = false, profile = false;
     std::uint32_t verify = 0; // --verify T: replay the timed rounds' tokens T to a call (one lane)
     std::uint32_t mtp    = 0; // --mtp K: greedy decoding with K MTP drafts a round (resident)
-    std::uint32_t draft_vocab = 0;
     bool greedy          = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
@@ -85,7 +84,6 @@ Args parse(int argc, char** argv) {
         else if (arg == "--profile") { a.profile = true; }
         else if (arg == "--verify") { a.verify = std::stoul(next()); }
         else if (arg == "--mtp") { a.mtp = std::stoul(next()); }
-        else if (arg == "--draft-vocab") { a.draft_vocab = std::stoul(next()); }
         else if (arg == "--greedy") { a.greedy = true; }
         else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
         else { throw std::invalid_argument("unknown argument " + arg); }
@@ -141,7 +139,7 @@ int main(int argc, char** argv) try {
     std::printf("weights loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count());
 
     const nc::ForwardLimits limits{.max_context = args.prompt + (args.warmup + args.rounds) * (args.mtp + 1) + 16, .max_chunk = std::max({args.prompt, args.lanes, args.verify}),
-                                   .slots = args.lanes, .drafts = args.mtp, .draft_vocab = args.draft_vocab};
+                                   .slots = args.lanes, .drafts = args.mtp};
     const auto free_vram = [] {
         std::size_t free = 0, total = 0;
         cudaMemGetInfo(&free, &total);
