@@ -10,6 +10,7 @@ import http.client
 import json
 import math
 import os
+import re
 import signal
 import statistics
 import subprocess
@@ -32,8 +33,18 @@ SPECULATIVE_MODES = {
 }
 DEFAULT_MODES = ("mtp0", "mtp3")
 SAMPLING_MODES = ("stochastic", "greedy")
-# The names of include/ninfer/kv_format.h, which the server log prints too.
-KV_FORMATS = ("bf16", "int8", "fp8", "rk8v4", "rk4v4", "nvfp4", "k8v4")
+
+
+def read_kv_formats() -> tuple[str, ...]:
+    """The --kv-dtype names, from the table the server itself uses."""
+    header = REPO_ROOT / "include/ninfer/kv_format.h"
+    names = re.findall(r'^\s*KvFormat\{KvCacheStorage::\w+, "(\w+)"', header.read_text(encoding="utf-8"), re.M)
+    if not names:
+        raise RuntimeError(f"no KV formats found in {header}")
+    return tuple(names)
+
+
+KV_FORMATS = read_kv_formats()
 
 SEEDS = (
     7632647173703958409,

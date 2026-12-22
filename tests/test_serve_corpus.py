@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from argparse import Namespace
 import json
+import re
 
 import pytest
 
@@ -180,6 +181,13 @@ def test_arbitrary_artifact_labels_reach_the_requested_backend(tmp_path: Path) -
     assert len({point.key for point in points}) == len(points)
     for point in points:
         (tmp_path / f"{point.key}.json").write_text("{}")
+
+
+def test_kv_formats_cover_every_storage() -> None:
+    types = (corpus.REPO_ROOT / "include/ninfer/types.h").read_text(encoding="utf-8")
+    body = re.search(r"enum class KvCacheStorage[^{]*\{(.*?)\};", types, re.S).group(1)
+    storages = re.findall(r"^\s*(\w+)(?:\s*=\s*\w+)?,", body, re.M)
+    assert len(corpus.KV_FORMATS) == len(set(corpus.KV_FORMATS)) == len(storages)
 
 
 @pytest.mark.parametrize("kv_dtype", ["int8", "rk4v4"])
