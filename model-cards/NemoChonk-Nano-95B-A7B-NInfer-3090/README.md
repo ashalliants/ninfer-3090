@@ -40,8 +40,8 @@ The files are in NInfer's native `.ninfer` format. It is not a Transformers chec
 distribution or GGUF file, and it needs NInfer's executables with NemoChonk support: builds without it refuse
 the artifact at startup.
 
-**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only, no
-speculative decoding yet.
+**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only.
+Speculative decoding with its MTP layer is optional and off by default (see [Limits](#limits)).
 
 ## Performance
 
@@ -152,7 +152,8 @@ onto the model's low, high and max.
   alone 62.
 - Text only: the vision encoder is not converted.
 - Speculative decoding with the MTP layer is off by default (`--spec mtp --draft-tokens 2` turns it on): on an RTX 3090
-  its gain is small and depends on the text.
+  its gain is small and depends on the text. It drafts for one request at a time and needs the experts resident; when
+  they are read from the model file it stays off.
 - No constrained output (JSON schemas, grammars, a required or named `tool_choice`); such requests are refused
   with a message naming Mistral 5.
 
