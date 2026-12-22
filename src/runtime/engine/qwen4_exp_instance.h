@@ -55,10 +55,6 @@ struct ConstructedQwen4Exp {
     std::uint64_t context_store_buffer_bytes = 0;
 };
 
-// True when the artifact's text component is Qwen4ExpForCausalLM. False for anything unreadable
-// (the Qwen3.5 construction then reports it).
-[[nodiscard]] bool artifact_is_qwen4_exp(const std::filesystem::path& artifact) noexcept;
-
 // Throws std::invalid_argument naming every option this model refuses (run first by construct_qwen4_exp).
 void validate_qwen4_exp_options(const EngineOptions& options);
 

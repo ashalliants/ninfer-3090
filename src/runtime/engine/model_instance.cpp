@@ -6,15 +6,11 @@
 #include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/frontend/control_vector.h"
 #include "models/qwen3_5/frontend/graft.h"
-#include "runtime/engine/qwen4_exp_instance.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/lossy_options.h"
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_cache.h"
-#include "runtime/engine/dsv4_instance.h"
-#include "runtime/engine/nemochonk_instance.h"
-#include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/validate_options.h"
 
 #include <algorithm>
@@ -69,18 +65,7 @@ void validate_relaxed_drafting(const EngineOptions& options) {
 
 } // namespace
 
-namespace {
-// Inkling-2's batched decode takes up to kMaximumInkling2Concurrency requests, DeepSeek-V4.1-Flash and NemoChonk
-// kMaximumDraftingConcurrency (their single-lane plans then refuse more than one), and the Qwen3.5 family kMaximumConcurrency (Flash-Next and Qwen4 cap their own at eight).
-// Qwen3.5-family startup refines the 16 (rounds above eight lanes must draft nothing).
-std::uint32_t max_concurrency_for(const EngineOptions& options) {
-    if (artifact_is_inkling2(options.artifact_path)) { return kMaximumInkling2Concurrency; }
-    return artifact_is_dsv4(options.artifact_path) || artifact_is_nemochonk(options.artifact_path) ? kMaximumDraftingConcurrency
-                                                                                                    : kMaximumConcurrency;
-}
-} // namespace
-
-void validate_engine_options(const EngineOptions& options) {
+void validate_engine_options(const EngineOptions& options, ModelProgram program) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -153,8 +138,8 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.suspend.enabled && options.purpose != EnginePurpose::Generation) {
         throw std::invalid_argument("model suspend applies to Generation only");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > max_concurrency_for(options)) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1," + std::to_string(max_concurrency_for(options)) + "]");
+    if (options.max_concurrency == 0 || options.max_concurrency > model_traits(program).max_concurrency) {
+        throw std::invalid_argument("Engine max_concurrency must be in [1," + std::to_string(model_traits(program).max_concurrency) + "]");
     }
     validate_relaxed_drafting(options);
     validate_draft_context_rows(options);
@@ -357,7 +342,7 @@ void validate_flash_next_options_unused(const EngineOptions& options) {
     }
 }
 
-EngineOptions normalize_engine_options(EngineOptions options) {
+EngineOptions normalize_engine_options(EngineOptions options, ModelProgram program) {
     // A per-layer list whose layers all agree is that plain cache: the same planes, routes and
     // bindings as asking for the format directly.
     if (!options.kv_layers.empty() &&
@@ -404,20 +389,15 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     if (options.kv_value_means.empty()) {
         throw std::invalid_argument("kv_value_means must be auto, off or a means file");
     }
-    // The Qwen3.5-family program reads both options, Inkling-2 (its low-bit rings) a means file but
-    // not the capture (it has no causal scoring; its means come from the KV KLD harness). Every
-    // other artifact's constructor would ignore them, so they are refused there rather than
-    // dropped; `auto` and `off` stay harmless no-ops.
-    const bool qwen3_5_family = !artifact_is_qwen4_exp(options.artifact_path) &&
-                                !artifact_is_inkling2(options.artifact_path) &&
-                                !artifact_is_dsv4(options.artifact_path) &&
-                                !artifact_is_nemochonk(options.artifact_path);
-    const bool reads_means = qwen3_5_family || artifact_is_inkling2(options.artifact_path);
-    if (!reads_means && options.kv_value_means != "auto" && options.kv_value_means != "off") {
+    // Only the Qwen3.5 program reads both options, and Inkling-2 (its low-bit rings) a means file but not the
+    // capture: it has no causal scoring, and its means come from the KV KLD harness. Every other
+    // artifact's constructor would ignore them, so they are refused here rather than dropped; `auto` and
+    // `off` stay harmless no-ops.
+    if (!model_traits(program).kv_value_means && options.kv_value_means != "auto" && options.kv_value_means != "off") {
         throw std::invalid_argument(
             "KV value means files are for Qwen3.5-family and Inkling-2 models; drop --kv-value-means");
     }
-    if (!qwen3_5_family && !options.kv_value_means_capture.empty()) {
+    if (program != ModelProgram::Qwen3_5 && !options.kv_value_means_capture.empty()) {
         throw std::invalid_argument(
             "KV value mean capture is for Qwen3.5-family models; drop --write-kv-value-means");
     }
@@ -433,8 +413,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 "scoring_decode_window supports one device; drop the pipeline device list");
         }
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > max_concurrency_for(options)) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1," + std::to_string(max_concurrency_for(options)) + "]");
+    if (options.max_concurrency == 0 || options.max_concurrency > model_traits(program).max_concurrency) {
+        throw std::invalid_argument("Engine max_concurrency must be in [1," + std::to_string(model_traits(program).max_concurrency) + "]");
     }
     validate_relaxed_drafting(options);
     validate_draft_context_rows(options);
@@ -454,7 +434,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     // The CLI checks these too, but a caller building EngineOptions directly does not go through it.
     models::qwen3_5::validate_lossy_prefill_options(options.lossy_prefill);
     // Control vectors (GGUF --graft files) steer the residual on the device that holds their table.
-    if (!artifact_is_qwen4_exp(options.artifact_path) && options.devices.size() > 1 &&
+    if (program != ModelProgram::Qwen4Exp && options.devices.size() > 1 &&
         !models::qwen3_5::control_vector_sources(options.grafts).empty()) {
         throw std::invalid_argument(
             "control vectors (GGUF --graft files) run on one GPU: drop the pipeline device list");
@@ -463,13 +443,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     const std::uint32_t concurrency = options.max_concurrency;
     // Each direct graft is installed as a pinned context-cache checkpoint that holds one StateImage
     // for the Engine's life, so the Device state pool grows by one per graft.
-    // A Qwen3.8-Flash-Next --graft names a refusal-steering vector (a GGUF file with no sidecar and no
-    // KV to install), and an Inkling-2 one a per-visit ablation (models/inkling2/program/adapters.h), so
-    // neither holds a state image.
     const auto direct_grafts =
-        artifact_is_qwen4_exp(options.artifact_path) || artifact_is_inkling2(options.artifact_path)
-            ? 0U
-            : static_cast<std::uint32_t>(models::qwen3_5::direct_graft_slots(options.grafts).size());
+        model_traits(program).graft_checkpoints
+            ? static_cast<std::uint32_t>(models::qwen3_5::direct_graft_slots(options.grafts).size())
+            : 0U;
     if (direct_grafts != 0 && !cache.enabled) {
         throw std::invalid_argument(
             "direct prompt grafts are held in the context cache, which is disabled");
@@ -700,7 +677,7 @@ ResidencyTransition ModelInstance::resume(DeviceContext& device, DeviceSnapshot&
 }
 
 ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) {
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::Qwen3_5);
     validate_flash_next_options_unused(options);
     const auto start = Clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);

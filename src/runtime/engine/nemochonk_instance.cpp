@@ -64,15 +64,6 @@ struct ResidentFailure {
 
 } // namespace
 
-bool artifact_is_nemochonk(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::nemochonk::is_nemochonk(reader);
-    } catch (...) {
-        return false;
-    }
-}
-
 NemochonkInstance::NemochonkInstance(std::unique_ptr<artifact::Reader> source_reader, std::unique_ptr<models::nemochonk::Model> source,
                                      const EngineOptions& options)
     : reader(std::move(source_reader)), model(std::move(source)),
@@ -359,7 +350,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
 }
 
 ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceContext& device) {
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::NemoChonk);
     return construct(options, device, plan_nemochonk_options(options), nullptr);
 }
 

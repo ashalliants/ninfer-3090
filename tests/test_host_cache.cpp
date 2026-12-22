@@ -139,7 +139,7 @@ int check_automatic_normalization() {
     bool accepted = true;
     ninfer::EngineOptions normalized;
     try {
-        normalized = normalize_engine_options(options);
+        normalized = normalize_engine_options(options, ninfer::runtime::ModelProgram::Qwen3_5);
     } catch (const std::exception&) { accepted = false; }
     failures += check(accepted && normalized.context_cache.auto_host_cache &&
                           !normalized.context_cache.host_capacity_bytes,
@@ -149,7 +149,7 @@ int check_automatic_normalization() {
         ninfer::EngineOptions bad = options;
         edit(bad.context_cache);
         try {
-            (void)normalize_engine_options(bad);
+            (void)normalize_engine_options(bad, ninfer::runtime::ModelProgram::Qwen3_5);
         } catch (const std::invalid_argument&) { return true; }
         return false;
     };
@@ -161,12 +161,12 @@ int check_automatic_normalization() {
         mixed.kv_cache              = left;
         mixed.kv_layers = {ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value,
                            ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64};
-        const ninfer::EngineOptions folded = normalize_engine_options(mixed);
+        const ninfer::EngineOptions folded = normalize_engine_options(mixed, ninfer::runtime::ModelProgram::Qwen3_5);
         failures += check(folded.kv_cache == ninfer::KvCacheStorage::Int8Group64 &&
                               folded.kv_layers == mixed.kv_layers,
                           "a mixed kv_layers list did not keep an INT8 G64 base");
         mixed.kv_layers.assign(4, ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64);
-        const ninfer::EngineOptions uniform = normalize_engine_options(mixed);
+        const ninfer::EngineOptions uniform = normalize_engine_options(mixed, ninfer::runtime::ModelProgram::Qwen3_5);
         failures += check(uniform.kv_cache == ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
                               uniform.kv_layers.empty(),
                           "an all-equal kv_layers list did not fold to its format");
@@ -198,7 +198,7 @@ int check_scoring_decode_window() {
         options.purpose = ninfer::EnginePurpose::CausalScoring;
         edit(options);
         try {
-            return normalize_engine_options(options);
+            return normalize_engine_options(options, ninfer::runtime::ModelProgram::Qwen3_5);
         } catch (const std::invalid_argument&) { return std::nullopt; }
     };
     int failures = 0;
@@ -231,7 +231,7 @@ int check_fork_options_accepted() {
         ninfer::EngineOptions options;
         edit(options);
         try {
-            (void)normalize_engine_options(options);
+            (void)normalize_engine_options(options, ninfer::runtime::ModelProgram::Qwen3_5);
         } catch (const std::invalid_argument&) { return true; }
         return false;
     };
@@ -262,7 +262,7 @@ int check_relaxed_drafting() {
         options.relaxed_drafting         = 0.5F;
         edit(options);
         try {
-            return normalize_engine_options(options);
+            return normalize_engine_options(options, ninfer::runtime::ModelProgram::Qwen3_5);
         } catch (const std::invalid_argument& error) {
             if (std::string(error.what()).find("--relaxed-drafting") == std::string::npos) {
                 std::cerr << "relaxed drafting refusal does not name the flag: " << error.what()
@@ -308,7 +308,7 @@ int check_draft_context_rows() {
         options.draft_context_rows        = 512;
         edit(options);
         try {
-            return normalize_engine_options(options);
+            return normalize_engine_options(options, ninfer::runtime::ModelProgram::Qwen3_5);
         } catch (const std::invalid_argument& error) {
             if (std::string(error.what()).find("--draft-context-rows") == std::string::npos) {
                 std::cerr << "draft context row refusal does not name the flag: " << error.what()

@@ -16,6 +16,7 @@ target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core PRIVATE ninfer::
 # Public Engine and common contracts; model execution remains in the model layer.
 add_library(ninfer_engine STATIC
   engine/model_instance.cpp
+  engine/model_program.cpp
   engine/dsv4_instance.cpp
   engine/nemochonk_instance.cpp
   engine/nanbeige_instance.cpp

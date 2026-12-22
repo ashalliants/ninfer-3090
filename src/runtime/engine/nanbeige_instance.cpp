@@ -22,15 +22,6 @@
 
 namespace ninfer::runtime {
 
-bool artifact_is_nanbeige(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::nanbeige::is_nanbeige(reader);
-    } catch (...) {
-        return false;
-    }
-}
-
 NanbeigeInstance::NanbeigeInstance(std::unique_ptr<artifact::Reader> source_reader,
                                    std::unique_ptr<models::nanbeige::Model> source,
                                    const EngineOptions& options)
@@ -46,7 +37,7 @@ NanbeigeInstance::NanbeigeInstance(std::unique_ptr<artifact::Reader> source_read
 NanbeigeInstance::~NanbeigeInstance() = default;
 
 ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceContext& device) {
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::Nanbeige);
     const NanbeigePlan wanted = plan_nanbeige_options(options);
     const auto start          = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);

@@ -58,10 +58,6 @@ struct ConstructedNemochonk {
     LoadSummary load;
 };
 
-// True when the artifact's text component is a NemoChonk config. False for anything unreadable (the other
-// constructions then report it).
-[[nodiscard]] bool artifact_is_nemochonk(const std::filesystem::path& artifact) noexcept;
-
 // Checks the options this model supports, plans host and device memory before anything is pinned or read, loads
 // the dense weights and builds the expert cache, forward and Program. `options` is the Engine's, normalized.
 [[nodiscard]] ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceContext& device);

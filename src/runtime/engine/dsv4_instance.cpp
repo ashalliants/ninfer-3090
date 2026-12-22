@@ -28,15 +28,6 @@ namespace {
 
 } // namespace
 
-bool artifact_is_dsv4(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::dsv4::is_dsv4(reader);
-    } catch (...) {
-        return false;
-    }
-}
-
 Dsv4Instance::Dsv4Instance(std::unique_ptr<artifact::Reader> source_reader, std::unique_ptr<models::dsv4::Model> source,
                            const EngineOptions& options)
     : reader(std::move(source_reader)), model(std::move(source)),
@@ -51,7 +42,7 @@ Dsv4Instance::Dsv4Instance(std::unique_ptr<artifact::Reader> source_reader, std:
 Dsv4Instance::~Dsv4Instance() = default;
 
 ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& device) {
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::Dsv4);
     const Dsv4Plan wanted = plan_dsv4_options(options);
     const auto start      = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);

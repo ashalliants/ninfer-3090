@@ -30,9 +30,9 @@ ninfer_add_test(ninfer_nanbeige_engine_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nanbeige_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
-# Nanbeige's artifact check (the engine route that dispatches on the artifact).
-ninfer_add_test(ninfer_nanbeige_artifact_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nanbeige_artifact.cpp"
+# Which implementation serves an artifact, and the shared option checks that depend on it.
+ninfer_add_test(ninfer_model_program_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_model_program.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_artifact)
 
 # Inkling-2's prefill partition: a resumed prompt runs a cold one's forward calls (header only).

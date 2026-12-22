@@ -6,6 +6,7 @@
 #include "models/qwen3_5/program/runtime_types.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/model_program.h"
 #include "ops/linear/common/stream_a8.h"
 
 #include <memory>
@@ -13,7 +14,7 @@
 
 namespace ninfer::runtime {
 
-[[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
+[[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options, ModelProgram program);
 
 // Throws std::invalid_argument naming every Flash-Next-only option set for a dense model (which would
 // ignore it), and --vram-headroom-mib when it is set without a context fit.

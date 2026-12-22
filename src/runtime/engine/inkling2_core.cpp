@@ -2653,13 +2653,6 @@ void Inkling2Core::worker_batched() {
     }
 }
 
-bool artifact_is_inkling2(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::inkling2::is_inkling2(reader);
-    } catch (...) { return false; }
-}
-
 std::uint32_t Inkling2Core::kv_pool_tokens() const noexcept {
     const ink::GlobalKvPool* kv = kv_pool_ && programs_ ? programs_->text.kv_pool() : nullptr;
     return kv != nullptr ? kv->capacity_pages() * static_cast<std::uint32_t>(kPagedKVPageSize) : 0U;
