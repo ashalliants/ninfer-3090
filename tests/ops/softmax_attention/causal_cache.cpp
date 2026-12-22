@@ -4011,6 +4011,11 @@ int verify_sm70_wave_cap_helpers() {
         };
         check("verify on 68 SMs", capacity(68, 8, 1, 8192), expected_hmma(17));
         check("verify on 80 SMs", capacity(80, 8, 1, 8192), expected_hmma(20));
+        check("two verify rows on 68 SMs", capacity(68, 8, 2, 8192), expected_hmma(8));
+        check("two verify rows on 80 SMs", capacity(80, 8, 2, 8192), expected_hmma(10));
+        check("three verify rows on 80 SMs", capacity(80, 4, 3, 8192), expected_hmma(6));
+        check("four verify rows on 80 SMs", capacity(80, 4, 4, 8192), expected_hmma(5));
+        check("at least one split per row", capacity(4, 4, 4, 8192), expected_hmma(1));
         check("decode on 68 SMs", capacity(68, 1, 1, 8192), disabled ? 41 : 34);
         check("decode on 80 SMs", capacity(80, 1, 1, 8192), disabled ? 41 : 40);
         check("four rows before wave search", capacity(80, 1, 4, 8198), 20);

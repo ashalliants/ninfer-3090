@@ -162,13 +162,10 @@ bool sm70_attn_wave_cap() {
     }();
     return enabled;
 }
-// kVoltaVerifyHmmaSplits (20) is one wave of one CTA per SM on an 80-SM V100 with 4 KV heads. On a
-// 68-SM CMP 100-210 its 80 CTAs are 1.18 waves: 12 CTAs run a second, nearly empty wave that costs a
-// whole CTA duration. Take one wave of this device (SMs / 4 KV heads) instead: 20 on 80 SMs (no
-// change), 17 on 68. NINFER_SM70_HMMA_SPLITS=N
-// forces N (measurement), NINFER_SM70_ATTN_WAVE_CAP=0 restores 20. Defined in every build so the
-// (always-compiled) split-capacity call below resolves off sm_70 too.
-int sm70_hmma_splits(int sms) {
+// The grid has one CTA per (KV head, split, batch row). A single row fits 20 splits on
+// 80 SMs and 17 on 68. Divide that budget across rows before applying the per-call tier.
+// Forced and legacy counts are per row and remain independent of the batch size.
+int sm70_hmma_splits(int sms, int batch_size) {
     static const int forced = [] {
         if (const char* v = std::getenv("NINFER_SM70_HMMA_SPLITS")) {
             const int n = std::atoi(v);
@@ -178,7 +175,7 @@ int sm70_hmma_splits(int sms) {
     }();
     if (forced > 0) { return forced; }
     if (!sm70_attn_wave_cap()) { return static_cast<int>(kVoltaVerifyHmmaSplits); }
-    return sm70_hmma_splits_for_sm_count(sms);
+    return std::max(1, sm70_hmma_splits_for_sm_count(sms) / std::max(1, batch_size));
 }
 } // namespace
 
@@ -223,9 +220,7 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
         const int capacity =
             causal_small_t_launch_capacity<CausalD256H24Kv4>(envelope, tokens, cache_storage);
         if (causal_sm70_verify_hmma(q_heads, tokens, cache_storage, envelope.max_visible_keys)) {
-            // One CTA per SM: past one wave a grid of 41 splits x 4 heads would run a nearly empty
-            // second one. The device policy takes min(its tier, this), as the reducer does.
-            return std::min(capacity, sm70_hmma_splits(multiprocessor_count));
+            return std::min(capacity, sm70_hmma_splits(multiprocessor_count, batch_size));
         }
 #if defined(NINFER_SM70)
         if (batch_size == 1 && cache_storage == KvCacheStorage::Int8Group64 && sm70_attn_wave_cap()) {
