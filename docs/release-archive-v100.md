@@ -94,9 +94,9 @@ The downloader writes into `models/` beside these files, which is where the laun
 - **Overrides.** `NINFER_SERVER`, `NINFER_MODEL_DIR`, `NINFER_MODEL`, `NINFER_HOST`, `NINFER_PORT`, `NINFER_API_KEY`,
   `NINFER_CONTEXT`, `NINFER_SPEC` and the rest of `run.sh`'s variables win over what `run-v100.sh` picks. The header
   of `run-v100.sh` lists every default it sets and why, with the measurements behind each.
-- **Limits.** One request at a time has been measured for Flash-Next; Inkling-2-Mini batches up to eight. With
-  `NINFER_SM70_TENSOR_CORES=1` (the Flash-Next default) prefill output is close to, not bit for bit, the plain
-  server's; set it to `0` for identical output at slower prefill.
+- **Limits.** One request at a time has been measured for Flash-Next; Inkling-2-Mini batches up to eight. Prefill
+  runs on the FP16 tensor cores, close to but not bit for bit the emulated kernels' output;
+  `NINFER_SM70_TENSOR_CORES=0` returns to those, at slower prefill.
 
 ## Full documentation
 

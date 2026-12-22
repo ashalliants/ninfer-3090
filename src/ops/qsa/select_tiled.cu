@@ -339,7 +339,7 @@ __global__ void __launch_bounds__(kScoreThreads, 2)
 #endif
 }
 
-// On with the sm_70 tensor cores (NINFER_SM70_TENSOR_CORES=1); NINFER_SM70_QSA_INDEX_HMMA=0 keeps the FP32 scores.
+// On with the sm_70 tensor cores (sm70_tensor_cores_enabled); NINFER_SM70_QSA_INDEX_HMMA=0 keeps the FP32 scores.
 bool use_sm70_score_kernel() {
     static const bool enabled = [] {
         const char* value = std::getenv("NINFER_SM70_QSA_INDEX_HMMA");

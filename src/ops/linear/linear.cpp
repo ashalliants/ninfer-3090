@@ -118,7 +118,7 @@ bool t2_cublas_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolic
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream) {
-    // sm_70 opt-in (NINFER_SM70_TENSOR_CORES=1): A16 group-format linears of 64+ tokens on the FP16
+    // sm_70 (NINFER_SM70_TENSOR_CORES=0 turns it off): A16 group-format linears of 64+ tokens on the FP16
     // tensor cores instead of the emulated BF16 mma (rowsplit_tensor_core_sm70.h).
     if (detail::rowsplit_tensor_core_linear(x, w, out, policy, workspace, stream)) { return; }
     switch (w.qtype) {

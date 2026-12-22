@@ -8,7 +8,7 @@
 
 namespace ninfer::ops::detail {
 // Runs the linear (out = x W, or out += x W when `residual`) and returns true when the route applies
-// (sm_70 build, NINFER_SM70_TENSOR_CORES=1, sm70_tensor_core_admits, room in `workspace`); otherwise returns false.
+// (sm_70 build, sm70_tensor_core_admits, room in `workspace`); otherwise returns false.
 bool ggml_tensor_core_linear(const Tensor& x, const Weight& w, Tensor& out, bool residual, WorkspaceArena* workspace,
                              cudaStream_t stream);
 

@@ -40,6 +40,12 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+# sm_70: the sequential GDN recurrence, which the chunked tensor-core one replaces from 64 tokens.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  ninfer_add_test_variant(ninfer_gated_delta_net_emulated_test ninfer_gated_delta_net_test)
+  set_tests_properties(ninfer_gated_delta_net_emulated_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=0" SKIP_RETURN_CODE 77)
+endif()
 
 # Host-only: the exact GGML block decoder against ggml's own golden outputs. It is the oracle GGML
 # Ops are qualified against, so it is checked here independently of any kernel.
@@ -187,16 +193,16 @@ ninfer_add_op_test(ninfer_linear_rows_test
 ninfer_add_op_test(ninfer_hyper_connection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hyper_connection.cpp"
   LIBRARIES ninfer_linear_test_support)
-# sm_70: the same cases with NINFER_SM70_TENSOR_CORES=1, where the BF16 mix calls of more than 16 columns take the
-# FP16 tensor-core mixer (hyper_connection_mix_sm70.cu), and again with that mixer off (NINFER_SM70_HC_MIX=0: the
-# composed route on the tensor cores). Separate processes: both switches are read once.
+# sm_70: BF16 mix calls of more than 16 columns take the FP16 tensor-core mixer (hyper_connection_mix_sm70.cu).
+# The same cases with every tensor-core route off, and with only that mixer off (NINFER_SM70_HC_MIX=0: the composed
+# route on the tensor cores). Separate processes: both switches are read once.
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
-  ninfer_add_test_variant(ninfer_hyper_connection_tensor_cores_test ninfer_hyper_connection_test)
-  set_tests_properties(ninfer_hyper_connection_tensor_cores_test PROPERTIES
-    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
+  ninfer_add_test_variant(ninfer_hyper_connection_emulated_test ninfer_hyper_connection_test)
+  set_tests_properties(ninfer_hyper_connection_emulated_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=0" SKIP_RETURN_CODE 77)
   ninfer_add_test_variant(ninfer_hyper_connection_tensor_cores_composed_test ninfer_hyper_connection_test)
   set_tests_properties(ninfer_hyper_connection_tensor_cores_composed_test PROPERTIES
-    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1;NINFER_SM70_HC_MIX=0" SKIP_RETURN_CODE 77)
+    ENVIRONMENT "NINFER_SM70_HC_MIX=0" SKIP_RETURN_CODE 77)
 endif()
 # DeepSeek-V4's hyper-connections (Sinkhorn-mixed streams) against FP64 oracles of the formulas.
 ninfer_add_op_test(ninfer_hc_sinkhorn_test
@@ -255,19 +261,24 @@ foreach(op IN ITEMS ple projection_fp32 projection_q8 requantize rows)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  ninfer_add_test_variant(ninfer_projection_fp32_emulated_test ninfer_projection_fp32_test)
+  set_tests_properties(ninfer_projection_fp32_emulated_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=0" SKIP_RETURN_CODE 77)
+endif()
 
 # Query-sparse attention: index query, pooled keys, block selection and attention, each against its
 # FP64 or exact oracle. `--small` runs the quick subset used under compute-sanitizer.
 ninfer_add_op_test(ninfer_qsa_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa.cpp"
   LIBRARIES ninfer_ops)
-# sm_70: the same cases with NINFER_SM70_TENSOR_CORES=1, where attention calls of 16 Q heads over 2 KV heads take
-# the HMMA kernels (attention_wide_hmma.cu; its prefill-width instance from 256 queries: the three "prefill" cases).
-# Without the variable they run the plain wide kernel, so this variant is the only run that reaches them.
+# sm_70: attention calls of 16 Q heads over 2 KV heads take the HMMA kernels (attention_wide_hmma.cu; its
+# prefill-width instance from 256 queries: the three "prefill" cases). This variant is the only run that reaches the
+# plain wide kernel there.
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
-  ninfer_add_test_variant(ninfer_qsa_tensor_cores_test ninfer_qsa_test)
-  set_tests_properties(ninfer_qsa_tensor_cores_test PROPERTIES
-    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
+  ninfer_add_test_variant(ninfer_qsa_emulated_test ninfer_qsa_test)
+  set_tests_properties(ninfer_qsa_emulated_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=0" SKIP_RETURN_CODE 77)
 endif()
 
 # Per-key softmax mass summed over query rows and heads (lossy-prefill scout) against FP64.

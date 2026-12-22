@@ -1477,8 +1477,9 @@ if out="$(run_v100_35b NINFER_VISION_RESIDENCY=overlay 2>&1)"; then v100_fail '3
 run_v100_35b NINFER_VISION=off NINFER_VISION_RESIDENCY=overlay >/dev/null 2>&1 || v100_fail '35B-A3B text only did not start'
 ! grep -q -- '--vision' "$tmp/v100.args" || v100_fail '35B-A3B NINFER_VISION=off still passed --vision'
 
-# run-v100.sh serves Qwen4-35B-A3B with run.sh's profile for it, the FP16 tensor-core route in the server's
-# environment, and Flash-Next's context store under ~/.cache/ninfer; the stub records that variable too.
+# run-v100.sh serves Qwen4-35B-A3B with run.sh's profile for it and Flash-Next's context store under
+# ~/.cache/ninfer. The FP16 tensor cores are the server's own default, so the launcher leaves their switch alone;
+# the stub records it.
 mkdir -p -- "$tmp/q4-v100"
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$NINFER_TEST_ARGS"\nprintf "%%s\\n" "${NINFER_SM70_TENSOR_CORES:-unset}" > "$NINFER_TEST_WHO"\n' \
   > "$tmp/q4-v100/ninfer-serve"
@@ -1488,7 +1489,7 @@ run_v100_q4() {
     NINFER_MODEL_DIR="$tmp" NINFER_SERVER="$tmp/q4-v100/ninfer-serve" "$@" "$root/run-v100.sh" qwen4-35b-a3b
 }
 run_v100_q4 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B did not start'
-[[ "$(cat -- "$tmp/v100.who")" == 1 ]] || v100_fail 'Qwen4-35B-A3B did not turn on NINFER_SM70_TENSOR_CORES'
+[[ "$(cat -- "$tmp/v100.who")" == unset ]] || v100_fail 'Qwen4-35B-A3B set NINFER_SM70_TENSOR_CORES, which the server decides'
 grep -qF -- 'qwen4-35b-a3b-tuned.json' "$tmp/v100.args" || v100_fail 'Qwen4-35B-A3B did not use its profile'
 for want in '--spec mtp --draft-tokens 3' '--cpu-verify-misses' '--mtp-staged-drafts' '--vision' \
             "--ngram-volume $tmp/qwen4_35b_a3b_q8_0.ngram" '--max-context 1048576' '--max-concurrency 1' \

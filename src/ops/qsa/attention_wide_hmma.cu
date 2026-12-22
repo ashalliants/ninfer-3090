@@ -1,5 +1,5 @@
 // QSA attention, wide route, on Volta's FP16 tensor cores (mma.sync.m8n8k4): the sm_70 counterpart
-// of attention_wide.cu, taken when NINFER_SM70_TENSOR_CORES=1 (ops/linear/common/sm70_tensor_core.h).
+// of attention_wide.cu, taken unless NINFER_SM70_TENSOR_CORES=0 (ops/linear/common/sm70_tensor_core.h).
 //
 // attention_wide.cu is written in Ampere m16n8k16 fragments, which sm_70 emulates with shuffles and
 // FMAs (ops/common/volta_compat.cuh); this kernel keeps its structure -- one CTA per (column, KV

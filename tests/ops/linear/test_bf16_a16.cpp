@@ -421,7 +421,7 @@ int run_new_bf16_geometry(const Geometry& shape) {
     int failures      = 0;
     for (const auto policy :
          {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8, ops::LinearPolicy::AllowA4}) {
-        // (The sm_70 tensor-core route, when NINFER_SM70_TENSOR_CORES=1, stages from the workspace.)
+        // (The sm_70 tensor-core route, unless NINFER_SM70_TENSOR_CORES=0, stages from the workspace.)
         if (!ops::detail::sm70_tensor_cores_enabled() &&
             ops::linear_workspace_capacity_bytes(QType::BF16, shape.n, shape.k, policy, step,
                                                  maximum) != 0) {

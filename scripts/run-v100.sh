@@ -79,17 +79,13 @@
 #     and still fails loudly if the pin itself fails). To lift the limit for good, as root:
 #       printf '%s - memlock unlimited\n' "$USER" > /etc/security/limits.d/90-ninfer-memlock.conf
 #     then log in again;
-#   - Flash-Next runs prefill's BF16 and GGML linears and prompt attention on the FP16 tensor cores
-#     (NINFER_SM70_TENSOR_CORES=1; =0 turns it off): a 3.9K-token prompt 6.9 -> 6.0 s, close to but
-#     not bit for bit the plain server's output (docs/maintainer/volta-port.md "Flash-Next: the
-#     tensor-core route");
 #   - Qwen4-35B-A3B (qwen4-35b-a3b): run.sh's profile for it, which is already the V100 router's flag set
 #     (one request, a 1,048,576-token INT8 KV context, RadixArk's DFlash2 drafter beside MTP when
 #     download-model.sh fetched it into qwen4-35b-a3b-dflash2/ (about 125 tok/s geomean at 200 W; MTP3
 #     alone without it, or with NINFER_SPEC=mtp: 148 greedy with Qwen's 2026-12-07 MTP weights, against
 #     133 for MTP2 with the earlier ones), staged drafts and CPU-computed verification
-#     misses, images, the reasoning-loop guard at conclude). What this adds is the V100's part: the FP16 tensor-core prefill route
-#     (NINFER_SM70_TENSOR_CORES=1), the on-disk context store below, and the memory-lock limit for its
+#     misses, images, the reasoning-loop guard at conclude). What this adds is the V100's part: the
+#     on-disk context store below, and the memory-lock limit for its
 #     ~32 GiB of pinned experts, as for Flash-Next. Its n-gram volume (qwen4_35b_a3b_q8_0.ngram) is
 #     read from beside the model, or from NINFER_NGRAM_VOLUME (keep it on NVMe);
 #   - checks before starting: the card is a V100 (a warning otherwise), no other process is on it
@@ -203,15 +199,8 @@ case "$model_key" in
     # The embedding's rare rows are read from pinned RAM, giving their VRAM to the expert cache (the
     # UD-IQ3_XXS build's Q6_K embedding too: 480 MiB freed at 8192 rows instead of 311).
     export NINFER_HOT_EMBEDDING_ROWS="${NINFER_HOT_EMBEDDING_ROWS:-8192}"
-    # Prefill's BF16 and GGML linears (cuBLAS) and prompt attention (native m8n8k4) on the FP16 tensor
-    # cores instead of emulated Ampere MMA: a 3.9K-token prompt 6.9 -> 6.0 s, more accurate per op,
-    # not bit for bit the same output. NINFER_SM70_TENSOR_CORES=0 turns it off.
-    export NINFER_SM70_TENSOR_CORES="${NINFER_SM70_TENSOR_CORES:-1}"
     v100_pinned_title='Flash-Next' ;;
   qwen4-35b-a3b)
-    # The FP16 tensor-core prefill route, as for Flash-Next (the same qwen4exp engine path; the router
-    # serves this model with it). NINFER_SM70_TENSOR_CORES=0 turns it off.
-    export NINFER_SM70_TENSOR_CORES="${NINFER_SM70_TENSOR_CORES:-1}"
     v100_pin_gib=36 # about 32 GiB of experts and their neighbours
     v100_experts_gib=32
     v100_pinned_title='Qwen4-35B-A3B' ;;

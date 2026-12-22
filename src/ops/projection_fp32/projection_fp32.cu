@@ -8,6 +8,7 @@
 #include "ops/common/smem_limit.h"
 #include "ninfer/ops/projection_fp32.h"
 #include "ops/common/memory.cuh"
+#include "ops/linear/common/sm70_tensor_core.h"
 
 #include <cuda_bf16.h>
 #if defined(NINFER_SM70)
@@ -457,8 +458,7 @@ bool sm70_projection_hmma_enabled() noexcept {
         if (const char* v = std::getenv("NINFER_SM70_PROJECTION_HMMA"); v != nullptr && *v != '\0') {
             return std::strcmp(v, "0") != 0;
         }
-        const char* tc = std::getenv("NINFER_SM70_TENSOR_CORES");
-        return tc != nullptr && std::strcmp(tc, "1") == 0;
+        return detail::sm70_tensor_cores_enabled();
     }();
     return on;
 }
