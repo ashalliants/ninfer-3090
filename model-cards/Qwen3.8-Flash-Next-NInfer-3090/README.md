@@ -35,7 +35,7 @@ The repository holds [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Fl
 [ISTA DASLab GSQ-RCO IQ2_XS GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
 rewritten into NInfer's `.ninfer` container without re-quantizing anything, plus the MTP drafter and
 the vision tower. It is not a Transformers checkpoint, Safetensors distribution or GGUF file, and it
-needs this fork's executables. Support is a **preview**: one request at a time (two lanes opt-in), Windows launcher only.
+needs this fork's executables. Support is a **preview**: one request at a time (up to eight opt-in), Windows launcher only.
 It takes text and images (below).
 
 ## What the conversion does
@@ -236,7 +236,7 @@ scripts\run.bat qwen38-flash-next
 ```
 
 or start the server directly with `--ngram-volume FILE`. The launcher serves one request at a time by default
-(`NINFER_CONCURRENCY=2` runs two lanes) at 32,768 tokens with INT8 KV, MTP and images; `NINFER_CONTEXT` raises the context (KV beyond 32,768
+(`NINFER_CONCURRENCY=N` runs up to eight lanes) at 32,768 tokens with INT8 KV, MTP and images; `NINFER_CONTEXT` raises the context (KV beyond 32,768
 tokens is borrowed from the expert cache; 128K was measured), `NINFER_SPEC=none` turns MTP off and
 `NINFER_VISION=off` turns images off.
 

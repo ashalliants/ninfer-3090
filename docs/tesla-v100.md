@@ -967,7 +967,7 @@ Decode against context length, one request each, 256 tokens:
 | 221,567 | 78.8 tok/s | 28.2 | 98.4% |
 
 
-**Two requests at once (2026-11-29).** Flash-Next takes up to two lanes. With the router's flags (MTP7, CPU
+**Two requests at once (2026-11-29).** Flash-Next takes up to eight lanes; two were measured. With the router's flags (MTP7, CPU
 verify of cache misses, 262,144 context) and `--max-concurrency 2`, two different greedy chats of 256 tokens
 at once came to 73.4-91.7 tok/s in total, against 100.5-101.8 for one alone (warm): two requests' routed
 experts miss the device expert cache more often than one's, and the misses go over the link. Keep one lane.
@@ -1322,7 +1322,7 @@ come over the PCIe link when needed.
   Volta. Paths that have not been moved to cuBLAS, to the V100's FP16 tensor cores, or to a
   CUDA-core kernel run correctly but slowly; these are mainly prompt tails under 129 tokens for the
   27B.
-- **One request at a time** has been measured for Flash-Next. Two lanes (`NINFER_CONCURRENCY=2`)
+- **One request at a time** has been measured for Flash-Next. More (`NINFER_CONCURRENCY`, up to 8)
   are allowed but have not been tuned on the V100. Inkling-2-Mini batches up to 16 requests
   (`--max-concurrency 16`), without DSpark or adapters at N > 1.
 - **Known `sm_70` test failures:**

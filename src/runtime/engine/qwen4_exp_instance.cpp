@@ -172,7 +172,7 @@ void validate(const EngineOptions& options) {
         refuse("drafts with its MTP drafter, or a DFlash2 drafter beside it: use --spec mtp or --spec dflash2 --draft-model DIR");
     }
     if (dflash2 && options.max_concurrency != 1) {
-        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for two lanes)");
+        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for several)");
     }
     // Copy rounds need the MTP verification (--spec mtp, or DFlash2 beside it). With several lanes they run as
     // MTP's own drafts do: in the round of a row that decodes alone (Program::try_speculate); rows that decode

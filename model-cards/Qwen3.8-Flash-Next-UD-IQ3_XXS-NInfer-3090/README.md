@@ -29,7 +29,7 @@ This is the **3-bit build** of [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/
 NInfer's `.ninfer` container, plus the MTP drafter. It sits beside the
 [IQ2_XS build](https://huggingface.co/WarlaxZ/Qwen3.8-Flash-Next-NInfer-3090) of the same model so that
 you can pick between them. Like that one it is a **preview**: Windows launcher, one request at a time
-(two lanes opt-in), 64 GB of RAM. It is not a Transformers checkpoint, Safetensors distribution or
+(up to eight opt-in), 64 GB of RAM. It is not a Transformers checkpoint, Safetensors distribution or
 GGUF file, and it needs this fork's executables.
 
 ## Which build should I use?
@@ -203,7 +203,7 @@ scripts\run.bat qwen38-flash-next-iq3
 ```
 
 or start the server directly with `--ngram-volume FILE --partial-ram-residency --spec mtp --draft-tokens 3`.
-The launcher serves one request at a time by default (`NINFER_CONCURRENCY=2` runs two lanes) at 32,768
+The launcher serves one request at a time by default (`NINFER_CONCURRENCY=N` runs up to eight lanes) at 32,768
 tokens with INT8 KV and MTP; `NINFER_CONTEXT` raises the context and `NINFER_SPEC=none` turns MTP off.
 
 ## Provenance
@@ -232,7 +232,7 @@ quantization is Unsloth's own. Model code adapted from [Infernix](https://github
 - **`--partial-ram-residency` is new.** Its decode with write-backs and its startup time were measured
   here for the first time; they are not tuned, and prefill under it does not use the expert stream.
 - **RAM is tight on a 64 GB machine.** Close browsers before starting if the server reports a shortfall.
-- **One request at a time by default**, INT8 KV only, as for the IQ2_XS build. Two lanes are untested here.
+- **One request at a time by default**, INT8 KV only, as for the IQ2_XS build. More than one is untested here.
 - **Quality evidence is narrow.** Six short fixed texts, two builds compared with each other, no
   full-precision reference, and no task benchmarks run. Unsloth and DASLab publish their own
   evaluations of their quantizations; neither covers this container.

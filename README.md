@@ -913,7 +913,7 @@ under `docs/performance/` were measured on an RTX 5090 and are not a statement a
 33 GiB of experts pinned in host RAM: **1.15-1.18x Strata's plain decode** (81 / 80 / 78 tok/s after
 a 1K / 8K / 32K prompt against 71 / 70 / 66), **109-113 tok/s with MTP** (the launcher default, same
 tokens as plain decoding; 102.6 after a 128K prompt, in a separate run with the context raised above this release's 32K default) and **2,345 tok/s prefill** at 4K, 1.23x Strata's,
-when the n-gram volume sits on NVMe. One request at a time by default (two lanes opt-in with `NINFER_CONCURRENCY=2`), 32K context in this release. Details
+when the n-gram volume sits on NVMe. One request at a time by default (up to eight opt-in with `NINFER_CONCURRENCY=N`), 32K context in this release. Details
 [below](#qwen38-flash-next-preview).
 
 Re-measured on the v0.16.0 release binaries through `ninfer-serve` (2026-10-14, launcher flags, real
@@ -1257,8 +1257,8 @@ and the design are in `docs/maintainer/pipeline-parallel-plan.md`.
 - The shared KV pool is fixed at startup and is not divided statically among request lanes.
 - This is bounded small-scale batching, not preemptive large-scale continuous batching.
 - Tool calls are returned to the client but are not executed by NInfer.
-- Qwen3.8-Flash-Next (preview) serves one request at a time by default (`NINFER_CONCURRENCY=2` opts into two
-  lanes, a small gain on a burst of agent requests) with INT8 KV. It has been built and
+- Qwen3.8-Flash-Next (preview) serves one request at a time by default (`NINFER_CONCURRENCY=N` opts into up to
+  eight; two gave a small gain on a burst of agent requests, more are not measured) with INT8 KV. It has been built and
   run on Windows only (Linux is neither built nor tested; its disk tier reads and writes one
   request at a time there).
 - This fork targets `sm_86`. NVFP4 A4, FP8 A8 and TMA *weight and activation* kernels require
