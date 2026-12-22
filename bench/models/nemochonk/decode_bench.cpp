@@ -233,6 +233,9 @@ int main(int argc, char** argv) try {
     std::vector<std::int32_t> drafts(std::size_t(args.lanes) * K);
     std::vector<std::uint64_t> accepted(K + 1, 0);
     std::uint64_t produced = 0;
+    double verify_ms = 0, pick_ms = 0, draft_ms = 0; // --mtp: the parts of a round
+    const auto now     = [] { return std::chrono::steady_clock::now(); };
+    const auto elapsed = [](auto from, auto to) { return 1000.0 * std::chrono::duration<double>(to - from).count(); };
     const auto draft_all = [&] {
         std::vector<std::int32_t> slots(args.lanes);
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) { slots[lane] = std::int32_t(lane); }
@@ -253,8 +256,10 @@ int main(int argc, char** argv) try {
                 tokens[lane].insert(tokens[lane].end(), drafts.begin() + std::ptrdiff_t(lane * K), drafts.begin() + std::ptrdiff_t((lane + 1) * K));
                 rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = tokens[lane]});
             }
+            const auto t0 = now();
             const ninfer::Tensor& out = forward->verify(rows);
             download(out, std::size_t(vocab) * args.lanes * (K + 1));
+            const auto t1 = now();
             for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
                 const float* column = logits.data() + std::size_t(lane) * (K + 1) * vocab;
                 std::uint32_t a = 0;
@@ -268,7 +273,12 @@ int main(int argc, char** argv) try {
                 ++accepted[a];
                 produced += a + 1;
             }
+            const auto t2 = now();
             draft_all();
+            const auto t3 = now();
+            verify_ms += elapsed(t0, t1);
+            pick_ms += elapsed(t1, t2);
+            draft_ms += elapsed(t2, t3);
             return;
         }
         std::vector<nc::ForwardRow> rows;
@@ -286,6 +296,7 @@ int main(int argc, char** argv) try {
     for (std::uint32_t i = 0; i < args.warmup; ++i) { round(); }
     if (file) { file->reset_stats(); }
     produced = 0;
+    verify_ms = pick_ms = draft_ms = 0;
     std::fill(accepted.begin(), accepted.end(), 0);
     const nc::ResidentExperts::Stats before = resident ? resident->stats() : nc::ResidentExperts::Stats{};
     // --verify: the tokens the timed rounds run, from a checkpoint before them.
@@ -326,6 +337,8 @@ int main(int argc, char** argv) try {
         if (K != 0) {
             std::printf("; drafts accepted per lane-round:");
             for (std::uint32_t a = 0; a <= K; ++a) { std::printf(" %u: %llu", a, static_cast<unsigned long long>(accepted[a])); }
+            const double n = double(ms.size());
+            std::printf("; a round: verify %.2f ms, picks and keep %.2f ms, drafts %.2f ms", verify_ms / n, pick_ms / n, draft_ms / n);
         }
         std::printf("\n");
     }
