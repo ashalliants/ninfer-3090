@@ -1377,8 +1377,8 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
     if (graph_shape) { shape.max_keys = static_cast<std::int32_t>(s.limits.max_context); }
     s.shape     = shape;
     s.graphed   = false;
-    // Profiled: decode and verify calls (at most kMaxDrafts + 1 tokens a row), not prefill steps.
-    s.recording = s.profile && T <= B * std::int32_t(kMaxDrafts + 1);
+    // Profiled: decode and verify calls, not prefill steps however short.
+    s.recording = s.profile && shape.column_order;
     s.verifying = verify;
     s.workspace.reset();
     // A failed call leaves the rows' states partly advanced: each row's slot must start a new sequence.
