@@ -51,13 +51,13 @@ sessions with matching results, no thermal throttling:
 
 | | tok/s |
 |---|---:|
-| one stream | **32.4** (36.5 decode on the 400-token answer) |
-| four different questions at once, total | **30.3-30.5** (7.9 each) |
+| one stream | **36.8-37.1** (38.5-38.7 decode on the 400-token answer) |
+| four different questions at once, total | **50.0** (13.1-13.2 each) |
 
-TTFT is 0.35-0.8 s for a short prompt. The routed experts were fully resident (3,157 in VRAM, the rest pinned in
-RAM). Four lanes do not add throughput over one yet: their different routes read about 30% of a round's experts
-from RAM over PCIe. Details and the measurements below the engine are in the
-[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21).
+TTFT is 0.23-0.7 s for a short prompt. The routed experts were fully resident (3,606 in VRAM, the rest pinned in
+RAM). The experts a request routes that sit in RAM are copied to the card with many reads in flight before they
+run; about 30% of a four-request round's experts still come from RAM over PCIe. Details and the measurements below the engine are in the
+[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22).
 
 ## A lossless conversion
 
@@ -78,10 +78,10 @@ encoder (this artifact is text only).
 
 ## Hardware
 
-- **GPU**: one RTX 3090 (24 GB, `sm_86`). About 10 GB of dense weights live on the card, with the attention
-  state and a working area; what is left holds the most-used experts.
-- **Routed experts**: 44.6 GiB, resident: the most-used in VRAM (about 10 GiB), the rest in pinned RAM read
-  over PCIe in place (about 35.6 GiB), moved between the two as routing shifts.
+- **GPU**: one RTX 3090 (24 GB, `sm_86`). About 8.5 GB of dense weights live on the card (the 1.5 GiB token
+  embedding is in pinned RAM), with the attention state and a working area; what is left holds the most-used experts.
+- **Routed experts**: 44.6 GiB, resident: the most-used in VRAM (about 11 GiB), the rest in pinned RAM
+  (about 34 GiB) copied to the card when routed, moved between the two as routing shifts.
 - **RAM**: 64 GB for every expert to be resident. Windows lets a process pin only about its free memory less 7 to
   10 GB, so that needs about 47 GB free at startup. With less, the server pins what fits and reads the rest from
   the model file when they are routed (partial residency, a little slower); when it cannot pin even about

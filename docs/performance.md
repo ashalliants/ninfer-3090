@@ -17,30 +17,35 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
-## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B, first figures (2026-12-21)
+## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B (2026-12-22)
 
-Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 10 GB of dense weights
-live on the card. The 44.6 GiB of routed experts are **resident**: the most-used in VRAM, the rest in pinned
-RAM read over PCIe in place, each record moved between the two as routing shifts, so a decode round runs as one
-CUDA graph with no host synchronization. When the RAM cannot pin them all, the startup pins what fits and the
+Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 8.5 GB of dense weights
+live on the card (the 1.5 GiB token embedding is in pinned RAM). The 44.6 GiB of routed experts are **resident**:
+the most-used in VRAM, the rest in pinned RAM, each record moved between the two as routing shifts. A MoE block's
+routed records that are in RAM are copied into VRAM staging slots with many reads in flight before the experts
+run, rather than read in place, so a decode round still runs as one CUDA graph with no host synchronization. When the RAM cannot pin them all, the startup pins what fits and the
 GPU faults the rest in from the model file as they are routed (partial residency). Below that the experts are
 read through a pinned file cache, as before.
 
 Served through `run.bat nemochonk` (4 lanes, 32,768 tokens of context each, 2,048-token prefill chunks), native
 Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two server sessions, each
-fresh; the throttle state was sampled every 2 s with no thermal or power-cap flag (peak 64 C). Greedy, effort
+fresh; the throttle state was sampled every 2 s with no thermal or power-cap flag (peak 65 C). Greedy, effort
 `low`, 400-token answers to different questions:
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| resident (all 44.6 GiB, 3,157 records in VRAM) | **32.4 tok/s** (36.5 decode on the 400-token answer) | **30.3-30.5 tok/s** | 7.9 |
-| file-backed, 20 GiB cache (before this change, 8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
+| resident, staged misses (2026-12-22; 3,606 records in VRAM) | **36.8-37.1 tok/s** (38.5-38.7 decode on the 400-token answer) | **50.0 tok/s** | 13.1-13.2 |
+| resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
+| file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-TTFT is 0.35-0.8 s for one 22-36-token prompt and 1.9-2.2 s for four arriving together. Greedy output matches
+TTFT is 0.23-0.7 s for one 22-36-token prompt and 1.4-1.7 s for four arriving together. Greedy output matches
 `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt in both sessions.
 
-Four lanes do not yet add throughput over one: each lane's different question routes different experts, and
-about 30% of a round's routed records then come from pinned RAM over PCIe. The move budget is what decides it.
+Staging the misses is most of the gain: below the engine (`ninfer_nemochonk_decode_bench`, real prompts, 128
+rounds after 256, the same build with `--staging 0` against the default 32, ABBA), one lane went from 27.95 /
+25.42 to 24.27 / 23.84 ms a round and four lanes with different questions from 105.4 / 105.8 to 74.8 / 75.5 ms
+(37.9 to 53.2 tok/s in total). The pinned embedding gave the experts 449 more VRAM frames. About 30% of a
+four-lane round's routed records still come from pinned RAM over PCIe; the move budget decides how many.
 Below the engine (`ninfer_nemochonk_decode_bench`, one prompt per lane), 8, 64, 128 and 256 promotions a round
 give 36%, 56%, 70% and 73% of routed records in VRAM and 190, 140, 108 and 117 ms a round, so 128 is the
 default. One lane needs 32 to 40 a round: 18.1-18.6 ms a round (54-55 tok/s) on the capital prompt, 27 ms on a longer
