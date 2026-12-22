@@ -203,6 +203,8 @@ measured for `qsa/attention_wide_hmma.cu`:
   53.9 / 53.6 / 53.3 / 52.7, 45K 56.5 / 54.2 / 50.7 / 54.5. Both 2K on legs were slower than
   both off legs. On an 80-SM V100, the one-row tensor-core cap stays at 20 and the CUDA-core
   cap moves from 41 to 40. Multiple rows can change the tensor-core count on either device.
+  See the [80-SM results](../tesla-v100.md#int8-attention-split-caps-on-an-80-sm-v100) for all
+  four batch sizes, including the slower cases.
 - QK takes the Hadamard-rotated query in FP16 (per row, scaled by a power of two so its absmax
   lands in [2^7, 2^8)) against the key codes widened exactly to FP16, summed per 64-group in FP32
   and scaled by the group scale in FP32. PV folds the value scale into the probability,
