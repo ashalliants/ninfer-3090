@@ -60,7 +60,8 @@
 // allocations repeat call for call, and every grid and workspace depends only on B and on host values fixed for the
 // forward: such a call passes the slot capacity (max_context) to dsa_select as max_keys instead of its rows' own
 // bound, so one graph serves every position. Prefill and mixed calls run eagerly, as does every call in file-backed
-// mode. NINFER_NEMOCHONK_PROFILE=1 times the stages of decode calls.
+// mode. A verify call is captured per rows, columns and longest row in the same way (at most 24 such shapes) and a draft
+// call per rows and depth. NINFER_NEMOCHONK_PROFILE=1 times the stages of decode calls.
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -163,7 +164,7 @@ public:
     [[nodiscard]] std::size_t checkpoint_bytes() const noexcept override;
     // The shape of the last call (a captured decode graph is keyed by its rows).
     [[nodiscard]] CallShape last_shape() const noexcept;
-    // Whether decode calls run as CUDA graphs (resident mode, not turned off), whether the last call replayed or
+    // Whether decode, verify and draft calls run as CUDA graphs (resident mode, not turned off), whether the last call replayed or
     // captured one, and how many are captured.
     [[nodiscard]] bool graphs_enabled() const noexcept;
     [[nodiscard]] bool last_call_graphed() const noexcept;

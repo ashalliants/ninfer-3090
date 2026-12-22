@@ -34,8 +34,8 @@
 // The drafts are argmax picks, so taking the target's sample where they differ keeps sampling exact. A row's
 // licensed tokens are its accepted drafts and that last sample; the forward keeps the columns the Engine commits.
 // A lane under a grammar, or with one token of budget left, drafts nothing that round. With adaptive_drafting (the
-// default) a round drafts only while drafting measures faster for its row count (draft_policy.h); otherwise every
-// round drafts.
+// default) only a round of at most drafting_rows rows drafts, and only while drafting measures faster
+// (draft_policy.h); otherwise every round drafts. Drafts unlikely to be accepted are not verified (draft_min_joint).
 //
 // Not here, each refused or reported as absent the way qwen4_exp's Program does for what it lacks: the
 // context cache and the context store (a stored or shared prefix), pausing, vision, prompt grafts,

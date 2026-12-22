@@ -340,6 +340,12 @@ but slower than plain decoding. No speed figures are published yet: the first me
   256 heads and a 4 x 128 indexer) are checked at load (`check_kernel_support`). The DSA selection's workspace scores a
   call's columns in as few groups as fit in 256 MiB (every column of a chunk at the default 8,192 positions, 256 at
   262,144), since each group re-reads the slot's whole indexer-key store.
+- **One lane's bits, whatever runs beside it.** Every kernel of a decode call gives a column the bits it has alone, the
+  DSA mixers included: `dsa_select` and `dsa_attention` take `column_order` in decode calls, since the attention otherwise
+  sums more keys to a block the more columns it has, and FP32 sums depend on that. Until 2026-12-22 they did not, so
+  three or more lanes gave other last bits than one, and greedy answers parted: four 400-token answers served together
+  all differed from the same prompts served alone, and all four are the same text since
+  (`ninfer_nemochonk_dsa_test`, "column order").
 - **DSA top-k near ties.** The indexer scores a group of 16 or more columns on the tensor cores and smaller groups on
   the SIMT path, which sum in different FP32 orders, so a key whose score is nearly tied with the 2,048th may be
   selected for a token when it is decoded and not when the same token is prefilled (or the reverse). Decode and
