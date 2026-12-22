@@ -23,8 +23,8 @@ import shutil
 import sys
 from pathlib import Path
 
-if os.environ.get("CUDA_VISIBLE_DEVICES", None) != "":
-    sys.exit("make_runtime_fixture: run with CUDA_VISIBLE_DEVICES= (CPU only)")
+if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("", "-1"):  # Windows cannot set an empty variable
+    sys.exit("make_runtime_fixture: run with CUDA_VISIBLE_DEVICES=-1 (CPU only)")
 
 import torch  # noqa: E402
 

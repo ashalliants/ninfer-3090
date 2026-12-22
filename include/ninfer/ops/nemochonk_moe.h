@@ -228,4 +228,48 @@ struct NemochonkStaging {
 void nemochonk_stage_misses(const Tensor& ids, const Tensor& table, const NemochonkStaging& staging, Tensor& out_table, int copy_blocks,
                             cudaStream_t stream);
 
+/** The most frames and experts a bank nemochonk_cache_experts takes (its one block scores the frames in shared memory). */
+inline constexpr int kNemochonkCacheMaxFrames = 8192;
+
+/**
+ * The device state of an inclusive expert cache: a record has a home in mapped RAM, a copy in a device frame, or both.
+ * One without a home (home 0) is always in a frame. Keys are bank * E + expert. All pointers are device memory; the
+ * caller initialises table = home and frame_key = -1, except for the records without a home (table = their frame,
+ * frame_key = their key), and the rest 0. At most frame_count - E records may lack a home.
+ */
+struct NemochonkExpertCache {
+    std::uint64_t* table            = nullptr; // [banks * E] where to read each record: its frame, else its home
+    std::uint64_t* home             = nullptr; // [banks * E] each record's mapped RAM address (16-byte aligned), 0: none
+    const std::uint64_t* frames     = nullptr; // [frame_count] each frame's address (16-byte aligned)
+    std::int32_t* frame_key         = nullptr; // [frame_count] the record each frame holds, -1: none
+    float* count                    = nullptr; // [banks * E] uses, decayed to the record's last use
+    std::uint32_t* used             = nullptr; // [banks * E] the step of its last use
+    std::uint32_t* clock            = nullptr; // [1] steps (calls of this Op)
+    std::uint64_t* copies           = nullptr; // [3 * E] scratch: the step's sources, its destinations, where what those hold goes first (0: nowhere)
+    std::uint32_t* copy_count       = nullptr; // [1] scratch
+    std::uint64_t* stats            = nullptr; // [3] distinct records routed, of those the ones already in a frame, homes swapped
+    int frame_count                 = 0;       // E <= frame_count <= kNemochonkCacheMaxFrames
+    std::uint64_t record_bytes      = 0;       // a multiple of 16
+    float half_life                 = 0;       // of a count, in steps; positive
+};
+
+/**
+ * Brings the routed records of bank `bank` into device frames (models/nemochonk/execution/resident_experts.h). Over
+ * the call's routed ids (contiguous I32 [top_k, T]; entries outside [0, E) ignored), one step:
+ *
+ *   every distinct routed record:  count = count * 2^(-(step - used) / half_life) + 1, used = step
+ *   every one without a frame takes the frame of the lowest score among those not holding a routed record of this
+ *   call (free frames first, ties to the lower key), score = count * 2^(-age / half_life) / age, age = step - used;
+ *   the record that leaves is read from its home again (nothing to copy back), the new one is copied home -> frame
+ *   when the one that leaves has no home, it takes the home of the most-used (count * 2^(-age / half_life), ties to the
+ *   higher key) record that was in a frame before the call and still is, and its bytes are copied there; that record is
+ *   the one without a home from then on, so the homes gather under the records that do leave
+ *
+ * so afterwards every routed entry of `table` names a frame holding the record's bytes. The victims do not depend on
+ * thread timing; which of a step's missing records lands in which of them may. A record is copied once a miss. Two
+ * launches of fixed grids (`copy_blocks` blocks copy); graph capturable. E <= 4096, banks * E <= 2^19.
+ */
+void nemochonk_cache_experts(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                             cudaStream_t stream);
+
 } // namespace ninfer::ops

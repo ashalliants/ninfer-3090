@@ -9,11 +9,14 @@
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
-//                                 [--staging N]
+//                                 [--staging N] [--routes FILE] [--exclusive]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
-// rounds as CUDA graphs; it needs RAM for every other record.
+// rounds as CUDA graphs. Every record is pinned with the frames as a device-run cache of them, or with --exclusive (or when
+// too few can be pinned) a record is in a frame or in RAM. --routes (resident) writes every decode round's routed ids,
+// warm-up included, for offline studies of the frame policy: I32 header [banks, experts, top_k, lanes], then
+// [banks][lanes][top_k] a round.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -45,10 +48,10 @@ namespace {
 struct Args {
     std::string artifact;
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
-    bool resident = false, profile = false;
+    bool resident = false, profile = false, exclusive = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
-    std::string prompt_ids;
+    std::string prompt_ids, routes;
     std::uint64_t slot_mib = 0; // resident mode: pin at most this much RAM for slots (0: every record; partial if less)
     std::int32_t staging = -1; // resident mode's staging slots (-1: the default; 0: read RAM records in place)
     std::uint32_t moves = 0, admissions = 0, spare = 0; // resident mode's move budgets per call and spare slots (0: the defaults) // a file of whitespace-separated token ids: every lane's prompt (random ids otherwise)
@@ -75,6 +78,8 @@ Args parse(int argc, char** argv) {
         else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
         else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
         else if (arg == "--prompt-ids") { a.prompt_ids = next(); }
+        else if (arg == "--exclusive") { a.exclusive = true; }
+        else if (arg == "--routes") { a.routes = next(); }
         else if (arg == "--moves") { a.moves = std::stoul(next()); }
         else if (arg == "--admissions") { a.admissions = std::stoul(next()); }
         else if (arg == "--spare") { a.spare = std::stoul(next()); }
@@ -157,10 +162,12 @@ int main(int argc, char** argv) try {
         forward             = std::make_unique<nc::Forward>(*model, *resident, limits, stream);
         const std::uint32_t frames = static_cast<std::uint32_t>(vram_budget(free_vram()) / resident->slot_bytes());
         // A pin that fails part way keeps what it got, less 4 GiB, as a partial placement.
-        nc::ResidentSlotBudget budget{.max_slots = static_cast<std::uint32_t>((args.slot_mib << 20) / resident->slot_bytes()),
+        nc::ResidentSlotBudget budget{.inclusive = !args.exclusive,
+                                      .max_slots = static_cast<std::uint32_t>((args.slot_mib << 20) / resident->slot_bytes()),
                                       .partial_on_failure = true, .give_back_bytes = 4ULL << 30};
         if (args.slot_mib != 0 && budget.max_slots == 0) { budget.max_slots = 1; } // refused below the minimum, not "every record"
         resident->allocate(std::min<std::uint32_t>(frames, resident->keys()), budget);
+        if (!resident->pin_note().empty()) { std::printf("%s\n", resident->pin_note().c_str()); }
         const auto t0 = std::chrono::steady_clock::now();
         resident->load([](std::uint64_t, std::uint64_t) {}, stream);
         cudaStreamSynchronize(stream);
@@ -219,6 +226,16 @@ int main(int argc, char** argv) try {
         next[lane] = sample(logits.data(), vocab, rng.back());
     }
 
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> routes(nullptr, &std::fclose);
+    std::vector<std::int32_t> routed_ids;
+    if (!args.routes.empty()) {
+        if (!resident) { throw std::invalid_argument("--routes needs --experts resident"); }
+        routes.reset(std::fopen(args.routes.c_str(), "wb"));
+        if (!routes) { throw std::runtime_error("cannot write " + args.routes); }
+        const std::int32_t header[4] = {std::int32_t(model->expert_banks().size()), std::int32_t(config.moe.experts), std::int32_t(config.moe.top_k),
+                                        std::int32_t(args.lanes)};
+        std::fwrite(header, sizeof(header), 1, routes.get());
+    }
     const auto round = [&] {
         std::vector<nc::ForwardRow> rows;
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
@@ -226,6 +243,10 @@ int main(int argc, char** argv) try {
         }
         const ninfer::Tensor& out = forward->run(rows);
         download(out, logits.size());
+        if (routes) {
+            resident->last_routes(std::int32_t(args.lanes), routed_ids);
+            std::fwrite(routed_ids.data(), sizeof(std::int32_t), routed_ids.size(), routes.get());
+        }
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
             next[lane] = sample(logits.data() + std::size_t(lane) * vocab, vocab, rng[lane]);
         }
@@ -258,9 +279,16 @@ int main(int argc, char** argv) try {
     if (resident) {
         const auto s = resident->stats();
         const double routed = double(s.routed - before.routed);
+        if (resident->inclusive()) {
+            std::printf("inclusive cache: %u frames, %.1f%% of routed records already there, %.1f copied in a round (%.0f MB), %.2f homes swapped, %u records without a home\n", resident->frames(),
+                        routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0, (routed - double(s.hits - before.hits)) / args.rounds,
+                        (routed - double(s.hits - before.hits)) / args.rounds * double(resident->slot_bytes()) / 1e6,
+                        double(s.home_swaps - before.home_swaps) / args.rounds, resident->keys() - resident->slots());
+        } else {
         std::printf("resident: %.1f%% of routed records in VRAM frames, %.1f promotions, %.1f demotions and %.1f drops a round\n",
                     routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0, double(s.promotions - before.promotions) / args.rounds,
                     double(s.demotions - before.demotions) / args.rounds, double(s.drops - before.drops) / args.rounds);
+        }
         if (resident->partial()) {
             std::printf("partial: %u of %u records in RAM slots; %.2f faults (%.2f records) and %.2f ms serving them a round\n", resident->slots(),
                         resident->keys() - resident->frames(), double(s.fault_requests - before.fault_requests) / args.rounds,

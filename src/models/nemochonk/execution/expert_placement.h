@@ -94,6 +94,12 @@ public:
     // The fewest slots a partial placement takes: one bank's experts (a call may route them all, and none of them
     // may be evicted for another), the records that may be in transit, the spare slots and one to evict.
     [[nodiscard]] static std::uint32_t min_partial_slots(std::uint32_t experts, std::uint32_t moves_per_call, std::uint32_t spare_slots) noexcept;
+    // The inclusive placement (resident_experts.h): the most records that may lack a home in RAM and stay in frames: half
+    // of the frames, which keeps room for the records that come and go, and never so many that a block's experts do not fit.
+    [[nodiscard]] static constexpr std::uint32_t max_homeless(std::uint32_t frames, std::uint32_t experts) noexcept {
+        if (frames <= experts) { return 0; }
+        return frames / 2 < frames - experts ? frames / 2 : frames - experts;
+    }
     // Whether some records stay in the file (fewer slots than slots_needed).
     [[nodiscard]] bool partial() const noexcept { return partial_; }
 

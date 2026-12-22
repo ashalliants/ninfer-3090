@@ -16,6 +16,7 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::runtime;
+using ninfer::models::nemochonk::ExpertPlacement;
 
 int failures = 0;
 
@@ -199,6 +200,31 @@ void expert_mode() {
     const NemochonkResidentFit roomy = nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, 56ULL << 30, kNemochonkResidentHeadroomBytes, min_partial);
     check(roomy.fits() && !roomy.fits_partial() && choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, roomy).max_slots == 0,
           "when every record fits, the placement is full");
+
+    // A home in RAM for every record when that fits beside the headroom: preferred. With less RAM up to max_homeless records
+    // go without; beyond that it is the placement above.
+    const std::uint64_t inclusive_room = all + kNemochonkResidentHeadroomBytes;
+    const auto with_homes = [&](std::uint64_t available, std::uint64_t frame_bytes) {
+        return nemochonk_resident_fit(kKeys, kRecord, frame_bytes, available, kNemochonkResidentHeadroomBytes, min_partial, 512);
+    };
+    const NemochonkExpertChoice homes = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room, 10ULL << 30));
+    check(homes.resident && homes.inclusive && homes.max_slots == kKeys && has(homes.reason, "every record in pinned RAM"), "every record pinned when it fits");
+    const NemochonkExpertChoice short_of = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room - 1, 10ULL << 30));
+    check(short_of.resident && short_of.inclusive && short_of.max_slots == kKeys - 1 && has(short_of.reason, (std::to_string(kKeys - 1) + " records in pinned RAM").c_str()),
+          "a byte short: one record without a home");
+    const std::uint64_t homeless = ExpertPlacement::max_homeless(static_cast<std::uint32_t>((10ULL << 30) / kRecord), 512);
+    const NemochonkExpertChoice fewest = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room - homeless * kRecord, 10ULL << 30));
+    check(fewest.inclusive && fewest.max_slots == kKeys - homeless, "the most records without a home");
+    const NemochonkExpertChoice exclusive = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room - homeless * kRecord - 1, 10ULL << 30));
+    check(exclusive.resident && !exclusive.inclusive, "a byte less: each record in one place");
+    check(ExpertPlacement::max_homeless(512, 512) == 0 && ExpertPlacement::max_homeless(600, 512) == 88 &&
+              ExpertPlacement::max_homeless(3638, 512) == 1819,
+          "a block's experts always fit beside the records without a home");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(64ULL << 30, 511 * kRecord)).inclusive &&
+              choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(64ULL << 30, 512 * kRecord)).inclusive,
+          "the cache holds at least one block's experts");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(64ULL << 30, 64ULL << 30)).inclusive, "VRAM for every record: no homes needed");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::File, with_homes(64ULL << 30, 10ULL << 30)).resident, "file still wins over the homes");
 
     // The headroom decides at the margin; no VRAM means every record pinned; VRAM for every record pins nothing.
     const std::uint64_t pinned = host64.pinned_bytes;

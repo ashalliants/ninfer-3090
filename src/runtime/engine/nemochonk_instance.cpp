@@ -125,7 +125,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         const std::uint64_t frame_budget =
             vram_override.value_or(nemochonk_expert_vram_estimate(free_before, need.dense, need.state, need.checkpoints, need.workspace, resident_extra));
         choice = choose_nemochonk_expert_mode(mode, nemochonk_resident_fit(keys, slot_bytes, frame_budget, ram_after_weights(),
-                                                                           wanted.ram_headroom_bytes, min_partial));
+                                                                           wanted.ram_headroom_bytes, min_partial, config.moe.experts));
     }
     const std::uint64_t minimum_cache = dsv4_min_expert_cache_bytes(strides, config.moe.experts, limits.columns(), config.moe.top_k);
     if (!banks.empty() && !choice.resident) {
@@ -187,14 +187,14 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         const std::uint64_t used     = need.checkpoints + graphs;
         const std::uint64_t frame_budget = vram_override.value_or(dsv4_expert_vram_bytes(free_now > used ? free_now - used : 0));
         const NemochonkResidentFit fit = nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical,
-                                                                wanted.ram_headroom_bytes, min_partial);
+                                                                wanted.ram_headroom_bytes, min_partial, config.moe.experts);
         std::string fallback;
         try {
             choice = choose_nemochonk_expert_mode(mode, fit); // the real numbers, now the forward exists
             // A pin the OS refuses part way keeps what it got, less the headroom, as a partial placement.
             if (choice.resident) {
                 instance->resident_experts->allocate(
-                    fit.frames, {.max_slots = choice.max_slots, .partial_on_failure = true, .give_back_bytes = wanted.ram_headroom_bytes});
+                    fit.frames, {.inclusive = choice.inclusive, .max_slots = choice.max_slots, .partial_on_failure = true, .give_back_bytes = wanted.ram_headroom_bytes});
             }
         } catch (const std::runtime_error& error) {
             if (mode == NemochonkExpertMode::Resident) {
@@ -208,6 +208,13 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         if (choice.resident) {
             log("routed experts: " + choice.reason);
             const auto& placed = *instance->resident_experts;
+            if (!placed.pin_note().empty()) { log("resident experts: " + placed.pin_note()); }
+            if (placed.inclusive()) {
+                log("resident experts: " + std::to_string(placed.frames()) + " VRAM frames (" + dsv4_gib(placed.frame_bytes()) + ") cache " +
+                    std::to_string(placed.slots()) + " of " + std::to_string(placed.keys()) + " records pinned in RAM (" + dsv4_gib(placed.pinned_bytes()) + ")" +
+                    (placed.slots() < placed.keys() ? "; the others stay in VRAM" : ""));
+            }
+            if (choice.inclusive && !placed.inclusive()) { log("resident experts: too few records could be pinned to cache them; each has one place, a VRAM frame or RAM"); }
             if (placed.partial()) {
                 log("resident experts: " + std::to_string(placed.frames()) + " records in VRAM frames (" + dsv4_gib(placed.frame_bytes()) + "), " +
                     std::to_string(placed.slots()) + " RAM slots pinned (" + dsv4_gib(placed.pinned_bytes()) + ") for the " +
