@@ -1174,7 +1174,7 @@ every flag above stays. A B B A against MTP2, 2026-12-05, 200 W, no thermal thro
 The first two rows are seed 7; the 8-seed rows are one reply per prompt for each of 8 seeds (sampled output depends
 on the drafts, so one seed is one trajectory). Greedy (byte-identical answers): code 187.2 against 148.9, maths 253.6
 against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter costs 239 expert-cache frames (77.5% of the experts cached instead of
-79.8%). One request at a time: two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
+79.8%). One request at a time by default (`NINFER_CONCURRENCY=N` takes up to eight, with MTP instead of DFlash2): two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
 (a second lane gives up MTP), 118.5 with `--mtp-rows-verify` (MTP kept for both rows, identical answers), against
 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. Details in the
 [maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
