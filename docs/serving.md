@@ -3863,7 +3863,7 @@ An 18,000-token message sent once, then sent again with one word changed:
   number of tokens reused.
 - **What it costs.** Each anchor holds one State image and competes with other conversations'
   checkpoints for cache space, so with many conversations it may push some out. That case has not
-  been measured, which is why anchors are off by default.
+  been measured. Anchors are off by default.
 - **Greedy wording can change** when anchors are turned on or N changes, even with nothing cached,
   because prefill may be cut in different places. Keep the setting the same when comparing outputs.
 
