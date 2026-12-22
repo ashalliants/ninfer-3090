@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/card_profile.h"
 #include "ninfer/object_store.h"
 
 #include <array>
@@ -971,20 +972,12 @@ struct ModelSuspendOptions {
 // it is not a quality trade there -- +0.007% perplexity against the A16 reference on a V100, 7.6x
 // faster -- and the integer routes it replaces run emulated mma; elsewhere it is the int8 trade
 // and stays opt-in. Keyed on the build's target, which every in-tree consumer of this header shares.
-#if defined(NINFER_SM70)
-inline constexpr bool kPrefillCublasDefault = true;
-#else
-inline constexpr bool kPrefillCublasDefault = false;
-#endif
+inline constexpr bool kPrefillCublasDefault = kCardProfile.prefill_cublas;
 
 // Whether EngineOptions::verify_a8 starts on: the int8-activation dp4a streaming GEMV exists only
 // in sm_70 builds (ops/linear/common/stream_dp4a.cuh), where it keeps speculative verify widths at
 // the cost of the weight stream; the setting is inert elsewhere.
-#if defined(NINFER_SM70)
-inline constexpr bool kVerifyA8Default = true;
-#else
-inline constexpr bool kVerifyA8Default = false;
-#endif
+inline constexpr bool kVerifyA8Default = kCardProfile.verify_a8;
 
 struct EngineOptions {
     std::filesystem::path artifact_path;

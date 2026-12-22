@@ -7,6 +7,7 @@
 #include "runtime/engine/context_cache/prefix_index.h"
 #include "runtime/engine/context_cache/recovery_loss.h"
 #include "runtime/engine/context_cache/types.h"
+#include "ninfer/card_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -609,11 +610,9 @@ public:
                                               std::uint32_t frontier,
                                               bool inherit_private = true) {
         auto demand = demand_priority(base.prefix_shortlist_key(frontier));
-        // extended_demand: Volta builds only (volta-revival port); other cards price a capture by its own
-        // position's demand, as before the port.
-#if defined(NINFER_SM70)
-        if (!demand.reused) { demand = extended_demand(owner, base, frontier); }
-#endif
+        if constexpr (kCardProfile.price_extended_dialogue) {
+            if (!demand.reused) { demand = extended_demand(owner, base, frontier); }
+        }
         // A recurrent continuation's heat can rank its owner, but a new optional point
         // has not itself demonstrated repeat demand. Its added coverage remains bounded.
         auto priority = demand;

@@ -129,7 +129,7 @@ auto q5_projection_output(Tensor& first, Tensor& second) {
 // 8, measured. split4 beats the grouped c8 tile that used to be routed at these widths by 5.9% at
 // width 7 and 13.2% at width 8, with the two spreads disjoint at both, and collapses at 9 on a
 // register cliff. The route table now sends {1,8} to IndependentDirectFixed and the c8 band is
-// gone. Numbers and method are in q4_q5_gdn_input_plan.cpp; the reason 9 collapses is on
+// gone. Numbers and method are in q4_q5_gdn_input_routes.h; the reason 9 collapses is on
 // launch_q5_split4_exact below. simt_r8_c8 keeps widths 9..15, which the route table does not
 // reach but the schedule bench does.
 constexpr std::int32_t kQ5Split4LastCols = 8;
