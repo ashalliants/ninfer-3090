@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 32 tok/s for one stream, 30 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, MTP speculation opt-in with `--spec mtp` and slower than plain decoding on an RTX 3090; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 32 tok/s for one stream, 30 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -142,8 +142,9 @@ NemoChonk is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend
 ## Runtime
 
 `ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type` `nemochonk_text`) and
-serves it with one to eight lanes (`--max-concurrency`, 4 when not given), no context cache and no
-speculation (the MTP layer is converted but not loaded). No speed figures are published yet: the first measurements
+serves it with one to eight lanes (`--max-concurrency`, 4 when not given) and no context cache. MTP speculation
+(`--spec mtp --draft-tokens 1-4`, [below](#mtp-speculation)) is off unless asked for: on an RTX 3090 it is exact
+but slower than plain decoding. No speed figures are published yet: the first measurements
 (below, under Tests) ran beside other GPU work.
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
@@ -295,7 +296,8 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   easily at the default context (above); 1 for every other model. An explicit `--max-concurrency` always wins.
 - **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
   (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4 (except
-  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec`,
+  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec` other than `mtp`, `--draft-tokens` without it,
+  `--spec mtp` with file-backed experts (served without speculation, with a log line),
   vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this route would
   ignore.
 - **Tests.** `ninfer_nemochonk_plan_test` (header only, host-only: the options, the lanes, the memory arithmetic and
@@ -353,8 +355,51 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   copy another 0.4 GB, so four lanes take about four times one lane's round and add no throughput. More VRAM for
   frames (a shorter context) or misses staged on the copy engines rather than read in place are the levers; the
   second is not tried yet.
-- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; MTP speculation (the
-  layer is in the artifact); decode rows folded into prefill steps; the PCIe levers above.
+- <a id="mtp-speculation"></a>**MTP speculation** (`--spec mtp --draft-tokens N`, N from 1 to 4; resident experts
+  only). The forward drafts with the MTP layer (`draft()`: argmax of the MTP head, chained N steps), verifies a row of
+  the last token and its drafts in one call (`verify()`: logits for every column, a GDP state snapshot after each
+  column) and rolls a row back to its accepted prefix (`keep()`); every call also runs the MTP layer's lag pass, which
+  stores its K/V for the positions just processed. The Program (shared with DeepSeek-V4) samples each verified column
+  in order with the request's own sampling and accepts a draft only when the sample equals it, so the output is the
+  one plain decoding gives, sampled or greedy. Rows under a grammar and rows with one token of budget left do not
+  draft. `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`) keeps an average of tokens per millisecond for
+  drafting and for plain rounds at each lane count and drafts only while drafting is faster, trying the other kind
+  every 32 rounds. Tests: `ninfer_nemochonk_forward_test` (verify columns equal decode calls bit for bit, rollback,
+  checkpoints, draft logits against the fixture's golden), `ninfer_nemochonk_program_test` (a fake forward whose
+  drafts are wrong every third time: commits, budgets, cancellation, the policy), `ninfer_nemochonk_plan_test`.
+- **Why MTP loses on an RTX 3090** (Windows, resident, 2026-12-22, idle card; bench on a real prompt, p0, one lane).
+  Served, one stream, a 400-token answer: 36.5 tok/s plain against 25.7 drafting 2 always, 30.3 drafting 1, and the
+  policy 3-14% below plain; four streams 30.0 tok/s in total plain, 27-28 with the policy. A copy task accepting
+  94-96% of its drafts only breaks even. The bench's breakdown:
+
+  | Call (p0, one lane, 128 moves) | ms |
+  |---|---:|
+  | plain decode round, CUDA graph / eager | 25.8 / 28.8 |
+  | verify of 2 / 3 tokens (eager) | 40.1 / 51.3 |
+  | MTP round, 1 draft: verify + draft (1.61 tokens) | 45.1 + 4.7 |
+  | MTP round, 2 drafts: verify + drafts (1.95 tokens) | 58.6 + 9.2 |
+
+  Each verified column costs about 11 ms, 45% of a plain round; Flash-Next's costs 3.4 ms, 27% of its round
+  ([PR 13](flash-next-plan.md#pr-13-measurements)). The difference is how much of the expert set the card holds. The
+  MXFP4 records are 3.34 MB and the frames hold about 3,200 of 14,336 (22%), so on real text 16-20% of routed records
+  are read over PCIe in place and the LFRU policy promotes about 70 records a token to keep the rest in VRAM
+  (Flash-Next: about half its records in VRAM, 97% hits, 2-3 promotions a token). A smaller move budget is slower,
+  not faster (moves 4 / 16 / 32 / 64 / 128: 40 / 69 / 80 / 81 / 84% hits, 49.1 / 34.9 / 27.5 / 26.7 / 25.8 ms a
+  plain round): the moves pay for themselves, and a plain round is already PCIe-bound. A column's routed records,
+  mostly not the first column's, bring their own misses and promotions, so each column costs nearly what a token does. The bench's
+  `--mtp` on long greedy runs (80 against 50 tok/s on the capital prompt) is no guide: degenerate repeating output
+  routes into records already in VRAM. Scoring drafts over the first 32,768 ids only lowered acceptance (2.57
+  tokens a round from 2.81) for no gain, and was dropped.
+  The same profile with a synchronisation after every stage (`--profile`) gives 33.0 ms for a 2-token verify against
+  29.7 for a round (experts +4.0 ms, GDP +0.5): unsynchronised, a verify loses about 7 ms more to something running
+  beside it, which is not yet explained (the move copies are the suspect, but fewer moves are slower overall).
+  What would make MTP pay is more of the expert set in VRAM or cheaper misses: a smaller expert format (records of
+  about 1.7 MB would double the frames' share), the 1.6 GB BF16 token embedding moved to pinned RAM (Flash-Next's
+  `--hot-embedding-rows`: about 480 more frames), misses staged on the copy engines rather than read in place
+  (Flash-Next measured in-place reads 2.4x slower), a smaller draft head (each draft step reads the 1.6 GB BF16
+  head), and graphed verify and draft calls (about 3 ms a call).
+- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; decode rows folded into
+  prefill steps; the PCIe levers above, which are also what MTP speculation needs ([below](#mtp-speculation)).
 
 ## Running the reference
 
