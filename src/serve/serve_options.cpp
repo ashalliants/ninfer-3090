@@ -7,6 +7,7 @@
 #include "models/qwen3_5/lossy_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/speculative_options.h"
+#include "ninfer/card_profile.h"
 
 #include <cctype>
 #include <cerrno>
@@ -1316,11 +1317,7 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.flash_next.prefill_cpu_share = parse_share(require_value("--prefill-cpu-share"));
         } else if (arg == "--prefill-cpu-max-columns") {
             const int columns = parse_nonnegative_int(require_value("--prefill-cpu-max-columns"), "prefill-cpu-max-columns");
-#if defined(NINFER_SM70)
-            constexpr int kMaxColumns = 256;  // ops::offloaded_moe::kMaxCpuSplitColumns on sm_70
-#else
-            constexpr int kMaxColumns = 64;
-#endif
+            constexpr int kMaxColumns = kCardProfile.cpu_split_columns; // ops::offloaded_moe::kMaxCpuSplitColumns
             if (columns < 1 || columns > kMaxColumns) {
                 throw std::invalid_argument("--prefill-cpu-max-columns must be 1.." + std::to_string(kMaxColumns));
             }

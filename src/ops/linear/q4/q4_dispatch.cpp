@@ -1,6 +1,7 @@
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q4/q4_shapes.h"
 #include "ops/linear/common/stream_tokens_sm70.h"
+#include "ninfer/card_profile.h"
 #include <array>
 #include <stdexcept>
 
@@ -28,10 +29,7 @@ constexpr std::array kShapes{
     ShapeEntry{3456, 1152, select_q4_n3456_k1152},
     ShapeEntry{4304, 1152, select_q4_n4304_k1152},
 };
-} // namespace
 
-#if defined(NINFER_SM70)
-namespace {
 // Decode (T = 1) on sm_70. On sm_86 the attention and GDN projections run T = 1 through the ksplit
 // tensor-core schedule, which beats the one-row-per-CTA GEMV there. Volta emulates mma.sync
 // (ops/common/volta_compat.cuh), and that costs about three times the weight stream those shapes
@@ -45,15 +43,14 @@ Q4Launch volta_decode_launch(std::int32_t n, std::int32_t k) {
     return nullptr;
 }
 } // namespace
-#endif
 
 Q4Launch select_q4_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     if (t <= 0) throw std::invalid_argument("q4 linear: T must be positive");
-#if defined(NINFER_SM70)
-    if (t == 1) {
-        if (const Q4Launch launch = volta_decode_launch(n, k)) return launch;
+    if constexpr (kCardProfile.stream_small_t) {
+        if (t == 1) {
+            if (const Q4Launch launch = volta_decode_launch(n, k)) return launch;
+        }
     }
-#endif
     for (const auto& entry : kShapes) {
         if (entry.n == n && entry.k == k) return entry.select(t);
     }
@@ -69,10 +66,10 @@ void q4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolic
                  cudaStream_t stream) {
     // The table admits the shape and policy whichever kernel runs.
     const auto launch = select_q4_launch(weight.n, weight.k, x.ne[1], policy);
-#if defined(NINFER_SM70)
     // 2..64 tokens: the streaming GEMV, not the tables' emulated small-T mma (stream_tokens_sm70.h).
-    if (try_launch_q4_stream_tokens(x, weight, out, stream)) return;
-#endif
+    if constexpr (kCardProfile.stream_small_t) {
+        if (try_launch_q4_stream_tokens(x, weight, out, stream)) return;
+    }
     launch(x, weight, out, stream);
 }
 } // namespace ninfer::ops::detail

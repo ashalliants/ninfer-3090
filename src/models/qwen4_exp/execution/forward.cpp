@@ -12,6 +12,7 @@
 
 #include "core/side_stream_delay.h"
 
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/argmax_probability.h"
 #include "ninfer/ops/cast.h"
@@ -111,14 +112,12 @@ Tensor swiglu(const LinearParameters& gate, const LinearParameters& up, const Li
     Tensor g = tensors.alloc(DType::BF16, {I, T});
     Tensor u = tensors.alloc(DType::BF16, {I, T});
     project_pair(x, gate, up, g, u, scratch, s, ggml_decode_mma);
-#if defined(NINFER_SM70)
-    // Volta (volta-revival port): the fused SwiGLU + Q8_0 down projection (linear_swiglu_q8_k512 serves sm_70 only).
-    if (lora == nullptr && !ggml_decode_mma && down.weight.qtype == QType::GGML_Q8_0 && I == 512 &&
+    // The fused SwiGLU + Q8_0 down projection (linear_swiglu_q8_k512 serves sm_70 only).
+    if (kCardProfile.q8_fused_swiglu_down && lora == nullptr && !ggml_decode_mma && down.weight.qtype == QType::GGML_Q8_0 && I == 512 &&
         ops::allows_a8(down.policy) && T >= 1 && T <= 16) {
         Tensor out = tensors.alloc(DType::BF16, {H, T});
         if (ops::linear_swiglu_q8_k512(g, u, down.weight, out, s)) { return out; }
     }
-#endif
     Tensor product = tensors.alloc(DType::BF16, {I, T});
     ops::silu_mul(g, u, product, s);
     Tensor out = tensors.alloc(DType::BF16, {H, T});
@@ -1479,13 +1478,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             // otherwise; the tap then copies the same ids. When staging is bypassed (full VRAM cache)
             // and precast is active on Qwen4 decode/verify, piggyback precast onto the idle SMs of
             // route_dispatch_256_kernel so precast_kernel takes 0 ms!
-            // Volta only (volta-revival port): moe_route_dispatch_precast's fused route is sm_70's.
-#if defined(NINFER_SM70)
-            constexpr bool kFusedPrecast = true;
-#else
-            constexpr bool kFusedPrecast = false;
-#endif
-            if (kFusedPrecast && moe_precast_input_ && experts_.staging_slots == 0 &&
+            // moe_route_dispatch_precast's fused route is sm_70's.
+            if (kCardProfile.moe_fused_precast && moe_precast_input_ && experts_.staging_slots == 0 &&
                 H == ops::offloaded_moe::kQwen4A3bShape.hidden && T <= ops::kMoeRouteDispatchColumns &&
                 E <= 256 && K * T <= 128) {
                 const DeviceSpan q_span = work_->alloc_bytes(static_cast<std::size_t>(T) * H);
@@ -1537,12 +1531,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         // channel's max_job_columns (--prefill-cpu-max-columns), slots permitting. When the stream
         // covers every miss (no cold set left out), keep the configured share_num/share_den so the
         // CPU can still assist on RAM-backed small-column experts without stage_kernel fallback.
-        // (Volta only, volta-revival port: other cards take every miss as before.)
-#if defined(NINFER_SM70)
-        const bool keep_share = stream->covers_all();
-#else
-        const bool keep_share = false;
-#endif
+        // Without moe_keep_cpu_share the CPU takes every miss.
+        const bool keep_share = kCardProfile.moe_keep_cpu_share && stream->covers_all();
         if (cpu && cpu_leg == &experts_.prefill_cpu && !keep_share) {
             source.cpu.share_num = 1;
             source.cpu.share_den = 1;

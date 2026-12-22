@@ -5,6 +5,8 @@
 // channel (ops::MoeCpuChannel), and the oracle the GPU test checks the published MissRequest
 // against.
 
+#include "ninfer/card_profile.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -22,12 +24,8 @@ inline constexpr int kMaxCpuJobColumns = 8;
 // columns takes cpu_job_slots(w) consecutive request slots of kMaxCpuJobColumns columns each (the
 // last one the rest), which the CPU computes as separate jobs of the same expert. Every column's
 // output is the same bits in any grouping, so splitting changes no result.
-// Volta (volta-revival port, NINFER_SM70): 256; other cards 64. Mirrors offloaded_moe::kMaxCpuSplitColumns.
-#if defined(NINFER_SM70)
-inline constexpr int kMaxCpuSplitJobColumns = 256;
-#else
-inline constexpr int kMaxCpuSplitJobColumns = 64;
-#endif
+// The same limit as offloaded_moe::kMaxCpuSplitColumns.
+inline constexpr int kMaxCpuSplitJobColumns = kCardProfile.cpu_split_columns;
 
 // Request slots of a job of `columns` columns.
 constexpr int cpu_job_slots(int columns) { return (columns + kMaxCpuJobColumns - 1) / kMaxCpuJobColumns; }

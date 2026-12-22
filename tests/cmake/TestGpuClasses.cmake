@@ -29,6 +29,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
   ninfer_nemochonk_tokenizer_test
+  ninfer_card_profile_test
   ninfer_chunked_reservation_test
   ninfer_stream_a8_registration_test
   ninfer_cli_dispatch_test

@@ -3,6 +3,7 @@
 // src/ops/qsa/qsa_select.cu (Apache-2.0).
 
 #include "ops/linear/common/sm70_tensor_core.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/qsa.h"
 
 #include "ops/qsa/launch.h"
@@ -190,18 +191,16 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
     // The scratch holds a group's score rows, one of the bound's blocks a column. Under the caller's
     // own bound the rows are shorter and the same scratch takes more columns a group: each score CTA
     // then stages its 16 columns' queries once for many block tiles instead of one or two, and a
-    // 15,360-column call of a 30K prompt is 8 launches of each kernel instead of 120. Volta only
-    // (volta-revival port): other cards keep fixed kQsaSelectGroupColumns groups under the envelope.
+    // 15,360-column call of a 30K prompt is 8 launches of each kernel instead of 120. Without
+    // qsa_groups_fill_scratch, groups stay kQsaSelectGroupColumns wide under the envelope.
     QsaExecutionEnvelope bound = envelope;
-#if defined(NINFER_SM70)
-    if (positions_end != 0) { bound.max_visible_keys = positions_end; }
-    const std::size_t row = static_cast<std::size_t>(qsa_score_stride(bound)) * sizeof(float);
-    const auto fit        = static_cast<std::int32_t>(std::min<std::size_t>(bytes / row, static_cast<std::size_t>(tokens)));
-    const std::int32_t group = std::max(kQsaSelectGroupColumns, fit / kQsaSelectGroupColumns * kQsaSelectGroupColumns);
-#else
-    (void)bytes;
-    const std::int32_t group = kQsaSelectGroupColumns;
-#endif
+    std::int32_t group         = kQsaSelectGroupColumns;
+    if constexpr (kCardProfile.qsa_groups_fill_scratch) {
+        if (positions_end != 0) { bound.max_visible_keys = positions_end; }
+        const std::size_t row = static_cast<std::size_t>(qsa_score_stride(bound)) * sizeof(float);
+        const auto fit = static_cast<std::int32_t>(std::min<std::size_t>(bytes / row, static_cast<std::size_t>(tokens)));
+        group = std::max(kQsaSelectGroupColumns, fit / kQsaSelectGroupColumns * kQsaSelectGroupColumns);
+    }
     auto* scores = static_cast<float*>(span.data);
     for (std::int32_t begin = 0; begin < tokens; begin += group) {
         const std::int32_t columns = std::min(group, tokens - begin);

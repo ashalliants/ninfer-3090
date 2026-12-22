@@ -94,6 +94,11 @@ ninfer_add_op_test(ninfer_ggml_linear_registry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear_registry.cpp"
   LIBRARIES ninfer_core)
 
+# Host-only: every card's profile and column-route tables, whichever card the build serves.
+ninfer_add_op_test(ninfer_card_profile_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_card_profile.cpp"
+  LIBRARIES ninfer_core)
+
 # Host-only: the GGML linears' affine Q4_K/Q5_K arithmetic (ggml_linear_emulation.h, both routes)
 # against ggml's decode and an FP64 oracle at every registered Q4_K/Q5_K problem.
 ninfer_add_op_test(ninfer_ggml_linear_affine_test NEEDS_SOURCE_DIR
