@@ -503,6 +503,11 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
     timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
     const double seconds  = seconds_between(start, Clock::now());
     for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
+    if (drafting != 0) {
+        double licensed = 0;
+        for (std::size_t r = 0; r < B; ++r) { licensed += counts[r]; }
+        draft_policy_.observe(B, true, seconds * 1e3, licensed);
+    }
     return open_pending(slots, std::span<const TokenId>(tokens.data(), B * stride), std::span<const bool>(failed.data(), B),
                         std::span<const bool>(numerical.data(), B), timing, stride, std::span<const std::int32_t>(counts.data(), B));
 }
@@ -621,7 +626,9 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
     }
     const std::span<const std::uint32_t> slots(row_slots.data(), sequences.size());
     try {
-        if (draft_tokens_ != 0) { return decode_speculative(slots, budgets, masks, start); }
+        if (draft_tokens_ != 0 && (!options_.adaptive_drafting || draft_policy_.draft(slots.size()))) {
+            return decode_speculative(slots, budgets, masks, start);
+        }
         runtime::ExecutionTiming timing;
         const auto wait = Clock::now();
         run_forward(std::span<const SlotRun>(runs.data(), sequences.size()));
@@ -635,6 +642,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
         timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
         const double seconds  = seconds_between(start, Clock::now());
         for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
+        if (draft_tokens_ != 0) { draft_policy_.observe(slots.size(), false, seconds * 1e3, static_cast<double>(slots.size())); }
         return open_pending(slots, std::span<const TokenId>(tokens.data(), slots.size()), std::span<const bool>(failed.data(), slots.size()),
                             std::span<const bool>(numerical.data(), slots.size()), timing);
     } catch (...) {

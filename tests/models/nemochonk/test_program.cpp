@@ -229,6 +229,7 @@ private:
 dsv4::ProgramOptions options(std::uint32_t chunk = 4, std::string name = "NemoChonk", std::uint32_t drafts = 0) {
     dsv4::ProgramOptions out;
     out.draft_tokens         = drafts;
+    out.adaptive_drafting    = false; // speculation(): every round drafts; draft_policy() covers the choice
     out.max_context          = 256;
     out.prefill_chunk        = chunk;
     out.token_domain         = kDomain;
@@ -663,6 +664,32 @@ void speculation() {
           "finish reports the request's speculation");
 }
 
+// The adaptive choice over synthetic timings: drafting at 2.5 tokens in 35 ms against one in 19 ms wins and runs
+// except for one plain round in every 24; at 1.6 tokens in 52 ms against one in 27 ms it loses and runs only as the
+// exploring round; a change of content flips it back.
+void draft_policy() {
+    dsv4::DraftPolicy policy;
+    const auto run = [&](int rounds, double spec_ms, double spec_tokens, double plain_ms) {
+        int drafted = 0;
+        for (int i = 0; i < rounds; ++i) {
+            const bool d = policy.draft(1);
+            policy.observe(1, d, d ? spec_ms : plain_ms, d ? spec_tokens : 1.0);
+            drafted += d ? 1 : 0;
+        }
+        return drafted;
+    };
+    check(policy.draft(1), "the first round drafts");
+    const int fast = run(240, 35, 2.5, 19);
+    check(fast >= 220 && fast < 240, "drafting that measures faster runs, with a plain round now and then");
+    check(policy.speculative_rate(1) > policy.plain_rate(1), "and its estimate leads");
+    const int slow = run(480, 52, 1.6, 27);
+    check(slow < 60, "drafting that measures slower stops, but for the exploring rounds");
+    check(policy.speculative_rate(1) < policy.plain_rate(1), "and its estimate falls behind");
+    const int back = run(240, 35, 2.5, 19);
+    check(back >= 180, "drafting starts again when the content makes it pay");
+    check(policy.draft(3), "each row count has its own estimates (four lanes start by drafting)");
+}
+
 } // namespace
 
 int main() {
@@ -673,6 +700,7 @@ int main() {
     prefill_steps();
     single_lane_messages();
     speculation();
+    draft_policy();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

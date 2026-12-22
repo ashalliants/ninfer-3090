@@ -33,12 +33,15 @@
 // sample equals the next draft accepts it and goes on, the first that differs ends the row with its own sample.
 // The drafts are argmax picks, so taking the target's sample where they differ keeps sampling exact. A row's
 // licensed tokens are its accepted drafts and that last sample; the forward keeps the columns the Engine commits.
-// A lane under a grammar, or with one token of budget left, drafts nothing that round.
+// A lane under a grammar, or with one token of budget left, drafts nothing that round. With adaptive_drafting (the
+// default) a round drafts only while drafting measures faster for its row count (draft_policy.h); otherwise every
+// round drafts.
 //
 // Not here, each refused or reported as absent the way qwen4_exp's Program does for what it lacks: the
 // context cache and the context store (a stored or shared prefix), pausing, vision, prompt grafts,
 // log-probabilities. docs/maintainer/dsv4-flash-plan.md, docs/maintainer/nemochonk-model.md ("Runtime").
 
+#include "models/dsv4/program/draft_policy.h"
 #include "models/dsv4/program/sequence_forward.h"
 #include "models/dsv4/program/prefix_reuse.h"
 #include "models/dsv4/program/host_sampling.h"
@@ -324,6 +327,8 @@ struct ProgramOptions {
     // Speculation: the drafts a decode round verifies after each lane's last token, 0 (off) to the forward's
     // max_drafts() (and below kMaxRowTokens).
     std::uint32_t draft_tokens = 0;
+    // Draft only while it measures faster (DraftPolicy); off: every decode round drafts.
+    bool adaptive_drafting = true;
 };
 
 class Program {
@@ -536,6 +541,7 @@ private:
     std::size_t pending_rows_ = 0;
     std::optional<std::uint32_t> binding_; // the slot whose binding the next poll_context completes
     std::uint32_t draft_tokens_ = 0;
+    DraftPolicy draft_policy_;
     std::vector<float> host_logits_; // token_domain per column: (draft_tokens + 1) per lane
     std::vector<std::uint32_t> mask_words_;
 };
