@@ -34,7 +34,8 @@ struct ExecutionCore {
     DeviceContext& device;
     const execution::Parameters& parameters;
     WorkspaceArena& work;
-    LinearAttentionStatePool& linear_attention;
+    // Null when the model has no Linear Attention layer (Muse Glimmer).
+    LinearAttentionStatePool* linear_attention;
     const GdnReplayRecords* replay_records;
     qwen3_5::RoundState& io;
     Tensor& prefill_hidden;

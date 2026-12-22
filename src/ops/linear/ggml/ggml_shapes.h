@@ -169,12 +169,60 @@ inline constexpr GgmlLinearShape kGgmlLinearShapes[] = {
     {QType::GGML_Q4_K, 2048, 512, true},
     {QType::GGML_Q8_0, 2048, 512, true},
     {QType::GGML_Q2_0, 2048, 512, true},
+    // Muse Glimmer 1.5 (Meta's INT4 QAT weights re-encoded exactly as Q4_K by tools/convert/glimmer.py),
+    // hidden 6656, query width 4096, key/value width 256, SwiGLU 19968. The attention input is one parent of
+    // query, key, gate and value rows (4096 + 256 + 4096 + 256; the converter's first packing group),
+    // which attn_input_proj runs whole (kGgmlAttentionInputShapes). The attention output and the down
+    // projection feed a post-norm before the residual add, so they run as Linear; LinearAdd is
+    // registered too, at no extra instances. The gate/up parent runs through linear_swiglu
+    // (kGgmlSwigluShapes); its halves are registered for a model that projects them apart.
+    {QType::GGML_Q4_K, 8704, 6656, false},
+    {QType::GGML_Q4_K, 6656, 4096, true},
+    {QType::GGML_Q4_K, 39936, 6656, false},
+    {QType::GGML_Q4_K, 19968, 6656, false},
+    {QType::GGML_Q4_K, 6656, 19968, true},
+    // ... and its vocabulary head, which the Qwen3.5 model code runs through Linear (BF16 logits) at
+    // decode, verify, MTP and scoring widths. 202048 rows are 1578.5 MMQ tiles: the wide route
+    // computes the last tile partially.
+    {QType::GGML_Q4_K, 202048, 6656, false},
+    // Nanbeige dense projections (NB-015: load-time BF16->Q8_0 requantization): query (and the
+    // lm head's K), key/value, output projection, gate/up, and the down projection (K=10752).
+    {QType::GGML_Q8_0, 6144, 3072, false},
+    {QType::GGML_Q8_0, 1024, 3072, false},
+    {QType::GGML_Q8_0, 3072, 6144, false},
+    {QType::GGML_Q8_0, 10752, 3072, false},
+    {QType::GGML_Q8_0, 3072, 10752, false},
+    {QType::GGML_Q8_0, 166144, 3072, false},
 };
+
+// The Q4_K shapes the small-T route (ggml_q4k_small_t.cu) takes at verify widths, 2 to
+// kGgmlQ4kSmallTMaxTokens columns: Muse Glimmer 1.5's, where it was measured (RTX 3090, a whole
+// verify layer at 8 columns 854 -> 383 us) and its KL divergence checked. Above 16 columns (the
+// verify batch of several requests) it takes only shapes of whole 128-row tiles, so the head keeps
+// the MMQ route there (ggml_q4k_small_t_supported). The prefill Q4_K GEMM
+// (ggml_q4k_gemm.cu) takes the same shapes beyond kGgmlQ4kSmallTMaxTokens columns, all but the
+// 202048-row head, which is not whole 128-row tiles and keeps MMQ there. Its sums run in another
+// order than the dp4a GEMV's, so another model's Q4_K linears join only once measured the same way;
+// until then they keep their routes and their numerics.
+struct GgmlQ4kSmallTShape {
+    std::int32_t n;
+    std::int32_t k;
+};
+inline constexpr GgmlQ4kSmallTShape kGgmlQ4kSmallTShapes[] = {
+    {8704, 6656}, {6656, 4096}, {39936, 6656}, {19968, 6656}, {6656, 19968}, {202048, 6656}};
+
+[[nodiscard]] constexpr bool ggml_q4k_small_t_registered(std::int32_t n, std::int32_t k) {
+    for (const auto& shape : kGgmlQ4kSmallTShapes) {
+        if (shape.n == n && shape.k == k) { return true; }
+    }
+    return false;
+}
 
 // The K values the decode kernels (ggml_mmvq_launch, ggml_mma_decode_launch) compile instances for:
 // both chains list exactly these. A registered shape whose K is missing is a compile error here
 // rather than a runtime refusal.
-inline constexpr std::int32_t kGgmlCompiledKs[] = {512, 640, 1280, 2048, 2304, 2560, 4096, 5120, 6144, 8192, 14336};
+inline constexpr std::int32_t kGgmlCompiledKs[] = {512,  640,  1280, 2048, 2304,  2560, 3072, 4096,
+                                                    5120, 6144, 6656, 8192, 10752, 14336, 19968};
 
 [[nodiscard]] constexpr bool ggml_every_registered_k_is_compiled() {
     for (const auto& shape : kGgmlLinearShapes) {
@@ -264,6 +312,73 @@ inline constexpr GgmlPairShape kGgmlPairShapesQ8[] = {{8192, 4096, 2048}, {512, 
 [[nodiscard]] constexpr bool ggml_pair_registered(QType first, QType second, std::int32_t n, std::int32_t k) {
     return ggml_pair_registered(first, second, n, n, k);
 }
+
+// attn_input_proj's GGML single-parent form: one parent of query, key, gate and value rows (in that
+// order, query_rows + kv_rows + query_rows + kv_rows of them) over `hidden` inputs, run as one Linear
+// of the whole parent and split into the four destinations. Muse Glimmer 1.5's attention input.
+struct GgmlAttentionInputShape {
+    QType format;
+    std::int32_t query_rows;
+    std::int32_t kv_rows;
+    std::int32_t hidden;
+};
+inline constexpr GgmlAttentionInputShape kGgmlAttentionInputShapes[] = {{QType::GGML_Q4_K, 4096, 256, 6656}};
+
+[[nodiscard]] constexpr bool ggml_attention_input_registered(QType format, std::int32_t query_rows,
+                                                             std::int32_t kv_rows, std::int32_t hidden) {
+    for (const auto& shape : kGgmlAttentionInputShapes) {
+        if (shape.format == format && shape.query_rows == query_rows && shape.kv_rows == kv_rows &&
+            shape.hidden == hidden) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The registered attention input whose parent has `parent_rows` rows of `hidden` inputs, or nullptr.
+[[nodiscard]] constexpr const GgmlAttentionInputShape* ggml_attention_input_parent(QType format,
+                                                                                   std::int32_t parent_rows,
+                                                                                   std::int32_t hidden) {
+    for (const auto& shape : kGgmlAttentionInputShapes) {
+        if (shape.format == format && 2 * (shape.query_rows + shape.kv_rows) == parent_rows &&
+            shape.hidden == hidden) {
+            return &shape;
+        }
+    }
+    return nullptr;
+}
+
+// linear_swiglu's GGML form: a gate/up parent ([gate_up_rows, k], gate rows then up rows) run as one
+// Linear into a plane, then SwiGLU over its two halves. Muse Glimmer 1.5's MLP.
+struct GgmlSwigluShape {
+    QType format;
+    std::int32_t gate_up_rows;
+    std::int32_t k;
+};
+inline constexpr GgmlSwigluShape kGgmlSwigluShapes[] = {{QType::GGML_Q4_K, 39936, 6656}};
+
+[[nodiscard]] constexpr bool ggml_swiglu_registered(QType format, std::int32_t gate_up_rows, std::int32_t k) {
+    for (const auto& shape : kGgmlSwigluShapes) {
+        if (shape.format == format && shape.gate_up_rows == gate_up_rows && shape.k == k) { return true; }
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool ggml_fused_parents_are_linears() {
+    for (const auto& shape : kGgmlAttentionInputShapes) {
+        if (!ggml_linear_registered(shape.format, 2 * (shape.query_rows + shape.kv_rows), shape.hidden, false)) {
+            return false;
+        }
+    }
+    for (const auto& shape : kGgmlSwigluShapes) {
+        if (shape.gate_up_rows % 2 != 0 || !ggml_linear_registered(shape.format, shape.gate_up_rows, shape.k, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(ggml_fused_parents_are_linears(),
+              "every GGML attention-input and SwiGLU parent runs as a registered Linear");
 
 // projection_fp32's GGML head form (the vocabulary head [V, hidden], FP32 logits): the output head
 // formats of the packs, each through the decode route's instances at the models' hidden sizes

@@ -93,6 +93,10 @@ Omitted thinking and effort options use the selected template's defaults. `--no-
 `--reasoning-effort none` requests disabled thinking; other effort values cannot be combined with
 `--no-thinking`. The template interprets the selected effort.
 
+Muse Glimmer 1.5 cannot turn thinking off. With `--no-thinking` or `--reasoning-effort none` it runs at
+its lowest effort, `low`, and may still reason before it answers. The CLI prints a warning when the
+selected chat template has no way to disable thinking.
+
 `--thinking-budget N` places a positive upper bound on accepted model-origin tokens while the
 new-turn Qwen thinking block remains open. If the model has not emitted `</think>` at that exact
 boundary, Engine appends [Qwen's canonical early-close guidance](https://github.com/QwenLM/Qwen3/blob/main/docs/source/getting_started/thinking_budget.md)
@@ -220,10 +224,11 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--dspark-adaptive on\|off` | Inkling-2 `--spec dspark`: each round drafts 1 to `--draft-tokens`, the count recent acceptance and measured round costs favour; `off` drafts `--draft-tokens` every round. Only speed changes | `on` |
 | `--dspark-window auto\|N` | Inkling-2 `--spec dspark` only (refused otherwise, `auto` included): the drafter's global layer attends over the last N context positions (`0`: the whole context; else at least the drafter's sliding window). Only the drafts change, never the output. `auto` keeps the whole context when it fits beside `--max-context` and falls back to 32768, then 16384 | `auto` |
 | `--draft-model DIR` | `--spec dflash2` with Inkling-2 or Qwen4-35B-A3B only (refused otherwise): drafts with a DFlash2 drafter read from its Hugging Face release directory (`config.json` and `model.safetensors`). Inkling-2: Inco's (`incoai/Inkling-2-Mini-DFlash2`) in DSpark's place, with DSpark's round options and defaults. Qwen4-35B-A3B: RadixArk's (`RadixArk/Qwen4-35B-A3B-Dflash2`) beside MTP, with MTP's options (`--mtp-joint-acceptance`, `--cpu-verify-misses`, ...), `--draft-tokens 7` and `--draft-min-p` (default 0.5); one request at a time. `--draft-tokens` 1 to 7; only the speed changes, never the output. See [Speculative decoding](#speculative-decoding) | unset |
-| `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`) | unset |
+| `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`; NemoChonk `--spec mtp`: `1..4`, required, and `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused) | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
-| `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2` or `--spec mtp` (on Qwen4-35B-A3B beside its DFlash2 drafter, or beside MTP alone): when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run at one or two lanes in a round (one lane with `--spec mtp` on the qwen3_5 program; Qwen4-35B-A3B MTP copies at one lane, or at several lanes only in rounds a row decodes alone). Qwen4-35B-A3B copies up to 7 tokens a round on an RTX 3090 and 15 on a Tesla V100, which keeps greedy output bit for bit the plain decode's; see [Speculative decoding](#n-gram-copy-drafting) | `0` (off) |
-| `--adaptive-draft-tokens 0\|3` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above 3: a second, narrower neural round (3 drafts) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [Adaptive draft window](#adaptive-draft-window) | `0` (off) |
+| `--ngram-draft-tokens 0\|15` | Copy up to 15 tokens from earlier request text. Qwen3.5-family MTP copies only in single-request rounds. DFlash2 can copy with one or two requests. Qwen4 has separate limits for each backend. See [n-gram copy drafting](cli.md#n-gram-copy-drafting). | `0` (off) |
+| `--adaptive-draft-tokens 0\|N` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [Adaptive draft window](#adaptive-draft-window) | `0` (off) |
+| `--draft-tree auto\|on\|off` | Muse Glimmer with `--spec dflash2`: a greedy request's round verifies the best tree of the drafter's candidates (as many as the chain had drafts, at the same verify width) instead of one chain, and accepts the longest branch the target agrees with. Every token is still the target's own choice; the text can differ from a chain run at a near-tie, as it can between draft lengths. Sampled, penalised and constrained requests keep the chain. `auto` uses it where it is supported (BF16 KV cache, one device); `on` refuses to start elsewhere; `off` keeps the chain. Measured on an RTX 3090: 12-16% faster greedy decode; see [DFlash maintainer notes](maintainer/dflash.md#tree-verification) | `auto` |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |
 | `--ngram-min-match N` | tokens the end of the text must match before a copy is proposed, `4..64` | `12` |
 | `--prefill-cublas` | hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [performance](performance.md)). Inkling-2 (with `--prefill-math tc`): the loop controllers and router run as FP32 cuBLAS SGEMMs and each chunk's busiest experts (512 or more routed positions) as FP16 cuBLAS GEMMs on exactly decoded weights, and layers 20-23's other BF16-bank experts on the tensor-core kernels instead of per-expert cuBLAS calls; the result stays at the FP32-reordering noise floor, and `--prefill-math fp32` is unaffected (see [the Inkling-2 notes](maintainer/inkling2-model.md#cublas-prefill---prefill-cublas)) | off; **on** in an `sm_70` (V100) build, where the integer kernels are emulated ([tesla-v100.md](tesla-v100.md)) |
@@ -249,7 +254,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--greedy` | exact argmax decoding, independent of the thinking options | off |
 | `--temperature F` | sampling temperature override | registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
-| `--top-k N` | top-k-threshold override (`0..20`; zero selects the top-20 cap) | registered model/mode default |
+| `--top-k N` | top-k-threshold override (`0..64`; zero selects the top-64 cap) | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
 | `--presence-penalty F` | presence-penalty override | registered model/mode default |
 | `--frequency-penalty F` | frequency-penalty override | registered model/mode default (`0`) |
@@ -411,7 +416,7 @@ test, changed one line of an answer; on the V100 every verify op is column-exact
 edited Python file decodes at 437-439 tok/s and a shell script at 532-537, against 280-297 and 330-344 with 7-token
 rounds; see [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b).
 
-With `--spec mtp` the same flag adds copy rounds at one lane (mixed speculation). The MTP draft
+On the Qwen3.5 program with `--spec mtp` the same flag adds copy rounds at one lane (mixed speculation). The MTP draft
 heads and the copy rounds share the verify path: a copy round verifies the 15 copied tokens in one
 16-column pass, any other round is the ordinary MTP round of the batch's draft window, and the MTP
 heads still propose the next round's drafts at the end of a copy round, so an ordinary round can follow it. A copy is
@@ -448,9 +453,10 @@ the ones that return their input.
 
 A DFlash2 round costs the same whatever number of its drafts are live (the captured graph runs every
 column), and a wide window wastes time when most drafts are rejected: on a low-acceptance workload
-K = 3, 7 and 12 decode at 58.9, 53.2 and 46.1 tokens/s. `--adaptive-draft-tokens 3` (with
-`--spec dflash2` and `--draft-tokens` above 3) captures a second 3-draft round next to the
-configured one. Before each round the engine reads every request's recent acceptance (the drafts
+K = 3, 7 and 12 decode at 58.9, 53.2 and 46.1 tokens/s. `--adaptive-draft-tokens N` (with
+`--spec dflash2` and `--draft-tokens` above N) captures a second N-draft round next to the
+configured one: 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer, whose
+verify linears cost a step more above 8 columns. Before each round the engine reads every request's recent acceptance (the drafts
 accepted against the drafts offered, weighted toward the last ten rounds) and runs the window that
 commits more tokens per second of round time. It leaves a window only for one at least 5% better and
 only after eight rounds, so acceptance sitting at the crossover does not flap; requests in the same
@@ -471,6 +477,12 @@ round share one graph, so a mixed batch rarely favours the narrow one, and the r
 0.2% of the fixed window. It also changes greedy output when it switches (the verify pass runs at a
 different width, as between a fixed K = 3 and K = 7, which differ on all three prompts), so do not
 use it where a byte-stable answer matters. Details in TODO.md.
+
+Muse Glimmer 1.5 (RTX 3090, greedy, n-gram copies at 15, `--reasoning-effort low`, one lane) gains
+more, because its verify cost steps at 8 columns: `--draft-tokens 15 --adaptive-draft-tokens 7`
+decoded a code prompt at 194 tok/s and a prose prompt at 104, against 180 and 82 at a fixed 15 and
+168 and 101 at a fixed 7 (measured before the drafter moved to Q4_K; today's figures are in
+[performance](performance.md)). See [the Glimmer notes](maintainer/glimmer-model.md).
 
 ## CUDA synchronization
 

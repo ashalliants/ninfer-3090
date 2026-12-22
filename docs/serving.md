@@ -116,7 +116,7 @@ set NINFER_MODEL=K:\ninfer-models\qwen4exp\qwen4exp-iq2xs-mtp-vision.ninfer
 scripts\run.bat qwen38-flash-next
 ```
 
-That launcher profile runs `ninfer-serve <model> --max-concurrency 1 (2 with NINFER_CONCURRENCY=2) --max-context 32768
+That launcher profile runs `ninfer-serve <model> --max-concurrency 1 (N with NINFER_CONCURRENCY=N) --max-context 32768
 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024`, the only serving shape this release
 supports, adding `--spec mtp --draft-tokens 3` when the model is `qwen4exp-iq2xs-mtp.ninfer` or
 `qwen4exp-iq2xs-mtp-vision.ninfer` (the artifacts with the MTP drafter) and `--vision` when it is a
@@ -133,7 +133,7 @@ this build, so the launcher keeps them off and `NINFER_VISION=on` is an error th
 [Which build to choose](../README.md#which-flash-next-build) has the measured differences. What is
 different from the Qwen3.5 models:
 
-- **One request at a time by default; two lanes opt-in** (`--max-concurrency 2`, `NINFER_CONCURRENCY=2` in the launcher). `--max-concurrency` above 2, `--kv-dtype` other than `int8`,
+- **One request at a time by default; up to eight opt-in** (`--max-concurrency N`, `NINFER_CONCURRENCY=N` in the launcher; only two have been measured on Flash-Next). `--max-concurrency` above 8, `--kv-dtype` other than `int8`,
   `--spec dflash|dflash2`, `--ngram-draft-tokens`, `--draft-context-rows`, `--graft`, `--auto-host-cache` and the load-time
   weight flags are refused at startup with the flag to change.
 - **Images** (`--vision`, an artifact converted with `--mmproj`; otherwise startup refuses with that
@@ -339,14 +339,14 @@ These options belong to Flash-Next. A Qwen3.5, 3.6 or 3.8 dense model refuses an
 | `--no-hc-int8` | keep the BF16 mixers where the model makes int8 copies by default (Qwen4-35B-A3B on sm_80+): the output then matches a build without them bit for bit. Refused beside `--hc-int8` or `--hc-fused-read` | off |
 | `--ngram-flag-wait` | run each decode round of a request decoding alone (and each MTP verification) as one CUDA graph instead of two. Today the layers before the first n-gram (PLE) layer run as one graph while the CPU reads the round's n-gram rows from the volume, then the CPU uploads them and launches the rest as a second graph. With this flag the whole round is launched at once: a one-thread kernel before the PLE layer waits on the GPU until the CPU has read the rows into pinned memory and set a flag, then the graph copies them in and runs the rest. The same kernels on the same data, so the output is designed to stay bit for bit unchanged. The first plain round and the first verification of each width on each lane, once per server run, still run as before (they set the kernels up). Two-lane rounds (two requests decoding together), `--no-cuda-graph` and `CUDA_LAUNCH_BLOCKING=1` keep the two parts (with launches serialized, as also under compute-sanitizer, a round waiting for the CPU would always time out: do not combine this flag with compute-sanitizer). The GPU waits by spinning on a host flag inside the round; on Windows with a display attached a long wait could trip the driver's 2 s watchdog (TDR). If the CPU does not set the flag within 1 s the request ends with an error (nothing from that round is committed). PR 11 measured +1.2% for the two-graph split this replaces. Measured on an RTX 3090 (2026-11-11), `fn-decode-mtp`: bit for bit unchanged (greedy ids and MTP rounds/drafts/acceptances identical in every run), B/A median +1.53%, 7 of 12 positive, range -11.84%..+18.85% -- a wash on this card, same order as the pre-existing noise band, not a clear win or loss | off (two graphs around the row read) |
 | `--ggml-decode-mma` | run the dense GGML layers (attention and GDN projections, the shared expert) of every call of at most 8 columns (decode steps, MTP drafts and verification, two-lane rounds) on the int8 tensor cores: 16 weight rows by 8 columns per `mma.sync` instruction, the weights streamed through shared memory with `cp.async` (IQ3_S decoded from shared memory), instead of the dp4a GEMV. The same A8 cast of the activations and the same exact integer products, but the scale terms are summed in a different fixed order, so the output changes slightly (FP32 rounding only; a column still does not depend on the batch width). The shared-expert gate/up and the attention key/value pairs run as two projections instead of one paired launch. Prefill, the output head and the routed experts are unchanged. Covers every dense format of the packs (IQ4_XS, IQ3_S, Q6_K, Q5_K, Q4_K, IQ4_NL, Q8_0, Q2_0). Every GGML projection it moves must be 16-byte aligned: startup refuses a misaligned artifact, naming the flag. The hyper-connection mixers, FP8 and NVFP4 GDN layers and NVFP4 SwiGLU refuse the policy outright. Designed to work with two lanes, MTP, vision (the vision tower runs its own code, which the option does not touch) and `--partial-ram-residency` (it touches only the dense layers). Measured on an RTX 3090 (2026-11-11): the served decode path runs `ggml_mma_decode_kernel` with the flag on and not off (confirmed by `nsys`), as designed. Per-shape timing at T = 1, 2, 4, 8 across 164 (problem, T) combinations found the tensor-core route slower than dp4a on 41 of them, every one a shape with 2560 on one side (IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K at [512,2560]/[640,2560]/[2560,6144]/[6144,2560]/[10240,2560]/[12288,2560], plus IQ4_NL, Q2_0 and Q8_0 at [2560,640]) -- so this option is a mixed bag on this card rather than a clean win, and picking it needs a per-shape policy, not a blanket flag. The engine-bench decode A/B on `fn-decode-mtp` (every call, not per-shape) confirms the net effect is a loss there too: B/A median -5.46%, 1 of 12 positive, range -19.63%..+0.61%, and (expected for a numerics change) greedy ids and MTP stats both differ run to run; quality (KLD) is still unmeasured this session, no llama.cpp base file | off (dp4a) |
-| `--max-concurrency 1\|2` | requests that decode in the same rounds (two lanes: see below) | 1 |
+| `--max-concurrency 1..8` | requests that decode in the same rounds (two lanes: see below) | 1 |
 
 Two lanes (`set NINFER_CONCURRENCY=2`, opt-in): a second request no longer waits for the first. Two requests
 decode in the same rounds (plain, without MTP: speculation runs only while one request is decoding), and a lane's
 prefill calls run between the other lane's decode rounds, so it pauses for up to one call (about 1.7 s per
 4,096-token call). On the spike's eight-conversation agent burst it finished 6.5% sooner and cut the mean time to
 first token by 19%, which is less than the 1.15x aggregate decode the design aimed for
-([measurements](maintainer/flash-next-plan.md#pr-16-two-lanes)). One lane stays the default; three or more are refused.
+([measurements](maintainer/flash-next-plan.md#pr-16-two-lanes)). One lane stays the default; three to eight are accepted but have not been measured on this model.
 
 ### A default expert state
 
@@ -1535,7 +1535,7 @@ The endpoint supports:
   processing without generation, and omitting both applies the
   [default output limit](#default-output-limit);
 - `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
-- the compatible `top_k` (`0..20`) and `min_p` (`0..1`) sampler extensions;
+- the compatible `top_k` (`0..64`; 0 means no limit, which is the 64-token cap) and `min_p` (`0..1`) sampler extensions;
 - the NInfer `relaxed_drafting` extension (a number in `[0,1]`, `true` for 0.5, `false` for
   exact), which CHANGES THE OUTPUT DISTRIBUTION; see [Relaxed drafting](#relaxed-drafting);
 - up to four non-empty stop strings, applied to both reasoning and answer output;
@@ -1976,6 +1976,9 @@ values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) reach the template o
 - `minimal` and `low` run as `low`;
 - `medium` and `high` run as `high`;
 - `xhigh` and `max` run as `xhigh`.
+
+Muse Glimmer 1.5 cannot turn thinking off: `none`, `minimal`, `--no-thinking` and
+`enable_thinking: false` all run as `low`, so a reply may still contain reasoning.
 
 `--reasoning-effort minimal|low|medium|high|xhigh|max` sets the effort of every thinking-enabled
 request that states none on any endpoint, collapsed onto the same rungs. A request effort
@@ -3271,8 +3274,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--admission-affinity` | when a lane is free, let a waiting request whose prompt resumes a prefix already held on the GPU (a cached checkpoint it may take over, or one its own session left, with no copy from Host memory) start ahead of older waiters (counted by `ninfer_admission_overtakes_total`); each waiter can be passed this way at most four times, separately from the ordinary bypass allowance. Only the eight waiters behind the head are considered. Qwen3.5 and Flash-Next; no effect with `--no-prefix-reuse`. Not run on a GPU yet | off |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` |
 | `--prefill-chunk N` | text-prefill chunk | `1024`; Inkling-2: the widest of 2048, 1024, 512 and 256 that fits beside `--max-context` with 256 MiB to spare (prefix reuse resumes at a multiple of the chunk). At 262,144 with `--spec dspark --vision` that is 2048, the prefix-reuse snapshot being in pinned host memory ([fit](maintainer/inkling2-model.md#context-with-dspark-and-vision)) |
-| `--progress-anchor-tokens N` | during a long prefill, keep a private checkpoint every N tokens (a multiple of `--prefill-chunk`; needs prefix reuse; each request keeps its newest four) so a paused request that loses its snapshot replays from the nearest checkpoint instead of from the start. Each checkpoint costs one State image; Qwen3.5-family models only | `0` (off) |
-| `--progress-anchors-shared` | with `--progress-anchor-tokens`: publish the anchors as shared checkpoints, so a request cancelled part-way (client timeout or disconnect) leaves its work for the retry or for any request with the same prefix. A request keeps its two newest anchors and releases an older one unless something has reused it. Not run on a GPU yet | off |
+| `--progress-anchor-tokens N` | during a long prefill, keep a private checkpoint every N tokens (a multiple of `--prefill-chunk`; needs prefix reuse; each request keeps its newest four) so a paused request that loses its snapshot replays from the nearest checkpoint instead of from the start. Each checkpoint costs one State image; Qwen3.5-family models only. Turning anchors on or changing N can change greedy wording, even with nothing cached ([why](performance.md#prefill-splits-and-greedy-output)) | `0` (off) |
+| `--progress-anchors-shared` | with `--progress-anchor-tokens`: publish the anchors as shared checkpoints, so a request cancelled part-way (client timeout or disconnect) leaves its work for the retry or for any request with the same prefix. A request keeps its two newest anchors and releases an older one unless something has reused it. On an RTX 3090, a long prompt cancelled at 35 s and sent again took 24.5 s instead of 57.8 s ([v0.16.1](release-notes/RELEASE_NOTES_0.16.1.md)) | off |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |
 | `--devices A,B,...` | one pipeline stage per listed CUDA device (2 to 8, Linux; see the [README](../README.md#several-gpus-pipeline-stages---devices-ab)); overrides `--device` | none |
@@ -3296,8 +3299,9 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
-| `--ngram-draft-tokens 0\|15` | n-gram copy drafting beside `--spec dflash2` or `--spec mtp`: when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run when a round holds one or two requests (at two only for copies of 12 or more tokens, and only while the other request, whose row pays the copy width too, has the balance for it: about 3% of its round time if it never copies); see [the CLI guide](cli.md#n-gram-copy-drafting) | `0` (off) |
-| `--adaptive-draft-tokens 0\|3` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above 3: a second, narrower neural round (3 drafts) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [the CLI guide](cli.md#adaptive-draft-window) | `0` (off) |
+| `--ngram-draft-tokens 0\|15` | Copy up to 15 tokens from earlier request text. Qwen3.5-family MTP copies only in single-request rounds. DFlash2 can copy with one or two requests. Qwen4 has separate limits for each backend. See [n-gram copy drafting](cli.md#n-gram-copy-drafting). | `0` (off) |
+| `--adaptive-draft-tokens 0\|N` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [the CLI guide](cli.md#adaptive-draft-window) | `0` (off) |
+| `--draft-tree auto\|on\|off` | Muse Glimmer with `--spec dflash2`: a greedy request's round verifies the best tree of the drafter's candidates (as many as the chain had drafts, at the same verify width) instead of one chain, and accepts the longest branch the target agrees with. Every token is still the target's own choice; the text can differ from a chain run at a near-tie, as it can between draft lengths. Sampled, penalised and constrained requests keep the chain. `auto` uses it where it is supported (BF16 KV cache, one device); `on` refuses to start elsewhere; `off` keeps the chain. Measured on an RTX 3090: 12-16% faster greedy decode; see [DFlash maintainer notes](maintainer/dflash.md#tree-verification) | `auto` |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |
 | `--relaxed-drafting [P]` | [relaxed drafting](#relaxed-drafting), opt-in and it CHANGES THE OUTPUT DISTRIBUTION: under sampling, keep a draft the model gives probability `P` or more (`0..1`; `0.5` without a value) even where exact speculative sampling would draw another token. The default `P` of requests that do not set `relaxed_drafting`; `0` leaves requests exact unless they ask. Needs `--spec` (refused otherwise) | off (exact; requests asking for it are refused) |
 | `--draft-context-rows N` | [draft-head context rows](#draft-head-context-rows): up to `N` (`0..2048`) ids the requests' prompts and outputs hold that the reduced draft head lacks are scored from the full output head and may be drafted; drafts only, so output is unchanged. Needs `--spec`; refused on Qwen3.8-Flash-Next and with `--max-concurrency` above 1. Measured on an RTX 3090 (2026-11-11), N=512, 27B DFlash2, greedy, one lane: output unchanged, B/A median +0.40%, 12/12 positive | `0` (off) |
@@ -3379,7 +3383,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--cors` | permissive browser CORS headers | off |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (`0..20`; zero selects the top-20 cap) | unset |
+| `--top-k N` | process-level top-k override (`0..64`; zero selects the top-64 cap) | unset |
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
@@ -3824,6 +3828,46 @@ responses. NInfer does not execute tools or enforce tool-argument schemas throug
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.
+
+### Reusing a long message when its end changes
+
+A follow-up that adds a turn, or replaces a last message that has conversation before it, already
+reuses that conversation. One long message sent again with a different ending (a document with a new question
+under it, say) does not: nothing is saved inside the message, so all of it is read again. Shared
+progress anchors save checkpoints inside it. They work for requests that finished as well as for
+cancelled ones:
+
+```bash
+ninfer-serve models/qwen3_8_27b.ninfer --prefill-chunk 2048 \
+  --progress-anchor-tokens 4096 --progress-anchors-shared
+```
+
+An 18,000-token message sent once, then sent again with one word changed:
+
+| Where the word changed | Total time, anchors off | Total time, anchors every 4,096 | Tokens reused with anchors |
+|---|---:|---:|---:|
+| At the end | 7.1 s | **0.8 s** | 16,384 |
+| 5,000 tokens before the end | 7.1 s | **2.5 s** | 12,288 |
+| 10,000 tokens before the end | 7.1 s | 7.1 s | 0 |
+
+(RTX 3090, Qwen3.8-27B, v0.27.0, `--kv-dtype int8 --prefill-cublas --prefill-chunk 2048
+--max-context 32768 --max-concurrency 1 --host-context-mib 4096`, thinking off, a 3-token answer, one run each,
+2026-12-22. The first send took 7.0-7.1 s with anchors and 7.1-7.3 s without.)
+
+- **Only the end of the message is covered.** Each request keeps its two newest anchors, and an older
+  one only if something has reused it. That is why the last row gains nothing.
+- **Choosing N.** Make it a multiple of `--prefill-chunk`, at least as large as the distance from the
+  end at which your edits happen, and smaller than the message: a message of N tokens or fewer gets no
+  anchor. A smaller N reads less again after an edit near the end, but covers less of the message.
+- **Checking that it works.** `usage.prompt_tokens_details.cached_tokens` in the Chat Completions response is the
+  number of tokens reused.
+- **What it costs.** Each anchor holds one State image and competes with other conversations'
+  checkpoints for cache space, so with many conversations it may push some out. That case has not
+  been measured. Anchors are off by default.
+- **Greedy wording can change** when anchors are turned on or N changes, even with nothing cached,
+  because prefill may be cut in different places. Keep the setting the same when comparing outputs.
+
+Anchors work on Qwen3.5-family models only, the Qwen3.8-27B included.
 
 ### Lossy long-prompt prefill (experimental)
 

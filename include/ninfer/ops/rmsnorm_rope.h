@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ninfer/ops/draft_rope_profile.h"
 
 #include <cuda_runtime.h>
 
@@ -13,9 +14,9 @@ namespace ninfer::ops {
  * k_norm_weight BF16 [128], and positions I32 [W,B], with W=2..16 and B=1..8. For each head and
  * physical token, the complete mathematical operation is
  *
- *   inv       = 1 / sqrt(sum_d x[d]^2 / 128 + 1e-6)
+ *   inv       = 1 / sqrt(sum_d x[d]^2 / 128 + eps)
  *   n[d]      = x[d] * inv * norm_weight[d]
- *   angle(i)  = position * (1e7)^(-2*i/128), 0<=i<64
+ *   angle(i)  = position * theta^(-2*i/128), 0<=i<64
  *   out[i]    = n[i]    * cos(angle(i)) - n[i+64] * sin(angle(i))
  *   out[i+64] = n[i+64] * cos(angle(i)) + n[i]    * sin(angle(i)).
  *
@@ -26,10 +27,12 @@ namespace ninfer::ops {
  * independent oracle evaluates the complete formula naively in FP64 from the represented BF16
  * inputs; final BF16 outputs are promoted for comparison. Reduction order, coefficient range
  * reduction, and intermediate arithmetic precision are private implementation choices. The Op
- * owns no workspace or persistent state.
+ * owns no workspace or persistent state. (eps, theta) are the registered `profile`'s
+ * (draft_rope_profile.h): (1e-6, 1e7) for Qwen3.5's drafters, (1e-5, 5e5) for Muse Glimmer's.
  */
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
-                  Tensor& q, Tensor& k, cudaStream_t stream);
+                  Tensor& q, Tensor& k, cudaStream_t stream,
+                  DraftRopeProfile profile = DraftRopeProfile::Qwen3_5);
 
 /**
  * Single-K form of the same formula and effects. x is BF16 [128,8,T], norm_weight is BF16 [128],
@@ -37,6 +40,6 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
  * overlap either read-only input.
  */
 void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
-                  cudaStream_t stream);
+                  cudaStream_t stream, DraftRopeProfile profile = DraftRopeProfile::Qwen3_5);
 
 } // namespace ninfer::ops

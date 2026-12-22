@@ -4,6 +4,7 @@
 // validation and dispatch; these own grids, shared memory and kernel instantiation.
 // Adapted from Infernix fd2aa93c9f8bc716d7ec1fea3c36abba067ad8de src/ops/qsa/qsa.cu (Apache-2.0).
 
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/qsa.h"
 
 #include <cuda_runtime.h>
@@ -71,12 +72,7 @@ void qsa_commit_tails_launch(const Tensor& raw_keys, const Tensor& positions,
 //  - sliced (select_sliced.cu, from Infernix): FP32 block scores, then up to eight CTAs per column
 //    histogram slices of its scores and the last to arrive selects. It wins for a few columns over
 //    long score rows, where one CTA per column would read the whole row alone.
-// Volta (volta-revival port, NINFER_SM70): 16 columns; other cards 8.
-#if defined(NINFER_SM70)
-inline constexpr std::int32_t kQsaSlicedSelectMaxColumns  = 16;
-#else
-inline constexpr std::int32_t kQsaSlicedSelectMaxColumns  = 8;
-#endif
+inline constexpr std::int32_t kQsaSlicedSelectMaxColumns  = kCardProfile.qsa_sliced_select_columns;
 inline constexpr std::uint32_t kQsaSlicedSelectMinEnvelope = 32769;
 
 [[nodiscard]] bool qsa_sliced_select(std::int32_t tokens, QsaExecutionEnvelope envelope);
@@ -103,12 +99,7 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions,
 // list (attention_split.cu, merged by a second kernel); wider calls run one CTA per (column, KV
 // head) unsplit (attention_wide.cu, from Infernix's prompt kernel).
 // Attention calls of at most this many columns split each column as a one-column call does.
-// Volta (volta-revival port, NINFER_SM70): 16; other cards 8.
-#if defined(NINFER_SM70)
-inline constexpr std::int32_t kQsaColumnInvariantTokens = 16;
-#else
-inline constexpr std::int32_t kQsaColumnInvariantTokens = 8;
-#endif
+inline constexpr std::int32_t kQsaColumnInvariantTokens = kCardProfile.qsa_column_invariant_columns;
 
 struct QsaAttentionPlan {
     std::int32_t splits          = 1; // key-list splits per (column, KV head)

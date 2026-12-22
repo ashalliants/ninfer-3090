@@ -10,21 +10,38 @@
 # -CpuOnly runs all of them).
 set(NINFER_HOST_ONLY_TESTS
   ninfer_a4_g64_reference_test
+  ninfer_artifact_mxfp4_test
   ninfer_artifact_reader_test
   ninfer_basalt_gpu_verify_test
   ninfer_bench_rows_check_test
   ninfer_chat_templates_test
+  ninfer_glimmer_chat_template_test
+  ninfer_mistral5_chat_template_test
+  ninfer_mistral5_output_test
+  ninfer_nemochonk_frontend_test
+  ninfer_glimmer_output_test
+  ninfer_glimmer_tokenizer_test
+  ninfer_nemochonk_tokenizer_test
+  ninfer_card_profile_test
   ninfer_chunked_reservation_test
   ninfer_cli_dispatch_test
+  ninfer_kv_format_test
   ninfer_cli_options_test
   ninfer_context_cost_measure_test
   ninfer_context_cost_test
   ninfer_context_store_test
   ninfer_cooperative_kernels_env_test
+  ninfer_cuda_build_target_test
   ninfer_cuda_device_cache_test
   ninfer_dashboard_page_test
+  ninfer_display_outputs_test
   ninfer_effective_thinking_budget_test
+  ninfer_host_sampling_test
   ninfer_dsv4_engine_plan_test
+  ninfer_nemochonk_plan_test
+  ninfer_nanbeige_engine_plan_test
+  ninfer_nemochonk_program_test
+  ninfer_nemochonk_expert_placement_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
   ninfer_inkling2_reasoning_loop_test
@@ -51,6 +68,9 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_http_security_test
   ninfer_inkling2_lora_loader_test
   ninfer_inkling2_reference_test
+  ninfer_nemochonk_moe_reference_test
+  ninfer_nemochonk_dsa_reference_test
+  ninfer_nemochonk_gdp_reference_test
   ninfer_interleaved_ab_test
   ninfer_jinja_test
   ninfer_json_schema_oracle_test

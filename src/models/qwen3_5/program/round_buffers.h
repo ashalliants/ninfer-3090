@@ -35,6 +35,9 @@ struct RoundStateSpec {
     // MTP: some batch width decodes without drafting (SpeculativeOptions::mtp_batch_drafts), so the
     // ordinary decode frame is allocated beside the MTP one.
     bool mtp_plain_rounds = false;
+    // DFlash2 tree verification (ninfer/ops/draft_tree.h): the tree's parents, ancestor masks,
+    // accepted path and tree-row flags are allocated beside the frame.
+    bool draft_tree = false;
 };
 
 inline constexpr std::uint32_t kScoreDecodeMaximumWidth = 16;
@@ -238,6 +241,10 @@ struct DFlashDecodeStateLayout {
     TensorRegion target_logits;
     TensorRegion target_hidden;
     TensorRegion target_continuation_hidden;
+    std::optional<TensorRegion> tree_parents;
+    std::optional<TensorRegion> tree_masks;
+    std::optional<TensorRegion> tree_path;
+    std::optional<TensorRegion> tree_rows;
 };
 
 struct RoundStateLayout {
@@ -427,6 +434,12 @@ struct DFlashDecodeState {
     Tensor target_logits;
     Tensor target_hidden;
     Tensor target_continuation_hidden;
+    // Tree verification only (empty otherwise): parents I32 [K,B], ancestor masks I64 [K+1,B],
+    // the accepted path I32 [K+1,B] and the rows that took a tree I32 [B].
+    Tensor tree_parents;
+    Tensor tree_masks;
+    Tensor tree_path;
+    Tensor tree_rows;
 
     DFlashDecodeState() = default;
     DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,

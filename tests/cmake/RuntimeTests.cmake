@@ -20,6 +20,21 @@ ninfer_add_test(ninfer_dsv4_engine_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_dsv4_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
+# Token selection on the host against the plain version it replaced (header only).
+ninfer_add_test(ninfer_host_sampling_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_host_sampling.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+# Nanbeige's Engine options and the prefill chunk cap (header only). Dense: no expert cache.
+ninfer_add_test(ninfer_nanbeige_engine_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nanbeige_plan.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+# Nanbeige's artifact check (the engine route that dispatches on the artifact).
+ninfer_add_test(ninfer_nanbeige_artifact_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nanbeige_artifact.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_artifact)
+
 # Inkling-2's prefill partition: a resumed prompt runs a cold one's forward calls (header only).
 ninfer_add_test(ninfer_inkling2_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_prefill_plan.cpp"

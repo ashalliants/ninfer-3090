@@ -3,7 +3,8 @@
 // registered Linear problem (and LinearAdd for the residual projections), every ordered format
 // pair of the two-projection families is a registered linear_pair problem, every output head
 // format is a registered projection_fp32 head, every token embedding format a registered embedding
-// table form, and no registered linear problem, head or embedding format is unused.
+// table form, and no registered linear problem, head or embedding format is unused. Muse Glimmer 1.5's
+// Q4_K matrices (Linear, attn_input_proj's and linear_swiglu's GGML parents) are checked the same way.
 //
 // The table mirrors the packs' published tensor allocations (ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-
 // RCO-GGUF tensor-allocation/*.rco-allocation.txt for the IQ3_S and IQ3_XXS packs; the IQ2_XS pack
@@ -199,10 +200,51 @@ const Pack kQwen4RoutedPack{"Qwen4-35B-A3B",
                             false};
 // Unsloth's Q8_0 GGUF of the 35B-A3B (unsloth/Qwen4-35B-A3B-GGUF, Q8_0/): every dense projection, the
 // output head and the token embedding Q8_0. Its pairs are Q8_0 x Q8_0 at K = 2048 (kGgmlPairShapesQ8).
+// Nanbeige (NB-015): hidden 3072, Q8_0 requantize-on-load shapes registered in ggml_shapes.h.
+// The lm_head shape [166144, 3072] is registered as a Linear problem even though the Forward
+// keeps lm_head on its BF16 route for now.
+constexpr Family kNbQ{"attn_q", 6144, 3072, false};
+constexpr Family kNbKv{"attn_k / attn_v", 1024, 3072, false};
+constexpr Family kNbOut{"attn_output", 3072, 6144, false};
+constexpr Family kNbGateUp{"ffn_gate / ffn_up", 10752, 3072, false};
+constexpr Family kNbDown{"ffn_down", 3072, 10752, false};
+constexpr Family kNbHead{"lm_head", 166144, 3072, false};
+const Pack kNanbeigeQ8Pack{"Nanbeige Q8_0",
+                           {{&kNbQ, {Q80}}, {&kNbKv, {Q80}}, {&kNbOut, {Q80}},
+                            {&kNbGateUp, {Q80}}, {&kNbDown, {Q80}}, {&kNbHead, {Q80}}},
+                           {},
+                           {},
+                           false};
+
 const Pack kQwen4Q8Pack{"Qwen4-35B-A3B Q8_0",
                         {{&kQ35QkvQ, {Q80}}, {&kQ35Gate, {Q80}}, {&kQ35Narrow, {Q80}}, {&kQ35Out, {Q80}}, {&kQ35Down, {Q80}}},
                         {Q80},
                         {Q80},
+                        false};
+
+// Muse Glimmer 1.5 (tools/convert/glimmer.py, recipe glimmer_1_5_int4): every text matrix Q4_K, run through
+// the Qwen3.5 model code. Its parents are the converter's packing groups: the attention input is one
+// query/key/gate/value parent (4096 + 256 + 4096 + 256 rows), the MLP one gate/up parent; the halves are
+// the logical gate and up matrices. The output and down projections feed a post-norm (Linear), LinearAdd
+// registered too. The head runs through Linear (BF16 logits); the token embedding is BF16, so the GGML
+// head and embedding tables do not serve it.
+constexpr Family kGlimmerQkgv{"attention query/key/gate/value parent", 8704, 6656, false};
+constexpr Family kGlimmerOutput{"attention output", 6656, 4096, true};
+constexpr Family kGlimmerGateUp{"mlp gate/up parent", 39936, 6656, false};
+constexpr Family kGlimmerGate{"mlp gate", 19968, 6656, false};
+constexpr Family kGlimmerUp{"mlp up", 19968, 6656, false};
+constexpr Family kGlimmerDown{"mlp down", 6656, 19968, true};
+constexpr Family kGlimmerHead{"output head", 202048, 6656, false};
+const Pack kGlimmerPack{"Muse Glimmer 1.5 INT4",
+                        {{&kGlimmerQkgv, {Q4K}},
+                         {&kGlimmerOutput, {Q4K}},
+                         {&kGlimmerGateUp, {Q4K}},
+                         {&kGlimmerGate, {Q4K}},
+                         {&kGlimmerUp, {Q4K}},
+                         {&kGlimmerDown, {Q4K}},
+                         {&kGlimmerHead, {Q4K}}},
+                        {},
+                        {},
                         false};
 
 // The two-projection families the forward runs through one linear_pair at decode width.
@@ -232,6 +274,24 @@ int run() {
     packs.push_back(kQwen4DensePack);
     packs.push_back(kQwen4RoutedPack);
     packs.push_back(kQwen4Q8Pack);
+    packs.push_back(kGlimmerPack);
+    // Glimmer's fused parents: attn_input_proj's single-parent form and linear_swiglu's, each closed.
+    if (!d::ggml_attention_input_registered(Q4K, 4096, 256, 6656) ||
+        d::ggml_attention_input_parent(Q4K, kGlimmerQkgv.n, kGlimmerQkgv.k) == nullptr) {
+        fail("Glimmer attention input: no attn_input_proj GGML parent");
+    }
+    if (!d::ggml_swiglu_registered(Q4K, kGlimmerGateUp.n, kGlimmerGateUp.k)) {
+        fail("Glimmer gate/up: no linear_swiglu GGML parent");
+    }
+    if (std::size(d::kGgmlAttentionInputShapes) != 1 || std::size(d::kGgmlSwigluShapes) != 1) {
+        fail("a registered GGML attention-input or SwiGLU parent is no model's");
+    }
+    if (d::ggml_attention_input_registered(Q5K, 4096, 256, 6656) ||
+        d::ggml_attention_input_parent(Q4K, 4352, 6656) != nullptr || d::ggml_swiglu_registered(Q4K, 19968, 6656) ||
+        d::ggml_swiglu_registered(Q6K, 39936, 6656) || d::ggml_linear_registered(Q4K, 202048, 6656, true)) {
+        fail("an unregistered Glimmer parent, format or LinearAdd is admitted");
+    }
+    packs.push_back(kNanbeigeQ8Pack);
     // The Q8_0 pack's pairs, head and embedding (its pairs are not kPairs' Flash-Next families).
     for (const auto& [n1, n2] : {std::pair{8192, 4096}, std::pair{512, 512}}) {
         if (!d::ggml_pair_registered(Q80, Q80, n1, n2, 2048)) { fail("Qwen4-35B-A3B Q8_0 pair: no linear_pair"); }

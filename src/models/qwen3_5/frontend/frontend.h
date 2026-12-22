@@ -108,6 +108,13 @@ public:
 private:
     class Impl;
     explicit Frontend(std::shared_ptr<const Impl> impl) noexcept;
+    // make_output_session for the token-framed formats, Muse Glimmer (Architecture::Glimmer) and Mistral 5
+    // (Architecture::NemoChonk): the format's decoder (framed_output.h), no constraints.
+    [[nodiscard]] OutputSession
+    make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy, const OutputOptions& output,
+                               const ThinkingControlOptions& thinking,
+                               const std::optional<OutputConstraint>& constraint,
+                               const ToolChoice& tool_choice) const;
     std::shared_ptr<const Impl> impl_;
 
     friend class FrontendTestAccess;

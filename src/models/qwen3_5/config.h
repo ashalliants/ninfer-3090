@@ -70,6 +70,21 @@ struct MoeConfig {
     std::uint32_t shared_expert_intermediate_size = 0;
 };
 
+// Muse Glimmer 1.5's own constants (docs/maintainer/glimmer-model.md). Every Glimmer layer is a softmax
+// attention layer (MixerKind::FullAttention, with its own paged KV); `sliding[layer]` marks the ones that see
+// only the last sliding_window positions and rotate the whole head (rotate-half, rope_theta). The others
+// carry no position encoding. Every norm is centred, x * (1 + w), except the final one (x * w) and the
+// weightless embedding and query/key norms.
+struct GlimmerConfig {
+    std::vector<bool> sliding;
+    std::uint32_t sliding_window  = 0;
+    float rope_theta              = 0;
+    float post_norm_eps           = 0; // the attention-output and FFN-output norms; the others rms_norm_eps
+    float qk_scale_factor         = 0; // multiplies the normed query, beside the usual 1/sqrt(head_dim)
+    float output_multiplier       = 0; // logits = softcap * tanh(head(h) * output_multiplier / softcap)
+    float final_logit_softcapping = 0;
+};
+
 struct TextConfig {
     Architecture architecture             = Architecture::Qwen3_5;
     std::uint32_t hidden_size             = 0;
@@ -86,6 +101,7 @@ struct TextConfig {
     std::optional<RopeConfig> rope_parameters;
     std::optional<GdnConfig> gdn;
     std::variant<DenseConfig, MoeConfig> ffn;
+    std::optional<GlimmerConfig> glimmer; // set exactly when architecture is Glimmer
 };
 
 struct VisionConfig {
@@ -146,5 +162,13 @@ struct Config {
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
+
+// Whether the load binds the reduced proposal head. Selecting a speculative backend implies it
+// (product::apply_speculative_defaults), but Muse Glimmer ships none: its DFlash2 drafter reads the
+// Text output head, as the reference drafter does.
+[[nodiscard]] inline bool binds_proposal_head(const LoadOptions& options,
+                                              Architecture architecture) noexcept {
+    return options.proposal_enabled() && architecture != Architecture::Glimmer;
+}
 
 } // namespace ninfer::models::qwen3_5

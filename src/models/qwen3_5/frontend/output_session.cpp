@@ -1,5 +1,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/glimmer_output.h"
+#include "models/qwen3_5/frontend/mistral_output.h"
 #include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
@@ -455,7 +457,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_)
+         bool combined_, std::unique_ptr<fi::FramedOutputDecoder> framed_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -486,6 +488,21 @@ public:
         // was set). The budget caps it and the loop guard reads it. Cost: one close-marker scan
         // per generated thinking token.
         semantic.in_reasoning = starts_in_reasoning;
+        if (framed_ != nullptr) {
+            // Muse Glimmer's messages or Mistral 5's markers, not a `</think>`, mark the reasoning
+            // (framed_output.h). Raw output never gets here (the Frontend passes no decoder), so the decoder owns
+            // every channel and tool call. There is no early-close control for its reasoning, so no budget is
+            // enforced or reported.
+            framed                    = std::move(framed_);
+            split_reasoning           = false;
+            collect_open_reasoning    = false;
+            state.in_reasoning        = false;
+            semantic.in_reasoning     = false;
+            semantic.loop             = ReasoningLoopAction::Off;
+            prefix_execution.tracking = false;
+            early_close_available     = false;
+            return;
+        }
         if (!continuation.empty()) {
             saw_content = true;
             if (combined)
@@ -557,6 +574,31 @@ public:
     bool combined                 = false;
     bool saw_content              = false;
     ConstraintOutputBranch branch = ConstraintOutputBranch::Undecided;
+    // A token-framed format's decoder (Muse Glimmer, Mistral 5), its copy for the round being previewed, and the
+    // calls a previewed terminal round ended with.
+    std::unique_ptr<fi::FramedOutputDecoder> framed;
+    std::unique_ptr<fi::FramedOutputDecoder> preview_framed;
+    std::optional<fi::FramedOutputTerminal> preview_framed_terminal;
+    std::vector<fi::OutputSegment> framed_segments;
+
+    // Ends the previewed framed turn: the decoder's held text through the stop-string holds, then both
+    // channels closed.
+    void terminalize_framed(std::uint32_t committed_tokens) {
+        fi::FramedOutputTerminal terminal = preview_framed->finish();
+        for (fi::OutputSegment& segment : terminal.segments) {
+            feed_channel(preview_state, segment.channel, segment.text, policy, preview_output,
+                         committed_tokens, nullptr);
+        }
+        terminal.segments.clear();
+        close_channel(preview_state, OutputChannel::Reasoning, preview_output);
+        terminalize(preview_state, policy, preview_output, committed_tokens);
+        preview_framed_terminal = std::move(terminal);
+    }
+
+    // One previewed framed round (preview_model's loop, for these formats).
+    runtime::OutputDecision preview_framed_round(std::span<const TokenId> tokens,
+                                                  std::uint32_t total_budget_remaining,
+                                                  FinishReason limit_reason);
 
     void accept_grammar(std::span<const TokenId> tokens) {
         if (!grammar) { return; }
@@ -570,27 +612,16 @@ public:
 };
 
 PublishedOutput::PublishedOutput(PublishedOutput&& other) noexcept
-    : values_(std::move(other.values_)), size_(std::exchange(other.size_, 0)) {}
+    : values_(std::exchange(other.values_, {})) {}
 
 PublishedOutput& PublishedOutput::operator=(PublishedOutput&& other) noexcept {
-    if (this != &other) {
-        values_ = std::move(other.values_);
-        size_   = std::exchange(other.size_, 0);
-    }
+    if (this != &other) { values_ = std::exchange(other.values_, {}); }
     return *this;
 }
 
-void PublishedOutput::clear() noexcept {
-    for (std::size_t index = 0; index < size_; ++index) { values_[index] = {}; }
-    size_ = 0;
-}
+void PublishedOutput::clear() noexcept { values_.clear(); }
 
-void PublishedOutput::push_back(OutputDelta value) {
-    if (size_ == values_.size()) {
-        throw std::logic_error("output decoder produced more than two channel transitions");
-    }
-    values_[size_++] = std::move(value);
-}
+void PublishedOutput::push_back(OutputDelta value) { values_.push_back(std::move(value)); }
 
 OutputSession::OutputSession() noexcept                           = default;
 OutputSession::~OutputSession()                                   = default;
@@ -602,11 +633,39 @@ OutputSession::OutputSession(
     bool starts_in_reasoning, ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined)
+    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined,
+    std::unique_ptr<frontend::FramedOutputDecoder> framed)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
-                                   std::move(grammar), continuation, combined)) {}
+                                   std::move(grammar), continuation, combined, std::move(framed))) {}
+
+OutputSession OutputSessionTestAccess::make(std::shared_ptr<const frontend::Tokenizer> tokenizer,
+                                            StopPolicy policy, OutputOptions output,
+                                            std::span<const TokenId> prompt,
+                                            std::shared_ptr<const frontend::ToolCallOutputContract> tools,
+                                            Format format, ThinkingControlOptions thinking) {
+    if (format == Format::Qwen) {
+        return OutputSession(std::move(tokenizer), std::move(policy), output, false, thinking, nullptr,
+                             std::move(tools));
+    }
+    if (output.raw) {
+        // As the Frontend does: raw output is the tokens' text in one channel, with no decoder.
+        return OutputSession(std::move(tokenizer), std::move(policy), output, false, thinking, nullptr, nullptr);
+    }
+    std::unique_ptr<fi::FramedOutputDecoder> decoder;
+    if (format == Format::Glimmer) {
+        decoder = std::make_unique<fi::GlimmerOutputDecoder>(tokenizer, prompt, std::move(tools),
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    } else {
+        decoder = std::make_unique<fi::MistralOutputDecoder>(tokenizer, prompt, std::move(tools),
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    }
+    return OutputSession(std::move(tokenizer), std::move(policy), output, true, thinking, nullptr, nullptr,
+                         {}, {}, false, std::move(decoder));
+}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 
@@ -640,6 +699,8 @@ void OutputSession::discard_preview() {
     if (impl_->grammar) { impl_->grammar->discard(); }
     impl_->preview_ready = false;
     impl_->preview_output.clear();
+    impl_->preview_framed.reset();
+    impl_->preview_framed_terminal.reset();
 }
 
 runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
@@ -668,6 +729,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     impl_->preview_execution_split_after.reset();
     impl_->preview_output.clear();
     impl_->preview_stop_is_model_default = false;
+    if (impl_->framed) {
+        return impl_->preview_framed_round(tokens, total_budget_remaining, limit_reason);
+    }
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation =
@@ -828,6 +892,65 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     return complete(count, FinishReason::None);
 }
 
+runtime::OutputDecision OutputSession::Impl::preview_framed_round(std::span<const TokenId> tokens,
+                                                                   std::uint32_t total_budget_remaining,
+                                                                   FinishReason limit_reason) {
+    preview_framed = framed->clone();
+    preview_framed_terminal.reset();
+    const auto complete = [&](std::uint32_t count, FinishReason reason) {
+        preview_finish_reason = reason;
+        preview_ready         = true;
+        return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason};
+    };
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        const auto count    = static_cast<std::uint32_t>(index + 1);
+        const TokenId token = tokens[index];
+        if (std::find(policy.token_ids.begin(), policy.token_ids.end(), token) != policy.token_ids.end()) {
+            // A stop token ends the turn (`<|eot|>` closes the message it ends; `<|eom|>` is not a stop).
+            const auto& defaults          = policy.model_default_token_ids;
+            preview_stop_is_model_default =
+                std::find(defaults.begin(), defaults.end(), token) != defaults.end();
+            fi::FramedOutputTerminal terminal = preview_framed->finish();
+            for (fi::OutputSegment& segment : terminal.segments) {
+                feed_channel(preview_state, segment.channel, segment.text, policy, preview_output, count,
+                             nullptr);
+            }
+            terminal.segments.clear();
+            if (policy.publish_stop_token) {
+                feed_channel(preview_state, OutputChannel::Content,
+                             tokenizer->decoded_token(token).bytes, policy, preview_output, count, nullptr);
+            }
+            close_channel(preview_state, OutputChannel::Reasoning, preview_output);
+            terminalize(preview_state, policy, preview_output, count);
+            preview_framed_terminal = std::move(terminal);
+            return complete(count, FinishReason::StopToken);
+        }
+        const bool was_reasoning = preview_framed->in_reasoning();
+        framed_segments.clear();
+        preview_framed->feed(token, framed_segments);
+        if (was_reasoning && preview_framed->in_reasoning()) ++preview_state.reasoning_tokens;
+        StopMatch match;
+        for (const fi::OutputSegment& segment : framed_segments) {
+            feed_channel(preview_state, segment.channel, segment.text, policy, preview_output, count, &match);
+        }
+        if (match.found) {
+            // The turn ends at the stop string; calls the model completed before it are kept.
+            preview_framed_terminal = preview_framed->finish();
+            preview_framed_terminal->segments.clear();
+            preview_state                    = terminal_state(std::move(preview_state));
+            preview_state.matched_stop_order = match.declaration_order;
+            preview_output                   = std::move(match.output);
+            return complete(match.committed_tokens, FinishReason::StopString);
+        }
+    }
+    const auto count = static_cast<std::uint32_t>(tokens.size());
+    if (tokens.size() == total_budget_remaining) {
+        terminalize_framed(count);
+        return complete(count, limit_reason);
+    }
+    return complete(count, FinishReason::None);
+}
+
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
     // A pending control span (a reached budget's or the loop guard's) licenses no model token.
@@ -922,7 +1045,12 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_execution_split_after.reset();
     impl_->preview_semantic.control_pending = false;
     impl_->preview_output.clear();
-    terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
+    if (impl_->framed) {
+        impl_->preview_framed = impl_->framed->clone();
+        impl_->terminalize_framed(0);
+    } else {
+        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
+    }
     impl_->preview_finish_reason = reason;
     impl_->preview_ready         = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
@@ -938,6 +1066,20 @@ PublishedOutput OutputSession::commit_preview() {
     PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
+
+    if (impl_->framed) {
+        swap(impl_->framed, impl_->preview_framed);
+        impl_->preview_framed.reset();
+        if (impl_->preview_framed_terminal) {
+            impl_->tool_calls      = std::move(impl_->preview_framed_terminal->tool_calls);
+            impl_->tool_call_parse = impl_->preview_framed_terminal->diagnostics;
+            impl_->preview_framed_terminal.reset();
+        }
+        for (const OutputDelta& delta : output) {
+            impl_->saw_content |= delta.channel == OutputChannel::Content && !delta.text.empty();
+        }
+        return output;
+    }
 
     if (impl_->grammar) impl_->grammar->confirm();
 

@@ -16,6 +16,7 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](../docs/weight-conversion.md) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
 | Regenerate the GGML lookup tables or golden decoder fixtures from ggml b11316 | [`artifact/gen_ggml_tables.py`](artifact/gen_ggml_tables.py), [`artifact/gen_ggml_fixtures.py`](artifact/gen_ggml_fixtures.py) |
+| Regenerate the MXFP4 expert-bank decoder fixture (`tests/fixtures/mxfp4`) | [`artifact/gen_mxfp4_fixture.py`](artifact/gen_mxfp4_fixture.py) |
 | Count the bytes one decoded token reads (roofline denominator) | [`decode_byte_accounting.py`](decode_byte_accounting.py) |
 | Predict decode and prefill speed from a model's shape, with no GPU (where do the bytes go, what is a what-if worth, which levers rank highest) | [`perf_model.py`](perf_model.py); [guide](../docs/maintainer/perf-model.md) |
 | Find the kernel families running well below the card's bandwidth, from an `nsys` capture | [`kernel_bandwidth.py`](kernel_bandwidth.py), after `scripts/sweeps/decode-step-profile.sh` |
@@ -24,6 +25,7 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Summarise a Flash-Next `ninfer-serve` benchmark log: median decode and prefill tok/s at 1K, 8K and 30K prompts | [`flash_next/bench_summary.py`](flash_next/bench_summary.py) |
 | Replay a recorded expert-routing trace through the VRAM expert cache's LFRU policy and a windowed-statistics alternative (hit rate, promotions per token, cold start). No real trace is committed; the file documents how to record one | [`expert_cache_sim.py`](expert_cache_sim.py), test `test_expert_cache_sim.py` |
 | Scope DeepSeek V4.1-Flash with no weights: fetch safetensors headers by range request, size every tensor and tier, check a GGUF build's published size, a NumPy reference for the FP4 experts / router / Engram rows with golden vectors, and the converter's config and tensor map for a V4.1-Flash GGUF ([`convert/dsv4.py`](convert/dsv4.py), headers by range request in [`dsv4/gguf_headers.py`](dsv4/gguf_headers.py)) | [`dsv4/`](dsv4/); [plan](../docs/maintainer/dsv4-flash-plan.md) |
+| Run NemoChonk Nano (Mistral 5 Nano) on the CPU from the official safetensors: the PyTorch spec of every op (wide residual, Gated DeltaProduct, DSA sparse MQA and indexer, latent MXFP4 MoE, MTP, the trained MXFP8 / FP8 fake-quant), greedy chat generation and golden fixtures (`--dump`) | [`nemochonk/reference.py`](nemochonk/reference.py) |
 | Predict V4.1-Flash decode and prefill on a 3090 with VRAM / RAM / SSD expert tiers, from the measured routing curve | [`dsv4_perf_model.py`](dsv4_perf_model.py) |
 | Measure the card's sustained memory bandwidth | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu) |
 | One-time upgrade of official v2 artifacts | [`upgrade_ninfer_v2_to_v3.py`](upgrade_ninfer_v2_to_v3.py), with positional `INPUT OUTPUT` paths |

@@ -5,6 +5,8 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
 #include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/glimmer_output.h"
+#include "models/qwen3_5/frontend/mistral_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -199,6 +201,34 @@ void validate_tokenizer_config(const FrontendResources& resources, Architecture 
         // DeepSeek-V4: its template writes the BOS itself and its byte-level pipeline has no prefix space.
         if (tokenizer_config.value("add_bos_token", true)) {
             throw std::invalid_argument("tokenizer_config.json must set add_bos_token false: the chat template writes the BOS");
+        }
+        return;
+    }
+    if (architecture == Architecture::Glimmer) {
+        // Muse Glimmer: the chat template writes bos_token; the tokenizer's BOS post-processor is not run.
+        if (tokenizer_config.value("bos_token", std::string{}) != "<|begin_of_text|>") {
+            throw std::invalid_argument("tokenizer_config.json must name <|begin_of_text|> as the Muse Glimmer BOS");
+        }
+        return;
+    }
+    if (architecture == Architecture::NemoChonk) {
+        // Mistral 5: the chat template writes bos_token (<s>) itself, and the Tekken tokenizer.json has no
+        // post-processor, so nothing else adds one.
+        if (tokenizer_config.value("add_bos_token", true) ||
+            tokenizer_config.value("bos_token", std::string{}) != "<s>") {
+            throw std::invalid_argument(
+                "tokenizer_config.json must name <s> as the Mistral 5 BOS and set add_bos_token false: the chat "
+                "template writes the BOS");
+        }
+        return;
+    }
+    if (architecture == Architecture::Nanbeige) {
+        // Nanbeige: Metaspace pipeline (prepend_scheme=first) with byte fallback; the HF
+        // add_bos_token/add_prefix_space flags do not describe ninfer's native tokenizer
+        // semantics. The invariant is the <unk> pad token.
+        if (!tokenizer_config.contains("pad_token") || !tokenizer_config.at("pad_token").is_string() ||
+            tokenizer_config.at("pad_token").get<std::string>() != "<unk>") {
+            throw std::invalid_argument("tokenizer_config.json does not use the <unk> pad token");
         }
         return;
     }
@@ -687,10 +717,26 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
     if (architecture == Architecture::Dsv4) {
-        // DeepSeek's recommendation for V4: temperature 1.0, no nucleus cut, no penalties. The sampling
-        // pipeline's candidate domain is the best 20 tokens (resolve_sampling turns top_k 0 into 20), so
-        // that is stated here rather than implied.
+        // DeepSeek's recommendation for V4: temperature 1.0, no nucleus cut, no penalties, and no top-k.
+        // The default keeps the best 20 (a speculative round accepts more drafts from a narrower target);
+        // a request's top_k 0 takes the whole candidate domain (kMaximumTopK).
         sampling.thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 1.0F};
+        sampling.non_thinking = sampling.thinking;
+        return sampling;
+    }
+    if (architecture == Architecture::Glimmer) {
+        // Muse Glimmer 1.5's generation_config.json, exactly: temperature 1.0, top_p 0.95, top_k 64. Its
+        // effort only changes the system prompt, so both modes sample alike.
+        static_assert(kMaximumTopK >= 64, "Glimmer's published top_k is 64");
+        sampling.thinking     = {.temperature = 1.0F, .top_k = 64, .top_p = 0.95F};
+        sampling.non_thinking = sampling.thinking;
+        return sampling;
+    }
+    if (architecture == Architecture::NemoChonk) {
+        // The NemoChonk model card: temperature 1.0, top_p 1.0, min_p 0.005, and no top-k (top_k 0 takes the
+        // whole candidate domain, kMaximumTopK). Its effort only changes [MODEL_SETTINGS], so both modes sample
+        // alike.
+        sampling.thinking     = {.temperature = 1.0F, .top_k = 0, .top_p = 1.0F, .min_p = 0.005F};
         sampling.non_thinking = sampling.thinking;
         return sampling;
     }
@@ -717,7 +763,7 @@ public:
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           grafts(std::move(options.grafts)), steering_names(std::move(options.steering_names)),
-          lora_names(std::move(options.lora_names)) {
+          lora_names(std::move(options.lora_names)), architecture(options.architecture) {
         fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
@@ -761,6 +807,26 @@ public:
             }
             defaults.token_ids.push_back(token);
         }
+        if (architecture == Architecture::Glimmer) {
+            // Muse Glimmer's reasoning is its self-addressed messages, not a `</think>` span: there is no
+            // canonical early-close suffix (thinking_control_token_count() is 0), and the control tokens its
+            // output decoder reads must exist.
+            (void)fi::GlimmerControlTokens::find(*tokenizer);
+        } else if (architecture == Architecture::NemoChonk) {
+            // Mistral 5 marks its reasoning with [THINK]/[/THINK] tokens its output decoder reads; there is no
+            // early-close control either.
+            (void)fi::MistralControlTokens::find(*tokenizer);
+        } else if (architecture == Architecture::Nanbeige) {
+            // Nanbeige carries no canonical Qwen thinking-control suffix (its own chat template
+            // owns reasoning markup); thinking_control_tokens stays null, which consumers already
+            // tolerate (the token-count query returns 0).
+        } else {
+            init_thinking_control();
+        }
+        validate_grafts(options.max_context);
+    }
+
+    void init_thinking_control() {
         const std::string_view control =
             tokenizer->pipeline() == fi::Pipeline::Qwen4 ? kThinkingControlBare : kThinkingControl;
         std::vector<TokenId> encoded = tokenizer->encode(control);
@@ -784,9 +850,12 @@ public:
             }
         }
         thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
+    }
+
+    void validate_grafts(std::uint32_t max_context) const {
         for (const PromptGraft& graft : grafts) {
             const std::uint32_t slots = graft_context_slots(graft);
-            if (slots == 0 || slots >= options.max_context) {
+            if (slots == 0 || slots >= max_context) {
                 throw std::invalid_argument("graft '" + graft.name +
                                             "' leaves no room for a prompt within max_context");
             }
@@ -903,6 +972,7 @@ public:
     std::vector<PromptGraft> grafts;
     std::vector<std::string> steering_names;
     std::vector<std::string> lora_names;
+    Architecture architecture = Architecture::Qwen3_5;
     bool ngram_index = false;
     // Special tokens: n-gram copy spans end at them.
     std::vector<TokenId> ngram_boundaries;
@@ -947,6 +1017,7 @@ PromptSummary PreparedPrompt::summary() const {
                           .prompt_tokens       = checked_token_count(data_->token_ids.size()),
                           .has_media           = data_->has_media()};
     summary.product_prompt_unbounded = data_->context_cache.product_prompt_unbounded;
+    summary.thinking_off_unsupported = data_->thinking_off_unsupported;
     summary.vision_items = static_cast<std::uint32_t>(data_->vision_items.size());
     for (const auto& item : data_->vision_items) { summary.vision_patches += item.patch_count; }
     return summary;
@@ -1106,6 +1177,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
         result.starts_in_reasoning  = processed.starts_in_reasoning;
+        result.thinking_off_unsupported = processed.thinking_off_unsupported;
         result.continuation_content = std::move(processed.continuation_content);
         result.token_types          = std::move(processed.token_types);
         result.positions            = std::move(processed.positions);
@@ -1139,6 +1211,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, rendered_markers), control);
         result.starts_in_reasoning  = rendered.starts_in_reasoning;
+        result.thinking_off_unsupported = rendered.thinking_off_unsupported;
         result.continuation_content = rendered.continuation_content;
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
@@ -1273,6 +1346,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
+    if (impl_->architecture == Architecture::Glimmer || impl_->architecture == Architecture::NemoChonk) {
+        return make_framed_output_session(prompt, std::move(policy), output, thinking, constraint,
+                                          tool_choice);
+    }
     auto tool_contract = fi::select_tool_call_contract(prompt.data_->tool_call_output, tool_choice);
     if (constraint && tool_contract && tool_contract->tools.empty()) tool_contract.reset();
     const bool combined = constraint && tool_contract && !tool_contract->tools.empty();
@@ -1329,6 +1406,57 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, std::move(tool_contract),
                          std::move(matcher), prompt.data_->continuation_content, combined);
+}
+
+OutputSession Frontend::make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy,
+                                                   const OutputOptions& output,
+                                                   const ThinkingControlOptions& thinking,
+                                                   const std::optional<OutputConstraint>& constraint,
+                                                   const ToolChoice& tool_choice) const {
+    // Muse Glimmer frames its answer and each tool call as messages opened and closed by special tokens, and
+    // Mistral 5 its reasoning and calls with [THINK]/[/THINK] and [TOOL_CALLS]/[ARGS] tokens. The grammar engine
+    // (over the vocabulary's text) cannot express either, so constrained output is refused. Basic tool
+    // protection is only the server's default for free tool calls, so those requests generate freely and their
+    // calls are parsed and checked against the declarations; a constraint the client asked for (a required or
+    // named tool, parallel_tool_calls false, a strict tool) is refused.
+    const bool glimmer           = impl_->architecture == Architecture::Glimmer;
+    const std::string model_name = glimmer ? "Muse Glimmer" : "Mistral 5";
+    if (constraint) {
+        throw RequestError(text::constraint_error_kind(constraint->kind),
+                           model_name + " has no constrained output: " +
+                               (glimmer ? "its answer is a message framed by control tokens"
+                                        : "its reasoning and tool calls are framed by special tokens") +
+                               " the output grammar cannot express");
+    }
+    std::shared_ptr<const fi::ToolCallOutputContract> tools;
+    if (tool_choice.mode != ToolChoiceMode::None) {
+        ToolChoice free_choice   = tool_choice;
+        free_choice.constraints  = ToolConstraintMode::Automatic;
+        tools = fi::select_tool_call_contract(prompt.data_->tool_call_output, free_choice);
+        if (tools && tools->constrained) {
+            throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                               model_name + " has no constrained tool calls: a required or named tool_choice, "
+                                            "parallel_tool_calls false and strict tools are not supported");
+        }
+    }
+    if (output.raw) {
+        // Raw output is the tokens' text, specials included, in one channel: no decoder, and no reasoning
+        // phase for the session's `</think>` tracking to watch.
+        return OutputSession(impl_->tokenizer, std::move(policy), output, false, thinking, nullptr, nullptr);
+    }
+    std::unique_ptr<fi::FramedOutputDecoder> decoder;
+    if (glimmer) {
+        decoder = std::make_unique<fi::GlimmerOutputDecoder>(impl_->tokenizer, prompt.data_->token_ids, tools,
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    } else {
+        decoder = std::make_unique<fi::MistralOutputDecoder>(impl_->tokenizer, prompt.data_->token_ids, tools,
+                                                             output.tool_name_max_length,
+                                                             output.preserve_special_tokens);
+    }
+    return OutputSession(impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
+                         thinking, nullptr, nullptr, {}, prompt.data_->continuation_content, false,
+                         std::move(decoder));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

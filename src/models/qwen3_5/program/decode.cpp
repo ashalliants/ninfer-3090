@@ -381,7 +381,7 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
     ops::prepare_ragged_prefix(dflash->pending_features, active_lane_tensor, device_starts,
                                device_ends, features, positions, device_counts, device.stream);
 
-    execution::DFlashAppendContext state{{device, parameters, work, state_images->linear(0),
+    execution::DFlashAppendContext state{{device, parameters, work, state_images->linear_or_null(0),
                                           replay_records ? &*replay_records : nullptr, io,
                                           prefill_hidden, prefill_chunk, proposal_head, stage_runtime.get()},
                                          *dflash};
@@ -497,7 +497,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         }
 
         execution::OrdinaryBatchContext schedule_state{
-            {device, parameters, work, state_images->linear(0),
+            {device, parameters, work, state_images->linear_or_null(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), tripwire.get(), {}, adapted},
             decoder->text_kv,
@@ -762,7 +762,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         refresh_draft_context_rows(lanes);
 
         qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_drafts, window);
-        execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(0),
+        execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear_or_null(0),
                                                    round_replay_records(verify_drafts), io,
                                                    prefill_hidden, prefill_chunk, proposal_head, stage_runtime.get(),
                                                    tripwire.get(), {}, adapted},
@@ -1144,7 +1144,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         refresh_draft_context_rows(lanes);
 
         execution::DFlashBatchContext schedule_state{
-            {device, parameters, work, state_images->linear(0), round_replay_records(verify_drafts),
+            {device, parameters, work, state_images->linear_or_null(0), round_replay_records(verify_drafts),
              io, prefill_hidden, prefill_chunk, proposal_head, stage_runtime.get(),
              tripwire.get(), {}, adapted},
             decoder->text_kv,

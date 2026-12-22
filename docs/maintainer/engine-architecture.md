@@ -391,6 +391,10 @@ Op 拥有声明执行范围内的 Graph 更新兼容性，Program 在启动时�
 Speculative unit 使用 Forward、Finish 两段 Graph，CPU 在两段之间准备约束 mask，并可与 target
 forward 重叠；两段共享同一个资源预留和提交边界。
 每个 speculative round family（proposal kind 与 `verify_drafts`）各自捕获 Forward/Finish Graph；
+Qwen3.5 的 MTP 仅在单路时支持 `--ngram-draft-tokens 15`。复制轮验证 K=15 个候选，
+下一轮仍由 MTP 提议 P 个候选。`verification_view(K, P)` 分别按 K+1 和 P 切分验证与提议缓冲区。
+下文的双路复制策略只适用于 DFlash2。
+
 MTP 的 `--mtp-batch-drafts` 按 batch 宽度选择每轮的 drafts：每个用到的窗口一个 neural family，只在映射到它的
 batch 宽度上捕获；窗口为 0 的宽度走 ordinary step，随后让 MTP head 处理采样出的 token
 （`mtp_plain_decode_batch`），使它的 cache 保持完整，提交走 ordinary pending。

@@ -16,6 +16,7 @@
 #include <set>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <span>
@@ -330,7 +331,13 @@ struct Geometry {
     std::initializer_list<int> boundaries;
     ColumnDomain domain = ColumnDomain::Text;
     bool generic        = false; // served by the untuned generic route (shapes/generic.cu)
+    // A T-column call's column t equals the one-column call on x[:, t] bit for bit for every T up to this
+    // (0: not claimed; the generic route claims 8).
+    int invariant_columns = 0;
 };
+
+// NemoChonk's decode tier (shapes/nemochonk_ladder.cuh) runs one tile of 16 tokens at every T up to 16.
+constexpr int kNemochonkDecodeColumns = 16;
 
 constexpr std::array kNewGeometries{
     Geometry{48, 2560, {1, 8, 12, 16, 128}},
@@ -367,6 +374,26 @@ constexpr std::array kNewGeometries{
     Geometry{260, 8192, {1, 8, 12, 48}, ColumnDomain::Text, true},
     Geometry{8192, 256, {1, 8, 12, 48}, ColumnDomain::Text, true},
     Geometry{64, 2048, {1, 8, 12, 48}, ColumnDomain::Text, true},
+    // Muse Glimmer 1.5's DFlash2 candidate selector [rank 256, H 6656].
+    Geometry{256, 6656, {1, 8, 12, 16, 48, 128}, ColumnDomain::Text, true},
+    // NemoChonk (shapes/nemochonk_ladder.cuh): its projections of the hidden state (K 3072) and back to it (N 3072).
+    // The tiers end at 16 (decode) and 64.
+    Geometry{18528, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{18432, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{12288, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{9216, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{4608, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{4096, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{3072, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{1536, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{768, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{512, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{256, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{3072, 1536, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{3072, 768, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{3072, 4096, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{3072, 12288, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
+    Geometry{3072, 6144, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},
 };
 
 ninfer::test::quantized_weight::PackedWeight cancellation_weight(int n, int k, std::uint32_t seed) {
@@ -512,8 +539,7 @@ int run_new_bf16_geometry(const Geometry& shape) {
 
 // MTP verification needs a T-column call's column t to equal the one-column call on x[:, t], bit for
 // bit, for every T up to 8 (the decode tiers). Checked on the generic route's shapes.
-int run_column_identity(int n, int k) {
-    constexpr int kMaxColumns = 8;
+int run_column_identity(int n, int k, int kMaxColumns = 8) {
     // Full-mantissa random weights: the patterned ones (multiples of 1/1024) make every FP32 sum exact,
     // which hides a change of summation order.
     auto host = make_patterned(n, k, 977U);
@@ -552,6 +578,37 @@ int run_column_identity(int n, int k) {
     return failures;
 }
 
+// NINFER_BENCH=1: the A16 route's time and weight bandwidth at decode, verification and prefill widths (not a
+// pass/fail criterion; the GPU must be otherwise idle).
+void bench_shape(int n, int k) {
+    DeviceWeight weight(make_patterned(n, k, 7U));
+    constexpr int kMaxTokens = 2048;
+    DeviceBuffer input = to_device(make_activation_bits(k, kMaxTokens));
+    DeviceBuffer output(static_cast<std::size_t>(n) * kMaxTokens * 2);
+    DeviceArena scratch(256);
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_CHECK(cudaEventCreate(&a));
+    CUDA_CHECK(cudaEventCreate(&b));
+    for (const int t : {1, 2, 4, 8, 16, 32, 64, 128, 512, 2048}) {
+        Tensor x(input.p, DType::BF16, {k, t});
+        Tensor y(output.p, DType::BF16, {n, t});
+        for (int i = 0; i < 3; ++i) ops::linear(x, weight.view(), y, ops::LinearPolicy::A16Only, scratch, nullptr);
+        const int iterations = t >= 512 ? 10 : 50;
+        CUDA_CHECK(cudaEventRecord(a));
+        for (int i = 0; i < iterations; ++i) ops::linear(x, weight.view(), y, ops::LinearPolicy::A16Only, scratch, nullptr);
+        CUDA_CHECK(cudaEventRecord(b));
+        CUDA_CHECK(cudaEventSynchronize(b));
+        float ms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+        const double us = 1000.0 * ms / iterations;
+        std::cout << "bench bf16 linear [" << n << "," << k << "] T=" << t << ": " << us << " us, "
+                  << 2.0 * n * k / (us * 1000.0) << " GB/s of weights, " << 2.0 * n * k * t / (us * 1.0e6)
+                  << " TFLOP/s\n";
+    }
+    CUDA_CHECK(cudaEventDestroy(a));
+    CUDA_CHECK(cudaEventDestroy(b));
+}
+
 int run_new_bf16(int selected_n = 0, int selected_k = 0) {
     int failures = 0;
     bool found   = selected_n == 0;
@@ -560,6 +617,8 @@ int run_new_bf16(int selected_n = 0, int selected_k = 0) {
         found = true;
         failures += run_new_bf16_geometry(shape);
         if (shape.generic) failures += run_column_identity(shape.n, shape.k);
+        if (shape.invariant_columns > 0) failures += run_column_identity(shape.n, shape.k, shape.invariant_columns);
+        if (std::getenv("NINFER_BENCH") != nullptr) bench_shape(shape.n, shape.k);
     }
     if (!found) throw std::invalid_argument("BF16 test: unknown geometry");
     return failures;

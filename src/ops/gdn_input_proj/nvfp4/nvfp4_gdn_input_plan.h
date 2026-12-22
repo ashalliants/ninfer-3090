@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
 
@@ -28,11 +29,7 @@ void nvfp4_gdn_input_a16_launch(const Tensor& x, const Weight& weight, Tensor& q
 bool nvfp4_stream_admits(std::int32_t tokens, cudaStream_t stream);
 // sm_70 composes the A16 small-T GDN conv forms (projection, then the conv) rather than run the
 // fused kernel, whose mma is emulated there.
-#if defined(NINFER_SM70)
-inline constexpr bool kNvfp4ComposesSmallT = true;
-#else
-inline constexpr bool kNvfp4ComposesSmallT = false;
-#endif
+inline constexpr bool kNvfp4ComposesSmallT = kCardProfile.nvfp4_composes_small_t;
 bool nvfp4_gdn_input_stream_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                    cudaStream_t stream);
 void nvfp4_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,

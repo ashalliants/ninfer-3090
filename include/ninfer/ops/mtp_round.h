@@ -15,7 +15,7 @@ namespace ninfer::ops {
  *                          next_anchors[b]     otherwise;
  *     remaining_after = max(remaining_budgets[b]-L,0);
  *     context_after   = max(max_context-updated_frontiers[b]-1,0);
- *     next_extents[b] = min(K,max(remaining_after-1,0),context_after);
+ *     next_extents[b] = min(P,max(remaining_after-1,0),context_after);
  *     For S=max(P-1,1) and 0<=s<S:
  *       ar_positions[b,s]      = updated_frontiers[b]+s;
  *       ar_rope_positions[b,s] = ar_positions[b,s]+rope_deltas[b];

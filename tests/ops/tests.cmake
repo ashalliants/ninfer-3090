@@ -11,6 +11,7 @@ set(ninfer_op_tests
   sigmoid_gated_add
   rmsnorm
   rmsnorm_pack_tail
+  glimmer
   gated_rmsnorm
   l2norm
   gated_delta_net
@@ -51,10 +52,51 @@ ninfer_add_op_test(ninfer_inkling2_reference_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/inkling2_reference_test.cpp"
   LIBRARIES ninfer::json)
 
+# Host-only: NemoChonk's latent-MoE FP64 oracles (nemochonk_moe_ref.h) against the Python reference's golden
+# vectors (tools/nemochonk/emit_moe_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_moe_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_moe_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's router, MXFP4 experts, ReLU^2 and MXFP8 kernels (nemochonk_moe.h) against those oracles at the
+# model's shapes (512 experts, top 10, L 768, I 4096), records in device and mapped pinned host memory.
+ninfer_add_op_test(ninfer_nemochonk_moe_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_moe.cpp"
+  LIBRARIES ninfer_ops)
+
+# NemoChonk's coded dense matrices (nemochonk_linear.h) against the BF16 linears and head they replace, bit for bit.
+ninfer_add_op_test(ninfer_nemochonk_linear_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_linear.cpp"
+  LIBRARIES ninfer_ops)
+
+# Host-only: NemoChonk's DSA FP64 oracles and FP8 codec (nemochonk_dsa_ref.h) against the Python reference's golden
+# vectors (tools/nemochonk/emit_dsa_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_dsa_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_dsa_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's DSA store / lightning-indexer top-k / sparse MQA kernels (nemochonk_dsa.h) against those oracles.
+ninfer_add_op_test(ninfer_nemochonk_dsa_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_dsa.cpp"
+  LIBRARIES ninfer_ops)
+# Host-only: NemoChonk's wide-residual and GDP FP64 oracles (nemochonk_gdp_ref.h) against the Python reference's
+# golden vectors (tools/nemochonk/emit_gdp_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_gdp_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_gdp_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's wide-residual and GDP kernels (nemochonk_residual.h, nemochonk_gdp.h) against those oracles at the
+# model's shapes: decode steps and a prefill chunk carrying the state, the gated norm, the residual read/write.
+ninfer_add_op_test(ninfer_nemochonk_gdp_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_gdp.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GGML linear registry against the dense tensors, heads and two-projection pairs of
 # the Qwen3.8-Flash-Next GGUF packs (a table in the test mirrors their tensor allocations).
 ninfer_add_op_test(ninfer_ggml_linear_registry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear_registry.cpp"
+  LIBRARIES ninfer_core)
+
+# Host-only: every card's profile and column-route tables, whichever card the build serves.
+ninfer_add_op_test(ninfer_card_profile_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_card_profile.cpp"
   LIBRARIES ninfer_core)
 
 # Host-only: the GGML linears' affine Q4_K/Q5_K arithmetic (ggml_linear_emulation.h, both routes)
@@ -129,6 +171,11 @@ ninfer_add_op_test(ninfer_offloaded_moe_qwen4_test
 ninfer_add_op_test(ninfer_offloaded_moe_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"
   LIBRARIES ninfer_ops ninfer_artifact)
+
+# The sampler's sorted-run merges (sampling_device.cuh) against std::sort on adversarial runs.
+ninfer_add_op_test(ninfer_sampling_merge_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampling_merge.cu"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
@@ -237,6 +284,11 @@ ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
   LIBRARIES ninfer_ops)
 
+# DFlash2 tree verification: tree selection, linearize, column/KV compaction, tree-masked attention.
+ninfer_add_op_test(ninfer_draft_tree_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_tree.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_softmax_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
@@ -246,6 +298,13 @@ ninfer_add_op_test(ninfer_softmax_attention_test
 
 ninfer_add_test_variant(ninfer_softmax_attention_nvfp4_test
   ninfer_softmax_attention_test --nvfp4-only)
+# Causal grouped-query attention for the [D=128, Hq=48, Hkv=8] profile (Nanbeige). Self-contained
+# suite: builds a BF16 paged cache on the device and checks the append and cached paths against the
+# FP64 oracle. Kept separate so the D256 suite's kHeadDim stays untouched.
+ninfer_add_op_test(ninfer_causal_gqa_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_gqa.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_test_variant(ninfer_softmax_attention_k8v4_test
   ninfer_softmax_attention_test --k8v4-only)
@@ -269,6 +328,12 @@ set_tests_properties(
   ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_int8_prompt_test
   PROPERTIES SKIP_RETURN_CODE 77)
+
+# causal_softmax_attention's [128,32,2] profile (Muse Glimmer 1.5): BF16 cache, caller scale,
+# global and sliding-window layers, against the FP64 oracle. GPU (default class).
+ninfer_add_op_test(ninfer_softmax_attention_glimmer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/glimmer_causal.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
@@ -334,6 +399,12 @@ ninfer_add_op_test(ninfer_attn_input_proj_test
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"
+  LIBRARIES ninfer_ops)
+
+# attn_input_proj's and linear_swiglu's GGML block parents (Muse Glimmer 1.5's Q4_K), against the parent
+# GGML Linear they are defined by, at decode, verify and prefill widths; and their closed admission.
+ninfer_add_op_test(ninfer_ggml_fused_parents_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_fused_parents.cpp"
   LIBRARIES ninfer_ops)
 
 # The lossy scout's int4 routes of the split attention and GDN input projections (ScoutA4Int), bit

@@ -80,7 +80,8 @@ printf '%s\n' "$@" > "$NINFER_TEST_ARGS"
 SERVER
 chmod +x "$tmp/ninfer-serve"
 touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_8_27b_nvfp4_qad.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer" \
-  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram"
+  "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "$tmp/qwen4_35b_a3b_q8_0.ngram" "$tmp/glimmer15.ninfer" \
+  "$tmp/nemochonk-mxfp4.ninfer"
 
 # Hermetic fixtures. A developer's shell may already export NINFER_MODEL, NINFER_HOST and friends
 # -- the machine this was written on exports both -- and inheriting them makes every assertion below
@@ -480,6 +481,7 @@ refuse_flag '27B int8 NINFER_REASONING_LOOP=stop' \
 # Flash-Next takes the guard too, and the sampling guard's two overrides only when they are set:
 # its registered presets stay in force by default, unlike the 27B's small-quant defaults.
 # Constrained requests (tools, JSON) speculate by default; NINFER_NO_MTP_CONSTRAINED=on opts out.
+expect_flags 'Flash-Next four lanes' "$(record fn_c4 NINFER_CONCURRENCY=4 -- qwen38-flash-next)" '--max-concurrency 4'
 refuse_flag 'Flash-Next constrained MTP default' "$(record fn_constrained_default -- qwen38-flash-next)" '--no-mtp-constrained'
 expect_flags 'Flash-Next NINFER_NO_MTP_CONSTRAINED=on' \
   "$(record fn_no_constrained NINFER_NO_MTP_CONSTRAINED=on -- qwen38-flash-next)" '--no-mtp-constrained'
@@ -603,6 +605,10 @@ recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
   "--spec dflash2 --draft-model $tmp/q4-df2 --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses"
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter copies n-grams' "$recorded" '--ngram-draft-tokens 15'
+# DFlash2 drafts for one request at a time, so several lanes take MTP although the drafter is there.
+recorded="$(record q4_c4 NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_CONCURRENCY=4 -- qwen4-35b-a3b)"
+expect_flags 'Qwen4-35B-A3B four lanes' "$recorded" '--max-concurrency 4' '--spec mtp --draft-tokens 3'
+refuse_flag 'Qwen4-35B-A3B four lanes' "$recorded" --ngram-draft-tokens
 refuse_flag 'Qwen4-35B-A3B NINFER_NGRAM=off' \
   "$(record q4_ngram_off NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_NGRAM=off -- qwen4-35b-a3b)" --ngram-draft-tokens
 refuse_flag 'Qwen4-35B-A3B MTP alone' "$(record q4_mtp_ngram NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" \
@@ -651,7 +657,12 @@ expect_exit 2 'NINFER_NGRAM_VOLUME on the 27B' clear_env "${serve_env[@]}" NINFE
 expect_exit 2 'NINFER_NGRAM_VOLUME on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp/volume.ngram" \
   "$root/run.sh" qwen36-35b-a3b
 refuse_flag '27B default' "$(record no_volume -- qwen38-27b)" '--ngram-volume'
-expect_exit 2 'Qwen4-35B-A3B two lanes' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" qwen4-35b-a3b
+for lanes in 0 9 two; do
+  expect_exit 2 "Qwen4-35B-A3B NINFER_CONCURRENCY=$lanes" clear_env "${serve_env[@]}" NINFER_CONCURRENCY="$lanes" "$root/run.sh" qwen4-35b-a3b
+  expect_exit 2 "Flash-Next NINFER_CONCURRENCY=$lanes" clear_env "${serve_env[@]}" NINFER_CONCURRENCY="$lanes" "$root/run.sh" qwen38-flash-next
+done
+expect_exit 2 'Qwen4-35B-A3B DFlash2 with four lanes' clear_env "${serve_env[@]}" NINFER_DFLASH2_DIR="$tmp/q4-df2" \
+  NINFER_CONCURRENCY=4 NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_SPEC=dflash2 without the drafter' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_VISION=typo' clear_env "${serve_env[@]}" NINFER_VISION=typo "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME missing' clear_env "${serve_env[@]}" \
@@ -665,6 +676,87 @@ q4_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unu
   printf 'run.sh served Qwen4-35B-A3B without its n-gram volume\n' >&2; exit 1; }
 [[ "$q4_out" == *'download-model.sh qwen4-35b-a3b'* ]] || {
   printf 'run.sh did not say how to get the missing Qwen4-35B-A3B volume: %s\n' "$q4_out" >&2; exit 1; }
+# Muse Glimmer 1.5: one request by default, BF16 KV, text only, Meta's sampling presets, 4,096-token
+# prefill chunks. DFlash2 15/7 with n-gram copies at 65,536 tokens by default; NINFER_SPEC=none at
+# 262,144 with 1 GiB of headroom. NINFER_CONCURRENCY=N serves N requests from the same pool: two keep
+# 15/7 without copies, three or more draft 7.
+glimmer_base=(--host 127.0.0.1 --port 8080 --kv-dtype bf16 --max-pending-requests 16
+  --pending-timeout-ms 600000 --fit-context 32768 --prefill-chunk 4096)
+glimmer_common=("${glimmer_base[@]}" --max-concurrency 1)
+recorded="$(record glimmer_default -- glimmer15)"
+expect_config 'Glimmer default' "$recorded" glimmer15-tuned-dflash2
+expect_options 'Glimmer default' "$recorded" "${glimmer_common[@]}" --max-context 65536 --kv-capacity 65536 \
+  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
+recorded="$(record glimmer_none NINFER_SPEC=none -- glimmer15)"
+expect_config 'Glimmer NINFER_SPEC=none' "$recorded" glimmer15-tuned-none
+expect_options 'Glimmer NINFER_SPEC=none' "$recorded" "${glimmer_common[@]}" --max-context 262144 \
+  --kv-capacity 262144 --vram-headroom-mib 1024
+recorded="$(record glimmer_own NINFER_CONTEXT=32768 NINFER_NGRAM=off NINFER_MIN_P=0.05 -- glimmer15)"
+expect_options 'Glimmer own context, no copies, min-p' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
+  --max-pending-requests 16 --pending-timeout-ms 600000 --max-concurrency 1 --max-context 32768 \
+  --kv-capacity 32768 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --min-p 0.05
+recorded="$(record glimmer_c2 NINFER_CONCURRENCY=2 -- glimmer15)"
+expect_config 'Glimmer two requests' "$recorded" glimmer15-tuned-dflash2
+expect_options 'Glimmer two requests' "$recorded" "${glimmer_base[@]}" --max-concurrency 2 --max-context 65536 \
+  --kv-capacity 65536 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7
+recorded="$(record glimmer_c4 NINFER_CONCURRENCY=4 -- glimmer15)"
+expect_config 'Glimmer four requests' "$recorded" glimmer15-tuned-dflash2
+expect_options 'Glimmer four requests' "$recorded" "${glimmer_base[@]}" --max-concurrency 4 --max-context 65536 \
+  --kv-capacity 65536 --spec dflash2 --draft-tokens 7 --adaptive-draft-tokens 0
+recorded="$(record glimmer_c4_drafts NINFER_CONCURRENCY=4 NINFER_DRAFT_TOKENS=15 -- glimmer15)"
+expect_options 'Glimmer four requests, own draft count' "$recorded" "${glimmer_base[@]}" --max-concurrency 4 \
+  --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 0
+recorded="$(record glimmer_c4_none NINFER_CONCURRENCY=4 NINFER_SPEC=none -- glimmer15)"
+expect_options 'Glimmer four requests, NINFER_SPEC=none' "$recorded" "${glimmer_base[@]}" --max-concurrency 4 \
+  --max-context 262144 --kv-capacity 262144 --vram-headroom-mib 1024
+recorded="$(record glimmer_c8 NINFER_CONCURRENCY=8 -- glimmer15)"
+expect_options 'Glimmer eight requests' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
+  --max-pending-requests 16 --pending-timeout-ms 600000 --fit-context 16384 --prefill-chunk 1024 \
+  --max-concurrency 8 --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 7 \
+  --adaptive-draft-tokens 0
+recorded="$(record glimmer_c8_chunk NINFER_CONCURRENCY=8 NINFER_PREFILL_CHUNK=2048 -- glimmer15)"
+expect_options 'Glimmer eight requests, own chunk' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
+  --max-pending-requests 16 --pending-timeout-ms 600000 --fit-context 16384 --prefill-chunk 2048 \
+  --max-concurrency 8 --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 7 \
+  --adaptive-draft-tokens 0
+expect_exit 2 'Glimmer NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_CONCURRENCY=two' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=two "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_CONCURRENCY=08' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=08 "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
+expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \
+  "$root/run.sh" glimmer15
+# NemoChonk-Nano-95B-A7B: its route decodes 1 to 8 requests together (four by default), FP8 attention, no
+# speculation, text only, and refuses every option it would ignore, --fit-context among them. So the launcher
+# passes the lanes, the context, a KV pool equal to it and the 2,048-token chunk, and nothing else unless asked.
+nemochonk_common=(--host 127.0.0.1 --port 8080 --prefill-chunk 2048 --max-pending-requests 16
+  --pending-timeout-ms 600000)
+recorded="$(record nemochonk_default -- nemochonk)"
+expect_config 'NemoChonk default' "$recorded" nemochonk-tuned
+expect_options 'NemoChonk default' "$recorded" "${nemochonk_common[@]}" --max-concurrency 4 --max-context 32768 \
+  --kv-capacity 32768
+recorded="$(record nemochonk_own NINFER_CONTEXT=65536 NINFER_KV_CAPACITY=65536 NINFER_EXPERT_CACHE_MIB=12288 \
+  NINFER_MIN_P=0.05 NINFER_SPEC=none NINFER_CONCURRENCY=1 NINFER_VISION=off -- nemochonk)"
+expect_options 'NemoChonk own lanes, context, cache and min-p' "$recorded" "${nemochonk_common[@]}" \
+  --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --expert-cache-mib 12288 --min-p 0.05
+expect_exit 2 'NemoChonk NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_KV_CAPACITY not the context' clear_env "${serve_env[@]}" NINFER_KV_CAPACITY=1024 \
+  "$root/run.sh" nemochonk
+# The shared tuned block's variables would otherwise be dropped without a word: each is refused, the
+# off-switches pass, and NINFER_MAX_OUTPUT_TOKENS (a server-level cap the route honours) is passed on.
+for unsupported in NINFER_CONTEXT_STORE=/tmp/store NINFER_CONTEXT_STORE_MAX_GIB=4 NINFER_HOST_CONTEXT_MIB=4096 \
+    NINFER_HOST_CACHE_PERCENT=50 NINFER_HOST_CACHE_RESERVE_MIB=1024 NINFER_HOST_CACHE_MAX_MIB=4096 \
+    NINFER_CONTEXT_NVME_MIB=4096 NINFER_AUTO_HOST_CACHE=on NINFER_MLP_A8_DECODE=on NINFER_NUMERIC_TRIPWIRE=on; do
+  expect_exit 2 "NemoChonk $unsupported" clear_env "${serve_env[@]}" "$unsupported" "$root/run.sh" nemochonk
+done
+recorded="$(record nemochonk_knobs NINFER_AUTO_HOST_CACHE=off NINFER_MLP_A8_DECODE=off NINFER_NUMERIC_TRIPWIRE=off \
+  NINFER_MAX_OUTPUT_TOKENS=4096 -- nemochonk)"
+expect_options 'NemoChonk off-switches and output cap' "$recorded" "${nemochonk_common[@]}" --max-concurrency 4 \
+  --max-context 32768 --kv-capacity 32768 --max-output-tokens 4096
 expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 
 # A desktop holding VRAM can leave too little for the default context, and the tuned profile is
@@ -950,9 +1042,10 @@ chmod +x "$tmp/bin/sha256sum"
 # model's own expected_size and skip the hash, which proves the promotion path without needing a real
 # 19 GB payload.
 downloader="$root/download-model.sh"
-models=(qwen38-27b qwen38-27b-qad qwen36-27b qwen36-35b-a3b)
+models=(qwen38-27b qwen38-27b-qad qwen36-27b qwen36-35b-a3b glimmer15)
 artifact_of() {
   case "$1" in
+    glimmer15) printf 'glimmer15.ninfer' ;;
     qwen38-27b) printf 'qwen3_8_27b.ninfer' ;;
     qwen38-27b-qad) printf 'qwen3_8_27b_nvfp4_qad.ninfer' ;;
     qwen36-27b) printf 'qwen3_6_27b.ninfer' ;;
@@ -991,7 +1084,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs nemochonk; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1

@@ -5,6 +5,8 @@
 #include "core/layout.h"
 #include "ops/linear/ggml/ggml_launch.h"
 #include "ops/linear/ggml/ggml_shapes.h"
+#include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
+#include "ninfer/card_profile.h"
 
 #include <cuda_bf16.h>
 
@@ -64,15 +66,45 @@ void validate_weight(const Weight& w) {
 // The staged decode route (ggml_launch.h): on by default in sm_70 builds, where it is compiled;
 // NINFER_GGML_STAGED=0 keeps the plain kernels (same bits; for A/B runs). Read once.
 bool staged_route_enabled() {
-#if defined(NINFER_SM70)
-    static const bool enabled = [] {
+    static const bool enabled = kCardProfile.ggml_staged_gemv && [] {
         const char* v = std::getenv("NINFER_GGML_STAGED");
         return v == nullptr || std::strcmp(v, "0") != 0;
     }();
     return enabled;
-#else
-    return false;
-#endif
+}
+
+// The small-T Q4_K route (ggml_q4k_small_t.cu) takes verify widths outside sm_70 builds (whose
+// staged and tensor-core routes are tuned there) when the call brings room for its activation cast.
+// The int8 tensor-core decode policy keeps its own route.
+bool q4k_small_t_route(std::int32_t n, std::int32_t k, std::int32_t t, bool decode_mma,
+                       const WorkspaceArena* workspace) {
+    return kCardProfile.ggml_q4k_tensor_cores && !decode_mma && workspace != nullptr &&
+           ggml_q4k_small_t_supported(n, k, t) &&
+           workspace->capacity() - workspace->used() >= ggml_q4k_small_t_workspace_bytes(n, k, t);
+}
+
+// The rotated int8 cuBLAS prefill route (ops/linear_swiglu/q4cublas/w4_cublas_prefill.cu) at the
+// prefill GEMM's shapes (all of Glimmer's Q4_K linears but the vocabulary head, which prefill reads
+// for one token). Its weight is materialised per call, so it opens only from a width where that
+// pass is paid back; narrower calls keep the GEMM.
+bool ggml_q4k_cublas_shape(std::int32_t n, std::int32_t k) {
+    return kCardProfile.ggml_q4k_tensor_cores && ggml_q4k_gemm_supported(n, k, kGgmlQ4kSmallTMaxTokens + 1);
+}
+
+bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t) {
+    return t >= kGgmlQ4kCublasMinTokens && ggml_q4k_cublas_shape(w.n, w.k) &&
+           w4_cublas_prefill_supported(w, t);
+}
+
+void ggml_q4k_cublas_launch(const Tensor& x, const Weight& w, Tensor& out, bool residual,
+                            WorkspaceArena& workspace, cudaStream_t stream) {
+    if (residual) {
+        w4_cublas_add_launch(x, w, out, workspace, stream);
+        return;
+    }
+    const CublasProjectionDestination destination{out.data, 0, w.n, w.n, 0};
+    const CublasProjection parent{&w, &destination, 1};
+    w4_cublas_projection_launch(x, &parent, 1, workspace, stream);
 }
 
 template <QType F>
@@ -88,11 +120,10 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
             ggml_q8_hmma_launch(codes, xb, ob, w.n, w.k, t, residual, stream)) {
             return;
         }
-#if defined(NINFER_SM70)
         // Column-exact fallback for Q8_0 shapes outside ggml_q8_hmma (e.g. K = 512 shared_down) at
-        // verify widths 9..16: chunk into slices of kGgmlDecodeMaxTokens using ggml_mmvq so every
-        // column matches T = 1 bit-for-bit without needing Q8_1 workspace.
-        if (!decode_mma && t > kGgmlDecodeMaxTokens && t <= kGgmlQ8HmmaMaxTokens) {
+        // verify widths 9..16 on sm_70: chunk into slices of kGgmlDecodeMaxTokens using ggml_mmvq so
+        // every column matches T = 1 bit-for-bit without needing Q8_1 workspace.
+        if (kCardProfile.stream_small_t && !decode_mma && t > kGgmlDecodeMaxTokens && t <= kGgmlQ8HmmaMaxTokens) {
             for (std::int32_t first = 0; first < t; first += kGgmlDecodeMaxTokens) {
                 const std::int32_t width = std::min(kGgmlDecodeMaxTokens, t - first);
                 ggml_mmvq_launch<F>(codes, xb + static_cast<std::size_t>(first) * w.k,
@@ -100,7 +131,24 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
             }
             return;
         }
-#endif
+    }
+    if constexpr (F == QType::GGML_Q4_K) {
+        // Verify widths (2..16) on the int8 tensor cores; T = 1 keeps the dp4a GEMV.
+        if (q4k_small_t_route(w.n, w.k, t, decode_mma, workspace)) {
+            ggml_q4k_small_t_launch(codes, xb, ob, w.n, w.k, t, residual, *workspace, stream);
+            return;
+        }
+        if (!decode_mma && workspace != nullptr && ggml_q4k_cublas_route(w, t) &&
+            w4_cublas_prefill_fits(*workspace, w.n, w.k, t)) {
+            ggml_q4k_cublas_launch(x, w, out, residual, *workspace, stream);
+            return;
+        }
+        // Prefill widths (more than 16 columns) at the same shapes: MMQ's activations, fewer instructions per product.
+        if (kCardProfile.ggml_q4k_tensor_cores && !decode_mma && workspace != nullptr && ggml_q4k_gemm_supported(w.n, w.k, t) &&
+            workspace->capacity() - workspace->used() >= ggml_q4k_gemm_workspace_bytes(w.k, t)) {
+            ggml_q4k_gemm_launch(codes, xb, ob, w.n, w.k, t, residual, *workspace, stream);
+            return;
+        }
     }
     if (t <= kGgmlDecodeMaxTokens) {
         if (decode_mma) {
@@ -169,11 +217,30 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("ggml linear workspace: invalid token interval");
     }
-    if (max_tokens <= kGgmlDecodeMaxTokens) { return ggml_decode_staging_bytes(format, k, max_tokens); }
+    // The small-T Q4_K route's activation cast at the widest verify width the interval reaches.
+    std::size_t small_t = 0;
+    if (kCardProfile.ggml_q4k_tensor_cores && format == QType::GGML_Q4_K && max_tokens >= 2 &&
+        ggml_q4k_small_t_supported(n, k, std::min(max_tokens, kGgmlQ4kSmallTMaxTokens))) {
+        small_t = ggml_q4k_small_t_workspace_bytes(n, k, std::min(max_tokens, kGgmlQ4kSmallTMaxTokens));
+    }
+    if (max_tokens <= kGgmlDecodeMaxTokens) {
+        return std::max(small_t, ggml_decode_staging_bytes(format, k, max_tokens));
+    }
+    // The cuBLAS route's materialised weight, activations and output tile at the widest call.
+    if (format == QType::GGML_Q4_K && ggml_q4k_cublas_shape(n, k) &&
+        max_tokens >= kGgmlQ4kCublasMinTokens) {
+        small_t =
+            std::max(small_t, w4_cublas_prefill_workspace_capacity_bytes(
+                                  n, k, std::max(min_tokens, kGgmlQ4kCublasMinTokens), max_tokens));
+    }
+    // The prefill Q4_K route's activation cast at the widest call.
+    if (kCardProfile.ggml_q4k_tensor_cores && format == QType::GGML_Q4_K && ggml_q4k_gemm_supported(n, k, max_tokens)) {
+        small_t = std::max(small_t, ggml_q4k_gemm_workspace_bytes(k, max_tokens));
+    }
     WorkspaceLayoutBuilder layout;
     (void)allocate_q81(layout, k, max_tokens);
     // The sm_70 tensor-core route's staging when it is on (the widest call needs the most).
-    return std::max(layout.peak_bytes(1), sm70_tensor_core_workspace_bytes(n, k, max_tokens));
+    return std::max({small_t, layout.peak_bytes(1), sm70_tensor_core_workspace_bytes(n, k, max_tokens)});
 }
 
 void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma,

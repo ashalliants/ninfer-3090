@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5/frontend/control_vector.h"
+#include "ninfer/kv_format.h"
 #include "ninfer/types.h"
 
 #include <cstdint>

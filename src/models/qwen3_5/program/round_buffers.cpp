@@ -274,6 +274,14 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
             builder, DType::BF16, {layout.spec.hidden, columns, batch}, "DFlash target hidden");
         decode.target_continuation_hidden = add_tensor(
             builder, DType::BF16, {layout.spec.hidden, batch}, "DFlash target continuation hidden");
+        if (layout.spec.draft_tree) {
+            decode.tree_parents =
+                add_tensor(builder, DType::I32, {columns - 1, batch}, "DFlash2 tree parents");
+            decode.tree_masks =
+                add_tensor(builder, DType::I64, {columns, batch}, "DFlash2 tree ancestor masks");
+            decode.tree_path = add_tensor(builder, DType::I32, {columns, batch}, "DFlash2 tree path");
+            decode.tree_rows = add_tensor(builder, DType::I32, {batch}, "DFlash2 tree rows");
+        }
     }
     if (layout.spec.draft_context_rows != 0) {
         layout.draft_context_rows =
@@ -483,6 +491,12 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     target_logits              = layout.target_logits.bind(backing);
     target_hidden              = layout.target_hidden.bind(backing);
     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
+    if (layout.tree_parents) {
+        tree_parents = layout.tree_parents->bind(backing);
+        tree_masks   = layout.tree_masks->bind(backing);
+        tree_path    = layout.tree_path->bind(backing);
+        tree_rows    = layout.tree_rows->bind(backing);
+    }
 }
 
 MtpDecodeState MtpDecodeState::narrowed(std::uint32_t k) const {
@@ -532,6 +546,12 @@ DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {
     }
     for (Tensor* tensor : {&result.draft_tokens, &result.copy_drafts}) {
         *tensor = Tensor(tensor->data, tensor->dtype, {drafts, rows});
+    }
+    if (tree_parents.data) {
+        result.tree_parents = Tensor(tree_parents.data, tree_parents.dtype, {drafts, rows});
+        for (Tensor* tensor : {&result.tree_masks, &result.tree_path}) {
+            *tensor = Tensor(tensor->data, tensor->dtype, {width, rows});
+        }
     }
     for (Tensor* tensor : {&result.target_hidden, &result.target_logits}) {
         *tensor = Tensor(tensor->data, tensor->dtype, {tensor->ne[0], width, rows});

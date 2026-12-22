@@ -1,6 +1,7 @@
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q5/q5_shapes.h"
 #include "ops/linear/common/stream_tokens_sm70.h"
+#include "ninfer/card_profile.h"
 #include <array>
 #include <stdexcept>
 
@@ -36,10 +37,10 @@ void q5_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolic
                  cudaStream_t stream) {
     // The table admits the shape and policy whichever kernel runs.
     const auto launch = select_q5_launch(weight.n, weight.k, x.ne[1], policy);
-#if defined(NINFER_SM70)
     // 2..64 tokens: the streaming GEMV, not the tables' emulated small-T mma (stream_tokens_sm70.h).
-    if (try_launch_q5_stream_tokens(x, weight, out, stream)) return;
-#endif
+    if constexpr (kCardProfile.stream_small_t) {
+        if (try_launch_q5_stream_tokens(x, weight, out, stream)) return;
+    }
     launch(x, weight, out, stream);
 }
 } // namespace ninfer::ops::detail

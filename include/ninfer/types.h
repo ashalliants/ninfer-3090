@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/card_profile.h"
 #include "ninfer/object_store.h"
 
 #include <array>
@@ -77,85 +78,6 @@ enum class KvCacheStorage : std::uint8_t {
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
 };
-
-// A per-layer KV cache (--kv-dtype rk4v4x8,int8x8): the storage of each full-attention layer of the
-// text model, in model order, as runs of FORMATxCOUNT. Only the INT8 family (int8, rk8v4, rk4v4)
-// mixes: its formats share one plane set and one kernel family. The MTP layer's cache stays int8.
-// A spec whose layers all agree is that plain format (parse_kv_layer_spec returns one entry).
-// Opt-in and lossy like its members; see docs/serving.md.
-inline constexpr std::size_t kMaximumKvLayerSpecLayers = 1024;
-
-[[nodiscard]] inline const char* kv_layer_format_name(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::Int8Group64: return "int8";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return "rk8v4";
-    case KvCacheStorage::RotatedLloyd4KeyInt4Value: return "rk4v4";
-    default: throw std::invalid_argument("a per-layer KV spec mixes only int8, rk8v4 and rk4v4");
-    }
-}
-
-// True when text is a per-layer spec (it names a count), so callers can tell it from a plain dtype.
-[[nodiscard]] inline bool is_kv_layer_spec(std::string_view text) {
-    return text.find('x') != std::string_view::npos;
-}
-
-// The layers a per-layer spec names, one storage each, or a single entry when every layer agrees.
-// Throws std::invalid_argument on anything else.
-[[nodiscard]] inline std::vector<KvCacheStorage> parse_kv_layer_spec(std::string_view text) {
-    const auto bad = [&](const char* why) {
-        return std::invalid_argument("invalid per-layer --kv-dtype '" + std::string(text) + "': " + why +
-                                     " (expected runs FORMATxCOUNT of int8, rk8v4 or rk4v4, e.g. rk4v4x8,int8x8)");
-    };
-    std::vector<KvCacheStorage> layers;
-    std::string_view rest = text;
-    while (true) {
-        const std::size_t comma = rest.find(',');
-        const std::string_view run = rest.substr(0, comma);
-        const std::size_t x = run.rfind('x');
-        if (x == std::string_view::npos || x == 0 || x + 1 == run.size()) { throw bad("a run is not FORMATxCOUNT"); }
-        const std::string_view name = run.substr(0, x), count_text = run.substr(x + 1);
-        KvCacheStorage storage;
-        if (name == "int8") {
-            storage = KvCacheStorage::Int8Group64;
-        } else if (name == "rk8v4") {
-            storage = KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
-        } else if (name == "rk4v4") {
-            storage = KvCacheStorage::RotatedLloyd4KeyInt4Value;
-        } else {
-            throw bad("only int8, rk8v4 and rk4v4 mix");
-        }
-        std::size_t count = 0;
-        for (const char c : count_text) {
-            if (c < '0' || c > '9') { throw bad("a count is not a number"); }
-            count = count * 10U + static_cast<std::size_t>(c - '0');
-            if (count > kMaximumKvLayerSpecLayers) { throw bad("too many layers"); }
-        }
-        if (count == 0) { throw bad("a count is zero"); }
-        if (layers.size() + count > kMaximumKvLayerSpecLayers) { throw bad("too many layers"); }
-        layers.insert(layers.end(), count, storage);
-        if (comma == std::string_view::npos) { break; }
-        rest = rest.substr(comma + 1);
-    }
-    for (const KvCacheStorage storage : layers) {
-        if (storage != layers.front()) { return layers; }
-    }
-    return {layers.front()};
-}
-
-// The canonical spec of a per-layer list: maximal runs, e.g. "rk4v4x8,int8x8".
-[[nodiscard]] inline std::string format_kv_layer_spec(const std::vector<KvCacheStorage>& layers) {
-    std::string out;
-    for (std::size_t i = 0; i < layers.size();) {
-        std::size_t j = i;
-        while (j < layers.size() && layers[j] == layers[i]) { ++j; }
-        if (!out.empty()) { out += ','; }
-        out += kv_layer_format_name(layers[i]);
-        out += 'x';
-        out += std::to_string(j - i);
-        i = j;
-    }
-    return out;
-}
 
 enum class EnginePurpose : std::uint8_t {
     Generation,
@@ -259,6 +181,14 @@ struct SpeculativeOptions {
     // captured graph executes every column whatever the live extent), hence two graphs. 0 disables
     // it. Must be below `draft_tokens`; the product flag accepts 0 or 3. Requires DFlash2.
     std::uint32_t adaptive_draft_tokens = 0;
+    // DFlash2 tree verification (--draft-tree): a greedy request's round verifies the best-first tree of the
+    // drafter's candidate lattice, as many nodes as the chain had drafts, instead of the one path the selector
+    // walked, and accepts the longest branch the target agrees with. The verify width and cost stay the same;
+    // more drafts survive. Sampled, penalised and constrained requests and n-gram copy rounds keep the chain.
+    // Auto turns it on where it is supported (Muse Glimmer, DFlash2, the BF16 KV cache, one device); On refuses
+    // to start elsewhere; Off keeps the chain everywhere.
+    enum class DraftTree : std::uint8_t { Auto, On, Off };
+    DraftTree draft_tree = DraftTree::Auto;
     // MTP drafts per round by how many requests decode together (--mtp-batch-drafts): entry i is the round's drafts
     // when i + 1 requests share it, and the last entry repeats for wider batches. Each entry is 0..draft_tokens; 0
     // runs a plain step that still advances the MTP head, so the next drafting round drafts from full history. A
@@ -314,7 +244,7 @@ enum class StartupPhase : std::uint8_t {
     HostContextPin,
     CudaGraphPrepare,
     EngineFinalize,
-    WeightsReencode, // weights read from the artifact and re-encoded at load (Inkling-2's MXFP8 experts)
+    WeightsReencode, // weights read from the artifact and re-encoded at load (Inkling-2's MXFP8 experts, NemoChonk's dense matrices)
 };
 
 enum class StartupStatus : std::uint8_t {
@@ -963,20 +893,12 @@ struct ModelSuspendOptions {
 // it is not a quality trade there -- +0.007% perplexity against the A16 reference on a V100, 7.6x
 // faster -- and the integer routes it replaces run emulated mma; elsewhere it is the int8 trade
 // and stays opt-in. Keyed on the build's target, which every in-tree consumer of this header shares.
-#if defined(NINFER_SM70)
-inline constexpr bool kPrefillCublasDefault = true;
-#else
-inline constexpr bool kPrefillCublasDefault = false;
-#endif
+inline constexpr bool kPrefillCublasDefault = kCardProfile.prefill_cublas;
 
 // Whether EngineOptions::verify_a8 starts on: the int8-activation dp4a streaming GEMV exists only
 // in sm_70 builds (ops/linear/common/stream_dp4a.cuh), where it keeps speculative verify widths at
 // the cost of the weight stream; the setting is inert elsewhere.
-#if defined(NINFER_SM70)
-inline constexpr bool kVerifyA8Default = true;
-#else
-inline constexpr bool kVerifyA8Default = false;
-#endif
+inline constexpr bool kVerifyA8Default = kCardProfile.verify_a8;
 
 struct EngineOptions {
     std::filesystem::path artifact_path;
@@ -1223,6 +1145,10 @@ struct SamplingOverrides {
     // default (EngineOptions::relaxed_drafting). Changes the output distribution; see there.
     std::optional<float> relaxed_drafting;
 };
+
+// The largest top_k the sampler keeps (the candidate domain of sampling and speculative
+// acceptance). A request's top_k 0 means no explicit limit and takes this many.
+inline constexpr std::int32_t kMaximumTopK = 64;
 
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
@@ -1652,6 +1578,9 @@ struct PromptSummary {
     // declarations could be located, so the end of the product prompt is unknown. Lossy prefill
     // does not take such a prompt (it would otherwise expose the tool schemas to selection).
     bool product_prompt_unbounded = false;
+    // The request disabled thinking, but the chat template has no way to say so (Muse Glimmer 1.5 always reasons;
+    // it runs at effort low instead), so the model may still reason (#816).
+    bool thinking_off_unsupported = false;
 };
 
 struct PromptPreparationStats {

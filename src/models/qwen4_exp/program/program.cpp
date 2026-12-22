@@ -59,6 +59,7 @@
 #include "models/qwen4_exp/program/context_cache.h"
 #include "models/qwen4_exp/program/constrained_window.h"
 #include "models/qwen4_exp/program/cpu_error_word.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/requantize.h"
 #include "models/qwen4_exp/program/draft_policy.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
@@ -123,11 +124,7 @@ bool env_switch(const char* name, bool fallback) noexcept {
     return std::strcmp(value, "0") != 0;
 }
 
-#if defined(NINFER_SM70)
-constexpr bool kVoltaDefault = true;
-#else
-constexpr bool kVoltaDefault = false;
-#endif
+constexpr bool kVoltaDefault = kCardProfile.volta_program_defaults;
 
 // --spec dflash2: the most drafts an MTP round takes beside DFlash2, and the most rounds DFlash2 rests after one
 // whose drafts it kept none of (program.cpp, try_speculate). Measured on a V100 (2026-12-04): rests capped at 4,
@@ -140,12 +137,7 @@ constexpr std::int32_t kDFlash2MaxRest   = 8;
 // bf16_a16_gemv_columns, hc_int8, qsa_attention column-invariant, moe_route_dispatch, moe_experts_narrow,
 // causal_conv1d, gdn_replay_record), so up to 15 copy drafts give bit-identical greedy output.
 // NINFER_MAX_COPY_DRAFTS (1..15) overrides the cap for A/B testing.
-constexpr std::uint32_t kMaxCopyDrafts =
-#if defined(NINFER_SM70)
-    15;
-#else
-    7;
-#endif
+constexpr std::uint32_t kMaxCopyDrafts = kCardProfile.max_copy_drafts;
 // NINFER_MAX_COPY_DRAFTS when it holds 1..15; 0 when unset or invalid (the built-in caps apply).
 inline std::uint32_t copy_drafts_override() noexcept {
     static const std::uint32_t value = [] {
@@ -393,13 +385,7 @@ constexpr std::int32_t kFastLinkWideChunk = 4096;
 // sm_70 builds plan 16,384-column calls (NINFER_WIDE_CHUNK overrides): with the tensor-core expert and attention
 // kernels a V100 call is short enough that the streamed experts dominate again (72.8K-token prompt 4.13k -> 4.74k
 // tok/s, the router's config, 2026-12-15).
-constexpr std::int32_t default_wide_chunk() noexcept {
-#if defined(NINFER_SM70)
-    return 2 * kWideChunk;
-#else
-    return kWideChunk;
-#endif
-}
+constexpr std::int32_t default_wide_chunk() noexcept { return kCardProfile.wide_chunk_multiple * kWideChunk; }
 constexpr std::int32_t kStreamMinColumns = 512;
 // Fewest ring frames a narrowed wide call is lent beside its workspace (staging takes the rest).
 constexpr std::uint32_t kMinLendRing = 64;
@@ -5384,44 +5370,43 @@ private:
         const std::uint64_t stride  = residency_->frame_stride();
         const std::size_t tables    = align(stream_->table_bytes());
         const std::uint32_t can     = residency_->lendable();
-#if defined(NINFER_SM70)
-        // The widest call whose workspace and a minimal ring fit what can be lent: with Elastic KV
-        // grown and RAM slots tight, a narrower wide call still beats the 1K-column static route.
-        lease_width_ = 0;
-        std::int32_t widest = 0;
-        std::size_t work = 0;
-        std::uint32_t work_frames = 0;
-        for (const std::int32_t cap : {wide_call(), 8192, 6144, 4096, 2048}) {
-            const std::int32_t w = std::min({cap, wide_call(), remaining});
-            const std::size_t bytes = std::min<std::size_t>(
-                plan_.wide_work, forward_->call_workspace_bytes(w, keys, DeviceExecutionView{nullptr, plan_.sms},
-                                                                forward_->residual_outside(work_.get(), w)));
-            const auto frames = static_cast<std::uint32_t>((tables + bytes + stride - 1) / stride);
-            if (can >= frames + kMinLendRing) {
-                widest = w; work = bytes; work_frames = frames;
-                break;
+        lease_width_                = 0;
+        std::int32_t widest         = 0;
+        std::size_t work            = 0;
+        std::uint32_t work_frames   = 0;
+        if constexpr (kCardProfile.moe_lease_narrower_calls) {
+            // The widest call whose workspace and a minimal ring fit what can be lent: with Elastic KV
+            // grown and RAM slots tight, a narrower wide call still beats the 1K-column static route.
+            for (const std::int32_t cap : {wide_call(), 8192, 6144, 4096, 2048}) {
+                const std::int32_t w = std::min({cap, wide_call(), remaining});
+                const std::size_t bytes = std::min<std::size_t>(
+                    plan_.wide_work, forward_->call_workspace_bytes(w, keys, DeviceExecutionView{nullptr, plan_.sms},
+                                                                    forward_->residual_outside(work_.get(), w)));
+                const auto frames = static_cast<std::uint32_t>((tables + bytes + stride - 1) / stride);
+                if (can >= frames + kMinLendRing) {
+                    widest = w; work = bytes; work_frames = frames;
+                    break;
+                }
             }
-        }
-        if (widest == 0) { // a small cache: static calls through staging
-            if (!lend_refusal_reported_) {
-                lend_refusal_reported_ = true;
-                diagnostic("prefill lend: " + std::to_string(can) + " frames lendable, too few for a wide call; " +
-                           residency_->lend_room_summary());
+            if (widest == 0) { // a small cache: static calls through staging
+                if (!lend_refusal_reported_) {
+                    lend_refusal_reported_ = true;
+                    diagnostic("prefill lend: " + std::to_string(can) + " frames lendable, too few for a wide call; " +
+                               residency_->lend_room_summary());
+                }
+                return false;
             }
-            return false;
+            if (widest < wide_call()) { lease_width_ = widest; }
+            lease_work_ = work;
+        } else {
+            // This prompt's widest call or none.
+            widest = std::min(wide_call(), remaining);
+            work   = std::min<std::size_t>(
+                plan_.wide_work, forward_->call_workspace_bytes(widest, keys, DeviceExecutionView{nullptr, plan_.sms}));
+            lease_work_ = work;
+            work_frames = static_cast<std::uint32_t>((tables + work + stride - 1) / stride);
+            if (can < work_frames + 2) { return false; } // a small cache: static calls through staging
         }
-        if (widest < wide_call()) { lease_width_ = widest; }
-        lease_work_ = work;
-#else
-        // Other cards: this prompt's widest call or none (the volta-revival port's narrower lease ladder is Volta's).
-        lease_width_ = 0;
-        const std::int32_t widest   = std::min(wide_call(), remaining);
-        const std::size_t work      = std::min<std::size_t>(
-            plan_.wide_work, forward_->call_workspace_bytes(widest, keys, DeviceExecutionView{nullptr, plan_.sms}));
-        lease_work_ = work;
-        const auto work_frames      = static_cast<std::uint32_t>((tables + work + stride - 1) / stride);
-        if (can < work_frames + 2) { return false; } // a small cache: static calls through staging
-#endif
         const std::uint32_t ring =
             std::min({2 * c_.moe->experts, (can - work_frames) & ~1U, ring_need(widest, work_frames)});
         try {
@@ -7680,13 +7665,11 @@ private:
         }
         // Fewer drafts per row as rows are added, so N * W stays within the column bound below:
         // two rows verify three drafts each, three or four rows one, five or more decode plain.
-        // (Volta, volta-revival port; other cards keep the rows' smallest limit and decline below.)
-#if defined(NINFER_SM70)
-        const std::int32_t shared_limit = std::min(*std::min_element(limits.begin(), limits.begin() + B),
-                                                   execution::kMaxForwardRows / B - 1);
-#else
-        const std::int32_t shared_limit = *std::min_element(limits.begin(), limits.begin() + B);
-#endif
+        // (Without batched_drafts_share_width the rows keep their smallest limit and decline below.)
+        std::int32_t shared_limit = *std::min_element(limits.begin(), limits.begin() + B);
+        if constexpr (kCardProfile.batched_drafts_share_width) {
+            shared_limit = std::min(shared_limit, execution::kMaxForwardRows / B - 1);
+        }
         if (shared_limit <= 0) { return std::nullopt; }
         // The dense Ops' column-invariance bound (design doc: "the real ceiling on N is the dense
         // Ops' column-invariance bound, N * W <= kMaxForwardRows"), checked here, before staging or

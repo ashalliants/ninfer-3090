@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer has exactly thirty-six persistent numeric tensor formats in six categories.
+NInfer has exactly sixty-two persistent numeric tensor formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -28,11 +28,12 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `q8_g32_fp16` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
 | `t2_g128_fp16` | 2 | 128 | `[-1, 1]` | one binary16 scale/group | 2.125 |
 
-The block-scaled floating-point weight format is:
+The block-scaled floating-point weight formats are:
 
 | Canonical name | Code | K group | Block scale | Global field |
 |---|---|---:|---|---|
 | `nvfp4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor |
+| `mxfp4` | E2M1, 4 bits/weight | 32 | one E8M0 word/group (OCP MX) | none |
 
 The row-scaled floating-point weight format is:
 
@@ -120,13 +121,20 @@ Host or Pinned memory unchanged. Linear and LinearAdd consume `ggml_iq4_xs`, `gg
 [`linear_add.h`](../../include/ninfer/ops/linear_add.h), through their Q8_1 activation profile
 (for the affine `ggml_q4_k` and `ggml_q5_k`, each 32-value sub-block's min term is formed from the
 sum of its Q8_1 codes, as llama.cpp's `vec_dot_q4_K_q8_1` does), and projection_fp32's GGML head
-form consumes `ggml_iq4_xs`, `ggml_q6_k` and `ggml_q5_k`.
+form consumes `ggml_iq4_xs`, `ggml_q6_k`, `ggml_q5_k` and `ggml_q8_0`. attn_input_proj (one
+query/key/gate/value parent) and linear_swiglu (one gate/up parent) consume a GGML block parent at
+the shapes `src/ops/linear/ggml/ggml_shapes.h` registers for them (Muse Glimmer 1.5's `ggml_q4_k`),
+as one GGML Linear of the parent into a workspace plane, then a split copy or a SwiGLU pass.
 `ggml_iq2_xs` and `ggml_iq3_xxs` have a device sub-block decoder in the GGML linears
 (`src/ops/linear/ggml/ggml_blocks.cuh`) but no registered problem, so no Op consumes them yet.
 offloaded_sparse_moe consumes the twelve text expert record formats through its canonical A8
 arithmetic, and `ggml_rec_q2_0_q2_0` on its narrow route only
 ([`offloaded_sparse_moe.h`](../../include/ninfer/ops/offloaded_sparse_moe.h)). An Op that consumes
 a format declares its own support.
+
+`mxfp4` (Section 3.7) holds NemoChonk-Nano-95B-A7B's gateless routed experts in the
+`mxfp4_up_down_record_v1` layout. The C++ registry accepts it and materializes it to Device, Host or
+Pinned memory unchanged; no Op consumes it yet.
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -214,8 +222,8 @@ One format may have more than one deliberately supported layout, but every layou
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
 `block_scale_k16_m128x4_v1` for `nvfp4`, `row_scale_v1` for `fp8_e4m3fn_row_bf16`, and
-`ggml_blocks_v1` for the GGML block formats, and `ggml_expert_record_v1` for the GGML expert
-record formats. Their byte order, plane
+`ggml_blocks_v1` for the GGML block formats, `ggml_expert_record_v1` for the GGML expert
+record formats, and `mxfp4_up_down_record_v1` for `mxfp4` expert banks. Their byte order, plane
 packing, padding, swizzle, divisor placement, and alignment rules belong to the layout registry,
 not to these numeric formats.
 
@@ -466,6 +474,61 @@ A record's bytes follow from its pair (at `[E, 2560, 640]`, 256-byte aligned par
 against Q2_0's 180. The fourth format, `ggml_rec_q2_0_q2_0`, is the MTP drafter's. Their only
 layout is `ggml_expert_record_v1` ([storage layouts](storage-layouts.md) Section 7), which fixes
 where each part lies in a record.
+
+### 3.7 `mxfp4`
+
+`mxfp4` is the OCP Microscaling (MX) v1.0 MXFP4 element format: a block-scaled floating-point weight
+representation, like `nvfp4` (Section 3.3) but with a power-of-two scale, a K group of 32 and no
+global field. A logical matrix `[N,K]` has positive dimensions and `K % 32 == 0`; every element owns
+one E2M1 code word `c[n,k]` and every K-axis group of 32 consecutive elements one E8M0 scale word
+`s[n,g]`, `g = floor(k/32)`.
+
+The E2M1 code meaning is the one defined in Section 3.3: all 16 words are valid, `0x0` and `0x8`
+are positive and negative zero, and words keep their bits exactly.
+
+An E8M0 word is an unsigned biased exponent with no sign and no mantissa:
+
+```text
+0   <= s <= 254 : 2^(s - 127)          (2^-127 .. 2^127; s = 0 is 2^-127, not zero)
+s == 255        : NaN
+```
+
+The exact represented weight is the real product, rounded to binary32:
+
+```text
+W[n,k] = binary32(decode_e2m1(c[n,k]) * 2^(s[n,g] - 127))
+```
+
+Stored `mxfp4` scale words are limited to `0..252`, and every such product is exactly a finite
+binary32, so `binary32()` never rounds: an E2M1 magnitude has at most two significant bits, the
+largest product is `6 * 2^125 < 2^128`, and the smallest nonzero one, `0.5 * 2^-127 = 2^-128`, is
+a binary32 subnormal (subnormals reach down to `2^-149`, with the 22 bits needed). `s = 253` would
+take codes of magnitude 4 and 6 past the binary32 range (`4 * 2^126 = 2^128`), `s = 254` every
+magnitude from 2 up, and `s = 255` is NaN; all three are invalid words, which producers refuse and
+decoders reject. Signed zero codes decode to signed zeros under every scale. A consumer that
+narrows the represented FP32 weight further (to BF16 or FP16) owns that rounding.
+
+The checkpoint convention is OCP MX's and is the one stored: two codes per byte along K, element
+`2j` in bits 3:0 (the low nibble) and element `2j+1` in bits 7:4 of byte `j`, and one scale byte per
+group. A Mistral MXFP4 checkpoint's `w1.weight` / `w2.weight` (`U8 [N, K/2]`) and their
+`weight_scale` (`U8 [N, K/32]`) are exactly these words. The authority is vLLM
+(`ca8a384c`, `vllm/model_executor/layers/quantization/utils/mxfp4_utils.py`,
+`dequantize_mxfp4_e8m0`, which Mistral Large 5's `Mxfp4MoEMethod` uses to dequantize its experts):
+its docstring states "the even element in the low nibble", it decodes `lut[raw & 0xF]` then
+`lut[raw >> 4]` with the sign-in-bit-3 E2M1 table above, multiplies by the scale viewed as
+`torch.float8_e8m0fnu` (`2^(s-127)`), and raises on a `0xFF` scale; its quantizer packs
+`evens | (odds << 4)`. ggml's `MXFP4` (type 39) holds the same values in another arrangement
+(element `j` in the low nibble and `j+16` in the high one of `qs[j]`, `kvalues_mxfp4` twice E2M1
+with the E8M0 scale halved), which is why llama.cpp's gpt-oss converter reorders the nibbles
+(`transform_nibble_layout`); `mxfp4` is not that block format.
+
+`mxfp4` has no native rank-two layout: its only layout is `mxfp4_up_down_record_v1`
+([storage layouts](storage-layouts.md) Section 8), a gateless routed-expert bank `[E, H, I]` whose
+experts each hold an up matrix `[I, H]` (K = H) and a down matrix `[H, I]` (K = I), both under the
+rule above. The Python codec is
+[`tools/artifact/codecs/mxfp4.py`](../../tools/artifact/codecs/mxfp4.py) and the C++ exact host
+decoder [`tests/ops/mxfp4_decode.h`](../../tests/ops/mxfp4_decode.h). NInfer has no encoder from
+floating point; a converter imports the checkpoint's code and scale bytes unchanged.
 
 ## 4. Grouped signed-integer tensor model
 
@@ -748,6 +811,7 @@ A conforming producer must:
   positive FP32 weight divisor under Section 3.3;
 - for `fp8_e4m3fn_row_bf16`, emit only finite E4M3FN code words and valid BF16 row multipliers,
   with signed-zero codes as the only legal codes in a positive-zero-scale row under Section 3.4;
+- for `mxfp4`, emit E2M1 code words and only E8M0 scale words `0..252` under Section 3.7;
 - for a GGML block format, emit only whole blocks copied from a source of the same ggml type;
 - record enough conversion provenance for the artifact producer to identify how the values
   were derived;
@@ -778,6 +842,8 @@ The `.ninfer` container and each registered storage layout must:
 - for `fp8_e4m3fn_row_bf16`, reconstruct every E4M3FN code word and its owning BF16 row multiplier
   under Section 3.4;
 - for a GGML block format, reconstruct every block byte under Section 3.5;
+- for `mxfp4`, reconstruct every E2M1 code word in its OCP nibble position and every E8M0 scale word
+  under Section 3.7;
 - define its canonical physical-padding contents and producer responsibilities, if it materializes
   padding;
 - reject unknown formats and unsupported format/layout combinations;
@@ -808,7 +874,7 @@ producer contract and the represented values.
 A consuming kernel or model component must interpret direct logical words according to Section 3.1,
 grouped signed-integer identities, codes, and scales according to Section 3.2 and Sections 5 and 6,
 `nvfp4` words and divisor according to Section 3.3, row-scaled FP8 words according to Section
-3.4, and GGML blocks according to Section 3.5. It may choose its private fusion, reduction, staging, and intermediate precision; the
+3.4, GGML blocks according to Section 3.5, and `mxfp4` codes and scales according to Section 3.7. It may choose its private fusion, reduction, staging, and intermediate precision; the
 observable Op result is qualified against the independent oracle with the Op's named criterion for
 that implementation profile. Kernel implementation details do not alter the persistent format and
 must not be needed to decode an artifact independently.
@@ -841,7 +907,13 @@ enum spellings or private kernel layout. The retained codec and encoder evidence
   `NINFER_GGML_BASE_DLL` names that library, and 1,000 blocks per format sampled from the real
   Qwen3.8-Flash-Next GGUF; the same bit-pattern equality for the C++ host decoder on those
   fixtures (`ninfer_ggml_blocks_decode_test`), and C++/Python agreement on blocks sampled from a
-  real GGML artifact after C++ materialization (`ninfer_artifact_ggml_real_test`).
+  real GGML artifact after C++ materialization (`ninfer_artifact_ggml_real_test`);
+- for `mxfp4`, every E2M1 code in both nibble positions under every admitted scale word, decoded
+  against the scalar `decode_e2m1 * 2^(s-127)` rule; refusal of scale words 253, 254 and 255 and of
+  shapes whose K is not a multiple of 32; the record geometry at NemoChonk's `[512, 768, 4096]`;
+  a byte-exact write/read round trip of a small bank through the artifact writer and reader
+  (`tests/artifact/test_mxfp4.py`); and the C++ host decoder and record addressing on the same
+  committed fixture (`tests/fixtures/mxfp4/`, `ninfer_artifact_mxfp4_test`).
 
 For direct formats, the independent decode oracle is the abstract logical word in Section 3.1. For
 grouped signed-integer formats, it is the binary32 reconstruction in Section 6.2. Their canonical

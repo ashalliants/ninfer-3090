@@ -7,10 +7,13 @@ namespace ninfer::models::qwen3_5::execution {
 
 void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVerifyFrameView frame,
                            ops::CausalAttentionExecutionEnvelope envelope) {
-    if (frame.replay_records == nullptr) {
-        throw std::logic_error("speculative target verify has no ReplaySSM record storage");
+    // A model without Linear Attention layers (Muse Glimmer) has no recurrent state to record.
+    if (execution.linear_attention != nullptr) {
+        if (frame.replay_records == nullptr) {
+            throw std::logic_error("speculative target verify has no ReplaySSM record storage");
+        }
+        card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
     }
-    card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,

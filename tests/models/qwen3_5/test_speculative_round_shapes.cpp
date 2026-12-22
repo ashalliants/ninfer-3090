@@ -288,7 +288,18 @@ void check_mtp_frame_views() {
            "an MTP Program that always drafts allocates no ordinary frame");
 
     const qwen::MtpDecodeState& frame = *round.mtp_decode;
-    const auto native                 = frame.narrowed(kWide);
+    const auto mixed = frame.verification_view(kWide, 1);
+    expect(same_shape(mixed.current_drafts, {kWide, kBatch}) &&
+               same_shape(mixed.verify_ids, {kWide + 1, kBatch}) &&
+               same_shape(mixed.alignment_ids, {kWide + 1, kBatch}) &&
+               same_shape(mixed.next_drafts, {kBatch, 1}) &&
+               same_shape(mixed.ar_positions, {kBatch, 1}) &&
+               same_shape(mixed.ar_rope_positions, {kBatch, 1}) &&
+               same_shape(mixed.ar_valid_columns, {kBatch, 1}) &&
+               mixed.next_drafts.data == frame.next_drafts.data &&
+               mixed.target_logits.data == frame.target_logits.data,
+           "mixed MTP keeps the wide verification frame and narrows only the proposal");
+    const auto native = frame.narrowed(kWide);
     expect(native.verify_ids.data == frame.verify_ids.data &&
                same_shape(native.verify_ids, {4, kBatch}),
            "an MTP round at the allocated width views the frame unchanged");

@@ -13,6 +13,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_cache.h"
 #include "runtime/engine/dsv4_instance.h"
+#include "runtime/engine/nemochonk_instance.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/validate_options.h"
 
@@ -69,12 +70,13 @@ void validate_relaxed_drafting(const EngineOptions& options) {
 } // namespace
 
 namespace {
-// Inkling-2's batched decode takes up to kMaximumInkling2Concurrency requests, DeepSeek-V4.1-Flash
-// kMaximumDraftingConcurrency, and the Qwen3.5 family kMaximumConcurrency (Flash-Next caps its own at two).
+// Inkling-2's batched decode takes up to kMaximumInkling2Concurrency requests, DeepSeek-V4.1-Flash and NemoChonk
+// kMaximumDraftingConcurrency (their single-lane plans then refuse more than one), and the Qwen3.5 family kMaximumConcurrency (Flash-Next and Qwen4 cap their own at eight).
 // Qwen3.5-family startup refines the 16 (rounds above eight lanes must draft nothing).
 std::uint32_t max_concurrency_for(const EngineOptions& options) {
     if (artifact_is_inkling2(options.artifact_path)) { return kMaximumInkling2Concurrency; }
-    return artifact_is_dsv4(options.artifact_path) ? kMaximumDraftingConcurrency : kMaximumConcurrency;
+    return artifact_is_dsv4(options.artifact_path) || artifact_is_nemochonk(options.artifact_path) ? kMaximumDraftingConcurrency
+                                                                                                    : kMaximumConcurrency;
 }
 } // namespace
 
@@ -408,7 +410,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     // dropped; `auto` and `off` stay harmless no-ops.
     const bool qwen3_5_family = !artifact_is_qwen4_exp(options.artifact_path) &&
                                 !artifact_is_inkling2(options.artifact_path) &&
-                                !artifact_is_dsv4(options.artifact_path);
+                                !artifact_is_dsv4(options.artifact_path) &&
+                                !artifact_is_nemochonk(options.artifact_path);
     const bool reads_means = qwen3_5_family || artifact_is_inkling2(options.artifact_path);
     if (!reads_means && options.kv_value_means != "auto" && options.kv_value_means != "off") {
         throw std::invalid_argument(

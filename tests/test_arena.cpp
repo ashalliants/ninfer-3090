@@ -219,5 +219,22 @@ int main() {
         live(0, "live after every buffer is freed");
     }
 
+    // A refused allocation is reported by its exception alone. A caller that handles it goes on, and an error left
+    // pending on the thread would fail the next kernel launch check, naming an op that did nothing wrong (#815).
+    {
+        constexpr std::size_t kRefused = std::size_t{1} << 46; // 64 TiB: no device or host holds it
+        const auto refused             = [&](auto&& allocate, const char* label) {
+            failures += expect_throws<std::runtime_error>(allocate, label);
+            const cudaError_t pending = cudaGetLastError();
+            if (pending != cudaSuccess) {
+                ++failures;
+                std::cerr << label << " left " << cudaGetErrorName(pending) << " pending\n";
+            }
+        };
+        refused([&] { ninfer::DeviceBuffer buffer(kRefused); }, "refused device buffer");
+        refused([&] { ninfer::DeviceArena arena(kRefused); }, "refused device arena");
+        refused([&] { ninfer::PinnedHostBuffer buffer(kRefused); }, "refused pinned buffer");
+    }
+
     return failures == 0 ? 0 : fail("arena test failed");
 }

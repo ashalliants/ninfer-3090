@@ -15,11 +15,13 @@
 
 namespace ninfer::ops::detail {
 namespace {
-constexpr int kRows = 5120, kGroups = 320;
-
+// Rows is the hidden size: 5120 (Qwen3.8-27B's drafter, G = 320) or 6656 (Muse Glimmer 1.5
+// 30B's, G = 416). Each group is 16 channels wide.
+template <int Rows>
 __device__ __forceinline__ void finish_value(int row, int col, int width, float current,
                                              float previous, const __nv_bfloat16* base,
                                              const __nv_bfloat16* delta, __nv_bfloat16* residual) {
+    constexpr int kRows = Rows, kGroups = Rows / 16;
     const int index = col * kRows + row, di = col * 2 * kGroups + row / 16;
     float value = fmaf(__bfloat162float(base[2 * kRows + row]) + __bfloat162float(delta[di]),
                        current, __bfloat162float(residual[index]));
@@ -32,7 +34,7 @@ __device__ __forceinline__ void finish_value(int row, int col, int width, float 
 
 using Launch = Q8Launch;
 
-template <int InputRows, int TileColumns>
+template <int kRows, int InputRows, int TileColumns>
 void tiled_projection(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     constexpr int Warps =
 #if defined(NINFER_SM8X_COMPAT)
@@ -65,22 +67,29 @@ void tiled_projection(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
 }
 
 // Live columns stay dynamic; only the eight-column MMA accumulator layout is specialized.
-template <int C, std::size_t... I>
+template <int R, int C, std::size_t... I>
 constexpr auto make_launchers(std::index_sequence<I...>) {
-    return std::array<Launch, sizeof...(I)>{&tiled_projection<C, 8 * (1 + static_cast<int>(I))>...};
+    return std::array<Launch, sizeof...(I)>{
+        &tiled_projection<R, C, 8 * (1 + static_cast<int>(I))>...};
 }
 
-constexpr auto attention = make_launchers<4096>(std::make_index_sequence<11>{});
-constexpr auto mlp       = make_launchers<17408>(std::make_index_sequence<11>{});
+// Qwen3.8-27B: output projection [5120,4096], down [5120,17408].
+constexpr auto attention = make_launchers<5120, 4096>(std::make_index_sequence<11>{});
+constexpr auto mlp       = make_launchers<5120, 17408>(std::make_index_sequence<11>{});
+// Muse Glimmer 1.5 30B: output projection [6656,4096], down [6656,19968]. 19968 = 2^9 * 39, so the
+// 8- and 4-warp sliced-K blocks (K 512 and 256) divide it as they do 17408.
+constexpr auto attention6656 = make_launchers<6656, 4096>(std::make_index_sequence<11>{});
+constexpr auto mlp6656       = make_launchers<6656, 19968>(std::make_index_sequence<11>{});
 
+template <int kRows>
 __global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat16* base,
                               const __nv_bfloat16* delta, __nv_bfloat16* residual, int width) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x, col = blockIdx.y;
     if (row >= kRows) return;
     const int index = col * kRows + row;
-    finish_value(row, col, width, __bfloat162float(projected[index]),
-                 col % width ? __bfloat162float(projected[index - kRows]) : 0.0f, base, delta,
-                 residual);
+    finish_value<kRows>(row, col, width, __bfloat162float(projected[index]),
+                        col % width ? __bfloat162float(projected[index - kRows]) : 0.0f, base,
+                        delta, residual);
 }
 
 void materialized(Q8DynamicConvAddSchedule schedule, const Tensor& x, const Weight& weight,
@@ -88,10 +97,12 @@ void materialized(Q8DynamicConvAddSchedule schedule, const Tensor& x, const Weig
                   cudaStream_t stream) {
     const int tokens  = x.ne[1] * x.ne[2];
     const Tensor flat = x.view({x.ne[0], tokens});
-    Tensor result     = projected.view({kRows, tokens});
+    const int rows    = projected.ne[0];
+    Tensor result     = projected.view({rows, tokens});
     switch (schedule) {
     case Q8DynamicConvAddSchedule::TiledMma: {
-        const auto& launchers = x.ne[0] == 4096 ? attention : mlp;
+        const auto& launchers = rows == 6656 ? (x.ne[0] == 4096 ? attention6656 : mlp6656)
+                                             : (x.ne[0] == 4096 ? attention : mlp);
         launchers[(tokens - 1) / 8](flat, weight, result, stream);
         break;
     }
@@ -107,11 +118,13 @@ void dynamic_grouped_conv_finish_launch(const Tensor& projected, const Tensor& b
                                         const Tensor& delta, Tensor& residual, std::int32_t width,
                                         cudaStream_t stream) {
     const int tokens = projected.ne[1] * projected.ne[2] * projected.ne[3];
-    const dim3 grid((kRows + 255) / 256, tokens);
-    finish_kernel<<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(projected.data),
-                                            static_cast<const __nv_bfloat16*>(base.data),
-                                            static_cast<const __nv_bfloat16*>(delta.data),
-                                            static_cast<__nv_bfloat16*>(residual.data), width);
+    const int rows   = projected.ne[0];
+    const dim3 grid((rows + 255) / 256, tokens);
+    const auto kernel = rows == 6656 ? finish_kernel<6656> : finish_kernel<5120>;
+    kernel<<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(projected.data),
+                                     static_cast<const __nv_bfloat16*>(base.data),
+                                     static_cast<const __nv_bfloat16*>(delta.data),
+                                     static_cast<__nv_bfloat16*>(residual.data), width);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -4,6 +4,7 @@
 // contracts. Decode, small-T, prompt, split-KV, and kernel selection remain private production
 // implementation details and never enter this benchmark's dispatch or output schema.
 
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/kv_cache_append.h"
 
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,13 +35,10 @@ using namespace ninfer;
 
 namespace {
 
-constexpr std::int32_t kHeadDim   = 256;
-constexpr float kScale            = 0.0625F;
 constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 
 enum class Entry : std::uint8_t { Append, Cached, Both };
-enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Int8, Fp8, Rk8V4, Rk4V4, Nvfp4, K8V4, All };
+enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, D128H32Kv2, D128H32Kv2Swa, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
@@ -47,17 +46,26 @@ enum class PageMapping : std::uint8_t { Identity, Fragmented };
 
 struct Geometry {
     const char* name;
+    std::int32_t head_dim;
     std::int32_t query_heads;
     std::int32_t kv_heads;
+    float scale;
+    std::uint32_t window; // 0: global causal attention
 };
 
-constexpr Geometry kH24Kv4{"d256-h24-kv4", 24, 4};
-constexpr Geometry kH16Kv2{"d256-h16-kv2", 16, 2};
+// Muse Glimmer 1.5's query scale, 3.87 / sqrt(128).
+constexpr float kGlimmerScale = 3.87F / 11.313708498984761F;
+
+constexpr Geometry kH24Kv4{"d256-h24-kv4", 256, 24, 4, 0.0625F, 0};
+constexpr Geometry kH16Kv2{"d256-h16-kv2", 256, 16, 2, 0.0625F, 0};
+// Glimmer's 13 global layers and its 39 sliding-window layers (window 2048). BF16 KV only.
+constexpr Geometry kD128H32Kv2{"d128-h32-kv2", 128, 32, 2, kGlimmerScale, 0};
+constexpr Geometry kD128H32Kv2Swa{"d128-h32-kv2-swa2048", 128, 32, 2, kGlimmerScale, 2048};
 
 struct Options {
     Entry entry             = Entry::Both;
     GeometryChoice geometry = GeometryChoice::All;
-    KvChoice kv             = KvChoice::All;
+    std::optional<KvCacheStorage> kv; // unset: every format
     Execution execution     = Execution::Graph;
     CacheMode cache         = CacheMode::Cold;
     PageMapping mapping     = PageMapping::Identity;
@@ -108,8 +116,9 @@ struct Result {
                  "error: %s\n"
                  "usage: ninfer_causal_softmax_attention_bench "
                  "[--entry append|cached|both] "
-                 "[--geometry d256-h24-kv4|d256-h16-kv2|all] "
-                 "[--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|all] [--batch B,...] [--tokens W,...] "
+                 "[--geometry d256-h24-kv4|d256-h16-kv2|d128-h32-kv2|d128-h32-kv2-swa2048|all "
+                 "(the two D256 geometries)] "
+                 "[--kv-dtype FORMAT|all] [--batch B,...] [--tokens W,...] "
                  "[--context L,...] [--row-contexts L0,...] [--valid-columns V0,...] "
                  "[--table-rows R0,...] "
                  "[--envelope-max N] "
@@ -173,30 +182,21 @@ Options parse_options(int argc, char** argv) {
                 options.geometry = GeometryChoice::H24Kv4;
             else if (value == "d256-h16-kv2")
                 options.geometry = GeometryChoice::H16Kv2;
+            else if (value == "d128-h32-kv2")
+                options.geometry = GeometryChoice::D128H32Kv2;
+            else if (value == "d128-h32-kv2-swa2048")
+                options.geometry = GeometryChoice::D128H32Kv2Swa;
             else if (value == "all")
                 options.geometry = GeometryChoice::All;
             else
-                usage("--geometry expects d256-h24-kv4, d256-h16-kv2, or all");
+                usage("--geometry expects d256-h24-kv4, d256-h16-kv2, d128-h32-kv2, "
+                      "d128-h32-kv2-swa2048, or all");
         } else if (argument == "--kv-dtype") {
             const std::string_view value(next("--kv-dtype requires a value"));
-            if (value == "bf16")
-                options.kv = KvChoice::Bf16;
-            else if (value == "int8")
-                options.kv = KvChoice::Int8;
-            else if (value == "fp8")
-                options.kv = KvChoice::Fp8;
-            else if (value == "rk8v4")
-                options.kv = KvChoice::Rk8V4;
-            else if (value == "rk4v4")
-                options.kv = KvChoice::Rk4V4;
-            else if (value == "nvfp4")
-                options.kv = KvChoice::Nvfp4;
-            else if (value == "k8v4")
-                options.kv = KvChoice::K8V4;
-            else if (value == "all")
-                options.kv = KvChoice::All;
-            else
-                usage("--kv-dtype expects bf16, int8, fp8, rk8v4, rk4v4, nvfp4, k8v4, or all");
+            options.kv = ninfer::find_kv_format(value);
+            if (!options.kv && value != "all") {
+                usage(("--kv-dtype expects " + ninfer::kv_format_names() + "|all").c_str());
+            }
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--batch") {
@@ -305,6 +305,11 @@ Options parse_options(int argc, char** argv) {
             usage("B>1 only supports W<=16");
         }
     }
+    if ((options.geometry == GeometryChoice::D128H32Kv2 ||
+         options.geometry == GeometryChoice::D128H32Kv2Swa) &&
+        options.kv != KvCacheStorage::BFloat16) {
+        usage("the d128-h32-kv2 geometries take --kv-dtype bf16 (their only registered cache)");
+    }
     if (options.entry == Entry::Cached &&
         std::any_of(options.batches.begin(), options.batches.end(),
                     [](std::int32_t batch) { return batch > 1; })) {
@@ -312,7 +317,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.profile &&
         (options.entry == Entry::Both || options.geometry == GeometryChoice::All ||
-         options.kv == KvChoice::All || options.batches.size() != 1 || options.tokens.size() != 1 ||
+         !options.kv || options.batches.size() != 1 || options.tokens.size() != 1 ||
          (options.row_contexts.empty() && options.contexts.size() != 1) ||
          options.execution == Execution::Both || options.cache == CacheMode::Both)) {
         usage("--profile requires one entry, geometry, dtype, B, W, row profile, execution, and "
@@ -339,7 +344,7 @@ PagedKVLayerView make_cache_view(DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer&
                                  DeviceBuffer& v_scale, DeviceBuffer& block_table,
                                  const Geometry& geometry, KvCacheStorage storage,
                                  std::int32_t padded, std::int32_t physical_pages) {
-    const PagedKVStorageLayout layout = paged_kv_storage_layout(storage, kHeadDim);
+    const PagedKVStorageLayout layout = paged_kv_storage_layout(storage, geometry.head_dim);
     const std::int32_t logical_pages  = padded / kPagedKVPageSize;
     return {
         .k_pages = Tensor(
@@ -359,7 +364,7 @@ PagedKVLayerView make_cache_view(DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer&
                                        geometry.kv_heads, physical_pages})
                              : Tensor(),
         .block_table   = Tensor(block_table.p, DType::I32, {logical_pages}),
-        .head_dim      = kHeadDim,
+        .head_dim      = geometry.head_dim,
         .num_kv_heads  = geometry.kv_heads,
         .storage       = storage,
     };
@@ -387,8 +392,8 @@ std::size_t workspace_capacity(const Geometry& geometry, KvCacheStorage storage,
                                ops::CausalAttentionExecutionEnvelope envelope,
                                DeviceExecutionView execution) {
     return ops::causal_softmax_attention_workspace_capacity_bytes(
-        {kHeadDim, geometry.query_heads, geometry.kv_heads}, storage, envelope, batch, tokens,
-        tokens, execution);
+        {geometry.head_dim, geometry.query_heads, geometry.kv_heads}, storage,
+        ops::CausalAttentionWindow{geometry.window}, envelope, batch, tokens, tokens, execution);
 }
 
 std::int32_t profile_visible(std::span<const std::int32_t> contexts,
@@ -417,7 +422,8 @@ public:
          std::span<const std::int32_t> contexts, std::span<const std::int32_t> valid_columns,
          std::span<const std::int32_t> table_rows, PageMapping mapping, int envelope_max,
          DeviceExecutionView execution)
-        : execution_(execution), storage_layout_(paged_kv_storage_layout(storage, kHeadDim)),
+        : geometry_(geometry), execution_(execution),
+          storage_layout_(paged_kv_storage_layout(storage, geometry.head_dim)),
           batch_(static_cast<std::int32_t>(contexts.size())),
           masked_(std::any_of(valid_columns.begin(), valid_columns.end(),
                               [tokens](std::int32_t valid) { return valid != tokens; })),
@@ -427,12 +433,12 @@ public:
           logical_pages_(padded_ / kPagedKVPageSize),
           physical_pages_(mapping == PageMapping::Identity ? batch_ * logical_pages_
                                                            : 2 * batch_ * logical_pages_ + 1),
-          q_(varied_values(static_cast<std::size_t>(kHeadDim) * geometry.query_heads * tokens *
+          q_(varied_values(static_cast<std::size_t>(geometry.head_dim) * geometry.query_heads * tokens *
                                batch_,
                            101, .25f)),
-          k_(varied_values(static_cast<std::size_t>(kHeadDim) * geometry.kv_heads * tokens * batch_,
+          k_(varied_values(static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * tokens * batch_,
                            103, .25f)),
-          v_(varied_values(static_cast<std::size_t>(kHeadDim) * geometry.kv_heads * tokens * batch_,
+          v_(varied_values(static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * tokens * batch_,
                            107, 1.f)),
           positions_(static_cast<std::size_t>(tokens) * batch_ * sizeof(std::int32_t)),
           valid_columns_(static_cast<std::size_t>(batch_) * sizeof(std::int32_t)),
@@ -450,18 +456,18 @@ public:
                   ? scale_plane_bytes(geometry, storage_layout_.value, physical_pages_)
                   : std::size_t{1})),
           block_table_(static_cast<std::size_t>(logical_pages_) * batch_ * sizeof(std::int32_t)),
-          output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.query_heads *
+          output_(bench::make_zeros(static_cast<std::size_t>(geometry.head_dim) * geometry.query_heads *
                                     tokens * batch_ * 2)),
           workspace_bytes_(
               workspace_capacity(geometry, storage, tokens, batch_, envelope_, execution_)),
           workspace_(std::max<std::size_t>(workspace_bytes_, 1)),
-          q_tensor_(q_.p, DType::BF16, {kHeadDim, geometry.query_heads, tokens, batch_}),
-          k_tensor_(k_.p, DType::BF16, {kHeadDim, geometry.kv_heads, tokens, batch_}),
-          v_tensor_(v_.p, DType::BF16, {kHeadDim, geometry.kv_heads, tokens, batch_}),
+          q_tensor_(q_.p, DType::BF16, {geometry.head_dim, geometry.query_heads, tokens, batch_}),
+          k_tensor_(k_.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, tokens, batch_}),
+          v_tensor_(v_.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, tokens, batch_}),
           positions_tensor_(positions_.p, DType::I32, {tokens, batch_}),
           valid_columns_tensor_(valid_columns_.p, DType::I32, {batch_}),
           table_rows_tensor_(table_rows_.p, DType::I32, {batch_}),
-          output_tensor_(output_.p, DType::BF16, {kHeadDim, geometry.query_heads, tokens, batch_}),
+          output_tensor_(output_.p, DType::BF16, {geometry.head_dim, geometry.query_heads, tokens, batch_}),
           cache_view_(make_cache_view(cache_k_, cache_v_, cache_k_scale_, cache_v_scale_,
                                       block_table_, geometry, storage, padded_, physical_pages_)),
           batch_cache_view_(make_batch_cache_view(cache_k_, cache_v_, cache_k_scale_,
@@ -505,11 +511,11 @@ public:
         Tensor positions(dp.p, DType::I32, {padded_});
         for (int row = 0; row < batch_; ++row) {
             auto initial_k =
-                varied_values(std::size_t(kHeadDim) * geometry.kv_heads * padded_, 211 + row, .25f);
+                varied_values(std::size_t(geometry.head_dim) * geometry.kv_heads * padded_, 211 + row, .25f);
             auto initial_v =
-                varied_values(std::size_t(kHeadDim) * geometry.kv_heads * padded_, 311 + row, 1.f);
-            Tensor k(initial_k.p, DType::BF16, {kHeadDim, geometry.kv_heads, padded_});
-            Tensor v(initial_v.p, DType::BF16, {kHeadDim, geometry.kv_heads, padded_});
+                varied_values(std::size_t(geometry.head_dim) * geometry.kv_heads * padded_, 311 + row, 1.f);
+            Tensor k(initial_k.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, padded_});
+            Tensor v(initial_v.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, padded_});
             auto row_cache = cache_view_;
             row_cache.block_table =
                 Tensor(static_cast<std::int32_t*>(block_table_.p) + row * logical_pages_,
@@ -524,12 +530,15 @@ public:
             const Tensor validity = masked_ ? valid_columns_tensor_ : Tensor{};
             ops::causal_softmax_attention(
                 q_tensor_, k_tensor_, v_tensor_, positions_tensor_, validity, table_rows_tensor_,
-                {kHeadDim, q_tensor_.ne[1], k_tensor_.ne[1]}, kScale, batch_cache_view_, envelope_,
+                {geometry_.head_dim, q_tensor_.ne[1], k_tensor_.ne[1]}, geometry_.scale,
+                ops::CausalAttentionWindow{geometry_.window}, batch_cache_view_, envelope_,
                 workspace_, output_tensor_, execution_.on_stream(stream));
         } else {
             ops::causal_softmax_attention_cached(
-                q_tensor_, positions_tensor_, {kHeadDim, q_tensor_.ne[1], cache_view_.num_kv_heads},
-                kScale, cache_view_, envelope_, workspace_, output_tensor_,
+                q_tensor_, positions_tensor_,
+                {geometry_.head_dim, q_tensor_.ne[1], cache_view_.num_kv_heads}, geometry_.scale,
+                ops::CausalAttentionWindow{geometry_.window}, cache_view_, envelope_, workspace_,
+                output_tensor_,
                 execution_.on_stream(stream));
         }
     }
@@ -545,6 +554,7 @@ public:
     }
 
 private:
+    Geometry geometry_;
     DeviceExecutionView execution_;
     PagedKVStorageLayout storage_layout_;
     std::int32_t batch_;
@@ -582,26 +592,6 @@ private:
 
 const char* entry_name(Entry entry) { return entry == Entry::Append ? "append" : "cached"; }
 
-const char* storage_name(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::BFloat16:
-        return "bf16";
-    case KvCacheStorage::Int8Group64:
-        return "int8";
-    case KvCacheStorage::Fp8E4M3Row256:
-        return "fp8";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rk4v4";
-    case KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
-}
-
 const char* execution_name(Execution execution) {
     return execution == Execution::Eager ? "eager" : "graph";
 }
@@ -630,11 +620,20 @@ double causal_key_sum(std::int32_t tokens, std::int32_t context) {
     return t * context + t * static_cast<double>(tokens + 1) * 0.5;
 }
 
+// Keys the queries of one row see: min(p + 1, window) each under a sliding window.
+double causal_key_sum(std::int32_t tokens, std::int32_t context, std::uint32_t window) {
+    if (window == 0) return causal_key_sum(tokens, context);
+    double total = 0.0;
+    for (std::int32_t j = 0; j < tokens; ++j)
+        total += std::min<double>(static_cast<double>(context) + j + 1, window);
+    return total;
+}
+
 double causal_key_sum(std::span<const std::int32_t> contexts,
-                      std::span<const std::int32_t> valid_columns) {
+                      std::span<const std::int32_t> valid_columns, std::uint32_t window) {
     double total = 0.0;
     for (std::size_t row = 0; row < contexts.size(); ++row) {
-        total += causal_key_sum(valid_columns[row], contexts[row]);
+        total += causal_key_sum(valid_columns[row], contexts[row], window);
     }
     return total;
 }
@@ -642,28 +641,34 @@ double causal_key_sum(std::span<const std::int32_t> contexts,
 double modeled_bytes(Entry entry, const Geometry& geometry, KvCacheStorage storage,
                      std::span<const std::int32_t> contexts,
                      std::span<const std::int32_t> valid_columns, bool physical_cache) {
-    const auto layout              = paged_kv_storage_layout(storage, kHeadDim);
+    const auto layout              = paged_kv_storage_layout(storage, geometry.head_dim);
     std::int64_t valid_token_count = 0;
     for (const std::int32_t valid : valid_columns) { valid_token_count += valid; }
     const double valid_tokens = static_cast<double>(valid_token_count);
-    const double q_and_output = 2.0 * kHeadDim * geometry.query_heads * valid_tokens * 2.0;
+    const double q_and_output = 2.0 * geometry.head_dim * geometry.query_heads * valid_tokens * 2.0;
     const double key_bytes =
         physical_cache ? cache_vector_bytes(layout.key) : layout.logical_vector_bytes();
     const double value_bytes =
         physical_cache ? cache_vector_bytes(layout.value) : layout.logical_vector_bytes();
     const double cache_reads =
-        causal_key_sum(contexts, valid_columns) * geometry.kv_heads * (key_bytes + value_bytes);
+        causal_key_sum(contexts, valid_columns, geometry.window) * geometry.kv_heads *
+        (key_bytes + value_bytes);
     if (entry == Entry::Cached) { return q_and_output + cache_reads; }
-    const double input_kv     = 2.0 * kHeadDim * geometry.kv_heads * valid_tokens * 2.0;
+    const double input_kv     = 2.0 * geometry.head_dim * geometry.kv_heads * valid_tokens * 2.0;
     const double cache_writes = geometry.kv_heads * valid_tokens * (key_bytes + value_bytes);
     return q_and_output + cache_reads + input_kv + cache_writes;
 }
 
+// Distinct cache rows a call reads: from the first live query's window start to the last live
+// position (from 0 without a window).
 double visible_cache_vectors(std::span<const std::int32_t> contexts,
-                             std::span<const std::int32_t> valid_columns) {
+                             std::span<const std::int32_t> valid_columns, std::uint32_t window) {
     double visible_rows = 0.0;
     for (std::size_t row = 0; row < contexts.size(); ++row) {
-        if (valid_columns[row] > 0) { visible_rows += contexts[row] + valid_columns[row]; }
+        if (valid_columns[row] == 0) continue;
+        const std::int64_t first =
+            window == 0 ? 0 : std::max<std::int64_t>(0, std::int64_t{contexts[row]} - window + 1);
+        visible_rows += static_cast<double>(contexts[row] + valid_columns[row] - first);
     }
     return visible_rows;
 }
@@ -671,18 +676,19 @@ double visible_cache_vectors(std::span<const std::int32_t> contexts,
 double cache_footprint_bytes(const Geometry& geometry, KvCacheStorage storage,
                              std::span<const std::int32_t> contexts,
                              std::span<const std::int32_t> valid_columns, bool physical) {
-    const auto layout = paged_kv_storage_layout(storage, kHeadDim);
+    const auto layout = paged_kv_storage_layout(storage, geometry.head_dim);
     const double key_bytes =
         physical ? cache_vector_bytes(layout.key) : layout.logical_vector_bytes();
     const double value_bytes =
         physical ? cache_vector_bytes(layout.value) : layout.logical_vector_bytes();
-    return visible_cache_vectors(contexts, valid_columns) * geometry.kv_heads *
+    return visible_cache_vectors(contexts, valid_columns, geometry.window) * geometry.kv_heads *
            (key_bytes + value_bytes);
 }
 
 double contraction_flops(const Geometry& geometry, std::span<const std::int32_t> contexts,
                          std::span<const std::int32_t> valid_columns) {
-    return 2.0 * kHeadDim * geometry.query_heads * causal_key_sum(contexts, valid_columns);
+    return 2.0 * geometry.head_dim * geometry.query_heads *
+           causal_key_sum(contexts, valid_columns, geometry.window);
 }
 
 double unique_kv_bytes(const Geometry& geometry, KvCacheStorage storage,
@@ -718,7 +724,7 @@ void report(const Result& result) {
         "B=%d W=%d contexts=%s valid=%s rows=%s envelope=[%u,%u] "
         "workspace=%9zu peak=%9zu nodes=%zu calls=%d median=%10.3f us min=%10.3f us p95=%10.3f us "
         "logical_payload=%8.1f GB/s physical_payload=%8.1f GB/s math=%7.2f TFLOP/s\n",
-        entry_name(result.entry), result.geometry.name, storage_name(result.storage),
+        entry_name(result.entry), result.geometry.name, ninfer::kv_format_name(result.storage),
         mapping_name(result.mapping), execution_name(result.execution), cache_name(result.cache),
         result.batch, result.tokens, result.row_contexts.c_str(), result.valid_columns.c_str(),
         result.table_rows.c_str(), result.envelope.min_visible_keys,
@@ -749,7 +755,7 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
               "envelope_min,envelope_max\n";
     for (const Result& result : results) {
         output << entry_name(result.entry) << ',' << result.geometry.name << ','
-               << storage_name(result.storage) << ',' << mapping_name(result.mapping) << ','
+               << ninfer::kv_format_name(result.storage) << ',' << mapping_name(result.mapping) << ','
                << execution_name(result.execution) << ',' << cache_name(result.cache) << ','
                << result.batch << ',' << result.tokens << ',' << result.row_contexts << ','
                << result.valid_columns << ',' << result.table_rows << ',' << result.workspace_bytes
@@ -793,7 +799,7 @@ void profile(Case& data, Entry entry, const Geometry& geometry, KvCacheStorage s
     std::printf(
         "PROFILE entry=%s geometry=%s kv=%s mapping=%s dispatch=public execution=%s cache=%s "
         "B=%d W=%d contexts=%.*s valid=%.*s rows=%.*s graph_calls=%d\n",
-        entry_name(entry), geometry.name, storage_name(storage), mapping_name(options.mapping),
+        entry_name(entry), geometry.name, ninfer::kv_format_name(storage), mapping_name(options.mapping),
         execution_name(execution), cache_name(cache), batch, width,
         static_cast<int>(contexts.size()), contexts.data(), static_cast<int>(valid_columns.size()),
         valid_columns.data(), static_cast<int>(table_rows.size()), table_rows.data(),
@@ -811,24 +817,16 @@ void profile(Case& data, Entry entry, const Geometry& geometry, KvCacheStorage s
 std::vector<Geometry> selected_geometries(GeometryChoice choice) {
     if (choice == GeometryChoice::H24Kv4) { return {kH24Kv4}; }
     if (choice == GeometryChoice::H16Kv2) { return {kH16Kv2}; }
+    if (choice == GeometryChoice::D128H32Kv2) { return {kD128H32Kv2}; }
+    if (choice == GeometryChoice::D128H32Kv2Swa) { return {kD128H32Kv2Swa}; }
     return {kH24Kv4, kH16Kv2};
 }
 
-std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
-    if (choice == KvChoice::Bf16) { return {KvCacheStorage::BFloat16}; }
-    if (choice == KvChoice::Int8) { return {KvCacheStorage::Int8Group64}; }
-    if (choice == KvChoice::Fp8) { return {KvCacheStorage::Fp8E4M3Row256}; }
-    if (choice == KvChoice::Rk8V4) { return {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64}; }
-    if (choice == KvChoice::Rk4V4) { return {KvCacheStorage::RotatedLloyd4KeyInt4Value}; }
-    if (choice == KvChoice::Nvfp4) { return {KvCacheStorage::Nvfp4Group16}; }
-    if (choice == KvChoice::K8V4) { return {KvCacheStorage::Fp8KeyNvfp4Value}; }
-    return {KvCacheStorage::BFloat16,
-            KvCacheStorage::Int8Group64,
-            KvCacheStorage::Fp8E4M3Row256,
-            KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
-            KvCacheStorage::RotatedLloyd4KeyInt4Value,
-            KvCacheStorage::Nvfp4Group16,
-            KvCacheStorage::Fp8KeyNvfp4Value};
+std::vector<KvCacheStorage> selected_storages(std::optional<KvCacheStorage> choice) {
+    if (choice) { return {*choice}; }
+    std::vector<KvCacheStorage> all;
+    for (const ninfer::KvFormat& format : ninfer::kKvFormats) { all.push_back(format.storage); }
+    return all;
 }
 
 struct RowProfile {
@@ -947,7 +945,7 @@ int main(int argc, char** argv) {
                                             continue;
                                         }
                                         const auto storage_layout =
-                                            paged_kv_storage_layout(storage, kHeadDim);
+                                            paged_kv_storage_layout(storage, geometry.head_dim);
                                         Result result{
                                             entry,
                                             geometry,

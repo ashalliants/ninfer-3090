@@ -111,7 +111,7 @@ public:
     };
 
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
-                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool& state,
+                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool* state,
                 qwen3_5::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                 std::uint32_t text_kv_base,
                 qwen3_5::PagedKVCacheView mtp_kv           = qwen3_5::PagedKVCacheView(),
@@ -142,6 +142,9 @@ public:
 
     // Debug probes for NaN/Inf/overflow (--numeric-tripwire). Null, the default, launches nothing.
     void set_tripwire(NumericTripwire* tripwire) noexcept { tripwire_ = tripwire; }
+    // A verification batch over a draft tree (ninfer/ops/draft_tree.h): the ancestor masks I64
+    // [W,B] its attention applies; null for the sequential block.
+    void set_tree_masks(const Tensor* masks) noexcept { active_tree_masks_ = masks; }
 
     // The control vector of each sequence row of the next target passes (Parameters::steering):
     // device I32 [R], a set or -1, with a pass's T columns grouped into R rows of T / R
@@ -315,10 +318,12 @@ private:
         Tensor query; // normalized, rotated [head_dim, q_heads, T]
         Tensor key;   // normalized, rotated [head_dim, kv_heads, T]
         Tensor attention; // the attention output's workspace root [query_width, T]
+        Tensor output;    // Glimmer: the output projection's root [hidden, T], normed before the residual
     };
     // `prefill` marks a prefill-phase call (ops::prefill_phase_policy for the input projection).
+    // `layer` is the text layer (Glimmer rotates only its sliding layers; Qwen3.5 ignores it).
     [[nodiscard]] AttentionInputs attention_inputs(const BlockParameters& weights, Tensor& x,
-                                                   bool prefill = false);
+                                                   bool prefill = false, int layer = -1);
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     void gdn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     // attn_mix in its three stages, which prefill_batch runs apart: the inputs and the output
@@ -329,7 +334,34 @@ private:
     // attention_core's causal attention over the cache, without value centring.
     void attention_core_cached(int index, Tensor query, Tensor key, Tensor value, Tensor a, int T);
     void attention_output(const BlockParameters& weights, Tensor gate, Tensor a, Tensor& x,
-                          Phase phase);
+                          Phase phase, Tensor output = Tensor{});
+    // Glimmer (docs/maintainer/glimmer-model.md): the weightless norm after the embedding gather, the
+    // attention scale (qk_scale_factor / sqrt(head_dim)) and window of a layer, and the FFN with its
+    // output norm joining the residual.
+    void glimmer_embedding_norm(Tensor& x, cudaStream_t stream) const;
+    [[nodiscard]] float attention_scale() const;
+    [[nodiscard]] std::uint32_t attention_window(int layer) const;
+    // `next_input_norm` is the next layer's input norm when that layer runs next in this loop: the FFN's
+    // post-norm then also writes its pre-norm into glimmer_hidden_ (null: the residual add alone).
+    void glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase, const Tensor* next_input_norm);
+    // The Glimmer layer loop's normed hidden (workspace::glimmer_layer_hidden), set for the length of a loop,
+    // and whether it already holds the next attention's input norm of the current residual.
+    Tensor glimmer_hidden_{};
+    bool glimmer_hidden_normed_ = false;
+    class GlimmerLoop {
+    public:
+        GlimmerLoop(TextContext& text, WorkspaceArena& work, std::int32_t tokens);
+        ~GlimmerLoop();
+        GlimmerLoop(const GlimmerLoop&)            = delete;
+        GlimmerLoop& operator=(const GlimmerLoop&) = delete;
+
+    private:
+        TextContext& text_;
+        WorkspaceArena::Scope scope_;
+    };
+    // Glimmer: the next layer's input norm if the FFN of `layer` may write its pre-norm (the next layer runs
+    // next in this loop, and no control vector edits the residual in between); null otherwise.
+    [[nodiscard]] const Tensor* glimmer_next_input_norm(std::uint32_t layer, std::uint32_t run_end) const;
     // A prefill or decode gdn_mix in the same three stages: gdn_columns runs the input norm, the
     // gates and the projections over every column; gdn_sequence runs this card's convolution and
     // recurrence over its own columns (its state slots and checkpoint cuts); gdn_output runs the
@@ -352,7 +384,7 @@ private:
     void gdn_output(const BlockParameters& weights, Tensor output, Tensor gate, Tensor& x,
                     int index, Phase phase);
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
-                  const ops::SparseMoeHints& hints);
+                  const ops::SparseMoeHints& hints, const Tensor* glimmer_next_input_norm = nullptr);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
     void run_layers(Tensor& x, Phase phase);
     template <class Tap>
@@ -438,7 +470,7 @@ private:
     qwen3_5::PagedKVCacheView mtp_kv_;
     const qwen3_5::PagedKVCache* batch_text_kv_ = nullptr;
     const qwen3_5::PagedKVCache* batch_mtp_kv_  = nullptr;
-    LinearAttentionStatePool& state_;
+    LinearAttentionStatePool* state_; // null without Linear Attention layers
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     // Borrowed from Program; every measured chunk retires before this pair is reused.
@@ -452,6 +484,7 @@ private:
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
     const Tensor* active_valid_columns_                                            = nullptr;
+    const Tensor* active_tree_masks_                                               = nullptr;
     const Tensor* active_backend_kv_table_rows_                                    = nullptr;
     const ops::CausalAttentionExecutionEnvelope* active_causal_attention_envelope_ = nullptr;
     std::int32_t active_sequence_batch_                                            = 0;

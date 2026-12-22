@@ -19,8 +19,11 @@ AttentionWeights bind_attention(Bindings& b, const TextConfig& config, const std
     out.key        = b.parameter(p + "attention/key", {k, h}, {p + "mixer_input"});
     out.gate       = b.parameter(p + "attention/gate", {q, h}, {p + "mixer_input"});
     out.value      = b.parameter(p + "attention/value", {k, h}, {p + "mixer_input"});
-    out.query_norm = b.direct(p + "attention/query_norm", {a.head_dim});
-    out.key_norm   = b.direct(p + "attention/key_norm", {a.head_dim});
+    // Glimmer's query/key norms are weightless (their WeightIds stay unset).
+    if (config.architecture != Architecture::Glimmer) {
+        out.query_norm = b.direct(p + "attention/query_norm", {a.head_dim});
+        out.key_norm   = b.direct(p + "attention/key_norm", {a.head_dim});
+    }
     out.output     = b.parameter(p + "attention/output", {h, q}, {p + "attention/gated_output"});
     return out;
 }
@@ -111,9 +114,15 @@ void place_layer(Bindings& b, const BlockWeights& block, std::size_t rank) {
 
 std::vector<WeightId> layer_weights(const BlockWeights& block) {
     std::vector<WeightId> out{block.input_norm, block.post_attention_norm};
+    for (const WeightId id : {block.attention_output_norm, block.ffn_output_norm}) {
+        if (id != WeightId{}) { out.push_back(id); }
+    }
     if (const auto* attention = std::get_if<AttentionWeights>(&block.mixer)) {
         out.insert(out.end(), {attention->query, attention->key, attention->gate, attention->value,
-                               attention->query_norm, attention->key_norm, attention->output});
+                               attention->output});
+        for (const WeightId id : {attention->query_norm, attention->key_norm}) {
+            if (id != WeightId{}) { out.push_back(id); }
+        }
     } else {
         const auto& gdn = std::get<GdnWeights>(block.mixer);
         out.insert(out.end(), {gdn.query, gdn.key, gdn.value, gdn.z, gdn.a_projection,
@@ -138,8 +147,15 @@ std::vector<WeightId> layer_weights(const BlockWeights& block) {
 BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string& p,
                         MixerKind mixer) {
     BlockWeights out;
-    out.input_norm          = b.direct(p + "input_norm", {config.hidden_size});
-    out.post_attention_norm = b.direct(p + "post_attention_norm", {config.hidden_size});
+    out.input_norm = b.direct(p + "input_norm", {config.hidden_size});
+    if (config.architecture == Architecture::Glimmer) {
+        // tools/convert/glimmer.py names: the attention-output, pre-FFN and FFN-output norms.
+        out.attention_output_norm = b.direct(p + "attention_output_norm", {config.hidden_size});
+        out.post_attention_norm   = b.direct(p + "ffn_norm", {config.hidden_size});
+        out.ffn_output_norm       = b.direct(p + "ffn_output_norm", {config.hidden_size});
+    } else {
+        out.post_attention_norm = b.direct(p + "post_attention_norm", {config.hidden_size});
+    }
     if (mixer == MixerKind::FullAttention) {
         out.mixer = bind_attention(b, config, p);
     } else {
@@ -227,13 +243,16 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     out.stages = std::move(stages);
     // --hot-embedding-rows: the whole table in the pinned Host block (mapped, so the gather reads it
     // through its device pointer); only its first rows get a device copy, made by the Model.
+    // Glimmer's BF16 table (2.7 GB, the exact trained values) also stays in pinned host memory: a decode step
+    // gathers one 13 KB row through the mapped pointer, and the device keeps the room for KV.
+    const bool pinned_table = options.hot_embedding_rows != 0 || config.architecture == Architecture::Glimmer;
     out.token_embedding =
         b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
-                    options.hot_embedding_rows != 0 ? artifact::Residency::Pinned
-                                                    : artifact::Residency::Device);
+                    pinned_table ? artifact::Residency::Pinned : artifact::Residency::Device);
     if (options.hot_embedding_rows != 0) { require_hot_embedding(b, out.token_embedding, config, options); }
     std::vector<std::string> head_inputs{"text/final_hidden"};
-    if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled()) {
+    if (options.speculative != SpeculativeBackend::None &&
+        !binds_proposal_head(options, config.architecture)) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");
     }
     out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},

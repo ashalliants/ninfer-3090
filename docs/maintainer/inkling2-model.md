@@ -686,9 +686,10 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
     prefix reuse keeps its snapshot;
   - decodes with the decode graph.
 - Sampling runs on the host from the last column's FP32 logits (`unpadded_vocab_size`). It applies, in
-  order: presence and frequency penalties, temperature, top-k (at most 20, as everywhere in the Engine),
+  order: presence and frequency penalties, temperature, top-k (at most 64, as everywhere in the Engine),
   min-p, then top-p. Temperature 0 is argmax, lowest id first. A seed repeats its output.
-- The defaults follow `generation_config.json`: temperature 1, top-p 1. Top-k is 20.
+- The defaults follow `generation_config.json`: temperature 1, top-p 1. It sets no top-k; the default is 20,
+  and a request may ask for up to 64 (top_k 0 takes 64).
 - `max_pending_requests` bounds the queue, and `pending_timeout` refuses a request that waited too long.
 - `--max-concurrency N` (N > 1) decodes up to N requests together ([Batched decode](#batched-decode)). There is no context
   store or suspend.
@@ -1044,7 +1045,7 @@ checkpoint's MXFP8 values (see "GGUF mapping"), so `--mxfp8-experts on` (`Engine
 - **Load.** The BF16 banks are bound to the file (`Residency::File`), never uploaded: `load_model` reads each
   expert's gate_up and down from the artifact into pinned staging (two slots, so a read overlaps the previous upload
   and encode), and `ops::mxfp8_encode_bf16_rows` writes the codes and scales. The startup log shows it as its own phase
-  (`loading experts as MXFP8`, 25 s at the RTX 3090's 300 MiB/s from a SATA SSD); the main weights load shrinks by the
+  (`re-encoding weights`, 25 s at the RTX 3090's 300 MiB/s from a SATA SSD); the main weights load shrinks by the
   same bytes, so startup takes as long as before.
 - **Exactness.** Per block, k = floor(log2 max|v|) - 8 (plus one when max|v| / 2^k > 448), and each code is E4M3FN of
   v / 2^k rounded to nearest even. The encoder decodes every code back and counts the values that differ; the load
@@ -1118,7 +1119,7 @@ Natively on Windows (2026-11-23, master `311ad169a` with the `--fit-context` fix
 
 | | Windows | WSL (above) |
 |---|---|---|
-| Startup log | `loading experts as MXFP8`, `experts ready (MXFP8, exact)` (22.4 s at 347 MiB/s from disk, 1.2 s from the file cache), `experts \| 4 BF16 layers held as MXFP8` | the same |
+| Startup log | `re-encoding weights`, `weights re-encoded (exact)` (22.4 s at 347 MiB/s from disk, 1.2 s from the file cache), `experts \| 4 BF16 layers held as MXFP8` | the same |
 | Greedy prime-function prompt (400 tokens) | the WSL text, word for word | |
 | Decode, mean of 12 chats, `--max-context 8192` (three runs) | 101.44 / 101.79 / 101.48 tok/s | 103.51-103.57 |
 | Decode, mean of 12 chats, `--max-context 131072` (two runs) | 101.02 / 101.02 tok/s | 103.3-103.9 |

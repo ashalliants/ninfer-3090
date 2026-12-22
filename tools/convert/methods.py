@@ -27,6 +27,7 @@ from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
 from .quantization.fp8_row import quantize_bf16_rows
+from .quantization.ggml_q4_k import quantize_q4_k
 from . import imatrix
 from .quantization.groupwise import quantize_matrix, search_quantize_matrix
 from .sources.logical import EncodedRows, LogicalSource
@@ -289,6 +290,27 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
+def ggml_q4_k_quantize(request: PrepareRequest) -> PreparedMethod:
+    """GGML Q4_K blocks from floating-point values with ggml's reference quantizer
+    (quantization/ggml_q4_k.py), for weights that have no Q4_K encoding of their own. CPU only, so
+    the blocks match ggml's whatever ``--device`` says."""
+    if request.target.format != "ggml_q4_k" or len(request.target.shape) != 2:
+        raise ValueError("ggml_q4_k_quantize requires a ggml_q4_k matrix target")
+    _preflight(request)
+    n, k = request.target.shape
+
+    def produce(output):
+        for begin in range(0, n, request.rows_per_chunk):
+            end = min(n, begin + request.rows_per_chunk)
+            values = request.values(begin * k, end * k).reshape(end - begin, k)
+            if not values.dtype.is_floating_point:
+                raise TypeError("ggml_q4_k_quantize source must provide floating-point values")
+            blocks = torch.from_numpy(quantize_q4_k(values))
+            output.write_codes(begin, blocks, torch.empty((end - begin, 0), dtype=torch.uint8))
+
+    return request.job(produce=produce)
+
+
 GGML_CHUNK_BYTES = 16 * 1024 * 1024
 
 
@@ -356,4 +378,5 @@ METHODS: dict[str, Method] = {
     "grouped_search": grouped_search,
     "fp8_row_maxabs": fp8_row_maxabs,
     "import_encoded": import_encoded,
+    "ggml_q4_k_quantize": ggml_q4_k_quantize,
 }

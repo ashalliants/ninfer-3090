@@ -1,4 +1,5 @@
 #include "product/speculative_options.h"
+#include "ninfer/kv_format.h"
 #include "serve/generation_service.h"
 #include "serve/operational_log.h"
 #include "serve/props.h"
@@ -891,6 +892,11 @@ int main() {
     // draft nothing; startup refuses the rest), not 0 or 17.
     failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "16"}).max_concurrency == 16,
                       "--max-concurrency 16 was refused");
+    // Whether it was given decides if a model's own default (NemoChonk: 4 lanes) applies.
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "1"}).max_concurrency_given,
+                      "--max-concurrency 1 was not recorded as given");
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).max_concurrency_given,
+                      "--max-concurrency was recorded as given when it was not");
     for (const char* n : {"0", "17"}) {
         bool refused = false;
         try {
@@ -1023,6 +1029,27 @@ int main() {
     failures += check(kv_help.find("--ngram-draft-tokens") != std::string::npos &&
                           kv_help.find("--ngram-min-match") != std::string::npos,
                       "serve help omits the n-gram copy controls");
+    // Tree verification: auto unless asked, each form carried into the Engine options.
+    using DraftTree = ninfer::SpeculativeOptions::DraftTree;
+    failures += check(default_engine.speculative.draft_tree == DraftTree::Auto,
+                      "--draft-tree is not auto by default");
+    for (const auto& [form, mode] : {std::pair{"auto", DraftTree::Auto}, std::pair{"on", DraftTree::On},
+                                     std::pair{"off", DraftTree::Off}}) {
+        failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                                     "--draft-tokens", "15", "--draft-tree", form}))
+                                  .speculative.draft_tree == mode,
+                          "--draft-tree did not reach the Engine options");
+    }
+    {
+        bool refused = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--draft-tree", "yes"});
+        } catch (const std::invalid_argument& error) {
+            refused = std::string(error.what()).find("--draft-tree") != std::string::npos;
+        }
+        failures += check(refused, "--draft-tree accepted a form other than auto, on or off");
+    }
+    failures += check(kv_help.find("--draft-tree") != std::string::npos, "serve help omits --draft-tree");
     // Adaptive draft window: off unless asked, 3 beside DFlash2 K above it, carried into the Engine.
     const ServeOptions adaptive =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
@@ -1030,6 +1057,23 @@ int main() {
     failures += check(make_engine_options(adaptive).speculative.adaptive_draft_tokens == 3 &&
                           default_engine.speculative.adaptive_draft_tokens == 0,
                       "the adaptive draft window did not reach the Engine options");
+    // Any narrow window below the wide one (Muse Glimmer pairs 15 with 7); not at or above it.
+    failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                                 "--draft-tokens", "15", "--adaptive-draft-tokens", "7"}))
+                              .speculative.adaptive_draft_tokens == 7,
+                      "--adaptive-draft-tokens 7 beside --draft-tokens 15 did not reach the Engine options");
+    {
+        bool at_wide = false, without_dflash2 = false;
+        try {
+            (void)make_engine_options(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",
+                                             "7", "--adaptive-draft-tokens", "7"}));
+        } catch (const std::invalid_argument&) { at_wide = true; }
+        try {
+            (void)make_engine_options(parse({"ninfer-serve", "model.ninfer", "--adaptive-draft-tokens", "3"}));
+        } catch (const std::invalid_argument&) { without_dflash2 = true; }
+        failures += check(at_wide && without_dflash2,
+                          "--adaptive-draft-tokens at the wide window or without --spec dflash2 was accepted");
+    }
     failures += check(kv_help.find("--adaptive-draft-tokens") != std::string::npos,
                       "serve help omits the adaptive draft control");
     // MTP drafts by batch width: auto (the measured table) unless asked, off, or a list.
@@ -1902,10 +1946,12 @@ int main() {
                       "server sampling flags did not preserve explicit values and zeros");
     bool oversized_top_k_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "21"});
+        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "65"});
     } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
     failures += check(oversized_top_k_rejected,
                       "server accepted top_k beyond the executable candidate domain");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--top-k", "64"}).sampling_overrides.top_k == 64,
+                      "server refused the widest top_k (64)");
 
     GenerationRequest request;
     request.max_tokens   = 1;

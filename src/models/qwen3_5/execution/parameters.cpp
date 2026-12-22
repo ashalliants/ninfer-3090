@@ -5,6 +5,7 @@
 #include "models/qwen3_5/execution/value_centring.h"
 
 #include "core/weight_view.h"
+#include "ninfer/card_profile.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -87,8 +88,7 @@ public:
     // kernels: the route opens only from the prefill gate (ops::cublas_prefill_min_tokens).
     // NINFER_SM70_Q8_PREFILL_CUBLAS=0 keeps the projections on their own kernels.
     void q8_prefill_route(LinearParameters& p, std::int32_t n, std::int32_t k) const {
-#if defined(NINFER_SM70)
-        static const bool enabled = [] {
+        static const bool enabled = kCardProfile.projection_prefill_cublas && [] {
             const char* value = std::getenv("NINFER_SM70_Q8_PREFILL_CUBLAS");
             return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
         }();
@@ -97,9 +97,6 @@ public:
             p.weight.n == n && p.weight.k == k) {
             p.policy = ops::LinearPolicy::AllowPrefillCublas;
         }
-#else
-        (void)p; (void)n; (void)k;
-#endif
     }
 
     // The input projections are the separable half of the trade, as for the split parents: they
@@ -118,8 +115,7 @@ public:
     // verify keep their kernels: the route opens only from the prefill gate. Covers the MLP and the
     // output projections; NINFER_SM70_FP_PREFILL_CUBLAS=0 keeps them on their own kernels.
     void fp_prefill_route(LinearParameters& p) const {
-#if defined(NINFER_SM70)
-        static const bool enabled = [] {
+        static const bool enabled = kCardProfile.projection_prefill_cublas && [] {
             const char* value = std::getenv("NINFER_SM70_FP_PREFILL_CUBLAS");
             return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
         }();
@@ -128,9 +124,6 @@ public:
             (p.weight.qtype == QType::NVFP4 || p.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)) {
             p.policy = ops::LinearPolicy::AllowPrefillCublas;
         }
-#else
-        (void)p;
-#endif
     }
 
     // The attention and GDN input parents, which also honour --no-prefill-cublas-projections.
@@ -244,6 +237,8 @@ public:
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
+        if (w.attention_output_norm != WeightId{}) { out.attention_output_norm = tensor(w.attention_output_norm); }
+        if (w.ffn_output_norm != WeightId{}) { out.ffn_output_norm = tensor(w.ffn_output_norm); }
         out.ffn                 = ffn(w);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             LinearParameters attention_output = rotated_linear(a->output);
@@ -259,8 +254,10 @@ public:
             fp_prefill_route(attention_output);
             fp_prefill_route(attention_projection);
             q8_prefill_route(attention_projection, 9216, 2048);
-            out.mixer = AttentionParameters{std::move(attention_projection), tensor(a->query_norm),
-                                            tensor(a->key_norm), std::move(attention_output)};
+            // Glimmer's weightless query/key norms leave both tensors empty.
+            const auto optional = [&](WeightId id) { return id == WeightId{} ? Tensor{} : tensor(id); };
+            out.mixer = AttentionParameters{std::move(attention_projection), optional(a->query_norm),
+                                            optional(a->key_norm), std::move(attention_output)};
             out.projection_prefetch =
                 prefetch(std::get<AttentionParameters>(out.mixer).projection, a->query);
         } else {

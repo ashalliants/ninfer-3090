@@ -161,7 +161,7 @@ int run_q4_q5() {
         quantized_weight::make_patterned_weight(QType::Q5_G64_FP16, 12288, kHidden, 419U));
     int failures = 0;
     // Every route boundary and both of its neighbours, on this fork's sm_86 catalog
-    // (q4_q5_gdn_input_plan.cpp): the small-T MMA takes 1..32, the 64-wide grouped tile 33..64 and
+    // (q4_q5_gdn_input_routes.h): the small-T MMA takes 1..32, the 64-wide grouped tile 33..64 and
     // the 128-wide tile 65 upward, which also supplies the 128-column tail slices. The narrower
     // widths stay listed because upstream's band edges (12/13, the split4 range) sit inside them.
     for (const std::int32_t tokens : {1,  2,  3,  4,  5,  6,  7,  8,  9,   10,  11,  12,

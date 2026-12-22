@@ -16,16 +16,14 @@
 // kernels; NINFER_DRAFT_A8=0 turns it off (the drafter then runs exactly as before). The kernel
 // is compiled into sm_70 builds only, so elsewhere the scope changes nothing.
 
+#include "ninfer/card_profile.h"
+
 #include <cstdlib>
 #include <cstring>
 
 namespace ninfer::ops {
 
-#if defined(NINFER_SM70)
-inline constexpr bool kDraftA8Default = true;
-#else
-inline constexpr bool kDraftA8Default = false;
-#endif
+inline constexpr bool kDraftA8Default = kCardProfile.draft_a8;
 
 // Whether drafters take the int8 route: kDraftA8Default unless NINFER_DRAFT_A8 says otherwise.
 inline bool draft_a8_enabled() {

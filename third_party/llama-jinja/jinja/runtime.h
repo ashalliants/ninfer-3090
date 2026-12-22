@@ -181,6 +181,8 @@ struct output_statement : public statement {
 
     std::string type() const override { return "Output"; }
 
+    void visit(context& ctx) override { ctx.visitor(false, this, {{"operand", {operand.get()}}}); }
+
     value execute_impl(context& ctx) override {
         const auto result = operand->execute(ctx);
         return mk_val<value_string>(result->as_string());
@@ -442,6 +444,8 @@ struct array_literal : public expression {
 
     std::string type() const override { return "ArrayLiteral"; }
 
+    void visit(context& ctx) override { ctx.visitor(false, this, {{"items", stmts_to_ptr(val)}}); }
+
     value execute_impl(context& ctx) override {
         auto arr = mk_val<value_array>();
         for (const auto& item_stmt : val) { arr->push_back(item_stmt->execute(ctx)); }
@@ -457,6 +461,8 @@ struct tuple_literal : public expression {
     }
 
     std::string type() const override { return "TupleLiteral"; }
+
+    void visit(context& ctx) override { ctx.visitor(false, this, {{"items", stmts_to_ptr(val)}}); }
 
     value execute_impl(context& ctx) override {
         auto arr = mk_val<value_array>();
@@ -477,6 +483,15 @@ struct object_literal : public expression {
     }
 
     std::string type() const override { return "ObjectLiteral"; }
+
+    void visit(context& ctx) override {
+        std::vector<statement*> items;
+        for (const auto& pair : val) {
+            items.push_back(pair.first.get());
+            items.push_back(pair.second.get());
+        }
+        ctx.visitor(false, this, {{"items", std::move(items)}});
+    }
 
     value execute_impl(context& ctx) override;
 };
