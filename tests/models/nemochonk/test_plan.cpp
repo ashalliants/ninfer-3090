@@ -236,8 +236,8 @@ void expert_mode() {
     check(vram_all.frames == kKeys && vram_all.slots == 0 && vram_all.pinned_bytes == 0 && vram_all.fits(), "frames for every record: nothing pinned");
 
     // The frames' estimate: the free VRAM less everything else, less the tier's headroom, capped.
-    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (10ULL << 30),
-          "24 GiB free less 12 GiB of weights, state and workspace, less 2 GiB headroom: 10 GiB of frames");
+    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (21ULL << 29),
+          "24 GiB free less 12 GiB of weights, state and workspace, less 1.5 GiB headroom: 10.5 GiB of frames");
     check(nemochonk_expert_vram_estimate(12ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == 0, "nothing left: no frames");
 
     // --ram-headroom-mib is resident mode's headroom (and no longer refused as a Flash-Next option).

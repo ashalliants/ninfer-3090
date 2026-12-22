@@ -185,7 +185,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         const std::uint64_t free_now = device_free();
         const std::uint64_t graphs   = std::uint64_t(wanted.lanes) * kNemochonkGraphBytes;
         const std::uint64_t used     = need.checkpoints + graphs;
-        const std::uint64_t frame_budget = vram_override.value_or(dsv4_expert_vram_bytes(free_now > used ? free_now - used : 0));
+        const std::uint64_t frame_budget = vram_override.value_or(nemochonk_expert_vram_bytes(free_now > used ? free_now - used : 0));
         const NemochonkResidentFit fit = nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical,
                                                                 wanted.ram_headroom_bytes, min_partial, config.moe.experts);
         std::string fallback;
@@ -262,7 +262,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         // checkpoints (allocated as requests leave them) and the headroom; NINFER_NEMOCHONK_EXPERT_VRAM_MIB sets it, 0
         // turns it off.
         const std::uint64_t free_now = device_free();
-        const std::uint64_t expert_vram = vram_override.value_or(dsv4_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
+        const std::uint64_t expert_vram = vram_override.value_or(nemochonk_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
         instance->experts->set_device_cache_bytes(expert_vram);
         log("expert cache: " + dsv4_gib(std::uint64_t(instance->experts->cache_slots()) * strides.front()) + " RAM (" +
             std::to_string(instance->experts->cache_slots()) + " records), " + std::to_string(instance->experts->device_frames()) +

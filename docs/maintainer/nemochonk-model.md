@@ -319,7 +319,7 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
     reads go through (a 20 GiB cache read its fewer misses slower than 12 GiB did).
 - **Memory plan.** Before anything is pinned or read: the expert mode, from the frames the free VRAM should leave
   (the free VRAM less the dense weights, the lanes' state and checkpoints, the workspace, resident mode's tables and
-  a 16 MiB allowance per decode graph, less the 2 GiB tier headroom, at most 16 GiB) and the RAM the other records
+  a 16 MiB allowance per decode graph, less 1.5 GiB of headroom (`kNemochonkExpertVramHeadroomBytes`; serving takes about 0.2 GiB more after the frames are sized, the desktop the rest), at most 16 GiB) and the RAM the other records
   need (`nemochonk_resident_fit`, `choose_nemochonk_expert_mode`: the pinned slots plus `--ram-headroom-mib`, 4 GiB by
   default, against the physical RAM available); in file-backed mode the expert cache against the available RAM; then
   the dense weights (6.1 GB), every lane's state and checkpoints, the forward's workspace and a 1 GiB reserve against
