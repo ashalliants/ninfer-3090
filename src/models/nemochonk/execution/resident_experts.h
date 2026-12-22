@@ -160,6 +160,10 @@ public:
     // (both events are recorded and waited for within it). Does nothing in an exclusive placement.
     void prefetch(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
 
+    // Joins a step that prefetch() started and no stage() waited for (a call that failed between the two). A capture
+    // needs it before it ends: a stream left forked fails cudaStreamEndCapture. abandon_call does it for eager calls.
+    void settle_prefetch(cudaStream_t stream) noexcept;
+
     // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
     // the table lacks (see above). Nothing to enqueue when every record has a place.
     void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);

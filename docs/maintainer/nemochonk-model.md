@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 42 tok/s for one stream, 65 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 49 tok/s for one stream, 72 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
 | Vision encoder | Not converted |
 
 ## Shape

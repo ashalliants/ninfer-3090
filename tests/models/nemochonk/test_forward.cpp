@@ -91,6 +91,14 @@ void check_prefetch_graph(nc::ResidentExperts& resident) {
     cuda(cudaMalloc(&scratch, 256));
     cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     enum : int { Router = 1, Mixer = 2, Experts = 3 };
+    // A call that fails between a prefetch and its stage: abandoned, its capture still ends, and the next one is clean.
+    cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    resident.prefetch(0, resident.route_ids(0, 1), stream);
+    resident.abandon_call(stream);
+    const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
+    check(ended == cudaSuccess && graph != nullptr, std::string("a capture abandoned after a prefetch ends (") + cudaGetErrorString(ended) + ")");
+    if (graph != nullptr) { cuda(cudaGraphDestroy(graph)); }
+    graph = nullptr;
     cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
     for (int block = 0; block < 2; ++block) {
         const auto bank        = static_cast<std::uint32_t>(block);

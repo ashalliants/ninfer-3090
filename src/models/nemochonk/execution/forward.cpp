@@ -1035,6 +1035,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
                 body();
             } catch (...) {
                 s.stream = stream;
+                s.resident->settle_prefetch(s.capture_stream); // the capture cannot end with its copy stream forked
                 cudaGraph_t partial = nullptr;
                 (void)cudaStreamEndCapture(s.capture_stream, &partial);
                 if (partial != nullptr) { (void)cudaGraphDestroy(partial); }

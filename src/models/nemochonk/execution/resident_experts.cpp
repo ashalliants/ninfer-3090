@@ -454,9 +454,17 @@ void ResidentExperts::prefetch(std::uint32_t bank, const Tensor& ids, cudaStream
     if (!inclusive() || !options_.prefetch) { return; }
     cuda_ok(cudaEventRecord(fork_event_, stream), "prefetch event");
     cuda_ok(cudaStreamWaitEvent(up_stream_, fork_event_, 0), "prefetch wait");
+    prefetched_ = bank; // from here up_stream_ has work a failed call must still join
     cache_step(bank, ids, up_stream_);
     cuda_ok(cudaEventRecord(join_event_, up_stream_), "prefetch event");
-    prefetched_ = bank;
+}
+
+void ResidentExperts::settle_prefetch(cudaStream_t stream) noexcept {
+    if (prefetched_ < 0) { return; }
+    prefetched_ = -1;
+    // Recorded again: prefetch() may have failed before its own record.
+    (void)cudaEventRecord(join_event_, up_stream_);
+    (void)cudaStreamWaitEvent(stream, join_event_, 0);
 }
 
 Tensor ResidentExperts::stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
@@ -563,7 +571,6 @@ void ResidentExperts::upload_table(cudaStream_t stream) {
 
 void ResidentExperts::before_call(cudaStream_t stream) {
     if (inclusive()) { // the device runs the cache
-        prefetched_ = -1; // a failed call may have left one
         ++stats_.calls;
         return;
     }
@@ -645,6 +652,7 @@ void ResidentExperts::after_call(std::int32_t columns, cudaStream_t stream) {
 }
 
 void ResidentExperts::abandon_call(cudaStream_t stream) noexcept {
+    settle_prefetch(stream);
     if (!server_.joinable() || recorded_.load() == started_.load()) { return; }
     // Whatever the failed call enqueued ends with this event (it may fail too, on a broken stream: the server then
     // sees an error rather than "not ready" and sleeps).
