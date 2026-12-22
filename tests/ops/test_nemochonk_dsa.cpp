@@ -416,7 +416,7 @@ struct Harness {
 
     // Stores, then (compute) selects with workspace for `select_rows` columns per group and max_keys (0: the
     // largest col_pos + 1), and attends. Returns the outputs.
-    CallResult launch(const CallData& c, bool store, bool compute, std::int32_t select_rows, std::int32_t max_keys) {
+    CallResult launch(const CallData& c, bool store, bool compute, std::int32_t select_rows, std::int32_t max_keys, bool column_order = false) {
         const auto T = static_cast<std::int32_t>(c.col_slot.size());
         DeviceBuffer<std::int32_t> dslot(c.col_slot), dpos(c.col_pos);
         if (store) {
@@ -431,7 +431,7 @@ struct Harness {
         DeviceBuffer<std::uint16_t> dq(c.q), dqi(c.qi), dwi(c.wi), dout(static_cast<std::size_t>(T) * kH * kD);
         DeviceBuffer<std::int32_t> dind(static_cast<std::size_t>(T) * top_k), dcnt(static_cast<std::size_t>(T));
         const std::size_t sel_bytes  = dsa::dsa_select_workspace_bytes(std::min(T, select_rows), max_keys);
-        const std::size_t attn_bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, top_k), 1);
+        const std::size_t attn_bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, top_k, column_order), 1);
         DeviceBuffer<std::uint8_t> sel_ws(sel_bytes), attn_ws(attn_bytes);
         CHECK_CUDA(cudaMemset(sel_ws.data, 0xa5, sel_bytes)); // scratch must not need clearing
         const Tensor tq(dq.data, DType::BF16, {kD, kH, T}), tqi(dqi.data, DType::BF16, {kI, kIH, T}),
@@ -441,8 +441,8 @@ struct Harness {
         Tensor tsel_ws(sel_ws.data, DType::U8, {static_cast<std::int32_t>(sel_bytes)});
         Tensor tattn_ws(attn_ws.data, DType::U8, {static_cast<std::int32_t>(attn_bytes)});
         dsa::dsa_select(tqi, twi, cache.view, i32_tensor(dslot, T), i32_tensor(dpos, T), top_k, max_keys, tsel_ws, tind,
-                        tcnt, nullptr);
-        dsa::dsa_attention(tq, cache.view, i32_tensor(dslot, T), tind, tcnt, tattn_ws, tout, nullptr);
+                        tcnt, nullptr, column_order);
+        dsa::dsa_attention(tq, cache.view, i32_tensor(dslot, T), tind, tcnt, tattn_ws, tout, nullptr, column_order);
         CHECK_CUDA(cudaDeviceSynchronize());
         r.ind = dind.read();
         r.cnt = dcnt.read();
@@ -540,6 +540,33 @@ void multi_lane_case(bool fp8, std::uint32_t seed) {
         ok = ok && h.call({{0, 1}, {1, 20}, {2, 1}}, true, 1 << 20, true, "decode + prefill 20 + decode");
         if (ok) { h.report(); }
     }
+}
+
+// Column order: every column of a wide call has the bits of a call of that column alone, whatever runs beside it (a
+// verify call of several drafts and lanes against one decode step). 40 columns, enough for the tensor-core scoring a
+// call without column order takes.
+void column_order_case(std::uint32_t seed) {
+    Harness h("column order, 4 lanes x 10 columns", 4, 8192, true, true, 2048, false, seed);
+    if (!h.call({{0, 7000}, {1, 2100}, {2, 500}, {3, 2043}}, false, 1 << 20, false, "fill")) { return; }
+    const CallData c = h.make({{0, 10}, {1, 10}, {2, 10}, {3, 10}});
+    const CallResult all = h.launch(c, true, true, 1 << 20, 0, true);
+    bool ok              = h.check(c, all, h.name);
+    const auto part = [](const auto& v, std::size_t t, std::size_t n) {
+        const auto at = v.begin() + static_cast<std::ptrdiff_t>(t * n);
+        return std::decay_t<decltype(v)>(at, at + static_cast<std::ptrdiff_t>(n));
+    };
+    for (std::size_t t = 0; t < c.col_slot.size() && ok; ++t) {
+        CallData one;
+        one.col_slot         = {c.col_slot[t]};
+        one.col_pos          = {c.col_pos[t]};
+        one.q                = part(c.q, t, kH * kD);
+        one.qi               = part(c.qi, t, kIH * kI);
+        one.wi               = part(c.wi, t, kIH);
+        const CallResult got = h.launch(one, false, true, 1 << 20, 0); // one column: the reference order
+        ok = expect(got.cnt[0] == all.cnt[t] && got.ind == part(all.ind, t, 2048) && got.out == part(all.out, t, kH * kD),
+                    h.name + ": column " + std::to_string(t) + " differs from the column alone");
+    }
+    if (ok) { h.report(); }
 }
 
 // The graph rule for real: store + select + attention for B decode columns captured once into a CUDA graph with
@@ -735,6 +762,7 @@ int main() {
     single_lane_case("BF16 KV + FP8 indexer, 37 + decode", false, true, {{37, true}, {1, true}}, 16, 4, false, 106);
     multi_lane_case(true, 201);
     multi_lane_case(false, 202);
+    column_order_case(203);
     graph_replay_case(301);
     std::printf("%s nemochonk_dsa\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;

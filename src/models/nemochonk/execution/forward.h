@@ -113,6 +113,7 @@ struct CallShape {
     // The DSA selection's host bound of keys any column sees: its slot's position + 1 for an eager call, the slot
     // capacity (max_context) for a call run as (or captured into) a decode graph.
     std::int32_t max_keys = 0;
+    bool column_order     = false; // the DSA mixers sum every column as a call of that column alone does
     [[nodiscard]] bool decode() const noexcept { return max_len == 1; }
 };
 

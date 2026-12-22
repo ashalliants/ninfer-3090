@@ -223,7 +223,10 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
         attention.add(std::uint64_t(c.indexer.top_k) * T, 4);
         attention.add(T, 4);
         attention.total += aligned(dsa::dsa_select_workspace_bytes(select_rows(i32(T), N), i32(N)));
-        attention.total += aligned(dsa::dsa_attention_workspace_bytes(i32(T), i32(c.indexer.top_k)));
+        // A prefill call at any width, or a decode or verify call, which sums in column order.
+        const std::uint64_t step = std::max(limits.slots, limits.verify_columns());
+        attention.total += aligned(std::max(dsa::dsa_attention_workspace_bytes(i32(T), i32(c.indexer.top_k)),
+                                            dsa::dsa_attention_workspace_bytes(i32(step), i32(c.indexer.top_k), true)));
         attention.add(q * T, 2);         // context and its MXFP8 coding
         attention.add(q * T, 2);
         attention.add(D * T, 4);
@@ -830,15 +833,15 @@ struct Forward::Impl {
             auto scope              = workspace.scope();
             Tensor scratch          = workspace.alloc(DType::U8, {i32(bytes)});
             dsa::dsa_select(qi, wi, a.cache, meta.col_slot, meta.col_pos, i32(c.indexer.top_k), shape.max_keys, scratch, indices, counts,
-                            stream);
+                            stream, shape.column_order);
         }
         Tensor context = workspace.alloc(DType::BF16, {d * H, T});
         {
-            const std::size_t bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, i32(c.indexer.top_k)), 1);
+            const std::size_t bytes = std::max<std::size_t>(dsa::dsa_attention_workspace_bytes(T, i32(c.indexer.top_k), shape.column_order), 1);
             auto scope              = workspace.scope();
             Tensor scratch          = workspace.alloc(DType::U8, {i32(bytes)});
             const Tensor qh         = Tensor(q.data, DType::BF16, {d, H, T});
-            dsa::dsa_attention(qh, a.cache, meta.col_slot, indices, counts, scratch, context, stream);
+            dsa::dsa_attention(qh, a.cache, meta.col_slot, indices, counts, scratch, context, stream, shape.column_order);
         }
         return linear(mxfp8(context), a.output);
     }
@@ -1199,7 +1202,7 @@ void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::i
         if (last >= std::int32_t(s.limits.max_context)) { throw std::invalid_argument("nemochonk forward: drafts beyond max_context"); }
         max_keys = std::max(max_keys, last + 1);
     }
-    CallShape shape{.columns = B, .rows = B, .max_len = 1, .max_keys = max_keys};
+    CallShape shape{.columns = B, .rows = B, .max_len = 1, .max_keys = max_keys, .column_order = true};
     s.shape     = shape;
     s.graphed   = false;
     s.recording = false;
@@ -1286,6 +1289,8 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
     for (const ForwardRow& row : rows) { decode = decode && row.start >= 1; }
     // A decode call in resident mode runs as its B's graph (eagerly the first time): its DSA selection takes the
     // capacity as its key bound so the same graph serves every position.
+    // Decode and verify calls give each column the bits it has alone, so drafting and the lanes beside it change nothing.
+    shape.column_order     = decode || verify;
     const bool graph_shape = s.graphs && decode;
     if (graph_shape) { shape.max_keys = static_cast<std::int32_t>(s.limits.max_context); }
     s.shape     = shape;
