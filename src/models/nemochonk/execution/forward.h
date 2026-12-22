@@ -89,6 +89,9 @@ struct ForwardLimits {
     std::uint32_t max_chunk   = 0; // tokens one prefill row takes, at most kMaxChunk
     std::uint32_t slots       = 1; // sequences held at once (the lanes), 1 to kMaxSlots
     std::uint32_t drafts      = 0; // MTP: the most drafts a verify row carries, 0 to kMaxDrafts (0: no MTP)
+    // MTP: the draft head scores only the ids below this (the tokenizer's ids follow its merge ranks, so the
+    // commonest tokens come first); 0 or the vocabulary size: every id. Drafts only: the trunk's head is whole.
+    std::uint32_t draft_vocab = 0;
     // The tokens a verify call takes at most: a row of the last token and its drafts per slot.
     [[nodiscard]] std::uint32_t verify_columns() const noexcept { return drafts != 0 ? slots * (drafts + 1) : 0; }
     // The columns one call takes: the widest prefill row, a decode round (one column per slot), a verify call.
@@ -178,7 +181,8 @@ public:
     void keep(std::int32_t slot, std::int32_t kept);
     void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out);
     [[nodiscard]] std::uint32_t max_drafts() const noexcept;
-    // The last draft step's FP32 logits [vocab, rows] (for tests and diagnostics; the drafts are their argmax).
+    // The last draft step's FP32 logits [vocab, rows] (for tests and diagnostics; the drafts are their argmax; ids
+    // the draft head does not score read -inf).
     void read_draft_logits(std::size_t rows, float* host);
 
     // NINFER_NEMOCHONK_PROFILE=1: per-stage host timing of the decode steps (empty otherwise).
