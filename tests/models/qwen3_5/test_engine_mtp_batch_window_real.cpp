@@ -1,5 +1,5 @@
+#include "ninfer/kv_format.h"
 #include "ninfer/engine.h"
-#include "kv_cache_storage.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
         options.prefill_chunk                    = 2304;
         options.max_concurrency                  = 3;
         options.use_cuda_graph                   = graph;
-        options.kv_cache                         = ninfer::test::parse_kv_cache_storage("int8");
+        options.kv_cache                         = ninfer::parse_kv_format("int8");
         options.context_cache.device_state_slots = 1;
         options.speculative.backend              = ninfer::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens         = 3;

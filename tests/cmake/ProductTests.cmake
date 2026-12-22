@@ -21,6 +21,9 @@ ninfer_add_test(ninfer_perplexity_evaluation_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_perplexity_evaluation.cpp"
   LIBRARIES ninfer_perplexity_evaluation ninfer_core)
 
+ninfer_add_test(ninfer_kv_format_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_format.cpp")
+
 ninfer_add_test(ninfer_cli_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_options.cpp" ${PROJECT_SOURCE_DIR}/apps/cli/options.cpp
   LIBRARIES ninfer_runtime_support ninfer_product_logging)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from argparse import Namespace
 import json
+import re
 
 import pytest
 
@@ -182,12 +183,17 @@ def test_arbitrary_artifact_labels_reach_the_requested_backend(tmp_path: Path) -
         (tmp_path / f"{point.key}.json").write_text("{}")
 
 
-@pytest.mark.parametrize(
-    "kv_dtype,cache_name", [("int8", "int8-group64"), ("fp8", "fp8-e4m3-row256")]
-)
+def test_kv_formats_cover_every_storage() -> None:
+    types = (corpus.REPO_ROOT / "include/ninfer/types.h").read_text(encoding="utf-8")
+    body = re.search(r"enum class KvCacheStorage[^{]*\{(.*?)\};", types, re.S).group(1)
+    storages = re.findall(r"^\s*(\w+)(?:\s*=\s*\w+)?,", body, re.M)
+    assert len(corpus.KV_FORMATS) == len(set(corpus.KV_FORMATS)) == len(storages)
+
+
+@pytest.mark.parametrize("kv_dtype", ["int8", "rk4v4"])
 @pytest.mark.parametrize("concurrent", [False, True])
 def test_selected_kv_reaches_server_and_is_verified(
-    tmp_path, kv_dtype, cache_name, concurrent
+    tmp_path, kv_dtype, concurrent
 ):
     artifact = tmp_path / "model.ninfer"
     artifact.touch()
@@ -206,7 +212,7 @@ def test_selected_kv_reaches_server_and_is_verified(
         "max_context": 262144,
         "kv_capacity": 262144,
         "prefill_chunk": 1024,
-        "kv_cache": cache_name,
+        "kv_cache": kv_dtype,
         "cuda_graph": True,
         "prefix_reuse": False,
         "speculative_backend": "none",

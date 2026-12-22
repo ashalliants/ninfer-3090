@@ -3,6 +3,7 @@
 #include "core/host_memory.h"
 #include "core/nvml.h"
 #include "ninfer/engine.h"
+#include "ninfer/kv_format.h"
 #include "product/version/version.h"
 
 #include <cuda_profiler_api.h>
@@ -458,7 +459,7 @@ int main(int argc, char** argv) {
 
         std::cerr << "[ninfer_bench] loading " << options.artifact_path
                   << " (max_context=" << max_context
-                  << ", kv_cache=" << ninfer::bench::kv_cache_name(options.kv_cache) << ")\n";
+                  << ", kv_cache=" << ninfer::kv_format_name(options.kv_cache) << ")\n";
         ninfer::Engine engine(std::move(engine_options));
         fill_cuda_environment(env, options.device);
         env.load                    = engine.load_summary();
