@@ -27,8 +27,16 @@
 // capture and no context store), counts the skipped prompt tokens as reused and runs only the rest of the prefill. A
 // request with allow_prefix_reuse off runs from position 0 and takes no checkpoint (it leaves its slot empty).
 //
+// Speculation (ProgramOptions::draft_tokens, a forward with a draft layer: NemoChonk's MTP). Each decode round
+// first drafts up to draft_tokens tokens after every lane's last token, then runs each lane's row [last token,
+// drafts...] as one verify call and samples its columns in order under the lane's own sampling: a column whose
+// sample equals the next draft accepts it and goes on, the first that differs ends the row with its own sample.
+// The drafts are argmax picks, so taking the target's sample where they differ keeps sampling exact. A row's
+// licensed tokens are its accepted drafts and that last sample; the forward keeps the columns the Engine commits.
+// A lane under a grammar, or with one token of budget left, drafts nothing that round.
+//
 // Not here, each refused or reported as absent the way qwen4_exp's Program does for what it lacks: the
-// context cache and the context store (a stored or shared prefix), pausing, speculation, vision, prompt grafts,
+// context cache and the context store (a stored or shared prefix), pausing, vision, prompt grafts,
 // log-probabilities. docs/maintainer/dsv4-flash-plan.md, docs/maintainer/nemochonk-model.md ("Runtime").
 
 #include "models/dsv4/program/sequence_forward.h"
@@ -168,12 +176,16 @@ struct ExecutionUnit {
 
 // The tokens one model unit sampled (one per row: a decode round's lanes, or the lane whose prefill finished),
 // awaiting the Engine's commit decision.
+// The most tokens a row carries: a verify row's last token and its drafts (draft_tokens + 1).
+inline constexpr std::uint32_t kMaxRowTokens = 8;
+
 class PendingBatch {
 public:
     PendingBatch() noexcept = default;
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), transaction_(std::exchange(other.transaction_, 0)),
-          rows_(std::exchange(other.rows_, 0)), slots_(other.slots_), tokens_(other.tokens_),
+          rows_(std::exchange(other.rows_, 0)), stride_(other.stride_), slots_(other.slots_), tokens_(other.tokens_),
+          counts_(other.counts_),
           timing_(std::exchange(other.timing_, {})), constraint_failed_(other.constraint_failed_),
           token_domain_failed_(other.token_domain_failed_) {}
     PendingBatch& operator=(PendingBatch&&)      = delete;
@@ -181,10 +193,12 @@ public:
     PendingBatch& operator=(const PendingBatch&) = delete;
 
     [[nodiscard]] std::size_t row_count() const noexcept { return owner_ != nullptr ? rows_ : 0; }
-    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), row_count()}; }
-    // No speculation: one token per row.
-    [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept { return {}; }
-    [[nodiscard]] std::uint32_t row_stride() const noexcept { return 1; }
+    // Row r's tokens at r * row_stride(), its first row_counts()[r] licensed (one each when row_counts() is empty).
+    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), row_count() * stride_}; }
+    [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept {
+        return stride_ == 1 ? std::span<const std::int32_t>{} : std::span<const std::int32_t>(counts_.data(), row_count());
+    }
+    [[nodiscard]] std::uint32_t row_stride() const noexcept { return stride_; }
     [[nodiscard]] bool constraint_failed(std::size_t row) const noexcept { return row < rows_ && constraint_failed_[row]; }
     [[nodiscard]] bool token_domain_failed(std::size_t row) const noexcept { return row < rows_ && token_domain_failed_[row]; }
     [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
@@ -193,8 +207,10 @@ private:
     const void* owner_         = nullptr;
     std::uint64_t transaction_ = 0;
     std::size_t rows_          = 0;
+    std::uint32_t stride_      = 1;
     std::array<std::uint32_t, kMaximumConcurrency> slots_{}; // each row's slot
-    std::array<TokenId, kMaximumConcurrency> tokens_{};
+    std::array<TokenId, kMaximumConcurrency * kMaxRowTokens> tokens_{};
+    std::array<std::int32_t, kMaximumConcurrency> counts_{};
     runtime::ExecutionTiming timing_;
     std::array<bool, kMaximumConcurrency> constraint_failed_{};
     std::array<bool, kMaximumConcurrency> token_domain_failed_{}; // a licensed logit was not finite: the row fails numerically
@@ -305,6 +321,9 @@ struct ProgramOptions {
     std::uint32_t checkpoints_per_lane = 4;
     // The device memory_summary() reports (the SequenceForward constructor takes it from the DeviceContext).
     int device = 0;
+    // Speculation: the drafts a decode round verifies after each lane's last token, 0 (off) to the forward's
+    // max_drafts() (and below kMaxRowTokens).
+    std::uint32_t draft_tokens = 0;
 };
 
 class Program {
@@ -419,8 +438,16 @@ private:
         std::uint32_t prompt_tokens = 0;
         std::uint32_t extent        = 0;
         PrefixReuse reuse; // what binding chose: applied when the binding completes
-        TokenId pending_token = 0;
+        // The sampled tokens awaiting commit (a decode row's licensed tokens), and whether its row ran as a verify
+        // row the forward has not yet cut back (keep()).
+        std::vector<TokenId> pending_tokens;
+        bool verifying = false;
         TokenCounts generated;
+        // Speculation: rounds that drafted, drafts verified and accepted, and how often draft k was accepted.
+        std::uint64_t spec_rounds   = 0;
+        std::uint64_t spec_drafted  = 0;
+        std::uint64_t spec_accepted = 0;
+        std::vector<std::uint64_t> accepted_per_position;
         std::mt19937_64 rng;
         runtime::BeginSummary begin;
         Clock::time_point admitted;
@@ -480,12 +507,21 @@ private:
     void capture_checkpoint(std::uint32_t slot, std::uint32_t position) noexcept;
     // Picks row `row`'s next token (the logits read back by read_logits) under its lane's sampling and the grammar
     // mask the Engine supplies for that row.
-    TokenId sample_row(std::uint32_t slot, std::size_t row, runtime::TokenMaskProvider* masks, bool& constraint_failed,
-                       bool& numerical_failure);
+    // Engine row `row`, logit column `column` (of the last read_logits), under `generated` as the penalties' counts.
+    TokenId sample_row(std::uint32_t slot, std::size_t row, std::size_t column, const TokenCounts& generated,
+                       runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure);
+    // A speculative decode round (draft_tokens_ > 0): drafts, one verify call, the columns sampled in order.
+    [[nodiscard]] PendingBatch decode_speculative(std::span<const std::uint32_t> slots, std::span<const runtime::RoundBudget> budgets,
+                                                  runtime::TokenMaskProvider* masks, Clock::time_point start);
+    // Slot `slot`'s verify row keeps its first `kept` columns: the forward cuts back, the held sequence follows.
+    void keep_verified(std::uint32_t slot, std::uint32_t kept);
+    [[nodiscard]] SpeculativeStats speculative(std::uint32_t slot) const;
     [[nodiscard]] GenerationTimings timings(std::uint32_t slot) const;
+    // `tokens` row-major at `stride` (1: one token a row); `counts` each row's licensed tokens (empty: one each).
     [[nodiscard]] PendingBatch open_pending(std::span<const std::uint32_t> slots, std::span<const TokenId> tokens,
                                             std::span<const bool> constraint_failed, std::span<const bool> numerical,
-                                            runtime::ExecutionTiming timing);
+                                            runtime::ExecutionTiming timing, std::uint32_t stride = 1,
+                                            std::span<const std::int32_t> counts = {});
 
     std::unique_ptr<BatchedForward> owned_forward_; // the one-slot adapter over a SequenceForward
     BatchedForward* forward_ = nullptr;
@@ -499,7 +535,8 @@ private:
     std::array<std::uint32_t, kMaximumConcurrency> pending_slots_{};
     std::size_t pending_rows_ = 0;
     std::optional<std::uint32_t> binding_; // the slot whose binding the next poll_context completes
-    std::vector<float> host_logits_; // token_domain per lane
+    std::uint32_t draft_tokens_ = 0;
+    std::vector<float> host_logits_; // token_domain per column: (draft_tokens + 1) per lane
     std::vector<std::uint32_t> mask_words_;
 };
 

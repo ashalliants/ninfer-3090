@@ -3,8 +3,10 @@
 // NemoChonk: the dense weights (about 10 GB of BF16) on the device; the routed experts either resident (each record
 // in a VRAM frame or pinned RAM, decode rounds as CUDA graphs; partial when the RAM holds only some of them, the rest
 // faulted in from the artifact file by the device; NINFER_NEMOCHONK_EXPERTS) or read from the artifact file through a
-// pinned cache (--expert-cache-mib, 8 GiB by default) with a device tier filling the memory left over; one to eight lanes (--max-concurrency) decoded together, no context cache, no
-// speculation (the MTP layer is not loaded).
+// pinned cache (--expert-cache-mib, 8 GiB by default) with a device tier filling the memory left over; one to eight
+// lanes (--max-concurrency) decoded together, no context cache. --spec mtp loads the MTP layer and drafts with it
+// (resident mode only: in file-backed mode the drafts' expert reads would cost more than they save, so it is off
+// there and the startup notes say so).
 // docs/maintainer/nemochonk-model.md, "Runtime".
 
 #include "runtime/engine/nemochonk_instance.h"
@@ -75,7 +77,10 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
 
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     // The routed experts stay in the artifact file; the cache below serves them.
-    auto plan = models::nemochonk::plan_load(*reader);
+    if (wanted.drafts != 0 && !models::nemochonk::has_mtp(*reader)) {
+        throw std::invalid_argument(std::string(kNemochonkName) + ": this artifact has no MTP layer to draft with: remove --spec mtp");
+    }
+    auto plan = models::nemochonk::plan_load(*reader, wanted.drafts != 0);
     binding.complete();
     const auto& config = plan.config();
     if (wanted.max_context > config.max_position_embeddings) {
@@ -95,7 +100,9 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         slot_bytes = std::max(slot_bytes, bank.record_stride);
     }
     const std::uint32_t keys = static_cast<std::uint32_t>(banks.size()) * config.moe.experts;
-    const models::nemochonk::ForwardLimits limits{.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk, .slots = wanted.lanes};
+    static_assert(kNemochonkMaxDrafts == models::nemochonk::kMaxDrafts);
+    const models::nemochonk::ForwardLimits limits{
+        .max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk, .slots = wanted.lanes, .drafts = wanted.drafts};
     const models::nemochonk::ForwardBytes forward_bytes = models::nemochonk::forward_bytes(config, limits);
     const NemochonkDeviceNeed need = nemochonk_device_need(
         plan.device_bytes(), forward_bytes.state, forward_bytes.checkpoint,
@@ -148,6 +155,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         program_options.model_name           = kNemochonkName;
         program_options.checkpoints_per_lane = kNemochonkCheckpointsPerLane;
         program_options.device               = device.device;
+        program_options.draft_tokens         = instance->forward->max_drafts();
         instance->program = std::make_unique<models::dsv4::Program>(static_cast<models::dsv4::BatchedForward&>(*instance->forward), program_options);
     };
     // Where the routed experts live, and why: LoadSummary::notes, which the startup renderer logs once the engine is
@@ -221,6 +229,9 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     }
     if (!choice.resident) {
         if (!banks.empty() && !fell_back) { log("routed experts: " + choice.reason); }
+        if (limits.drafts != 0) { log("speculation (--spec mtp) is off: it needs the routed experts resident"); }
+        models::nemochonk::ForwardLimits file_limits = limits;
+        file_limits.drafts                           = 0;
         StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
         models::dsv4::FileExpertOptions expert_options;
         expert_options.cache_bytes   = wanted.expert_cache_bytes;
@@ -236,7 +247,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         }
         instance->experts = std::make_unique<models::dsv4::FileExpertSource>(*instance->reader, instance->model->expert_banks(), experts, expert_options);
         try {
-            instance->forward = std::make_unique<models::nemochonk::Forward>(*instance->model, *instance->experts, limits, device.stream);
+            instance->forward = std::make_unique<models::nemochonk::Forward>(*instance->model, *instance->experts, file_limits, device.stream);
         } catch (const std::invalid_argument&) {
             throw;
         } catch (const std::exception& error) { throw forward_refusal(error); }

@@ -58,8 +58,15 @@ inline constexpr std::uint64_t kNemochonkGraphBytes = 16ULL << 20;
 // for the load, the Engine itself).
 inline constexpr std::uint64_t kNemochonkResidentHeadroomBytes = kDsv4HostReserveBytes;
 
+// --spec mtp: the drafts a decode round verifies after each lane's last token, when --draft-tokens gives none (two
+// measured best on the RTX 3090: 2.8 tokens a round where three reached 3.2 but cost more), and the most the forward
+// takes (models/nemochonk/execution/forward.h, kMaxDrafts).
+inline constexpr std::uint32_t kNemochonkDefaultDrafts = 2;
+inline constexpr std::uint32_t kNemochonkMaxDrafts     = 4;
+
 struct NemochonkPlan : Dsv4Plan {
     std::uint32_t lanes = 1;
+    std::uint32_t drafts = 0; // --spec mtp: drafts a round (0: no speculation)
     // Resident mode's RAM headroom (--ram-headroom-mib).
     std::uint64_t ram_headroom_bytes = kNemochonkResidentHeadroomBytes;
 };
@@ -154,8 +161,9 @@ inline NemochonkExpertChoice choose_nemochonk_expert_mode(NemochonkExpertMode mo
 }
 
 // Throws std::invalid_argument naming the flag to change for every option NemoChonk does not serve: more than
-// kNemochonkMaxLanes lanes, the single-lane route's other rules (plan_single_lane_options: no speculation, no
-// context cache or store, no vision, ...) and --engram-dir, which is DeepSeek-V4's. With more than one lane the
+// kNemochonkMaxLanes lanes, speculation other than its own MTP layer (--spec mtp, --draft-tokens 1 to
+// kNemochonkMaxDrafts), the single-lane route's other rules (plan_single_lane_options: no context cache or store, no
+// vision, ...) and --engram-dir, which is DeepSeek-V4's. With more than one lane the
 // prefill pacing between lanes (--prefill-stall-budget-ms, --prefill-decode-share, --prefill-order) is served: the
 // Engine interleaves one lane's prefill steps with the other lanes' decode rounds and the Program honours its step
 // cap. Pausing a prefill for the queue (--prefill-yield-remaining-ms) is not: NemoChonk never pauses a request.
@@ -166,8 +174,21 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
         refuse("serves 1 to " + std::to_string(kNemochonkMaxLanes) + " requests at once: set --max-concurrency between 1 and " +
                std::to_string(kNemochonkMaxLanes) + "; further requests wait in the queue");
     }
+    std::uint32_t drafts = 0;
+    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        drafts = options.speculative.draft_tokens == 0 ? kNemochonkDefaultDrafts : options.speculative.draft_tokens;
+        if (drafts > kNemochonkMaxDrafts) {
+            refuse("drafts 1 to " + std::to_string(kNemochonkMaxDrafts) + " tokens a round with --spec mtp: set --draft-tokens 1 to " +
+                   std::to_string(kNemochonkMaxDrafts));
+        }
+    } else if (options.speculative.backend != SpeculativeBackend::None) {
+        refuse("drafts with its own MTP layer only: use --spec mtp, or remove --spec");
+    } else if (options.speculative.draft_tokens != 0) {
+        refuse("--draft-tokens sets the MTP drafts and needs --spec mtp");
+    }
     EngineOptions single  = options;
     single.max_concurrency = 1; // the lanes are checked above; the rest are the single-lane route's rules
+    single.speculative     = SpeculativeOptions{}; // checked above
     // --ram-headroom-mib is resident expert mode's RAM headroom.
     single.flash_next.ram_headroom_bytes     = FlashNextOptions{}.ram_headroom_bytes;
     single.flash_next.ram_headroom_bytes_set = false;
@@ -184,6 +205,7 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     static_cast<Dsv4Plan&>(plan) = plan_single_lane_options(single, kNemochonkName, kNemochonkDefaultExpertCacheBytes);
     plan.prefill_chunk           = std::min(plan.prefill_chunk, kNemochonkMaxPrefillChunk);
     plan.lanes                   = options.max_concurrency;
+    plan.drafts                  = drafts;
     if (options.flash_next.ram_headroom_bytes_set || options.flash_next.ram_headroom_bytes != FlashNextOptions{}.ram_headroom_bytes) {
         plan.ram_headroom_bytes = options.flash_next.ram_headroom_bytes;
     }

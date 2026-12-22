@@ -14,7 +14,11 @@
 //   * prefill steps honour the Engine's step cap, run one lane's chunks while other lanes decode between them, and
 //     stop one token short of the prompt's end to leave a checkpoint;
 //   * the usage and memory reports count every lane;
-//   * with one slot (DeepSeek-V4) the single-lane messages are unchanged.
+//   * with one slot (DeepSeek-V4) the single-lane messages are unchanged;
+//   * speculation (a fake draft layer that is wrong every third draft): each lane decodes exactly the tokens it
+//     decodes alone, a round is one draft and one verify call, a row licenses its accepted drafts and the sample
+//     after them, the forward keeps what the Engine commits (less than licensed included), the budget bounds the
+//     drafts, a cancelled or discarded speculative row leaves the slot consistent, and the statistics count it.
 
 #include "models/dsv4/program/program.h"
 
@@ -87,9 +91,11 @@ public:
     struct Call {
         std::vector<dsv4::ForwardRow> rows;
         std::vector<std::vector<TokenId>> tokens;
+        bool verify = false;
     };
 
-    explicit FakeForward(std::int32_t slots) : sequences_(static_cast<std::size_t>(slots)), valid_(static_cast<std::size_t>(slots), true) {}
+    explicit FakeForward(std::int32_t slots, std::uint32_t drafts = 0)
+        : drafts_(drafts), sequences_(static_cast<std::size_t>(slots)), valid_(static_cast<std::size_t>(slots), true) {}
 
     [[nodiscard]] std::int32_t slots() const noexcept override { return static_cast<std::int32_t>(sequences_.size()); }
 
@@ -152,20 +158,77 @@ public:
 
     [[nodiscard]] std::size_t device_bytes() const noexcept override { return 123; }
 
+    // The fake draft layer: the model's own next tokens, except every third draft it makes, which is off by one.
+    [[nodiscard]] std::uint32_t max_drafts() const noexcept override { return drafts_; }
+
+    void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out) override {
+        ++draft_calls;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            std::vector<TokenId> sequence = sequences_.at(std::size_t(slots[i]));
+            sequence.push_back(next[i]);
+            for (std::int32_t k = 0; k < depth; ++k) {
+                TokenId token = next_token(sequence);
+                if (++drafted % 3 == 0) { token = (token + 1) % static_cast<TokenId>(kDomain); }
+                out[i * std::size_t(depth) + std::size_t(k)] = token;
+                sequence.push_back(token);
+            }
+        }
+    }
+
+    const Tensor& verify(std::span<const dsv4::ForwardRow> rows) override {
+        Call call;
+        std::size_t columns = 0;
+        for (const auto& row : rows) {
+            if (row.tokens.empty() || row.tokens.size() > drafts_ + 1U || row.start != position(row.slot)) { throw std::invalid_argument("fake: verify row"); }
+            call.rows.push_back(row);
+            call.tokens.emplace_back(row.tokens.begin(), row.tokens.end());
+            columns += row.tokens.size();
+        }
+        call.verify = true;
+        calls.push_back(call);
+        logits_.assign(std::size_t(kDomain) * columns, -1.0F);
+        std::size_t column = 0;
+        for (const auto& row : rows) {
+            auto& sequence = sequences_[std::size_t(row.slot)];
+            verified_[row.slot] = static_cast<std::int32_t>(row.tokens.size());
+            for (const TokenId token : row.tokens) {
+                sequence.push_back(token);
+                logits_[column++ * kDomain + std::size_t(next_token(sequence))] = 1.0F;
+            }
+        }
+        tensor_ = Tensor(logits_.data(), DType::FP32, {static_cast<std::int32_t>(kDomain), static_cast<std::int32_t>(columns)});
+        return tensor_;
+    }
+
+    void keep(std::int32_t slot, std::int32_t kept) override {
+        const auto row = verified_.find(slot);
+        if (row == verified_.end() || kept < 1 || kept > row->second) { throw std::invalid_argument("fake: keep"); }
+        auto& sequence = sequences_[std::size_t(slot)];
+        sequence.resize(sequence.size() - std::size_t(row->second - kept));
+        verified_.erase(row);
+        kept_columns.push_back(kept);
+    }
+
     std::vector<Call> calls;
+    int draft_calls       = 0;
+    std::uint64_t drafted = 0;
+    std::vector<std::int32_t> kept_columns;
     bool fail_next   = false;
     int captures     = 0;
     int restores     = 0;
 
 private:
+    std::uint32_t drafts_ = 0;
+    std::map<std::int32_t, std::int32_t> verified_; // slot -> its last verify row's length, until keep()
     std::vector<std::vector<TokenId>> sequences_;
     std::vector<bool> valid_;
     std::vector<float> logits_;
     Tensor tensor_;
 };
 
-dsv4::ProgramOptions options(std::uint32_t chunk = 4, std::string name = "NemoChonk") {
+dsv4::ProgramOptions options(std::uint32_t chunk = 4, std::string name = "NemoChonk", std::uint32_t drafts = 0) {
     dsv4::ProgramOptions out;
+    out.draft_tokens         = drafts;
     out.max_context          = 256;
     out.prefill_chunk        = chunk;
     out.token_domain         = kDomain;
@@ -495,6 +558,111 @@ void single_lane_messages() {
           "binding with every lane busy is refused");
 }
 
+// One speculative round over `lanes`, each committing all its licensed tokens unless `accept` says fewer.
+std::vector<std::vector<TokenId>> spec_round(Driver& d, std::vector<Driver::Admitted*> lanes, std::vector<std::uint32_t> accept = {},
+                                             std::uint32_t budget = 100) {
+    std::vector<dsv4::SequenceHandle> sequences;
+    std::vector<runtime::RoundBudget> budgets;
+    for (auto* a : lanes) {
+        sequences.push_back(a->sequence);
+        budgets.push_back({.generated_tokens_remaining = budget});
+    }
+    auto pending = d.program.decode(sequences, budgets);
+    std::vector<std::vector<TokenId>> licensed;
+    std::vector<runtime::CommitDecision> decisions;
+    for (std::size_t r = 0; r < lanes.size(); ++r) {
+        const std::int32_t count = pending.row_counts().empty() ? 1 : pending.row_counts()[r];
+        const auto row           = pending.tokens().subspan(r * pending.row_stride(), std::size_t(count));
+        licensed.emplace_back(row.begin(), row.end());
+        const std::uint32_t take = accept.empty() ? std::uint32_t(count) : std::min(accept[r], std::uint32_t(count));
+        decisions.push_back({.accepted_tokens = take});
+        lanes[r]->history.insert(lanes[r]->history.end(), row.begin(), row.begin() + take);
+    }
+    (void)d.program.commit(std::move(pending), decisions);
+    return licensed;
+}
+
+void speculation() {
+    FakeForward forward(3, 3);
+    check(has(refusal([&] { Program too_many(forward, options(8, "NemoChonk", 4)); }), "takes 3"), "more drafts than the forward takes are refused");
+    Program program(forward, options(8, "NemoChonk", 3));
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 9), 0);
+    auto b = *d.admit(sequence(2, 5), 1);
+    const auto expect_a = alone(a.history, 40), expect_b = alone(b.history, 40);
+    d.prefill(a);
+    d.prefill(b);
+    std::size_t licensed_total = 0, rounds = 0, short_rows = 0;
+    while (a.history.size() < 9 + 30 && b.history.size() < 5 + 30) {
+        const std::size_t calls = forward.calls.size();
+        const int drafts        = forward.draft_calls;
+        const auto licensed     = spec_round(d, {&a, &b});
+        check(forward.calls.size() == calls + 1 && forward.calls.back().verify && forward.draft_calls == drafts + 1,
+              "a speculative round is one draft call and one verify call");
+        check(forward.calls.back().tokens[0].size() == 4 && forward.calls.back().tokens[1].size() == 4, "each row carries three drafts");
+        for (const auto& row : licensed) {
+            licensed_total += row.size();
+            short_rows += row.size() < 4 ? 1 : 0;
+        }
+        ++rounds;
+    }
+    const auto prefix = [](const std::vector<TokenId>& history, std::size_t prompt) { return std::vector<TokenId>(history.begin() + std::ptrdiff_t(prompt), history.end()); };
+    const auto got_a = prefix(a.history, 9), got_b = prefix(b.history, 5);
+    check(std::equal(got_a.begin(), got_a.end(), expect_a.begin()) && std::equal(got_b.begin(), got_b.end(), expect_b.begin()),
+          "each lane decodes exactly what it decodes alone");
+    check(licensed_total > 2 * rounds && short_rows > 0, "rows license several tokens, and a wrong draft ends a row early");
+    check(forward.position(d.last_slot()) >= 0, "the slots stay valid");
+
+    // The Engine commits fewer than licensed (a stop string): the forward keeps that many columns.
+    forward.kept_columns.clear();
+    (void)spec_round(d, {&a}, {1});
+    check(forward.kept_columns == std::vector<std::int32_t>{1}, "one committed token keeps one column");
+    const auto next = spec_round(d, {&a});
+    check(next.front().front() == alone(std::vector<TokenId>(a.history.begin(), a.history.end() - std::ptrdiff_t(next.front().size())), 1).front(),
+          "and the next round continues from the committed token");
+
+    // The budget bounds the drafts: two tokens left, one draft.
+    (void)spec_round(d, {&b}, {}, 2);
+    check(forward.calls.back().tokens[0].size() == 2, "a row drafts at most the budget less one");
+    (void)spec_round(d, {&b}, {}, 1);
+    check(forward.calls.back().tokens[0].size() == 1, "one token of budget: no drafts");
+
+    // A cancelled speculative row keeps its first column, so its held sequence is reused by a follow-up.
+    std::vector<dsv4::SequenceHandle> one{b.sequence};
+    std::vector<runtime::RoundBudget> budget{{.generated_tokens_remaining = 100}};
+    auto pending = program.decode(one, budget);
+    const runtime::CommitDecision cancel{.terminal = true, .cancelled = true};
+    (void)program.commit(std::move(pending), std::span(&cancel, 1));
+    std::vector<TokenId> follow = b.history;
+    follow.push_back(5);
+    auto f = *d.admit(follow, 1);
+    check(f.reused == b.history.size(), "a cancelled speculative row's slot holds its sequence up to the committed tokens");
+    d.prefill(f);
+    check(f.history.back() == alone(follow, 1).front(), "and the reused state is right");
+
+    // A discarded speculative round (abort_pending) forgets the slot's sequence: its state ran past it.
+    auto discarded = program.decode(std::vector<dsv4::SequenceHandle>{f.sequence}, budget);
+    check(program.abort_pending(std::move(discarded)).status == runtime::ConsumeStatus::Consumed, "a pending speculative round discards");
+    follow = f.history;
+    follow.push_back(6);
+    auto g = *d.admit(follow, 1);
+    check(g.reused == 0, "nothing of a discarded speculative row's slot is reused");
+
+    // The statistics: finish reports the request's rounds, drafts and acceptances.
+    d.prefill(g);
+    (void)spec_round(d, {&g});
+    std::vector<dsv4::SequenceHandle> last{g.sequence};
+    auto final_round = program.decode(last, budget);
+    const runtime::CommitDecision terminal{.accepted_tokens = 1, .terminal = true};
+    const auto committed = program.commit(std::move(final_round), std::span(&terminal, 1));
+    check(committed.rows[0].speculative_counters.rounds == 2 && committed.rows[0].speculative_counters.drafted_tokens == 6,
+          "the commit counts the request's speculative rounds and drafts");
+    const auto finished = program.finish(g.sequence);
+    check(finished.speculative.enabled && finished.speculative.backend == SpeculativeBackend::Mtp && finished.speculative.draft_window == 3 &&
+              finished.speculative.rounds == 2 && finished.speculative.accepted_per_position.size() == 3,
+          "finish reports the request's speculation");
+}
+
 } // namespace
 
 int main() {
@@ -504,6 +672,7 @@ int main() {
     cancellation_and_failure();
     prefill_steps();
     single_lane_messages();
+    speculation();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

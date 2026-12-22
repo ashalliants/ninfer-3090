@@ -80,13 +80,25 @@ void options() {
     yield.max_concurrency                      = 4;
     yield.prefill_schedule.yield_remaining_ms = 5000;
     check(has(refusal([&] { (void)plan_nemochonk_options(yield); }), "--prefill-yield-remaining-ms"), "yielding a prefill (a pause) is refused");
-    EngineOptions spec4           = valid();
-    spec4.max_concurrency         = 4;
-    spec4.speculative.backend     = SpeculativeBackend::Mtp;
-    check(has(refusal([&] { (void)plan_nemochonk_options(spec4); }), "--spec"), "the single-lane route's other rules still hold with four lanes");
-    EngineOptions spec = valid();
-    spec.speculative.backend = SpeculativeBackend::Mtp;
-    check(has(refusal([&] { (void)plan_nemochonk_options(spec); }), "--spec"), "speculation (MTP comes later) is refused");
+    // --spec mtp: its own MTP layer, two drafts by default, 1 to 4 with --draft-tokens, with any number of lanes.
+    EngineOptions spec4       = valid();
+    spec4.max_concurrency     = 4;
+    spec4.speculative.backend = SpeculativeBackend::Mtp;
+    check(plan_nemochonk_options(spec4).drafts == kNemochonkDefaultDrafts && plan_nemochonk_options(spec4).lanes == 4,
+          "--spec mtp drafts two tokens a round by default, with four lanes too");
+    check(plan_nemochonk_options(valid()).drafts == 0, "no --spec: no drafts");
+    EngineOptions spec            = valid();
+    spec.speculative.backend      = SpeculativeBackend::Mtp;
+    spec.speculative.draft_tokens = 3;
+    check(plan_nemochonk_options(spec).drafts == 3, "--draft-tokens sets the drafts");
+    spec.speculative.draft_tokens = 5;
+    check(has(refusal([&] { (void)plan_nemochonk_options(spec); }), "--draft-tokens 1 to 4"), "more than four drafts are refused");
+    EngineOptions other       = valid();
+    other.speculative.backend = SpeculativeBackend::DFlash2;
+    check(has(refusal([&] { (void)plan_nemochonk_options(other); }), "--spec mtp"), "other drafters are refused");
+    EngineOptions bare                  = valid();
+    bare.speculative.draft_tokens       = 2;
+    check(has(refusal([&] { (void)plan_nemochonk_options(bare); }), "needs --spec mtp"), "--draft-tokens without --spec is refused");
     EngineOptions vision = valid();
     vision.enable_vision = true;
     check(has(refusal([&] { (void)plan_nemochonk_options(vision); }), "--vision"), "vision is refused");

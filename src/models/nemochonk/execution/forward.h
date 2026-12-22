@@ -174,10 +174,10 @@ public:
     // its row in the last verify call, as if the call had run only those. draft(): for each slot, its next token
     // (the one after the slot's last position, not yet run) and `depth` (1 .. drafts) drafts written to `out`
     // (row-major [slots.size()][depth]); slots and next have one entry per row.
-    const Tensor& verify(std::span<const ForwardRow> rows);
-    void keep(std::int32_t slot, std::int32_t kept);
-    void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out);
-    [[nodiscard]] std::uint32_t max_drafts() const noexcept;
+    const Tensor& verify(std::span<const ForwardRow> rows) override;
+    void keep(std::int32_t slot, std::int32_t kept) override;
+    void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out) override;
+    [[nodiscard]] std::uint32_t max_drafts() const noexcept override;
     // The last draft step's FP32 logits [vocab, rows] (for tests and diagnostics; the drafts are their argmax).
     void read_draft_logits(std::size_t rows, float* host);
 
