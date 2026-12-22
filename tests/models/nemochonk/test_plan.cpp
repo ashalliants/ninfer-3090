@@ -112,6 +112,10 @@ void device_fit() {
     wide.workspace = 3ULL << 30;
     check(has(refusal([&] { check_nemochonk_device_fit(wide, 13ULL << 30); }), "--prefill-chunk"), "workspace larger than the state: lower the chunk");
     check(has(refusal([&] { check_nemochonk_device_fit(need, 10ULL << 30); }), "dense weights alone"), "dense weights that do not fit are named");
+    // Matrices that stay BF16 count on top of the plan's dense weights.
+    check(refusal([&] { check_nemochonk_fallback_fit(need, 10ULL << 30, 24ULL << 30); }).empty(), "14 GiB and 10 more of BF16 fit 24 GiB");
+    check(has(refusal([&] { check_nemochonk_fallback_fit(need, 11ULL << 30, 24ULL << 30); }), "does not fit in device memory: the dense weights take 21.0 GiB"),
+          "a BF16 fallback past the free memory is refused with the weights' real size");
 
     // Four lanes: their states and checkpoints count, and the refusal names --max-concurrency beside --max-context.
     NemochonkDeviceNeed lanes = need;

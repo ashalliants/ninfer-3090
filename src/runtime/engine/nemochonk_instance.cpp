@@ -132,7 +132,9 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, ram_after_weights(), kNemochonkName);
     }
     if (free_before != 0) { check_nemochonk_device_fit(need, free_before); }
-    auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);
+    auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer, [&](std::uint64_t fallback) {
+        if (free_before != 0) { check_nemochonk_fallback_fit(need, fallback, free_before); }
+    });
     device.synchronize();
     const std::uint64_t after_weights = device_free();
 

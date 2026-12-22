@@ -17,6 +17,7 @@
 #include "models/qwen3_5/frontend/resources.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -46,6 +47,10 @@ struct CodedLoadStats {
     std::uint32_t coded = 0, kept_bf16 = 0; // matrices
 };
 
+// Told the device bytes the matrices that do not fit their code need as BF16, on top of LoadPlan::device_bytes(), before
+// they are allocated. Throws when there is no room for them.
+using FallbackCheck = std::function<void(std::uint64_t bytes)>;
+
 struct LoadOptions {
     // NINFER_NEMOCHONK_CODED=0 turns the coded matrices off. sm_70 has none: its BF16 linears sum in another order.
     bool coded_weights = coded_weights_by_default();
@@ -61,7 +66,8 @@ public:
     [[nodiscard]] const TextConfig& config() const;
     [[nodiscard]] const TextWeights& weights() const;
     [[nodiscard]] const FrontendResources& resources() const;
-    // Device bytes of the dense weights (everything but the expert banks).
+    // Device bytes of the dense weights (everything but the expert banks), every coded matrix in its code: which ones have
+    // a value outside it is known only once they are read (FallbackCheck).
     [[nodiscard]] std::uint64_t device_bytes() const;
     // Bytes of the dense weights kept in pinned, mapped RAM (the token embedding).
     [[nodiscard]] std::uint64_t pinned_bytes() const;
@@ -82,7 +88,7 @@ private:
     explicit LoadPlan(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
     friend LoadPlan plan_load(const artifact::Reader&, const LoadOptions&);
-    friend std::unique_ptr<class Model> materialize_model(LoadPlan&&, DeviceContext&, const StartupObserver*);
+    friend std::unique_ptr<class Model> materialize_model(LoadPlan&&, DeviceContext&, const StartupObserver*, const FallbackCheck&);
 };
 
 class Model {
@@ -103,7 +109,7 @@ public:
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept { return backing_.stats(); }
 
 private:
-    friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&, const StartupObserver*);
+    friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&, const StartupObserver*, const FallbackCheck&);
     Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bound, std::vector<ExpertBank> banks,
           FrontendResources resources, InstanceInfo info, artifact::MaterializedArtifact backing);
 
@@ -116,7 +122,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     // Reads and encodes `coded` (load.cpp).
-    void load_coded(const artifact::Reader& reader, std::vector<CodedWeight> coded, const StartupObserver* observer);
+    void load_coded(const artifact::Reader& reader, std::vector<CodedWeight> coded, const StartupObserver* observer, const FallbackCheck& check);
 
     std::vector<CodedWeight> coded_;
     DeviceBuffer coded_memory_;
@@ -133,8 +139,9 @@ private:
 // resources, reading nothing but the resources. The MTP component, if the artifact has one, is not bound.
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, const LoadOptions& options = {});
 
-// Materializes a plan: the dense weights are read into device memory.
+// Materializes a plan: the dense weights are read into device memory. `check` (may be empty) runs before any matrix falls
+// back to BF16; what it throws ends the load.
 [[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
-                                                       const StartupObserver* observer = nullptr);
+                                                       const StartupObserver* observer = nullptr, const FallbackCheck& check = {});
 
 } // namespace ninfer::models::nemochonk

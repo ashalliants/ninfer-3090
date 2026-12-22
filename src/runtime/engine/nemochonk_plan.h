@@ -262,4 +262,11 @@ inline void check_nemochonk_device_fit(const NemochonkDeviceNeed& need, std::uin
                              dsv4_gib(free_device_bytes) + " is free: " + advice);
 }
 
+// The same check once the coded matrices are read: `fallback` more bytes of dense weights stay BF16, a value of theirs
+// being outside the code (models/nemochonk/model.h, FallbackCheck).
+inline void check_nemochonk_fallback_fit(NemochonkDeviceNeed need, std::uint64_t fallback, std::uint64_t free_device_bytes) {
+    need.dense += fallback;
+    check_nemochonk_device_fit(need, free_device_bytes);
+}
+
 } // namespace ninfer::runtime

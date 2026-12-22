@@ -333,7 +333,8 @@ const ops::NemochonkCodedMatrix* Model::coded(WeightId id) const noexcept {
     return nullptr;
 }
 
-void Model::load_coded(const artifact::Reader& reader, std::vector<CodedWeight> coded, const StartupObserver* observer) {
+void Model::load_coded(const artifact::Reader& reader, std::vector<CodedWeight> coded, const StartupObserver* observer,
+                       const FallbackCheck& check) {
     const auto started = std::chrono::steady_clock::now();
     // 32 MiB of rows at a time through two slots: the next read overlaps this one's copy and encode.
     constexpr std::uint64_t kSlotBytes = 32ULL << 20;
@@ -397,6 +398,11 @@ void Model::load_coded(const artifact::Reader& reader, std::vector<CodedWeight> 
     std::vector<unsigned long long> inexact(coded.size());
     cuda_ok(cudaMemcpyAsync(inexact.data(), counters.p, counters.bytes, cudaMemcpyDeviceToHost, stream), "counters");
     cuda_ok(cudaStreamSynchronize(stream), "encode");
+    std::uint64_t fallback = 0;
+    for (std::size_t i = 0; i < coded.size(); ++i) {
+        if (inexact[i] != 0) { fallback += static_cast<std::uint64_t>(coded[i].matrix.n) * coded[i].matrix.k * 2; }
+    }
+    if (fallback != 0 && check) { check(fallback); }
     for (std::size_t i = 0; i < coded.size(); ++i) {
         const CodedWeight& c = coded[i];
         if (inexact[i] == 0) {
@@ -427,7 +433,7 @@ void Model::load_coded(const artifact::Reader& reader, std::vector<CodedWeight> 
     phase.complete(total, total);
 }
 
-std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device, const StartupObserver* observer) {
+std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device, const StartupObserver* observer, const FallbackCheck& check) {
     auto& p      = *plan.impl_;
     const artifact::Reader& reader = *p.materialization.source;
     auto backing = artifact::materialize(*p.materialization.source, std::move(p.materialization), device, observer);
@@ -439,7 +445,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     }
     auto model = std::unique_ptr<Model>(new Model(std::move(p.config), std::move(p.weights), std::move(bound), std::move(p.file_banks),
                                             std::move(p.resources), std::move(p.info), std::move(backing)));
-    if (!p.coded.empty()) { model->load_coded(reader, std::move(p.coded), observer); }
+    if (!p.coded.empty()) { model->load_coded(reader, std::move(p.coded), observer, check); }
     return model;
 }
 
