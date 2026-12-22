@@ -1820,7 +1820,10 @@ value, retaining the first key position; the published JSON object contains each
 
 Top-level `tool_constraints:"auto"` opts into request-driven constraints: ordinary non-strict
 `tool_choice:"auto"` then uses free generation. Strict tools, selection/count restrictions, and
-`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default.
+`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default except on MiniCPM5 Chat Completions.
+MiniCPM5 defaults to `auto` so ordinary calls can use the checkpoint's named
+`<function>` and `<param>` markers and CDATA values. An explicit constraint
+still takes precedence. Strict and required tools retain enforced framing.
 
 With JSON object/schema output, `auto` permits either a JSON answer or a complete tool-call sequence.
 Required/named choices permit calls for that turn; after supplying the tool result, use `auto` for

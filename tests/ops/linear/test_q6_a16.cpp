@@ -17,6 +17,13 @@ constexpr Invocation graph(std::int32_t t) {
 
 int q6_a16_conformance() {
     int failures = 0;
+    constexpr std::array kMiniHead{
+        a16(1), a16(2), a16(3), a16(4), a16(5), a16(6), a16(7), a16(8), a16(9),
+        graph(2), graph(4), graph(5), graph(8),
+    };
+    failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
+                          {130560, 2048, 199U, Comparison::SampledRows, false, kMiniHead});
+
     constexpr std::array kN248320K5120{
         a16(1),    a16(2),   a16(3),   a16(4),   a16(7),    a16(8),    a16(9),     a16(12),
         a16(15),   a16(16),  a16(17),  a16(24),  a16(31),   a16(32),   a16(33),    a16(40),

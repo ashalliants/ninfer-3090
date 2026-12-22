@@ -85,6 +85,16 @@ struct GlimmerConfig {
     float final_logit_softcapping = 0;
 };
 
+// MiniCPM5-15B-A2.5B constants (tools/convert/minicpm5.py text_config): full attention every layer
+// with the Qwen3.5 gated-attention epilogue and no QK norm, the first `first_k_dense_replace` layers
+// dense, the rest sparse with sigmoid+bias routing (routed_scaling_factor) and an ungated shared
+// expert. The per-sparse-layer widths live in MoeConfig (TextConfig::ffn).
+struct MiniCPM5Config {
+    std::uint32_t dense_intermediate_size = 0;
+    std::uint32_t first_k_dense_replace   = 0;
+    float routed_scaling_factor           = 0;
+};
+
 struct TextConfig {
     Architecture architecture             = Architecture::Qwen3_5;
     std::uint32_t hidden_size             = 0;
@@ -102,6 +112,7 @@ struct TextConfig {
     std::optional<GdnConfig> gdn;
     std::variant<DenseConfig, MoeConfig> ffn;
     std::optional<GlimmerConfig> glimmer; // set exactly when architecture is Glimmer
+    std::optional<MiniCPM5Config> minicpm5; // set exactly when architecture is MiniCPM5
 };
 
 struct VisionConfig {
@@ -168,7 +179,8 @@ struct Config {
 // Text output head, as the reference drafter does.
 [[nodiscard]] inline bool binds_proposal_head(const LoadOptions& options,
                                               Architecture architecture) noexcept {
-    return options.proposal_enabled() && architecture != Architecture::Glimmer;
+    return options.proposal_enabled() && architecture != Architecture::Glimmer &&
+           architecture != Architecture::MiniCPM5;
 }
 
 } // namespace ninfer::models::qwen3_5

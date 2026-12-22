@@ -184,6 +184,7 @@ private:
     std::string public_model_id_;
     // Written by attach() together with service_, before ready_ is published.
     LoadCapacity load_capacity_;
+    ToolConstraintMode chat_tool_default_ = ToolConstraintMode::Basic;
     std::chrono::steady_clock::time_point attached_at_;
     std::shared_ptr<OpenAIResponsesStore> responses_store_;
     OpenAIResponsesStore& openai_responses_store_;

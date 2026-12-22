@@ -12,7 +12,7 @@
 // them, ops/linear/common/stream_hmma.cuh).
 //
 // On by default in sm_70 builds; NINFER_SM70_MOE_PREFILL_HMMA=0 keeps the default kernels. Other
-// architectures do not compile them.
+// architectures do not launch the routed kernels.
 
 #include "core/weight.h"
 
@@ -45,8 +45,9 @@ void sparse_moe_prefill_hmma_down(QType qtype, const __nv_bfloat16* activation,
 
 // The shared expert (Q8_G32_FP16 gate/up [1024, 2048] and down [2048, 512]) on the same WMMA tile
 // GEMM, over every token of the slice. The default kernels run emulated mma.sync here too: about
-// 330 ms of a 4,096-token prompt's 1.75 s. NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0 keeps them; false
-// outside sm_70 builds.
+// 330 ms of a 4,096-token prompt's 1.75 s. For gated experts the switch below is false outside
+// sm_70 or when NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0. The ungated MiniCPM5 shared expert
+// always uses the FP16 tile on both targets to avoid BF16 weight staging error.
 bool sparse_moe_prefill_shared_hmma_enabled();
 
 // activation[token][512] = silu(gate) * up for tokens [0, tokens) of x [tokens][2048].

@@ -218,6 +218,28 @@ def qwen3_6_35b_a3b(model, recipe, sources):
         _assign(recipe, name, format)
 
 
+def minicpm5_15b_a2_5b(model, recipe, sources):
+    if "n_routed_experts" not in model.config:
+        raise ValueError("this official recipe requires MiniCPM5 mathematics")
+    _optional(model, recipe)
+    _assign(recipe, "text/token_embedding", Q8)
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/layers/") or not parameter.projection:
+            continue
+        if name.endswith("/moe/router"):
+            continue
+        if "/moe/experts/" in name:
+            format = Q6 if name.endswith("/down") else Q4
+        elif "/moe/shared/" in name or "/attention/" in name:
+            format = Q8
+        elif name.endswith("/down"):
+            format = Q5
+        else:
+            format = Q4
+        _assign(recipe, name, format)
+
+
 def qwen3_6_27b_nvfp4(model, recipe, sources):
     if "num_experts" in model.config:
         raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
@@ -445,4 +467,5 @@ RECIPES = {
     "nemochonk": nemochonk,
     "nanbeige": nanbeige,
     "nanbeige_bf16": nanbeige_bf16,
+    "minicpm5_15b_a2_5b": minicpm5_15b_a2_5b,
 }

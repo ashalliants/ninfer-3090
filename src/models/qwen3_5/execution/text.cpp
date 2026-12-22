@@ -728,7 +728,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         glimmer_embedding_norm(x, stream);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, hidden, stream);
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, hidden, stream);
         project_logits(hidden, *lm_head_, config_, logits, work_, stream);
         if (tripwire_ != nullptr) {
             tripwire_->probe(hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
@@ -793,7 +793,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_hidden = hidden.view({dimension(config_.hidden_size), columns});
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, flat_hidden, stream);
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, flat_hidden, stream);
         project_logits(flat_hidden, *lm_head_, config_, flat_logits, work_, stream);
         if (tripwire_ != nullptr) {
             tripwire_->probe(flat_hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
@@ -904,9 +904,9 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     if (config_.glimmer && glimmer_hidden_normed_) {
         glimmer_hidden_normed_ = false; // the previous FFN's post-norm wrote this layer's input norm
     } else if (input_basis == InputBasis::Rotated) {
-        ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s);
+        ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, !config_.minicpm5, input_signs, h, s);
     } else {
-        ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
+        ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, !config_.minicpm5, h, s);
     }
 
     Tensor q         = projection.query.view({dimension(config_.attention->head_dim),
@@ -936,6 +936,12 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+    if (config_.minicpm5) {
+        // MiniCPM5 has no QK norm: rotate the raw projections in place (HF applies RoPE to q/k
+        // directly); the gated-attention epilogue runs in attention_output as for Qwen3.5.
+        text_rope(rope_for_op, *config_.rope_parameters, q, k, ctx_.execution_view());
+        return {.gate = gate, .value = v, .query = q, .key = k, .attention = results.attention};
+    }
     if (config_.glimmer) {
         // Weightless query/key norms; the query's 3.87 is in attention_scale(). Only sliding layers rotate,
         // the whole head, at the text positions (Glimmer has no Vision, so they are one plane of T).
@@ -1399,17 +1405,29 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
         return;
     }
     Tensor h = workspace::post_mixer_hidden(work_, config_, x.ne[1]);
+    // A short single-sequence verification window must follow decode arithmetic.
+    if (phase == Phase::Verify && config_.minicpm5 && active_sequence_batch_ == 1 &&
+        x.ne[1] > 1 && x.ne[1] <= 8 && !lora_block()) {
+        if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&weights.ffn)) {
+            ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, false, h, ctx_.stream);
+            WorkspaceArena scratch(
+                work_.alloc_bytes(ops::sparse_moe_decode_columns_workspace_bytes(*moe, x.ne[1])));
+            ops::sparse_moe_decode_columns(h, *moe, x, hints, scratch, ctx_.execution_view());
+            return;
+        }
+    }
     if (const LoraBlock* lora = lora_block()) {
         const ops::LoraColumns columns = lora_columns(x.ne[1]);
         if (lora->ffn_input.applies(columns) || lora->ffn_output.applies(columns)) {
             const auto& dense = std::get<DenseParameters>(weights.ffn);
             InputBasis basis  = InputBasis::Primal;
             if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
-                ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps, true,
-                                      *signs, h, ctx_.stream);
+                ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps,
+                                      !config_.minicpm5, *signs, h, ctx_.stream);
                 basis = InputBasis::Rotated;
             } else {
-                ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, ctx_.stream);
+                ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, !config_.minicpm5, h,
+                             ctx_.stream);
             }
             lora_ffn(h, dense, *lora, columns, x, work_, ctx_.stream, basis, phase == Phase::Verify,
                      phase == Phase::Prefill);
@@ -1417,13 +1435,13 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
         }
     }
     if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
-        ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps, true, *signs, h,
-                              ctx_.stream);
+        ops::rmsnorm_hadamard(x, weights.post_attention_norm, config_.rms_norm_eps, !config_.minicpm5,
+                              *signs, h, ctx_.stream);
         ffn(h, weights.ffn, x, hints, work_, ctx_.execution_view(), false, phase == Phase::Verify,
             InputBasis::Rotated, phase == Phase::Prefill);
         return;
     }
-    ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, ctx_.stream);
+    ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, !config_.minicpm5, h, ctx_.stream);
     ffn(h, weights.ffn, x, hints, work_, ctx_.execution_view(), false, phase == Phase::Verify,
         InputBasis::Primal, phase == Phase::Prefill);
     if (const LoraBlock* lora = lora_block()) {
@@ -2010,7 +2028,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             Tensor xf = prefill_hidden_.data != nullptr
                             ? matrix_window(prefill_hidden_, len)
                             : work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
-            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, xf, s);
+            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, xf, s);
 
             if (is_last) { sample_prompt_end(xf.slice(1, len - 1, 1), base_i + T); }
 
@@ -2446,7 +2464,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
             // The MTP draft steps offset their positions by io_.rope_delta: this member's own.
             ops::set_i32_scalar(card.io_.rope_delta, card.rope_delta_, s);
             Tensor xf         = matrix_window(card.prefill_hidden_, length);
-            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, !card.config_.glimmer, xf, s);
+            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, !card.config_.glimmer && !card.config_.minicpm5, xf, s);
             if (member.finalize_at_end) { card.sample_prompt_end(xf.slice(1, length - 1, 1), base + length); }
             const bool mtp = card.mtp_enabled() && card.io_.mtp.has_value();
             if (mtp) {

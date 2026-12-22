@@ -225,8 +225,11 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
                                 std::int32_t last, bool mtp, bool verify, bool prefill) {
     if (first <= 0 || last < first) { throw std::invalid_argument("FFN: invalid column interval"); }
     if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&parameters)) {
-        return ops::sparse_moe_workspace_capacity_bytes(moe->routed_gate_up.qtype,
-                                                        moe->routed_down.qtype, first, last);
+        const auto normal = ops::sparse_moe_workspace_capacity_bytes(
+            moe->routed_gate_up.qtype, moe->routed_down.qtype, moe->top_k, moe->experts, first, last);
+        if (!verify || moe->top_k != 16 || first > 8 || last == 1) { return normal; }
+        return std::max(normal,
+                        ops::sparse_moe_decode_columns_workspace_bytes(*moe, std::min(last, 8)));
     }
     const auto& p = std::get<DenseParameters>(parameters);
     if (rotated_dense(p)) { return rotated_dense_workspace_bytes(p, first, last, prefill); }

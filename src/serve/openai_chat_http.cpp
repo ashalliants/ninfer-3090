@@ -25,7 +25,8 @@ std::string sse_error_event(const ApiError& error) {
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
     OpenAIChatRequest request;
     try {
-        const RequestLimits limits = request_limits(options_);
+        RequestLimits limits      = request_limits(options_);
+        limits.chat_tool_default  = chat_tool_default_;
         request                   = parse_chat_completion_request(parse_json_body(req), limits);
         validate_openai_model(request.model, public_model_id_);
     } catch (const ApiException& exception) {

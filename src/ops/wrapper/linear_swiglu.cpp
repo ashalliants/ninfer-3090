@@ -107,6 +107,14 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
             {gate_up_rows, gate_up_rows / 2, input_rows, input_rows, max_tokens});
         return 0;
     }
+    if (qtype == QType::Q4_G64_FP16 && gate_up_rows == 16384 && input_rows == 2048) {
+        // MiniCPM5 layer-0 dense: the materialised route (see linear_swiglu below).
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
+        (void)layout.alloc_bytes(linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows, policy,
+                                                                 min_tokens, max_tokens));
+        return layout.peak_bytes(1);
+    }
     if (qtype == QType::Q4_G64_FP16) {
         // Every valid policy admits the A16 route (upstream relaxed the A16-only check); the
         // integer-A8 policies additionally admit the q4a8 prefill and small-T decode routes.
@@ -233,8 +241,12 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool q8_shape = x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.n == 12288 &&
                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 12288 &&
                           gate_up_weight.padded_shape[1] == 2048;
+    // MiniCPM5 layer-0 dense SwiGLU parent [16384, 2048] -> [8192, T].
+    const bool minicpm_shape = x.ne[0] == 2048 && out.ne[0] == 8192 && gate_up_weight.n == 16384 &&
+                               gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 16384 &&
+                               gate_up_weight.padded_shape[1] == 2048;
     if (t <= 0 || x.ne[2] != 1 || x.ne[3] != 1 || out.ne[1] != t || out.ne[2] != 1 ||
-        out.ne[3] != 1 || (!large_shape && !q8_shape && !glimmer15_shape)) {
+        out.ne[3] != 1 || (!large_shape && !q8_shape && !glimmer15_shape && !minicpm_shape)) {
         throw std::invalid_argument("linear_swiglu: invalid tensor shape");
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
@@ -253,6 +265,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool q4_weight = large_shape && gate_up_weight.qtype == QType::Q4_G64_FP16 &&
                            gate_up_weight.group_size == 64 && gate_up_weight.group == 64 &&
                            common_row_split;
+    const bool minicpm_q4_weight = minicpm_shape && gate_up_weight.qtype == QType::Q4_G64_FP16 &&
+                                   gate_up_weight.group_size == 64 && gate_up_weight.group == 64 &&
+                                   common_row_split;
     const bool q8_weight =
         (q8_shape || large_shape || glimmer15_shape) &&
         gate_up_weight.qtype == QType::Q8_G32_FP16 && gate_up_weight.group_size == 32 &&
@@ -263,8 +278,21 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool t2_weight    = large_shape && gate_up_weight.qtype == QType::T2_G128_FP16 &&
                               gate_up_weight.qhigh == nullptr &&
                               gate_up_weight.high_plane_bytes == 0 && common_row_split;
-    if (!q4_weight && !q8_weight && !nvfp4_weight && !fp8_weight && !t2_weight) {
+    if (!q4_weight && !q8_weight && !nvfp4_weight && !fp8_weight && !t2_weight && !minicpm_q4_weight) {
         throw std::invalid_argument("linear_swiglu: unsupported weight");
+    }
+
+    if (minicpm_q4_weight) {
+        // MiniCPM5 layer-0 dense: no fused schedule is registered for this shape, so the parent
+        // runs as one Linear into a workspace plane and SwiGLU is a separate elementwise pass
+        // over its two halves (the GGML parents' materialised pattern).
+        auto scope     = ws.scope();
+        Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});
+        linear(x, gate_up_weight, gate_up, policy, ws, stream);
+        const Tensor gate = gate_up.slice(0, 0, out.ne[0]);
+        const Tensor up   = gate_up.slice(0, out.ne[0], out.ne[0]);
+        silu_mul(gate, up, out, stream);
+        return;
     }
 
     if (t2_weight) {

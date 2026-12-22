@@ -26,4 +26,20 @@ void launch_q8_a16_gemv(const Q8LinearOperands& operands, Output output, Epilogu
     else
         launch.template operator()<false>();
 }
+
+#if defined(NINFER_SM70)
+template <int K, int Rows, class Output, class Epilogue>
+void launch_q8_decode_columns(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
+                              cudaStream_t stream) {
+    validate_q8_operands(operands);
+    if (operands.k != K || operands.padded_k != K || operands.rows % Rows ||
+        operands.tokens < 2 || operands.tokens > 8)
+        throw std::invalid_argument("invalid Q8 decode column geometry");
+    constexpr int columns = 4;
+    q8_decode_columns_kernel<K, Rows, columns>
+        <<<dim3(operands.rows / Rows, div_up(operands.tokens, columns)), Rows * 32, 0, stream>>>(
+            operands, output, epilogue);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 } // namespace ninfer::ops::detail

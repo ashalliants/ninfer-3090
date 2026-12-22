@@ -124,6 +124,29 @@ source, supplied as `--source dflash=PATH` or `--source dflash2=PATH`. An artifa
 components; the Engine loads only the ones selected at startup, including at most one speculative
 backend. Component availability and startup selection are independent.
 
+### MiniCPM5-15B-A2.5B
+
+Use the official BF16 safetensors directory with its tokenizer and chat template.
+This text-only recipe uses one dense block followed by 27 sparse blocks. Each sparse
+block routes to 16 of 160 experts and adds one ungated shared expert.
+
+```bash
+python -m tools.convert --model /path/to/MiniCPM5-15B-A2.5B \
+  --recipe minicpm5_15b_a2_5b --components text --out minicpm5.ninfer
+```
+
+The recipe stores attention, token embeddings and shared experts in Q8. The output
+head and routed down projections use Q6, dense down uses Q5, and the other FFN
+projections use Q4. The router correction bias stays in FP32. Use plain generation
+on a single device. This recipe does not include a draft model or vision tower.
+
+The sparse decode kernels default to floating-point activations. For experimental
+integer dot products on Volta, set `NINFER_MOE_DP4A_D3=1` for gate/up or
+`NINFER_MOE_DP4A_D4=1` for down before startup. `NINFER_MOE_DP4A=1` enables
+both unless overridden by a stage setting. These process-wide switches change
+activation rounding and can change generated tokens. Leave them unset when
+comparing against the default route.
+
 ### Ternary Bonsai 2 27B
 
 `bonsai2_27b_ternary` ([`ternary.py`](../tools/convert/ternary.py)) builds a Qwen3.8-27B artifact
