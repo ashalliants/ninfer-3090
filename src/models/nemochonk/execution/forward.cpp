@@ -1045,11 +1045,17 @@ std::string Forward::profile_report() const {
                                                "expert ids wait + record reads (host)", "readout and head"};
     for (int i = 0; i < Impl::kStages; ++i) {
         char line[160];
-        std::snprintf(line, sizeof line, "nemochonk profile: %-40s %9.3f ms per decode call\n", names[i],
+        std::snprintf(line, sizeof line, "nemochonk profile: %-40s %9.3f ms per call\n", names[i],
                       1000.0 * s.stage_seconds[i] / double(s.stage_calls));
         out += line;
     }
     return out;
+}
+
+void Forward::reset_profile() noexcept {
+    Impl& s = *impl_;
+    std::fill(std::begin(s.stage_seconds), std::end(s.stage_seconds), 0.0);
+    s.stage_calls = 0;
 }
 
 const Tensor& Forward::run(std::span<const ForwardRow> rows) { return call(rows, false); }
@@ -1222,7 +1228,8 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
     if (graph_shape) { shape.max_keys = static_cast<std::int32_t>(s.limits.max_context); }
     s.shape     = shape;
     s.graphed   = false;
-    s.recording = s.profile && decode;
+    // Profiled: decode and verify calls (at most kMaxDrafts + 1 tokens a row), not prefill steps.
+    s.recording = s.profile && T <= B * std::int32_t(kMaxDrafts + 1);
     s.verifying = verify;
     s.workspace.reset();
     // A failed call leaves the rows' states partly advanced: each row's slot must start a new sequence.

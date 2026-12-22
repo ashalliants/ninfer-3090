@@ -181,8 +181,10 @@ public:
     // The last draft step's FP32 logits [vocab, rows] (for tests and diagnostics; the drafts are their argmax).
     void read_draft_logits(std::size_t rows, float* host);
 
-    // NINFER_NEMOCHONK_PROFILE=1: per-stage host timing of the decode steps (empty otherwise).
+    // NINFER_NEMOCHONK_PROFILE=1: per-stage host timing of the calls since the last reset_profile() that are not
+    // prefill steps (decode and verify calls; empty otherwise).
     [[nodiscard]] std::string profile_report() const;
+    void reset_profile() noexcept;
 
 private:
     const Tensor& call(std::span<const ForwardRow> rows, bool verify);

@@ -4,7 +4,8 @@
 // rounds of B one-token rows run with the tokens sampled on the host (temperature 0.8, a seed per lane, so the lanes'
 // routes differ as real requests' do). Use --prompt-ids with a real prompt's ids (a chat-templated question): random
 // ids lead the model into degenerate text whose routes repeat, so the expert caches hit far more than on real text. Reports the rounds' time, tokens per second, and the expert source's reads;
-// with --profile (NINFER_NEMOCHONK_PROFILE=1) the forward's per-stage times, which synchronise after every stage.
+// with --profile (NINFER_NEMOCHONK_PROFILE=1) the forward's per-stage times, which synchronise after every stage (with
+// --verify, the rounds' and the verify calls' apart).
 //
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
@@ -294,6 +295,7 @@ int main(int argc, char** argv) try {
         produced += args.lanes;
     };
     for (std::uint32_t i = 0; i < args.warmup; ++i) { round(); }
+    forward->reset_profile();
     if (file) { file->reset_stats(); }
     produced = 0;
     verify_ms = pick_ms = draft_ms = 0;
@@ -314,6 +316,12 @@ int main(int argc, char** argv) try {
         // The cost of a verify call that accepts everything: the same tokens, T to a call (eager, as calls of
         // more than one column per row run).
         forward->restore(0, start);
+        if (args.profile) {
+            std::printf("profile of the rounds:\n");
+            std::fputs(forward->profile_report().c_str(), stdout);
+            std::printf("profile of the verify calls:\n");
+            forward->reset_profile();
+        }
         std::vector<double> calls;
         for (std::size_t at = 0; at + args.verify <= replay.size(); at += args.verify) {
             const nc::ForwardRow row{.slot = 0, .start = forward->position(0), .tokens = std::span(replay.data() + at, args.verify)};
