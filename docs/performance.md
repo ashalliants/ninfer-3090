@@ -25,9 +25,10 @@ MXFP8 or 12.5-bit BF16 without changing a value. All 44.6 GiB of routed experts 
 the VRAM left over is a cache of them that the GPU runs itself: after a MoE block's router, each routed record that
 is not in VRAM is copied once, straight into the place of the record least worth keeping (its RAM copy is still
 there, so nothing is copied back). The router runs before the block's attention or GDP mixer, so these copies cross PCIe on
-a second stream while the mixer computes. A decode round is one CUDA graph with no host synchronization. With a little
+a second stream while the mixer computes. With two lanes or more the next block's router also runs a block early, on the streams as
+they are then, and the records it names are copied ahead; its real run still decides what is read. A decode round is one CUDA graph with no host synchronization. With a little
 less free RAM (down to about 45 GiB) some records live in VRAM only, at the same speed; with less than that
-each record is in VRAM or in RAM and moves between the two (the fourth row below); with less still, the startup pins
+each record is in VRAM or in RAM and moves between the two (the sixth row below); with less still, the startup pins
 what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
 experts are read through a pinned file cache.
 
@@ -38,7 +39,9 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| the dense weights coded too (2026-12-22; 4,309 records in VRAM) | **58.1 tok/s** (61.0-61.1 decode on the 400-token answer) | **85.5-86.2 tok/s** | 21.4-21.5 |
+| the next block's records copied ahead too (2026-12-22; 4,469 records in VRAM) | **59.4 tok/s** (59.3-59.4; 62.4 decode on the 400-token answer) | **97.8 tok/s** (97.4-97.8) | 24.4-24.5 |
+| the same without, 1.5 GiB of VRAM kept free instead of 2 (same day, ABBA with the row above) | 58.5-58.6 (61.5-61.6 decode) | 88.1-88.5 | 22.0-22.1 |
+| the dense weights coded, 2 GiB kept free (same day; 4,309 in VRAM) | 58.1 (61.0-61.1 decode) | 85.5-86.2 | 21.4-21.5 |
 | every expert in RAM, VRAM as their cache, copies beside the mixer, dense weights as BF16 (same day, ABBA with the row above; 3,638 in VRAM) | 50.1-50.4 (52.6-53.0 decode) | 73.1-73.4 | 18.3-18.4 |
 | the same, copies after the mixer (same day; the row above gave 49.2-49.5 and 68.7-72.1 in its ABBA) | 39.0-42.4 (40.5-44.2 decode) | 62.8-63.5 | 15.7-15.9 |
 | each expert in VRAM or RAM, staged misses (same day; 3,606 in VRAM) | 36.9-37.2 (38.5-38.7 decode) | 48.9-50.3 | 12.2-12.6 |

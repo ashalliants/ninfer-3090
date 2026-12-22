@@ -9,7 +9,7 @@
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
-//                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch] [--bf16] [--digest]
+//                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch] [--guess K] [--bf16] [--digest]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
@@ -50,6 +50,7 @@ namespace {
 struct Args {
     std::string artifact;
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
+    int guess = -1; // entries a column guessed for the next block's copies; -1: the default
     bool resident = false, profile = false, exclusive = false, prefetch = true, coded = true, digest = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
@@ -83,6 +84,7 @@ Args parse(int argc, char** argv) {
         else if (arg == "--bf16") { a.coded = false; }
         else if (arg == "--digest") { a.digest = true; }
         else if (arg == "--no-prefetch") { a.prefetch = false; }
+        else if (arg == "--guess") { a.guess = std::stoi(next()); }
         else if (arg == "--exclusive") { a.exclusive = true; }
         else if (arg == "--routes") { a.routes = next(); }
         else if (arg == "--moves") { a.moves = std::stoul(next()); }
@@ -163,6 +165,7 @@ int main(int argc, char** argv) try {
         if (args.admissions != 0) { options.admissions_per_call = args.admissions; }
         if (args.staging >= 0) { options.staging_records = static_cast<std::uint32_t>(args.staging); }
         options.prefetch = args.prefetch;
+        if (args.guess >= 0) { options.guess_k = std::uint32_t(args.guess); }
         if (args.spare != 0) { options.spare_slots = args.spare; }
         options.read_threads = std::max(1U, args.read_threads);
         resident            = std::make_unique<nc::ResidentExperts>(reader, model->expert_banks(), config.moe.experts, options);
@@ -292,10 +295,10 @@ int main(int argc, char** argv) try {
         const auto s = resident->stats();
         const double routed = double(s.routed - before.routed);
         if (resident->inclusive()) {
-            std::printf("inclusive cache: %u frames, %.1f%% of routed records already there, %.1f copied in a round (%.0f MB), %.2f homes swapped, %u records without a home\n", resident->frames(),
+            std::printf("inclusive cache: %u frames, %.1f%% of routed records already there, %.1f copied in a round (%.0f MB), %.1f guessed, %.2f homes swapped, %u records without a home\n", resident->frames(),
                         routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0, (routed - double(s.hits - before.hits)) / args.rounds,
                         (routed - double(s.hits - before.hits)) / args.rounds * double(resident->slot_bytes()) / 1e6,
-                        double(s.home_swaps - before.home_swaps) / args.rounds, resident->keys() - resident->slots());
+                        double(s.guessed - before.guessed) / args.rounds, double(s.home_swaps - before.home_swaps) / args.rounds, resident->keys() - resident->slots());
         } else {
         std::printf("resident: %.1f%% of routed records in VRAM frames, %.1f promotions, %.1f demotions and %.1f drops a round\n",
                     routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0, double(s.promotions - before.promotions) / args.rounds,

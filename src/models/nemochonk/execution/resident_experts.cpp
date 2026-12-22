@@ -62,13 +62,20 @@ ResidentExperts::ResidentExperts(const artifact::Reader& reader, std::span<const
         route_device_ = DeviceBuffer(route_stride_ * banks_count_ * sizeof(std::int32_t));
         route_host_   = PinnedHostBuffer(route_stride_ * banks_count_ * sizeof(std::int32_t));
         cuda_ok(cudaMemset(route_device_.p, 0xFF, route_device_.bytes), "route log clear");
+        if (options_.guess_k != 0) {
+            guess_device_ = DeviceBuffer(std::size_t(options_.guess_k) * std::size_t(options_.max_columns) * banks_count_ * sizeof(std::int32_t));
+        }
         if (options_.staging_records != 0) {
             staging_         = DeviceBuffer(staging_bytes(options_, slot_bytes_));
             staged_table_    = DeviceBuffer(std::size_t(experts_) * sizeof(void*));
             staging_scratch_ = DeviceBuffer(std::size_t(options_.staging_records) * sizeof(std::uint64_t) + sizeof(std::uint64_t));
         }
         // Non-blocking: the compute stream may be the legacy default stream, which would serialize with them.
-        cuda_ok(cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking), "copy stream");
+        // The first at the highest priority: a guess's copy otherwise waits until the experts it runs beside have had all
+        // their blocks scheduled (four lanes, top 4: 43.7 ms a round, 44.6 without). A graph keeps it with UseNodePriority.
+        int least = 0, greatest = 0;
+        cuda_ok(cudaDeviceGetStreamPriorityRange(&least, &greatest), "stream priorities");
+        cuda_ok(cudaStreamCreateWithPriority(&up_stream_, cudaStreamNonBlocking, greatest), "copy stream");
         cuda_ok(cudaStreamCreateWithFlags(&down_stream_, cudaStreamNonBlocking), "copy stream");
         for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_, &fork_event_, &join_event_}) {
             cuda_ok(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
@@ -274,7 +281,7 @@ void ResidentExperts::make_inclusive(std::uint32_t frames, std::uint32_t homes) 
         return at;
     };
     const std::size_t home = take(n * 8), addresses = take(std::size_t(frames) * 8), frame_key = take(std::size_t(frames) * 4), count = take(n * 4),
-                      used = take(n * 4), clock = take(4), copies = take(std::size_t(experts_) * 24), copy_count = take(4), stats = take(24);
+                      used = take(n * 4), clock = take(4), copies = take(std::size_t(experts_) * 24), copy_count = take(4), stats = take(32);
     cache_state_ = DeviceBuffer(bytes);
     std::vector<std::byte> init(bytes);
     for (std::uint32_t f = 0; f < frames; ++f) {
@@ -457,11 +464,29 @@ void ResidentExperts::prefetch(std::uint32_t bank, const Tensor& ids, cudaStream
     prefetched_ = bank; // from here up_stream_ has work a failed call must still join
     cache_step(bank, ids, up_stream_);
     cuda_ok(cudaEventRecord(join_event_, up_stream_), "prefetch event");
+    guessing_ = false; // the step is behind the guess, so its join covers both
+}
+
+Tensor ResidentExperts::guess_ids(std::uint32_t bank, std::int32_t columns) const {
+    if (!guesses() || bank >= banks_count_ || columns < 1 || columns > options_.max_columns) {
+        throw std::invalid_argument("nemochonk resident experts: guess view outside its bank or columns");
+    }
+    return Tensor(static_cast<std::int32_t*>(guess_device_.p) + std::size_t(bank) * options_.guess_k * std::size_t(options_.max_columns), DType::I32,
+                  {static_cast<std::int32_t>(options_.guess_k), columns});
+}
+
+void ResidentExperts::guess(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
+    if (!guesses()) { return; }
+    cuda_ok(cudaEventRecord(fork_event_, stream), "guess event");
+    cuda_ok(cudaStreamWaitEvent(up_stream_, fork_event_, 0), "guess wait");
+    guessing_ = true;
+    ops::nemochonk_cache_guess(ids, static_cast<int>(bank), static_cast<int>(banks_count_), static_cast<int>(experts_), cache_, kCacheCopyBlocks, up_stream_);
 }
 
 void ResidentExperts::settle_prefetch(cudaStream_t stream) noexcept {
-    if (prefetched_ < 0) { return; }
+    if (prefetched_ < 0 && !guessing_) { return; }
     prefetched_ = -1;
+    guessing_   = false;
     // Recorded again: prefetch() may have failed before its own record.
     (void)cudaEventRecord(join_event_, up_stream_);
     (void)cudaStreamWaitEvent(stream, join_event_, 0);
@@ -474,6 +499,7 @@ Tensor ResidentExperts::stage(std::uint32_t bank, const Tensor& ids, cudaStream_
             prefetched_ = -1;
             cuda_ok(cudaStreamWaitEvent(stream, join_event_, 0), "prefetch wait");
         } else {
+            settle_prefetch(stream); // a guess may still be moving records
             cache_step(bank, ids, stream);
         }
         return table;
@@ -799,11 +825,12 @@ ResidentExperts::Stats ResidentExperts::stats() const {
     const std::lock_guard lock(mutex_);
     Stats out = stats_;
     if (inclusive()) {
-        std::uint64_t counted[3] = {};
+        std::uint64_t counted[4] = {};
         cuda_ok(cudaMemcpy(counted, cache_.stats, sizeof(counted), cudaMemcpyDeviceToHost), "cache counts");
         out.routed = counted[0];
         out.hits   = counted[1];
         out.home_swaps = counted[2];
+        out.guessed    = counted[3];
     }
     if (placement_) {
         const auto& p  = placement_->stats();

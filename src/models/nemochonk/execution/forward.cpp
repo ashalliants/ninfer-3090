@@ -709,6 +709,20 @@ struct Forward::Impl {
         return {ids, weights};
     }
 
+    // Guesses the next block's route a block early, from the streams as they are before this block writes them, and
+    // starts its copies (ResidentExperts::guess). The next block's router still decides what is read.
+    void guess(MoeBlock& next, const Tensor& streams) {
+        auto scope           = workspace.scope();
+        const std::int32_t T = streams.ne[2];
+        const Tensor xs      = read(streams, next.shortcut);
+        Tensor ids           = resident->guess_ids(next.bank, T);
+        Tensor weights       = workspace.alloc(DType::FP32, {ids.ne[0], T});
+        Tensor router        = workspace.alloc(DType::FP32, {i32(config.moe.experts), T});
+        project(xs, {&next.router}, router);
+        ops::nemochonk_moe_route(router, next.router_bias, ids.ne[0], config.moe.routed_scale, ids, weights, stream);
+        resident->guess(next.bank, ids, stream);
+    }
+
     Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs, const Route& chosen) {
         const TextConfig& c = config;
         const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
@@ -983,7 +997,10 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
             ops::nemochonk_wide_init(emb, streams, st);
         }
         write_streams();
-        for (Block& b : s.blocks) {
+        // One lane misses about one record a block: its guesses save what their router costs.
+        const bool guesses = decode && T >= 2 && s.resident != nullptr && s.resident->guesses();
+        for (std::size_t i = 0; i < s.blocks.size(); ++i) {
+            Block& b           = s.blocks[i];
             auto scope         = s.workspace.scope();
             const Tensor xm    = s.read(streams, b.attention_read);
             std::optional<Tensor> xs;
@@ -992,6 +1009,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
                 xs = s.read(streams, b.moe->shortcut);
                 route.emplace(s.route(*b.moe, *xs));
             }
+            if (guesses && i + 1 < s.blocks.size() && s.blocks[i + 1].moe) { s.guess(*s.blocks[i + 1].moe, streams); }
             s.begin();
             {
                 auto mixer_scope = s.workspace.scope();
@@ -1066,7 +1084,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
             }
             s.stream                 = stream;
             cudaError_t status       = cudaStreamEndCapture(s.capture_stream, &captured);
-            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, 0); }
+            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, cudaGraphInstantiateFlagUseNodePriority); }
             if (captured != nullptr) { (void)cudaGraphDestroy(captured); }
             if (status != cudaSuccess) {
                 (void)cudaGetLastError();

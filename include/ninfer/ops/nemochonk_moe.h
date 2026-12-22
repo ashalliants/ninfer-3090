@@ -247,7 +247,7 @@ struct NemochonkExpertCache {
     std::uint32_t* clock            = nullptr; // [1] steps (calls of this Op)
     std::uint64_t* copies           = nullptr; // [3 * E] scratch: the step's sources, its destinations, where what those hold goes first (0: nowhere)
     std::uint32_t* copy_count       = nullptr; // [1] scratch
-    std::uint64_t* stats            = nullptr; // [3] distinct records routed, of those the ones already in a frame, homes swapped
+    std::uint64_t* stats            = nullptr; // [4] distinct records routed, of those the ones already in a frame, homes swapped, records copied on a guess
     int frame_count                 = 0;       // E <= frame_count <= kNemochonkCacheMaxFrames
     std::uint64_t record_bytes      = 0;       // a multiple of 16
     float half_life                 = 0;       // of a count, in steps; positive
@@ -271,5 +271,16 @@ struct NemochonkExpertCache {
  */
 void nemochonk_cache_experts(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
                              cudaStream_t stream);
+
+/**
+ * Copies the records of bank `bank` that `ids` (contiguous I32 [k, T], entries outside [0, E) ignored) guesses its next
+ * step will route into frames ahead of that step, so it finds them there. Runs after the last nemochonk_cache_experts
+ * and may run beside the experts reading that step's records: none of those leaves its frame, and neither does a guessed
+ * record nor one without a home. The victims are otherwise that Op's. Uses, counts and the clock stay as they are, so a
+ * wrong guess is among the first to leave. Stops early when no frame may be taken. A guess only moves records: what a
+ * routed entry of `table` reads is the record's bytes either way. Graph capturable.
+ */
+void nemochonk_cache_guess(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                           cudaStream_t stream);
 
 } // namespace ninfer::ops

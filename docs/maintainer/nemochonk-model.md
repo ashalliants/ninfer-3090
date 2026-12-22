@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 58 tok/s for one stream, 86 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 59 tok/s for one stream, 97 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -253,7 +253,16 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
     On routes recorded from four real prompts (bench `--routes`, 512 rounds, 3,600 frames) LRU misses 56 of one
     lane's 280 routed records a round, qwen4_exp's LFRU 51, this score 49 and Belady's optimal policy 24; for four lanes
     308, 277, 278 and 133 of 1,059. 26 scoring formulas over counts and ages landed within 4% of each other, so only
-    predicting routes would do better. SM loads copy at the copy engine's rate (24-25 GB/s for one record, 26.5 for 16) at any
+    predicting routes would do better.
+    `Forward::Impl::guess` does predict them, for decode rounds of two lanes or more. Before a block writes the streams it
+    runs the next block's shortcut read and router on them, and `ResidentExperts::guess` copies the top 4 of each column
+    (`ops::nemochonk_cache_guess`) on the copy stream, behind the block's own step and beside its mixer and experts. It takes no
+    frame the running step routed (`used == clock`) and none whose record has no home, and changes no count, so the next block's real
+    router and step stay the only ones that decide what is read: the logits have the same bits. On 400 real four-lane rounds the
+    top 6 are right 88% of the time and the top 10 hold 74% of the real route. Four lanes, 0, 2, 3, 4, 5, 6 and 8 entries: 47.7, 45.9, 43.8,
+    43.7-45.2, 45.6, 44.7 and 47.0 ms a round; past 4 the wrong copies delay the right ones. Two lanes 23.7 to 22.6 ms. One lane
+    misses about one record a block, and the guess's own router costs what it saves (16.2-16.8 to 17.0 ms), so it does not guess. The copy
+    stream has the highest priority, kept in the graph by `cudaGraphInstantiateFlagUseNodePriority` (44.6 ms without). SM loads copy at the copy engine's rate (24-25 GB/s for one record, 26.5 for 16) at any
     grid from 82 blocks up.
   - **Resident, exclusive** (when the RAM can pin at least a partial placement beside the headroom). Each record lives in at
     most one place: the hottest in device frames (about 11 GiB, 3,400 to 3,800 records on a 24 GB card, fewer for a
@@ -384,7 +393,14 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   total; 18.5 misses). `ninfer-serve` (four lanes, greedy, 400-token answers after one 400-token warm-up request):
   23.0 tok/s for one stream, 28.7 tok/s in total for four at once (7.5 each), TTFT 0.7 to 2.9 s for 22-36-token
   prompts; the cache was still warming, which the bench's warm rounds hide. Greedy output equals the WSL build's.
-- **Native Windows, resident, inclusive, coded dense weights** (same card and settings as the next entry, 2026-12-22, published;
+- **Native Windows, resident, inclusive, the next block's records copied ahead** (same card and settings as the next entry, 2026-12-22,
+  published; ABBA against its build with 1.5 GiB of headroom, peak 66 C, no throttling): 97.4-97.8 tok/s in total for four different
+  questions against 88.1-88.5, and 59.3-59.4 for one stream (62.4 decode) against 58.5-58.6; the same answers in all four sessions.
+- **1.5 GiB of headroom instead of 2** (4,309 to 4,469 records in VRAM, ABBA): 87.7-88.5 tok/s for four against 84.0-85.6, 58.4-58.7
+  for one against 56.2-58.0; at least 1,062 MiB of the card stayed free. With 1 GiB (4,662 records) four gave 89.6, but only about 400 MiB stayed free.
+- **Tried and dropped: fewer launches.** One launch for the GDP q, k, v and gate (19% faster by itself), and the residual write fused with the
+  reads after it, gave the same bits and no faster rounds (17.3-17.7 ms against 17.0-17.4 with one lane).
+- **Native Windows, resident, inclusive, coded dense weights** (same card and settings as the next entry, 2026-12-22, published then;
   ABBA against BF16 in the same build, peak 67 C, no throttling): 58.1 tok/s for one stream (61.0-61.1 decode) against 50.1-50.4,
   and 85.5-86.2 tok/s in total for four different questions against 73.1-73.4; the same answers in all four sessions. 4,309 records
   in VRAM against 3,638. Bench: one lane 19.1 to 16.5 ms a round, four 55.2 to 47.5, the same bits in every logit.
