@@ -127,7 +127,14 @@ std::uint64_t ResidentExperts::pinned_bytes_for(std::uint32_t frames) const noex
 }
 
 void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& budget) {
-    if (placement_) { throw std::logic_error("nemochonk resident experts: allocate() runs once"); }
+    if (placement_ || inclusive()) { throw std::logic_error("nemochonk resident experts: allocate() runs once"); }
+    bool inclusive = budget.inclusive;
+    if (inclusive) {
+        // Nothing is staged: the slots' memory serves as frames. Restored if this falls back to an exclusive placement.
+        frames = std::min<std::uint32_t>(frames + (staging_.p != nullptr ? options_.staging_records : 0), ops::kNemochonkCacheMaxFrames);
+        if (frames < experts_) { throw std::runtime_error("NemoChonk: " + std::to_string(frames) + " expert frames are fewer than a block's experts"); }
+        staging_ = DeviceBuffer();
+    }
     ExpertPlacementOptions options{.banks               = banks_count_,
                                    .experts             = experts_,
                                    .frames              = frames,
@@ -138,7 +145,7 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
     const std::uint32_t frame_count = std::min(frames, keys());
     const std::uint32_t needed      = ExpertPlacement::slots_needed(keys(), frame_count, options_.spare_slots);
     const std::uint32_t minimum     = ExpertPlacement::min_partial_slots(experts_, options_.moves_per_call, options_.spare_slots);
-    std::uint32_t slot_count        = budget.max_slots != 0 ? std::min(needed, budget.max_slots) : needed;
+    std::uint32_t slot_count        = inclusive ? keys() : budget.max_slots != 0 ? std::min(needed, budget.max_slots) : needed;
     const auto drop_slots = [&] {
         for (SlotChunk& c : slot_chunks_) { cudaFreeHost(c.host); }
         slot_chunks_.clear();
@@ -187,9 +194,34 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
                                                                : failure);
         }
         slot_count = kept;
+        inclusive  = false;
         break;
     }
-    if (slot_count < needed) { options.slots = slot_count; }
+    if (inclusive) {
+        try {
+            make_inclusive(frame_count);
+        } catch (const std::exception& error) {
+            cache_ = {};
+            drop_slots();
+            frame_chunks_.clear();
+            throw std::runtime_error(std::string("NemoChonk: resident experts: ") + error.what());
+        }
+        return;
+    }
+    if (budget.inclusive) { // the homes did not all fit: an exclusive placement in what was pinned, its staging slots from the last frames
+        if (options_.staging_records != 0) {
+            frame_chunks_.pop_back();
+            options.frames = static_cast<std::uint32_t>(frame_chunks_.size()) * kChunkRecords;
+            staging_       = DeviceBuffer(staging_bytes(options_, slot_bytes_));
+        }
+        const std::uint32_t exclusive = ExpertPlacement::slots_needed(keys(), options.frames, options_.spare_slots);
+        while ((slot_chunks_.size() - 1) * kChunkRecords >= exclusive) {
+            cudaFreeHost(slot_chunks_.back().host);
+            slot_chunks_.pop_back();
+        }
+        slot_count = std::min(slot_count, exclusive);
+    }
+    if (slot_count < ExpertPlacement::slots_needed(keys(), options.frames, options_.spare_slots)) { options.slots = slot_count; }
     try {
         if (staging_.p != nullptr && !slot_chunks_.empty()) {
             std::vector<std::uint64_t> ranges;
@@ -223,6 +255,45 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
     }
 }
 
+void ResidentExperts::make_inclusive(std::uint32_t frames) {
+    const std::size_t n = keys();
+    std::size_t bytes   = 0;
+    const auto take     = [&bytes](std::size_t size) {
+        const std::size_t at = bytes;
+        bytes += (size + 255) / 256 * 256;
+        return at;
+    };
+    const std::size_t home = take(n * 8), addresses = take(std::size_t(frames) * 8), frame_key = take(std::size_t(frames) * 4), count = take(n * 4),
+                      used = take(n * 4), clock = take(4), copies = take(std::size_t(experts_) * 16), copy_count = take(4), stats = take(16);
+    cache_state_ = DeviceBuffer(bytes);
+    std::vector<std::byte> init(bytes);
+    for (std::size_t key = 0; key < n; ++key) {
+        const auto address = reinterpret_cast<std::uint64_t>(slot_device(static_cast<std::uint32_t>(key)));
+        reinterpret_cast<std::uint64_t*>(init.data() + home)[key] = address;
+        static_cast<std::uint64_t*>(table_host_.data())[key]      = address;
+    }
+    for (std::uint32_t f = 0; f < frames; ++f) {
+        reinterpret_cast<std::uint64_t*>(init.data() + addresses)[f] = reinterpret_cast<std::uint64_t>(frame_address(f));
+        reinterpret_cast<std::int32_t*>(init.data() + frame_key)[f]  = -1;
+    }
+    cache_state_.copy_from_host(init.data(), bytes);
+    table_device_.copy_from_host(table_host_.data(), table_device_.bytes);
+    auto* base = static_cast<std::byte*>(cache_state_.p);
+    cache_     = {.table        = static_cast<std::uint64_t*>(table_device_.p),
+                  .home         = reinterpret_cast<std::uint64_t*>(base + home),
+                  .frames       = reinterpret_cast<std::uint64_t*>(base + addresses),
+                  .frame_key    = reinterpret_cast<std::int32_t*>(base + frame_key),
+                  .count        = reinterpret_cast<float*>(base + count),
+                  .used         = reinterpret_cast<std::uint32_t*>(base + used),
+                  .clock        = reinterpret_cast<std::uint32_t*>(base + clock),
+                  .copies       = reinterpret_cast<std::uint64_t*>(base + copies),
+                  .copy_count   = reinterpret_cast<std::uint32_t*>(base + copy_count),
+                  .stats        = reinterpret_cast<std::uint64_t*>(base + stats),
+                  .frame_count  = static_cast<int>(frames),
+                  .record_bytes = slot_bytes_,
+                  .half_life    = static_cast<float>(std::max(options_.count_half_life, 1U) * banks_count_)};
+}
+
 const std::uint8_t* ResidentExperts::frame_address(std::uint32_t frame) const noexcept {
     return static_cast<const std::uint8_t*>(frame_chunks_[frame / kChunkRecords].p) + std::uint64_t(frame % kChunkRecords) * slot_bytes_;
 }
@@ -244,9 +315,22 @@ void ResidentExperts::set_entry(std::uint32_t key) {
 }
 
 void ResidentExperts::load(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream) {
-    if (!placement_) { throw std::logic_error("nemochonk resident experts: load() before allocate()"); }
+    if (!placement_ && !inclusive()) { throw std::logic_error("nemochonk resident experts: load() before allocate()"); }
     std::uint64_t total = 0, done = 0;
     for (const auto& bank : banks_) { total += std::uint64_t(bank.experts) * bank.record_stride; }
+    if (inclusive()) { // record `key`'s home is slot `key`
+        for (std::uint32_t key = 0, n = 0; key < keys(); key += n) {
+            const dsv4::ExpertBank& bank = banks_[key / experts_];
+            const std::uint64_t stride   = bank.record_stride;
+            n = stride != slot_bytes_ ? 1 : std::min({kReadRecords, experts_ - key % experts_, kChunkRecords - key % kChunkRecords});
+            reader_.read_into(bank.artifact_offset + std::uint64_t(key % experts_) * stride,
+                              std::span<std::byte>(reinterpret_cast<std::byte*>(slot_host(key)), std::size_t(n) * stride));
+            done += std::uint64_t(n) * stride;
+            if (progress) { progress(done, total); }
+        }
+        cuda_ok(cudaStreamSynchronize(stream), "load");
+        return;
+    }
     // The frames' records go through a pinned bounce of two halves: one is read into while the other is copied.
     PinnedHostBuffer bounce(2 * std::size_t(kReadRecords) * slot_bytes_);
     cudaEvent_t copied[2] = {nullptr, nullptr};
@@ -325,6 +409,10 @@ Tensor ResidentExperts::record_table(std::uint32_t bank) const {
 
 Tensor ResidentExperts::stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
     Tensor table = record_table(bank);
+    if (inclusive()) {
+        ops::nemochonk_cache_experts(ids, static_cast<int>(bank), static_cast<int>(banks_count_), static_cast<int>(experts_), cache_, kStageCopyBlocks, stream);
+        return table;
+    }
     if (host_range_count_ == 0) { return table; }
     auto* scratch = static_cast<std::uint64_t*>(staging_scratch_.p);
     const ops::NemochonkStaging staging{.records          = static_cast<std::uint8_t*>(staging_.p),
@@ -417,6 +505,10 @@ void ResidentExperts::upload_table(cudaStream_t stream) {
 }
 
 void ResidentExperts::before_call(cudaStream_t stream) {
+    if (inclusive()) { // the device runs the cache
+        ++stats_.calls;
+        return;
+    }
     if (!placement_) { throw std::logic_error("nemochonk resident experts: a call before allocate() and load()"); }
     const std::lock_guard lock(mutex_);
     if (!fault_error_.empty()) { throw std::runtime_error(fault_error_); }
@@ -481,6 +573,7 @@ void ResidentExperts::start_copies(cudaStream_t stream) {
 void ResidentExperts::after_call(std::int32_t columns, cudaStream_t stream) {
     const std::size_t used = std::size_t(columns) * options_.top_k;
     if (columns < 1 || used > route_stride_) { throw std::invalid_argument("nemochonk resident experts: a call wider than the route log"); }
+    if (inclusive()) { return; }
     const std::size_t pitch = route_stride_ * sizeof(std::int32_t);
     cuda_ok(cudaMemcpy2DAsync(route_host_.data(), pitch, route_device_.p, pitch, used * sizeof(std::int32_t), banks_count_, cudaMemcpyDeviceToHost,
                               stream),
@@ -627,9 +720,24 @@ void ResidentExperts::drain(cudaStream_t stream) {
     queue_settling(stream);
 }
 
+void ResidentExperts::last_routes(std::int32_t columns, std::vector<std::int32_t>& out) const {
+    const std::size_t used = std::size_t(std::max(columns, 0)) * options_.top_k;
+    if (used == 0 || used > route_stride_) { throw std::invalid_argument("nemochonk resident experts: last_routes() of a call wider than the route log"); }
+    out.resize(used * banks_count_);
+    cuda_ok(cudaMemcpy2D(out.data(), used * sizeof(std::int32_t), route_device_.p, route_stride_ * sizeof(std::int32_t), used * sizeof(std::int32_t),
+                         banks_count_, cudaMemcpyDeviceToHost),
+            "route log");
+}
+
 ResidentExperts::Stats ResidentExperts::stats() const {
     const std::lock_guard lock(mutex_);
     Stats out = stats_;
+    if (inclusive()) {
+        std::uint64_t counted[2] = {};
+        cuda_ok(cudaMemcpy(counted, cache_.stats, sizeof(counted), cudaMemcpyDeviceToHost), "cache counts");
+        out.routed = counted[0];
+        out.hits   = counted[1];
+    }
     if (placement_) {
         const auto& p  = placement_->stats();
         out.routed     = p.routed;

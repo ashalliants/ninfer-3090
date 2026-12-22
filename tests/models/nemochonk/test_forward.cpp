@@ -149,7 +149,7 @@ std::vector<float> floats(const Json& row) {
 } // namespace
 
 int main() {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dir = std::getenv("NINFER_NEMOCHONK_FIXTURE");
     if (dir == nullptr || dir[0] == '\0') {
         std::printf("SKIP: NINFER_NEMOCHONK_FIXTURE is not set\n");
@@ -277,10 +277,14 @@ int main() {
     }
     compare(wide, narrow, kTolerance, "72 tokens: wide linear tiles against decode tiles");
 
-    // Resident expert mode against the file-backed forward, fully resident and then partial. Fully resident: a quarter
-    // of the records in frames, so the placement moves records while the rounds run.
-    const auto resident_case = [&](bool partial) {
-        const std::string label = partial ? "partial" : "resident";
+    // Resident expert mode against the file-backed forward: exclusive (a quarter of the records in frames, so the
+    // placement moves records while the rounds run), partial, and inclusive (every record pinned, the frames a cache
+    // one record larger than a block's experts, so nearly every block evicts).
+    enum class Placement { Exclusive, Partial, Inclusive };
+    const auto resident_case = [&](Placement placement) {
+        const bool partial      = placement == Placement::Partial;
+        const bool inclusive    = placement == Placement::Inclusive;
+        const std::string label = partial ? "partial" : inclusive ? "inclusive" : "resident";
         nc::ResidentExpertOptions resident_options;
         resident_options.top_k               = config.moe.top_k;
         resident_options.max_columns         = static_cast<std::int32_t>(kChunk);
@@ -288,12 +292,18 @@ int main() {
         resident_options.moves_per_call      = partial ? 0 : 4;
         resident_options.admissions_per_call = 4;
         resident_options.read_threads        = 2;
+        if (inclusive) { resident_options.staging_records = 1; }
         nc::ResidentExperts resident(reader, model->expert_banks(), config.moe.experts, resident_options);
         if (partial) {
             // No frames and no moves: every record in a slot or the file, three of eight in the file, so most calls
             // fault several records in (the host test covers faults among moves).
             resident.allocate(0, {.max_slots = resident.keys() - 3});
             check(resident.partial() && resident.slots() == resident.keys() - 3, "partial: three records stay in the file");
+        } else if (inclusive) {
+            const std::uint32_t frames = config.moe.experts + 1;
+            resident.allocate(frames - resident_options.staging_records, {.inclusive = true}); // which adds the staging slots' memory
+            check(resident.inclusive() && !resident.partial() && resident.frames() == frames && resident.slots() == resident.keys(),
+                  "inclusive: a home for every record");
         } else {
             resident.allocate(resident.keys() / 4);
         }
@@ -361,14 +371,16 @@ int main() {
                     static_cast<unsigned long long>(stats.routed), static_cast<unsigned long long>(stats.promotions),
                     static_cast<unsigned long long>(stats.demotions), static_cast<unsigned long long>(stats.faults),
                     static_cast<unsigned long long>(stats.fault_requests));
-        check(stats.logs_observed > 0 && stats.routed > 0, label + ": the routes reach the placement");
+        if (inclusive) { check(stats.hits < stats.routed, "inclusive: routed records were copied in"); }
+        check((inclusive || stats.logs_observed > 0) && stats.routed > 0, label + ": the routes reach the placement");
         if (partial) {
             check(stats.faults > 0 && stats.fault_requests > 0 && stats.faults >= stats.fault_requests,
                   "partial: routed records were faulted in from the file");
         }
     };
-    resident_case(false);
-    resident_case(true);
+    resident_case(Placement::Exclusive);
+    resident_case(Placement::Partial);
+    resident_case(Placement::Inclusive);
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

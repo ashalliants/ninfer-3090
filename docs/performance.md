@@ -20,28 +20,37 @@
 ## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B (2026-12-22)
 
 Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 8.5 GB of dense weights
-live on the card (the 1.5 GiB token embedding is in pinned RAM). The 44.6 GiB of routed experts are **resident**:
-the most-used in VRAM, the rest in pinned RAM, each record moved between the two as routing shifts. A MoE block's
-routed records that are in RAM are copied into VRAM staging slots with many reads in flight before the experts
-run, rather than read in place, so a decode round still runs as one CUDA graph with no host synchronization. When the RAM cannot pin them all, the startup pins what fits and the
-GPU faults the rest in from the model file as they are routed (partial residency). Below that the experts are
-read through a pinned file cache, as before.
+live on the card (the 1.5 GiB token embedding is in pinned RAM). All 44.6 GiB of routed experts are pinned in RAM and
+the VRAM left over is a cache of them that the GPU runs itself: after a MoE block's router, each routed record that
+is not in VRAM is copied once, straight into the place of the record least worth keeping (its RAM copy is still
+there, so nothing is copied back). A decode round is one CUDA graph with no host synchronization. With less free RAM
+each record is in VRAM or in RAM and moves between the two (the second row below); with less still, the startup pins
+what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
+experts are read through a pinned file cache.
 
 Served through `run.bat nemochonk` (4 lanes, 32,768 tokens of context each, 2,048-token prefill chunks), native
-Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two server sessions, each
-fresh; the throttle state was sampled every 2 s with no thermal or power-cap flag (peak 65 C). Greedy, effort
+Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two fresh server sessions a
+row; the throttle state was sampled every 2 s with no thermal flag (peak 69 C). Greedy, effort
 `low`, 400-token answers to different questions:
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| resident, staged misses (2026-12-22; 3,606 records in VRAM) | **36.8-37.1 tok/s** (38.5-38.7 decode on the 400-token answer) | **50.0 tok/s** | 13.1-13.2 |
+| every expert in RAM, VRAM as their cache (2026-12-22; 3,638 records in VRAM) | **41.4-42.2 tok/s** (43.2-44.1 decode on the 400-token answer) | **64.6-65.0 tok/s** | 16.2-16.3 |
+| each expert in VRAM or RAM, staged misses (same day, ABBA with the row above; 3,606 in VRAM) | 36.9-37.2 (38.5-38.7 decode) | 48.9-50.3 | 12.2-12.6 |
 | resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
 | file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-TTFT is 0.23-0.7 s for one 22-36-token prompt and 1.4-1.7 s for four arriving together. Greedy output matches
-`reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt in both sessions.
+TTFT is 0.40-0.43 s for one 36-token prompt and 0.30-0.69 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
+second row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
+and all five 400-token answers were the same text in the four sessions of the first two rows.
 
-Staging the misses is most of the gain: below the engine (`ninfer_nemochonk_decode_bench`, real prompts, 128
+The cache's gain below the engine (`ninfer_nemochonk_decode_bench`, one real prompt a lane, 128 rounds after 128, `--exclusive`
+against the default): one lane 23.3-23.7 to 21.4-21.6 ms a round, four lanes 71.8-72.5 to 59.0-60.8 ms. Four lanes
+copy 222 records a round (742 MB; 79% of the routed records are in VRAM already), where before the copies of the
+misses came with about 120 promotions and 120 demotions. (The bench leaves more VRAM to the cache than the server's 32,768-token lanes:
+4,280-4,310 records. In most of these bench runs one 0.5 s sample carried the software thermal flag, at 53-58 C and full clocks.)
+
+The figures below are the earlier placement's, which smaller machines still use. Staging the misses: below the engine (`ninfer_nemochonk_decode_bench`, real prompts, 128
 rounds after 256, the same build with `--staging 0` against the default 32, ABBA), one lane went from 27.95 /
 25.42 to 24.27 / 23.84 ms a round and four lanes with different questions from 105.4 / 105.8 to 74.8 / 75.5 ms
 (37.9 to 53.2 tok/s in total). The pinned embedding gave the experts 449 more VRAM frames. About 30% of a
@@ -52,10 +61,11 @@ default. One lane needs 32 to 40 a round: 18.1-18.6 ms a round (54-55 tok/s) on 
 explanation. At 8,192 tokens of context (more VRAM for experts) the four streams served 32.8 tok/s in total.
 
 Partial residency, measured below the engine (one lane, 20 GiB of slots, the rest from the file): 19.3 ms a round
-against 18.1 ms fully resident and 24.5 ms file-backed with the same 20 GiB cache (four lanes asking different
+against 18.1 ms with every record in VRAM or RAM and 24.5 ms file-backed with the same 20 GiB cache (four lanes asking different
 questions: 120 ms against 108 fully resident); 1.2 records a round come from
-the file. Windows lets a process pin only about its free memory less 7 to 10 GB, so on a 64 GB desktop full
-residency needs about 47 GB free at startup, and the startup logs which mode it chose and why
+the file. The first row needs about 50 GiB free at startup (the
+experts, the embedding and 4 GiB of headroom, `--ram-headroom-mib`), so close WSL and other large programs on a 64 GB
+desktop; the second about 40. The startup logs which mode it chose and why
 ([nemochonk-model.md](maintainer/nemochonk-model.md)).
 
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)

@@ -686,7 +686,7 @@ a 24 GB card and the server can reuse fast CUDA Graphs instead of rebuilding wor
 | **Qwen4-35B-A3B, UD-IQ4_XS** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/tree/e5aed9bde549e1bcf980d2ac4f7ca9fefc703494) | 19.47 GiB + a 10.90 GiB n-gram volume | Unsloth's Dynamic UD-IQ4_XS GGUF (IQ4_XS/Q4_K experts, all resident in VRAM) with the MTP drafter (Qwen's 2026-12-07 update since that day; re-download an older copy), text only, measured under WSL with 32 GB of RAM: **269.3 tok/s** with DFlash2 beside MTP, 248.6 with MTP2, 171.4 with no drafts (five-prompt greedy mean, 315 W, the earlier drafter; NOT RE-MEASURED with the update). See the [model card](model-cards/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/README.md); `download-model qwen4-35b-a3b-iq4-xs` fetches it. |
 | **Qwen4-35B-A3B** (new, Tesla V100) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100/tree/ba1040f43473854ca29ca16da799b73b05ca73fe) | 39.5 GB in two files + a 21.8 GB n-gram volume + RadixArk's 0.8 GB DFlash2 drafter | Qwen's 35B-A3B MoE from Unsloth's Q8_0 GGUF, streamed from Hugging Face during conversion, with the MTP drafter (Qwen's 2026-12-07 update since that day: MTP3 alone +12% on the V100; re-download an older copy) and the vision tower (images and video, `--vision`); the download adds RadixArk's DFlash2 drafter (from their repository), which the launcher drafts with beside MTP. Linux, one request at a time, 1,048,576 context, 31.9 GiB of pinned host RAM for the experts. RTX 3090: NOT RUN. See the [maintainer doc](docs/maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf) |
 | **Muse Glimmer 1.5** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/tree/36da0f3a4783bcb8d763a2c7ba25631b739fd22f) | 18.25 GiB with Meta's DFlash2 drafter | Meta's 30B dense model (2026-12-18) from its INT4 QAT weights, re-encoded as Q4_K without re-rounding a code, so the artifact holds the weights as trained. With Meta's DFlash2 drafter for `--spec dflash2` (3.3x on chat), its wide projections at Q4_K. Text only, BF16 KV, one or several requests at once. KL divergence 0.0008 against an FP32 reference of the same weights. See the [maintainer doc](docs/maintainer/glimmer-model.md) |
-| **NemoChonk-Nano-95B-A7B** (preview, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090/tree/cf8e8183b97d1158ed2d73a0025a08dcf0506689) | 55.69 GiB in two files | Mistral 5 Nano Preview (95.2B total, 6.7B active) from Mistral's official MXFP4 checkpoint, converted losslessly: the routed experts byte for byte, the MXFP8 linears as their coded values. About 8.5 GB of dense weights on the card; the 44.6 GiB of routed experts resident in VRAM and pinned RAM (partly read from the artifact when the RAM cannot pin them all). Four requests at once, text only; 37 tok/s for one stream and 50 in total for four on Windows with 64 GB of RAM. See the [model card](model-cards/NemoChonk-Nano-95B-A7B-NInfer-3090/README.md) |
+| **NemoChonk-Nano-95B-A7B** (preview, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090/tree/cf8e8183b97d1158ed2d73a0025a08dcf0506689) | 55.69 GiB in two files | Mistral 5 Nano Preview (95.2B total, 6.7B active) from Mistral's official MXFP4 checkpoint, converted losslessly: the routed experts byte for byte, the MXFP8 linears as their coded values. About 8.5 GB of dense weights on the card; the 44.6 GiB of routed experts pinned in RAM with the most-used cached in VRAM (with less RAM, each in one of the two, or partly read from the artifact). Four requests at once, text only; 42 tok/s for one stream and 65 in total for four on Windows with 64 GB of RAM. See the [model card](model-cards/NemoChonk-Nano-95B-A7B-NInfer-3090/README.md) |
 
 `download-model qwen38-27b`, `qwen38-27b-qad`, `bonsai2-27b`, `qwen36-35b-a3b`, `qwen36-27b`, `inkling2-mini`, `qwen4-35b-a3b`, `qwen4-35b-a3b-q4-k-xl`, `qwen4-35b-a3b-iq4-xs` or `glimmer15` (`.bat` on Windows, `.sh` on Linux)
 fetches the pinned revision into `models/` and verifies it (`download-model nemochonk` fetches NemoChonk's two files). `download-model qwen38-flash-next`
@@ -723,9 +723,10 @@ Mistral's [NemoChonk-Nano-95B-A7B](https://huggingface.co/mistralai/NemoChonk-Na
 Preview) is a 95.2B mixture-of-experts model with 6.7B parameters active per token, which Mistral sizes for one
 H100. NInfer runs it on one RTX 3090 from Mistral's own MXFP4 weights, converted without re-quantizing anything
 ([model card](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090)): about 8.5 GB of dense weights
-stay on the card, and the 44.6 GiB of routed experts are resident, the most-used in VRAM and the rest in pinned
-RAM, moved between the two as routing shifts. A machine that cannot pin them all (about 47 GB free on Windows)
-pins what fits and reads the rest from the model file when they are routed, so keep the model on an NVMe drive.
+stay on the card, and the 44.6 GiB of routed experts are pinned in RAM with the most-used cached in the VRAM left
+over. That takes about 50 GiB of free RAM at startup, so close WSL and other large programs on a 64 GB machine. With
+less, each expert is kept in VRAM or in RAM (about 40 GiB), or the server pins what fits and reads the rest from the
+model file when they are routed: slower, and a reason to keep the model on an NVMe drive.
 
 ```
 scripts/download-model.sh nemochonk        # scripts\download-model.bat nemochonk on Windows
@@ -734,8 +735,8 @@ scripts/run.sh nemochonk                   # scripts\run.bat nemochonk
 
 The launcher serves four requests at once with 32,768 tokens of context each (`NINFER_CONCURRENCY` sets 1 to 8,
 `NINFER_CONTEXT` the context), text only, with reasoning effort (low, high, max) and tool calls as Mistral's
-template defines them. On an RTX 3090 under Windows with 64 GB of RAM it decodes **37 tok/s for one stream**
-(38.5 tok/s on a 400-token answer) and **50 tok/s in total for four different questions at once**
+template defines them. On an RTX 3090 under Windows with 64 GB of RAM it decodes **42 tok/s for one stream**
+(44 tok/s once it is answering) and **65 tok/s in total for four different questions at once**
 ([figures](docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)). The model's architecture and the state of its
 support are in the [maintainer doc](docs/maintainer/nemochonk-model.md); its license is Mistral's
 [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B/blob/main/LICENSE.md),

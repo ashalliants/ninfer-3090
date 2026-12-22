@@ -12,6 +12,8 @@
 //     alone (T = 1); records in mapped pinned host memory bit-identical to device copies;
 //   * nemochonk_stage_misses: routed RAM records staged up to the capacity (their bytes copied, the rest of the table
 //     unchanged, ignored ids skipped), the same again under a CUDA graph.
+//   * nemochonk_cache_experts: a sequence of steps over three banks against a host replay of its policy (which records
+//     are in frames, the table, the counters), every frame's bytes equal to its record's home, eager and as graphs.
 //
 // Only the routed experts' records are allocated (the bank's other record_ptrs entries are null), as an
 // expert-offloading caller would do; the Op reads only the records its slots name.
@@ -733,6 +735,116 @@ void test_stage() {
     test_stage_case(64, true);
 }
 
+// The cache over a skewed random sequence, one step per (round, bank). The replay below is written from the header's
+// contract, in FP64, not from the kernel.
+void test_cache_case(bool graph) {
+    constexpr int kBanks = 3, kExperts = 96, kFrames = 110, kKeys = kBanks * kExperts, kRounds = 60, kK = 10, kColumns = 3;
+    constexpr std::uint64_t kBytes = 2048 + 16;
+    constexpr double kHalf = 24;
+    const std::string name = std::string("cache_experts") + (graph ? " (graph)" : "");
+    std::uint8_t* homes = nullptr;
+    CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&homes), kKeys * kBytes, cudaHostAllocMapped));
+    std::mt19937 rng(77);
+    for (std::uint64_t i = 0; i < kKeys * kBytes; ++i) { homes[i] = std::uint8_t(rng()); }
+    std::vector<std::uint64_t> home(kKeys), frames(kFrames);
+    DeviceBuffer<std::uint8_t> pool(kFrames * kBytes);
+    for (int k = 0; k < kKeys; ++k) { home[std::size_t(k)] = reinterpret_cast<std::uint64_t>(homes + std::uint64_t(k) * kBytes); }
+    for (int f = 0; f < kFrames; ++f) { frames[std::size_t(f)] = reinterpret_cast<std::uint64_t>(pool.data + std::uint64_t(f) * kBytes); }
+    DeviceBuffer<std::uint64_t> d_table(home), d_home(home), d_frames(frames), d_copies(2 * kExperts), d_stats(2);
+    DeviceBuffer<std::int32_t> d_key(std::vector<std::int32_t>(kFrames, -1)), d_ids(kBanks * kK * kColumns);
+    DeviceBuffer<float> d_count(kKeys);
+    DeviceBuffer<std::uint32_t> d_used(kKeys), d_clock(1), d_copy_count(1);
+    const ops::NemochonkExpertCache cache{.table = d_table.data, .home = d_home.data, .frames = d_frames.data, .frame_key = d_key.data,
+                                          .count = d_count.data, .used = d_used.data, .clock = d_clock.data, .copies = d_copies.data,
+                                          .copy_count = d_copy_count.data, .stats = d_stats.data, .frame_count = kFrames,
+                                          .record_bytes = kBytes, .half_life = float(kHalf)};
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const auto step_all = [&] {
+        for (int b = 0; b < kBanks; ++b) {
+            const Tensor ids(d_ids.data + b * kK * kColumns, DType::I32, {kK, kColumns});
+            ops::nemochonk_cache_experts(ids, b, kBanks, kExperts, cache, 8, stream);
+        }
+    };
+    cudaGraph_t g        = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    if (graph) {
+        CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        step_all();
+        CHECK_CUDA(cudaStreamEndCapture(stream, &g));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, g, 0));
+    }
+    std::vector<double> count(kKeys, 0);
+    std::vector<int> used(kKeys, 0);
+    std::vector<bool> in(kKeys, false);
+    int clock = 0, wrong_set = 0, wrong_bytes = 0, wrong_table = 0, evictions = 0;
+    std::uint64_t routed_total = 0, hits = 0;
+    std::geometric_distribution<int> skew(0.05);
+    for (int round = 0; round < kRounds; ++round) {
+        std::vector<std::int32_t> ids(d_ids.count);
+        for (auto& id : ids) { id = (skew(rng) * 7 + round / 20 * 31) % kExperts; } // the hot set shifts twice
+        ids[1] = -1;
+        ids[2] = kExperts;
+        if (round == 30) { for (int i = 0; i < kK * kColumns; ++i) { ids[std::size_t(i)] = i % 2; } } // a step with next to no misses
+        CHECK_CUDA(cudaMemcpy(d_ids.data, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+        if (graph) { CHECK_CUDA(cudaGraphLaunch(exec, stream)); } else { step_all(); }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        for (int b = 0; b < kBanks; ++b) {
+            ++clock;
+            std::vector<bool> routed(kKeys, false);
+            for (int i = 0; i < kK * kColumns; ++i) {
+                const int id = ids[std::size_t(b * kK * kColumns + i)];
+                if (id >= 0 && id < kExperts) { routed[std::size_t(b * kExperts + id)] = true; }
+            }
+            int missing = 0;
+            for (std::size_t k = 0; k < kKeys; ++k) {
+                if (!routed[k]) { continue; }
+                count[k] = count[k] * std::exp2(-(clock - used[k]) / kHalf) + 1;
+                used[k]  = clock;
+                ++routed_total;
+                if (in[k]) { ++hits; } else { ++missing; }
+            }
+            const int resident = int(std::count(in.begin(), in.end(), true));
+            std::vector<std::pair<double, std::size_t>> cold;
+            for (std::size_t k = 0; k < kKeys; ++k) {
+                const double age = clock - used[k];
+                if (in[k] && !routed[k]) { cold.emplace_back(count[k] * std::exp2(-age / kHalf) / age, k); }
+            }
+            std::sort(cold.begin(), cold.end());
+            const int evict = std::max(0, resident + missing - kFrames);
+            for (int i = 0; i < evict; ++i) { in[cold[std::size_t(i)].second] = false; }
+            evictions += evict;
+            for (std::size_t k = 0; k < kKeys; ++k) { in[k] = in[k] || routed[k]; }
+        }
+        const auto table = d_table.read();
+        const auto key   = d_key.read();
+        const auto bytes = pool.read();
+        std::vector<bool> got(kKeys, false);
+        for (int f = 0; f < kFrames; ++f) {
+            const int k = key[std::size_t(f)];
+            if (k < 0) { continue; }
+            if (got[std::size_t(k)] || table[std::size_t(k)] != frames[std::size_t(f)]) { ++wrong_table; }
+            got[std::size_t(k)] = true;
+            if (std::memcmp(bytes.data() + std::uint64_t(f) * kBytes, homes + std::uint64_t(k) * kBytes, kBytes) != 0) { ++wrong_bytes; }
+        }
+        for (std::size_t k = 0; k < kKeys; ++k) {
+            if (got[k] != in[k]) { ++wrong_set; }
+            if (!got[k] && table[k] != home[k]) { ++wrong_table; }
+        }
+    }
+    const auto stats = d_stats.read();
+    report(name, wrong_set == 0 && wrong_bytes == 0 && wrong_table == 0 && stats[0] == routed_total && stats[1] == hits && evictions > 100,
+           std::to_string(wrong_set) + " records in the wrong place, " + std::to_string(wrong_bytes) + " frames with wrong bytes, " +
+               std::to_string(wrong_table) + " wrong table entries, " + std::to_string(stats[1]) + "/" + std::to_string(stats[0]) + " hits (want " +
+               std::to_string(hits) + "/" + std::to_string(routed_total) + "), " + std::to_string(evictions) + " evictions");
+    if (graph) {
+        CHECK_CUDA(cudaGraphExecDestroy(exec));
+        CHECK_CUDA(cudaGraphDestroy(g));
+    }
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    CHECK_CUDA(cudaFreeHost(homes));
+}
+
 } // namespace
 
 int main() {
@@ -746,6 +858,8 @@ int main() {
     test_route();
     test_experts();
     test_stage();
+    test_cache_case(false);
+    test_cache_case(true);
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

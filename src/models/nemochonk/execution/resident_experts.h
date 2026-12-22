@@ -3,7 +3,14 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk bring-up).
 //
 // Resident expert mode: every routed-expert record is addressable from the device at once, so a forward call never
-// sends expert ids to the host and a decode round can be one CUDA graph. The hottest records live in device frames,
+// sends expert ids to the host and a decode round can be one CUDA graph. Two placements:
+//
+// Inclusive (allocate() pinned a home in RAM for every record): the device frames are a cache of the homes, run by the
+// device itself (ops::nemochonk_cache_experts, after each MoE block's router): a routed record without a frame is
+// copied once, straight into the frame of the coldest record the call does not route, whose home is still there, so
+// nothing is copied back. No host policy, no moves between calls, no table upload; the frames start empty.
+//
+// Exclusive (less RAM), the rest of this comment. The hottest records live in device frames,
 // every other one in pinned, mapped host memory (a RAM slot the experts kernel reads over PCIe in place). Nothing is
 // kept twice (expert_placement.h). The alternative, when the RAM does not hold every record, is the file-backed cache
 // (dsv4::FileExpertSource), which synchronizes once per MoE block.
@@ -83,10 +90,16 @@ struct ResidentExpertOptions {
     // (ops::nemochonk_stage_misses), so their PCIe reads run with many bytes in flight; past them a record is read
     // in place. 0: every RAM record is read in place.
     std::uint32_t staging_records = 32;
+    // Inclusive placement: the half-life of a record's use count, in forward calls. On routes recorded from four real
+    // prompts, 64 to 256 miss within 2% of each other (and 26 scoring formulas do too).
+    std::uint32_t count_half_life = 128;
 };
 
 // How many RAM slots allocate() pins.
 struct ResidentSlotBudget {
+    // Pin a home for every record (the inclusive placement; needs at least one bank's experts of frames). When that
+    // pin fails part way and partial_on_failure is set, what was pinned serves an exclusive placement instead.
+    bool inclusive = false;
     std::uint32_t max_slots = 0;     // at most this many (0: one per record outside the frames, plus the spare ones)
     // When pinning fails part way: keep what was pinned, less give_back_bytes for the rest of the system, as a partial
     // placement (if that is at least ExpertPlacement::min_partial_slots) instead of throwing.
@@ -98,7 +111,8 @@ class ResidentExperts {
 public:
     struct Stats {
         std::uint64_t calls = 0, logs_observed = 0, logs_skipped = 0;
-        std::uint64_t routed = 0, hits = 0, promotions = 0, demotions = 0, drops = 0;
+        std::uint64_t routed = 0, hits = 0; // distinct (bank, expert) uses; of those, in a frame already
+        std::uint64_t promotions = 0, demotions = 0, drops = 0; // exclusive placement
         std::uint64_t fault_requests = 0, faults = 0; // partial residency: requests served, records read from the file
         double fault_seconds = 0;                      // host time serving them (the stream waited as long)
     };
@@ -130,13 +144,14 @@ public:
     [[nodiscard]] Tensor route_ids(std::uint32_t bank, std::int32_t columns) const;
     [[nodiscard]] Tensor record_table(std::uint32_t bank) const;
     // The table bank `bank`'s experts read for the call whose routed ids are `ids` (route_ids), after fault_in:
-    // record_table(bank) itself without staging, else a copy naming staged VRAM copies of the routed records in RAM
+    // record_table(bank) itself in the inclusive placement (every routed record is in a frame then) and without staging, else a copy naming staged VRAM copies of the routed records in RAM
     // (valid until the next block's stage on the same stream).
     [[nodiscard]] Tensor stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
 
     // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
     // the table lacks (see above). Nothing to enqueue when every record has a place.
     void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+    [[nodiscard]] bool inclusive() const noexcept { return cache_.table != nullptr; }
     [[nodiscard]] bool partial() const noexcept { return placement_ && placement_->partial(); }
 
     // The boundary before a call (see above) and the route log's download after it. A call that fails between the
@@ -147,19 +162,22 @@ public:
     // Waits for every copy in flight and publishes it (shutdown, tests). Uploads the table on `stream` if it changed.
     void drain(cudaStream_t stream);
 
-    [[nodiscard]] std::uint32_t frames() const noexcept { return placement_ ? placement_->frames() : 0; }
-    [[nodiscard]] std::uint32_t slots() const noexcept { return placement_ ? placement_->slots() : 0; }
+    [[nodiscard]] std::uint32_t frames() const noexcept { return inclusive() ? static_cast<std::uint32_t>(cache_.frame_count) : placement_ ? placement_->frames() : 0; }
+    [[nodiscard]] std::uint32_t slots() const noexcept { return inclusive() ? keys() : placement_ ? placement_->slots() : 0; }
     [[nodiscard]] std::uint64_t frame_bytes() const noexcept { return std::uint64_t(frames()) * slot_bytes_; }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return std::uint64_t(slots()) * slot_bytes_; }
     // Device bytes besides the frames: the table and the route log.
     [[nodiscard]] std::uint64_t table_bytes() const noexcept {
-        return table_device_.bytes + route_device_.bytes + staging_.bytes + staged_table_.bytes + staging_scratch_.bytes + host_ranges_.bytes;
+        return table_device_.bytes + route_device_.bytes + staging_.bytes + staged_table_.bytes + staging_scratch_.bytes + host_ranges_.bytes + cache_state_.bytes;
     }
     // The staging slots' device bytes for `options` (what the constructor allocates for them).
     [[nodiscard]] static std::uint64_t staging_bytes(const ResidentExpertOptions& options, std::uint64_t slot_bytes) noexcept {
         return std::uint64_t(options.staging_records) * slot_bytes;
     }
     [[nodiscard]] Stats stats() const;
+    // The last call's routed ids, bank after bank ([banks][columns][top_k], -1 where there is none), once the caller
+    // has waited for that call (its logits): what the bench's --routes records for policy studies.
+    void last_routes(std::int32_t columns, std::vector<std::int32_t>& out) const;
     [[nodiscard]] const ExpertPlacement* placement() const noexcept { return placement_.get(); }
 
 private:
@@ -174,6 +192,7 @@ private:
     const std::uint8_t* slot_device(std::uint32_t slot) const noexcept;
     void set_entry(std::uint32_t key);
     [[nodiscard]] const std::uint8_t* address(std::uint32_t key) const noexcept;
+    void make_inclusive(std::uint32_t frames);
     void serve_faults();
     void serve(std::uint32_t request);
     void stop_server() noexcept;
@@ -207,6 +226,8 @@ private:
     PinnedHostBuffer table_host_;
     // Staging (options_.staging_records): the slots, the staged table, the sources and count, and the RAM slot
     // chunks' [begin, end) device ranges (set by allocate()).
+    ops::NemochonkExpertCache cache_; // the inclusive placement (table null: not in use); its arrays in cache_state_
+    DeviceBuffer cache_state_;
     DeviceBuffer staging_, staged_table_, staging_scratch_, host_ranges_;
     int host_range_count_ = 0;
     bool table_dirty_ = false;
