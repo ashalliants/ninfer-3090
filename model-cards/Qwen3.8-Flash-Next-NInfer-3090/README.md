@@ -261,7 +261,7 @@ is that of the local copy. Model code adapted from [Infernix](https://github.com
 - **MTP missed its target.** The goal was 1.2x Strata's MTP decode at 8K (134 tok/s); it reached
   111-113 tok/s, level with Strata (1.01x at 8K, 1.05x at 1K and 32K). The cost is in verifying each
   draft column: every extra column routes more experts.
-- **One request at a time by default.** `NINFER_CONCURRENCY=2` serves two lanes; the second request then
+- **One request at a time by default.** `NINFER_CONCURRENCY=N` serves up to eight lanes; only two are measured. With two, the second request
   decodes beside the first (plain, no MTP while both decode) instead of waiting. A burst of eight agent
   requests finished 6.5% sooner with a 19% lower mean time to first token. INT8 KV only.
 - **Slow first request** after a start with no saved expert state (above).

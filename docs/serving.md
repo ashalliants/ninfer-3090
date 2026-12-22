@@ -346,7 +346,7 @@ decode in the same rounds (plain, without MTP: speculation runs only while one r
 prefill calls run between the other lane's decode rounds, so it pauses for up to one call (about 1.7 s per
 4,096-token call). On the spike's eight-conversation agent burst it finished 6.5% sooner and cut the mean time to
 first token by 19%, which is less than the 1.15x aggregate decode the design aimed for
-([measurements](maintainer/flash-next-plan.md#pr-16-two-lanes)). One lane stays the default; three or more are refused.
+([measurements](maintainer/flash-next-plan.md#pr-16-two-lanes)). One lane stays the default; three to eight are accepted but have not been measured on this model.
 
 ### A default expert state
 

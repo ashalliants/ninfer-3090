@@ -392,7 +392,7 @@ std::string serve_usage_text(const char* argv0) {
            "and on by default, and --no-prefill-cublas turns it off; "
            "--no-prefill-cublas-projections keeps the attention and GDN input projections off that "
            "route\n"
-           "       Qwen3.8-Flash-Next (one or two requests at once, --kv-dtype int8; \"the same "
+           "       Qwen3.8-Flash-Next (one to eight requests at once, --kv-dtype int8; \"the same "
            "output\" below is what an option is designed to keep, not yet checked on a GPU): prefix "
            "reuse keeps "
            "checkpoints in pinned RAM (--host-context-mib, default 4096, 0 turns reuse off) or, with "
