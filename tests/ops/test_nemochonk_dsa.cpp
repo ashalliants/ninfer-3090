@@ -361,6 +361,8 @@ struct CallResult {
 // one (ref::SlotCache), which the reference test checks against the single-sequence oracle.
 struct Harness {
     std::string name;
+    bool shuffled_keys = false; // see column_order_case
+    std::vector<std::uint16_t> shuffle_base;
     bool kv_fp8, idx_fp8, tie_keys;
     std::int32_t top_k;
     Cache cache;
@@ -404,12 +406,22 @@ struct Harness {
                 const auto& p = patterns[static_cast<std::size_t>(c.col_pos[t] % 5)];
                 c.ik.insert(c.ik.end(), p.begin(), p.end());
             }
+        } else if (shuffled_keys) {
+            if (shuffle_base.empty()) { shuffle_base = random_bf16(kI, rng, 0.1f, 2.0f); }
+            for (std::size_t t = 0; t < T; ++t) {
+                std::shuffle(shuffle_base.begin(), shuffle_base.end(), rng);
+                c.ik.insert(c.ik.end(), shuffle_base.begin(), shuffle_base.end());
+            }
         } else {
             c.ik = random_bf16(T * kI, rng, -2.0f, 2.0f);
         }
         c.q  = random_bf16(T * kH * kD, rng, -4.0f, 4.0f);
         c.qi = random_bf16(T * kIH * kI, rng, -1.0f, 1.0f);
-        c.wi = random_bf16(T * kIH, rng, -1.0f, 1.0f);
+        c.wi = random_bf16(T * kIH, rng, shuffled_keys ? 0.1f : -1.0f, 1.0f);
+        if (shuffled_keys) {
+            const std::vector<std::uint16_t> level = random_bf16(T * kIH, rng, 0.1f, 1.0f);
+            for (std::size_t i = 0; i < c.qi.size(); ++i) { c.qi[i] = level[i / kI]; }
+        }
         for (auto b : c.v) { vmax = std::max(vmax, static_cast<double>(std::abs(from_bf16(b)))); }
         return c;
     }
@@ -544,13 +556,16 @@ void multi_lane_case(bool fp8, std::uint32_t seed) {
 
 // Column order: every column of a wide call has the bits of a call of that column alone, whatever runs beside it (a
 // verify call of several drafts and lanes against one decode step). 40 columns, enough for the tensor-core scoring a
-// call without column order takes.
-void column_order_case(std::uint32_t seed) {
-    Harness h("column order, 4 lanes x 10 columns", 4, 8192, true, true, 2048, false, seed);
+// call without column order takes. summation_ties: every indexer key is a shuffle of one vector and the queries are flat,
+// so the scores differ only by the order of their additions, and any other order selects other positions.
+void column_order_case(bool summation_ties, std::uint32_t seed) {
+    Harness h(summation_ties ? "column order, scores tied but for rounding" : "column order, 4 lanes x 10 columns", 4, 8192, true, !summation_ties, 2048,
+              false, seed);
+    h.shuffled_keys = summation_ties;
     if (!h.call({{0, 7000}, {1, 2100}, {2, 500}, {3, 2043}}, false, 1 << 20, false, "fill")) { return; }
     const CallData c = h.make({{0, 10}, {1, 10}, {2, 10}, {3, 10}});
     const CallResult all = h.launch(c, true, true, 1 << 20, 0, true);
-    bool ok              = h.check(c, all, h.name);
+    bool ok              = summation_ties || h.check(c, all, h.name); // the oracle cannot order such ties
     const auto part = [](const auto& v, std::size_t t, std::size_t n) {
         const auto at = v.begin() + static_cast<std::ptrdiff_t>(t * n);
         return std::decay_t<decltype(v)>(at, at + static_cast<std::ptrdiff_t>(n));
@@ -762,7 +777,8 @@ int main() {
     single_lane_case("BF16 KV + FP8 indexer, 37 + decode", false, true, {{37, true}, {1, true}}, 16, 4, false, 106);
     multi_lane_case(true, 201);
     multi_lane_case(false, 202);
-    column_order_case(203);
+    column_order_case(false, 203);
+    column_order_case(true, 204);
     graph_replay_case(301);
     std::printf("%s nemochonk_dsa\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
