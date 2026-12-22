@@ -665,7 +665,7 @@ void speculation() {
 }
 
 // The adaptive choice over synthetic timings: drafting at 2.5 tokens in 35 ms against one in 19 ms wins and runs
-// except for one plain round in every 24; at 1.6 tokens in 52 ms against one in 27 ms it loses and runs only as the
+// except for one plain round in every 32; at 1.6 tokens in 52 ms against one in 27 ms it loses and runs only as the
 // exploring round; a change of content flips it back.
 void draft_policy() {
     dsv4::DraftPolicy policy;

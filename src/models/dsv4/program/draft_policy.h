@@ -9,8 +9,9 @@
 // accepted (2.8 tokens in 35 ms against one in 19 ms). Neither the cost nor the acceptance is known in advance, so
 // the policy measures both: for each row count it keeps a moving average of each kind of round's time and tokens,
 // runs the kind that gives more tokens per millisecond, and every `explore_every` rounds runs the other kind once
-// so its estimate follows the content; an exploring round that beats the chosen kind's estimate is followed at once
-// by another, so a change of content switches within a few rounds. The first round of each kind and row count is not
+// so its estimate follows the content; an exploring round clearly faster than the chosen kind's estimate (by
+// `explore_again`: single rounds vary by a third either way) is followed at once by another, so a change of content
+// switches within a few rounds. The first round of each kind and row count is not
 // counted (a CUDA graph capture or a first touch of the experts). Each kind is tried before the comparison starts,
 // drafting first.
 
@@ -24,7 +25,8 @@ namespace ninfer::models::dsv4 {
 class DraftPolicy {
 public:
     struct Options {
-        std::uint32_t explore_every = 24;   // rounds of the chosen kind between two of the other
+        std::uint32_t explore_every = 32;   // rounds of the chosen kind between two of the other
+        double explore_again        = 1.15; // an exploring round this much faster than the chosen kind explores again
         double weight               = 0.2;  // the moving averages' weight of the newest round
     };
 
@@ -50,7 +52,8 @@ public:
         Estimate& e      = drafted ? p.speculative : p.plain;
         const Estimate& other = drafted ? p.plain : p.speculative;
         // An exploring round (the kind the estimates do not favour) that beats the favoured kind: explore again next.
-        if (e.counted != 0 && other.counted != 0 && e.rate() < other.rate() && ms > 0.0 && tokens / ms > other.rate()) {
+        if (e.counted != 0 && other.counted != 0 && e.rate() < other.rate() && ms > 0.0 &&
+            tokens / ms > options_.explore_again * other.rate()) {
             p.since_explore = options_.explore_every;
         }
         if (!e.warm) {
