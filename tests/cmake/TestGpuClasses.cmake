@@ -38,6 +38,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_context_store_binding_test
   ninfer_context_store_test
   ninfer_cooperative_kernels_env_test
+  ninfer_cuda_build_target_test
   ninfer_cuda_device_cache_test
   ninfer_dashboard_page_test
   ninfer_device_sync_invalid_test
