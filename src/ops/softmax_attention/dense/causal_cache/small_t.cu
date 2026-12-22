@@ -162,24 +162,13 @@ bool sm70_attn_wave_cap() {
     }();
     return enabled;
 }
-#if defined(NINFER_SM70)
-int sm70_device_sm_count() {
-    int device = 0;
-    int sms    = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
-        return 0;
-    }
-    return sms;
-}
-#endif
 // kVoltaVerifyHmmaSplits (20) is one wave of one CTA per SM on an 80-SM V100 with 4 KV heads. On a
 // 68-SM CMP 100-210 its 80 CTAs are 1.18 waves: 12 CTAs run a second, nearly empty wave that costs a
 // whole CTA duration. Take one wave of this device (SMs / 4 KV heads) instead: 20 on 80 SMs (no
-// change), 17 on 68. Prefer the caller's SM count when it passes one. NINFER_SM70_HMMA_SPLITS=N
+// change), 17 on 68. NINFER_SM70_HMMA_SPLITS=N
 // forces N (measurement), NINFER_SM70_ATTN_WAVE_CAP=0 restores 20. Defined in every build so the
 // (always-compiled) split-capacity call below resolves off sm_70 too.
-int sm70_hmma_splits(int sms_hint = 0) {
+int sm70_hmma_splits(int sms) {
     static const int forced = [] {
         if (const char* v = std::getenv("NINFER_SM70_HMMA_SPLITS")) {
             const int n = std::atoi(v);
@@ -189,11 +178,6 @@ int sm70_hmma_splits(int sms_hint = 0) {
     }();
     if (forced > 0) { return forced; }
     if (!sm70_attn_wave_cap()) { return static_cast<int>(kVoltaVerifyHmmaSplits); }
-#if defined(NINFER_SM70)
-    const int sms = sms_hint > 0 ? sms_hint : sm70_device_sm_count();
-#else
-    const int sms = sms_hint;
-#endif
     return sm70_hmma_splits_for_sm_count(sms);
 }
 } // namespace
@@ -251,7 +235,7 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
             // of 4 / 28 CTAs that costs a whole CTA duration. Cap the splits at one wave of this
             // device, but never below the page-table bound (no split above kCausalSmallTSplitKeys
             // keys). The device policy takes min(its tier, this), as the reducer does.
-            const int sms = multiprocessor_count > 0 ? multiprocessor_count : sm70_device_sm_count();
+            const int sms = multiprocessor_count;
             if (sms > 0) {
                 const int wave  = sm70_one_sequence_wave_splits(sms);
                 const int pages = div_up(static_cast<int>(envelope.max_visible_keys),
@@ -273,7 +257,7 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
             // must keep its existing split counts and output bits.
             if (cache_storage == KvCacheStorage::Int8Group64 && sm70_attn_wave_cap() &&
                 envelope.max_visible_keys > 8198) {
-                const int sms = multiprocessor_count > 0 ? multiprocessor_count : sm70_device_sm_count();
+                const int sms = multiprocessor_count;
                 if (sms > 0) {
                     const int lower = std::min(capacity, std::max(4, page_limit));
                     return causal_small_t_wave_filled_splits(
@@ -471,6 +455,7 @@ void causal_attention_small_t_launch(
 void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, float scale,
                                             const PagedKVLayerView& cache,
                                             CausalAttentionExecutionEnvelope envelope,
+                                            std::int32_t multiprocessor_count,
                                             Tensor& partial_acc, Tensor& partial_m,
                                             Tensor& partial_l, Tensor& out, cudaStream_t stream) {
     if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
@@ -495,6 +480,7 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, 
         .column_begin  = 0,
         .width         = q.ne[2],
         .batch_size    = 1,
+        .multiprocessor_count = multiprocessor_count,
     };
     const PagedKVBatchLayerView batch_cache = single_row_paged_kv_batch_view(cache);
     if (q.ne[1] == CausalD256H24Kv4::QHeads) {
