@@ -32,6 +32,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_chunked_reservation_test
   ninfer_stream_a8_registration_test
   ninfer_cli_dispatch_test
+  ninfer_kv_format_test
   ninfer_cli_options_test
   ninfer_context_cost_measure_test
   ninfer_context_cost_test

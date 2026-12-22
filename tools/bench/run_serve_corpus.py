@@ -32,13 +32,8 @@ SPECULATIVE_MODES = {
 }
 DEFAULT_MODES = ("mtp0", "mtp3")
 SAMPLING_MODES = ("stochastic", "greedy")
-KV_CACHE_NAMES = {
-    "bf16": "bf16",
-    "int8": "int8-group64",
-    "fp8": "fp8-e4m3-row256",
-    "nvfp4": "nvfp4",
-    "k8v4": "k8v4",
-}
+# The names of include/ninfer/kv_format.h, which the server log prints too.
+KV_FORMATS = ("bf16", "int8", "fp8", "rk8v4", "rk4v4", "nvfp4", "k8v4")
 
 SEEDS = (
     7632647173703958409,
@@ -318,7 +313,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True, help="campaign output directory")
     parser.add_argument("--port", type=int, default=8080, help="loopback serving port")
     parser.add_argument("--device", type=int, default=0, help="CUDA device index")
-    parser.add_argument("--kv-dtype", choices=tuple(KV_CACHE_NAMES), default="int8")
+    parser.add_argument("--kv-dtype", choices=KV_FORMATS, default="int8")
     return parser.parse_args(argv)
 
 
@@ -511,7 +506,7 @@ def validate_server_start(event: dict[str, Any], spec: RunSpec, device: int) -> 
         "max_context": 262144,
         "kv_capacity": 262144,
         "prefill_chunk": 1024,
-        "kv_cache": KV_CACHE_NAMES[spec.kv_dtype],
+        "kv_cache": spec.kv_dtype,
         "cuda_graph": True,
         "prefix_reuse": False,
         "speculative_backend": spec.speculative_backend,

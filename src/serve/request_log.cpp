@@ -1,4 +1,5 @@
 #include "serve/request_log.h"
+#include "ninfer/kv_format.h"
 #include "product/constraint_observation.h"
 #include "product/logging/pretty_format.h"
 #include "product/reasoning_loop_options.h"
@@ -129,26 +130,6 @@ Json requested_reasoning_effort_json(const std::optional<RequestedReasoningEffor
 std::string
 requested_reasoning_effort_text(const std::optional<RequestedReasoningEffort>& requested) {
     return requested ? std::string(requested_reasoning_effort_name(*requested)) : "default";
-}
-
-const char* kv_cache_name(ninfer::KvCacheStorage storage) {
-    switch (storage) {
-    case ninfer::KvCacheStorage::BFloat16:
-        return "bf16";
-    case ninfer::KvCacheStorage::Int8Group64:
-        return "int8-group64";
-    case ninfer::KvCacheStorage::Fp8E4M3Row256:
-        return "fp8-e4m3-row256";
-    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rotated-k8g64-v4g32";
-    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rotated-lloyd4g64-v4g32";
-    case ninfer::KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
 }
 
 const char* kv_capacity_mode_name(ninfer::KvCapacityMode mode) {
@@ -884,7 +865,7 @@ std::string format_server_start_json(
              {"pending_timeout_ms", engine_options.pending_timeout_ms},
              {"prefill_chunk", engine_options.prefill_chunk},
              {"log_stats_interval_ms", options.log_stats_interval_ms},
-             {"kv_cache", engine_options.kv_layers.empty() ? std::string(kv_cache_name(engine_options.kv_cache))
+             {"kv_cache", engine_options.kv_layers.empty() ? std::string(ninfer::kv_format_name(engine_options.kv_cache))
                                                            : ninfer::format_kv_layer_spec(engine_options.kv_layers)},
              {"vision", engine_options.enable_vision},
              {"cuda_graph", engine_options.use_cuda_graph},

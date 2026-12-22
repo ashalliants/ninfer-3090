@@ -1,6 +1,7 @@
 // Public-Op benchmark for full and device-count-prefix KV cache append contracts.
 // Cache encoding, launch geometry, and route selection remain private to the public wrappers.
 
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/kv_cache_append.h"
 
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,7 +41,6 @@ const double kRtx5090DramGBs                = bench::device_specs().dram_spec_gb
 
 enum class Mode : std::uint8_t { Full, Prefix, All };
 enum class FullGeometryChoice : std::uint8_t { Kv4, Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Int8, Fp8, Rk8V4, Rk4V4, Nvfp4, K8V4, All };
 enum class LayoutChoice : std::uint8_t { Paged, Cyclic, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
@@ -56,7 +57,7 @@ constexpr FullGeometry kFullKv2{"d256-kv2", 2};
 struct Options {
     Mode mode                        = Mode::All;
     FullGeometryChoice full_geometry = FullGeometryChoice::All;
-    KvChoice kv                      = KvChoice::All;
+    std::optional<KvCacheStorage> kv; // unset: every format
     LayoutChoice layout              = LayoutChoice::All;
     Execution execution              = Execution::Graph;
     CacheMode cache                  = CacheMode::Cold;
@@ -100,7 +101,7 @@ struct Result {
                  "error: %s\n"
                  "usage: ninfer_kv_cache_append_bench [--mode full|prefix|all] "
                  "[--full-geometry d256-kv4|d256-kv2|all] "
-                 "[--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|all] "
+                 "[--kv-dtype FORMAT|all] "
                  "[--layout paged|cyclic|all] [--tokens T,...] [--counts C,...] "
                  "[--cyclic-capacity 2048|4096] [--batch B] "
                  "[--context L] [--execution eager|graph|both] [--cache cold|warm|both] "
@@ -169,24 +170,10 @@ Options parse_options(int argc, char** argv) {
                 usage("--full-geometry expects d256-kv4, d256-kv2, or all");
         } else if (argument == "--kv-dtype") {
             const std::string_view value(next("--kv-dtype requires a value"));
-            if (value == "bf16")
-                options.kv = KvChoice::Bf16;
-            else if (value == "int8")
-                options.kv = KvChoice::Int8;
-            else if (value == "fp8")
-                options.kv = KvChoice::Fp8;
-            else if (value == "rk8v4")
-                options.kv = KvChoice::Rk8V4;
-            else if (value == "rk4v4")
-                options.kv = KvChoice::Rk4V4;
-            else if (value == "nvfp4")
-                options.kv = KvChoice::Nvfp4;
-            else if (value == "k8v4")
-                options.kv = KvChoice::K8V4;
-            else if (value == "all")
-                options.kv = KvChoice::All;
-            else
-                usage("--kv-dtype expects bf16, int8, fp8, rk8v4, rk4v4, nvfp4, k8v4, or all");
+            options.kv = ninfer::find_kv_format(value);
+            if (!options.kv && value != "all") {
+                usage(("--kv-dtype expects " + ninfer::kv_format_names() + "|all").c_str());
+            }
         } else if (argument == "--layout") {
             const std::string_view value(next("--layout requires a value"));
             if (value == "paged")
@@ -263,7 +250,7 @@ Options parse_options(int argc, char** argv) {
         usage("--profile requires one mode, one T, one execution, and one cache state");
     }
     if (options.profile && options.mode == Mode::Full &&
-        (options.full_geometry == FullGeometryChoice::All || options.kv == KvChoice::All)) {
+        (options.full_geometry == FullGeometryChoice::All || !options.kv)) {
         usage("full --profile requires one full geometry and one KV dtype");
     }
     if (options.profile && options.mode == Mode::Prefix &&
@@ -524,26 +511,6 @@ private:
 
 const char* mode_name(Mode mode) { return mode == Mode::Full ? "full" : "prefix"; }
 
-const char* storage_name(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::BFloat16:
-        return "bf16";
-    case KvCacheStorage::Int8Group64:
-        return "int8";
-    case KvCacheStorage::Fp8E4M3Row256:
-        return "fp8";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rk4v4";
-    case KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
-}
-
 const char* execution_name(Execution execution) {
     return execution == Execution::Eager ? "eager" : "graph";
 }
@@ -602,7 +569,7 @@ void report(const Result& result) {
                 "median=%8.3f us min=%8.3f us p95=%8.3f us "
                 "logical=%.0f physical=%.0f (K=%.0f V=%.0f) useful=%8.1f GB/s "
                 "(%5.1f%% of %.0f)\n",
-                mode_name(result.mode), result.geometry, storage_name(result.storage),
+                mode_name(result.mode), result.geometry, ninfer::kv_format_name(result.storage),
                 result.layout, result.batch, result.cyclic_capacity,
                 execution_name(result.execution), cache_name(result.cache), result.tokens,
                 result.committed, result.max_count, result.graph_nodes, result.graph_calls,
@@ -624,7 +591,7 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
               "median_us,min_us,p95_us\n";
     for (const Result& result : results) {
         output << mode_name(result.mode) << ',' << result.geometry << ','
-               << storage_name(result.storage) << ',' << result.layout << ',' << result.batch << ','
+               << ninfer::kv_format_name(result.storage) << ',' << result.layout << ',' << result.batch << ','
                << result.cyclic_capacity << ',' << execution_name(result.execution) << ','
                << cache_name(result.cache) << ',' << result.tokens << ',' << result.committed << ','
                << result.max_count << ',' << result.graph_nodes << ',' << result.graph_calls << ','
@@ -673,21 +640,11 @@ std::vector<FullGeometry> selected_geometries(FullGeometryChoice choice) {
     return {kFullKv4, kFullKv2};
 }
 
-std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
-    if (choice == KvChoice::Bf16) return {KvCacheStorage::BFloat16};
-    if (choice == KvChoice::Int8) return {KvCacheStorage::Int8Group64};
-    if (choice == KvChoice::Fp8) return {KvCacheStorage::Fp8E4M3Row256};
-    if (choice == KvChoice::Rk8V4) return {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64};
-    if (choice == KvChoice::Rk4V4) return {KvCacheStorage::RotatedLloyd4KeyInt4Value};
-    if (choice == KvChoice::Nvfp4) return {KvCacheStorage::Nvfp4Group16};
-    if (choice == KvChoice::K8V4) return {KvCacheStorage::Fp8KeyNvfp4Value};
-    return {KvCacheStorage::BFloat16,
-            KvCacheStorage::Int8Group64,
-            KvCacheStorage::Fp8E4M3Row256,
-            KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
-            KvCacheStorage::RotatedLloyd4KeyInt4Value,
-            KvCacheStorage::Nvfp4Group16,
-            KvCacheStorage::Fp8KeyNvfp4Value};
+std::vector<KvCacheStorage> selected_storages(std::optional<KvCacheStorage> choice) {
+    if (choice) { return {*choice}; }
+    std::vector<KvCacheStorage> all;
+    for (const ninfer::KvFormat& format : ninfer::kKvFormats) { all.push_back(format.storage); }
+    return all;
 }
 
 template <class Case>
@@ -774,7 +731,7 @@ int main(int argc, char** argv) {
                 const KvCacheStorage storage = storages.front();
                 FullCase data(geometry, storage, options.tokens.front(), options.context);
                 const std::string label = std::string("mode=full geometry=") + geometry.name +
-                                          " kv=" + storage_name(storage);
+                                          " kv=" + ninfer::kv_format_name(storage);
                 profile_case(data, label.c_str(), options, flush, stream);
             } else {
                 const bool cyclic = options.layout == LayoutChoice::Cyclic;
