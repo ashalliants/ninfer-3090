@@ -718,8 +718,20 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+std::size_t regex_contraction_end(std::string_view text, std::size_t at) {
+    if (at >= text.size() || text[at] != '\'') { return at; }
+    for (std::string_view suffix : {"s", "t", "re", "ve", "m", "ll", "d"}) {
+        if (ascii_ci_matches(text, at + 1, suffix)) { return at + 1 + suffix.size(); }
+    }
+    // (?i) folds by Unicode: U+017F LATIN SMALL LETTER LONG S matches s too (no other code point folds to one of these).
+    if (text.substr(at + 1, 2) == "\xc5\xbf") { return at + 3; }
+    return at;
+}
+
+bool regex_space(std::int32_t cp) noexcept { return uni::is_whitespace(cp) || cp == 0x85; }
+
 bool is_non_space_non_letter_non_number_cp(std::int32_t codepoint) noexcept {
-    return !uni::is_whitespace(codepoint) && !uni::is_letter(codepoint) &&
+    return !regex_space(codepoint) && !uni::is_letter(codepoint) &&
            !uni::is_number(codepoint);
 }
 
@@ -731,12 +743,8 @@ std::size_t minicpm_word_end(std::string_view text, std::size_t begin) {
     const std::size_t after_first  = begin + first.length;
     const std::int32_t cp          = first.value;
 
-    if (cp == '\'') {
-        constexpr std::string_view suffixes[] = {"s", "t", "re", "ve", "m", "ll", "d"};
-        for (std::string_view suffix : suffixes) {
-            if (ascii_ci_matches(text, after_first, suffix)) { return after_first + suffix.size(); }
-        }
-    }
+    const auto contraction = regex_contraction_end(text, begin);
+    if (contraction != begin) { return contraction; }
 
     const bool has_next     = after_first < text.size();
     const std::int32_t next = has_next ? qwen_codepoint_at(text, after_first).value : 0;
@@ -777,14 +785,14 @@ std::size_t minicpm_word_end(std::string_view text, std::size_t begin) {
         return end;
     }
 
-    if (uni::is_whitespace(cp)) {
+    if (regex_space(cp)) {
         std::size_t end              = begin;
         std::size_t last_begin       = begin;
         std::size_t last_newline_end = std::string_view::npos;
         std::size_t count            = 0;
         while (end < text.size()) {
             const uni::CodepointSpan value = qwen_codepoint_at(text, end);
-            if (!uni::is_whitespace(value.value)) { break; }
+            if (!regex_space(value.value)) { break; }
             last_begin = end;
             end += value.length;
             ++count;
@@ -940,9 +948,8 @@ bool inkling2_is_upper(std::int32_t cp) noexcept {
 bool inkling2_is_lower(std::int32_t cp) noexcept {
     return uni::is_mark(cp) || (uni::is_letter(cp) && !uni::is_upper_or_title_letter(cp));
 }
-bool inkling2_is_space(std::int32_t cp) noexcept { return uni::is_whitespace(cp) || cp == 0x85; }
 bool inkling2_is_other(std::int32_t cp) noexcept {
-    return !inkling2_is_space(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
+    return !regex_space(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
 }
 
 template <class Predicate>
@@ -955,21 +962,11 @@ std::size_t inkling2_run_end(std::string_view text, std::size_t at, Predicate&& 
     return at;
 }
 
-std::size_t inkling2_contraction_end(std::string_view text, std::size_t at) {
-    if (at >= text.size() || text[at] != '\'') { return at; }
-    for (std::string_view suffix : {"s", "t", "re", "ve", "m", "ll", "d"}) {
-        if (ascii_ci_matches(text, at + 1, suffix)) { return at + 1 + suffix.size(); }
-    }
-    // (?i) folds by Unicode: U+017F LATIN SMALL LETTER LONG S matches s too (no other code point folds to one of these).
-    if (text.substr(at + 1, 2) == "\xc5\xbf") { return at + 3; }
-    return at;
-}
-
 // Alternative 1 from `at` (after the optional prefix): U* L+ C?, or npos.
 std::size_t inkling2_lower_word(std::string_view text, std::size_t at) {
     const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
     if (upper_end < text.size() && inkling2_is_lower(qwen_codepoint_at(text, upper_end).value)) {
-        return inkling2_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
+        return regex_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
     }
     // U* gives back code points until L+ can start: the last code point of the run that is also in L.
     std::size_t last_lower = std::string_view::npos;
@@ -978,14 +975,14 @@ std::size_t inkling2_lower_word(std::string_view text, std::size_t at) {
         if (inkling2_is_lower(value.value)) { last_lower = p + value.length; }
         p += value.length;
     }
-    return last_lower == std::string_view::npos ? last_lower : inkling2_contraction_end(text, last_lower);
+    return last_lower == std::string_view::npos ? last_lower : regex_contraction_end(text, last_lower);
 }
 
 // Alternative 2 from `at`: U+ L* C?, or npos.
 std::size_t inkling2_upper_word(std::string_view text, std::size_t at) {
     const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
     if (upper_end == at) { return std::string_view::npos; }
-    return inkling2_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
+    return regex_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
 }
 
 std::size_t inkling2_word_end(std::string_view text, std::size_t begin) {
@@ -1024,7 +1021,7 @@ std::size_t inkling2_word_end(std::string_view text, std::size_t begin) {
     std::size_t count            = 0;
     while (end < text.size()) {
         const uni::CodepointSpan value = qwen_codepoint_at(text, end);
-        if (!inkling2_is_space(value.value)) { break; }
+        if (!regex_space(value.value)) { break; }
         last_begin = end;
         end += value.length;
         ++count;

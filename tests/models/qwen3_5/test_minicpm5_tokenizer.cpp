@@ -51,6 +51,9 @@ void test_split_boundaries() {
     vocab["123"] = 257;
     vocab["1234"] = 258;
     vocab["<s>"] = 259;
+    // Merges that would cross the long-s contraction and NEXT LINE boundaries.
+    vocab["¿t"] = 260;
+    vocab["!Â"] = 261;
     const auto pre = Json::parse(R"pre({
   "type": "Sequence",
   "pretokenizers": [
@@ -79,7 +82,7 @@ void test_split_boundaries() {
   ]
 })pre");
     const Json model = {{"type", "BPE"}, {"vocab", vocab},
-                        {"merges", Json::array({"1 2", "12 3", "123 4"})}};
+                        {"merges", Json::array({"1 2", "12 3", "123 4", "¿ t", "! Â"})}};
     const Json bos = {{"id", 259}, {"content", "<s>"}, {"special", true}, {"normalized", false},
                       {"single_word", false}, {"lstrip", false}, {"rstrip", false}};
     Json root = {{"model", model}, {"pre_tokenizer", pre}, {"added_tokens", Json::array({bos})}};
@@ -89,6 +92,10 @@ void test_split_boundaries() {
     const std::vector<int> expected{259, 257, '4', 256, '3'};
     if (tokenizer.encode("<s>1234123") != expected || tokenizer.decode(expected) != "<s>1234123") {
         throw std::runtime_error("MiniCPM5 digit split or overlapping BOS failed");
+    }
+    if (tokenizer.encode("'ſtop") != std::vector<int>{39, 197, 191, 't', 'o', 'p'} ||
+        tokenizer.encode("!\u0085!") != std::vector<int>{'!', 194, 133, '!'}) {
+        throw std::runtime_error("MiniCPM5 Unicode contraction or whitespace boundary failed");
     }
     root["pre_tokenizer"]["pretokenizers"][2]["use_regex"] = true;
     try {
