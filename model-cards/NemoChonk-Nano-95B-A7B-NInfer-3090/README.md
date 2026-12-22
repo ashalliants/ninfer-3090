@@ -40,8 +40,8 @@ The files are in NInfer's native `.ninfer` format. It is not a Transformers chec
 distribution or GGUF file, and it needs NInfer's executables with NemoChonk support: builds without it refuse
 the artifact at startup.
 
-**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only, no
-speculative decoding yet.
+**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only.
+Speculative decoding with its MTP layer is optional and off by default (see [Limits](#limits)).
 
 ## Performance
 
@@ -101,7 +101,7 @@ encoder (this artifact is text only).
 | Total size | 59,800,478,464 bytes (55.69 GiB) |
 | Container version | 3 |
 | Architecture | `NemoChonkForCausalLM` (text) |
-| Components | text, MTP (one layer; not used by the engine yet) |
+| Components | text, MTP (one layer; used with `--spec mtp`) |
 | Stored objects | 1,114 (1,110 tensors and 4 resources) |
 
 Keep both files in the same folder: the engine reads the `.part-0001` continuation as part of the model.
@@ -148,9 +148,13 @@ onto the model's low, high and max.
 
 ## Limits
 
-- Up to eight requests at once; more wait in the queue. Four at once share about the throughput of one.
+- Up to eight requests at once; more wait in the queue. On an RTX 3090 four at once give about 105 tok/s in total, one
+  alone 62.
 - Text only: the vision encoder is not converted.
-- No speculative decoding yet: the MTP layer is in the artifact but not used.
+- Speculative decoding with the MTP layer is off by default (`--spec mtp --draft-tokens 2` turns it on): on an RTX 3090
+  it gives one stream 63.6-64.6 tok/s instead of 61.0-61.3 on our test prompt (more or less by the text), and four at once 98 in total instead
+  of 102, with the same output. It drafts for one request at a time and needs the experts resident; when
+  they are read from the model file it stays off.
 - No constrained output (JSON schemas, grammars, a required or named `tool_choice`); such requests are refused
   with a message naming Mistral 5.
 

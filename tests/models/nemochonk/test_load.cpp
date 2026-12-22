@@ -146,7 +146,7 @@ void artifact_plan(const std::filesystem::path& path) {
     check(by_name.count("text/blocks/0/moe/router") == 0 && by_name.count("text/blocks/1/gdp/query") == 0, "no parameter of another kind");
     bool no_mtp = true;
     for (const auto& [name, p] : by_name) { no_mtp = no_mtp && name.rfind("mtp/", 0) != 0; }
-    check(no_mtp, "version one binds no MTP parameter");
+    check(no_mtp, "a plain load binds no MTP parameter");
 
     const auto& banks = plan.file_banks();
     check(banks.size() == 2, "one file bank per MoE block");
@@ -157,6 +157,32 @@ void artifact_plan(const std::filesystem::path& path) {
     check(plan.device_bytes() > 0, "the dense weights have a size");
     const std::uint64_t table_bytes = std::uint64_t(c.vocab_size) * c.hidden_size * 2;
     check(plan.pinned_bytes() >= table_bytes && plan.pinned_bytes() < table_bytes + (1U << 20), "the token embedding is the pinned part");
+
+    // With the MTP layer: its parameters, its bank after the MoE blocks', more device bytes.
+    check(nc::has_mtp(reader), "the fixture carries the MTP layer");
+    check(c.mtp.layers == 1 && c.mtp.depth == 3 && !c.mtp.kv_fp8 && c.mtp.indexer_fp8, "the MTP config is parsed");
+    const nc::LoadPlan with = nc::plan_load(reader, {.mtp = true});
+    std::map<std::string, nc::LoadPlan::Parameter> mtp_names;
+    for (const auto& p : with.parameters()) { mtp_names[p.name] = p; }
+    const auto has = [&](const std::string& name, std::vector<std::uint64_t> shape, ninfer::QType format, bool in_file = false) {
+        const auto it = mtp_names.find(name);
+        check(it != mtp_names.end() && it->second.shape == shape && it->second.format == format && it->second.in_file == in_file,
+              "MTP parameter " + name);
+    };
+    has("mtp/projection", {D, 2 * D}, QType::BF16);
+    has("mtp/embed_norm", {D}, QType::BF16);
+    has("mtp/final_norm", {D}, QType::BF16);
+    has("mtp/dsa/query", {c.attention.query_rows(), D}, QType::BF16);
+    has("mtp/indexer/key", {c.indexer.head_dim, D}, QType::BF16);
+    has("mtp/moe/shortcut_norm", {D}, QType::BF16);
+    has("mtp/moe/router", {c.moe.experts, D}, QType::BF16);
+    has("mtp/moe/experts", {c.moe.experts, c.moe.latent, c.moe.expert_intermediate}, QType::MXFP4, true);
+    check(mtp_names.count("mtp/moe/shortcut_read_logit") == 0, "the MTP layer has no wide-residual read");
+    check(with.weights().mtp.has_value() && !with.weights().mtp->moe.shortcut.logit.valid(), "the MTP weights are bound");
+    check(with.file_banks().size() == 3 && with.file_banks()[2].artifact_offset != banks[0].artifact_offset &&
+              with.file_banks()[2].artifact_offset != banks[1].artifact_offset,
+          "the MTP bank follows the MoE blocks' banks");
+    check(with.device_bytes() > plan.device_bytes(), "the MTP layer's dense weights take device memory");
 
     // The forward's memory plan: the DSA stores grow with the context, the workspace with the chunk.
     const auto small = nc::forward_bytes(c, {.max_context = 64, .max_chunk = 8});

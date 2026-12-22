@@ -119,13 +119,15 @@ std::size_t dsa_select_workspace_bytes(std::int32_t rows, std::int32_t max_keys)
  * `workspace` is U8 device memory of at least dsa_select_workspace_bytes(1, max_keys) bytes, 256-byte aligned; its
  * contents are scratch. Keys are read once per group for every run of consecutive columns of the same slot (a
  * prefill row's queries share each key read). Five launches per group of columns.
+ *
+ * column_order: every column's scores have the bits a call of that column alone gives (the tensor cores are not used).
  */
 void dsa_select(const Tensor& qi, const Tensor& wi, const DsaCache& cache, const Tensor& col_slot,
                 const Tensor& col_pos, std::int32_t top_k, std::int32_t max_keys, Tensor& workspace, Tensor& indices,
-                Tensor& counts, cudaStream_t stream);
+                Tensor& counts, cudaStream_t stream, bool column_order = false);
 
-/** dsa_attention's workspace for T columns with top_k = indices.ne[0] (0 when no split is used). */
-std::size_t dsa_attention_workspace_bytes(std::int32_t T, std::int32_t top_k);
+/** dsa_attention's workspace for T columns with top_k = indices.ne[0] (0 when no split is used); column_order as the call's. */
+std::size_t dsa_attention_workspace_bytes(std::int32_t T, std::int32_t top_k, bool column_order = false);
 
 /**
  * Sparse MQA over the selected keys, for each column t and head h (K, V of slot col_slot[t]):
@@ -142,8 +144,12 @@ std::size_t dsa_attention_workspace_bytes(std::int32_t T, std::int32_t top_k);
  * result rounded to BF16. counts[t] = 0 gives zeros. `workspace` is U8 of at least
  * dsa_attention_workspace_bytes(T, top_k) bytes (256-byte aligned): small T splits the keys over several blocks and
  * combines them. 1 <= top_k <= kDsaMaxTopK.
+ *
+ * How many keys a block sums depends on T, so a column's last bits depend on how many columns run with it. With
+ * column_order every column is summed as a call of that column alone sums it, whatever T is: decode and verify calls
+ * use it, so that a token's logits do not depend on the lanes or drafts beside it.
  */
 void dsa_attention(const Tensor& q, const DsaCache& cache, const Tensor& col_slot, const Tensor& indices,
-                   const Tensor& counts, Tensor& workspace, Tensor& out, cudaStream_t stream);
+                   const Tensor& counts, Tensor& workspace, Tensor& out, cudaStream_t stream, bool column_order = false);
 
 } // namespace ninfer::ops::nemochonk

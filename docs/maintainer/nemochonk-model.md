@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 62 tok/s for one stream, 105 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, MTP speculation opt-in with `--spec mtp`; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 62 tok/s for one stream, 105 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -142,9 +142,9 @@ NemoChonk is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend
 ## Runtime
 
 `ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type` `nemochonk_text`) and
-serves it with one to eight lanes (`--max-concurrency`, 4 when not given), no context cache and no
-speculation (the MTP layer is converted but not loaded). No speed figures are published yet: the first measurements
-(below, under Tests) ran beside other GPU work.
+serves it with one to eight lanes (`--max-concurrency`, 4 when not given) and no context cache. MTP speculation
+(`--spec mtp --draft-tokens 1-4`, [below](#mtp-speculation)) is off unless asked for: on an RTX 3090 its
+gain for one stream is small and depends on the text. Published speeds: [performance](../performance.md).
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
   `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
@@ -339,6 +339,12 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   256 heads and a 4 x 128 indexer) are checked at load (`check_kernel_support`). The DSA selection's workspace scores a
   call's columns in as few groups as fit in 256 MiB (every column of a chunk at the default 8,192 positions, 256 at
   262,144), since each group re-reads the slot's whole indexer-key store.
+- **One lane's bits, whatever runs beside it.** Every kernel of a decode call gives a column the bits it has alone, the
+  DSA mixers included: `dsa_select` and `dsa_attention` take `column_order` in decode calls, since the attention otherwise
+  sums more keys to a block the more columns it has, and FP32 sums depend on that. Until 2026-12-22 they did not, so
+  three or more lanes gave other last bits than one, and greedy answers parted: four 400-token answers served together
+  all differed from the same prompts served alone, and all four are the same text since
+  (`ninfer_nemochonk_dsa_test`, "column order").
 - **DSA top-k near ties.** The indexer scores a group of 16 or more columns on the tensor cores and smaller groups on
   the SIMT path, which sum in different FP32 orders, so a key whose score is nearly tied with the 2,048th may be
   selected for a token when it is decoded and not when the same token is prefilled (or the reverse). Decode and
@@ -349,7 +355,8 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   easily at the default context (above); 1 for every other model. An explicit `--max-concurrency` always wins.
 - **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
   (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4 (except
-  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec`,
+  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec` other than `mtp`, `--draft-tokens` without it,
+  `--spec mtp` with file-backed experts (served without speculation, with a log line),
   vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this route would
   ignore.
 - **Tests.** `ninfer_nemochonk_plan_test` (header only, host-only: the options, the lanes, the memory arithmetic and
@@ -432,8 +439,37 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
 - **Where four lanes lose.** A round of four different questions routes roughly 1,060 distinct records over the
   28 banks; with 4,950 frames 182 of them miss, 608 MB or about 23 ms of copies in a 47.5 ms round, part of it hidden behind the
   mixer. More VRAM for frames and predicting routes are the levers left.
-- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; MTP speculation (the
-  layer is in the artifact); decode rows folded into prefill steps; the PCIe levers above.
+- <a id="mtp-speculation"></a>**MTP speculation** (`--spec mtp --draft-tokens N`, N from 1 to 4; resident experts
+  only). The forward drafts with the MTP layer (`draft()`: argmax of the MTP head, chained N steps), verifies a row of
+  the last token and its drafts in one call (`verify()`: logits for every column, a GDP state snapshot after each
+  column) and rolls a row back to its accepted prefix (`keep()`); every call also runs the MTP layer's lag pass, which
+  stores its K/V for the positions just processed. The Program (shared with DeepSeek-V4) samples each verified column
+  in order with the request's own sampling and accepts a draft only when the sample equals it, so the output is the
+  one plain decoding gives, sampled or greedy. Rows under a grammar and rows with one token of budget left do not
+  draft. By default only a lone lane drafts (`ProgramOptions::drafting_rows`), its drafts end where their joint
+  probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`)
+  compares bursts of drafting and plain rounds and runs the kind that gives more tokens per millisecond. These decide
+  speed only. `--draft-tokens` is required; `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused, since nothing
+  here implements them. A draft call runs one depth for all its rows, no deeper than the context leaves each. Verify and
+  draft shapes keep at most two graphs per draft (`ForwardLimits::speculation_graphs`, set by the instance), and startup
+  reserves 16 MiB for each beside the decode graphs. When the experts are not resident the MTP layer is not loaded;
+  if a resident placement fails after the weights are loaded, startup runs once more without it. Tests: `ninfer_nemochonk_forward_test` (verify columns equal decode calls bit for bit, rollback,
+  checkpoints, draft logits against the fixture's golden), `ninfer_nemochonk_program_test` (a fake forward whose
+  drafts are wrong every third time: commits, budgets, cancellation, the policy), `ninfer_nemochonk_plan_test`.
+- **What MTP gains on an RTX 3090** (Windows, resident, 2026-12-22; `ninfer_nemochonk_decode_bench`, greedy). Verify and
+  draft calls run as CUDA graphs, one per shape, and verify calls guess the next block's records. One lane, a real prompt
+  (p0): 65-66.7 tok/s plain; two drafts 55.7 before the graphs and guesses and 69.2 after, one draft 67.9, three 62.3.
+  One later repeat with two drafts gave 50.1 and was never explained; two more on an idle card gave 69.4 and 68.7
+  against 65.3-65.4 plain. It depends on the text: on three other prompts two drafts
+  gave 68.7, 64.0 and 74.3 against 66.2, 68.4 and 65.1 plain. Four lanes lose (111 tok/s in total plain, 95 with one
+  draft): each verified column routes its own experts and brings its own misses.
+  Served (`ninfer-serve`, four lanes of 32,768, 400-token answers after a warm-up request, ABBA of two fresh sessions each,
+  peak 71 C, no throttling, no spill): one stream 63.6-64.6 tok/s with two drafts against 61.0-61.3 plain (at temperature
+  0.7: 63.1-63.3 against 61.1), and four different questions 98.2-98.6 in total against 102.3-102.7 (99.0-99.9 against
+  104.1-104.6). Four do not draft, so that loss is the price of having the layer loaded: its weights, state and graphs leave
+  4,265 records in VRAM instead of 4,468. Every text equals the plain one, sampled ones too. So MTP stays off
+  unless asked for.
+- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; decode rows folded into prefill steps; the PCIe levers above.
 
 ## Running the reference
 

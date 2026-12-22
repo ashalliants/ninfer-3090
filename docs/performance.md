@@ -50,6 +50,12 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 | resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
 | file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
+With `--spec mtp --draft-tokens 2` (off by default; 2026-12-22, two fresh sessions each, ABBA, the settings above, peak 71 C)
+one stream gives **64.6 tok/s** (63.6-64.6; 67.4-68.4 decode) against 61.0-61.3 without it in the same ABBA, and four at once
+98.2-98.6 in total against 102.3-102.7. At temperature 0.7: 63.1-63.3 against 61.1, and 99.0-99.9 against 104.1-104.6. The
+output is the same with and without it, and since the same day a request's output no longer depends on the requests
+decoded beside it.
+
 TTFT is 0.34 s for one 36-token prompt and 0.24-0.59 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
 fourth row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
 and all five 400-token answers were the same text in every session of the first four rows.

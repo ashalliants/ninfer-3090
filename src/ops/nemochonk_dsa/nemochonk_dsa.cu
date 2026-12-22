@@ -1088,8 +1088,9 @@ AttnPlan attention_plan(std::int64_t tokens, int top_k) {
     return p;
 }
 
-std::size_t attention_bytes(std::int64_t tokens, int top_k) {
-    const AttnPlan p = attention_plan(tokens, top_k);
+// A call in column order takes the partition of one column, whatever its width: the partial sums are the same.
+std::size_t attention_bytes(std::int64_t tokens, int top_k, bool column_order) {
+    const AttnPlan p = attention_plan(column_order ? 1 : tokens, top_k);
     if (p.splits == 1) { return 0; }
     const auto parts = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(p.splits) * kDsaHeads;
     return align256(parts * kDsaHeadDim * 4) + parts * 2 * 4;
@@ -1143,7 +1144,7 @@ std::size_t dsa_select_workspace_bytes(std::int32_t rows, std::int32_t max_keys)
 
 void dsa_select(const Tensor& qi, const Tensor& wi, const DsaCache& cache, const Tensor& col_slot,
                 const Tensor& col_pos, std::int32_t top_k, std::int32_t max_keys, Tensor& workspace, Tensor& indices,
-                Tensor& counts, cudaStream_t stream) {
+                Tensor& counts, cudaStream_t stream, bool column_order) {
     constexpr const char* op = "dsa_select";
     const std::int64_t T     = qi.ne[2];
     if (qi.dtype != DType::BF16 || !shape_is(qi, {kDsaIndexDim, kDsaIndexHeads, T}) || !qi.is_contiguous() ||
@@ -1181,7 +1182,7 @@ void dsa_select(const Tensor& qi, const Tensor& wi, const DsaCache& cache, const
     const std::int64_t rows = lo;
     const SelectLayout l    = select_layout(rows, max_keys);
     auto* base              = static_cast<std::uint8_t*>(workspace.data);
-    const bool tc_capable   = tensor_core_scores();
+    const bool tc_capable   = !column_order && tensor_core_scores(); // the tensor cores add in another order
 
     SelectArgs a{};
     a.qi            = static_cast<const bf16*>(qi.data);
@@ -1245,13 +1246,13 @@ void dsa_select(const Tensor& qi, const Tensor& wi, const DsaCache& cache, const
     }
 }
 
-std::size_t dsa_attention_workspace_bytes(std::int32_t T, std::int32_t top_k) {
+std::size_t dsa_attention_workspace_bytes(std::int32_t T, std::int32_t top_k, bool column_order) {
     if (T < 0 || top_k < 1 || top_k > kDsaMaxTopK) { reject("dsa_attention_workspace_bytes", "bad size"); }
-    return T == 0 ? 0 : attention_bytes(T, top_k);
+    return T == 0 ? 0 : attention_bytes(T, top_k, column_order);
 }
 
 void dsa_attention(const Tensor& q, const DsaCache& cache, const Tensor& col_slot, const Tensor& indices,
-                   const Tensor& counts, Tensor& workspace, Tensor& out, cudaStream_t stream) {
+                   const Tensor& counts, Tensor& workspace, Tensor& out, cudaStream_t stream, bool column_order) {
     constexpr const char* op = "dsa_attention";
     const std::int64_t T     = q.ne[2];
     if (q.dtype != DType::BF16 || !shape_is(q, {kDsaHeadDim, kDsaHeads, T}) || !q.is_contiguous() ||
@@ -1275,8 +1276,8 @@ void dsa_attention(const Tensor& q, const DsaCache& cache, const Tensor& col_slo
     check_columns(op, col_slot, "col_slot", T);
     const CacheView view = check_cache(op, cache, true, false);
     if (T == 0) { return; }
-    const AttnPlan plan    = attention_plan(T, static_cast<int>(top_k));
-    const std::size_t need = attention_bytes(T, static_cast<int>(top_k));
+    const AttnPlan plan    = attention_plan(column_order ? 1 : T, static_cast<int>(top_k));
+    const std::size_t need = attention_bytes(T, static_cast<int>(top_k), column_order);
     check_workspace(op, workspace, need);
 
     AttnArgs a{};

@@ -138,11 +138,16 @@ DenseFfnWeights bind_dense(Bindings& b, const TextConfig& c, const std::string& 
             b.matrix(prefix + "ffn/down", {h, f}, ops::NemochonkCode::Mxfp8, prefix + "ffn/activation")};
 }
 
-MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix) {
+// `wide`: the shortcut reads the wide residual (a block's MoE); else it is a plain RMSNorm (the MTP layer's).
+MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix, bool wide = true) {
     const std::uint64_t h = c.hidden_size, e = c.moe.experts, latent = c.moe.latent;
     const std::string p = prefix + "moe/", xs = prefix + "moe_input", xf = prefix + "ffn_input";
     MoeWeights out;
-    out.shortcut    = bind_reader(b, c, p + "shortcut_read_logit", p + "shortcut_norm");
+    if (wide) {
+        out.shortcut = bind_reader(b, c, p + "shortcut_read_logit", p + "shortcut_norm");
+    } else {
+        out.shortcut.norm = b.parameter(p + "shortcut_norm", {h});
+    }
     out.router      = b.parameter(p + "router", {e, h}, QType::BF16, xs);
     out.router_bias = b.parameter(p + "router_bias", {e}, QType::FP32);
     out.latent_down = b.parameter(p + "latent_down", {latent, h}, QType::BF16, xs);
@@ -182,6 +187,20 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
         if (plan.ffn == Ffn::Moe) { block.moe = bind_moe(b, c, prefix); }
         out.blocks.push_back(std::move(block));
     }
+    return out;
+}
+
+MtpWeights bind_mtp(Bindings& b, const TextConfig& c) {
+    const std::uint64_t h = c.hidden_size;
+    MtpWeights out;
+    out.embed_norm     = b.parameter("mtp/embed_norm", {h});
+    out.hidden_norm    = b.parameter("mtp/hidden_norm", {h});
+    out.projection     = b.matrix("mtp/projection", {h, 2 * h}, ops::NemochonkCode::Mxfp8, "mtp/input");
+    out.attention_norm = b.parameter("mtp/attention_norm", {h});
+    out.dsa            = bind_dsa(b, c, "mtp/");
+    out.ffn_norm       = b.parameter("mtp/ffn_norm", {h});
+    out.moe            = bind_moe(b, c, "mtp/", false);
+    out.final_norm     = b.parameter("mtp/final_norm", {h});
     return out;
 }
 
@@ -286,6 +305,10 @@ Model::~Model() = default;
 
 bool is_nemochonk(const artifact::Reader& reader) { return is_nemochonk_config(reader.directory()); }
 
+bool has_mtp(const artifact::Reader& reader) {
+    return reader.directory().components.contains("mtp") && reader.directory().bindings.contains("mtp/projection");
+}
+
 bool LoadOptions::coded_weights_by_default() {
     const char* v = std::getenv("NINFER_NEMOCHONK_CODED");
     return v == nullptr || std::string_view(v) != "0";
@@ -306,10 +329,17 @@ LoadPlan plan_load(const artifact::Reader& reader, const LoadOptions& options) {
         out->config.shared_intermediate = static_cast<std::uint32_t>(rows);
     }
     out->weights    = bind_text(bindings, out->config);
+    if (options.mtp) {
+        if (!has_mtp(reader) || out->config.mtp.layers != 1) { throw ArtifactError("this NemoChonk artifact has no MTP layer"); }
+        out->weights.mtp = bind_mtp(bindings, out->config);
+    }
     out->references = std::move(bindings.references);
     out->formats    = std::move(bindings.formats);
     for (const auto& block : out->weights.blocks) {
         if (block.moe) { out->file_banks.push_back(file_bank(reader, out->references.at(block.moe->experts.index), out->config)); }
+    }
+    if (out->weights.mtp) {
+        out->file_banks.push_back(file_bank(reader, out->references.at(out->weights.mtp->moe.experts.index), out->config));
     }
     out->coded = std::move(bindings.coded);
     for (auto& coded : out->coded) {

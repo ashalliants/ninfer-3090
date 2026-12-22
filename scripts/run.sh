@@ -770,7 +770,7 @@ case "$model_key/$profile" in
     # NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
     case "${NINFER_SPEC:-none}" in
       none) SPEC=none ;;
-      *) printf 'nemochonk has no speculative decoding yet: clear NINFER_SPEC (got %s)\n' "$NINFER_SPEC" >&2; exit 2 ;;
+      *) printf 'this launcher serves nemochonk without speculative decoding: clear NINFER_SPEC (got %s), or run ninfer-serve with --spec mtp --draft-tokens 2\n' "$NINFER_SPEC" >&2; exit 2 ;;
     esac
     case "${NINFER_CONCURRENCY:-4}" in
       [1-8]) LANES="${NINFER_CONCURRENCY:-4}" ;;

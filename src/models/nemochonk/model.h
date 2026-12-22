@@ -54,6 +54,7 @@ using FallbackCheck = std::function<void(std::uint64_t bytes)>;
 struct LoadOptions {
     // NINFER_NEMOCHONK_CODED=0 turns the coded matrices off. sm_70 has none: its BF16 linears sum in another order.
     bool coded_weights = coded_weights_by_default();
+    bool mtp = false; // bind the MTP draft layer
     [[nodiscard]] static bool coded_weights_by_default();
 };
 
@@ -71,7 +72,7 @@ public:
     [[nodiscard]] std::uint64_t device_bytes() const;
     // Bytes of the dense weights kept in pinned, mapped RAM (the token embedding).
     [[nodiscard]] std::uint64_t pinned_bytes() const;
-    // Each MoE block's bank, in MoE-block order (BlockPlan::moe_index).
+    // Each MoE block's bank, in MoE-block order (BlockPlan::moe_index), then the MTP layer's when it is bound.
     [[nodiscard]] const std::vector<ExpertBank>& file_banks() const;
     // The name, shape and format of every bound parameter, in binding order (for tests and diagnostics).
     struct Parameter {
@@ -135,8 +136,12 @@ private:
 // True when the artifact's text component is NemoChonk.
 [[nodiscard]] bool is_nemochonk(const artifact::Reader& reader);
 
+// True when the artifact carries the MTP draft layer (its mtp component).
+[[nodiscard]] bool has_mtp(const artifact::Reader& reader);
+
 // Binds every text parameter (dense weights on the device, the expert banks left in the file) and the frontend
-// resources, reading nothing but the resources. The MTP component, if the artifact has one, is not bound.
+// resources, reading nothing but the resources. LoadOptions::mtp binds the MTP draft layer too (its expert bank after the
+// MoE blocks'); an artifact without one is refused.
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, const LoadOptions& options = {});
 
 // Materializes a plan: the dense weights are read into device memory. `check` (may be empty) runs before any matrix falls

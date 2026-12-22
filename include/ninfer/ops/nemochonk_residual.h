@@ -60,4 +60,26 @@ void nemochonk_wide_read(const Tensor& streams, const Tensor& read_logit, const 
 void nemochonk_wide_write(Tensor& streams, const Tensor& update, const Tensor& write_logit,
                           const Tensor& retention_logit, float max_forget, cudaStream_t stream);
 
+/**
+ * Column copies chosen by device indices (so a captured graph may copy other columns on each replay; the MTP layer
+ * gathers its inputs and keeps each slot's last hidden this way). For i in [0, n):
+ *
+ *   dst[:, dst_index ? dst_index[i] : i] = src_index[i] >= 0 ? a[:, src_index[i]] : b[:, -1 - src_index[i]].
+ *
+ * a, b and dst are contiguous BF16 [D, *] with one D; src_index (and dst_index when given) contiguous I32 [n],
+ * n >= 1. An index outside its tensor's columns stops the kernel (trap). dst must not overlap a, b or the indices,
+ * and no two i may name one dst column. Exact copies; no workspace or state.
+ */
+void nemochonk_copy_columns(const Tensor& a, const Tensor& b, const Tensor& src_index, const Tensor* dst_index, Tensor& dst,
+                            cudaStream_t stream);
+
+/**
+ * How sure a draft head is of its picks: probability[t] = softmax(logits[:, t])[ids[t]] in FP32.
+ *
+ *   logits  FP32 [V, T] contiguous; ids I32 [T], each in [0, V) (outside: trap); probability FP32 [T] contiguous
+ *
+ * One block per column; no workspace or state. A column with a non-finite logit gives NaN or 0.
+ */
+void nemochonk_pick_probability(const Tensor& logits, const Tensor& ids, Tensor& probability, cudaStream_t stream);
+
 } // namespace ninfer::ops

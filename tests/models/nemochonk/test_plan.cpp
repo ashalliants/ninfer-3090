@@ -81,13 +81,36 @@ void options() {
     yield.max_concurrency                      = 4;
     yield.prefill_schedule.yield_remaining_ms = 5000;
     check(has(refusal([&] { (void)plan_nemochonk_options(yield); }), "--prefill-yield-remaining-ms"), "yielding a prefill (a pause) is refused");
-    EngineOptions spec4           = valid();
-    spec4.max_concurrency         = 4;
-    spec4.speculative.backend     = SpeculativeBackend::Mtp;
-    check(has(refusal([&] { (void)plan_nemochonk_options(spec4); }), "--spec"), "the single-lane route's other rules still hold with four lanes");
-    EngineOptions spec = valid();
-    spec.speculative.backend = SpeculativeBackend::Mtp;
-    check(has(refusal([&] { (void)plan_nemochonk_options(spec); }), "--spec"), "speculation (MTP comes later) is refused");
+    // --spec mtp: its own MTP layer, 1 to 4 drafts with --draft-tokens, with any number of lanes.
+    EngineOptions spec4       = valid();
+    spec4.max_concurrency     = 4;
+    spec4.speculative.backend = SpeculativeBackend::Mtp;
+    check(has(refusal([&] { (void)plan_nemochonk_options(spec4); }), "--draft-tokens 1 to 4"), "--spec mtp needs --draft-tokens, as the parsers do");
+    spec4.speculative.draft_tokens = 2;
+    check(plan_nemochonk_options(spec4).drafts == 2 && plan_nemochonk_options(spec4).lanes == 4, "--spec mtp drafts with four lanes too");
+    EngineOptions ngram                  = spec4;
+    ngram.speculative.ngram_draft_tokens = 15;
+    check(has(refusal([&] { (void)plan_nemochonk_options(ngram); }), "--ngram-draft-tokens"), "n-gram drafting is refused, not ignored");
+    for (int form = 0; form < 3; ++form) { // auto, off, a table
+        EngineOptions batch                       = spec4;
+        batch.speculative.mtp_batch_drafts_given = true;
+        batch.speculative.mtp_batch_drafts_off   = form == 1;
+        if (form == 2) { batch.speculative.mtp_batch_drafts = {2, 1}; }
+        check(has(refusal([&] { (void)plan_nemochonk_options(batch); }), "--mtp-batch-drafts"), "--mtp-batch-drafts is refused, not ignored");
+    }
+    check(plan_nemochonk_options(valid()).drafts == 0, "no --spec: no drafts");
+    EngineOptions spec            = valid();
+    spec.speculative.backend      = SpeculativeBackend::Mtp;
+    spec.speculative.draft_tokens = 3;
+    check(plan_nemochonk_options(spec).drafts == 3, "--draft-tokens sets the drafts");
+    spec.speculative.draft_tokens = 5;
+    check(has(refusal([&] { (void)plan_nemochonk_options(spec); }), "--draft-tokens 1 to 4"), "more than four drafts are refused");
+    EngineOptions other       = valid();
+    other.speculative.backend = SpeculativeBackend::DFlash2;
+    check(has(refusal([&] { (void)plan_nemochonk_options(other); }), "--spec mtp"), "other drafters are refused");
+    EngineOptions bare                  = valid();
+    bare.speculative.draft_tokens       = 2;
+    check(has(refusal([&] { (void)plan_nemochonk_options(bare); }), "needs --spec mtp"), "--draft-tokens without --spec is refused");
     EngineOptions vision = valid();
     vision.enable_vision = true;
     check(has(refusal([&] { (void)plan_nemochonk_options(vision); }), "--vision"), "vision is refused");

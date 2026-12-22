@@ -817,7 +817,7 @@ set "PROFILE=nemochonk"
 set "SPEC=none"
 if "%NINFER_SPEC%"=="" goto :nemochonk_spec_done
 if /i "%NINFER_SPEC%"=="none" goto :nemochonk_spec_done
-echo nemochonk has no speculative decoding yet: clear NINFER_SPEC ^(got %NINFER_SPEC%^) 1>&2
+echo this launcher serves nemochonk without speculative decoding: clear NINFER_SPEC ^(got %NINFER_SPEC%^), or run ninfer-serve with --spec mtp --draft-tokens 2 1>&2
 exit /b 2
 :nemochonk_spec_done
 set "LANES=4"
