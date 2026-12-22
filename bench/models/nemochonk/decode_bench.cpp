@@ -111,6 +111,7 @@ Args parse(int argc, char** argv) {
     if (a.lanes < 1 || a.lanes > nc::kMaxSlots) { throw std::invalid_argument("--lanes must be 1 to 8"); }
     if (a.verify != 0 && (a.lanes != 1 || !a.resident || a.verify > nc::kMaxDrafts + 1)) { throw std::invalid_argument("--verify T takes one lane, resident experts and T of 1 to 5"); }
     if (a.mtp != 0 && (!a.resident || a.mtp > nc::kMaxDrafts || a.verify != 0)) { throw std::invalid_argument("--mtp K takes resident experts, K of 1 to 4"); }
+    if (a.rounds < std::max(a.verify, 1U)) { throw std::invalid_argument("--rounds must be at least 1, and with --verify T at least T"); }
     if (a.mtp != 0) { a.greedy = true; }
     return a;
 }
@@ -373,8 +374,7 @@ int main(int argc, char** argv) try {
         if (args.verify != 0) { stepped.insert(stepped.end(), logits.begin(), logits.begin() + vocab); }
     }
     if (args.verify != 0) {
-        // The cost of a verify call that accepts everything: the same tokens, T to a call (eager, as calls of
-        // more than one column per row run).
+        // The cost of a verify call that accepts everything: the same tokens, T to a call.
         forward->restore(0, start);
         if (args.profile) {
             std::printf("profile of the rounds:\n");
