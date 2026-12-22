@@ -148,7 +148,11 @@ void default_date_is_today(const fi::CompiledChatTemplate& chat_template) {
     const std::string text = chat_template.render(hello(), {}).text;
     const std::time_t now  = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
     localtime_r(&now, &local);
+#endif
     char today[16];
     std::strftime(today, sizeof today, "%Y-%m-%d", &local);
     expect(text.find(std::string("\n\nCurrent date: ") + today + ".\n\n") != std::string::npos,
