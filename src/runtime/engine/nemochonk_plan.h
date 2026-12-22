@@ -66,11 +66,9 @@ inline constexpr std::uint64_t kNemochonkExpertVramHeadroomBytes = 1536ULL << 20
 // for the load, the Engine itself).
 inline constexpr std::uint64_t kNemochonkResidentHeadroomBytes = kDsv4HostReserveBytes;
 
-// --spec mtp: the drafts a decode round verifies after each lane's last token, when --draft-tokens gives none (two
-// measured best on the RTX 3090: 2.8 tokens a round where three reached 3.2 but cost more), and the most the forward
-// takes (models/nemochonk/execution/forward.h, kMaxDrafts).
-inline constexpr std::uint32_t kNemochonkDefaultDrafts = 2;
-inline constexpr std::uint32_t kNemochonkMaxDrafts     = 4;
+// --spec mtp --draft-tokens N: the most drafts a decode round verifies after each lane's last token (the forward's
+// limit: models/nemochonk/execution/forward.h, kMaxDrafts).
+inline constexpr std::uint32_t kNemochonkMaxDrafts = 4;
 
 struct NemochonkPlan : Dsv4Plan {
     std::uint32_t lanes = 1;
@@ -205,10 +203,14 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     }
     std::uint32_t drafts = 0;
     if (options.speculative.backend == SpeculativeBackend::Mtp) {
-        drafts = options.speculative.draft_tokens == 0 ? kNemochonkDefaultDrafts : options.speculative.draft_tokens;
-        if (drafts > kNemochonkMaxDrafts) {
+        drafts = options.speculative.draft_tokens;
+        if (drafts < 1 || drafts > kNemochonkMaxDrafts) {
             refuse("drafts 1 to " + std::to_string(kNemochonkMaxDrafts) + " tokens a round with --spec mtp: set --draft-tokens 1 to " +
                    std::to_string(kNemochonkMaxDrafts));
+        }
+        if (options.speculative.ngram_draft_tokens != 0) { refuse("does not draft n-gram copies: remove --ngram-draft-tokens"); }
+        if (options.speculative.mtp_batch_drafts_given || options.speculative.mtp_batch_drafts_off || !options.speculative.mtp_batch_drafts.empty()) {
+            refuse("measures by itself how many requests at once drafting pays for: remove --mtp-batch-drafts");
         }
     } else if (options.speculative.backend != SpeculativeBackend::None) {
         refuse("drafts with its own MTP layer only: use --spec mtp, or remove --spec");
