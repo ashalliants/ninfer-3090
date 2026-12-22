@@ -154,7 +154,9 @@ def main(argv: list[str] | None = None) -> int:
     save_file(weights, ckpt / "model.safetensors")
 
     artifact = out / "tiny.ninfer"
-    artifact.unlink(missing_ok=True)
+    # The converter refuses to replace an earlier run's output: the artifact and its .conversion.json report.
+    for stale in out.glob("tiny.ninfer*"):
+        stale.unlink()
     rc = convert(["--model", str(ckpt), "--recipe", "nanbeige", "--device", "cpu", "--out", str(artifact)])
     if rc not in (0, None):
         return int(rc)
