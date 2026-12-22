@@ -725,7 +725,7 @@ H100. NInfer runs it on one RTX 3090 from Mistral's own MXFP4 weights, converted
 ([model card](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090)): about 8.5 GB of dense weights
 stay on the card, and the 44.6 GiB of routed experts are pinned in RAM with the most-used cached in the VRAM left
 over. That takes about 50 GiB of free RAM at startup, so close WSL and other large programs on a 64 GB machine. With
-less, each expert is kept in VRAM or in RAM (about 40 GiB), or the server pins what fits and reads the rest from the
+less than about 45 GiB, each expert is kept in VRAM or in RAM (about 40 GiB), or the server pins what fits and reads the rest from the
 model file when they are routed: slower, and a reason to keep the model on an NVMe drive.
 
 ```

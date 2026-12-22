@@ -80,8 +80,8 @@ encoder (this artifact is text only).
 - **GPU**: one RTX 3090 (24 GB, `sm_86`). About 8.5 GB of dense weights live on the card (the 1.5 GiB token
   embedding is in pinned RAM), with the attention state and a working area; what is left holds the most-used experts.
 - **Routed experts**: 44.6 GiB, all pinned in RAM, with the most-used also in VRAM (about 11 GiB).
-- **RAM**: 64 GB, with about 50 GiB free at startup, for the figures above (close WSL and other large programs). With
-  about 40 GiB free each expert is in VRAM or in RAM instead, which is slower (37 tok/s for one stream, 50 for
+- **RAM**: 64 GB, with about 50 GiB free at startup, for the figures above (close WSL and other large programs); down
+  to about 45 GiB a few experts live in VRAM only, at the same speed. With about 40 GiB free each expert is in VRAM or in RAM instead, which is slower (37 tok/s for one stream, 50 for
   four). With less, the server pins what fits and reads the rest from
   the model file when they are routed (partial residency, a little slower); when it cannot pin even about
   3.3 GiB beside its headroom it reads every expert through a pinned RAM cache (8 GiB by default, `--expert-cache-mib`), which a 32 GB machine can run.

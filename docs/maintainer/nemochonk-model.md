@@ -219,16 +219,21 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   which and why (`[nemochonk] routed experts: ...`); `NINFER_NEMOCHONK_EXPERTS=auto|resident|file` (auto by default)
   forces one, and a forced `resident` that does not fit is refused, naming the variable, `--ram-headroom-mib` and the
   numbers.
-  - **Resident, inclusive** (when the RAM can pin every record beside the headroom: about 50 GiB free with the pinned
-    embedding). Every record has a home in pinned, mapped RAM and the device frames are a cache of the homes, run by the
+  - **Resident, inclusive** (when the RAM can pin every record beside the headroom, about 50 GiB free with the pinned
+    embedding, or all but `ExpertPlacement::max_homeless` of them, about 45 GiB). Every record has a home in pinned, mapped RAM and the device frames are a cache of the homes, run by the
     device (`ops::nemochonk_cache_experts`, from `ResidentExperts::stage` after each MoE block's router). One block marks
     the call's distinct routed records, adds one to each one's use count (decayed with a half-life of 128 calls),
     and gives each one without a frame the frame of the lowest count / age among those the call does not route; the
     record that leaves is read from its home again, so nothing is copied back. A fixed grid then copies the
     missing records home -> frame. So a miss crosses PCIe once and every routed record is in a frame when the experts
     run. There is no host policy, no move between calls and no table upload, `before_call` and `after_call` do nothing, and
-    the frames start empty. 512 to 8,192 frames (`kNemochonkCacheMaxFrames`). A pin that fails part way falls
-    back to the exclusive placement in what was pinned.
+    the frames start empty. 512 to 8,192 frames (`kNemochonkCacheMaxFrames`).
+    Records may lack a home, up to half the frames: such a record stays in a frame, and when it is the one to leave it
+    takes over the home of the most-used cached record (its bytes are copied there), which stays instead. That is there
+    because the Windows driver now and then (about one start in ten here) refuses the last pinned chunks, at 42-44 GiB with 6-9 GiB of
+    RAM available; retrying for 10 s and smaller chunks did not help. After a refusal two chunks are given back, since
+    a 4 MiB pin that followed was refused as well. 1,000 and 1,800 records without a home cost nothing measurable (four
+    lanes 57.1 and 58.1 ms a round against 58.4). With more missing it is the exclusive placement in what was pinned.
     On routes recorded from four real prompts (bench `--routes`, 512 rounds, 3,600 frames) LRU misses 56 of one
     lane's 280 routed records a round, qwen4_exp's LFRU 51, this score 49 and Belady's optimal policy 24; for four lanes
     308, 277, 278 and 133 of 1,059. 26 scoring formulas over counts and ages landed within 4% of each other, so only

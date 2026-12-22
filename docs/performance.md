@@ -23,7 +23,8 @@ Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged.
 live on the card (the 1.5 GiB token embedding is in pinned RAM). All 44.6 GiB of routed experts are pinned in RAM and
 the VRAM left over is a cache of them that the GPU runs itself: after a MoE block's router, each routed record that
 is not in VRAM is copied once, straight into the place of the record least worth keeping (its RAM copy is still
-there, so nothing is copied back). A decode round is one CUDA graph with no host synchronization. With less free RAM
+there, so nothing is copied back). A decode round is one CUDA graph with no host synchronization. With a little
+less free RAM (down to about 45 GiB) some records live in VRAM only, at the same speed; with less than that
 each record is in VRAM or in RAM and moves between the two (the second row below); with less still, the startup pins
 what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
 experts are read through a pinned file cache.
