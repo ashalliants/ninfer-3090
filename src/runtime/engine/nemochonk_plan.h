@@ -53,7 +53,7 @@ enum class NemochonkExpertMode : std::uint8_t { Auto, Resident, File };
 // records taking their frames are still being copied. The moves run at about half this a call
 // (ResidentExpertOptions: 256 keeps up with its 128 moves).
 inline constexpr std::uint32_t kNemochonkSpareSlots = 256;
-// Device memory one captured decode graph is planned at (one per lane count).
+// Device memory one captured call graph is planned at (ForwardLimits::graphs() of them).
 inline constexpr std::uint64_t kNemochonkGraphBytes = 16ULL << 20;
 // VRAM left free once the expert frames are allocated, for the desktop and the driver: serving takes about 200 MiB more after
 // that (graphs, kernel scratch; the checkpoints are counted apart), so about 1 GiB really stays free.

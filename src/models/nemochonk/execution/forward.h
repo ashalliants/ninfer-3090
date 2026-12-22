@@ -60,8 +60,8 @@
 // allocations repeat call for call, and every grid and workspace depends only on B and on host values fixed for the
 // forward: such a call passes the slot capacity (max_context) to dsa_select as max_keys instead of its rows' own
 // bound, so one graph serves every position. Prefill and mixed calls run eagerly, as does every call in file-backed
-// mode. A verify call is captured per rows, columns and longest row in the same way (at most 24 such shapes) and a draft
-// call per rows and depth. NINFER_NEMOCHONK_PROFILE=1 times the stages of decode calls.
+// mode. A verify call is captured per rows, columns and longest row in the same way and a draft call per rows and
+// depth, at most ForwardLimits::speculation_graphs of them; further shapes run eagerly. NINFER_NEMOCHONK_PROFILE=1 times the stages of decode calls.
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -85,11 +85,18 @@ inline constexpr std::int32_t kTensorCoreColumns = 64;
 // The largest chunk one call takes (it sizes the workspace).
 inline constexpr std::uint32_t kMaxChunk = 2048;
 
+// The most graphs verify and draft calls keep between them unless ForwardLimits says otherwise.
+inline constexpr std::uint32_t kMaxSpeculationGraphs = 56;
+
 struct ForwardLimits {
     std::uint32_t max_context = 0; // positions each slot's DSA stores hold
     std::uint32_t max_chunk   = 0; // tokens one prefill row takes, at most kMaxChunk
     std::uint32_t slots       = 1; // sequences held at once (the lanes), 1 to kMaxSlots
     std::uint32_t drafts      = 0; // MTP: the most drafts a verify row carries, 0 to kMaxDrafts (0: no MTP)
+    // MTP: the verify and draft shapes that run as CUDA graphs; any further shape runs eagerly.
+    std::uint32_t speculation_graphs = kMaxSpeculationGraphs;
+    // The graphs the forward ever holds, for the caller's memory plan: a decode graph per row count and those.
+    [[nodiscard]] std::uint32_t graphs() const noexcept { return slots + (drafts != 0 ? speculation_graphs : 0); }
     // The tokens a verify call takes at most: a row of the last token and its drafts per slot.
     [[nodiscard]] std::uint32_t verify_columns() const noexcept { return drafts != 0 ? slots * (drafts + 1) : 0; }
     // The columns one call takes: the widest prefill row, a decode round (one column per slot), a verify call.

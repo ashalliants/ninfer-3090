@@ -530,7 +530,7 @@ int main() {
         check(resident.keys() == (config.moe_blocks() + 1) * config.moe.experts, "MTP: the MTP layer's bank is resident too");
         resident.allocate(resident.keys() / 4);
         resident.load([](std::uint64_t, std::uint64_t) {}, stream);
-        nc::Forward mf(*mtp_model, resident, {.max_context = 128, .max_chunk = kChunk, .slots = kSlots, .drafts = 2}, stream);
+        nc::Forward mf(*mtp_model, resident, {.max_context = 128, .max_chunk = kChunk, .slots = kSlots, .drafts = 2, .speculation_graphs = 3}, stream);
         check(mf.max_drafts() == 2, "MTP: two drafts a verify row");
         const std::size_t vocab = config.vocab_size;
         const auto draft = [&](std::int32_t slot, std::int32_t next, std::int32_t depth, std::vector<std::int32_t>* ids = nullptr) {
@@ -597,6 +597,18 @@ int main() {
             mf.keep(1, 1);
         } catch (const std::invalid_argument&) { again = true; }
         check(again, "MTP: keep() of a row already kept is refused");
+
+        // Two draft shapes and a verify of three tokens took the three graphs: a verify of two stays eager however often it runs.
+        check(nc::ForwardLimits{.slots = kSlots, .drafts = 2, .speculation_graphs = 3}.graphs() == kSlots + 3 && nc::ForwardLimits{.slots = kSlots}.graphs() == kSlots,
+              "MTP: the graphs the limits plan for");
+        for (int i = 0; i < 3; ++i) {
+            const std::int32_t pair[2] = {probe, probe};
+            const nc::ForwardRow more{.slot = 1, .start = mf.position(1), .tokens = pair};
+            (void)mf.verify({&more, 1});
+            check(!mf.last_call_graphed(), "MTP: a shape past the limit runs eagerly");
+            mf.keep(1, 2);
+        }
+        check(mf.graphs_captured() <= std::int32_t(kSlots) + 3, "MTP: never more graphs than the limits plan for");
 
         // A checkpoint carries the slot's last hidden: restored, the next draft is the one taken after the prompt.
         mf.restore(0, after_prompt);

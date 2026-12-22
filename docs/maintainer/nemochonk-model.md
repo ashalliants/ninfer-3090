@@ -450,7 +450,10 @@ gain for one stream is small and depends on the text. Published speeds: [perform
   probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`)
   compares bursts of drafting and plain rounds and runs the kind that gives more tokens per millisecond. These decide
   speed only. `--draft-tokens` is required; `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused, since nothing
-  here implements them. Tests: `ninfer_nemochonk_forward_test` (verify columns equal decode calls bit for bit, rollback,
+  here implements them. A draft call runs one depth for all its rows, no deeper than the context leaves each. Verify and
+  draft shapes keep at most two graphs per draft (`ForwardLimits::speculation_graphs`, set by the instance), and startup
+  reserves 16 MiB for each beside the decode graphs. When the experts are not resident the MTP layer is not loaded;
+  if a resident placement fails after the weights are loaded, startup runs once more without it. Tests: `ninfer_nemochonk_forward_test` (verify columns equal decode calls bit for bit, rollback,
   checkpoints, draft logits against the fixture's golden), `ninfer_nemochonk_program_test` (a fake forward whose
   drafts are wrong every third time: commits, budgets, cancellation, the policy), `ninfer_nemochonk_plan_test`.
 - **What MTP gains on an RTX 3090** (Windows, resident, 2026-12-22; `ninfer_nemochonk_decode_bench`, greedy). Verify and

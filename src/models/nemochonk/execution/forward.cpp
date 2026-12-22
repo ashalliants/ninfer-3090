@@ -436,16 +436,14 @@ struct Forward::Impl {
     }();
     // Call graphs (resident mode): one per shape, captured on the shape's second call and replayed after. Decode and
     // verify calls by rows, columns and longest row (a decode call: columns = rows), draft calls by rows and depth. How
-    // the columns fall on the rows is device metadata. Beyond kMaxVerifyGraphs a new verify shape runs eagerly.
+    // the columns fall on the rows is device metadata. Beyond limits.speculation_graphs a new verify or draft shape runs eagerly.
     bool graphs = false;
     struct CallGraph {
         bool warmed          = false; // an eager call of this shape has run
         cudaGraphExec_t exec = nullptr;
     };
-    static constexpr std::size_t kMaxVerifyGraphs = 24;
     std::array<CallGraph, kMaxSlots> decode_graphs{};
-    std::map<std::array<std::int32_t, 3>, CallGraph> verify_graphs;
-    std::array<std::array<CallGraph, kMaxDrafts>, kMaxSlots> draft_graphs{};
+    std::map<std::array<std::int32_t, 3>, CallGraph> speculation_graphs; // {rows, columns, max_len}, a draft call {rows, depth, 0}
     cudaStream_t capture_stream = nullptr;
     std::uint64_t warmup_calls = 0;
     bool graphed = false; // the last call ran as a graph
@@ -692,18 +690,17 @@ struct Forward::Impl {
 
     template <class Visit> void each_graph(const Visit& visit) {
         for (CallGraph& g : decode_graphs) { visit(g); }
-        for (auto& [shape_key, g] : verify_graphs) { visit(g); }
-        for (auto& depths : draft_graphs) {
-            for (CallGraph& g : depths) { visit(g); }
-        }
+        for (auto& [shape_key, g] : speculation_graphs) { visit(g); }
     }
     // The graph of a decode or verify call of this shape (null: it runs eagerly).
     CallGraph* step_graph(const CallShape& call, bool verify) {
         if (!verify) { return &decode_graphs[std::size_t(call.rows - 1)]; }
-        const std::array<std::int32_t, 3> key{call.rows, call.columns, call.max_len};
-        const auto found = verify_graphs.find(key);
-        if (found != verify_graphs.end()) { return &found->second; }
-        return verify_graphs.size() < kMaxVerifyGraphs ? &verify_graphs[key] : nullptr;
+        return speculation_graph({call.rows, call.columns, call.max_len});
+    }
+    CallGraph* speculation_graph(const std::array<std::int32_t, 3>& key) {
+        const auto found = speculation_graphs.find(key);
+        if (found != speculation_graphs.end()) { return &found->second; }
+        return speculation_graphs.size() < limits.speculation_graphs ? &speculation_graphs[key] : nullptr;
     }
 
     // Runs `body`, which enqueues a call's device work on this->stream: as its shape's graph, or eagerly without one and
@@ -1330,7 +1327,7 @@ void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::i
             tokens = ids;
         }
     };
-    s.launch(s.graphs ? &s.draft_graphs[std::size_t(B - 1)][std::size_t(depth - 1)] : nullptr, body);
+    s.launch(s.graphs ? s.speculation_graph({B, depth, 0}) : nullptr, body);
     s.resident->after_call(B, stream);
     call_end.ended = true;
     std::vector<std::int32_t> ids(std::size_t(kMaxDrafts) * L * 2);
