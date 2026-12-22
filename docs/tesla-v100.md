@@ -482,6 +482,29 @@ Operator medians in microseconds, **off → on**. Lower is faster. Each cell use
 | 4 / 4 | 238.6 → 132.1 | 482.3 → 342.0 | 753.7 → 656.4 | 1785.9 → 1645.6 | 3978.2 → 3885.1 |
 | 4 / 8 | 280.6 → 158.7 | 562.2 → 472.1 | 1022.0 → 861.2 | 2305.0 → 2323.5 | 5455.9 → 5376.0 |
 
+**Bonsai 2.5 27B serving on the same build and card.** Fresh processes with the switch
+on, off, off, on. Each used MTP3, INT8 KV, 65,536 context, two lanes configured, one active,
+a 2,048-token prefill chunk and no host cache or extra device state slots. After a warmup,
+the model wrote sorting tutorials for seeded records. Prompts contained 2,049, 17,409 and
+46,083 tokens, all uncached. Each generated 256 greedy tokens with thinking disabled. Rates
+count 255 tokens from first visible text to stream completion. The 2K row takes the median of
+three requests per process. The longer rows each use one request per process.
+
+Served decode in tokens/s by process, in run order. The change compares the means of the two legs per setting.
+
+| Prompt × streams | On | Off | Off | On | Change |
+|---|---:|---:|---:|---:|---:|
+| 2K × 1 | 83.0 | 82.3 | 82.3 | 82.5 | +0.5% |
+| 17K × 1 | 70.8 | 71.3 | 71.4 | 71.4 | -0.3% |
+| 45K × 1 | 59.2 | 59.1 | 59.2 | 59.2 | +0.2% |
+
+The five visible replies matched across all processes. Individual 2K rates ranged from
+80.7–84.2 tok/s. Small differences from two runs per setting do not establish a speedup.
+The previous run on `d51c54c80` recorded thermal slowdown in its last two legs and was
+excluded. This repeat started each server at or below 55 °C and the longest prompt at or
+below 65 °C. Four-second sampling recorded 78 power-limited samples, a peak of 78 °C
+and no thermal slowdown.
+
 ### Ternary Bonsai 2.5 27B
 
 Tesla V100-PCIE-32GB, 200 W limit, CUDA 12.9, 2026-11-30, the published artifact

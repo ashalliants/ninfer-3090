@@ -64,6 +64,14 @@ logprobs) 0.0100 against master's 0.0153; a 190-item task set (GSM8K, AIME25, to
 Returning an edited file is faster too: a copy round now verifies up to 15 copied tokens instead of 7 (every op on the `sm_70` verify path is column-exact to 16; `ninfer_qwen4_exp_ngram_copy_test` passes at 15 with ids identical to plain decoding). Q5_K/Q6_K, router flags (DFlash2 + MTP + n-gram copies), greedy, 1,024 tokens, A B B A: an edited Python file **437-439 tok/s** against 280-297 and an edited shell script **532-537** against 330-344, byte-identical output.
 Details in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an RTX 3090 build takes master's code).
 
+## INT8 attention split caps on Volta (2026-12-22)
+
+On an 80-SM V100 PCIe at 150 W, Bonsai 2.5 27B with MTP3 and INT8 KV served one sorting
+tutorial request at a time. The default attention split caps gave 82.5–83.0 tok/s at 2K
+(per-process medians), 70.8–71.4 at 17K and 59.2 at 45K. The largest operator
+gains were at multiple rows. This experiment measured single-stream serving only.
+See the [split sweep and serving comparison](tesla-v100.md#int8-attention-split-caps-on-an-80-sm-v100).
+
 ## Qwen3.5-family frontend: follow-up questions resume at the end of the history (2026-12-16, Tesla V100)
 
 The frontend now offers the end of the history before a final user message as a cache boundary (from
