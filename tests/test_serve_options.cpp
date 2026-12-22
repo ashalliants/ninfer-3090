@@ -796,6 +796,9 @@ int main() {
     const ServeOptions k8v4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    const ServeOptions k8i4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8i4"});
+    failures += check(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value,
+                      "--kv-dtype k8i4 did not select asymmetric K8I4 KV");
     {
         // A per-layer INT8-family spec: runs FORMATxCOUNT in layer order, canonicalised by
         // format_kv_layer_spec, with the MTP cache at int8; a uniform spec is the plain format.

@@ -86,7 +86,7 @@ std::string usage_text() {
            "        | --kld-base <llama.kld> [--chunks N] [--decode-window T])\n"
            "       [--kld-write <out.kld>]\n"
            "       [--context N] [--stride N] [--device N]\n"
-           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer runs, e.g. rk4v4x8,int8x8>]\n"
+           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|k8i4|<per-layer runs, e.g. rk4v4x8,int8x8>]\n"
            "       [--kv-value-means auto|off|FILE] [--write-kv-value-means FILE]\n"
            "       (--kv-value-means centres rk8v4/rk4v4 values with the model's bundled means\n"
            "        (auto, the default), none (off) or a means file; --write-kv-value-means\n"
@@ -190,8 +190,10 @@ Options parse_options(int argc, char** argv) {
                 out.kv = ninfer::KvCacheStorage::Nvfp4Group16;
             } else if (dtype == "k8v4") {
                 out.kv = ninfer::KvCacheStorage::Fp8KeyNvfp4Value;
+            } else if (dtype == "k8i4") {
+                out.kv = ninfer::KvCacheStorage::Int8KeyInt4Value;
             } else {
-                usage_error("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, nvfp4, or k8v4");
+                usage_error("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, nvfp4, k8v4, or k8i4");
             }
         } else if (option == "--kv-value-means") {
             out.kv_value_means = std::string(value("--kv-value-means"));
@@ -272,6 +274,8 @@ std::string kv_name(ninfer::KvCacheStorage value) {
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case ninfer::KvCacheStorage::Int8KeyInt4Value:
+        return "k8i4";
     }
     throw std::logic_error("unknown KV dtype");
 }

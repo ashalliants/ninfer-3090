@@ -147,6 +147,8 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) {
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case ninfer::KvCacheStorage::Int8KeyInt4Value:
+        return "k8i4";
     }
     return "unknown";
 }

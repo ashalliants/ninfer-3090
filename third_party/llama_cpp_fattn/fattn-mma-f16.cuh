@@ -128,6 +128,12 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 128, 2,  32, 128, 128,  64, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 128, 2,  32, 128, 128,  64, 1, false);
 
+    // ninfer: D128 (128/128) likewise has no Volta entry above, so it fell through to the
+    // Ampere table, whose Q_in_reg=true no genuine Volta entry uses. Spell the Volta shape
+    // out (nstages_target is moot without cp.async, which Volta lacks); same batching as the
+    // Ampere (128,128,32) case.
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 1, false);
+
     // TODO tune specifically for Volta
     return ggml_cuda_fattn_mma_get_config_ampere(DKQ, DV, ncols);
 }

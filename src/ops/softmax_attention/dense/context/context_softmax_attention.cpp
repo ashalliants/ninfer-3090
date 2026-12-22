@@ -13,14 +13,25 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kHeadDim = 128;
-constexpr std::int32_t kQHeads  = 32;
-constexpr std::int32_t kKVHeads = 8;
-constexpr float kExpectedScale  = 0.08838834764831844055f;
+constexpr std::int32_t kHeadDim     = 128;
+constexpr std::int32_t kQHeads      = 32;
+constexpr std::int32_t kKVHeads     = 8;
+constexpr std::int32_t kG16KVHeads  = 2;
+constexpr float kExpectedScale      = 0.08838834764831844055f;
+
+bool is_g16_profile(AttentionHeadGeometry geometry) {
+    return valid_attention_head_geometry(geometry) && geometry.head_dim == kHeadDim &&
+           geometry.query_heads == kQHeads && geometry.kv_heads == kG16KVHeads;
+}
+
+std::int32_t max_tokens_for(AttentionHeadGeometry geometry) {
+    return is_g16_profile(geometry) ? 7 : 16;
+}
 
 void require_profile(AttentionHeadGeometry geometry, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
-        geometry.query_heads != kQHeads || geometry.kv_heads != kKVHeads) {
+        geometry.query_heads != kQHeads ||
+        (geometry.kv_heads != kKVHeads && geometry.kv_heads != kG16KVHeads)) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
 }
@@ -41,8 +52,9 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
-std::uint32_t validate_context(const PagedKVBatchLayerView& context, const char* op) {
-    if (context.storage != KvCacheStorage::BFloat16 || context.num_kv_heads != kKVHeads ||
+std::uint32_t validate_context(const PagedKVBatchLayerView& context, std::int32_t kv_heads,
+                               const char* op) {
+    if (context.storage != KvCacheStorage::BFloat16 || context.num_kv_heads != kv_heads ||
         context.head_dim != kHeadDim) {
         throw std::invalid_argument(std::string(op) + ": invalid context geometry or dtype");
     }
@@ -54,9 +66,9 @@ std::uint32_t validate_context(const PagedKVBatchLayerView& context, const char*
     if (context.k_pages.dtype != DType::BF16 || context.v_pages.dtype != DType::BF16) {
         throw std::invalid_argument(std::string(op) + ": context K/V must be BF16");
     }
-    require_shape(context.k_pages, kHeadDim, kPagedKVPageSize, physical_pages, kKVHeads, op,
+    require_shape(context.k_pages, kHeadDim, kPagedKVPageSize, physical_pages, kv_heads, op,
                   "context k pages");
-    require_shape(context.v_pages, kHeadDim, kPagedKVPageSize, physical_pages, kKVHeads, op,
+    require_shape(context.v_pages, kHeadDim, kPagedKVPageSize, physical_pages, kv_heads, op,
                   "context v pages");
     require_contiguous_nonnull(context.k_pages, op, "context k pages");
     require_contiguous_nonnull(context.v_pages, op, "context v pages");
@@ -99,20 +111,25 @@ std::size_t context_softmax_attention_workspace_capacity_bytes(
     AttentionHeadGeometry geometry, ContextAttentionExecutionEnvelope envelope,
     std::int32_t min_tokens, std::int32_t max_tokens, std::int32_t batch_size) {
     require_profile(geometry, "context_softmax_attention workspace");
-    if (min_tokens < 1 || max_tokens < min_tokens || max_tokens > 16 || batch_size < 1 ||
-        batch_size > 8 || envelope.min_context > envelope.max_context ||
+    if (min_tokens < 1 || max_tokens < min_tokens || max_tokens > max_tokens_for(geometry) ||
+        batch_size < 1 || batch_size > 8 || envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument(
             "context_softmax_attention workspace: invalid envelope or token interval");
     }
     const auto endpoint_capacity = [&](std::int32_t tokens) {
-        const auto plan = detail::context_attention_resolve_plan(tokens, envelope);
+        const auto plan =
+            detail::context_attention_resolve_plan(tokens, envelope, geometry.kv_heads);
         WorkspaceLayoutBuilder layout;
         (void)allocate_workspace(layout, tokens, plan.split_capacity, batch_size);
         return layout.peak_bytes(1);
     };
 
+    if (is_g16_profile(geometry)) {
+        // G16 split capacity depends only on the envelope; bytes grow with T.
+        return endpoint_capacity(max_tokens);
+    }
     std::size_t maximum = 0;
     if (min_tokens <= 8) { maximum = endpoint_capacity(std::min(max_tokens, 8)); }
     if (max_tokens >= 9) { maximum = std::max(maximum, endpoint_capacity(max_tokens)); }
@@ -138,15 +155,18 @@ void context_softmax_attention(const Tensor& q, const Tensor& query_k, const Ten
     }
     const std::int32_t tokens = q.ne[2];
     const std::int32_t batch  = q.ne[3];
-    if (tokens < 1 || tokens > 16) {
-        throw std::invalid_argument("context_softmax_attention: optimized domain is T=1..16");
+    const bool g16            = is_g16_profile(geometry);
+    if (tokens < 1 || tokens > max_tokens_for(geometry)) {
+        throw std::invalid_argument(g16 ? "context_softmax_attention: optimized domain is T=1..7 "
+                                        "for [128,32,2]"
+                                        : "context_softmax_attention: optimized domain is T=1..16");
     }
     if (batch < 1 || batch > 8) {
         throw std::invalid_argument("context_softmax_attention: B must be 1..8");
     }
     require_shape(q, kHeadDim, kQHeads, tokens, batch, op, "q");
-    require_shape(query_k, kHeadDim, kKVHeads, tokens, batch, op, "query k");
-    require_shape(query_v, kHeadDim, kKVHeads, tokens, batch, op, "query v");
+    require_shape(query_k, kHeadDim, geometry.kv_heads, tokens, batch, op, "query k");
+    require_shape(query_v, kHeadDim, geometry.kv_heads, tokens, batch, op, "query v");
     require_shape(context_lengths, batch, 1, 1, 1, op, "context lengths");
     require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns");
     require_shape(table_rows, batch, 1, 1, 1, op, "table rows");
@@ -158,16 +178,22 @@ void context_softmax_attention(const Tensor& q, const Tensor& query_k, const Ten
     require_contiguous_nonnull(valid_columns, op, "valid columns");
     require_contiguous_nonnull(table_rows, op, "table rows");
     require_contiguous_nonnull(out, op, "out");
-    const std::uint32_t logical_capacity = validate_context(context, op);
+    const std::uint32_t logical_capacity = validate_context(context, geometry.kv_heads, op);
     if (envelope.min_context > envelope.max_context || envelope.max_context > logical_capacity) {
         throw std::invalid_argument("context_softmax_attention: invalid execution envelope");
     }
-    if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1e-7f) {
+    if (g16) {
+        if (!std::isfinite(scale) || scale <= 0.0f) {
+            throw std::invalid_argument(
+                "context_softmax_attention: scale must be finite and positive for [128,32,2]");
+        }
+    } else if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1e-7f) {
         throw std::invalid_argument("context_softmax_attention: scale must be 1/sqrt(128)");
     }
 
     auto scope               = workspace.scope();
-    const auto plan          = detail::context_attention_resolve_plan(tokens, envelope);
+    const auto plan =
+        detail::context_attention_resolve_plan(tokens, envelope, geometry.kv_heads);
     PartialWorkspace partial = allocate_workspace(workspace, tokens, plan.split_capacity, batch);
     detail::context_attention_launch(q, query_k, query_v, context_lengths, valid_columns,
                                      table_rows, scale, context, plan, partial.acc, partial.m,

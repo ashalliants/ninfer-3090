@@ -66,11 +66,10 @@ std::size_t bf16_kv_workspace_bytes(int heads, int batch, int min_width, int max
                                     CausalAttentionExecutionEnvelope envelope,
                                     int multiprocessor_count, int sliding_window) {
     std::size_t maximum = 0;
-    // Every width in [min_width, max_width] must be sized: tiled instances (width >
-    // kGroupedPrefillMaxWidth) allocate partials with the plan's partition capacity (1 split),
-    // exactly as the launch path does — capping the loop here returned 0 for any interval
-    // starting above the cap.
-    for (int width = min_width; width <= max_width; ++width) {
+    // Tiled append and cached launches write directly to the output. Only grouped
+    // launches allocate split partials, including in intervals spanning both routes.
+    const int last_grouped = std::min(max_width, kGroupedPrefillMaxWidth);
+    for (int width = min_width; width <= last_grouped; ++width) {
         const auto plan = make_bf16_kv_causal_plan(heads, width, batch, envelope,
                                                    multiprocessor_count, sliding_window);
         WorkspaceLayoutBuilder layout;

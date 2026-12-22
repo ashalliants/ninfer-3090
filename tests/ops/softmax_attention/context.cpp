@@ -441,6 +441,261 @@ int graph_mapping_replay_case() {
     return failures;
 }
 
+// [128,32,2] (group 16) global profile: non-causal draft slots over paged BF16 context.
+constexpr int kG2KVHeads = 2;
+constexpr ops::AttentionHeadGeometry kG2Geometry{kD, kQHeads, kG2KVHeads};
+
+std::size_t query_kv_index_g2(int d, int kv_head, int token) {
+    return static_cast<std::size_t>(d) +
+           static_cast<std::size_t>(kD) *
+               (static_cast<std::size_t>(kv_head) +
+                static_cast<std::size_t>(kG2KVHeads) * static_cast<std::size_t>(token));
+}
+
+std::size_t physical_context_index_g2(int d, int kv_head, int position, int physical_page,
+                                      int physical_pages) {
+    return static_cast<std::size_t>(d) +
+           static_cast<std::size_t>(kD) *
+               (static_cast<std::size_t>(position % kPage) +
+                static_cast<std::size_t>(kPage) *
+                    (static_cast<std::size_t>(physical_page) +
+                     static_cast<std::size_t>(physical_pages) * static_cast<std::size_t>(kv_head)));
+}
+
+int run_case_g2(int tokens, const std::vector<int>& lengths, const std::vector<int>& valids,
+                int envelope_max, float scale, bool fragmented) {
+    const int batch                = static_cast<int>(lengths.size());
+    const int max_length           = *std::max_element(lengths.begin(), lengths.end());
+    const int logical_pages        = std::max(1, (std::max(envelope_max, max_length) + kPage - 1) / kPage);
+    const int logical_capacity     = logical_pages * kPage;
+    const int pages_stride         = 2 * logical_pages + 1;
+    const int physical_pages       = batch * pages_stride + 1;
+    const std::size_t row_q        = static_cast<std::size_t>(kD) * kQHeads * tokens;
+    const std::size_t row_kv       = static_cast<std::size_t>(kD) * kG2KVHeads * tokens;
+    const std::size_t row_context  = static_cast<std::size_t>(kD) * logical_capacity * kG2KVHeads;
+    const std::size_t physical_cnt = static_cast<std::size_t>(kD) * kPage * kG2KVHeads * physical_pages;
+
+    std::vector<float> q(row_q * batch), query_k(row_kv * batch), query_v(row_kv * batch);
+    std::vector<float> logical_k(row_context * batch), logical_v(row_context * batch);
+    const auto seed = static_cast<unsigned>(tokens * 131 + max_length * 17 + batch * 7919);
+    fill_uniform(q, 31001u + seed, -0.35f, 0.35f);
+    fill_uniform(query_k, 32003u + seed, -0.4f, 0.4f);
+    fill_uniform(query_v, 33007u + seed, -0.8f, 0.8f);
+    fill_uniform(logical_k, 34009u + seed, -0.4f, 0.4f);
+    fill_uniform(logical_v, 35011u + seed, -0.8f, 0.8f);
+    round_to_bf16(q);
+    round_to_bf16(query_k);
+    round_to_bf16(query_v);
+    round_to_bf16(logical_k);
+    round_to_bf16(logical_v);
+
+    // Per-batch page mapping: batch rows occupy disjoint physical page ranges.
+    std::vector<std::vector<std::int32_t>> mappings(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> block_tables(static_cast<std::size_t>(logical_pages * batch));
+    std::vector<int> table_rows(static_cast<std::size_t>(batch));
+    for (int b = 0; b < batch; ++b) {
+        mappings[static_cast<std::size_t>(b)].resize(static_cast<std::size_t>(logical_pages));
+        table_rows[static_cast<std::size_t>(b)] = batch - 1 - b;
+        for (int p = 0; p < logical_pages; ++p) {
+            const int mapped = b * pages_stride + (fragmented ? 2 * p + 1 : p);
+            mappings[static_cast<std::size_t>(b)][static_cast<std::size_t>(p)] = mapped;
+            block_tables[static_cast<std::size_t>(table_rows[b] * logical_pages + p)] = mapped;
+        }
+    }
+
+    std::vector<float> physical_k(physical_cnt), physical_v(physical_cnt);
+    fill_uniform(physical_k, 36013u + seed, -0.9f, 0.9f);
+    fill_uniform(physical_v, 37019u + seed, -0.9f, 0.9f);
+    round_to_bf16(physical_k);
+    round_to_bf16(physical_v);
+    for (int b = 0; b < batch; ++b) {
+        for (int position = 0; position < logical_capacity; ++position) {
+            const int phys = mappings[static_cast<std::size_t>(b)]
+                                     [static_cast<std::size_t>(position / kPage)];
+            for (int kv = 0; kv < kG2KVHeads; ++kv) {
+                for (int d = 0; d < kD; ++d) {
+                    const std::size_t src = static_cast<std::size_t>(d) +
+                                            static_cast<std::size_t>(kD) *
+                                                (static_cast<std::size_t>(position) +
+                                                 static_cast<std::size_t>(logical_capacity) * kv) +
+                                            static_cast<std::size_t>(b) * row_context;
+                    const std::size_t dst =
+                        physical_context_index_g2(d, kv, position, phys, physical_pages);
+                    physical_k[dst] = logical_k[src];
+                    physical_v[dst] = logical_v[src];
+                }
+            }
+        }
+    }
+
+    // FP64 oracle: every live query attends all of [0,L) ++ [0,V) (non-causal).
+    std::vector<double> expected(row_q * batch, 0.0);
+    for (int b = 0; b < batch; ++b) {
+        if (valids[static_cast<std::size_t>(b)] <= 0) { continue; }
+        const int length = lengths[static_cast<std::size_t>(b)];
+        const int valid  = valids[static_cast<std::size_t>(b)];
+        std::vector<double> row_expected(row_q, 0.0);
+        naive_dense_softmax_attention(
+            kG2Geometry, valid, length + valid, static_cast<double>(scale),
+            [&](int d, int head, int token) {
+                return static_cast<double>(
+                    q[q_index(d, head, token) + static_cast<std::size_t>(b) * row_q]);
+            },
+            [&](int d, int head, int key) {
+                return key < length
+                           ? static_cast<double>(logical_k[static_cast<std::size_t>(d) +
+                                                           static_cast<std::size_t>(kD) *
+                                                               (static_cast<std::size_t>(key) +
+                                                                static_cast<std::size_t>(logical_capacity) * head) +
+                                                           static_cast<std::size_t>(b) * row_context])
+                           : static_cast<double>(
+                                 query_k[query_kv_index_g2(d, head, key - length) +
+                                         static_cast<std::size_t>(b) * row_kv]);
+            },
+            [&](int d, int head, int key) {
+                return key < length
+                           ? static_cast<double>(logical_v[static_cast<std::size_t>(d) +
+                                                           static_cast<std::size_t>(kD) *
+                                                               (static_cast<std::size_t>(key) +
+                                                                static_cast<std::size_t>(logical_capacity) * head) +
+                                                           static_cast<std::size_t>(b) * row_context])
+                           : static_cast<double>(
+                                 query_v[query_kv_index_g2(d, head, key - length) +
+                                         static_cast<std::size_t>(b) * row_kv]);
+            },
+            [](int, int) { return true; },
+            [&](int d, int head, int token, double value) {
+                row_expected[q_index(d, head, token)] = value;
+            });
+        for (int t = 0; t < valid; ++t) {
+            const std::size_t off = static_cast<std::size_t>(t) * kD * kQHeads;
+            std::copy_n(row_expected.begin() + static_cast<std::ptrdiff_t>(off),
+                        static_cast<std::ptrdiff_t>(kD) * kQHeads,
+                        expected.begin() + static_cast<std::ptrdiff_t>(
+                                               static_cast<std::size_t>(b) * row_q + off));
+        }
+    }
+    const bool all_zero = std::all_of(valids.begin(), valids.end(), [](int v) { return v <= 0; });
+
+    DeviceBuffer d_q = to_device(bf16_bits(q));
+    DeviceBuffer d_query_k = to_device(bf16_bits(query_k));
+    DeviceBuffer d_query_v = to_device(bf16_bits(query_v));
+    DeviceBuffer d_context_k = to_device(bf16_bits(physical_k));
+    DeviceBuffer d_context_v = to_device(bf16_bits(physical_v));
+    DeviceBuffer d_table = to_device(block_tables);
+    DeviceBuffer d_length = to_device_i32(lengths);
+    DeviceBuffer d_valid = to_device_i32(valids);
+    DeviceBuffer d_table_row = to_device_i32(table_rows);
+    GuardedDeviceBuffer d_out(row_q * batch * sizeof(std::uint16_t));
+    d_out.fill(0x7f);
+
+    Tensor q_tensor(d_q.p, DType::BF16, {kD, kQHeads, tokens, batch});
+    Tensor query_k_tensor(d_query_k.p, DType::BF16, {kD, kG2KVHeads, tokens, batch});
+    Tensor query_v_tensor(d_query_v.p, DType::BF16, {kD, kG2KVHeads, tokens, batch});
+    Tensor length_tensor(d_length.p, DType::I32, {batch});
+    Tensor valid_tensor(d_valid.p, DType::I32, {batch});
+    Tensor table_row_tensor(d_table_row.p, DType::I32, {batch});
+    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, batch});
+    PagedKVBatchLayerView context{
+        .k_pages      = Tensor(d_context_k.p, DType::BF16, {kD, kPage, physical_pages, kG2KVHeads}),
+        .v_pages      = Tensor(d_context_v.p, DType::BF16, {kD, kPage, physical_pages, kG2KVHeads}),
+        .block_tables = Tensor(d_table.p, DType::I32, {logical_pages, batch}),
+        .head_dim     = kD,
+        .num_kv_heads = kG2KVHeads,
+        .storage      = KvCacheStorage::BFloat16,
+    };
+    const ops::ContextAttentionExecutionEnvelope envelope{0,
+                                                          static_cast<std::uint32_t>(envelope_max)};
+    const std::size_t workspace_bytes = ops::context_softmax_attention_workspace_capacity_bytes(
+        kG2Geometry, envelope, tokens, tokens, batch);
+    DeviceArena workspace(workspace_bytes);
+    ops::context_softmax_attention(q_tensor, query_k_tensor, query_v_tensor, length_tensor,
+                                   valid_tensor, table_row_tensor, kG2Geometry, scale, context,
+                                   envelope, workspace, out_tensor, nullptr);
+    cuda_synchronize();
+
+    std::string label = "context_softmax_attention [128,32,2] T=" + std::to_string(tokens) +
+                        " B=" + std::to_string(batch) +
+                        " L=" + std::to_string(max_length) +
+                        (fragmented ? " fragmented" : " identity");
+    int failures =
+        all_zero ? verify_exact(label.c_str(), from_device<std::uint16_t>(d_out.data(), row_q * batch),
+                                std::vector<std::uint16_t>(row_q * batch, 0))
+                 : verify_reduction(label.c_str(),
+                                    from_device_bf16(d_out.data(), row_q * batch), expected,
+                                    kContextQueryBf16Criterion);
+    failures += d_out.verify_guards((label + " output guards").c_str());
+    failures += verify_exact((label + " q unchanged").c_str(),
+                             from_device<std::uint16_t>(d_q, row_q * batch), bf16_bits(q));
+    failures += verify_exact((label + " context k unchanged").c_str(),
+                             from_device<std::uint16_t>(d_context_k, physical_cnt),
+                             bf16_bits(physical_k));
+    failures += verify_exact((label + " block table unchanged").c_str(),
+                             from_device<std::int32_t>(d_table, block_tables.size()), block_tables);
+    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+        std::cerr << label << ": workspace query/execution high-water mismatch\n";
+        ++failures;
+    }
+    return failures;
+}
+
+int g2_rejection_cases() {
+    int failures = 0;
+    constexpr ops::ContextAttentionExecutionEnvelope envelope{0, 0};
+    try {
+        (void)ops::context_softmax_attention_workspace_capacity_bytes(kG2Geometry, envelope, 1, 8, 1);
+        std::cerr << "context_softmax_attention [128,32,2] accepted T=8\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    const std::size_t interval = ops::context_softmax_attention_workspace_capacity_bytes(
+        kG2Geometry, {0, 4096}, 1, 7, 1);
+    const std::size_t at_max = ops::context_softmax_attention_workspace_capacity_bytes(
+        kG2Geometry, {0, 4096}, 7, 7, 1);
+    if (interval != at_max) {
+        std::cerr << "context_softmax_attention [128,32,2] interval capacity != T=7 capacity\n";
+        ++failures;
+    }
+
+    // Host-side validation rejections on otherwise well-formed views (nothing launches).
+    DeviceBuffer d_q = to_device(std::vector<std::uint16_t>(4096, 0));
+    DeviceBuffer d_kv = to_device(std::vector<std::uint16_t>(512, 0));
+    DeviceBuffer d_i32 = to_device_i32({0});
+    const auto attempt = [&](const Tensor& q_t, float scale, int context_kv_heads) {
+        Tensor qk(d_kv.p, DType::BF16, {kD, kG2KVHeads, q_t.ne[2], 1});
+        Tensor length_t(d_i32.p, DType::I32, {1});
+        PagedKVBatchLayerView context{
+            .k_pages      = Tensor(d_kv.p, DType::BF16, {kD, kPage, 1, context_kv_heads}),
+            .v_pages      = Tensor(d_kv.p, DType::BF16, {kD, kPage, 1, context_kv_heads}),
+            .block_tables = Tensor(d_i32.p, DType::I32, {1, 1}),
+            .head_dim     = kD,
+            .num_kv_heads = context_kv_heads,
+            .storage      = KvCacheStorage::BFloat16,
+        };
+        DeviceArena workspace(4096);
+        Tensor out_t(d_q.p, DType::BF16, {kD, kQHeads, q_t.ne[2], 1});
+        ops::context_softmax_attention(q_t, qk, qk, length_t, length_t, length_t, kG2Geometry, scale,
+                                       context, envelope, workspace, out_t, nullptr);
+    };
+    const Tensor q7(d_q.p, DType::BF16, {kD, kQHeads, 7, 1});
+    const Tensor q8(d_q.p, DType::BF16, {kD, kQHeads, 8, 1});
+    try {
+        attempt(q8, kScale, kG2KVHeads);
+        std::cerr << "context_softmax_attention [128,32,2] accepted T=8 call\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    try {
+        attempt(q7, 0.0f, kG2KVHeads);
+        std::cerr << "context_softmax_attention [128,32,2] accepted zero scale\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    try {
+        attempt(q7, kScale, kKVHeads);
+        std::cerr << "context_softmax_attention [128,32,2] accepted 8-KV context\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    return failures;
+}
+
 int batch_table_case() {
     constexpr int tokens            = 2;
     constexpr int batch             = 2;
@@ -596,6 +851,15 @@ int run_softmax_attention_context_tests() {
     failures += run_case(8, 65, InputProfile::Random, 65, MappingPattern::Fragmented, 0);
     failures += graph_mapping_replay_case();
     failures += batch_table_case();
+    failures += run_case_g2(1, {0}, {1}, 0, kScale, false);
+    failures += run_case_g2(7, {0}, {7}, 0, kScale, false);
+    failures += run_case_g2(3, {65}, {2}, 65, kScale, true);
+    failures += run_case_g2(7, {130}, {7}, 130, kScale, true);
+    failures += run_case_g2(5, {257}, {5}, 16384, kScale, true);
+    failures += run_case_g2(6, {63}, {4}, 63, kScale, false);
+    failures += run_case_g2(2, {0}, {0}, 0, kScale, false);
+    failures += run_case_g2(4, {1, 64}, {3, 1}, 64, 0.05f, true);
+    failures += g2_rejection_cases();
 
     if (failures != 0) {
         std::cerr << "context_softmax_attention failures=" << failures << '\n';

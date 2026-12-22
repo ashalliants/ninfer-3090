@@ -174,7 +174,9 @@ PagedKVCacheView PagedKVCache::execution_view(const KVExecutionRowLease& row) co
 
 std::size_t PagedKVCache::layer_rank(std::uint32_t layer) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
-    const bool scaled        = ops::d256_kv_cache_profile(storage_).quant_group != 0;
+    // k8i4 is D128-only and has scale planes (stride 4) but no D256 profile.
+    const bool scaled        = storage_ == KvCacheStorage::Int8KeyInt4Value ||
+                               ops::d256_kv_cache_profile(storage_).quant_group != 0;
     const std::size_t stride = scaled ? 4ULL : 2ULL;
     return pages_.plane_rank(static_cast<std::size_t>(layer) * stride);
 }
@@ -182,7 +184,8 @@ std::size_t PagedKVCache::layer_rank(std::uint32_t layer) const {
 PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer,
                                           const KVExecutionRowHandle* row) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
-    const bool scaled        = ops::d256_kv_cache_profile(storage_).quant_group != 0;
+    const bool scaled        = storage_ == KvCacheStorage::Int8KeyInt4Value ||
+                               ops::d256_kv_cache_profile(storage_).quant_group != 0;
     const std::size_t stride = scaled ? 4ULL : 2ULL;
     const std::size_t base   = static_cast<std::size_t>(layer) * stride;
     // The layer reads the copy of the table on its own rank; a kernel cannot follow a pointer into

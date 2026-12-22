@@ -4,8 +4,7 @@ namespace ninfer::ops {
 
 inline constexpr int kKVCacheAppendFullHeadDim = 256;
 
-// The quantized codecs are D256 only; the BF16 copy also serves the D128 causal profiles
-// (Hkv=2, Muse Glimmer 1.5; Hkv=8, Nanbeige4.3-3B).
+// D256 supports all codecs. D128 supports BF16 and, with two KV heads, k8i4.
 template <int KVHeadsValue, int HeadDimValue = kKVCacheAppendFullHeadDim>
 struct KVCacheAppendFullGeometry {
     static_assert((HeadDimValue == 256 && (KVHeadsValue == 4 || KVHeadsValue == 2)) ||
