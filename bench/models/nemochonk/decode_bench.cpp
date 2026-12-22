@@ -10,10 +10,15 @@
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
+//                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch] [--guess K] [--bf16] [--digest]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
-// rounds as CUDA graphs; it needs RAM for every other record.
+// rounds as CUDA graphs. Every record is pinned with the frames as a device-run cache of them, or with --exclusive (or when
+// too few can be pinned) a record is in a frame or in RAM. --routes (resident) writes every decode round's routed ids,
+// warm-up included, for offline studies of the frame policy: I32 header [banks, experts, top_k, lanes], then
+// [banks][lanes][top_k] a round. --bf16 keeps every dense matrix as BF16; --digest prints a digest of every logit, to
+// compare two builds or placements bit for bit.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -25,6 +30,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -45,14 +51,16 @@ namespace {
 struct Args {
     std::string artifact;
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
-    bool resident = false, profile = false;
     std::uint32_t verify = 0; // --verify T: replay the timed rounds' tokens T to a call (one lane)
     std::uint32_t mtp    = 0; // --mtp K: greedy decoding with K MTP drafts a round (resident)
     bool greedy          = false;
+    int guess = -1; // entries a column guessed for the next block's copies; -1: the default
+    bool resident = false, profile = false, exclusive = false, prefetch = true, coded = true, digest = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
-    std::string prompt_ids;
+    std::string prompt_ids, routes;
     std::uint64_t slot_mib = 0; // resident mode: pin at most this much RAM for slots (0: every record; partial if less)
+    std::int32_t staging = -1; // resident mode's staging slots (-1: the default; 0: read RAM records in place)
     std::uint32_t moves = 0, admissions = 0, spare = 0; // resident mode's move budgets per call and spare slots (0: the defaults) // a file of whitespace-separated token ids: every lane's prompt (random ids otherwise)
     long long vram_cache_mib    = -1; // -1: what is free less 1.5 GiB
 };
@@ -77,9 +85,16 @@ Args parse(int argc, char** argv) {
         else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
         else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
         else if (arg == "--prompt-ids") { a.prompt_ids = next(); }
+        else if (arg == "--bf16") { a.coded = false; }
+        else if (arg == "--digest") { a.digest = true; }
+        else if (arg == "--no-prefetch") { a.prefetch = false; }
+        else if (arg == "--guess") { a.guess = std::stoi(next()); }
+        else if (arg == "--exclusive") { a.exclusive = true; }
+        else if (arg == "--routes") { a.routes = next(); }
         else if (arg == "--moves") { a.moves = std::stoul(next()); }
         else if (arg == "--admissions") { a.admissions = std::stoul(next()); }
         else if (arg == "--spare") { a.spare = std::stoul(next()); }
+        else if (arg == "--staging") { a.staging = std::stol(next()); }
         else if (arg == "--slot-mib") { a.slot_mib = std::stoull(next()); }
         else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
         else if (arg == "--profile") { a.profile = true; }
@@ -91,7 +106,7 @@ Args parse(int argc, char** argv) {
     }
     if (a.artifact.empty()) { throw std::invalid_argument("usage: ninfer_nemochonk_decode_bench <model.ninfer> [options]"); }
     if (a.lanes < 1 || a.lanes > nc::kMaxSlots) { throw std::invalid_argument("--lanes must be 1 to 8"); }
-    if (a.verify != 0 && (a.lanes != 1 || a.verify > 16)) { throw std::invalid_argument("--verify T takes one lane and T of 1 to 16"); }
+    if (a.verify != 0 && (a.lanes != 1 || !a.resident || a.verify > nc::kMaxDrafts + 1)) { throw std::invalid_argument("--verify T takes one lane, resident experts and T of 1 to 5"); }
     if (a.mtp != 0 && (!a.resident || a.mtp > nc::kMaxDrafts || a.verify != 0)) { throw std::invalid_argument("--mtp K takes resident experts, K of 1 to 4"); }
     if (a.mtp != 0) { a.greedy = true; }
     return a;
@@ -131,16 +146,17 @@ int main(int argc, char** argv) try {
     }
 
     ninfer::artifact::Reader reader(args.artifact);
-    auto plan = nc::plan_load(reader, args.mtp != 0);
+    auto plan = nc::plan_load(reader, {.coded_weights = args.coded, .mtp = args.mtp != 0 || args.verify > 1});
     ninfer::DeviceContext device(0);
     const auto t_load = std::chrono::steady_clock::now();
     auto model          = nc::materialize_model(std::move(plan), device, nullptr);
     const auto& config  = model->config();
     cudaStream_t stream = device.stream;
-    std::printf("weights loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count());
+    std::printf("dense weights loaded in %.1f s, %u matrices coded, %u kept as BF16\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(),
+                model->coded_load_stats().coded, model->coded_load_stats().kept_bf16);
 
     const nc::ForwardLimits limits{.max_context = args.prompt + (args.warmup + args.rounds) * (args.mtp + 1) + 16, .max_chunk = std::max({args.prompt, args.lanes, args.verify}),
-                                   .slots = args.lanes, .drafts = args.mtp};
+                                   .slots = args.lanes, .drafts = std::max(args.mtp, args.verify > 1 ? args.verify - 1 : 0)};
     const auto free_vram = [] {
         std::size_t free = 0, total = 0;
         cudaMemGetInfo(&free, &total);
@@ -161,21 +177,26 @@ int main(int argc, char** argv) try {
         options.max_columns = static_cast<std::int32_t>(limits.columns());
         if (args.moves != 0) { options.moves_per_call = args.moves; }
         if (args.admissions != 0) { options.admissions_per_call = args.admissions; }
+        if (args.staging >= 0) { options.staging_records = static_cast<std::uint32_t>(args.staging); }
+        options.prefetch = args.prefetch;
+        if (args.guess >= 0) { options.guess_k = std::uint32_t(args.guess); }
         if (args.spare != 0) { options.spare_slots = args.spare; }
         options.read_threads = std::max(1U, args.read_threads);
         resident            = std::make_unique<nc::ResidentExperts>(reader, model->expert_banks(), config.moe.experts, options);
         forward             = std::make_unique<nc::Forward>(*model, *resident, limits, stream);
         const std::uint32_t frames = static_cast<std::uint32_t>(vram_budget(free_vram()) / resident->slot_bytes());
         // A pin that fails part way keeps what it got, less 4 GiB, as a partial placement.
-        nc::ResidentSlotBudget budget{.max_slots = static_cast<std::uint32_t>((args.slot_mib << 20) / resident->slot_bytes()),
+        nc::ResidentSlotBudget budget{.inclusive = !args.exclusive,
+                                      .max_slots = static_cast<std::uint32_t>((args.slot_mib << 20) / resident->slot_bytes()),
                                       .partial_on_failure = true, .give_back_bytes = 4ULL << 30};
         if (args.slot_mib != 0 && budget.max_slots == 0) { budget.max_slots = 1; } // refused below the minimum, not "every record"
         resident->allocate(std::min<std::uint32_t>(frames, resident->keys()), budget);
+        if (!resident->pin_note().empty()) { std::printf("%s\n", resident->pin_note().c_str()); }
         const auto t0 = std::chrono::steady_clock::now();
         resident->load([](std::uint64_t, std::uint64_t) {}, stream);
         cudaStreamSynchronize(stream);
-        std::printf("resident experts: %u records, read in %.1f s\n", resident->keys(),
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        std::printf("resident experts: %u records (%u in VRAM frames, %u RAM slots), read in %.1f s\n", resident->keys(), resident->frames(),
+                    resident->slots(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else {
         dsv4::FileExpertOptions options;
         options.cache_bytes   = args.ram_cache_mib << 20;
@@ -193,11 +214,15 @@ int main(int argc, char** argv) try {
     std::vector<std::mt19937> rng;
     std::vector<std::int32_t> next(args.lanes);
     std::vector<float> logits(std::size_t(vocab) * args.lanes);
+    std::uint64_t digest = 0xCBF29CE484222325ULL; // of every logit downloaded (--digest)
     // The logits, on the forward's stream: it is non-blocking, so a plain cudaMemcpy would not wait for the call.
     const auto download = [&](const ninfer::Tensor& out, std::size_t floats) {
         if (cudaMemcpyAsync(logits.data(), out.data, floats * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             throw std::runtime_error("logits download failed");
+        }
+        if (args.digest) {
+            for (std::size_t i = 0; i < floats; ++i) { digest = (digest ^ std::bit_cast<std::uint32_t>(logits[i])) * 0x100000001B3ULL; }
         }
     };
     for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
@@ -247,6 +272,17 @@ int main(int argc, char** argv) try {
         logits.resize(std::size_t(vocab) * args.lanes * (K + 1));
     }
 
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> routes(nullptr, &std::fclose);
+    std::vector<std::int32_t> routed_ids;
+    if (!args.routes.empty()) {
+        if (!resident) { throw std::invalid_argument("--routes needs --experts resident"); }
+        routes.reset(std::fopen(args.routes.c_str(), "wb"));
+        if (!routes) { throw std::runtime_error("cannot write " + args.routes); }
+        const std::int32_t header[4] = {std::int32_t(model->expert_banks().size()), std::int32_t(config.moe.experts), std::int32_t(config.moe.top_k),
+                                        std::int32_t(args.lanes)};
+        std::fwrite(header, sizeof(header), 1, routes.get());
+    }
+    std::vector<std::vector<std::int32_t>> history(args.lanes); // every token decoded, for --digest
     const auto round = [&] {
         if (K != 0) {
             // A verify row per lane, the greedy picks against its drafts, the accepted columns kept, new drafts.
@@ -271,6 +307,8 @@ int main(int argc, char** argv) try {
                     break;
                 }
                 forward->keep(std::int32_t(lane), std::int32_t(a + 1));
+                history[lane].insert(history[lane].end(), drafts.begin() + std::ptrdiff_t(lane * K), drafts.begin() + std::ptrdiff_t(lane * K + a));
+                history[lane].push_back(next[lane]);
                 ++accepted[a];
                 produced += a + 1;
             }
@@ -287,10 +325,15 @@ int main(int argc, char** argv) try {
             rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = std::span(&next[lane], 1)});
         }
         const ninfer::Tensor& out = forward->run(rows);
-        download(out, logits.size());
+        download(out, std::size_t(vocab) * args.lanes);
+        if (routes) {
+            resident->last_routes(std::int32_t(args.lanes), routed_ids);
+            std::fwrite(routed_ids.data(), sizeof(std::int32_t), routed_ids.size(), routes.get());
+        }
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
             const float* column = logits.data() + std::size_t(lane) * vocab;
             next[lane]          = args.greedy ? greedy_pick(column, vocab) : sample(column, vocab, rng[lane]);
+            history[lane].push_back(next[lane]);
         }
         produced += args.lanes;
     };
@@ -304,13 +347,18 @@ int main(int argc, char** argv) try {
     // --verify: the tokens the timed rounds run, from a checkpoint before them.
     dsv4::ForwardCheckpoint start;
     std::vector<std::int32_t> replay;
-    if (args.verify != 0) { forward->capture(0, start); }
+    if (args.verify != 0) {
+        forward->capture(0, start);
+        logits.resize(std::size_t(vocab) * std::max(args.lanes, args.verify));
+    }
+    std::vector<float> stepped; // --verify: each round's logits, which the replayed calls are held to
     std::vector<double> ms;
     for (std::uint32_t i = 0; i < args.rounds; ++i) {
         if (args.verify != 0) { replay.push_back(next[0]); }
         const auto t0 = std::chrono::steady_clock::now();
         round();
         ms.push_back(1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (args.verify != 0) { stepped.insert(stepped.end(), logits.begin(), logits.begin() + vocab); }
     }
     if (args.verify != 0) {
         // The cost of a verify call that accepts everything: the same tokens, T to a call (eager, as calls of
@@ -323,16 +371,26 @@ int main(int argc, char** argv) try {
             forward->reset_profile();
         }
         std::vector<double> calls;
+        std::size_t exact = 0, same_pick = 0, agreed = 0; // agreed: the tokens before the first difference
+        float furthest    = 0;
         for (std::size_t at = 0; at + args.verify <= replay.size(); at += args.verify) {
             const nc::ForwardRow row{.slot = 0, .start = forward->position(0), .tokens = std::span(replay.data() + at, args.verify)};
             const auto t0 = std::chrono::steady_clock::now();
-            const ninfer::Tensor& out = forward->run(std::span<const nc::ForwardRow>(&row, 1));
-            download(out, std::size_t(vocab));
+            const std::span<const nc::ForwardRow> only(&row, 1);
+            const ninfer::Tensor& out = args.verify > 1 ? forward->verify(only) : forward->run(only);
+            download(out, std::size_t(vocab) * args.verify);
             calls.push_back(1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            const float* want = stepped.data() + at * std::size_t(vocab);
+            exact += std::memcmp(want, logits.data(), std::size_t(vocab) * args.verify * sizeof(float)) == 0 ? 1 : 0;
+            if (exact == calls.size()) { agreed = at + args.verify; }
+            same_pick += greedy_pick(want, vocab) == greedy_pick(logits.data(), vocab) ? 1 : 0;
+            for (std::size_t i = 0; i < std::size_t(vocab) * args.verify; ++i) { furthest = std::max(furthest, std::abs(want[i] - logits[i])); }
         }
         std::sort(calls.begin(), calls.end());
         std::printf("verify %u tokens a call, %zu calls: median %.2f ms (p10 %.2f, p90 %.2f)\n", args.verify, calls.size(),
                     calls[calls.size() / 2], calls[calls.size() / 10], calls[calls.size() * 9 / 10]);
+        std::printf("the calls' logits against the rounds': %zu of %zu bit-identical (the first %zu tokens), %zu with the same first argmax, furthest %.4g apart\n", exact,
+                    calls.size(), agreed, same_pick, double(furthest));
     }
     std::vector<double> sorted = ms;
     std::sort(sorted.begin(), sorted.end());
@@ -354,6 +412,14 @@ int main(int argc, char** argv) try {
                 "(median)%s\n",
                 args.lanes, args.rounds, median, sorted[sorted.size() / 10], sorted[sorted.size() * 9 / 10], total / double(ms.size()),
                 1000.0 / median, 1000.0 * args.lanes / median, forward->last_call_graphed() ? ", CUDA graphs" : "");
+    if (args.digest) { // the same number of tokens whatever a round gives: --greedy against --mtp K
+        std::uint64_t tokens = 0xCBF29CE484222325ULL;
+        for (const auto& lane : history) {
+            for (std::size_t i = 0; i < args.warmup + args.rounds; ++i) { tokens = (tokens ^ std::uint32_t(lane.at(i))) * 0x100000001B3ULL; }
+        }
+        std::printf("digest of each lane's first %u tokens: %016llx\n", args.warmup + args.rounds, static_cast<unsigned long long>(tokens));
+    }
+    if (args.digest) { std::printf("digest of every logit: %016llx\n", static_cast<unsigned long long>(digest)); }
     if (file) {
         const auto& s = file->stats();
         std::printf("experts per round: %.1f vram hits, %.1f ram hits, %.1f misses (%.1f MiB read), reads %.2f ms, id waits %.2f ms\n",
@@ -364,9 +430,16 @@ int main(int argc, char** argv) try {
     if (resident) {
         const auto s = resident->stats();
         const double routed = double(s.routed - before.routed);
+        if (resident->inclusive()) {
+            std::printf("inclusive cache: %u frames, %.1f%% of routed records already there, %.1f copied in a round (%.0f MB), %.1f guessed, %.2f homes swapped, %u records without a home\n", resident->frames(),
+                        routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0, (routed - double(s.hits - before.hits)) / args.rounds,
+                        (routed - double(s.hits - before.hits)) / args.rounds * double(resident->slot_bytes()) / 1e6,
+                        double(s.guessed - before.guessed) / args.rounds, double(s.home_swaps - before.home_swaps) / args.rounds, resident->keys() - resident->slots());
+        } else {
         std::printf("resident: %.1f%% of routed records in VRAM frames, %.1f promotions, %.1f demotions and %.1f drops a round\n",
                     routed > 0 ? 100.0 * double(s.hits - before.hits) / routed : 0.0, double(s.promotions - before.promotions) / args.rounds,
                     double(s.demotions - before.demotions) / args.rounds, double(s.drops - before.drops) / args.rounds);
+        }
         if (resident->partial()) {
             std::printf("partial: %u of %u records in RAM slots; %.2f faults (%.2f records) and %.2f ms serving them a round\n", resident->slots(),
                         resident->keys() - resident->frames(), double(s.fault_requests - before.fault_requests) / args.rounds,

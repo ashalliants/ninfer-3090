@@ -75,6 +75,11 @@ ninfer_add_test(ninfer_glimmer_output_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_grammar ninfer_text ninfer::json)
 
+ninfer_add_test(ninfer_qwen3_5_nanbeige_tokenizer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nanbeige_tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading ninfer::json)
+
 # Mistral 5 (NemoChonk) output decoding, host only; compares with the converted tokenizer only when
 # NINFER_NEMOCHONK_TOKENIZER_DIR names it, and uses a toy tokenizer otherwise.
 ninfer_add_test(ninfer_mistral5_output_test

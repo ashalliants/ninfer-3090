@@ -44,11 +44,14 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_display_outputs_test
   ninfer_effective_thinking_budget_test
   ninfer_engine_scheduling_test
+  ninfer_host_sampling_test
   ninfer_dsv4_engine_plan_test
   ninfer_nemochonk_plan_test
   ninfer_nemochonk_program_test
   ninfer_nemochonk_expert_placement_test
   ninfer_nemochonk_load_test
+  ninfer_nanbeige_engine_plan_test
+  ninfer_nanbeige_artifact_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
   ninfer_inkling2_reasoning_loop_test
@@ -56,6 +59,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_dsv4_perf_model_test
   ninfer_qwen3_5_dsv4_tokenizer_test
   ninfer_qwen3_5_inkling2_tokenizer_test
+  ninfer_qwen3_5_nanbeige_tokenizer_test
   ninfer_expert_tier_plan_test
   ninfer_dsv4_expert_tiers_test
   ninfer_dsv4_prefix_reuse_test
@@ -203,6 +207,9 @@ endif()
 # Registered only where NINFER_TORCH_PYTHON imports torch (models/nemochonk/tests.cmake); CPU only by construction.
 if("ninfer_nemochonk_fixture" IN_LIST ninfer_all_tests)
   list(APPEND NINFER_CPU_ONLY_TESTS ninfer_nemochonk_fixture)
+endif()
+if("ninfer_nanbeige_fixture" IN_LIST ninfer_all_tests)
+  list(APPEND NINFER_CPU_ONLY_TESTS ninfer_nanbeige_fixture)
 endif()
 foreach(test IN LISTS NINFER_CPU_ONLY_TESTS)
   # A stale name must not silently turn into "no test", leaving it on the GPU list unnoticed.

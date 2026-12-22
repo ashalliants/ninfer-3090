@@ -813,8 +813,8 @@ def stream_summary(streams: torch.Tensor, positions: int) -> np.ndarray:
 def require_cpu_only() -> None:
     """Exits unless the GPU is hidden. Command lines call it (the card is shared); importing the helpers needs no
     such setup."""
-    if os.environ.get("CUDA_VISIBLE_DEVICES", None) != "":
-        sys.exit("run with CUDA_VISIBLE_DEVICES= (CPU only)")
+    if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("", "-1"):
+        sys.exit("run with CUDA_VISIBLE_DEVICES=-1 (CPU only)")
 
 
 def main() -> None:

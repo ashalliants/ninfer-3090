@@ -12,6 +12,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/nemochonk_dsa.h"
 #include "ninfer/ops/nemochonk_gdp.h"
+#include "ninfer/ops/nemochonk_linear.h"
 #include "ninfer/ops/nemochonk_moe.h"
 #include "ninfer/ops/nemochonk_residual.h"
 #include "ninfer/ops/projection_fp32.h"
@@ -237,9 +238,9 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
     Bytes moe;
     if (c.moe_blocks() != 0) {
         const std::uint64_t E = c.moe.experts, K = c.moe.top_k, L = c.moe.latent, Sh = c.shared_intermediate;
-        moe.add(E * T, 4);
-        moe.add(K * T, 4);
-        moe.add(K * T, 4);
+        block.add(K * T, 4); // the route (ids, weights), chosen before the mixer and read after it
+        block.add(K * T, 4);
+        moe.add(E * T, 4); // the router's own scope, before the mixer: smaller than what follows
         moe.add(L * T, 4);
         moe.add(L * T, 2);
         moe.add(D * T, 2); // shared: MXFP8 x, its up and coded activation, its down
@@ -251,6 +252,7 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
         moe.add(D * T, 4);
         moe.total += aligned(ops::nemochonk_mxfp4_experts_workspace_bytes(i32(L), i32(c.moe.expert_intermediate), i32(K), i32(T)));
     }
+    const std::uint64_t coded = limits.columns() > static_cast<std::uint32_t>(ops::kNemochonkCodedColumns) ? aligned(c.coded_scratch_bytes) : 0;
     const std::uint64_t mixer = std::max(gdp.total, attention.total), ffn = std::max(dense.total, moe.total);
     std::uint64_t peak = block.total + std::max(mixer, ffn);
     if (mtp) {
@@ -265,7 +267,7 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
     }
     // The final read of each row's last position and the latent norm weights' FP32 copies live beside it; 8 MiB of
     // slack covers the alignment of what this count rounds differently.
-    out.workspace = peak + proj + aligned(D * L * 2) + (8ULL << 20);
+    out.workspace = peak + coded + proj + aligned(D * L * 2) + (8ULL << 20);
     // The streams, the rows' last columns gathered for the readout, the logits, the call metadata (and its pinned
     // host twin, not device memory), the latent norms' FP32 copies.
     const std::uint64_t logit_columns = std::max<std::uint64_t>(L, limits.verify_columns());
@@ -289,26 +291,31 @@ struct ReaderViews {
 struct WriterViews {
     Tensor write, retention;
 };
+// A dense matrix as linear() takes it: BF16 through ops::linear, or coded (data set).
+struct Matrix {
+    Weight bf16;
+    ops::NemochonkCodedMatrix coded;
+};
 struct GdpBlock {
-    Tensor query, key, value, gate, decay, beta, output; // [K, N] views
-    Weight query_w, key_w, value_w, gate_w, output_w;    // the same matrices as ops::linear takes them
+    Tensor decay, beta; // [K, N] views
+    Matrix query, key, value, gate, output;
     Tensor query_conv, key_conv, value_conv, a_log, dt_bias, output_norm;
     Tensor conv_states, states; // every slot's: BF16 [C, K-1, slots], FP32 [dk, dv, H, slots]
     ops::NemochonkGdpSnapshots snapshots; // MTP: each slot's verify columns but the last (empty without MTP)
 };
 struct DsaBlock {
-    Tensor query, key, value, output, index_query, index_key, index_weights;
-    Weight query_w, key_w, value_w, output_w, index_query_w;
+    Tensor index_key, index_weights;
+    Matrix query, key, value, output, index_query;
     Tensor index_query_norm, index_query_norm_bias, index_key_norm, index_key_norm_bias;
     dsa::DsaCache cache;
 };
 struct DenseBlock {
-    Weight up, down;
+    Matrix up, down;
 };
 struct MoeBlock {
     ReaderViews shortcut;
     Tensor router, router_bias;
-    Weight latent_down, latent_up, shared_up, shared_down;
+    Matrix latent_down, latent_up, shared_up, shared_down;
     Tensor latent_norm; // FP32 copy (rmsnorm_fp32 takes an FP32 gain)
     std::uint32_t bank = 0;
 };
@@ -326,7 +333,7 @@ struct Block {
 // The MTP draft layer's device views (forward.h, "MTP").
 struct MtpLayer {
     Tensor embed_norm, hidden_norm, attention_norm, ffn_norm, final_norm;
-    Weight projection;
+    Matrix projection;
     DsaBlock dsa;
     MoeBlock moe;
 };
@@ -370,7 +377,8 @@ struct Forward::Impl {
 
     std::vector<Block> blocks;
     Weight embedding;
-    Tensor head; // BF16 [D, vocab]
+    Tensor head; // BF16 [D, vocab], unless coded
+    ops::NemochonkCodedMatrix coded_head;
     ReaderViews readout;
     // Every GDP block's conv windows and recurrent states, block after block (each block's conv windows of every
     // slot, then its recurrent states of every slot, `gdp_block_stride` bytes a block).
@@ -453,16 +461,11 @@ struct Forward::Impl {
                             scales = (d + dsa::kDsaQuantBlock - 1) / dsa::kDsaQuantBlock;
         const std::int32_t L = i32(limits.slots), cap = i32(limits.max_context);
         DsaBlock out;
-        out.query                 = matrix(a.query);
-        out.key                   = matrix(a.key);
-        out.value                 = matrix(a.value);
-        out.output                = matrix(a.output);
-        out.index_query           = matrix(a.index_query);
-        out.query_w               = linear_weight(a.query);
-        out.key_w                 = linear_weight(a.key);
-        out.value_w               = linear_weight(a.value);
-        out.output_w              = linear_weight(a.output);
-        out.index_query_w         = linear_weight(a.index_query);
+        out.query                 = linear_weight(a.query);
+        out.key                   = linear_weight(a.key);
+        out.value                 = linear_weight(a.value);
+        out.output                = linear_weight(a.output);
+        out.index_query           = linear_weight(a.index_query);
         out.index_key             = matrix(a.index_key);
         out.index_weights         = matrix(a.index_weights);
         out.index_query_norm      = vector(a.index_query_norm);
@@ -503,8 +506,11 @@ struct Forward::Impl {
         const auto& shape = model.weight(id).view.shape;
         return weight_tensor(model.weight(id).view, {i32(shape.at(1)), i32(shape.at(0))});
     }
-    // A BF16 weight [rows, K] as ops::linear takes it (the registered NemoChonk shapes, else the generic route).
-    Weight linear_weight(WeightId id) const { return native_weight(model.weight(id).view); }
+    // A dense matrix [rows, K] as linear() takes it: coded, or BF16 (ops::linear's registered NemoChonk shapes, else its generic route).
+    Matrix linear_weight(WeightId id) const {
+        const auto* coded = model.coded(id);
+        return coded != nullptr ? Matrix{.coded = *coded} : Matrix{.bf16 = native_weight(model.weight(id).view)};
+    }
     Tensor vector(WeightId id) const { return weight_tensor(model.weight(id).view, {i32(model.weight(id).view.shape.at(0))}); }
     ReaderViews reader(const ReaderWeights& w) const { return {vector(w.logit), vector(w.norm)}; }
     WriterViews writer(const WriterWeights& w) const { return {vector(w.write_logit), vector(w.retention_logit)}; }
@@ -568,18 +574,13 @@ struct Forward::Impl {
             if (bw.gdp) {
                 const GdpWeights& g = *bw.gdp;
                 GdpBlock out;
-                out.query       = matrix(g.query);
-                out.key         = matrix(g.key);
-                out.value       = matrix(g.value);
-                out.gate        = matrix(g.gate);
                 out.decay       = matrix(g.decay);
                 out.beta        = matrix(g.beta);
-                out.output      = matrix(g.output);
-                out.query_w     = linear_weight(g.query);
-                out.key_w       = linear_weight(g.key);
-                out.value_w     = linear_weight(g.value);
-                out.gate_w      = linear_weight(g.gate);
-                out.output_w    = linear_weight(g.output);
+                out.query       = linear_weight(g.query);
+                out.key         = linear_weight(g.key);
+                out.value       = linear_weight(g.value);
+                out.gate        = linear_weight(g.gate);
+                out.output      = linear_weight(g.output);
                 out.query_conv  = matrix(g.query_conv); // [rows, K] stored: [K, rows] as the kernel reads it
                 out.key_conv    = matrix(g.key_conv);
                 out.value_conv  = matrix(g.value_conv);
@@ -606,7 +607,11 @@ struct Forward::Impl {
             blocks.push_back(std::move(block));
         }
         embedding = native_weight(model.weight(w.token_embedding).view);
-        head      = matrix(w.output_head);
+        if (const auto* coded = model.coded(w.output_head)) {
+            coded_head = *coded;
+        } else {
+            head = matrix(w.output_head);
+        }
         readout   = reader(w.readout);
 
         const std::int32_t D = i32(c.hidden_size), S = i32(c.streams), T = i32(limits.columns());
@@ -711,6 +716,20 @@ struct Forward::Impl {
         }
     }
 
+    // out FP32 [vocab, T] = the head of BF16 h [D, T]. The coded head takes up to 16 columns a launch (a verify call of
+    // eight lanes has 40).
+    void head_logits(const Tensor& h, Tensor& out) {
+        if (coded_head.data == nullptr) {
+            project(h, {&head}, out);
+            return;
+        }
+        for (std::int32_t at = 0; at < h.ne[1]; at += ops::kNemochonkCodedColumns) {
+            const std::int32_t n = std::min(ops::kNemochonkCodedColumns, h.ne[1] - at);
+            Tensor part          = out.slice(1, at, n);
+            ops::nemochonk_coded_head(h.slice(1, at, n), coded_head, part, stream);
+        }
+    }
+
     // A projection whose consumer takes BF16: the FP32 result rounded once.
     Tensor project_bf16(const Tensor& x, std::initializer_list<const Tensor*> weights) {
         std::int32_t rows = 0;
@@ -724,9 +743,22 @@ struct Forward::Impl {
 
     // out BF16 [N, T] = W x through the BF16 linear registry: one weight read for every column at decode widths,
     // tensor-core tiles for prefill, BF16 outputs as vLLM serves them.
-    Tensor linear(const Tensor& x, const Weight& w) {
-        Tensor out = workspace.alloc(DType::BF16, {w.n, x.ne[1]});
-        ops::linear(x, w, out, stream);
+    // A coded matrix gives the same bits: its kernel up to 16 columns, else decoded into the workspace first.
+    Tensor linear(const Tensor& x, const Matrix& w) {
+        const ops::NemochonkCodedMatrix& m = w.coded;
+        Tensor out = workspace.alloc(DType::BF16, {m.data != nullptr ? m.n : w.bf16.n, x.ne[1]});
+        if (m.data == nullptr) {
+            ops::linear(x, w.bf16, out, stream);
+        } else if (x.ne[1] <= ops::kNemochonkCodedColumns) {
+            ops::nemochonk_coded_linear(x, m, out, stream);
+        } else {
+            auto scope    = workspace.scope();
+            Tensor matrix = workspace.alloc(DType::BF16, {m.k, m.n});
+            ops::nemochonk_decode(m, matrix, stream);
+            const std::uint64_t shape[2] = {std::uint64_t(m.n), std::uint64_t(m.k)};
+            const WeightParent parent{.geometry = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape), .data = static_cast<const std::byte*>(matrix.data)};
+            ops::linear(x, native_weight(WeightView{{shape[0], shape[1]}, {{&parent, 0, parent.geometry.elements}}}), out, stream);
+        }
         return out;
     }
 
@@ -746,7 +778,7 @@ struct Forward::Impl {
         const std::int32_t go = i32(c.gdp.output_rows()), h = i32(c.gdp.heads), hb = i32(std::uint64_t(c.gdp.heads) * c.gdp.householder);
         // The GDP inputs (BF16 linears of x, unquantized): the four wide ones through the registry, the decay and beta
         // controls (24 + 72 rows) as one exact FP32 projection rounded to BF16.
-        const Tensor q_in = linear(x, g.query_w), k_in = linear(x, g.key_w), v_in = linear(x, g.value_w), gate = linear(x, g.gate_w);
+        const Tensor q_in = linear(x, g.query), k_in = linear(x, g.key), v_in = linear(x, g.value), gate = linear(x, g.gate);
         Tensor controls = project_bf16(x, {&g.decay, &g.beta});
         const Tensor decay = rows(controls, 0, h), beta = rows(controls, h, hb);
         Tensor o = workspace.alloc(DType::FP32, {go, T});
@@ -760,7 +792,7 @@ struct Forward::Impl {
         }
         Tensor gated = workspace.alloc(DType::BF16, {go, T});
         ops::nemochonk_gdp_gated_norm(o, gate, g.output_norm, h, c.rms_norm_eps, gated, stream);
-        return linear(gated, g.output_w);
+        return linear(gated, g.output);
     }
 
     // A DSA block's stores of its columns: K and V (the MXFP8 linears of x coded MXFP8) and the indexer keys.
@@ -768,7 +800,7 @@ struct Forward::Impl {
         const TextConfig& c = config;
         const std::int32_t T = x.ne[1];
         auto scope = workspace.scope();
-        const Tensor k = linear(xq, a.key_w), v = linear(xq, a.value_w);
+        const Tensor k = linear(xq, a.key), v = linear(xq, a.value);
         // The indexer's key (128 rows of x): an exact FP32 projection rounded to BF16, contiguous for its LayerNorm.
         const Tensor ik = project_bf16(x, {&a.index_key});
         Tensor ki       = workspace.alloc(DType::BF16, {i32(c.indexer.head_dim), T});
@@ -782,13 +814,13 @@ struct Forward::Impl {
         const float eps = c.indexer.norm_eps;
         // The MXFP8 linears read x coded MXFP8; the indexer's BF16 key and head-weights projections read x itself.
         const Tensor xq = mxfp8(x);
-        Tensor q        = linear(xq, a.query_w);
+        Tensor q        = linear(xq, a.query);
         attention_store(a, x, xq, meta);
         const Tensor wi = project_bf16(x, {&a.index_weights});
         // The indexer query: Wq_b (MXFP8) of LayerNorm(x; q_input_norm).
         Tensor qn = workspace.alloc(DType::BF16, {D, T});
         ops::layer_norm(x, a.index_query_norm, a.index_query_norm_bias, eps, qn, stream);
-        Tensor qi_flat = linear(mxfp8(qn), a.index_query_w);
+        Tensor qi_flat = linear(mxfp8(qn), a.index_query);
         const Tensor qi = Tensor(qi_flat.data, DType::BF16, {i32(c.indexer.head_dim), i32(c.indexer.heads), T});
         Tensor indices  = workspace.alloc(DType::I32, {i32(c.indexer.top_k), T});
         Tensor counts   = workspace.alloc(DType::I32, {T});
@@ -808,31 +840,61 @@ struct Forward::Impl {
             const Tensor qh         = Tensor(q.data, DType::BF16, {d, H, T});
             dsa::dsa_attention(qh, a.cache, meta.col_slot, indices, counts, scratch, context, stream);
         }
-        return linear(mxfp8(context), a.output_w);
+        return linear(mxfp8(context), a.output);
     }
 
     // relu(c tanh(W_up q(x) / c))^2, coded MXFP8, through W_down: the dense FFN and the shared expert.
-    Tensor relu2_ffn(const Tensor& x, const Weight& up, const Weight& down) {
+    Tensor relu2_ffn(const Tensor& x, const Matrix& up, const Matrix& down) {
         Tensor h = linear(mxfp8(x), up);
         ops::nemochonk_relu2_clamp(h, config.relu2_clamp, h, stream);
         return linear(mxfp8(h), down);
     }
 
-    Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs) {
+    struct Route {
+        Tensor ids, weights; // [K, T]
+    };
+    // The router of a MoE block, which reads the pre-mixer shortcut stream: run before the block's mixer, so that the
+    // records it chose can start their way into VRAM while the mixer runs (resident experts, inclusive placement).
+    Route route(MoeBlock& m, const Tensor& xs) {
         const TextConfig& c = config;
-        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
-        Tensor router = workspace.alloc(DType::FP32, {E, T});
-        project(xs, {&m.router}, router);
+        const std::int32_t T = xs.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
         // Resident mode: the ids land in the route log (fixed addresses, downloaded after the call for the placement
         // policy) and the experts read the bank's always-complete table: nothing goes to the host.
         Tensor ids     = resident != nullptr ? resident->route_ids(m.bank, T) : workspace.alloc(DType::I32, {K, T});
         Tensor weights = workspace.alloc(DType::FP32, {K, T});
-        ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
+        {
+            auto scope    = workspace.scope();
+            Tensor router = workspace.alloc(DType::FP32, {E, T});
+            project(xs, {&m.router}, router);
+            ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
+        }
+        if (resident != nullptr) { resident->prefetch(m.bank, ids, stream); }
+        return {ids, weights};
+    }
+
+    // Guesses the next block's route a block early, from the streams as they are before this block writes them, and
+    // starts its copies (ResidentExperts::guess). The next block's router still decides what is read.
+    void guess(MoeBlock& next, const Tensor& streams) {
+        auto scope           = workspace.scope();
+        const std::int32_t T = streams.ne[2];
+        const Tensor xs      = read(streams, next.shortcut);
+        Tensor ids           = resident->guess_ids(next.bank, T);
+        Tensor weights       = workspace.alloc(DType::FP32, {ids.ne[0], T});
+        Tensor router        = workspace.alloc(DType::FP32, {i32(config.moe.experts), T});
+        project(xs, {&next.router}, router);
+        ops::nemochonk_moe_route(router, next.router_bias, ids.ne[0], config.moe.routed_scale, ids, weights, stream);
+        resident->guess(next.bank, ids, stream);
+    }
+
+    Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs, const Route& chosen) {
+        const TextConfig& c = config;
+        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
+        const Tensor &ids = chosen.ids, &weights = chosen.weights;
         if (resident != nullptr) {
             resident->fault_in(m.bank, ids, stream); // partial residency: routed records still in the file
             Tensor z      = linear(xs, m.latent_down);
             Tensor shared = relu2_ffn(xf, m.shared_up, m.shared_down);
-            return routed(m, z, ids, weights, resident->record_table(m.bank), shared);
+            return routed(m, z, ids, weights, resident->stage(m.bank, ids, stream), shared);
         }
         auto& experts       = *file;
         const auto* id_data = static_cast<const std::int32_t*>(ids.data);
@@ -909,7 +971,7 @@ struct Forward::Impl {
         Tensor f;
         {
             const Tensor xf = norm(r, mtp->ffn_norm), xs = norm(x, mtp->moe.shortcut.norm);
-            f = moe(mtp->moe, xf, xs);
+            f = moe(mtp->moe, xf, xs, route(mtp->moe, xs));
         }
         ops::residual_add(r, f, stream);
         return norm(f, mtp->final_norm);
@@ -1177,7 +1239,7 @@ void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::i
         meta.col_pos      = s.draft_positions(k, B);
         hidden            = s.mtp_layer(hidden, tokens, meta);
         Tensor logits(s.draft_logits.p, DType::FP32, {i32(c.vocab_size), B});
-        s.project(hidden, {&s.head}, logits);
+        s.head_logits(hidden, logits);
         Tensor narrow(s.draft_logits_bf16.p, DType::BF16, {i32(c.vocab_size), B});
         ops::cast_fp32_to_bf16(logits, narrow, stream);
         Tensor ids(static_cast<std::int32_t*>(s.draft_ids.p) + k * L, DType::I32, {B});
@@ -1326,11 +1388,19 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
             ops::nemochonk_wide_init(emb, streams, st);
         }
         write_streams();
-        for (Block& b : s.blocks) {
+        // One lane misses about one record a block: its guesses save what their router costs.
+        const bool guesses = decode && T >= 2 && s.resident != nullptr && s.resident->guesses();
+        for (std::size_t i = 0; i < s.blocks.size(); ++i) {
+            Block& b           = s.blocks[i];
             auto scope         = s.workspace.scope();
             const Tensor xm    = s.read(streams, b.attention_read);
             std::optional<Tensor> xs;
-            if (b.moe) { xs = s.read(streams, b.moe->shortcut); } // the router and experts read the pre-mixer streams
+            std::optional<Impl::Route> route;
+            if (b.moe) { // the router and experts read the pre-mixer streams
+                xs = s.read(streams, b.moe->shortcut);
+                route.emplace(s.route(*b.moe, *xs));
+            }
+            if (guesses && i + 1 < s.blocks.size() && s.blocks[i + 1].moe) { s.guess(*s.blocks[i + 1].moe, streams); }
             s.begin();
             {
                 auto mixer_scope = s.workspace.scope();
@@ -1344,7 +1414,7 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
             const Tensor xf = s.read(streams, *b.ffn_read);
             {
                 auto ffn_scope = s.workspace.scope();
-                const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs);
+                const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs, *route);
                 ops::nemochonk_wide_write(streams, y, b.ffn_write->write, b.ffn_write->retention, c.max_forget, st);
             }
             s.end(3);
@@ -1367,12 +1437,12 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
             auto scope = s.workspace.scope();
             if (verify) {
                 s.logits = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), T});
-                s.project(all, {&s.head}, s.logits);
+                s.head_logits(all, s.logits);
             } else {
                 Tensor last = s.workspace.alloc(DType::BF16, {D, B});
                 ops::nemochonk_copy_columns(all, all, m.keep_src, nullptr, last, st);
                 s.logits = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
-                s.project(last, {&s.head}, s.logits);
+                s.head_logits(last, s.logits);
             }
         } else {
             // The readout of each row's last position only, then the head (FP32 logits, one column per row). A call
@@ -1394,7 +1464,7 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
             }
             const Tensor h = s.read(last, s.readout);
             s.logits       = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
-            s.project(h, {&s.head}, s.logits);
+            s.head_logits(h, s.logits);
         }
         s.end(5);
     };
@@ -1414,6 +1484,7 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
                 body();
             } catch (...) {
                 s.stream = stream;
+                s.resident->settle_prefetch(s.capture_stream); // the capture cannot end with its copy stream forked
                 cudaGraph_t partial = nullptr;
                 (void)cudaStreamEndCapture(s.capture_stream, &partial);
                 if (partial != nullptr) { (void)cudaGraphDestroy(partial); }
@@ -1422,7 +1493,7 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
             }
             s.stream                 = stream;
             cudaError_t status       = cudaStreamEndCapture(s.capture_stream, &captured);
-            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, 0); }
+            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, cudaGraphInstantiateFlagUseNodePriority); }
             if (captured != nullptr) { (void)cudaGraphDestroy(captured); }
             if (status != cudaSuccess) {
                 (void)cudaGetLastError();

@@ -19,7 +19,9 @@
 //     count runs eagerly, the second is captured as a CUDA graph, later ones replay it);
 //   * twelve rounds over three slots with the row count changing (3, 2, 1, 3, ...) and positions growing, with records
 //     moving between frames and slots between rounds, equal the file-backed (eager) forward's rounds, each row count
-//     captured once and replayed after.
+//     captured once and replayed after;
+//   * the inclusive placement's early copies: in a captured graph a block's cache step follows its router and the previous block's
+//     experts, runs beside its mixer and comes before its experts.
 // The reference bounds catch only gross errors (see kReferenceCosine); ninfer_nemochonk_streams_check, which reads the
 // prompt's streams this test writes with NINFER_NEMOCHONK_DUMP_STREAMS, checks each sublayer closely.
 
@@ -43,6 +45,8 @@
 #include <stdexcept>
 #include <string>
 #include <iterator>
+#include <map>
+#include <set>
 #include <vector>
 
 namespace nc   = ninfer::models::nemochonk;
@@ -58,6 +62,126 @@ void check(bool ok, const std::string& what) {
         std::fprintf(stderr, "FAIL: %s\n", what.c_str());
         ++failures;
     }
+}
+
+void cuda(cudaError_t status) {
+    if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
+}
+
+std::vector<cudaGraphNode_t> dependencies(cudaGraphNode_t node) {
+#if CUDART_VERSION >= 13000
+    const auto get = [&](cudaGraphNode_t* out, std::size_t* n) { return cudaGraphNodeGetDependencies(node, out, nullptr, n); };
+#else
+    const auto get = [&](cudaGraphNode_t* out, std::size_t* n) { return cudaGraphNodeGetDependencies(node, out, n); };
+#endif
+    std::size_t n = 0;
+    cuda(get(nullptr, &n));
+    std::vector<cudaGraphNode_t> from(n);
+    if (n != 0) { cuda(get(from.data(), &n)); }
+    return from;
+}
+
+// ResidentExperts::prefetch and stage around two blocks, captured and never run. A missing dependency between the two
+// streams need not change any output here (on Windows least of all), so the graph's edges are checked instead. Memsets
+// of distinct values stand for a block's router, mixer and experts; the kernel nodes are the cache steps. `guess`: the
+// first block also guesses the second's route (its own memset), as Forward does.
+void check_prefetch_graph(nc::ResidentExperts& resident, bool guess) {
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph   = nullptr;
+    void* scratch       = nullptr;
+    cuda(cudaMalloc(&scratch, 256));
+    cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    enum : int { Router = 1, Mixer = 2, Experts = 3, Guess = 4 };
+    const std::string name = guess ? "guess graph: " : "prefetch graph: ";
+    // A call that fails between a prefetch and its stage, or between a guess and the step it is for: abandoned, its capture still ends, and the next one is clean.
+    cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    resident.prefetch(0, resident.route_ids(0, 1), stream);
+    if (guess) {
+        resident.guess(1, resident.guess_ids(1, 1), stream);
+        (void)resident.stage(0, resident.route_ids(0, 1), stream);
+    }
+    resident.abandon_call(stream);
+    const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
+    check(ended == cudaSuccess && graph != nullptr, name + "a capture abandoned after it ends (" + cudaGetErrorString(ended) + ")");
+    if (graph != nullptr) { cuda(cudaGraphDestroy(graph)); }
+    graph = nullptr;
+    cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    for (int block = 0; block < 2; ++block) {
+        const auto bank        = static_cast<std::uint32_t>(block);
+        const ninfer::Tensor ids = resident.route_ids(bank, 1);
+        cuda(cudaMemsetAsync(scratch, block * 10 + Router, 256, stream));
+        resident.prefetch(bank, ids, stream);
+        if (guess && block == 0) {
+            cuda(cudaMemsetAsync(scratch, Guess, 256, stream));
+            resident.guess(1, resident.guess_ids(1, 1), stream);
+        }
+        cuda(cudaMemsetAsync(scratch, block * 10 + Mixer, 256, stream));
+        (void)resident.stage(bank, ids, stream);
+        cuda(cudaMemsetAsync(scratch, block * 10 + Experts, 256, stream));
+    }
+    cuda(cudaStreamEndCapture(stream, &graph));
+
+    std::size_t count = 0;
+    cuda(cudaGraphGetNodes(graph, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    cuda(cudaGraphGetNodes(graph, nodes.data(), &count));
+    std::map<int, cudaGraphNode_t> steps;
+    std::vector<cudaGraphNode_t> kernels;
+    std::map<cudaGraphNode_t, std::set<cudaGraphNode_t>> before; // every node's ancestors
+    for (const cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType type{};
+        cuda(cudaGraphNodeGetType(node, &type));
+        if (type == cudaGraphNodeTypeKernel) { kernels.push_back(node); }
+        if (type == cudaGraphNodeTypeMemset) {
+            cudaMemsetParams params{};
+            cuda(cudaGraphMemsetNodeGetParams(node, &params));
+            steps[static_cast<int>(params.value)] = node;
+        }
+        std::vector<cudaGraphNode_t> todo{node};
+        while (!todo.empty()) {
+            const cudaGraphNode_t at = todo.back();
+            todo.pop_back();
+            for (const cudaGraphNode_t f : dependencies(at)) { if (before[node].insert(f).second) { todo.push_back(f); } }
+        }
+    }
+    const std::size_t want_steps = guess ? 7 : 6, want_kernels = guess ? 6 : 4;
+    check(steps.size() == want_steps && kernels.size() == want_kernels, name + std::to_string(steps.size()) + " steps and " + std::to_string(kernels.size()) +
+                                                                            " cache kernels (want " + std::to_string(want_steps) + " and " + std::to_string(want_kernels) + ")");
+    int after_router = 0, beside_mixer = 0, before_experts = 0, after_previous = 0;
+    int guesses = 0, beside_experts = 0, before_next = 0;
+    if (steps.size() == want_steps) {
+        for (const cudaGraphNode_t kernel : kernels) {
+            if (!guess || before[kernel].count(steps.at(Guess)) == 0 || before[kernel].count(steps.at(10 + Router)) != 0) { continue; }
+            ++guesses;
+            if (before[kernel].count(steps.at(Experts)) == 0 && before[steps.at(Experts)].count(kernel) == 0) { ++beside_experts; }
+            int behind = 0; // the second step's kernels that wait for it
+            for (const cudaGraphNode_t other : kernels) { behind += before[other].count(steps.at(10 + Router)) != 0 && before[other].count(kernel) != 0 ? 1 : 0; }
+            if (behind == 2 && before[steps.at(10 + Experts)].count(kernel) != 0) { ++before_next; }
+        }
+        for (int block = 0; block < 2; ++block) {
+            const auto step = [&](int what) { return steps.at(block * 10 + what); };
+            for (const cudaGraphNode_t kernel : kernels) {
+                if (block == 1 && before[kernel].count(steps.at(Experts)) != 0) { ++after_previous; }
+                if (before[kernel].count(step(Router)) == 0 || (block == 0 && before[kernel].count(steps.at(Experts)) != 0)) { continue; } // the other block's
+                ++after_router;
+                if (before[kernel].count(step(Mixer)) == 0 && before[step(Mixer)].count(kernel) == 0) { ++beside_mixer; }
+                if (before[step(Experts)].count(kernel) != 0) { ++before_experts; }
+            }
+        }
+    }
+    const int extra = guess ? 2 : 0; // the guess's kernels follow the first router and run beside its mixer too
+    check(after_router == 4 + extra, name + "every cache step follows its router");
+    check(beside_mixer == 4 + extra, name + "every cache step runs beside its mixer");
+    check(before_experts == 4, name + "every cache step comes before its experts");
+    check(after_previous == 2, name + "the second cache step follows the first block's experts");
+    if (guess) {
+        check(guesses == 2, name + "the guess follows its router");
+        check(beside_experts == 2, name + "the guess runs beside the first block's experts");
+        check(before_next == 2, name + "the guess comes before the second block's cache step and experts");
+    }
+    cuda(cudaGraphDestroy(graph));
+    cuda(cudaStreamDestroy(stream));
+    cuda(cudaFree(scratch));
 }
 
 // The runtime against itself (batching, chunking, restores, placement, graphs): the same arithmetic, so equal logits.
@@ -149,7 +273,7 @@ std::vector<float> floats(const Json& row) {
 } // namespace
 
 int main() {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dir = std::getenv("NINFER_NEMOCHONK_FIXTURE");
     if (dir == nullptr || dir[0] == '\0') {
         std::printf("SKIP: NINFER_NEMOCHONK_FIXTURE is not set\n");
@@ -277,10 +401,15 @@ int main() {
     }
     compare(wide, narrow, kTolerance, "72 tokens: wide linear tiles against decode tiles");
 
-    // Resident expert mode against the file-backed forward, fully resident and then partial. Fully resident: a quarter
-    // of the records in frames, so the placement moves records while the rounds run.
-    const auto resident_case = [&](bool partial) {
-        const std::string label = partial ? "partial" : "resident";
+    // Resident expert mode against the file-backed forward: exclusive (a quarter of the records in frames, so the
+    // placement moves records while the rounds run), partial, and inclusive (every record pinned, the frames a cache
+    // one record larger than a block's experts, so nearly every block evicts), also with one record that has no home.
+    enum class Placement { Exclusive, Partial, Inclusive, Homeless };
+    const auto resident_case = [&](Placement placement) {
+        const bool partial      = placement == Placement::Partial;
+        const bool homeless     = placement == Placement::Homeless;
+        const bool inclusive    = placement == Placement::Inclusive || homeless;
+        const std::string label = partial ? "partial" : homeless ? "homeless" : inclusive ? "inclusive" : "resident";
         nc::ResidentExpertOptions resident_options;
         resident_options.top_k               = config.moe.top_k;
         resident_options.max_columns         = static_cast<std::int32_t>(kChunk);
@@ -288,12 +417,20 @@ int main() {
         resident_options.moves_per_call      = partial ? 0 : 4;
         resident_options.admissions_per_call = 4;
         resident_options.read_threads        = 2;
+        if (inclusive) { resident_options.staging_records = 1; }
         nc::ResidentExperts resident(reader, model->expert_banks(), config.moe.experts, resident_options);
         if (partial) {
             // No frames and no moves: every record in a slot or the file, three of eight in the file, so most calls
             // fault several records in (the host test covers faults among moves).
             resident.allocate(0, {.max_slots = resident.keys() - 3});
             check(resident.partial() && resident.slots() == resident.keys() - 3, "partial: three records stay in the file");
+        } else if (inclusive) {
+            const std::uint32_t frames = config.moe.experts + 1;
+            resident.allocate(frames - resident_options.staging_records, {.inclusive = true, .max_slots = homeless ? resident.keys() - 1 : 0}); // which adds the staging slots' memory
+            check(resident.inclusive() && !resident.partial() && resident.frames() == frames && resident.slots() == resident.keys() - (homeless ? 1 : 0),
+                  label + ": the records with a home");
+            check_prefetch_graph(resident, false);
+            check_prefetch_graph(resident, true);
         } else {
             resident.allocate(resident.keys() / 4);
         }
@@ -361,20 +498,27 @@ int main() {
                     static_cast<unsigned long long>(stats.routed), static_cast<unsigned long long>(stats.promotions),
                     static_cast<unsigned long long>(stats.demotions), static_cast<unsigned long long>(stats.faults),
                     static_cast<unsigned long long>(stats.fault_requests));
-        check(stats.logs_observed > 0 && stats.routed > 0, label + ": the routes reach the placement");
+        if (inclusive) {
+            check(stats.hits < stats.routed, label + ": routed records were copied in");
+            check(stats.guessed > 0, label + ": " + std::to_string(stats.guessed) + " records were copied on a guess");
+            check((stats.home_swaps > 0) == homeless, label + ": " + std::to_string(stats.home_swaps) + " homes changed hands");
+        }
+        check((inclusive || stats.logs_observed > 0) && stats.routed > 0, label + ": the routes reach the placement");
         if (partial) {
             check(stats.faults > 0 && stats.fault_requests > 0 && stats.faults >= stats.fault_requests,
                   "partial: routed records were faulted in from the file");
         }
     };
-    resident_case(false);
-    resident_case(true);
+    resident_case(Placement::Exclusive);
+    resident_case(Placement::Partial);
+    resident_case(Placement::Inclusive);
+    resident_case(Placement::Homeless);
 
     // MTP (the forward loaded with its MTP layer, resident experts, two drafts a verify row). Slot 0 decodes the
     // golden tokens one by one, drafting before each; slot 1 runs them through verify rows, with wrong drafts cut
     // back by keep(), and must arrive at the same logits and drafts.
     {
-        auto mtp_model = nc::materialize_model(nc::plan_load(reader, true), device, nullptr);
+        auto mtp_model = nc::materialize_model(nc::plan_load(reader, {.mtp = true}), device, nullptr);
         nc::ResidentExpertOptions o;
         o.top_k               = config.moe.top_k;
         o.max_columns         = static_cast<std::int32_t>(kChunk);

@@ -983,4 +983,297 @@ void nemochonk_expert_faults(const Tensor& ids, int bank, int experts, Tensor& t
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+constexpr int kStageThreads     = 512;
+constexpr int kStageCopyThreads = 256;
+constexpr int kStageUnroll      = 4;
+
+// One block: the routed experts of the call, each staged when its entry is a RAM address and a slot is left.
+__global__ void __launch_bounds__(kStageThreads) stage_plan_kernel(const std::int32_t* __restrict__ ids, int count, int experts,
+                                                                   const std::uint64_t* __restrict__ table, NemochonkStaging staging,
+                                                                   std::uint64_t* __restrict__ out_table) {
+    __shared__ unsigned char routed[kNemochonkMoeMaxExperts];
+    __shared__ int wanted;
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) { routed[e] = 0; }
+    if (threadIdx.x == 0) { wanted = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int id = ids[i];
+        if (id >= 0 && id < experts) { routed[id] = 1; }
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+        const std::uint64_t address = table[e];
+        std::uint64_t out           = address;
+        if (routed[e] != 0) {
+            bool in_ram = false;
+            for (int r = 0; r < staging.host_range_count; ++r) {
+                in_ram = in_ram || (address >= staging.host_ranges[2 * r] && address < staging.host_ranges[2 * r + 1]);
+            }
+            if (in_ram) {
+                const int slot = atomicAdd(&wanted, 1);
+                if (slot < staging.capacity) {
+                    staging.sources[slot] = address;
+                    out = reinterpret_cast<std::uint64_t>(staging.records) + std::uint64_t(slot) * staging.record_bytes;
+                }
+            }
+        }
+        out_table[e] = out;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { *staging.staged = static_cast<std::uint32_t>(min(wanted, staging.capacity)); }
+}
+
+// The staged records' bytes, 16 at a time, kStageUnroll loads in flight a thread.
+__global__ void __launch_bounds__(kStageCopyThreads) stage_copy_kernel(NemochonkStaging staging) {
+    const std::uint64_t per    = staging.record_bytes / 16;
+    const std::uint64_t total  = std::uint64_t(*staging.staged) * per;
+    const std::uint64_t stride = std::uint64_t(gridDim.x) * blockDim.x;
+    auto* const out            = reinterpret_cast<uint4*>(staging.records);
+    for (std::uint64_t base = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; base < total; base += stride * kStageUnroll) {
+        uint4 v[kStageUnroll];
+#pragma unroll
+        for (int u = 0; u < kStageUnroll; ++u) {
+            const std::uint64_t i = base + std::uint64_t(u) * stride;
+            if (i < total) { v[u] = reinterpret_cast<const uint4*>(staging.sources[i / per])[i % per]; }
+        }
+#pragma unroll
+        for (int u = 0; u < kStageUnroll; ++u) {
+            const std::uint64_t i = base + std::uint64_t(u) * stride;
+            if (i < total) { out[i] = v[u]; }
+        }
+    }
+}
+
+} // namespace
+
+void nemochonk_stage_misses(const Tensor& ids, const Tensor& table, const NemochonkStaging& staging, Tensor& out_table, int copy_blocks,
+                            cudaStream_t stream) {
+    constexpr const char* op = "nemochonk_stage_misses";
+    require(ids.dtype == DType::I32 && table.dtype == DType::I64 && out_table.dtype == DType::I64, op, "ids must be I32 and the tables I64");
+    require(ids.is_contiguous() && table.is_contiguous() && out_table.is_contiguous(), op, "ids and the tables must be contiguous");
+    const std::int64_t experts = table.numel();
+    require(experts >= 1 && experts <= kNemochonkMoeMaxExperts && out_table.numel() == experts, op, "the tables must be I64 [E], E in [1, 4096]");
+    require(staging.capacity >= 1 && staging.records && staging.sources && staging.staged, op, "the staging slots and scratch must be set");
+    require(staging.record_bytes != 0 && staging.record_bytes % 16 == 0, op, "record_bytes must be a nonzero multiple of 16");
+    require(staging.host_range_count >= 0 && (staging.host_range_count == 0 || staging.host_ranges), op, "the host ranges must be set");
+    require(copy_blocks >= 1, op, "copy_blocks must be positive");
+    const std::int64_t count = ids.numel();
+    require(count <= INT_MAX, op, "too many routed ids");
+    require(ids.data && table.data && out_table.data, op, "data must be non-null");
+    stage_plan_kernel<<<1, kStageThreads, 0, stream>>>(static_cast<const std::int32_t*>(ids.data), static_cast<int>(count), static_cast<int>(experts),
+                                                       static_cast<const std::uint64_t*>(table.data), staging, static_cast<std::uint64_t*>(out_table.data));
+    CUDA_CHECK(cudaGetLastError());
+    stage_copy_kernel<<<copy_blocks, kStageCopyThreads, 0, stream>>>(staging);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+constexpr int kCacheThreads      = 512;
+constexpr int kCacheFramesThread = kNemochonkCacheMaxFrames / kCacheThreads;
+constexpr unsigned long long kNoFrame = ~0ULL;
+static_assert(kNemochonkCacheMaxFrames == 1 << 13);
+
+// One block: the step's bookkeeping (counts, victims, table) and the list of copies for cache_copy_kernel.
+// kGuess: nemochonk_cache_guess's plan.
+template <bool kGuess>
+__global__ void __launch_bounds__(kCacheThreads) cache_plan_kernel(const std::int32_t* __restrict__ ids, int count, int bank, int experts,
+                                                                   NemochonkExpertCache cache) {
+    __shared__ unsigned char routed[kNemochonkMoeMaxExperts];
+    __shared__ std::uint16_t missing[kNemochonkMoeMaxExperts];
+    __shared__ int wanted, present;
+    __shared__ unsigned long long lowest, highest, spare_home;
+    for (int e = threadIdx.x; e < experts; e += kCacheThreads) { routed[e] = 0; }
+    if (threadIdx.x == 0) {
+        wanted  = 0;
+        present = 0;
+        lowest  = kNoFrame;
+        highest = 0;
+        if (!kGuess) { *cache.clock += 1; }
+    }
+    __syncthreads();
+    const std::uint32_t step = *static_cast<volatile std::uint32_t*>(cache.clock);
+    for (int i = threadIdx.x; i < count; i += kCacheThreads) {
+        const int id = ids[i];
+        if (id >= 0 && id < experts) { routed[id] = 1; }
+    }
+    __syncthreads();
+    const int base = bank * experts;
+    for (int e = threadIdx.x; e < experts; e += kCacheThreads) {
+        if (routed[e] == 0) { continue; }
+        const int key    = base + e;
+        if (kGuess) {
+            if (cache.table[key] == cache.home[key]) { missing[atomicAdd(&wanted, 1)] = static_cast<std::uint16_t>(e); }
+            continue;
+        }
+        cache.count[key] = cache.count[key] * exp2f(-static_cast<float>(step - cache.used[key]) / cache.half_life) + 1.0f;
+        cache.used[key]  = step;
+        if (cache.table[key] == cache.home[key]) {
+            missing[atomicAdd(&wanted, 1)] = static_cast<std::uint16_t>(e);
+        } else {
+            atomicAdd(&present, 1);
+        }
+    }
+    __syncthreads();
+    const int n = wanted;
+    if (threadIdx.x == 0) {
+        *cache.copy_count = static_cast<std::uint32_t>(n);
+        if (kGuess) {
+            cache.stats[3] += static_cast<std::uint64_t>(n);
+        } else {
+            cache.stats[0] += static_cast<std::uint64_t>(n + present);
+            cache.stats[1] += static_cast<std::uint64_t>(present);
+        }
+    }
+    if (n == 0) { return; } // block-uniform
+    // This thread's frames, each as (score bits, record, frame): non-negative floats order as their bits, and a tie
+    // goes to the lower record, since which frame a record holds may depend on thread timing.
+    unsigned long long mine[kCacheFramesThread];
+    unsigned long long best = kNoFrame;
+    unsigned fresh          = 0; // of this thread's frames, those filled by this step (their records' homes are being read)
+    for (int i = 0; i < kCacheFramesThread; ++i) {
+        const int f = threadIdx.x + i * kCacheThreads;
+        mine[i]     = kNoFrame;
+        if (f >= cache.frame_count) { continue; }
+        const int key = cache.frame_key[f];
+        unsigned score = 0; // a free frame: before any record, whose score may be zero too
+        if (key >= 0) {
+            if (key >= base && key < base + experts && routed[key - base] != 0) { continue; }
+            if (kGuess && (cache.used[key] == step || cache.home[key] == 0)) { continue; } // being read, or nowhere to go
+            const float age = static_cast<float>(step - cache.used[key]);
+            score           = max(__float_as_uint(cache.count[key] * exp2f(-age / cache.half_life) / age), 1u); // age >= 1: not used by this step
+        }
+        mine[i] = (static_cast<unsigned long long>(score) << 32) | (static_cast<unsigned long long>(max(key, 0)) << 13) | static_cast<unsigned>(f);
+        best    = min(best, mine[i]);
+    }
+    for (int j = 0; j < n; ++j) {
+        unsigned long long low = best;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) { low = min(low, __shfl_xor_sync(0xffffffffu, low, offset)); }
+        if ((threadIdx.x & 31) == 0) { atomicMin(&lowest, low); }
+        __syncthreads();
+        const unsigned long long victim = lowest;
+        if (victim == kNoFrame) {
+            if (!kGuess) { __trap(); } // frame_count >= experts leaves a frame for every missing record
+            if (threadIdx.x == 0) {
+                *cache.copy_count = static_cast<std::uint32_t>(j);
+                cache.stats[3] -= static_cast<std::uint64_t>(n - j);
+            }
+            return; // block-uniform
+        }
+        const int f     = static_cast<int>(victim & (kNemochonkCacheMaxFrames - 1));
+        const int old   = cache.frame_key[f];
+        const bool swap = !kGuess && old >= 0 && cache.home[old] == 0; // block-uniform
+        __syncthreads();
+        if (threadIdx.x == 0) { lowest = kNoFrame; }
+        if (swap) {
+            unsigned long long giver = 0;
+            for (int i = 0; i < kCacheFramesThread; ++i) {
+                const int g = threadIdx.x + i * kCacheThreads;
+                if (g >= cache.frame_count || g == f || ((fresh >> i) & 1u) != 0) { continue; }
+                const int k = cache.frame_key[g];
+                if (k < 0 || cache.home[k] == 0) { continue; }
+                const float uses = cache.count[k] * exp2f(-static_cast<float>(step - cache.used[k]) / cache.half_life);
+                giver = max(giver, (1ULL << 63) | (static_cast<unsigned long long>(__float_as_uint(uses)) << 32) | static_cast<unsigned>(k));
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) { giver = max(giver, __shfl_xor_sync(0xffffffffu, giver, offset)); }
+            if ((threadIdx.x & 31) == 0) { atomicMax(&highest, giver); }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                if (highest == 0) { __trap(); } // too many records without a home
+                const auto k     = static_cast<std::uint32_t>(highest & 0xffffffffu);
+                spare_home       = cache.home[k];
+                cache.home[k]    = 0;
+                cache.home[old]  = spare_home;
+                highest          = 0;
+                cache.stats[2] += 1;
+            }
+            __syncthreads();
+        }
+        if (victim == best) {
+            const int key = base + missing[j];
+            if (old >= 0) { cache.table[old] = cache.home[old]; }
+            cache.frame_key[f]          = key;
+            cache.table[key]            = cache.frames[f];
+            cache.copies[j]             = cache.home[key];
+            cache.copies[experts + j]   = cache.frames[f];
+            cache.copies[2 * experts + j] = swap ? spare_home : 0;
+            fresh |= 1u << (f / kCacheThreads);
+            mine[f / kCacheThreads]     = kNoFrame;
+            best                        = kNoFrame;
+            for (int i = 0; i < kCacheFramesThread; ++i) { best = min(best, mine[i]); }
+        }
+        __syncthreads();
+    }
+}
+
+// The step's records, home -> frame, 16 bytes at a time, kStageUnroll loads in flight a thread; what a frame held goes to
+// its new home first, when it had none.
+__global__ void __launch_bounds__(kStageCopyThreads) cache_copy_kernel(const std::uint64_t* __restrict__ sources, const std::uint64_t* __restrict__ targets,
+                                                                       const std::uint64_t* __restrict__ evicted, const std::uint32_t* __restrict__ copy_count,
+                                                                       std::uint64_t record_bytes) {
+    const std::uint64_t per    = record_bytes / 16;
+    const std::uint64_t total  = std::uint64_t(*copy_count) * per;
+    const std::uint64_t stride = std::uint64_t(gridDim.x) * blockDim.x;
+    for (std::uint64_t base = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; base < total; base += stride * kStageUnroll) {
+        uint4 v[kStageUnroll];
+#pragma unroll
+        for (int u = 0; u < kStageUnroll; ++u) {
+            const std::uint64_t i = base + std::uint64_t(u) * stride;
+            if (i < total) { v[u] = reinterpret_cast<const uint4*>(sources[i / per])[i % per]; }
+        }
+#pragma unroll
+        for (int u = 0; u < kStageUnroll; ++u) {
+            const std::uint64_t i = base + std::uint64_t(u) * stride;
+            if (i < total) {
+                auto* const frame = reinterpret_cast<uint4*>(targets[i / per]) + i % per;
+                if (evicted[i / per] != 0) { reinterpret_cast<uint4*>(evicted[i / per])[i % per] = *frame; }
+                *frame = v[u];
+            }
+        }
+    }
+}
+
+} // namespace
+
+namespace {
+
+template <bool kGuess>
+void cache_step(const char* op, const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                cudaStream_t stream) {
+    require(ids.dtype == DType::I32 && ids.is_contiguous(), op, "ids must be contiguous I32");
+    require(experts >= 1 && experts <= kNemochonkMoeMaxExperts, op, "E must be in [1, 4096]");
+    require(bank >= 0 && bank < banks && banks <= (1 << 19) / experts, op, "bank must be one of the cache's banks, at most 2^19 records in all");
+    require(cache.frame_count >= experts && cache.frame_count <= kNemochonkCacheMaxFrames, op, "frame_count must be in [E, 8192]");
+    require(cache.record_bytes != 0 && cache.record_bytes % 16 == 0, op, "record_bytes must be a nonzero multiple of 16");
+    require(std::isfinite(cache.half_life) && cache.half_life > 0, op, "half_life must be positive and finite");
+    require(cache.table && cache.home && cache.frames && cache.frame_key && cache.count && cache.used && cache.clock && cache.copies &&
+                cache.copy_count && cache.stats, op, "every cache pointer must be set");
+    require(copy_blocks >= 1, op, "copy_blocks must be positive");
+    const std::int64_t count = ids.numel();
+    require(count <= INT_MAX, op, "too many routed ids");
+    if (count == 0) { return; }
+    require(ids.data != nullptr, op, "data must be non-null");
+    cache_plan_kernel<kGuess><<<1, kCacheThreads, 0, stream>>>(static_cast<const std::int32_t*>(ids.data), static_cast<int>(count), bank, experts, cache);
+    CUDA_CHECK(cudaGetLastError());
+    cache_copy_kernel<<<copy_blocks, kStageCopyThreads, 0, stream>>>(cache.copies, cache.copies + experts, cache.copies + 2 * experts, cache.copy_count,
+                                                                     cache.record_bytes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void nemochonk_cache_experts(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                             cudaStream_t stream) {
+    cache_step<false>("nemochonk_cache_experts", ids, bank, banks, experts, cache, copy_blocks, stream);
+}
+
+void nemochonk_cache_guess(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                           cudaStream_t stream) {
+    cache_step<true>("nemochonk_cache_guess", ids, bank, banks, experts, cache, copy_blocks, stream);
+}
+
 } // namespace ninfer::ops

@@ -18,6 +18,7 @@ add_library(ninfer_engine STATIC
   engine/model_instance.cpp
   engine/dsv4_instance.cpp
   engine/nemochonk_instance.cpp
+  engine/nanbeige_instance.cpp
   engine/qwen4_exp_instance.cpp
   engine/inkling2_core.cpp
   contract/sampling.cpp

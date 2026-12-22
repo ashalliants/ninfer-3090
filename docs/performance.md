@@ -17,40 +17,70 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
-## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B, first figures (2026-12-21)
+## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B (2026-12-22)
 
-Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 10 GB of dense weights
-live on the card. The 44.6 GiB of routed experts are **resident**: the most-used in VRAM, the rest in pinned
-RAM read over PCIe in place, each record moved between the two as routing shifts, so a decode round runs as one
-CUDA graph with no host synchronization. When the RAM cannot pin them all, the startup pins what fits and the
-GPU faults the rest in from the model file as they are routed (partial residency). Below that the experts are
-read through a pinned file cache, as before.
+Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 6.1 GB of dense weights
+live on the card (the 1.5 GiB token embedding is in pinned RAM): 8.5 GB as BF16, of which the large matrices are coded at load as
+MXFP8 or 12.5-bit BF16 without changing a value. All 44.6 GiB of routed experts are pinned in RAM and
+the VRAM left over is a cache of them that the GPU runs itself: after a MoE block's router, each routed record that
+is not in VRAM is copied once, straight into the place of the record least worth keeping (its RAM copy is still
+there, so nothing is copied back). The router runs before the block's attention or GDP mixer, so these copies cross PCIe on
+a second stream while the mixer computes. With two lanes or more the next block's router also runs a block early, on the streams as
+they are then, and the records it names are copied ahead; its real run still decides what is read. A decode round is one CUDA graph with no host synchronization. With a little
+less free RAM (down to about 45 GiB) some records live in VRAM only, at the same speed; with less than that
+each record is in VRAM or in RAM and moves between the two (the eighth row below); with less still, the startup pins
+what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
+experts are read through a pinned file cache.
 
 Served through `run.bat nemochonk` (4 lanes, 32,768 tokens of context each, 2,048-token prefill chunks), native
-Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two server sessions, each
-fresh; the throttle state was sampled every 2 s with no thermal or power-cap flag (peak 64 C). Greedy, effort
+Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two fresh server sessions a
+row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). Greedy, effort
 `low`, 400-token answers to different questions:
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| resident (all 44.6 GiB, 3,157 records in VRAM) | **32.4 tok/s** (36.5 decode on the 400-token answer) | **30.3-30.5 tok/s** | 7.9 |
-| file-backed, 20 GiB cache (before this change, 8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
+| tokens chosen by a block scan of the logits (2026-12-22; 4,469 records in VRAM) | **62.2 tok/s** (61.7-62.2; 65.1-65.6 decode on the 400-token answer) | **105.7 tok/s** (105.3-105.7) | 26.3-26.4 |
+| the same at temperature 0.7, top-p 0.95 (57.2-57.4 and 91.5-92.9 before the scan) | 62.2-62.4 (65.8 decode) | 105.9-106.1 | 26.4-26.5 |
+| the next block's records copied ahead too (same day; the first row gave 59.1-59.2 and 97.8-98.0 without its scan in its ABBA) | 59.3-59.4 (62.4 decode) | 97.4-97.8 | 24.4-24.5 |
+| the same without, 1.5 GiB of VRAM kept free instead of 2 (same day, ABBA with the row above) | 58.5-58.6 (61.5-61.6 decode) | 88.1-88.5 | 22.0-22.1 |
+| the dense weights coded, 2 GiB kept free (same day; 4,309 in VRAM) | 58.1 (61.0-61.1 decode) | 85.5-86.2 | 21.4-21.5 |
+| every expert in RAM, VRAM as their cache, copies beside the mixer, dense weights as BF16 (same day, ABBA with the row above; 3,638 in VRAM) | 50.1-50.4 (52.6-53.0 decode) | 73.1-73.4 | 18.3-18.4 |
+| the same, copies after the mixer (same day; the row above gave 49.2-49.5 and 68.7-72.1 in its ABBA) | 39.0-42.4 (40.5-44.2 decode) | 62.8-63.5 | 15.7-15.9 |
+| each expert in VRAM or RAM, staged misses (same day; 3,606 in VRAM) | 36.9-37.2 (38.5-38.7 decode) | 48.9-50.3 | 12.2-12.6 |
+| resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
+| file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-TTFT is 0.35-0.8 s for one 22-36-token prompt and 1.9-2.2 s for four arriving together. Greedy output matches
-`reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt in both sessions.
+TTFT is 0.34 s for one 36-token prompt and 0.24-0.59 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
+fourth row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
+and all five 400-token answers were the same text in every session of the first four rows.
 
-Four lanes do not yet add throughput over one: each lane's different question routes different experts, and
-about 30% of a round's routed records then come from pinned RAM over PCIe. The move budget is what decides it.
+Coding the dense weights below the engine (`ninfer_nemochonk_decode_bench`, `--bf16` against the default, 96 rounds after 192):
+one lane 19.1 to 16.5 ms a round, four lanes 55.2 to 47.5 ms, with every logit of the prefills and the 288 rounds the same bits
+(`--digest`). A token reads about 2.3 GB less, and the VRAM saved holds 670 more records (182 copies a round instead of 228 for four lanes).
+
+The cache's gain below the engine (`ninfer_nemochonk_decode_bench`, one real prompt a lane, 128 rounds after 128, `--exclusive`
+against the default): one lane 23.3-23.7 to 21.4-21.6 ms a round, four lanes 71.8-72.5 to 59.0-60.8 ms. Four lanes
+copy 222 records a round (742 MB; 79% of the routed records are in VRAM already), where before the copies of the
+misses came with about 120 promotions and 120 demotions. Starting the copies before the mixer then took one lane from 22.5 to 19.5 ms and four from 57.8
+to 54.5 (96 rounds after 96; 16 copy blocks, since with 82 or 328 the copy takes the SMs the mixer needs: 21.2-21.3 ms for one lane). (The bench leaves more VRAM to the cache than the server's 32,768-token lanes:
+4,280-4,310 records. In most of these bench runs one 0.5 s sample carried the software thermal flag, at 53-58 C and full clocks.)
+
+The figures below are the earlier placement's, which smaller machines still use. Staging the misses: below the engine (`ninfer_nemochonk_decode_bench`, real prompts, 128
+rounds after 256, the same build with `--staging 0` against the default 32, ABBA), one lane went from 27.95 /
+25.42 to 24.27 / 23.84 ms a round and four lanes with different questions from 105.4 / 105.8 to 74.8 / 75.5 ms
+(37.9 to 53.2 tok/s in total). The pinned embedding gave the experts 449 more VRAM frames. About 30% of a
+four-lane round's routed records still come from pinned RAM over PCIe; the move budget decides how many.
 Below the engine (`ninfer_nemochonk_decode_bench`, one prompt per lane), 8, 64, 128 and 256 promotions a round
 give 36%, 56%, 70% and 73% of routed records in VRAM and 190, 140, 108 and 117 ms a round, so 128 is the
 default. One lane needs 32 to 40 a round: 18.1-18.6 ms a round (54-55 tok/s) on the capital prompt, 27 ms on a longer
 explanation. At 8,192 tokens of context (more VRAM for experts) the four streams served 32.8 tok/s in total.
 
 Partial residency, measured below the engine (one lane, 20 GiB of slots, the rest from the file): 19.3 ms a round
-against 18.1 ms fully resident and 24.5 ms file-backed with the same 20 GiB cache (four lanes asking different
+against 18.1 ms with every record in VRAM or RAM and 24.5 ms file-backed with the same 20 GiB cache (four lanes asking different
 questions: 120 ms against 108 fully resident); 1.2 records a round come from
-the file. Windows lets a process pin only about its free memory less 7 to 10 GB, so on a 64 GB desktop full
-residency needs about 47 GB free at startup, and the startup logs which mode it chose and why
+the file. The first row needs about 50 GiB free at startup (the
+experts, the embedding and 4 GiB of headroom, `--ram-headroom-mib`), so close WSL and other large programs on a 64 GB
+desktop; the second about 40. The startup logs which mode it chose and why
 ([nemochonk-model.md](maintainer/nemochonk-model.md)).
 
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)

@@ -93,6 +93,9 @@ struct TextConfig {
     // The shared expert's width: not in the config record (the converter takes it from the checkpoint's shape);
     // plan_load sets it from the artifact's moe/shared_up rows (0 before that, and without MoE blocks).
     std::uint32_t shared_intermediate = 0;
+    // The largest matrix held in fewer bytes than BF16, as BF16 (plan_load sets it; 0 without any): calls too wide for
+    // the coded kernels decode one into the workspace.
+    std::uint64_t coded_scratch_bytes = 0;
     bool unembedding_fp32 = false;
     MtpConfig mtp;
 

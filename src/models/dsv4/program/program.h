@@ -44,7 +44,7 @@
 #include "models/dsv4/program/draft_policy.h"
 #include "models/dsv4/program/sequence_forward.h"
 #include "models/dsv4/program/prefix_reuse.h"
-#include "models/dsv4/program/host_sampling.h"
+#include "models/host_sampling.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/output_session.h"

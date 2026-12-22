@@ -200,4 +200,87 @@ struct NemochonkExpertFaultMailbox {
 void nemochonk_expert_faults(const Tensor& ids, int bank, int experts, Tensor& table, NemochonkExpertFaultMailbox* mailbox,
                              std::uint32_t* sequence, cudaStream_t stream);
 
+/**
+ * Where nemochonk_stage_misses copies the records it stages, and how it tells RAM addresses from VRAM ones.
+ * `records`: `capacity` device slots of `record_bytes` each (a multiple of 16); `sources` (device, `capacity` entries)
+ * and `staged` (device, one) are its scratch. `host_ranges`: `host_range_count` device pairs [begin, end) of the
+ * mapped RAM the table may name (the RAM slot chunks); any other address is VRAM.
+ */
+struct NemochonkStaging {
+    std::uint8_t* records          = nullptr;
+    int capacity                   = 0;
+    std::uint64_t record_bytes     = 0;
+    std::uint64_t* sources         = nullptr;
+    std::uint32_t* staged          = nullptr;
+    const std::uint64_t* host_ranges = nullptr;
+    int host_range_count           = 0;
+};
+
+/**
+ * Stages the routed records a resident expert table names in mapped RAM into VRAM before the experts read them
+ * (models/nemochonk/execution/resident_experts.h). Over the call's routed ids (contiguous I32 [top_k, T]; entries
+ * outside [0, E) ignored), `out_table` (contiguous I64 [E]) becomes `table` (one bank's I64 [E]) with each routed
+ * entry inside a host range replaced by a staging slot, up to `capacity` of them (the rest keep their RAM address
+ * and are read in place), and the records are copied there by `copy_blocks` blocks of wide loads: many more bytes in
+ * flight over PCIe than the experts kernel's own reads of a record in place. The bytes read are the same, so the
+ * experts give the same result. Two launches of fixed grids; graph capturable. E <= 4096.
+ */
+void nemochonk_stage_misses(const Tensor& ids, const Tensor& table, const NemochonkStaging& staging, Tensor& out_table, int copy_blocks,
+                            cudaStream_t stream);
+
+/** The most frames and experts a bank nemochonk_cache_experts takes (its one block scores the frames in shared memory). */
+inline constexpr int kNemochonkCacheMaxFrames = 8192;
+
+/**
+ * The device state of an inclusive expert cache: a record has a home in mapped RAM, a copy in a device frame, or both.
+ * One without a home (home 0) is always in a frame. Keys are bank * E + expert. All pointers are device memory; the
+ * caller initialises table = home and frame_key = -1, except for the records without a home (table = their frame,
+ * frame_key = their key), and the rest 0. At most frame_count - E records may lack a home.
+ */
+struct NemochonkExpertCache {
+    std::uint64_t* table            = nullptr; // [banks * E] where to read each record: its frame, else its home
+    std::uint64_t* home             = nullptr; // [banks * E] each record's mapped RAM address (16-byte aligned), 0: none
+    const std::uint64_t* frames     = nullptr; // [frame_count] each frame's address (16-byte aligned)
+    std::int32_t* frame_key         = nullptr; // [frame_count] the record each frame holds, -1: none
+    float* count                    = nullptr; // [banks * E] uses, decayed to the record's last use
+    std::uint32_t* used             = nullptr; // [banks * E] the step of its last use
+    std::uint32_t* clock            = nullptr; // [1] steps (calls of this Op)
+    std::uint64_t* copies           = nullptr; // [3 * E] scratch: the step's sources, its destinations, where what those hold goes first (0: nowhere)
+    std::uint32_t* copy_count       = nullptr; // [1] scratch
+    std::uint64_t* stats            = nullptr; // [4] distinct records routed, of those the ones already in a frame, homes swapped, records copied on a guess
+    int frame_count                 = 0;       // E <= frame_count <= kNemochonkCacheMaxFrames
+    std::uint64_t record_bytes      = 0;       // a multiple of 16
+    float half_life                 = 0;       // of a count, in steps; positive
+};
+
+/**
+ * Brings the routed records of bank `bank` into device frames (models/nemochonk/execution/resident_experts.h). Over
+ * the call's routed ids (contiguous I32 [top_k, T]; entries outside [0, E) ignored), one step:
+ *
+ *   every distinct routed record:  count = count * 2^(-(step - used) / half_life) + 1, used = step
+ *   every one without a frame takes the frame of the lowest score among those not holding a routed record of this
+ *   call (free frames first, ties to the lower key), score = count * 2^(-age / half_life) / age, age = step - used;
+ *   the record that leaves is read from its home again (nothing to copy back), the new one is copied home -> frame
+ *   when the one that leaves has no home, it takes the home of the most-used (count * 2^(-age / half_life), ties to the
+ *   higher key) record that was in a frame before the call and still is, and its bytes are copied there; that record is
+ *   the one without a home from then on, so the homes gather under the records that do leave
+ *
+ * so afterwards every routed entry of `table` names a frame holding the record's bytes. The victims do not depend on
+ * thread timing; which of a step's missing records lands in which of them may. A record is copied once a miss. Two
+ * launches of fixed grids (`copy_blocks` blocks copy); graph capturable. E <= 4096, banks * E <= 2^19.
+ */
+void nemochonk_cache_experts(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                             cudaStream_t stream);
+
+/**
+ * Copies the records of bank `bank` that `ids` (contiguous I32 [k, T], entries outside [0, E) ignored) guesses its next
+ * step will route into frames ahead of that step, so it finds them there. Runs after the last nemochonk_cache_experts
+ * and may run beside the experts reading that step's records: none of those leaves its frame, and neither does a guessed
+ * record nor one without a home. The victims are otherwise that Op's. Uses, counts and the clock stay as they are, so a
+ * wrong guess is among the first to leave. Stops early when no frame may be taken. A guess only moves records: what a
+ * routed entry of `table` reads is the record's bytes either way. Graph capturable.
+ */
+void nemochonk_cache_guess(const Tensor& ids, int bank, int banks, int experts, const NemochonkExpertCache& cache, int copy_blocks,
+                           cudaStream_t stream);
+
 } // namespace ninfer::ops

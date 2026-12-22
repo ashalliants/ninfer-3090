@@ -155,11 +155,13 @@ void artifact_plan(const std::filesystem::path& path) {
               "a bank's records are in the file");
     }
     check(plan.device_bytes() > 0, "the dense weights have a size");
+    const std::uint64_t table_bytes = std::uint64_t(c.vocab_size) * c.hidden_size * 2;
+    check(plan.pinned_bytes() >= table_bytes && plan.pinned_bytes() < table_bytes + (1U << 20), "the token embedding is the pinned part");
 
     // With the MTP layer: its parameters, its bank after the MoE blocks', more device bytes.
     check(nc::has_mtp(reader), "the fixture carries the MTP layer");
     check(c.mtp.layers == 1 && c.mtp.depth == 3 && !c.mtp.kv_fp8 && c.mtp.indexer_fp8, "the MTP config is parsed");
-    const nc::LoadPlan with = nc::plan_load(reader, true);
+    const nc::LoadPlan with = nc::plan_load(reader, {.mtp = true});
     std::map<std::string, nc::LoadPlan::Parameter> mtp_names;
     for (const auto& p : with.parameters()) { mtp_names[p.name] = p; }
     const auto has = [&](const std::string& name, std::vector<std::uint64_t> shape, ninfer::QType format, bool in_file = false) {

@@ -322,7 +322,7 @@ enum class StartupPhase : std::uint8_t {
     HostContextPin,
     CudaGraphPrepare,
     EngineFinalize,
-    WeightsReencode, // weights read from the artifact and re-encoded at load (Inkling-2's MXFP8 experts)
+    WeightsReencode, // weights read from the artifact and re-encoded at load (Inkling-2's MXFP8 experts, NemoChonk's dense matrices)
 };
 
 enum class StartupStatus : std::uint8_t {
