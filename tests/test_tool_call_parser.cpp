@@ -874,6 +874,24 @@ int check_single_task_call(const fi::ParsedToolCallOutput& parsed, std::string_v
                  std::string(message));
 }
 
+int test_minicpm_native_tools() {
+    const auto contract = output_contract_for("write", Json{{"content", Json{{"type", "string"}}}});
+    const std::string payload = "\nif a < b && c:\n    print('</param></function>')\n";
+    const std::string prefix = R"(<function name="write"><param name="content"><![CDATA[)";
+    const std::string call = prefix + payload + "]]></param></function>";
+    fi::ToolCallOutputDecoder decoder(contract, 64);
+    std::string text;
+    for (char c : call) text += decoder.feed(std::string_view(&c, 1));
+    const auto result = decoder.finish();
+    int failures = check(text.empty() && result.content.empty() && result.tool_calls.size() == 1 &&
+                             result.tool_calls[0].name == "write" &&
+                             Json::parse(result.tool_calls[0].arguments_json).at("content") == payload,
+                         "streamed MiniCPM5 call must preserve literal CDATA bytes");
+    const auto cut = fi::parse_qwen_tool_call_output(prefix + "oops</param></function>", 64, *contract);
+    failures += check(cut.tool_calls.empty(), "unterminated CDATA must never execute");
+    return failures;
+}
+
 int test_claude_code_xml_markup_variants() {
     const auto contract =
         contract_for("TaskCreate", Json{{"description", Json{{"type", "string"}}}});
@@ -1823,6 +1841,7 @@ int main() {
     failures += test_later_candidate_must_consume_the_end();
     failures += test_incremental_quoted_marker_preserves_bytes();
     failures += test_streamed_marker_boundaries();
+    failures += test_minicpm_native_tools();
     failures += test_claude_code_xml_markup_variants();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_duplicate_parameters_keep_last_value();

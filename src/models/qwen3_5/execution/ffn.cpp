@@ -189,7 +189,7 @@ std::size_t moe_shared_lora_workspace_bytes(const ops::SparseMoeWeights& p, cons
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {gu.n, last});
     (void)layout.alloc(DType::BF16, {gu.n / 2, last});
-    (void)layout.alloc(DType::BF16, {p.shared_down.n, last});
+    if (p.shared_gated) { (void)layout.alloc(DType::BF16, {p.shared_down.n, last}); }
     {
         auto call = layout.scope();
         (void)layout.alloc_bytes(
@@ -209,16 +209,17 @@ void moe_shared_lora(const Tensor& hidden, const ops::SparseMoeWeights& p, const
     const std::int32_t width = gu.n / 2;
     Tensor plane             = workspace.alloc(DType::BF16, {gu.n, T});
     Tensor activation        = workspace.alloc(DType::BF16, {width, T});
-    Tensor delta             = workspace.alloc(DType::BF16, {p.shared_down.n, T});
+    Tensor delta = p.shared_gated ? workspace.alloc(DType::BF16, {p.shared_down.n, T}) : residual;
     {
         auto call = workspace.scope();
         ops::linear(hidden, gu, plane, ops::LinearPolicy::A16Only, workspace, stream);
     }
     ops::silu_mul(plane.slice(0, 0, width), plane.slice(0, width, width), activation, stream);
-    CUDA_CHECK(cudaMemsetAsync(delta.data, 0, delta.bytes(), stream));
+    // Ungated shared experts have no extra router row. Accumulate directly into the residual.
+    if (p.shared_gated) { CUDA_CHECK(cudaMemsetAsync(delta.data, 0, delta.bytes(), stream)); }
     std::array<Tensor, 1> update{delta};
     apply_lora_site(site, activation, update, columns, workspace, stream);
-    ops::sigmoid_gated_add(hidden, shared_expert_gate_row(p), delta, residual, stream);
+    if (p.shared_gated) { ops::sigmoid_gated_add(hidden, shared_expert_gate_row(p), delta, residual, stream); }
 }
 
 std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,

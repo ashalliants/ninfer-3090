@@ -35,7 +35,7 @@ void lora_ffn(const Tensor& hidden, const DenseParameters& parameters, const Lor
 // The shared expert's LoRA (LoraBlock::shared_down) of a MoE layer whose sparse-MoE Op has already
 // added its output to `residual`: the Op keeps the shared expert's SwiGLU activation private, so it
 // is recomputed here from the Op's input `hidden` (shared gate/up, A16), the adapter's update is
-// taken from it, and the update joins the residual scaled by the expert's sigmoid gate
+// taken from it, and the update joins the residual directly for ungated experts or via the sigmoid gate
 // (ops::sigmoid_gated_add). Columns whose slot selects no adapter are left bit for bit unchanged.
 [[nodiscard]] std::size_t moe_shared_lora_workspace_bytes(const ops::SparseMoeWeights& parameters,
                                                           const LoraParameters& lora, std::int32_t first,
