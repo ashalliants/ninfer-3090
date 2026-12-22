@@ -210,8 +210,8 @@ greedy tokens:
 - Asked one at a time, one-lane and four-lane servers with the same draft window gave the same text,
   and without drafting the same log-probabilities.
 - Asked together, or with DFlash2 on against off, each answer split from the plain one-lane run at some
-  point. At all 16 splits the plain run's top two tokens were 0 to 0.25 apart in log-probability; its
-  median gap is 3.62. Before the split no chosen token's log-probability moved by more than 0.17.
+  point. At those 16 split tokens the plain run's top two choices were 0 to 0.25 apart in
+  log-probability; over all 1,280 tokens of that run the median gap is 3.62. Before the split no chosen token's log-probability moved by more than 0.17.
 - About 4.5% of the plain run's tokens had a gap under 0.15, so a few hundred tokens usually meet one.
   A client that needs repeatable greedy text should send its requests one at a time.
 
