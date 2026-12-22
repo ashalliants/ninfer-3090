@@ -132,7 +132,9 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, ram_after_weights(), kNemochonkName);
     }
     if (free_before != 0) { check_nemochonk_device_fit(need, free_before); }
-    auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);
+    auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer, [&](std::uint64_t fallback) {
+        if (free_before != 0) { check_nemochonk_fallback_fit(need, fallback, free_before); }
+    });
     device.synchronize();
     const std::uint64_t after_weights = device_free();
 
@@ -185,7 +187,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         const std::uint64_t free_now = device_free();
         const std::uint64_t graphs   = std::uint64_t(wanted.lanes) * kNemochonkGraphBytes;
         const std::uint64_t used     = need.checkpoints + graphs;
-        const std::uint64_t frame_budget = vram_override.value_or(dsv4_expert_vram_bytes(free_now > used ? free_now - used : 0));
+        const std::uint64_t frame_budget = vram_override.value_or(nemochonk_expert_vram_bytes(free_now > used ? free_now - used : 0));
         const NemochonkResidentFit fit = nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical,
                                                                 wanted.ram_headroom_bytes, min_partial, config.moe.experts);
         std::string fallback;
@@ -262,7 +264,7 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         // checkpoints (allocated as requests leave them) and the headroom; NINFER_NEMOCHONK_EXPERT_VRAM_MIB sets it, 0
         // turns it off.
         const std::uint64_t free_now = device_free();
-        const std::uint64_t expert_vram = vram_override.value_or(dsv4_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
+        const std::uint64_t expert_vram = vram_override.value_or(nemochonk_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
         instance->experts->set_device_cache_bytes(expert_vram);
         log("expert cache: " + dsv4_gib(std::uint64_t(instance->experts->cache_slots()) * strides.front()) + " RAM (" +
             std::to_string(instance->experts->cache_slots()) + " records), " + std::to_string(instance->experts->device_frames()) +
@@ -286,16 +288,18 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     resolution.available_after_startup_bytes = device_free();
     resolution.planned_slack_bytes = after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
 
+    // The coded matrices are read outside the materializer: both count.
     const auto& stats = instance->model->storage_stats();
+    const auto& coded = instance->model->coded_load_stats();
     LoadSummary summary;
     summary.architecture         = std::string(models::architecture_name(models::Architecture::NemoChonk));
     summary.model_name           = instance->model->info().name;
     summary.artifact_id          = artifact::artifact_id_hex(instance->model->info().artifact_id);
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.upload_seconds       = stats.upload_seconds + coded.seconds;
+    summary.artifact_bytes_read  = stats.read_bytes + coded.read_bytes;
+    summary.host_to_device_bytes = stats.h2d_bytes + coded.read_bytes;
+    summary.peak_staging_bytes   = std::max<std::uint64_t>(stats.peak_staging_bytes, coded.staging_bytes);
     summary.pinned_weight_bytes  = stats.pinned_bytes + (instance->resident_experts ? instance->resident_experts->pinned_bytes() : 0);
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;

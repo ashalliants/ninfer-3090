@@ -96,6 +96,9 @@ struct ResidentExpertOptions {
     std::uint32_t count_half_life = 128;
     // Whether prefetch() starts the copies early (false: stage() does it all, for measurements).
     bool prefetch = true;
+    // Entries per column of guess() (0: no guesses). On four real lanes 0, 2, 3, 4, 5, 6 and 8 took 47.7, 45.9, 43.8, 43.7 to
+    // 45.2, 45.6, 44.7 and 47.0 ms a round: past 4 the wrong copies delay the right ones.
+    std::uint32_t guess_k = 4;
 };
 
 // How many RAM slots allocate() pins.
@@ -116,6 +119,7 @@ public:
     struct Stats {
         std::uint64_t calls = 0, logs_observed = 0, logs_skipped = 0;
         std::uint64_t routed = 0, hits = 0; // distinct (bank, expert) uses; of those, in a frame already
+        std::uint64_t guessed = 0;    // inclusive placement: records copied on a guess
         std::uint64_t home_swaps = 0; // inclusive placement: records without a home that left their frame
         std::uint64_t promotions = 0, demotions = 0, drops = 0; // exclusive placement
         std::uint64_t fault_requests = 0, faults = 0; // partial residency: requests served, records read from the file
@@ -159,6 +163,14 @@ public:
     // bank then only makes `stream` wait for it. Nothing in between may read a frame. Works inside a graph capture of `stream`
     // (both events are recorded and waited for within it). Does nothing in an exclusive placement.
     void prefetch(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+
+    // Inclusive placement: starts copying the records `ids` (guess_ids(bank, columns), written on `stream`) guesses bank
+    // `bank`'s next route will name, on prefetch()'s stream and behind its work. `stream` never waits for it by itself:
+    // the bank's own prefetch() or stage() must follow in the same call. A guess changes where records are, never which
+    // are read or their bytes.
+    void guess(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+    [[nodiscard]] bool guesses() const noexcept { return inclusive() && options_.prefetch && options_.guess_k != 0; }
+    [[nodiscard]] Tensor guess_ids(std::uint32_t bank, std::int32_t columns) const; // I32 [guess_k, T]
 
     // Joins a step that prefetch() started and no stage() waited for (a call that failed between the two). A capture
     // needs it before it ends: a stream left forked fails cudaStreamEndCapture. abandon_call does it for eager calls.
@@ -254,6 +266,8 @@ private:
     DeviceBuffer cache_state_;
     std::uint32_t homes_ = 0;
     std::vector<std::int32_t> initial_; // where load() puts each record: its home slot, or -1 - frame
+    bool guessing_ = false;     // up_stream_ has a guess no later step has joined
+    DeviceBuffer guess_device_; // guess_ids(): a view per bank, since a bank's guess may still be read when the next is written
     std::int64_t prefetched_ = -1;                              // the bank whose step runs on up_stream_, -1: none
     cudaEvent_t fork_event_ = nullptr, join_event_ = nullptr; // prefetch(): what its step follows; its end
     DeviceBuffer staging_, staged_table_, staging_scratch_, host_ranges_;

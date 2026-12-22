@@ -112,6 +112,10 @@ void device_fit() {
     wide.workspace = 3ULL << 30;
     check(has(refusal([&] { check_nemochonk_device_fit(wide, 13ULL << 30); }), "--prefill-chunk"), "workspace larger than the state: lower the chunk");
     check(has(refusal([&] { check_nemochonk_device_fit(need, 10ULL << 30); }), "dense weights alone"), "dense weights that do not fit are named");
+    // Matrices that stay BF16 count on top of the plan's dense weights.
+    check(refusal([&] { check_nemochonk_fallback_fit(need, 10ULL << 30, 24ULL << 30); }).empty(), "14 GiB and 10 more of BF16 fit 24 GiB");
+    check(has(refusal([&] { check_nemochonk_fallback_fit(need, 11ULL << 30, 24ULL << 30); }), "does not fit in device memory: the dense weights take 21.0 GiB"),
+          "a BF16 fallback past the free memory is refused with the weights' real size");
 
     // Four lanes: their states and checkpoints count, and the refusal names --max-concurrency beside --max-context.
     NemochonkDeviceNeed lanes = need;
@@ -236,8 +240,8 @@ void expert_mode() {
     check(vram_all.frames == kKeys && vram_all.slots == 0 && vram_all.pinned_bytes == 0 && vram_all.fits(), "frames for every record: nothing pinned");
 
     // The frames' estimate: the free VRAM less everything else, less the tier's headroom, capped.
-    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (10ULL << 30),
-          "24 GiB free less 12 GiB of weights, state and workspace, less 2 GiB headroom: 10 GiB of frames");
+    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (21ULL << 29),
+          "24 GiB free less 12 GiB of weights, state and workspace, less 1.5 GiB headroom: 10.5 GiB of frames");
     check(nemochonk_expert_vram_estimate(12ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == 0, "nothing left: no frames");
 
     // --ram-headroom-mib is resident mode's headroom (and no longer refused as a Flash-Next option).

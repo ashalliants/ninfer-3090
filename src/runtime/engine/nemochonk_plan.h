@@ -55,6 +55,13 @@ enum class NemochonkExpertMode : std::uint8_t { Auto, Resident, File };
 inline constexpr std::uint32_t kNemochonkSpareSlots = 256;
 // Device memory one captured decode graph is planned at (one per lane count).
 inline constexpr std::uint64_t kNemochonkGraphBytes = 16ULL << 20;
+// VRAM left free once the expert frames are allocated, for the desktop and the driver: serving takes about 200 MiB more after
+// that (graphs, kernel scratch; the checkpoints are counted apart), so about 1 GiB really stays free.
+inline constexpr std::uint64_t kNemochonkExpertVramHeadroomBytes = 1536ULL << 20;
+[[nodiscard]] inline std::uint64_t nemochonk_expert_vram_bytes(std::uint64_t free_device_bytes) noexcept {
+    return free_device_bytes > kNemochonkExpertVramHeadroomBytes
+               ? std::min(free_device_bytes - kNemochonkExpertVramHeadroomBytes, kDsv4ExpertVramMaxBytes) : 0;
+}
 // RAM left free beside the pinned records unless --ram-headroom-mib says otherwise (the OS, the artifact's page cache
 // for the load, the Engine itself).
 inline constexpr std::uint64_t kNemochonkResidentHeadroomBytes = kDsv4HostReserveBytes;
@@ -132,7 +139,7 @@ struct NemochonkResidentFit {
 [[nodiscard]] inline std::uint64_t nemochonk_expert_vram_estimate(std::uint64_t free_device_bytes, std::uint64_t dense, std::uint64_t state,
                                                                   std::uint64_t checkpoints, std::uint64_t workspace, std::uint64_t extra_bytes) noexcept {
     const std::uint64_t used = dense + state + checkpoints + workspace + extra_bytes;
-    return dsv4_expert_vram_bytes(free_device_bytes > used ? free_device_bytes - used : 0);
+    return nemochonk_expert_vram_bytes(free_device_bytes > used ? free_device_bytes - used : 0);
 }
 
 struct NemochonkExpertChoice {
@@ -253,6 +260,13 @@ inline void check_nemochonk_device_fit(const NemochonkDeviceNeed& need, std::uin
                              ", the state of " + lanes + " at --max-context " + dsv4_gib(lane_bytes) + ", the workspace " +
                              dsv4_gib(need.workspace) + " and the reserve " + dsv4_gib(kDsv4DeviceReserveBytes) + ", but only " +
                              dsv4_gib(free_device_bytes) + " is free: " + advice);
+}
+
+// The same check once the coded matrices are read: `fallback` more bytes of dense weights stay BF16, a value of theirs
+// being outside the code (models/nemochonk/model.h, FallbackCheck).
+inline void check_nemochonk_fallback_fit(NemochonkDeviceNeed need, std::uint64_t fallback, std::uint64_t free_device_bytes) {
+    need.dense += fallback;
+    check_nemochonk_device_fit(need, free_device_bytes);
 }
 
 } // namespace ninfer::runtime

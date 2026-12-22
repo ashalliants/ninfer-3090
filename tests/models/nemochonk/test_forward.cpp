@@ -83,20 +83,26 @@ std::vector<cudaGraphNode_t> dependencies(cudaGraphNode_t node) {
 
 // ResidentExperts::prefetch and stage around two blocks, captured and never run. A missing dependency between the two
 // streams need not change any output here (on Windows least of all), so the graph's edges are checked instead. Memsets
-// of distinct values stand for a block's router, mixer and experts; the kernel nodes are the cache steps.
-void check_prefetch_graph(nc::ResidentExperts& resident) {
+// of distinct values stand for a block's router, mixer and experts; the kernel nodes are the cache steps. `guess`: the
+// first block also guesses the second's route (its own memset), as Forward does.
+void check_prefetch_graph(nc::ResidentExperts& resident, bool guess) {
     cudaStream_t stream = nullptr;
     cudaGraph_t graph   = nullptr;
     void* scratch       = nullptr;
     cuda(cudaMalloc(&scratch, 256));
     cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    enum : int { Router = 1, Mixer = 2, Experts = 3 };
-    // A call that fails between a prefetch and its stage: abandoned, its capture still ends, and the next one is clean.
+    enum : int { Router = 1, Mixer = 2, Experts = 3, Guess = 4 };
+    const std::string name = guess ? "guess graph: " : "prefetch graph: ";
+    // A call that fails between a prefetch and its stage, or between a guess and the step it is for: abandoned, its capture still ends, and the next one is clean.
     cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
     resident.prefetch(0, resident.route_ids(0, 1), stream);
+    if (guess) {
+        resident.guess(1, resident.guess_ids(1, 1), stream);
+        (void)resident.stage(0, resident.route_ids(0, 1), stream);
+    }
     resident.abandon_call(stream);
     const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
-    check(ended == cudaSuccess && graph != nullptr, std::string("a capture abandoned after a prefetch ends (") + cudaGetErrorString(ended) + ")");
+    check(ended == cudaSuccess && graph != nullptr, name + "a capture abandoned after it ends (" + cudaGetErrorString(ended) + ")");
     if (graph != nullptr) { cuda(cudaGraphDestroy(graph)); }
     graph = nullptr;
     cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -105,6 +111,10 @@ void check_prefetch_graph(nc::ResidentExperts& resident) {
         const ninfer::Tensor ids = resident.route_ids(bank, 1);
         cuda(cudaMemsetAsync(scratch, block * 10 + Router, 256, stream));
         resident.prefetch(bank, ids, stream);
+        if (guess && block == 0) {
+            cuda(cudaMemsetAsync(scratch, Guess, 256, stream));
+            resident.guess(1, resident.guess_ids(1, 1), stream);
+        }
         cuda(cudaMemsetAsync(scratch, block * 10 + Mixer, 256, stream));
         (void)resident.stage(bank, ids, stream);
         cuda(cudaMemsetAsync(scratch, block * 10 + Experts, 256, stream));
@@ -134,10 +144,20 @@ void check_prefetch_graph(nc::ResidentExperts& resident) {
             for (const cudaGraphNode_t f : dependencies(at)) { if (before[node].insert(f).second) { todo.push_back(f); } }
         }
     }
-    check(steps.size() == 6 && kernels.size() == 4, "prefetch graph: " + std::to_string(steps.size()) + " steps and " + std::to_string(kernels.size()) +
-                                                         " cache kernels (want 6 and 4)");
+    const std::size_t want_steps = guess ? 7 : 6, want_kernels = guess ? 6 : 4;
+    check(steps.size() == want_steps && kernels.size() == want_kernels, name + std::to_string(steps.size()) + " steps and " + std::to_string(kernels.size()) +
+                                                                            " cache kernels (want " + std::to_string(want_steps) + " and " + std::to_string(want_kernels) + ")");
     int after_router = 0, beside_mixer = 0, before_experts = 0, after_previous = 0;
-    if (steps.size() == 6) {
+    int guesses = 0, beside_experts = 0, before_next = 0;
+    if (steps.size() == want_steps) {
+        for (const cudaGraphNode_t kernel : kernels) {
+            if (!guess || before[kernel].count(steps.at(Guess)) == 0 || before[kernel].count(steps.at(10 + Router)) != 0) { continue; }
+            ++guesses;
+            if (before[kernel].count(steps.at(Experts)) == 0 && before[steps.at(Experts)].count(kernel) == 0) { ++beside_experts; }
+            int behind = 0; // the second step's kernels that wait for it
+            for (const cudaGraphNode_t other : kernels) { behind += before[other].count(steps.at(10 + Router)) != 0 && before[other].count(kernel) != 0 ? 1 : 0; }
+            if (behind == 2 && before[steps.at(10 + Experts)].count(kernel) != 0) { ++before_next; }
+        }
         for (int block = 0; block < 2; ++block) {
             const auto step = [&](int what) { return steps.at(block * 10 + what); };
             for (const cudaGraphNode_t kernel : kernels) {
@@ -149,10 +169,16 @@ void check_prefetch_graph(nc::ResidentExperts& resident) {
             }
         }
     }
-    check(after_router == 4, "prefetch graph: every cache step follows its router");
-    check(beside_mixer == 4, "prefetch graph: every cache step runs beside its mixer");
-    check(before_experts == 4, "prefetch graph: every cache step comes before its experts");
-    check(after_previous == 2, "prefetch graph: the second cache step follows the first block's experts");
+    const int extra = guess ? 2 : 0; // the guess's kernels follow the first router and run beside its mixer too
+    check(after_router == 4 + extra, name + "every cache step follows its router");
+    check(beside_mixer == 4 + extra, name + "every cache step runs beside its mixer");
+    check(before_experts == 4, name + "every cache step comes before its experts");
+    check(after_previous == 2, name + "the second cache step follows the first block's experts");
+    if (guess) {
+        check(guesses == 2, name + "the guess follows its router");
+        check(beside_experts == 2, name + "the guess runs beside the first block's experts");
+        check(before_next == 2, name + "the guess comes before the second block's cache step and experts");
+    }
     cuda(cudaGraphDestroy(graph));
     cuda(cudaStreamDestroy(stream));
     cuda(cudaFree(scratch));
@@ -403,7 +429,8 @@ int main() {
             resident.allocate(frames - resident_options.staging_records, {.inclusive = true, .max_slots = homeless ? resident.keys() - 1 : 0}); // which adds the staging slots' memory
             check(resident.inclusive() && !resident.partial() && resident.frames() == frames && resident.slots() == resident.keys() - (homeless ? 1 : 0),
                   label + ": the records with a home");
-            check_prefetch_graph(resident);
+            check_prefetch_graph(resident, false);
+            check_prefetch_graph(resident, true);
         } else {
             resident.allocate(resident.keys() / 4);
         }
@@ -473,6 +500,7 @@ int main() {
                     static_cast<unsigned long long>(stats.fault_requests));
         if (inclusive) {
             check(stats.hits < stats.routed, label + ": routed records were copied in");
+            check(stats.guessed > 0, label + ": " + std::to_string(stats.guessed) + " records were copied on a guess");
             check((stats.home_swaps > 0) == homeless, label + ": " + std::to_string(stats.home_swaps) + " homes changed hands");
         }
         check((inclusive || stats.logs_observed > 0) && stats.routed > 0, label + ": the routes reach the placement");
