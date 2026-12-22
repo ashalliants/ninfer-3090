@@ -93,6 +93,12 @@ object, its sources, format and method).
 
 ### Bonsai 2.5 on a Tesla V100
 
+On an 80-SM Tesla V100 PCIe at 150 W, Ternary Bonsai 2.5 27B with MTP3 and INT8 KV
+served a sorting tutorial at 84.4–88.3 tok/s at 2K (per-run medians) and 73.2–75.4 at 16K.
+Two simultaneous 2K requests reached 82.4–87.0 tok/s aggregate, up from 64.7–65.6 with
+`NINFER_SM70_T2_HMMA=0`. Some narrow operators slowed down, and four of six greedy outputs
+changed between settings. See the [80-SM measurements](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#ternary-verification-on-an-80-sm-v100).
+
 One Tesla V100-PCIE-32GB (sm_70, 200 W limit), Linux, CUDA 12.9, 2026-11-30,
 `ninfer_bench --kv-dtype int8 -r 2 --warmup 1` (bench corpus, greedy). "Now" is a build with the
 `sm_70` ternary prefill on FP16 cuBLAS (#659) and decode on native `dp4a` (#683), both from

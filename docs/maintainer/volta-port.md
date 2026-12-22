@@ -378,10 +378,12 @@ is 8 columns, a call of 2-16 columns takes one or two (`kT2HmmaMaxTokens`). Each
 exactly in FP32 by the MMA and rescaled in k order, so a column's result depends only on K and the
 shape's k-split, never on T or on the other columns in the launch: every verify width reproduces the
 same per-column bits, but not the `dp4a` kernel's bits (a different summation order of the scaled
-group sums). `hmma_min_cols` picks the narrowest call per shape from the measured crossover (K of
+group sums). `hmma_min_cols` picks the narrowest call per shape from the CMP crossover (K of
 6,144 or more from two columns, the 7,168..34,816-row text layers from three, the 248,320-row head
 from six); `NINFER_SM70_T2_HMMA_MIN` overrides it and `NINFER_SM70_T2_HMMA=0` keeps everything on
-`dp4a`. Figures and KLD are in [the V100 page](../tesla-v100.md). `t2_a8_small_t_hmma(T)` is the
+`dp4a`. The [80-SM sweep](../tesla-v100.md#ternary-verification-on-an-80-sm-v100) shows a later
+crossover on the long-K shapes at 150 W. The KLD measurements above that sweep are from the CMP.
+`t2_a8_small_t_hmma(T)` is the
 predicate the routing test pins (false at 1 and 17, true at 2, 4, 16).
 
 ### Decode: Qwen3.8-Flash-Next

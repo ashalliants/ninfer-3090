@@ -17,6 +17,14 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Ternary Bonsai 2.5 verification on Volta (2026-12-22)
+
+On an 80-SM Tesla V100 PCIe at 150 W, Ternary Bonsai 2.5 27B with MTP3 and INT8 KV
+served a sorting tutorial at 84.4–88.3 tok/s at 2K (per-run medians) and 73.2–75.4 at 16K.
+Two simultaneous 2K requests reached 82.4–87.0 tok/s aggregate, up from 64.7–65.6 with
+`NINFER_SM70_T2_HMMA=0`. Some narrow operators slowed down, and four of six greedy outputs
+changed between settings. See the [full sweep and serving conditions](tesla-v100.md#ternary-verification-on-an-80-sm-v100).
+
 ## Tesla V100 (`sm_70`): Qwen4-35B-A3B n-gram copies beside MTP alone (2026-12-16)
 
 `--spec mtp --ngram-draft-tokens 15` now runs copy rounds without the DFlash2 drafter (it was refused before). Greedy,
