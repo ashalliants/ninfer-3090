@@ -143,9 +143,8 @@ NemoChonk is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend
 
 `ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type` `nemochonk_text`) and
 serves it with one to eight lanes (`--max-concurrency`, 4 when not given) and no context cache. MTP speculation
-(`--spec mtp --draft-tokens 1-4`, [below](#mtp-speculation)) is off unless asked for: on an RTX 3090 it is exact
-but slower than plain decoding. No speed figures are published yet: the first measurements
-(below, under Tests) ran beside other GPU work.
+(`--spec mtp --draft-tokens 1-4`, [below](#mtp-speculation)) is off unless asked for: on an RTX 3090 its
+gain for one stream is small and depends on the text. Published speeds: [performance](../performance.md).
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
   `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
@@ -447,44 +446,21 @@ but slower than plain decoding. No speed figures are published yet: the first me
   stores its K/V for the positions just processed. The Program (shared with DeepSeek-V4) samples each verified column
   in order with the request's own sampling and accepts a draft only when the sample equals it, so the output is the
   one plain decoding gives, sampled or greedy. Rows under a grammar and rows with one token of budget left do not
-  draft. `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`) keeps an average of tokens per millisecond for
-  drafting and for plain rounds at each lane count and drafts only while drafting is faster, trying the other kind
-  every 32 rounds. Tests: `ninfer_nemochonk_forward_test` (verify columns equal decode calls bit for bit, rollback,
+  draft. By default only a lone lane drafts (`ProgramOptions::drafting_rows`), its drafts end where their joint
+  probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`)
+  compares bursts of drafting and plain rounds and runs the kind that gives more tokens per millisecond. These decide
+  speed only. `--draft-tokens` is required; `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused, since nothing
+  here implements them. Tests: `ninfer_nemochonk_forward_test` (verify columns equal decode calls bit for bit, rollback,
   checkpoints, draft logits against the fixture's golden), `ninfer_nemochonk_program_test` (a fake forward whose
   drafts are wrong every third time: commits, budgets, cancellation, the policy), `ninfer_nemochonk_plan_test`.
-- **Why MTP loses on an RTX 3090** (Windows, resident, 2026-12-22, idle card; bench on a real prompt, p0, one lane).
-  Served, one stream, a 400-token answer: 36.5 tok/s plain against 25.7 drafting 2 always, 30.3 drafting 1, and the
-  policy 3-14% below plain; four streams 30.0 tok/s in total plain, 27-28 with the policy. A copy task accepting
-  94-96% of its drafts only breaks even. The bench's breakdown:
-
-  | Call (p0, one lane, 128 moves) | ms |
-  |---|---:|
-  | plain decode round, CUDA graph / eager | 25.8 / 28.8 |
-  | verify of 2 / 3 tokens (eager) | 40.1 / 51.3 |
-  | MTP round, 1 draft: verify + draft (1.61 tokens) | 45.1 + 4.7 |
-  | MTP round, 2 drafts: verify + drafts (1.95 tokens) | 58.6 + 9.2 |
-
-  Each verified column costs about 11 ms, 45% of a plain round; Flash-Next's costs 3.4 ms, 27% of its round
-  ([PR 13](flash-next-plan.md#pr-13-measurements)). The difference is how much of the expert set the card holds. The
-  MXFP4 records are 3.34 MB and the frames hold about 3,200 of 14,336 (22%), so on real text 16-20% of routed records
-  are read over PCIe in place and the LFRU policy promotes about 70 records a token to keep the rest in VRAM
-  (Flash-Next: about half its records in VRAM, 97% hits, 2-3 promotions a token). A smaller move budget is slower,
-  not faster (moves 4 / 16 / 32 / 64 / 128: 40 / 69 / 80 / 81 / 84% hits, 49.1 / 34.9 / 27.5 / 26.7 / 25.8 ms a
-  plain round): the moves pay for themselves, and a plain round is already PCIe-bound. A column's routed records,
-  mostly not the first column's, bring their own misses and promotions, so each column costs nearly what a token does. The bench's
-  `--mtp` on long greedy runs (80 against 50 tok/s on the capital prompt) is no guide: degenerate repeating output
-  routes into records already in VRAM. Scoring drafts over the first 32,768 ids only lowered acceptance (2.57
-  tokens a round from 2.81) for no gain, and was dropped.
-  The same profile with a synchronisation after every stage (`--profile`) gives 33.0 ms for a 2-token verify against
-  29.7 for a round (experts +4.0 ms, GDP +0.5): unsynchronised, a verify loses about 7 ms more to something running
-  beside it, which is not yet explained (the move copies are the suspect, but fewer moves are slower overall).
-  What would make MTP pay is more of the expert set in VRAM or cheaper misses: a smaller expert format (records of
-  about 1.7 MB would double the frames' share), the 1.6 GB BF16 token embedding moved to pinned RAM (Flash-Next's
-  `--hot-embedding-rows`: about 480 more frames), misses staged on the copy engines rather than read in place
-  (Flash-Next measured in-place reads 2.4x slower), a smaller draft head (each draft step reads the 1.6 GB BF16
-  head), and graphed verify and draft calls (about 3 ms a call).
-- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; MTP speculation (the
-  layer is in the artifact); decode rows folded into prefill steps; the PCIe levers above.
+- **What MTP gains on an RTX 3090** (Windows, resident, 2026-12-22; `ninfer_nemochonk_decode_bench`, greedy). Verify and
+  draft calls run as CUDA graphs, one per shape, and verify calls guess the next block's records. One lane, a real prompt
+  (p0): 65-66.7 tok/s plain; two drafts 55.7 before the graphs and guesses and 69.2 after, one draft 67.9, three 62.3.
+  One later repeat with two drafts gave 50.1, not explained yet. It depends on the text: on three other prompts two drafts
+  gave 68.7, 64.0 and 74.3 against 66.2, 68.4 and 65.1 plain. Four lanes lose (111 tok/s in total plain, 95 with one
+  draft): each verified column routes its own experts and brings its own misses. Serve-level figures for this version are
+  still to be measured, so none are published and MTP stays off unless asked for.
+- **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; decode rows folded into prefill steps; the PCIe levers above.
 
 ## Running the reference
 

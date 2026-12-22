@@ -11,6 +11,7 @@
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
 //                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch] [--guess K] [--bf16] [--digest]
+//                                 [--mtp K [--min-joint P]] [--greedy] [--verify N]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode

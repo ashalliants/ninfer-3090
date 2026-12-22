@@ -330,7 +330,8 @@ struct ProgramOptions {
     // Draft only while it measures faster (DraftPolicy); off: every decode round drafts.
     bool adaptive_drafting = true;
     // With adaptive_drafting, the most rows a drafting round has. More rows already share the experts they load, so a
-    // column costs them nearly as much as a token gains: on the RTX 3090 two rows broke even and three and four lost.
+    // column costs them nearly as much as a token gains: on the RTX 3090 four rows lost
+    // (two and three are not measured cleanly yet).
     std::uint32_t drafting_rows = 1;
     // A row's drafts end before the first whose chance of being reached and accepted, the product of the draft layer's
     // probabilities so far, is below this (0: every draft is verified). Only speed changes, never the output. A wasted
