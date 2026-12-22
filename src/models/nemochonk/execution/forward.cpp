@@ -225,9 +225,9 @@ ForwardBytes forward_bytes(const TextConfig& c, ForwardLimits limits) {
     Bytes moe;
     if (c.moe_blocks() != 0) {
         const std::uint64_t E = c.moe.experts, K = c.moe.top_k, L = c.moe.latent, Sh = c.shared_intermediate;
-        moe.add(E * T, 4);
-        moe.add(K * T, 4);
-        moe.add(K * T, 4);
+        block.add(K * T, 4); // the route (ids, weights), chosen before the mixer and read after it
+        block.add(K * T, 4);
+        moe.add(E * T, 4); // the router's own scope, before the mixer: smaller than what follows
         moe.add(L * T, 4);
         moe.add(L * T, 2);
         moe.add(D * T, 2); // shared: MXFP8 x, its up and coded activation, its down
@@ -669,16 +669,32 @@ struct Forward::Impl {
         return linear(mxfp8(h), down);
     }
 
-    Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs) {
+    struct Route {
+        Tensor ids, weights; // [K, T]
+    };
+    // The router of a MoE block, which reads the pre-mixer shortcut stream: run before the block's mixer, so that the
+    // records it chose can start their way into VRAM while the mixer runs (resident experts, inclusive placement).
+    Route route(MoeBlock& m, const Tensor& xs) {
         const TextConfig& c = config;
-        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
-        Tensor router = workspace.alloc(DType::FP32, {E, T});
-        project(xs, {&m.router}, router);
+        const std::int32_t T = xs.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
         // Resident mode: the ids land in the route log (fixed addresses, downloaded after the call for the placement
         // policy) and the experts read the bank's always-complete table: nothing goes to the host.
         Tensor ids     = resident != nullptr ? resident->route_ids(m.bank, T) : workspace.alloc(DType::I32, {K, T});
         Tensor weights = workspace.alloc(DType::FP32, {K, T});
-        ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
+        {
+            auto scope    = workspace.scope();
+            Tensor router = workspace.alloc(DType::FP32, {E, T});
+            project(xs, {&m.router}, router);
+            ops::nemochonk_moe_route(router, m.router_bias, K, c.moe.routed_scale, ids, weights, stream);
+        }
+        if (resident != nullptr) { resident->prefetch(m.bank, ids, stream); }
+        return {ids, weights};
+    }
+
+    Tensor moe(MoeBlock& m, const Tensor& xf, const Tensor& xs, const Route& chosen) {
+        const TextConfig& c = config;
+        const std::int32_t T = xf.ne[1], E = i32(c.moe.experts), K = i32(c.moe.top_k);
+        const Tensor &ids = chosen.ids, &weights = chosen.weights;
         if (resident != nullptr) {
             resident->fault_in(m.bank, ids, stream); // partial residency: routed records still in the file
             Tensor z      = linear(xs, m.latent_down);
@@ -953,7 +969,11 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
             auto scope         = s.workspace.scope();
             const Tensor xm    = s.read(streams, b.attention_read);
             std::optional<Tensor> xs;
-            if (b.moe) { xs = s.read(streams, b.moe->shortcut); } // the router and experts read the pre-mixer streams
+            std::optional<Impl::Route> route;
+            if (b.moe) { // the router and experts read the pre-mixer streams
+                xs = s.read(streams, b.moe->shortcut);
+                route.emplace(s.route(*b.moe, *xs));
+            }
             s.begin();
             {
                 auto mixer_scope = s.workspace.scope();
@@ -967,7 +987,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
             const Tensor xf = s.read(streams, *b.ffn_read);
             {
                 auto ffn_scope = s.workspace.scope();
-                const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs);
+                const Tensor y = b.dense ? s.relu2_ffn(xf, b.dense->up, b.dense->down) : s.moe(*b.moe, xf, *xs, *route);
                 ops::nemochonk_wide_write(streams, y, b.ffn_write->write, b.ffn_write->retention, c.max_forget, st);
             }
             s.end(3);
@@ -1015,6 +1035,7 @@ const Tensor& Forward::run(std::span<const ForwardRow> rows) {
                 body();
             } catch (...) {
                 s.stream = stream;
+                s.resident->settle_prefetch(s.capture_stream); // the capture cannot end with its copy stream forked
                 cudaGraph_t partial = nullptr;
                 (void)cudaStreamEndCapture(s.capture_stream, &partial);
                 if (partial != nullptr) { (void)cudaGraphDestroy(partial); }

@@ -23,7 +23,8 @@ Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged.
 live on the card (the 1.5 GiB token embedding is in pinned RAM). All 44.6 GiB of routed experts are pinned in RAM and
 the VRAM left over is a cache of them that the GPU runs itself: after a MoE block's router, each routed record that
 is not in VRAM is copied once, straight into the place of the record least worth keeping (its RAM copy is still
-there, so nothing is copied back). A decode round is one CUDA graph with no host synchronization. With a little
+there, so nothing is copied back). The router runs before the block's attention or GDP mixer, so these copies cross PCIe on
+a second stream while the mixer computes. A decode round is one CUDA graph with no host synchronization. With a little
 less free RAM (down to about 45 GiB) some records live in VRAM only, at the same speed; with less than that
 each record is in VRAM or in RAM and moves between the two (the second row below); with less still, the startup pins
 what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
@@ -31,24 +32,26 @@ experts are read through a pinned file cache.
 
 Served through `run.bat nemochonk` (4 lanes, 32,768 tokens of context each, 2,048-token prefill chunks), native
 Windows 11, driver 621.47, 315 W limit, PCIe 4.0 x16, 64 GB of RAM, the model on NVMe. Two fresh server sessions a
-row; the throttle state was sampled every 2 s with no thermal flag (peak 69 C). Greedy, effort
+row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). Greedy, effort
 `low`, 400-token answers to different questions:
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| every expert in RAM, VRAM as their cache (2026-12-22; 3,638 records in VRAM) | **41.4-42.2 tok/s** (43.2-44.1 decode on the 400-token answer) | **64.6-65.0 tok/s** | 16.2-16.3 |
-| each expert in VRAM or RAM, staged misses (same day, ABBA with the row above; 3,606 in VRAM) | 36.9-37.2 (38.5-38.7 decode) | 48.9-50.3 | 12.2-12.6 |
+| every expert in RAM, VRAM as their cache, copies beside the mixer (2026-12-22; 3,638 records in VRAM) | **49.2-49.5 tok/s** (51.6-51.9 decode on the 400-token answer) | **68.7-72.1 tok/s** | 17.2-18.0 |
+| the same, copies after the mixer (same day, ABBA with the row above) | 39.0-42.4 (40.5-44.2 decode) | 62.8-63.5 | 15.7-15.9 |
+| each expert in VRAM or RAM, staged misses (same day; 3,606 in VRAM) | 36.9-37.2 (38.5-38.7 decode) | 48.9-50.3 | 12.2-12.6 |
 | resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
 | file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-TTFT is 0.40-0.43 s for one 36-token prompt and 0.30-0.69 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
-second row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
-and all five 400-token answers were the same text in the four sessions of the first two rows.
+TTFT is 0.39 s for one 36-token prompt and 0.27-0.66 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
+third row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
+and all five 400-token answers were the same text in every session of the first three rows.
 
 The cache's gain below the engine (`ninfer_nemochonk_decode_bench`, one real prompt a lane, 128 rounds after 128, `--exclusive`
 against the default): one lane 23.3-23.7 to 21.4-21.6 ms a round, four lanes 71.8-72.5 to 59.0-60.8 ms. Four lanes
 copy 222 records a round (742 MB; 79% of the routed records are in VRAM already), where before the copies of the
-misses came with about 120 promotions and 120 demotions. (The bench leaves more VRAM to the cache than the server's 32,768-token lanes:
+misses came with about 120 promotions and 120 demotions. Starting the copies before the mixer then took one lane from 22.5 to 19.5 ms and four from 57.8
+to 54.5 (96 rounds after 96; 16 copy blocks, since with 82 or 328 the copy takes the SMs the mixer needs: 21.2-21.3 ms for one lane). (The bench leaves more VRAM to the cache than the server's 32,768-token lanes:
 4,280-4,310 records. In most of these bench runs one 0.5 s sample carried the software thermal flag, at 53-58 C and full clocks.)
 
 The figures below are the earlier placement's, which smaller machines still use. Staging the misses: below the engine (`ninfer_nemochonk_decode_bench`, real prompts, 128

@@ -94,6 +94,8 @@ struct ResidentExpertOptions {
     // Inclusive placement: the half-life of a record's use count, in forward calls. On routes recorded from four real
     // prompts, 64 to 256 miss within 2% of each other (and 26 scoring formulas do too).
     std::uint32_t count_half_life = 128;
+    // Whether prefetch() starts the copies early (false: stage() does it all, for measurements).
+    bool prefetch = true;
 };
 
 // How many RAM slots allocate() pins.
@@ -151,6 +153,17 @@ public:
     // (valid until the next block's stage on the same stream).
     [[nodiscard]] Tensor stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
 
+    // Inclusive placement: starts bank `bank`'s cache step on a second stream, behind everything enqueued on `stream` so
+    // far (the router that wrote `ids`, and the last readers of the frames it may overwrite: the previous block's
+    // experts), so the missing records cross PCIe while `stream` goes on with the block's mixer; stage() for the same
+    // bank then only makes `stream` wait for it. Nothing in between may read a frame. Works inside a graph capture of `stream`
+    // (both events are recorded and waited for within it). Does nothing in an exclusive placement.
+    void prefetch(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+
+    // Joins a step that prefetch() started and no stage() waited for (a call that failed between the two). A capture
+    // needs it before it ends: a stream left forked fails cudaStreamEndCapture. abandon_call does it for eager calls.
+    void settle_prefetch(cudaStream_t stream) noexcept;
+
     // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
     // the table lacks (see above). Nothing to enqueue when every record has a place.
     void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
@@ -199,6 +212,7 @@ private:
     [[nodiscard]] const std::uint8_t* address(std::uint32_t key) const noexcept;
     void make_inclusive(std::uint32_t frames, std::uint32_t homes);
     void load_inclusive(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream);
+    void cache_step(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
     void serve_faults();
     void serve(std::uint32_t request);
     void stop_server() noexcept;
@@ -221,6 +235,9 @@ private:
     static constexpr std::uint32_t kChunkRecords = 256;
     // The staging copy's blocks: four per SM of an RTX 3090 (82 SMs), enough loads in flight to fill PCIe.
     static constexpr int kStageCopyBlocks = 328;
+    // The cache step's: it runs beside the mixer, which needs the SMs. 8, 16, 24, 32, 82 and 328 blocks gave one lane 18.9,
+    // 19.1, 20.0, 20.2, 21.3 and 21.2 ms a round and four 53.0, 51.3, 52.0, -, - and 57.0.
+    static constexpr int kCacheCopyBlocks = 16;
     std::vector<DeviceBuffer> frame_chunks_;
     struct SlotChunk {
         std::uint8_t* host   = nullptr;
@@ -237,6 +254,8 @@ private:
     DeviceBuffer cache_state_;
     std::uint32_t homes_ = 0;
     std::vector<std::int32_t> initial_; // where load() puts each record: its home slot, or -1 - frame
+    std::int64_t prefetched_ = -1;                              // the bank whose step runs on up_stream_, -1: none
+    cudaEvent_t fork_event_ = nullptr, join_event_ = nullptr; // prefetch(): what its step follows; its end
     DeviceBuffer staging_, staged_table_, staging_scratch_, host_ranges_;
     int host_range_count_ = 0;
     bool table_dirty_ = false;

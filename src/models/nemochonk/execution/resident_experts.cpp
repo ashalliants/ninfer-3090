@@ -70,7 +70,7 @@ ResidentExperts::ResidentExperts(const artifact::Reader& reader, std::span<const
         // Non-blocking: the compute stream may be the legacy default stream, which would serialize with them.
         cuda_ok(cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking), "copy stream");
         cuda_ok(cudaStreamCreateWithFlags(&down_stream_, cudaStreamNonBlocking), "copy stream");
-        for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_}) {
+        for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_, &fork_event_, &join_event_}) {
             cuda_ok(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
         }
     } catch (...) {
@@ -110,7 +110,7 @@ void ResidentExperts::release() noexcept {
     freed_.clear();
     for (cudaEvent_t e : spare_events_) { cudaEventDestroy(e); }
     spare_events_.clear();
-    for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_}) {
+    for (cudaEvent_t* e : {&route_event_, &table_event_, &boundary_event_, &call_end_, &fork_event_, &join_event_}) {
         if (*e != nullptr) { cudaEventDestroy(*e); }
         *e = nullptr;
     }
@@ -446,10 +446,36 @@ Tensor ResidentExperts::record_table(std::uint32_t bank) const {
                   {static_cast<std::int32_t>(experts_)});
 }
 
+void ResidentExperts::cache_step(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
+    ops::nemochonk_cache_experts(ids, static_cast<int>(bank), static_cast<int>(banks_count_), static_cast<int>(experts_), cache_, kCacheCopyBlocks, stream);
+}
+
+void ResidentExperts::prefetch(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
+    if (!inclusive() || !options_.prefetch) { return; }
+    cuda_ok(cudaEventRecord(fork_event_, stream), "prefetch event");
+    cuda_ok(cudaStreamWaitEvent(up_stream_, fork_event_, 0), "prefetch wait");
+    prefetched_ = bank; // from here up_stream_ has work a failed call must still join
+    cache_step(bank, ids, up_stream_);
+    cuda_ok(cudaEventRecord(join_event_, up_stream_), "prefetch event");
+}
+
+void ResidentExperts::settle_prefetch(cudaStream_t stream) noexcept {
+    if (prefetched_ < 0) { return; }
+    prefetched_ = -1;
+    // Recorded again: prefetch() may have failed before its own record.
+    (void)cudaEventRecord(join_event_, up_stream_);
+    (void)cudaStreamWaitEvent(stream, join_event_, 0);
+}
+
 Tensor ResidentExperts::stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
     Tensor table = record_table(bank);
     if (inclusive()) {
-        ops::nemochonk_cache_experts(ids, static_cast<int>(bank), static_cast<int>(banks_count_), static_cast<int>(experts_), cache_, kStageCopyBlocks, stream);
+        if (prefetched_ == std::int64_t(bank)) {
+            prefetched_ = -1;
+            cuda_ok(cudaStreamWaitEvent(stream, join_event_, 0), "prefetch wait");
+        } else {
+            cache_step(bank, ids, stream);
+        }
         return table;
     }
     if (host_range_count_ == 0) { return table; }
@@ -626,6 +652,7 @@ void ResidentExperts::after_call(std::int32_t columns, cudaStream_t stream) {
 }
 
 void ResidentExperts::abandon_call(cudaStream_t stream) noexcept {
+    settle_prefetch(stream);
     if (!server_.joinable() || recorded_.load() == started_.load()) { return; }
     // Whatever the failed call enqueued ends with this event (it may fail too, on a broken stream: the server then
     // sees an error rather than "not ready" and sleeps).
