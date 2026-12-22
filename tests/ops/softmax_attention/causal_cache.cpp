@@ -4001,21 +4001,22 @@ int verify_sm70_wave_cap_helpers() {
         const bool disabled = cap && cap[0] == '0';
         const char* override_value = std::getenv("NINFER_SM70_HMMA_SPLITS");
         const int forced = override_value ? std::atoi(override_value) : 0;
-        const auto expected_hmma = [&](int normal) {
-            if (forced >= 1 && forced <= 64) { return std::min(41, forced); }
+        // At 8192 keys the wide INT8 tier permits 42 splits, the four-token tier 41.
+        const auto expected_hmma = [&](int normal, int tier) {
+            if (forced >= 1 && forced <= 64) { return std::min(tier, forced); }
             return disabled ? 20 : normal;
         };
         const auto capacity = [](int sms, int width, int batch, std::uint32_t keys) {
             return ops::detail::causal_attention_split_capacity(
                 24, width, KvCacheStorage::Int8Group64, {1, keys}, batch, sms);
         };
-        check("verify on 68 SMs", capacity(68, 8, 1, 8192), expected_hmma(17));
-        check("verify on 80 SMs", capacity(80, 8, 1, 8192), expected_hmma(20));
-        check("two verify rows on 68 SMs", capacity(68, 8, 2, 8192), expected_hmma(8));
-        check("two verify rows on 80 SMs", capacity(80, 8, 2, 8192), expected_hmma(10));
-        check("three verify rows on 80 SMs", capacity(80, 4, 3, 8192), expected_hmma(6));
-        check("four verify rows on 80 SMs", capacity(80, 4, 4, 8192), expected_hmma(5));
-        check("at least one split per row", capacity(4, 4, 4, 8192), expected_hmma(1));
+        check("verify on 68 SMs", capacity(68, 8, 1, 8192), expected_hmma(17, 42));
+        check("verify on 80 SMs", capacity(80, 8, 1, 8192), expected_hmma(20, 42));
+        check("two verify rows on 68 SMs", capacity(68, 8, 2, 8192), expected_hmma(8, 42));
+        check("two verify rows on 80 SMs", capacity(80, 8, 2, 8192), expected_hmma(10, 42));
+        check("three verify rows on 80 SMs", capacity(80, 4, 3, 8192), expected_hmma(6, 41));
+        check("four verify rows on 80 SMs", capacity(80, 4, 4, 8192), expected_hmma(5, 41));
+        check("at least one split per row", capacity(4, 4, 4, 8192), expected_hmma(1, 41));
         check("decode on 68 SMs", capacity(68, 1, 1, 8192), disabled ? 41 : 34);
         check("decode on 80 SMs", capacity(80, 1, 1, 8192), disabled ? 41 : 40);
         check("four rows before wave search", capacity(80, 1, 4, 8198), 20);

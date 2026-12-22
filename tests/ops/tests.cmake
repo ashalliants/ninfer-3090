@@ -258,7 +258,7 @@ ninfer_add_test_variant(ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_test --dflash2-only)
 # The cap and forced split count are cached on first use. Run each setting in a fresh process.
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70" AND NOT NINFER_HOST_ONLY)
-  foreach(mode IN ITEMS normal disabled forced)
+  foreach(mode IN ITEMS normal disabled forced max_override)
     ninfer_add_test_variant(ninfer_sm70_wave_cap_${mode}_test
       ninfer_softmax_attention_test --sm70-wave-cap-only)
   endforeach()
@@ -266,6 +266,8 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70" AND NOT NINFER_HOST_ONLY)
     ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=1;NINFER_SM70_HMMA_SPLITS=0")
   set_tests_properties(ninfer_sm70_wave_cap_disabled_test PROPERTIES
     ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=0;NINFER_SM70_HMMA_SPLITS=0")
+  set_tests_properties(ninfer_sm70_wave_cap_max_override_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=1;NINFER_SM70_HMMA_SPLITS=64")
   set_tests_properties(ninfer_sm70_wave_cap_forced_test PROPERTIES
     ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=0;NINFER_SM70_HMMA_SPLITS=13")
 endif()
