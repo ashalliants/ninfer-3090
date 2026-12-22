@@ -28,7 +28,7 @@ there, so nothing is copied back). The router runs before the block's attention 
 a second stream while the mixer computes. With two lanes or more the next block's router also runs a block early, on the streams as
 they are then, and the records it names are copied ahead; its real run still decides what is read. A decode round is one CUDA graph with no host synchronization. With a little
 less free RAM (down to about 45 GiB) some records live in VRAM only, at the same speed; with less than that
-each record is in VRAM or in RAM and moves between the two (the sixth row below); with less still, the startup pins
+each record is in VRAM or in RAM and moves between the two (the eighth row below); with less still, the startup pins
 what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
 experts are read through a pinned file cache.
 
@@ -39,7 +39,9 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| the next block's records copied ahead too (2026-12-22; 4,469 records in VRAM) | **59.4 tok/s** (59.3-59.4; 62.4 decode on the 400-token answer) | **97.8 tok/s** (97.4-97.8) | 24.4-24.5 |
+| tokens chosen by a block scan of the logits (2026-12-22; 4,469 records in VRAM) | **62.2 tok/s** (61.7-62.2; 65.1-65.6 decode on the 400-token answer) | **105.7 tok/s** (105.3-105.7) | 26.3-26.4 |
+| the same at temperature 0.7, top-p 0.95 (57.2-57.4 and 91.5-92.9 before the scan) | 62.2-62.4 (65.8 decode) | 105.9-106.1 | 26.4-26.5 |
+| the next block's records copied ahead too (same day; the first row gave 59.1-59.2 and 97.8-98.0 without its scan in its ABBA) | 59.3-59.4 (62.4 decode) | 97.4-97.8 | 24.4-24.5 |
 | the same without, 1.5 GiB of VRAM kept free instead of 2 (same day, ABBA with the row above) | 58.5-58.6 (61.5-61.6 decode) | 88.1-88.5 | 22.0-22.1 |
 | the dense weights coded, 2 GiB kept free (same day; 4,309 in VRAM) | 58.1 (61.0-61.1 decode) | 85.5-86.2 | 21.4-21.5 |
 | every expert in RAM, VRAM as their cache, copies beside the mixer, dense weights as BF16 (same day, ABBA with the row above; 3,638 in VRAM) | 50.1-50.4 (52.6-53.0 decode) | 73.1-73.4 | 18.3-18.4 |

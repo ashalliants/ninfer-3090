@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 59 tok/s for one stream, 97 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 62 tok/s for one stream, 105 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -393,8 +393,12 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   total; 18.5 misses). `ninfer-serve` (four lanes, greedy, 400-token answers after one 400-token warm-up request):
   23.0 tok/s for one stream, 28.7 tok/s in total for four at once (7.5 each), TTFT 0.7 to 2.9 s for 22-36-token
   prompts; the cache was still warming, which the bench's warm rounds hide. Greedy output equals the WSL build's.
+- **Native Windows, resident, inclusive, tokens chosen by a block scan** (`models/host_sampling.h`; same card and settings as the next
+  entry, 2026-12-22, published; ABBA against its build, peak 69 C, no throttling): 105.3-105.7 tok/s in total for four different questions
+  against 97.8-98.0, and 61.7-62.2 for one stream (65.1-65.6 decode) against 59.1-59.2; at temperature 0.7 and top-p 0.95 105.9-106.1
+  against 91.5-92.9, and 62.2-62.4 against 57.2-57.4. The same answers, sampled ones included. A row costs 0.03 ms (0.06 sampled) for 0.34 (0.55).
 - **Native Windows, resident, inclusive, the next block's records copied ahead** (same card and settings as the next entry, 2026-12-22,
-  published; ABBA against its build with 1.5 GiB of headroom, peak 66 C, no throttling): 97.4-97.8 tok/s in total for four different
+  published then; ABBA against its build with 1.5 GiB of headroom, peak 66 C, no throttling): 97.4-97.8 tok/s in total for four different
   questions against 88.1-88.5, and 59.3-59.4 for one stream (62.4 decode) against 58.5-58.6; the same answers in all four sessions.
 - **1.5 GiB of headroom instead of 2** (4,309 to 4,469 records in VRAM, ABBA): 87.7-88.5 tok/s for four against 84.0-85.6, 58.4-58.7
   for one against 56.2-58.0; at least 1,062 MiB of the card stayed free. With 1 GiB (4,662 records) four gave 89.6, but only about 400 MiB stayed free.
