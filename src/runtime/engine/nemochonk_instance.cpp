@@ -102,11 +102,18 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         forward_bytes.workspace + forward_bytes.other +
             (banks.empty() ? 0 : kStagingSlots * slot_bytes + std::uint64_t(config.moe.experts) * (sizeof(std::int32_t) + sizeof(void*))),
         wanted.lanes);
-    // Resident mode's device extras: the address tables, the route log and one decode graph per lane count.
+    // Resident mode's device extras: the address tables, the route log, one decode graph per lane count and the staging slots.
     const std::uint64_t resident_extra = std::uint64_t(keys) * sizeof(void*) +
                                          std::uint64_t(banks.size()) * config.moe.top_k * limits.columns() * sizeof(std::int32_t) +
-                                         std::uint64_t(wanted.lanes) * kNemochonkGraphBytes;
+                                         std::uint64_t(wanted.lanes) * kNemochonkGraphBytes +
+                                         models::nemochonk::ResidentExperts::staging_bytes(models::nemochonk::ResidentExpertOptions{}, slot_bytes);
     const std::uint64_t free_before = device_free();
+    // The RAM the experts may take once the dense weights' pinned part (the token embedding) is pinned.
+    const std::uint64_t weights_pinned = plan.pinned_bytes();
+    const auto ram_after_weights = [&] {
+        const std::uint64_t available = host_memory_snapshot().available_physical;
+        return available > weights_pinned ? available - weights_pinned : 0;
+    };
     std::optional<std::uint64_t> vram_override;
     if (const char* env = std::getenv("NINFER_NEMOCHONK_EXPERT_VRAM_MIB")) { vram_override = std::strtoull(env, nullptr, 10) << 20; }
     // The fewest RAM slots a partial resident placement takes with the default moves and NemoChonk's spare slots.
@@ -117,12 +124,12 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     if (!banks.empty()) {
         const std::uint64_t frame_budget =
             vram_override.value_or(nemochonk_expert_vram_estimate(free_before, need.dense, need.state, need.checkpoints, need.workspace, resident_extra));
-        choice = choose_nemochonk_expert_mode(mode, nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical,
+        choice = choose_nemochonk_expert_mode(mode, nemochonk_resident_fit(keys, slot_bytes, frame_budget, ram_after_weights(),
                                                                            wanted.ram_headroom_bytes, min_partial));
     }
     const std::uint64_t minimum_cache = dsv4_min_expert_cache_bytes(strides, config.moe.experts, limits.columns(), config.moe.top_k);
     if (!banks.empty() && !choice.resident) {
-        check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, host_memory_snapshot().available_physical, kNemochonkName);
+        check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, ram_after_weights(), kNemochonkName);
     }
     if (free_before != 0) { check_nemochonk_device_fit(need, free_before); }
     auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);

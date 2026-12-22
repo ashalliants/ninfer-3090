@@ -61,6 +61,11 @@ ResidentExperts::ResidentExperts(const artifact::Reader& reader, std::span<const
         route_device_ = DeviceBuffer(route_stride_ * banks_count_ * sizeof(std::int32_t));
         route_host_   = PinnedHostBuffer(route_stride_ * banks_count_ * sizeof(std::int32_t));
         cuda_ok(cudaMemset(route_device_.p, 0xFF, route_device_.bytes), "route log clear");
+        if (options_.staging_records != 0) {
+            staging_         = DeviceBuffer(staging_bytes(options_, slot_bytes_));
+            staged_table_    = DeviceBuffer(std::size_t(experts_) * sizeof(void*));
+            staging_scratch_ = DeviceBuffer(std::size_t(options_.staging_records) * sizeof(std::uint64_t) + sizeof(std::uint64_t));
+        }
         // Non-blocking: the compute stream may be the legacy default stream, which would serialize with them.
         cuda_ok(cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking), "copy stream");
         cuda_ok(cudaStreamCreateWithFlags(&down_stream_, cudaStreamNonBlocking), "copy stream");
@@ -186,6 +191,17 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
     }
     if (slot_count < needed) { options.slots = slot_count; }
     try {
+        if (staging_.p != nullptr && !slot_chunks_.empty()) {
+            std::vector<std::uint64_t> ranges;
+            for (std::size_t i = 0; i < slot_chunks_.size(); ++i) {
+                const std::uint32_t n = std::min<std::uint32_t>(kChunkRecords, slot_count - std::uint32_t(i) * kChunkRecords);
+                ranges.push_back(reinterpret_cast<std::uint64_t>(slot_chunks_[i].device));
+                ranges.push_back(ranges.back() + std::uint64_t(n) * slot_bytes_);
+            }
+            host_ranges_ = DeviceBuffer(ranges.size() * sizeof(std::uint64_t));
+            host_ranges_.copy_from_host(ranges.data(), host_ranges_.bytes);
+            host_range_count_ = static_cast<int>(slot_chunks_.size());
+        }
         placement_ = std::make_unique<ExpertPlacement>(options);
         if (placement_->partial()) {
             cuda_ok(cudaHostAlloc(reinterpret_cast<void**>(&mailbox_host_), sizeof(ops::NemochonkExpertFaultMailbox), cudaHostAllocMapped | cudaHostAllocPortable),
@@ -305,6 +321,22 @@ Tensor ResidentExperts::record_table(std::uint32_t bank) const {
     if (bank >= banks_count_) { throw std::invalid_argument("nemochonk resident experts: no such bank"); }
     return Tensor(static_cast<const std::uint8_t**>(table_device_.p) + std::size_t(bank) * experts_, DType::I64,
                   {static_cast<std::int32_t>(experts_)});
+}
+
+Tensor ResidentExperts::stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream) {
+    Tensor table = record_table(bank);
+    if (host_range_count_ == 0) { return table; }
+    auto* scratch = static_cast<std::uint64_t*>(staging_scratch_.p);
+    const ops::NemochonkStaging staging{.records          = static_cast<std::uint8_t*>(staging_.p),
+                                        .capacity         = static_cast<int>(options_.staging_records),
+                                        .record_bytes     = slot_bytes_,
+                                        .sources          = scratch,
+                                        .staged           = reinterpret_cast<std::uint32_t*>(scratch + options_.staging_records),
+                                        .host_ranges      = static_cast<const std::uint64_t*>(host_ranges_.p),
+                                        .host_range_count = host_range_count_};
+    Tensor out(staged_table_.p, DType::I64, {static_cast<std::int32_t>(experts_)});
+    ops::nemochonk_stage_misses(ids, table, staging, out, kStageCopyBlocks, stream);
+    return out;
 }
 
 cudaEvent_t ResidentExperts::take_event() {

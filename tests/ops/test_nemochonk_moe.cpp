@@ -9,7 +9,9 @@
 //   * nemochonk_mxfp4_experts at T = 1 (the single-pair path) and T = 2, 3, 4, 7, 8, 40 and 2048 (the grouped
 //     path: tokens sharing experts, an expert with more than one 32-pair tile, a repeated slot, a prefill chunk),
 //     act_mxfp8 on and off, against the oracle; every token of a grouped run bit-identical to the same token run
-//     alone (T = 1); records in mapped pinned host memory bit-identical to device copies.
+//     alone (T = 1); records in mapped pinned host memory bit-identical to device copies;
+//   * nemochonk_stage_misses: routed RAM records staged up to the capacity (their bytes copied, the rest of the table
+//     unchanged, ignored ids skipped), the same again under a CUDA graph.
 //
 // Only the routed experts' records are allocated (the bank's other record_ptrs entries are null), as an
 // expert-offloading caller would do; the Op reads only the records its slots name.
@@ -617,6 +619,120 @@ void test_experts() {
     }
 }
 
+// One stage over a table whose even experts are in device memory and odd ones in two mapped host chunks.
+void test_stage_case(int capacity, bool graph) {
+    constexpr std::uint64_t kBytes = 4096;
+    const std::string name = "stage_misses capacity " + std::to_string(capacity) + (graph ? " (graph)" : "");
+    std::uint8_t* device_pool = nullptr;
+    CHECK_CUDA(cudaMalloc(&device_pool, kE / 2 * kBytes));
+    std::uint8_t* host_chunks[2] = {nullptr, nullptr};
+    for (auto*& chunk : host_chunks) { CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&chunk), kE / 4 * kBytes, cudaHostAllocMapped)); }
+    std::vector<std::uint64_t> table(kE), ranges;
+    std::vector<std::uint8_t> device_bytes(kE / 2 * kBytes);
+    for (int e = 0; e < kE; ++e) {
+        std::uint8_t* record = nullptr;
+        if (e % 2 == 0) {
+            record = device_pool + std::uint64_t(e / 2) * kBytes;
+            for (std::uint64_t b = 0; b < kBytes; ++b) { device_bytes[std::uint64_t(e / 2) * kBytes + b] = std::uint8_t(e * 7 + b); }
+        } else {
+            const int h = e / 2; // 0 .. 255
+            record      = host_chunks[h / (kE / 4)] + std::uint64_t(h % (kE / 4)) * kBytes;
+            for (std::uint64_t b = 0; b < kBytes; ++b) { record[b] = std::uint8_t(e * 13 + b * 3); }
+        }
+        table[std::size_t(e)] = reinterpret_cast<std::uint64_t>(record);
+    }
+    CHECK_CUDA(cudaMemcpy(device_pool, device_bytes.data(), device_bytes.size(), cudaMemcpyHostToDevice));
+    for (auto* chunk : host_chunks) {
+        ranges.push_back(reinterpret_cast<std::uint64_t>(chunk));
+        ranges.push_back(ranges.back() + kE / 4 * kBytes);
+    }
+    // 3 columns of top 10: odd (RAM) and even (VRAM) experts, repeats, and ignored ids (-1, E).
+    std::vector<std::int32_t> ids = {1, 2, 3, 5, 7, 9, 11, 4, 6, -1, 1, 3, 255, 257, 511, 8, 10, 12, kE, 13,
+                                     5, 7, 499, 101, 103, 14, 16, 18, 20, 22};
+    std::uint64_t *d_table = nullptr, *d_out = nullptr, *d_ranges = nullptr, *d_sources = nullptr;
+    std::uint32_t* d_staged = nullptr;
+    std::int32_t* d_ids = nullptr;
+    std::uint8_t* d_staging = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_table, kE * 8));
+    CHECK_CUDA(cudaMalloc(&d_out, kE * 8));
+    CHECK_CUDA(cudaMalloc(&d_ranges, ranges.size() * 8));
+    CHECK_CUDA(cudaMalloc(&d_sources, std::size_t(capacity) * 8));
+    CHECK_CUDA(cudaMalloc(&d_staged, 4));
+    CHECK_CUDA(cudaMalloc(&d_ids, ids.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_staging, std::size_t(capacity) * kBytes));
+    CHECK_CUDA(cudaMemcpy(d_table, table.data(), kE * 8, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ranges, ranges.data(), ranges.size() * 8, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    const ops::NemochonkStaging staging{.records = d_staging, .capacity = capacity, .record_bytes = kBytes, .sources = d_sources,
+                                        .staged = d_staged, .host_ranges = d_ranges, .host_range_count = 2};
+    Tensor t_ids(d_ids, DType::I32, {kTopK, static_cast<std::int32_t>(ids.size()) / kTopK});
+    Tensor t_table(d_table, DType::I64, {kE});
+    Tensor t_out(d_out, DType::I64, {kE});
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (graph) {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        ops::nemochonk_stage_misses(t_ids, t_table, staging, t_out, 16, stream);
+        CHECK_CUDA(cudaStreamEndCapture(stream, &g));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, g, 0));
+        CHECK_CUDA(cudaGraphLaunch(exec, stream));
+        CHECK_CUDA(cudaGraphLaunch(exec, stream)); // replayed: the same result
+        CHECK_CUDA(cudaGraphExecDestroy(exec));
+        CHECK_CUDA(cudaGraphDestroy(g));
+    } else {
+        ops::nemochonk_stage_misses(t_ids, t_table, staging, t_out, 16, stream);
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    std::vector<std::uint64_t> out(kE);
+    CHECK_CUDA(cudaMemcpy(out.data(), d_out, kE * 8, cudaMemcpyDeviceToHost));
+    std::vector<std::uint8_t> staged_bytes(std::size_t(capacity) * kBytes);
+    CHECK_CUDA(cudaMemcpy(staged_bytes.data(), d_staging, staged_bytes.size(), cudaMemcpyDeviceToHost));
+    std::uint32_t staged = 0;
+    CHECK_CUDA(cudaMemcpy(&staged, d_staged, 4, cudaMemcpyDeviceToHost));
+
+    std::vector<bool> routed(kE, false);
+    for (const int id : ids) {
+        if (id >= 0 && id < kE) { routed[std::size_t(id)] = true; }
+    }
+    int ram_routed = 0, moved = 0, wrong = 0;
+    std::vector<bool> slot_used(std::size_t(capacity), false);
+    const auto base = reinterpret_cast<std::uint64_t>(d_staging);
+    for (int e = 0; e < kE; ++e) {
+        const std::uint64_t got = out[std::size_t(e)], was = table[std::size_t(e)];
+        const bool ram = e % 2 == 1;
+        if (routed[std::size_t(e)] && ram) { ++ram_routed; }
+        if (got == was) { continue; }
+        // Changed: only a routed RAM entry, into an unused staging slot holding the record's bytes.
+        if (!routed[std::size_t(e)] || !ram || got < base || got >= base + std::uint64_t(capacity) * kBytes || (got - base) % kBytes != 0) {
+            ++wrong;
+            continue;
+        }
+        const std::size_t slot = (got - base) / kBytes;
+        if (slot_used[slot]) { ++wrong; }
+        slot_used[slot] = true;
+        ++moved;
+        if (std::memcmp(staged_bytes.data() + slot * kBytes, reinterpret_cast<const void*>(was), kBytes) != 0) { ++wrong; }
+    }
+    const int expect = std::min(ram_routed, capacity);
+    report(name, wrong == 0 && moved == expect && int(staged) == expect,
+           std::to_string(moved) + " of " + std::to_string(ram_routed) + " routed RAM records staged (expected " + std::to_string(expect) +
+               ", counter " + std::to_string(staged) + "), " + std::to_string(wrong) + " wrong");
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    for (void* p : {static_cast<void*>(device_pool), static_cast<void*>(d_table), static_cast<void*>(d_out), static_cast<void*>(d_ranges),
+                    static_cast<void*>(d_sources), static_cast<void*>(d_staged), static_cast<void*>(d_ids), static_cast<void*>(d_staging)}) {
+        CHECK_CUDA(cudaFree(p));
+    }
+    for (auto* chunk : host_chunks) { CHECK_CUDA(cudaFreeHost(chunk)); }
+}
+
+void test_stage() {
+    test_stage_case(4, false);  // more routed RAM records than slots: the rest stay in place
+    test_stage_case(64, false); // every routed RAM record staged
+    test_stage_case(64, true);
+}
+
 } // namespace
 
 int main() {
@@ -629,6 +745,7 @@ int main() {
     test_relu2();
     test_route();
     test_experts();
+    test_stage();
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

@@ -683,7 +683,7 @@ struct Forward::Impl {
             resident->fault_in(m.bank, ids, stream); // partial residency: routed records still in the file
             Tensor z      = linear(xs, m.latent_down);
             Tensor shared = relu2_ffn(xf, m.shared_up, m.shared_down);
-            return routed(m, z, ids, weights, resident->record_table(m.bank), shared);
+            return routed(m, z, ids, weights, resident->stage(m.bank, ids, stream), shared);
         }
         auto& experts       = *file;
         const auto* id_data = static_cast<const std::int32_t*>(ids.data);

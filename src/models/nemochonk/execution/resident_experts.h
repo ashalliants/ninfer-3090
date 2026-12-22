@@ -79,6 +79,10 @@ struct ResidentExpertOptions {
     std::uint32_t halving_period      = 0;
     // Partial residency: threads that read one fault's records from the artifact (the server is one of them).
     std::uint32_t read_threads = 4;
+    // VRAM slots a MoE block's routed records in RAM are copied into before the experts read them
+    // (ops::nemochonk_stage_misses), so their PCIe reads run with many bytes in flight; past them a record is read
+    // in place. 0: every RAM record is read in place.
+    std::uint32_t staging_records = 32;
 };
 
 // How many RAM slots allocate() pins.
@@ -125,6 +129,10 @@ public:
     // record_table: bank b's I64 [experts] addresses (fixed; contents change only at boundaries).
     [[nodiscard]] Tensor route_ids(std::uint32_t bank, std::int32_t columns) const;
     [[nodiscard]] Tensor record_table(std::uint32_t bank) const;
+    // The table bank `bank`'s experts read for the call whose routed ids are `ids` (route_ids), after fault_in:
+    // record_table(bank) itself without staging, else a copy naming staged VRAM copies of the routed records in RAM
+    // (valid until the next block's stage on the same stream).
+    [[nodiscard]] Tensor stage(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
 
     // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
     // the table lacks (see above). Nothing to enqueue when every record has a place.
@@ -144,7 +152,13 @@ public:
     [[nodiscard]] std::uint64_t frame_bytes() const noexcept { return std::uint64_t(frames()) * slot_bytes_; }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return std::uint64_t(slots()) * slot_bytes_; }
     // Device bytes besides the frames: the table and the route log.
-    [[nodiscard]] std::uint64_t table_bytes() const noexcept { return table_device_.bytes + route_device_.bytes; }
+    [[nodiscard]] std::uint64_t table_bytes() const noexcept {
+        return table_device_.bytes + route_device_.bytes + staging_.bytes + staged_table_.bytes + staging_scratch_.bytes + host_ranges_.bytes;
+    }
+    // The staging slots' device bytes for `options` (what the constructor allocates for them).
+    [[nodiscard]] static std::uint64_t staging_bytes(const ResidentExpertOptions& options, std::uint64_t slot_bytes) noexcept {
+        return std::uint64_t(options.staging_records) * slot_bytes;
+    }
     [[nodiscard]] Stats stats() const;
     [[nodiscard]] const ExpertPlacement* placement() const noexcept { return placement_.get(); }
 
@@ -180,6 +194,8 @@ private:
 
     // Frames and slots come in chunks (one huge pinned or device allocation is what drivers refuse first).
     static constexpr std::uint32_t kChunkRecords = 256;
+    // The staging copy's blocks: four per SM of an RTX 3090 (82 SMs), enough loads in flight to fill PCIe.
+    static constexpr int kStageCopyBlocks = 328;
     std::vector<DeviceBuffer> frame_chunks_;
     struct SlotChunk {
         std::uint8_t* host   = nullptr;
@@ -189,6 +205,10 @@ private:
 
     DeviceBuffer table_device_;
     PinnedHostBuffer table_host_;
+    // Staging (options_.staging_records): the slots, the staged table, the sources and count, and the RAM slot
+    // chunks' [begin, end) device ranges (set by allocate()).
+    DeviceBuffer staging_, staged_table_, staging_scratch_, host_ranges_;
+    int host_range_count_ = 0;
     bool table_dirty_ = false;
     DeviceBuffer route_device_;
     PinnedHostBuffer route_host_;

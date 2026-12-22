@@ -983,4 +983,90 @@ void nemochonk_expert_faults(const Tensor& ids, int bank, int experts, Tensor& t
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+constexpr int kStageThreads     = 512;
+constexpr int kStageCopyThreads = 256;
+constexpr int kStageUnroll      = 4;
+
+// One block: the routed experts of the call, each staged when its entry is a RAM address and a slot is left.
+__global__ void __launch_bounds__(kStageThreads) stage_plan_kernel(const std::int32_t* __restrict__ ids, int count, int experts,
+                                                                   const std::uint64_t* __restrict__ table, NemochonkStaging staging,
+                                                                   std::uint64_t* __restrict__ out_table) {
+    __shared__ unsigned char routed[kNemochonkMoeMaxExperts];
+    __shared__ int wanted;
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) { routed[e] = 0; }
+    if (threadIdx.x == 0) { wanted = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int id = ids[i];
+        if (id >= 0 && id < experts) { routed[id] = 1; }
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+        const std::uint64_t address = table[e];
+        std::uint64_t out           = address;
+        if (routed[e] != 0) {
+            bool in_ram = false;
+            for (int r = 0; r < staging.host_range_count; ++r) {
+                in_ram = in_ram || (address >= staging.host_ranges[2 * r] && address < staging.host_ranges[2 * r + 1]);
+            }
+            if (in_ram) {
+                const int slot = atomicAdd(&wanted, 1);
+                if (slot < staging.capacity) {
+                    staging.sources[slot] = address;
+                    out = reinterpret_cast<std::uint64_t>(staging.records) + std::uint64_t(slot) * staging.record_bytes;
+                }
+            }
+        }
+        out_table[e] = out;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { *staging.staged = static_cast<std::uint32_t>(min(wanted, staging.capacity)); }
+}
+
+// The staged records' bytes, 16 at a time, kStageUnroll loads in flight a thread.
+__global__ void __launch_bounds__(kStageCopyThreads) stage_copy_kernel(NemochonkStaging staging) {
+    const std::uint64_t per    = staging.record_bytes / 16;
+    const std::uint64_t total  = std::uint64_t(*staging.staged) * per;
+    const std::uint64_t stride = std::uint64_t(gridDim.x) * blockDim.x;
+    auto* const out            = reinterpret_cast<uint4*>(staging.records);
+    for (std::uint64_t base = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; base < total; base += stride * kStageUnroll) {
+        uint4 v[kStageUnroll];
+#pragma unroll
+        for (int u = 0; u < kStageUnroll; ++u) {
+            const std::uint64_t i = base + std::uint64_t(u) * stride;
+            if (i < total) { v[u] = reinterpret_cast<const uint4*>(staging.sources[i / per])[i % per]; }
+        }
+#pragma unroll
+        for (int u = 0; u < kStageUnroll; ++u) {
+            const std::uint64_t i = base + std::uint64_t(u) * stride;
+            if (i < total) { out[i] = v[u]; }
+        }
+    }
+}
+
+} // namespace
+
+void nemochonk_stage_misses(const Tensor& ids, const Tensor& table, const NemochonkStaging& staging, Tensor& out_table, int copy_blocks,
+                            cudaStream_t stream) {
+    constexpr const char* op = "nemochonk_stage_misses";
+    require(ids.dtype == DType::I32 && table.dtype == DType::I64 && out_table.dtype == DType::I64, op, "ids must be I32 and the tables I64");
+    require(ids.is_contiguous() && table.is_contiguous() && out_table.is_contiguous(), op, "ids and the tables must be contiguous");
+    const std::int64_t experts = table.numel();
+    require(experts >= 1 && experts <= kNemochonkMoeMaxExperts && out_table.numel() == experts, op, "the tables must be I64 [E], E in [1, 4096]");
+    require(staging.capacity >= 1 && staging.records && staging.sources && staging.staged, op, "the staging slots and scratch must be set");
+    require(staging.record_bytes != 0 && staging.record_bytes % 16 == 0, op, "record_bytes must be a nonzero multiple of 16");
+    require(staging.host_range_count >= 0 && (staging.host_range_count == 0 || staging.host_ranges), op, "the host ranges must be set");
+    require(copy_blocks >= 1, op, "copy_blocks must be positive");
+    const std::int64_t count = ids.numel();
+    require(count <= INT_MAX, op, "too many routed ids");
+    require(ids.data && table.data && out_table.data, op, "data must be non-null");
+    stage_plan_kernel<<<1, kStageThreads, 0, stream>>>(static_cast<const std::int32_t*>(ids.data), static_cast<int>(count), static_cast<int>(experts),
+                                                       static_cast<const std::uint64_t*>(table.data), staging, static_cast<std::uint64_t*>(out_table.data));
+    CUDA_CHECK(cudaGetLastError());
+    stage_copy_kernel<<<copy_blocks, kStageCopyThreads, 0, stream>>>(staging);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops

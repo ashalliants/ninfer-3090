@@ -137,7 +137,9 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix)
 
 TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights out;
-    out.token_embedding = b.parameter("text/token_embedding", {c.vocab_size, c.hidden_size});
+    // The token embedding (1.5 GiB) lives in pinned, mapped RAM: a call reads one 6 KiB row a token over PCIe, and
+    // the VRAM goes to the routed experts' frames instead (about 480 more records).
+    out.token_embedding = b.parameter("text/token_embedding", {c.vocab_size, c.hidden_size}, QType::BF16, {}, Residency::Pinned);
     out.output_head     = b.parameter("text/output_head", {c.vocab_size, c.hidden_size}, QType::BF16, "text/final_hidden");
     out.readout         = bind_reader(b, c, "text/readout_logit", "text/final_norm");
     for (std::size_t i = 0; i < c.blocks.size(); ++i) {
@@ -219,6 +221,7 @@ const TextConfig& LoadPlan::config() const { return impl_->config; }
 const TextWeights& LoadPlan::weights() const { return impl_->weights; }
 const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
 std::uint64_t LoadPlan::device_bytes() const { return impl_->materialization.device_capacity(0); }
+std::uint64_t LoadPlan::pinned_bytes() const { return impl_->materialization.pinned_capacity_bytes; }
 const std::vector<ExpertBank>& LoadPlan::file_banks() const { return impl_->file_banks; }
 
 std::vector<LoadPlan::Parameter> LoadPlan::parameters() const {
