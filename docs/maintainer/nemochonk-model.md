@@ -234,6 +234,13 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
     RAM available; retrying for 10 s and smaller chunks did not help. After a refusal two chunks are given back, since
     a 4 MiB pin that followed was refused as well. 1,000 and 1,800 records without a home cost nothing measurable (four
     lanes 57.1 and 58.1 ms a round against 58.4). With more missing it is the exclusive placement in what was pinned.
+    The step runs beside the block's mixer: the router reads the pre-mixer stream, so `Forward` routes before the mixer
+    and `ResidentExperts::prefetch` starts the step on a second stream, after an event on the compute stream (the router, and the previous
+    block's experts, which read the frames it may overwrite); `stage` makes the compute stream wait for it just before
+    the experts. Both events are recorded and waited for inside the capture, so the round is still one graph, now with a branch
+    a block, and Windows does run the branches at once. The copy uses 16 blocks (`kCacheCopyBlocks`): 8, 16, 24, 32, 82
+    and 328 gave one lane 18.9, 19.1, 20.0, 20.2, 21.3 and 21.2 ms a round, because a wide copy takes the SMs the mixer needs; four
+    lanes took 53.0, 51.3 and 52.0 with 8, 16 and 24. `ninfer_nemochonk_forward_test` checks the order in the captured graph's edges.
     On routes recorded from four real prompts (bench `--routes`, 512 rounds, 3,600 frames) LRU misses 56 of one
     lane's 280 routed records a round, qwen4_exp's LFRU 51, this score 49 and Belady's optimal policy 24; for four lanes
     308, 277, 278 and 133 of 1,059. 26 scoring formulas over counts and ages landed within 4% of each other, so only
@@ -368,7 +375,11 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   total; 18.5 misses). `ninfer-serve` (four lanes, greedy, 400-token answers after one 400-token warm-up request):
   23.0 tok/s for one stream, 28.7 tok/s in total for four at once (7.5 each), TTFT 0.7 to 2.9 s for 22-36-token
   prompts; the cache was still warming, which the bench's warm rounds hide. Greedy output equals the WSL build's.
-- **Native Windows, resident, inclusive** (same card and settings as the next entry, 2026-12-22, published; ABBA against
+- **Native Windows, resident, inclusive, copies beside the mixer** (same card and settings as the next entry, 2026-12-22,
+  published; ABBA against its build, peak 70 C, no throttling): 49.2-49.5 tok/s for one stream (51.6-51.9 decode) against
+  39.0-42.4, and 68.7-72.1 tok/s in total for four different questions against 62.8-63.5; the same answers in all four sessions.
+  Bench: one lane 22.5 to 19.5 ms a round, four 57.8 to 54.5.
+- **Native Windows, resident, inclusive** (same card and settings as the next entry, 2026-12-22, published then; ABBA against
   its build, peak 69 C, no throttling): 41.4-42.2 tok/s for one stream (43.2-44.1 decode) against 36.9-37.2, and 64.6-65.0 tok/s in
   total for four different questions against 48.9-50.3; the same answers in all four sessions. Bench: one lane 23.3-23.7
   to 21.4-21.6 ms a round, four lanes 71.8-72.5 to 59.0-60.8.

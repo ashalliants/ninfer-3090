@@ -19,7 +19,9 @@
 //     count runs eagerly, the second is captured as a CUDA graph, later ones replay it);
 //   * twelve rounds over three slots with the row count changing (3, 2, 1, 3, ...) and positions growing, with records
 //     moving between frames and slots between rounds, equal the file-backed (eager) forward's rounds, each row count
-//     captured once and replayed after.
+//     captured once and replayed after;
+//   * the inclusive placement's early copies: in a captured graph a block's cache step follows its router and the previous block's
+//     experts, runs beside its mixer and comes before its experts.
 // The reference bounds catch only gross errors (see kReferenceCosine); ninfer_nemochonk_streams_check, which reads the
 // prompt's streams this test writes with NINFER_NEMOCHONK_DUMP_STREAMS, checks each sublayer closely.
 
@@ -43,6 +45,8 @@
 #include <stdexcept>
 #include <string>
 #include <iterator>
+#include <map>
+#include <set>
 #include <vector>
 
 namespace nc   = ninfer::models::nemochonk;
@@ -58,6 +62,92 @@ void check(bool ok, const std::string& what) {
         std::fprintf(stderr, "FAIL: %s\n", what.c_str());
         ++failures;
     }
+}
+
+void cuda(cudaError_t status) {
+    if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
+}
+
+std::vector<cudaGraphNode_t> dependencies(cudaGraphNode_t node) {
+#if CUDART_VERSION >= 13000
+    const auto get = [&](cudaGraphNode_t* out, std::size_t* n) { return cudaGraphNodeGetDependencies(node, out, nullptr, n); };
+#else
+    const auto get = [&](cudaGraphNode_t* out, std::size_t* n) { return cudaGraphNodeGetDependencies(node, out, n); };
+#endif
+    std::size_t n = 0;
+    cuda(get(nullptr, &n));
+    std::vector<cudaGraphNode_t> from(n);
+    if (n != 0) { cuda(get(from.data(), &n)); }
+    return from;
+}
+
+// ResidentExperts::prefetch and stage around two blocks, captured and never run. A missing dependency between the two
+// streams need not change any output here (on Windows least of all), so the graph's edges are checked instead. Memsets
+// of distinct values stand for a block's router, mixer and experts; the kernel nodes are the cache steps.
+void check_prefetch_graph(nc::ResidentExperts& resident) {
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph   = nullptr;
+    void* scratch       = nullptr;
+    cuda(cudaMalloc(&scratch, 256));
+    cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    enum : int { Router = 1, Mixer = 2, Experts = 3 };
+    cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    for (int block = 0; block < 2; ++block) {
+        const auto bank        = static_cast<std::uint32_t>(block);
+        const ninfer::Tensor ids = resident.route_ids(bank, 1);
+        cuda(cudaMemsetAsync(scratch, block * 10 + Router, 256, stream));
+        resident.prefetch(bank, ids, stream);
+        cuda(cudaMemsetAsync(scratch, block * 10 + Mixer, 256, stream));
+        (void)resident.stage(bank, ids, stream);
+        cuda(cudaMemsetAsync(scratch, block * 10 + Experts, 256, stream));
+    }
+    cuda(cudaStreamEndCapture(stream, &graph));
+
+    std::size_t count = 0;
+    cuda(cudaGraphGetNodes(graph, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    cuda(cudaGraphGetNodes(graph, nodes.data(), &count));
+    std::map<int, cudaGraphNode_t> steps;
+    std::vector<cudaGraphNode_t> kernels;
+    std::map<cudaGraphNode_t, std::set<cudaGraphNode_t>> before; // every node's ancestors
+    for (const cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType type{};
+        cuda(cudaGraphNodeGetType(node, &type));
+        if (type == cudaGraphNodeTypeKernel) { kernels.push_back(node); }
+        if (type == cudaGraphNodeTypeMemset) {
+            cudaMemsetParams params{};
+            cuda(cudaGraphMemsetNodeGetParams(node, &params));
+            steps[static_cast<int>(params.value)] = node;
+        }
+        std::vector<cudaGraphNode_t> todo{node};
+        while (!todo.empty()) {
+            const cudaGraphNode_t at = todo.back();
+            todo.pop_back();
+            for (const cudaGraphNode_t f : dependencies(at)) { if (before[node].insert(f).second) { todo.push_back(f); } }
+        }
+    }
+    check(steps.size() == 6 && kernels.size() == 4, "prefetch graph: " + std::to_string(steps.size()) + " steps and " + std::to_string(kernels.size()) +
+                                                         " cache kernels (want 6 and 4)");
+    int after_router = 0, beside_mixer = 0, before_experts = 0, after_previous = 0;
+    if (steps.size() == 6) {
+        for (int block = 0; block < 2; ++block) {
+            const auto step = [&](int what) { return steps.at(block * 10 + what); };
+            for (const cudaGraphNode_t kernel : kernels) {
+                if (block == 1 && before[kernel].count(steps.at(Experts)) != 0) { ++after_previous; }
+                if (before[kernel].count(step(Router)) == 0 || (block == 0 && before[kernel].count(steps.at(Experts)) != 0)) { continue; } // the other block's
+                ++after_router;
+                if (before[kernel].count(step(Mixer)) == 0 && before[step(Mixer)].count(kernel) == 0) { ++beside_mixer; }
+                if (before[step(Experts)].count(kernel) != 0) { ++before_experts; }
+            }
+        }
+    }
+    check(after_router == 4, "prefetch graph: every cache step follows its router");
+    check(beside_mixer == 4, "prefetch graph: every cache step runs beside its mixer");
+    check(before_experts == 4, "prefetch graph: every cache step comes before its experts");
+    check(after_previous == 2, "prefetch graph: the second cache step follows the first block's experts");
+    cuda(cudaGraphDestroy(graph));
+    cuda(cudaStreamDestroy(stream));
+    cuda(cudaFree(scratch));
 }
 
 // The runtime against itself (batching, chunking, restores, placement, graphs): the same arithmetic, so equal logits.
@@ -305,6 +395,7 @@ int main() {
             resident.allocate(frames - resident_options.staging_records, {.inclusive = true, .max_slots = homeless ? resident.keys() - 1 : 0}); // which adds the staging slots' memory
             check(resident.inclusive() && !resident.partial() && resident.frames() == frames && resident.slots() == resident.keys() - (homeless ? 1 : 0),
                   label + ": the records with a home");
+            check_prefetch_graph(resident);
         } else {
             resident.allocate(resident.keys() / 4);
         }

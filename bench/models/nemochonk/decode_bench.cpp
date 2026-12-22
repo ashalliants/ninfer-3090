@@ -9,7 +9,7 @@
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
-//                                 [--staging N] [--routes FILE] [--exclusive]
+//                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
@@ -48,7 +48,7 @@ namespace {
 struct Args {
     std::string artifact;
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
-    bool resident = false, profile = false, exclusive = false;
+    bool resident = false, profile = false, exclusive = false, prefetch = true;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
     std::string prompt_ids, routes;
@@ -78,6 +78,7 @@ Args parse(int argc, char** argv) {
         else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
         else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
         else if (arg == "--prompt-ids") { a.prompt_ids = next(); }
+        else if (arg == "--no-prefetch") { a.prefetch = false; }
         else if (arg == "--exclusive") { a.exclusive = true; }
         else if (arg == "--routes") { a.routes = next(); }
         else if (arg == "--moves") { a.moves = std::stoul(next()); }
@@ -156,6 +157,7 @@ int main(int argc, char** argv) try {
         if (args.moves != 0) { options.moves_per_call = args.moves; }
         if (args.admissions != 0) { options.admissions_per_call = args.admissions; }
         if (args.staging >= 0) { options.staging_records = static_cast<std::uint32_t>(args.staging); }
+        options.prefetch = args.prefetch;
         if (args.spare != 0) { options.spare_slots = args.spare; }
         options.read_threads = std::max(1U, args.read_threads);
         resident            = std::make_unique<nc::ResidentExperts>(reader, model->expert_banks(), config.moe.experts, options);
