@@ -164,6 +164,10 @@ public:
 
     void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out, float* probability) override {
         ++draft_calls;
+        draft_depths.push_back(depth);
+        for (const std::int32_t slot : slots) { // as the real forward: step k writes the draft layer's position - 1 + k
+            if (depth < 1 || position(slot) - 1 + depth - 1 >= max_context) { throw std::invalid_argument("fake: drafts beyond max_context"); }
+        }
         for (std::size_t i = 0; i < slots.size(); ++i) {
             std::vector<TokenId> sequence = sequences_.at(std::size_t(slots[i]));
             sequence.push_back(next[i]);
@@ -213,6 +217,8 @@ public:
 
     std::vector<Call> calls;
     int draft_calls       = 0;
+    std::vector<std::int32_t> draft_depths;
+    std::int32_t max_context = 1 << 30;
     std::function<float(std::int32_t)> draft_probability = [](std::int32_t) { return 1.0F; }; // of draft k
     std::uint64_t drafted = 0;
     std::vector<std::int32_t> kept_columns;
@@ -682,6 +688,39 @@ void speculation() {
           "finish reports the request's speculation");
 }
 
+// Four drafts up to the last position of the context, alone and beside a row with room left: every draft call stays inside
+// the context (the forward refuses one that does not), and each lane's text is what it decodes alone.
+void drafts_at_the_context_limit() {
+    for (const bool beside : {false, true}) {
+        FakeForward forward(2, 4);
+        forward.max_context = 24;
+        auto limited        = options(8, "NemoChonk", 4);
+        limited.max_context = 24;
+        Program program(forward, limited);
+        Driver d{program, forward};
+        auto a = *d.admit(sequence(1, 13), 0);
+        auto b = *d.admit(sequence(2, 3), 1);
+        const auto expect_a = alone(a.history, 24), expect_b = alone(b.history, 24);
+        d.prefill(a);
+        d.prefill(b);
+        while (a.history.size() <= 24) { // the state holds one token less than the history
+            (void)spec_round(d, beside ? std::vector<Driver::Admitted*>{&a, &b} : std::vector<Driver::Admitted*>{&a}, beside ? std::vector<std::uint32_t>{1, 1} : std::vector<std::uint32_t>{1});
+        }
+        check(a.history.size() == 25 && std::equal(a.history.begin() + 13, a.history.end(), expect_a.begin()), "a lane decodes to its last position");
+        check(std::equal(b.history.begin() + 3, b.history.end(), expect_b.begin()), "and the lane beside it decodes its own text");
+        check(forward.draft_depths.front() == 4 && std::ranges::min(forward.draft_depths) == 1 && forward.draft_depths.back() == (beside ? 4 : 1),
+              "the draft calls shrink to what the context leaves, until the full lane drafts no more");
+    }
+    // The budget shrinks the call too: no step is run that no row can use.
+    FakeForward forward(1, 4);
+    Program program(forward, options(8, "NemoChonk", 4));
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 9), 0);
+    d.prefill(a);
+    (void)spec_round(d, {&a}, {}, 3);
+    check(forward.draft_depths.back() == 2, "three tokens of budget: two draft steps");
+}
+
 // With the adaptive choice only a lone row drafts: two rows decode plainly, and the row left over drafts again.
 void drafting_rows() {
     FakeForward forward(2, 2);
@@ -742,6 +781,7 @@ int main() {
     prefill_steps();
     single_lane_messages();
     speculation();
+    drafts_at_the_context_limit();
     drafting_rows();
     draft_policy();
     if (failures != 0) {

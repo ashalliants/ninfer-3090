@@ -430,6 +430,9 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
     std::array<std::uint32_t, kMaximumConcurrency> depth{};
     std::array<std::int32_t, kMaximumConcurrency> draft_slots{}, draft_next{};
     std::size_t drafting = 0;
+    // The draft call takes one depth for all its rows: what the deepest row wants, but no more than the context leaves
+    // every row, since the forward runs each step for each row.
+    std::uint32_t wanted = 0, fits = K;
     for (std::size_t r = 0; r < B; ++r) {
         const Lane& l       = slots_[slots[r]].lane;
         const auto room     = static_cast<std::uint32_t>(options_.max_context - std::min<std::size_t>(options_.max_context, l.state_tokens + 1ULL));
@@ -439,8 +442,12 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
             draft_slots[drafting] = static_cast<std::int32_t>(slots[r]);
             draft_next[drafting]  = l.history.back();
             ++drafting;
+            wanted = std::max(wanted, depth[r]);
+            fits   = std::min(fits, room);
         }
     }
+    const std::uint32_t steps = std::min(wanted, fits);
+    for (std::uint32_t& d : depth) { d = std::min(d, steps); }
     std::array<std::int32_t, kMaximumConcurrency * kMaxRowTokens> drafts{};
     std::array<float, kMaximumConcurrency * kMaxRowTokens> probability{};
     const std::uint64_t warmups = forward_->warmup_calls();
@@ -449,7 +456,7 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
     if (drafting != 0) {
         named(options_.model_name, [&] {
             forward_->draft(std::span<const std::int32_t>(draft_slots.data(), drafting), std::span<const std::int32_t>(draft_next.data(), drafting),
-                            static_cast<std::int32_t>(K), drafts.data(), probability.data());
+                            static_cast<std::int32_t>(steps), drafts.data(), probability.data());
         });
     }
     // The verify rows: each lane's last committed token, then its drafts.
@@ -463,10 +470,10 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
         if (depth[r] != 0) {
             float joint        = 1.0F;
             std::uint32_t kept = 0;
-            while (kept < depth[r] && (joint *= probability[d * K + kept]) >= options_.draft_min_joint) { ++kept; }
+            while (kept < depth[r] && (joint *= probability[d * steps + kept]) >= options_.draft_min_joint) { ++kept; }
             depth[r] = kept;
-            row_tokens[r].insert(row_tokens[r].end(), drafts.begin() + static_cast<std::ptrdiff_t>(d * K),
-                                 drafts.begin() + static_cast<std::ptrdiff_t>(d * K + depth[r]));
+            row_tokens[r].insert(row_tokens[r].end(), drafts.begin() + static_cast<std::ptrdiff_t>(d * steps),
+                                 drafts.begin() + static_cast<std::ptrdiff_t>(d * steps + depth[r]));
             ++d;
         }
         // As run_forward: running from the frontier rewrites the state after it.
