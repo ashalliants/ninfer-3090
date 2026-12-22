@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <span>
@@ -3993,6 +3994,23 @@ int verify_sm70_wave_cap_helpers() {
             ++failures;
         }
     };
+#if defined(NINFER_SM70)
+    // Supply a device size explicitly so these policy checks also run without a GPU.
+    if (!std::getenv("NINFER_SM70_ATTN_WAVE_CAP") && !std::getenv("NINFER_SM70_HMMA_SPLITS") &&
+        ops::detail::causal_sm70_verify_hmma_enabled()) {
+        const auto capacity = [](int sms, int width, int batch, std::uint32_t keys) {
+            return ops::detail::causal_attention_split_capacity(
+                24, width, KvCacheStorage::Int8Group64, {1, keys}, batch, sms);
+        };
+        check("verify on 68 SMs", capacity(68, 8, 1, 8192), 17);
+        check("verify on 80 SMs", capacity(80, 8, 1, 8192), 20);
+        check("decode on 68 SMs", capacity(68, 1, 1, 8192), 34);
+        check("decode on 80 SMs", capacity(80, 1, 1, 8192), 40);
+        check("four rows before wave search", capacity(80, 1, 4, 8198), 20);
+        check("four rows on 80 SMs", capacity(80, 1, 4, 16384), 10);
+        check("four rows on 68 SMs", capacity(68, 1, 4, 16384), 17);
+    }
+#endif
     check("hmma splits 68 SMs", ops::detail::sm70_hmma_splits_for_sm_count(68), 17);
     check("hmma splits 80 SMs", ops::detail::sm70_hmma_splits_for_sm_count(80), 20);
     check("hmma splits unknown SMs", ops::detail::sm70_hmma_splits_for_sm_count(0), 20);
@@ -4301,6 +4319,7 @@ int run_batch_profile_validation_cases() {
 
 int run_softmax_attention_int8_prompt_tests() {
     int failures = verify_sm70_wave_cap_helpers() + verify_int8_prompt_split_capacity();
+    if (failures != 0) { return failures; }
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
