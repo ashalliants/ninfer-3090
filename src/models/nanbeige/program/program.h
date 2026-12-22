@@ -28,7 +28,7 @@
 #include "models/nanbeige/execution/forward.h"
 #include "models/nanbeige/model.h"
 #include "models/nanbeige/program/prefix_reuse.h"
-#include "models/nanbeige/program/host_sampling.h"
+#include "models/host_sampling.h"
 #include "models/nanbeige/program/runtime_types.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/program/speculative/ngram_proposer.h"

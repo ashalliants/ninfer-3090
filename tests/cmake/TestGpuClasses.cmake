@@ -44,6 +44,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_display_outputs_test
   ninfer_effective_thinking_budget_test
   ninfer_engine_scheduling_test
+  ninfer_host_sampling_test
   ninfer_dsv4_engine_plan_test
   ninfer_nemochonk_plan_test
   ninfer_nemochonk_program_test

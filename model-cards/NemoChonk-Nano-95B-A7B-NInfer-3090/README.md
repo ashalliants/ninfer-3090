@@ -51,8 +51,8 @@ sessions with matching results, no thermal throttling:
 
 | | tok/s |
 |---|---:|
-| one stream | **59.4** (59.3-59.4; 62.4 decode on the 400-token answer) |
-| four different questions at once, total | **97.8** (97.4-97.8; 24.4-24.5 each) |
+| one stream | **62.2** (61.7-62.2; 65.1-65.6 decode on the 400-token answer) |
+| four different questions at once, total | **105.7** (105.3-105.7; 26.3-26.4 each) |
 
 TTFT is 0.2-0.6 s for a short prompt. Every routed expert was pinned in RAM, with 4,469 of them cached in VRAM: an
 expert that is routed and not there is copied once, into the place of the one least worth keeping, while the block's mixer still runs.
