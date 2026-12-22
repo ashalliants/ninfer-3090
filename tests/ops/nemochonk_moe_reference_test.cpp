@@ -146,8 +146,8 @@ int main(int argc, char** argv) {
                 sum += v[i];
                 if (i % 3 == 0) third += v[i];
             }
-            const unsigned __int128 next = static_cast<unsigned __int128>(checksum) * 1000003u + sum + 7 * third;
-            checksum = static_cast<std::uint64_t>(next % (static_cast<unsigned __int128>(1) << 61));
+            // Modulo 2^61: 2^61 divides 2^64, so the 64-bit wraparound does not change the result.
+            checksum = (checksum * 1000003u + sum + 7 * third) & ((std::uint64_t{1} << 61) - 1);
         };
         for (int e = 0; e < E; ++e) {
             const ref::ExpertBytes b = ref::synthetic_expert(rng, L, I, c["scale_lo"].get<int>(), c["scale_span"].get<int>());
