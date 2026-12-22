@@ -241,10 +241,6 @@ int test_cli_contract() {
                 {"ninfer_bench", "--weights", "model.ninfer", "--lookup-ngram", "5"});
         },
         "removed --lookup-ngram");
-    failures += expect_string(qb::kv_cache_name(ninfer::KvCacheStorage::Nvfp4Group16), "nvfp4",
-                              "NVFP4 report name");
-    failures += expect_string(qb::kv_cache_name(ninfer::KvCacheStorage::Fp8KeyNvfp4Value), "k8v4",
-                              "K8V4 report name");
     failures += expect_throws<std::invalid_argument>(
         [] {
             (void)parse_for_test(
@@ -423,7 +419,7 @@ int test_report_contract() {
         expect(report.at("load").at("prefill_signature") == "groupwise-int", "load weights id");
     failures +=
         expect(report.at("load").at("host_to_device_bytes") == 17400000000ULL, "load H2D bytes");
-    failures += expect(report.at("memory").at("kv_cache") == "int8-group64", "memory KV");
+    failures += expect(report.at("memory").at("kv_cache") == "int8", "memory KV");
     failures += expect(report.at("memory").at("kv_capacity") == 8192, "memory KV capacity");
     failures += expect(report.at("memory").at("workspace").at("capacity_bytes") == 100000000ULL,
                        "workspace capacity");

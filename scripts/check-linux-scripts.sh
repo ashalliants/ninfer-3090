@@ -481,6 +481,7 @@ refuse_flag '27B int8 NINFER_REASONING_LOOP=stop' \
 # Flash-Next takes the guard too, and the sampling guard's two overrides only when they are set:
 # its registered presets stay in force by default, unlike the 27B's small-quant defaults.
 # Constrained requests (tools, JSON) speculate by default; NINFER_NO_MTP_CONSTRAINED=on opts out.
+expect_flags 'Flash-Next four lanes' "$(record fn_c4 NINFER_CONCURRENCY=4 -- qwen38-flash-next)" '--max-concurrency 4'
 refuse_flag 'Flash-Next constrained MTP default' "$(record fn_constrained_default -- qwen38-flash-next)" '--no-mtp-constrained'
 expect_flags 'Flash-Next NINFER_NO_MTP_CONSTRAINED=on' \
   "$(record fn_no_constrained NINFER_NO_MTP_CONSTRAINED=on -- qwen38-flash-next)" '--no-mtp-constrained'
@@ -604,6 +605,10 @@ recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
   "--spec dflash2 --draft-model $tmp/q4-df2 --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses"
 expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter copies n-grams' "$recorded" '--ngram-draft-tokens 15'
+# DFlash2 drafts for one request at a time, so several lanes take MTP although the drafter is there.
+recorded="$(record q4_c4 NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_CONCURRENCY=4 -- qwen4-35b-a3b)"
+expect_flags 'Qwen4-35B-A3B four lanes' "$recorded" '--max-concurrency 4' '--spec mtp --draft-tokens 3'
+refuse_flag 'Qwen4-35B-A3B four lanes' "$recorded" --ngram-draft-tokens
 refuse_flag 'Qwen4-35B-A3B NINFER_NGRAM=off' \
   "$(record q4_ngram_off NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_NGRAM=off -- qwen4-35b-a3b)" --ngram-draft-tokens
 refuse_flag 'Qwen4-35B-A3B MTP alone' "$(record q4_mtp_ngram NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" \
@@ -652,7 +657,12 @@ expect_exit 2 'NINFER_NGRAM_VOLUME on the 27B' clear_env "${serve_env[@]}" NINFE
 expect_exit 2 'NINFER_NGRAM_VOLUME on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp/volume.ngram" \
   "$root/run.sh" qwen36-35b-a3b
 refuse_flag '27B default' "$(record no_volume -- qwen38-27b)" '--ngram-volume'
-expect_exit 2 'Qwen4-35B-A3B two lanes' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=2 "$root/run.sh" qwen4-35b-a3b
+for lanes in 0 9 two; do
+  expect_exit 2 "Qwen4-35B-A3B NINFER_CONCURRENCY=$lanes" clear_env "${serve_env[@]}" NINFER_CONCURRENCY="$lanes" "$root/run.sh" qwen4-35b-a3b
+  expect_exit 2 "Flash-Next NINFER_CONCURRENCY=$lanes" clear_env "${serve_env[@]}" NINFER_CONCURRENCY="$lanes" "$root/run.sh" qwen38-flash-next
+done
+expect_exit 2 'Qwen4-35B-A3B DFlash2 with four lanes' clear_env "${serve_env[@]}" NINFER_DFLASH2_DIR="$tmp/q4-df2" \
+  NINFER_CONCURRENCY=4 NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_SPEC=dflash2 without the drafter' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_VISION=typo' clear_env "${serve_env[@]}" NINFER_VISION=typo "$root/run.sh" qwen4-35b-a3b
 expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME missing' clear_env "${serve_env[@]}" \

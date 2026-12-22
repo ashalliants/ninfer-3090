@@ -74,7 +74,7 @@ PhasePresentation phase_presentation(StartupPhase phase) noexcept {
     case StartupPhase::EngineFinalize:
         return {"finalizing engine", "engine finalized", PhaseVisibility::Debug, false, false};
     case StartupPhase::WeightsReencode:
-        return {"loading experts as MXFP8", "experts ready (MXFP8, exact)", PhaseVisibility::Info, true, true};
+        return {"re-encoding weights", "weights re-encoded (exact)", PhaseVisibility::Info, true, true};
     }
     return {"starting unknown phase", "unknown phase complete", PhaseVisibility::Debug, false,
             false};

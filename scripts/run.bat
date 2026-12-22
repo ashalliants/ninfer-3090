@@ -24,7 +24,7 @@ rem speed, and needs the same 64 GB of RAM: its experts do not all fit beside Wi
 rem --partial-ram-residency (the hottest experts live in VRAM, the rest pinned in RAM) and takes text
 rem only. Everything below applies to both builds except the file names and images.
 rem
-rem QWEN3.8-FLASH-NEXT: one request at a time (NINFER_CONCURRENCY=2: two), 32,768 tokens of context, INT8 KV, prefix reuse from
+rem QWEN3.8-FLASH-NEXT: one request at a time (NINFER_CONCURRENCY=N: N, up to 8), 32,768 tokens of context, INT8 KV, prefix reuse from
 rem a 4 GiB Host cache (a conversation's next turn prefills only what is new; NINFER_PREFIX_CACHE=off
 rem turns it off, NINFER_HOST_CONTEXT_MIB sizes it, NINFER_CONTEXT_NVME_MIB adds a disk tier,
 rem NINFER_CONTEXT_STORE keeps it across restarts). MTP speculation (up to 3 drafts, 1.4x decode) is
@@ -259,7 +259,7 @@ rem no console to read from; that must not silently pick a model.
 echo Which model?
 echo   1  Qwen3.8-27B  (recommended)
 echo   2  Qwen3.6-35B-A3B
-echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINFER_CONCURRENCY=2 for two)
+echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINFER_CONCURRENCY=2 to 8 for more)
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
 echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
@@ -650,12 +650,12 @@ if /i "%FN_CACHE%"=="on" if not "%NINFER_CONTEXT_STORE%"=="" set STORE_ARGS=--co
 if /i "%FN_CACHE%"=="on" if not "%NINFER_CONTEXT_STORE%"=="" if not "%NINFER_CONTEXT_STORE_MAX_GIB%"=="" set STORE_ARGS=%STORE_ARGS% --context-store-max-gib %NINFER_CONTEXT_STORE_MAX_GIB%
 set "FN_LANES=1"
 if not "%NINFER_CONCURRENCY%"=="" set "FN_LANES=%NINFER_CONCURRENCY%"
-if not "%FN_LANES%"=="1" if not "%FN_LANES%"=="2" (
-  echo NINFER_CONCURRENCY must be 1 or 2 for Qwen3.8-Flash-Next, got %FN_LANES% 1>&2
-  exit /b 2
-)
+for %%L in (1 2 3 4 5 6 7 8) do if "%FN_LANES%"=="%%L" goto :flash_next_lanes_done
+echo NINFER_CONCURRENCY must be 1 to 8 for Qwen3.8-Flash-Next, got %FN_LANES% 1>&2
+exit /b 2
+:flash_next_lanes_done
 set "FN_LANES_LABEL=one request"
-if "%FN_LANES%"=="2" set "FN_LANES_LABEL=two requests at once"
+if not "%FN_LANES%"=="1" set "FN_LANES_LABEL=up to %FN_LANES% requests at once"
 set "PROFILE_ARGS=--max-concurrency %FN_LANES% --max-context %CONTEXT% --kv-capacity %CONTEXT% %SPEC_ARGS% %FN_VISION_ARGS% %FN_PARTIAL_ARGS% %FN_CACHE_ARGS%"
 set "LABEL=%FN_LANES_LABEL%  ^|  context %CONTEXT%  ^|  INT8 KV  ^|  %FN_INPUT%, %SPEC_LABEL%  ^|  %FN_CACHE_LABEL%"
 if "%FN_PARTIAL%"=="0" if /i "%FN_VISION%"=="off" if "%NINFER_VISION%"=="" set "HINT=Images: convert with --mtp-gguf and --mmproj to %FN_BASE%-mtp-vision.ninfer (docs\weight-conversion.md); this launcher then uses it."
@@ -817,7 +817,7 @@ set "PROFILE=nemochonk"
 set "SPEC=none"
 if "%NINFER_SPEC%"=="" goto :nemochonk_spec_done
 if /i "%NINFER_SPEC%"=="none" goto :nemochonk_spec_done
-echo nemochonk has no speculative decoding yet: clear NINFER_SPEC ^(got %NINFER_SPEC%^) 1>&2
+echo this launcher serves nemochonk without speculative decoding: clear NINFER_SPEC ^(got %NINFER_SPEC%^), or run ninfer-serve with --spec mtp --draft-tokens 2 1>&2
 exit /b 2
 :nemochonk_spec_done
 set "LANES=4"

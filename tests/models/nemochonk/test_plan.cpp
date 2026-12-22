@@ -16,6 +16,7 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::runtime;
+using ninfer::models::nemochonk::ExpertPlacement;
 
 int failures = 0;
 
@@ -80,13 +81,36 @@ void options() {
     yield.max_concurrency                      = 4;
     yield.prefill_schedule.yield_remaining_ms = 5000;
     check(has(refusal([&] { (void)plan_nemochonk_options(yield); }), "--prefill-yield-remaining-ms"), "yielding a prefill (a pause) is refused");
-    EngineOptions spec4           = valid();
-    spec4.max_concurrency         = 4;
-    spec4.speculative.backend     = SpeculativeBackend::Mtp;
-    check(has(refusal([&] { (void)plan_nemochonk_options(spec4); }), "--spec"), "the single-lane route's other rules still hold with four lanes");
-    EngineOptions spec = valid();
-    spec.speculative.backend = SpeculativeBackend::Mtp;
-    check(has(refusal([&] { (void)plan_nemochonk_options(spec); }), "--spec"), "speculation (MTP comes later) is refused");
+    // --spec mtp: its own MTP layer, 1 to 4 drafts with --draft-tokens, with any number of lanes.
+    EngineOptions spec4       = valid();
+    spec4.max_concurrency     = 4;
+    spec4.speculative.backend = SpeculativeBackend::Mtp;
+    check(has(refusal([&] { (void)plan_nemochonk_options(spec4); }), "--draft-tokens 1 to 4"), "--spec mtp needs --draft-tokens, as the parsers do");
+    spec4.speculative.draft_tokens = 2;
+    check(plan_nemochonk_options(spec4).drafts == 2 && plan_nemochonk_options(spec4).lanes == 4, "--spec mtp drafts with four lanes too");
+    EngineOptions ngram                  = spec4;
+    ngram.speculative.ngram_draft_tokens = 15;
+    check(has(refusal([&] { (void)plan_nemochonk_options(ngram); }), "--ngram-draft-tokens"), "n-gram drafting is refused, not ignored");
+    for (int form = 0; form < 3; ++form) { // auto, off, a table
+        EngineOptions batch                       = spec4;
+        batch.speculative.mtp_batch_drafts_given = true;
+        batch.speculative.mtp_batch_drafts_off   = form == 1;
+        if (form == 2) { batch.speculative.mtp_batch_drafts = {2, 1}; }
+        check(has(refusal([&] { (void)plan_nemochonk_options(batch); }), "--mtp-batch-drafts"), "--mtp-batch-drafts is refused, not ignored");
+    }
+    check(plan_nemochonk_options(valid()).drafts == 0, "no --spec: no drafts");
+    EngineOptions spec            = valid();
+    spec.speculative.backend      = SpeculativeBackend::Mtp;
+    spec.speculative.draft_tokens = 3;
+    check(plan_nemochonk_options(spec).drafts == 3, "--draft-tokens sets the drafts");
+    spec.speculative.draft_tokens = 5;
+    check(has(refusal([&] { (void)plan_nemochonk_options(spec); }), "--draft-tokens 1 to 4"), "more than four drafts are refused");
+    EngineOptions other       = valid();
+    other.speculative.backend = SpeculativeBackend::DFlash2;
+    check(has(refusal([&] { (void)plan_nemochonk_options(other); }), "--spec mtp"), "other drafters are refused");
+    EngineOptions bare                  = valid();
+    bare.speculative.draft_tokens       = 2;
+    check(has(refusal([&] { (void)plan_nemochonk_options(bare); }), "needs --spec mtp"), "--draft-tokens without --spec is refused");
     EngineOptions vision = valid();
     vision.enable_vision = true;
     check(has(refusal([&] { (void)plan_nemochonk_options(vision); }), "--vision"), "vision is refused");
@@ -111,6 +135,10 @@ void device_fit() {
     wide.workspace = 3ULL << 30;
     check(has(refusal([&] { check_nemochonk_device_fit(wide, 13ULL << 30); }), "--prefill-chunk"), "workspace larger than the state: lower the chunk");
     check(has(refusal([&] { check_nemochonk_device_fit(need, 10ULL << 30); }), "dense weights alone"), "dense weights that do not fit are named");
+    // Matrices that stay BF16 count on top of the plan's dense weights.
+    check(refusal([&] { check_nemochonk_fallback_fit(need, 10ULL << 30, 24ULL << 30); }).empty(), "14 GiB and 10 more of BF16 fit 24 GiB");
+    check(has(refusal([&] { check_nemochonk_fallback_fit(need, 11ULL << 30, 24ULL << 30); }), "does not fit in device memory: the dense weights take 21.0 GiB"),
+          "a BF16 fallback past the free memory is refused with the weights' real size");
 
     // Four lanes: their states and checkpoints count, and the refusal names --max-concurrency beside --max-context.
     NemochonkDeviceNeed lanes = need;
@@ -200,6 +228,31 @@ void expert_mode() {
     check(roomy.fits() && !roomy.fits_partial() && choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, roomy).max_slots == 0,
           "when every record fits, the placement is full");
 
+    // A home in RAM for every record when that fits beside the headroom: preferred. With less RAM up to max_homeless records
+    // go without; beyond that it is the placement above.
+    const std::uint64_t inclusive_room = all + kNemochonkResidentHeadroomBytes;
+    const auto with_homes = [&](std::uint64_t available, std::uint64_t frame_bytes) {
+        return nemochonk_resident_fit(kKeys, kRecord, frame_bytes, available, kNemochonkResidentHeadroomBytes, min_partial, 512);
+    };
+    const NemochonkExpertChoice homes = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room, 10ULL << 30));
+    check(homes.resident && homes.inclusive && homes.max_slots == kKeys && has(homes.reason, "every record in pinned RAM"), "every record pinned when it fits");
+    const NemochonkExpertChoice short_of = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room - 1, 10ULL << 30));
+    check(short_of.resident && short_of.inclusive && short_of.max_slots == kKeys - 1 && has(short_of.reason, (std::to_string(kKeys - 1) + " records in pinned RAM").c_str()),
+          "a byte short: one record without a home");
+    const std::uint64_t homeless = ExpertPlacement::max_homeless(static_cast<std::uint32_t>((10ULL << 30) / kRecord), 512);
+    const NemochonkExpertChoice fewest = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room - homeless * kRecord, 10ULL << 30));
+    check(fewest.inclusive && fewest.max_slots == kKeys - homeless, "the most records without a home");
+    const NemochonkExpertChoice exclusive = choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(inclusive_room - homeless * kRecord - 1, 10ULL << 30));
+    check(exclusive.resident && !exclusive.inclusive, "a byte less: each record in one place");
+    check(ExpertPlacement::max_homeless(512, 512) == 0 && ExpertPlacement::max_homeless(600, 512) == 88 &&
+              ExpertPlacement::max_homeless(3638, 512) == 1819,
+          "a block's experts always fit beside the records without a home");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(64ULL << 30, 511 * kRecord)).inclusive &&
+              choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(64ULL << 30, 512 * kRecord)).inclusive,
+          "the cache holds at least one block's experts");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::Auto, with_homes(64ULL << 30, 64ULL << 30)).inclusive, "VRAM for every record: no homes needed");
+    check(!choose_nemochonk_expert_mode(NemochonkExpertMode::File, with_homes(64ULL << 30, 10ULL << 30)).resident, "file still wins over the homes");
+
     // The headroom decides at the margin; no VRAM means every record pinned; VRAM for every record pins nothing.
     const std::uint64_t pinned = host64.pinned_bytes;
     check(nemochonk_resident_fit(kKeys, kRecord, 10ULL << 30, pinned + (4ULL << 30), 4ULL << 30).fits() &&
@@ -210,8 +263,8 @@ void expert_mode() {
     check(vram_all.frames == kKeys && vram_all.slots == 0 && vram_all.pinned_bytes == 0 && vram_all.fits(), "frames for every record: nothing pinned");
 
     // The frames' estimate: the free VRAM less everything else, less the tier's headroom, capped.
-    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (10ULL << 30),
-          "24 GiB free less 12 GiB of weights, state and workspace, less 2 GiB headroom: 10 GiB of frames");
+    check(nemochonk_expert_vram_estimate(24ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == (21ULL << 29),
+          "24 GiB free less 12 GiB of weights, state and workspace, less 1.5 GiB headroom: 10.5 GiB of frames");
     check(nemochonk_expert_vram_estimate(12ULL << 30, 10ULL << 30, 1ULL << 30, 0, 1ULL << 30, 0) == 0, "nothing left: no frames");
 
     // --ram-headroom-mib is resident mode's headroom (and no longer refused as a Flash-Next option).

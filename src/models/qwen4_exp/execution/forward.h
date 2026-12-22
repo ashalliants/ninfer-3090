@@ -25,6 +25,7 @@
 #include "models/qwen4_exp/execution/hc_int8_copies.h"
 #include "models/qwen4_exp/execution/lora.h"
 #include "models/qwen4_exp/execution/parameters.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "ninfer/ops/qsa.h"
 
@@ -112,15 +113,11 @@ inline constexpr std::int32_t kMtpChunkColumns = 512;
 // sub-chunk is twelve blocks on eighty multiprocessors. The cells' keys and values are the same either way.
 inline constexpr std::int32_t kMtpWideChunkColumns    = 2048;
 inline constexpr std::int32_t kMtpWideChunkMinColumns = 8192;
-// The cells of one drafter call for a prefill call of `call_columns` columns. The wide sub-chunks are Volta's
-// (volta-revival port); other cards keep kMtpChunkColumns.
+// The cells of one drafter call for a prefill call of `call_columns` columns. The wide sub-chunks need
+// CardProfile::mtp_wide_chunks; other cards keep kMtpChunkColumns.
 constexpr std::int32_t mtp_chunk_columns(std::int32_t call_columns) noexcept {
-#if defined(NINFER_SM70)
-    return call_columns >= kMtpWideChunkMinColumns ? kMtpWideChunkColumns : kMtpChunkColumns;
-#else
-    (void)call_columns;
-    return kMtpChunkColumns;
-#endif
+    return kCardProfile.mtp_wide_chunks && call_columns >= kMtpWideChunkMinColumns ? kMtpWideChunkColumns
+                                                                                   : kMtpChunkColumns;
 }
 
 // Adapted from Infernix a3edb450 src/models/qwen4_exp/execution/forward.h (VisionInput).
@@ -533,11 +530,7 @@ public:
     // continuing the FP32 state the one before left; its scratch (40 KiB a token: the chunk states, W and U)
     // is then one slice's. Volta (volta-revival port) slices by default; other cards run one launch (0) unless
     // NINFER_GDN_SLICE_COLUMNS asks for slices.
-#if defined(NINFER_SM70)
-    static constexpr std::int32_t kGdnSliceColumns = 8192;
-#else
-    static constexpr std::int32_t kGdnSliceColumns = 0;
-#endif
+    static constexpr std::int32_t kGdnSliceColumns = kCardProfile.gdn_slice_columns;
     [[nodiscard]] std::int32_t gdn_slice_columns(std::int32_t columns) const noexcept;
     // The next prefill calls' CPU share (ForwardBatch::cpu_share) takes every miss of at most 8
     // columns, as a streamed call's does, instead of the channel's share (--prefill-cpu-all-columns).

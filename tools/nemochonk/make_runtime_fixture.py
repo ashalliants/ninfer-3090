@@ -6,7 +6,9 @@
 
 writes DIR/ckpt (a consolidated checkpoint, tests/convert/nemochonk_fixture.py), DIR/tiny.ninfer (converted with
 the nemochonk recipe, text and MTP components, as the real artifact) and DIR/golden.json: a prompt, forced decode
-tokens, and tools/nemochonk/reference.py's FP32 logits for the prompt's last position and after each decode token.
+tokens, and tools/nemochonk/reference.py's FP32 logits for the prompt's last position and after each decode token,
+and the MTP layer's draft (its argmax and logits) at those positions given the decode token that follows. The MTP's
+K/V are coded FP8 there as the runtime stores them (the layer was trained with BF16 ones: mtp.dsa.fp8_kv_cache).
 
 The fixture's pattern is the converter test's (GDP + dense FFN, DSA + MoE, GDP + MoE, GDP alone), at the sizes the
 CUDA kernels take: the DSA kernels are built for 16 query heads of 256 and a 4 x 128 indexer, and the GDP kernel for
@@ -23,8 +25,8 @@ import shutil
 import sys
 from pathlib import Path
 
-if os.environ.get("CUDA_VISIBLE_DEVICES", None) != "":
-    sys.exit("make_runtime_fixture: run with CUDA_VISIBLE_DEVICES= (CPU only)")
+if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("", "-1"):  # Windows cannot set an empty variable
+    sys.exit("make_runtime_fixture: run with CUDA_VISIBLE_DEVICES=-1 (CPU only)")
 
 import torch  # noqa: E402
 
@@ -66,12 +68,28 @@ def main(argv: list[str] | None = None) -> int:
 
     torch.manual_seed(0)
     model = reference.Model(ckpt, reference.Numerics(), with_mtp=False)
+    model.cfg.mtp_kv_fp8 = True  # as the runtime stores the MTP's K/V (see the docstring)
+    model.mtp = reference.MTP(model)
     state = model.new_state()
+    drafts, draft_logits = [], []
+
+    def draft(h: torch.Tensor, ids: list[int], following: int) -> None:
+        # The MTP at the positions h covers: each one's next token is the one after it (reference.py's main).
+        hm = model.mtp(ids[len(ids) - h.shape[0] + 1:] + [following], h, state.mtp)
+        logits = model.logits(hm[-1:])[0]
+        drafts.append(int(logits.argmax()))
+        draft_logits.append([float(v) for v in logits])
+
     with torch.no_grad():
-        prefill = model.logits(model.hidden(PROMPT, state)[-1:])[0]
+        ids = list(PROMPT)
+        h = model.hidden(PROMPT, state)
+        prefill = model.logits(h[-1:])[0]
         decode = []
         for token in DECODE:
-            decode.append(model.logits(model.hidden([token], state)[-1:])[0])
+            draft(h, ids, token)
+            ids.append(token)
+            h = model.hidden([token], state)
+            decode.append(model.logits(h[-1:])[0])
     golden = {
         "note": "tools/nemochonk/make_runtime_fixture.py: reference.py FP32 logits (trained numerics) of tiny.ninfer",
         "vocab": int(prefill.numel()),
@@ -79,10 +97,12 @@ def main(argv: list[str] | None = None) -> int:
         "decode": DECODE,
         "prefill_logits": [float(v) for v in prefill],
         "decode_logits": [[float(v) for v in row] for row in decode],
+        "mtp_drafts": drafts,
+        "mtp_draft_logits": draft_logits,
     }
     (out / "golden.json").write_text(json.dumps(golden))
     print(f"wrote {artifact} and {out / 'golden.json'}: prefill argmax {int(prefill.argmax())}, "
-          f"decode argmax {[int(row.argmax()) for row in decode]}")
+          f"decode argmax {[int(row.argmax()) for row in decode]}, MTP drafts {drafts}")
     return 0
 
 

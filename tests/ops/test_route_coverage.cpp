@@ -283,7 +283,7 @@ int main() {
     //   q4_q5_attn_input    5  grouped_r32_c64_s4, pair_r32_c64_s3, pair_r32_c64_s4 -- the family
     //                          whose dispatch held both switch bugs the catch-up merge shipped --
     //                          ParentSplitFixed since 2026-09-11, when the small-T MMA took
-    //                          1..8 from it (q4_q5_attn_input_plan.cpp), and upstream's
+    //                          1..8 from it (q4_q5_attn_input_routes.h), and upstream's
     //                          MixedR32C32S2 from the 2026-10-09 catch-up, never measured here.
     //                          On sm_70 ParentSplitFixed is routed again and takes all of 1..32
     //                          (the streaming GEMV, in passes of eight tokens past eight), and

@@ -189,7 +189,7 @@ int main() {
                       "server thinking budget missing");
     failures += check(server.at("server").at("reasoning_loop") == "conclude",
                       "server reasoning-loop guard missing");
-    failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
+    failures += check(server.at("engine").at("kv_cache") == "fp8", "KV type missing");
     options.kv_cache        = ninfer::KvCacheStorage::Nvfp4Group16;
     engine_options.kv_cache = options.kv_cache;
     memory.kv_cache         = options.kv_cache;
@@ -797,6 +797,17 @@ int main() {
                           first_json.at("context_transfers").at("main_kv").at("d2h") ==
                               Json{{"bytes", 0}, {"seconds", 0.0}},
                       "first-output transfer resource, direction or integer precision changed");
+
+    GenerationOutcome lookup = outcome;
+    lookup.metrics.speculative_backend = ninfer::SpeculativeBackend::None;
+    lookup.metrics.speculative_ngram_draft_tokens = 7;
+    const auto compact = format_request_done(context, lookup);
+    failures += check(compact.find("speculative=lookup") != std::string::npos &&
+                          compact.find("ngram 40 rounds 540/600") != std::string::npos,
+                      "standalone lookup counters missing from compact log");
+    lookup.metrics.speculative_ngram_draft_tokens = 0;
+    failures += check(format_request_done(context, lookup).find("speculative=off") != std::string::npos,
+                      "ordinary decode should report speculation off");
 
     const OperationalRecord pretty_done = render_request_done(context, outcome);
     failures += check(

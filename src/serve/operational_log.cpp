@@ -1,4 +1,5 @@
 #include "serve/operational_log.h"
+#include "ninfer/kv_format.h"
 
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
@@ -111,26 +112,6 @@ const char* protocol_name(std::string_view protocol) noexcept {
     if (protocol == "openai_responses_input_tokens") { return "openai-input-tokens"; }
     if (protocol == "anthropic_count_tokens") { return "anthropic-count-tokens"; }
     return "http";
-}
-
-const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
-    switch (storage) {
-    case ninfer::KvCacheStorage::BFloat16:
-        return "bf16";
-    case ninfer::KvCacheStorage::Int8Group64:
-        return "int8";
-    case ninfer::KvCacheStorage::Fp8E4M3Row256:
-        return "fp8";
-    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rk4v4";
-    case ninfer::KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
 }
 
 const char* kv_capacity_mode_name(ninfer::KvCapacityMode mode) noexcept {
@@ -534,7 +515,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
 
     logger_->info("capacity | KV {} tokens, {}, {} | pages {}/{} | runtime {} | free {}",
                   product::format_pretty_count(memory.kv_capacity),
-                  memory.kv_layers.empty() ? std::string(kv_cache_name(memory.kv_cache))
+                  memory.kv_layers.empty() ? std::string(ninfer::kv_format_name(memory.kv_cache))
                                            : "per-layer " + ninfer::format_kv_layer_spec(memory.kv_layers),
                   kv_capacity_mode_name(memory.kv_capacity_mode),
                   product::format_pretty_count(memory.kv_capacity_page_groups),

@@ -133,9 +133,8 @@ CacheBuild build_cache(std::int32_t capacity, std::uint32_t seed) {
 
 // --- cached path (read-only) ----------------------------------------------------------
 
-int run_cached_case() {
-    const std::int32_t T = 8;   // query tokens, positions [0, T-1]
-    const std::int32_t N = 256; // keys in the cache (multiple of the page size)
+// T query tokens at positions [0, T-1] over a cache of N keys (a multiple of the page size, N >= T).
+int run_cached_case(std::int32_t T, std::int32_t N) {
     CacheBuild cache = build_cache(N, 1000u);
 
     // Q: [head_dim, q_heads, T]
@@ -204,9 +203,8 @@ int run_cached_case() {
 
 // --- append path ----------------------------------------------------------------------
 
-int run_append_case() {
-    const std::int32_t T    = 8;    // new (appended) tokens
-    const std::int32_t base = 128;  // keys already in the cache
+// T new tokens at sequential positions [base, base+T) after `base` cached keys.
+int run_append_case(std::int32_t T, std::int32_t base) {
     const std::int32_t total = base + T;  // keys visible to the last query
     // The cache must hold the last appended key (position total-1, page (total-1)/page_size);
     // capacity is rounded up to a page multiple.
@@ -344,8 +342,12 @@ int main() {
     }
     int failures = 0;
     failures += run_workspace_capacity_case();
-    failures += run_cached_case();
-    failures += run_append_case();
+    failures += run_cached_case(8, 256);
+    failures += run_append_case(8, 128);
+    // W > 256 takes the tiled kernels and the full-width append, which derive every position from
+    // the first one (the Op's sequential-position contract); the base is not a page multiple.
+    failures += run_cached_case(300, 320);
+    failures += run_append_case(300, 100);
     if (failures == 0) {
         std::cout << "causal_gqa: all cases passed\n";
     } else {

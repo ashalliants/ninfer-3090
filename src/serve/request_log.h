@@ -63,6 +63,7 @@ format_request_scheduling_json(const std::string& server_instance_id,
 std::string format_request_rejected_json(const std::string& server_instance_id,
                                          std::uint64_t timestamp_unix_ms,
                                          const RequestRejectionLogContext& context);
+std::string format_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
 // `lossy_detail` (--request-log-lossy-detail) adds lossy_prefill.kept_runs.
 std::string format_request_done_json(const std::string& server_instance_id,
                                      std::uint64_t timestamp_unix_ms,

@@ -1,5 +1,6 @@
 #include "core/layout.h"
 #include "core/weight.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/q4_a4_linear.h"
@@ -441,15 +442,15 @@ void linear_swiglu_plane(const Tensor& x, const Weight& gate_up_weight, Tensor& 
         gate_up_weight.layout == QuantLayout::RowSplit && gate_up_weight.group == 64 &&
         gate_up_weight.scale_dtype == DType::FP16 && aligned_to(x.data, 16) &&
         aligned_to(gate_up_weight.qdata, 16) && aligned_to(gate_up_weight.scales, 4)) {
-#if defined(NINFER_SM70)
         // linear_swiglu's sm_70 route for 1..64 tokens (q4_linear_swiglu_execute_schedule).
-        if (!(policy == LinearPolicy::AllowA8IntDecode &&
-              detail::q4_linear_swiglu_small_t_i8_supported(t)) &&
-            !(allows_a8_int(policy) && detail::q4a8_swiglu_supported(gate_up_weight, t)) &&
-            detail::q4_linear_swiglu_try_stream_plane(x, gate_up_weight, plane, stream)) {
-            return;
+        if constexpr (kCardProfile.stream_small_t) {
+            if (!(policy == LinearPolicy::AllowA8IntDecode &&
+                  detail::q4_linear_swiglu_small_t_i8_supported(t)) &&
+                !(allows_a8_int(policy) && detail::q4a8_swiglu_supported(gate_up_weight, t)) &&
+                detail::q4_linear_swiglu_try_stream_plane(x, gate_up_weight, plane, stream)) {
+                return;
+            }
         }
-#endif
     }
     linear(x, gate_up_weight, plane, policy, ws, stream);
 }

@@ -94,7 +94,7 @@ The downloader writes into `models/` beside these files, which is where the laun
 - **Overrides.** `NINFER_SERVER`, `NINFER_MODEL_DIR`, `NINFER_MODEL`, `NINFER_HOST`, `NINFER_PORT`, `NINFER_API_KEY`,
   `NINFER_CONTEXT`, `NINFER_SPEC` and the rest of `run.sh`'s variables win over what `run-v100.sh` picks. The header
   of `run-v100.sh` lists every default it sets and why, with the measurements behind each.
-- **Limits.** One request at a time has been measured for Flash-Next; Inkling-2-Mini batches up to eight. With
+- **Limits.** Flash-Next and Qwen4-35B-A3B serve one request at a time by default (`NINFER_CONCURRENCY=N`: up to eight; at most two were measured on these builds); Inkling-2-Mini batches up to eight. With
   `NINFER_SM70_TENSOR_CORES=1` (the Flash-Next default) prefill output is close to, not bit for bit, the plain
   server's; set it to `0` for identical output at slower prefill.
 

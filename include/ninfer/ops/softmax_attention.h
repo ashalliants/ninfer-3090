@@ -326,7 +326,9 @@ inline constexpr std::uint32_t kCausalAttentionNonMonotoneShapeKeys = 8198;
  * cache is BF16. valid_columns is either contiguous device I32 [B] or an empty Tensor meaning every
  * row has W live columns. B=1 accepts every positive W; B=2..8 accepts W=1..16. The current k/v row
  * is appended before it is observed, so the formula is the shared causal GQA oracle over J=[0,p].
- * Attention consumes the paged cache directly. Caller-owned transient storage is bounded by the
+ * Each row's live positions are sequential, positions[j,b]=positions[0,b]+j: the wide (W>256) append
+ * and attention kernels read only the first one. The caller guarantees this; positions are device
+ * data, so the Op does not check it. Attention consumes the paged cache directly. Caller-owned transient storage is bounded by the
  * capacity query below. The caller guarantees the maximum p+1 over live rows lies within envelope.
  * Inputs, output, every cache plane/table, and live workspace suballocations are pairwise
  * non-overlapping. The Op overwrites every addressed cache row but owns no cache allocation,
