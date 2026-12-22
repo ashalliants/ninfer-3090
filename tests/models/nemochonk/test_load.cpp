@@ -155,6 +155,8 @@ void artifact_plan(const std::filesystem::path& path) {
               "a bank's records are in the file");
     }
     check(plan.device_bytes() > 0, "the dense weights have a size");
+    const std::uint64_t table_bytes = std::uint64_t(c.vocab_size) * c.hidden_size * 2;
+    check(plan.pinned_bytes() >= table_bytes && plan.pinned_bytes() < table_bytes + (1U << 20), "the token embedding is the pinned part");
 
     // The forward's memory plan: the DSA stores grow with the context, the workspace with the chunk.
     const auto small = nc::forward_bytes(c, {.max_context = 64, .max_chunk = 8});

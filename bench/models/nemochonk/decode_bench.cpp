@@ -9,6 +9,7 @@
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
+//                                 [--staging N]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
@@ -49,6 +50,7 @@ struct Args {
     std::uint32_t read_threads  = 1;
     std::string prompt_ids;
     std::uint64_t slot_mib = 0; // resident mode: pin at most this much RAM for slots (0: every record; partial if less)
+    std::int32_t staging = -1; // resident mode's staging slots (-1: the default; 0: read RAM records in place)
     std::uint32_t moves = 0, admissions = 0, spare = 0; // resident mode's move budgets per call and spare slots (0: the defaults) // a file of whitespace-separated token ids: every lane's prompt (random ids otherwise)
     long long vram_cache_mib    = -1; // -1: what is free less 1.5 GiB
 };
@@ -76,6 +78,7 @@ Args parse(int argc, char** argv) {
         else if (arg == "--moves") { a.moves = std::stoul(next()); }
         else if (arg == "--admissions") { a.admissions = std::stoul(next()); }
         else if (arg == "--spare") { a.spare = std::stoul(next()); }
+        else if (arg == "--staging") { a.staging = std::stol(next()); }
         else if (arg == "--slot-mib") { a.slot_mib = std::stoull(next()); }
         else if (arg == "--vram-cache-mib") { a.vram_cache_mib = std::stoll(next()); }
         else if (arg == "--profile") { a.profile = true; }
@@ -147,6 +150,7 @@ int main(int argc, char** argv) try {
         options.max_columns = static_cast<std::int32_t>(limits.columns());
         if (args.moves != 0) { options.moves_per_call = args.moves; }
         if (args.admissions != 0) { options.admissions_per_call = args.admissions; }
+        if (args.staging >= 0) { options.staging_records = static_cast<std::uint32_t>(args.staging); }
         if (args.spare != 0) { options.spare_slots = args.spare; }
         options.read_threads = std::max(1U, args.read_threads);
         resident            = std::make_unique<nc::ResidentExperts>(reader, model->expert_banks(), config.moe.experts, options);
@@ -160,8 +164,8 @@ int main(int argc, char** argv) try {
         const auto t0 = std::chrono::steady_clock::now();
         resident->load([](std::uint64_t, std::uint64_t) {}, stream);
         cudaStreamSynchronize(stream);
-        std::printf("resident experts: %u records, read in %.1f s\n", resident->keys(),
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        std::printf("resident experts: %u records (%u in VRAM frames, %u RAM slots), read in %.1f s\n", resident->keys(), resident->frames(),
+                    resident->slots(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else {
         dsv4::FileExpertOptions options;
         options.cache_bytes   = args.ram_cache_mib << 20;

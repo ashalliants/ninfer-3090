@@ -2,7 +2,7 @@
 
 // Written for NInfer-3090 (Mistral 5 NemoChonk bring-up). The pattern follows src/models/dsv4/model.h: the load
 // is planned first (its byte counts are checked against free memory before anything is allocated) and then
-// materialized. The dense weights go to the device; the routed-expert banks stay in the artifact file, and the
+// materialized. The dense weights go to the device (the token embedding to pinned, mapped RAM); the routed-expert banks stay in the artifact file, and the
 // expert cache (models/dsv4/execution/expert_source.h's FileExpertSource) reads their records on demand.
 
 #include "artifact/materializer.h"
@@ -38,6 +38,8 @@ public:
     [[nodiscard]] const FrontendResources& resources() const;
     // Device bytes of the dense weights (everything but the expert banks).
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // Bytes of the dense weights kept in pinned, mapped RAM (the token embedding).
+    [[nodiscard]] std::uint64_t pinned_bytes() const;
     // Each MoE block's bank, in MoE-block order (BlockPlan::moe_index).
     [[nodiscard]] const std::vector<ExpertBank>& file_banks() const;
     // The name, shape and format of every bound parameter, in binding order (for tests and diagnostics).

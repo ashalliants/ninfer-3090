@@ -200,4 +200,32 @@ struct NemochonkExpertFaultMailbox {
 void nemochonk_expert_faults(const Tensor& ids, int bank, int experts, Tensor& table, NemochonkExpertFaultMailbox* mailbox,
                              std::uint32_t* sequence, cudaStream_t stream);
 
+/**
+ * Where nemochonk_stage_misses copies the records it stages, and how it tells RAM addresses from VRAM ones.
+ * `records`: `capacity` device slots of `record_bytes` each (a multiple of 16); `sources` (device, `capacity` entries)
+ * and `staged` (device, one) are its scratch. `host_ranges`: `host_range_count` device pairs [begin, end) of the
+ * mapped RAM the table may name (the RAM slot chunks); any other address is VRAM.
+ */
+struct NemochonkStaging {
+    std::uint8_t* records          = nullptr;
+    int capacity                   = 0;
+    std::uint64_t record_bytes     = 0;
+    std::uint64_t* sources         = nullptr;
+    std::uint32_t* staged          = nullptr;
+    const std::uint64_t* host_ranges = nullptr;
+    int host_range_count           = 0;
+};
+
+/**
+ * Stages the routed records a resident expert table names in mapped RAM into VRAM before the experts read them
+ * (models/nemochonk/execution/resident_experts.h). Over the call's routed ids (contiguous I32 [top_k, T]; entries
+ * outside [0, E) ignored), `out_table` (contiguous I64 [E]) becomes `table` (one bank's I64 [E]) with each routed
+ * entry inside a host range replaced by a staging slot, up to `capacity` of them (the rest keep their RAM address
+ * and are read in place), and the records are copied there by `copy_blocks` blocks of wide loads: many more bytes in
+ * flight over PCIe than the experts kernel's own reads of a record in place. The bytes read are the same, so the
+ * experts give the same result. Two launches of fixed grids; graph capturable. E <= 4096.
+ */
+void nemochonk_stage_misses(const Tensor& ids, const Tensor& table, const NemochonkStaging& staging, Tensor& out_table, int copy_blocks,
+                            cudaStream_t stream);
+
 } // namespace ninfer::ops

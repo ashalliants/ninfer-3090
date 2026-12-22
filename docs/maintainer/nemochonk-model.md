@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 32 tok/s for one stream, 30 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, no MTP; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 37 tok/s for one stream, 50 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -240,6 +240,15 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
     140 and 108 ms a round); 256 and 512 move more for 73% but run slower (117 and 119 ms), so 128 moves and 256 spare
     slots are the defaults. Four lanes sharing one prompt (sampled apart) route far more alike, so measure with one
     prompt per lane (the bench's `--prompt-ids a,b,c,d`).
+  - **Staged misses.** After each MoE block's router (and the faults, below), `nemochonk_stage_misses` copies the
+    block's routed records that sit in RAM slots into 32 VRAM staging slots (`ResidentExpertOptions::staging_records`,
+    107 MB) and the experts kernel reads a per-call copy of the table naming them (`ResidentExperts::stage`). One
+    block plans the copies (an address inside a RAM slot chunk is a RAM record), then a fixed grid of 328 blocks
+    copies with four 16-byte loads in flight a thread: the experts kernel's own reads of a record in place kept few
+    bytes in flight and left PCIe mostly idle. A block with more routed RAM records than slots reads the rest in
+    place. The bytes are the same, so the results are. Measured below the engine (`--staging 0` against 32, real
+    prompts, ABBA): one lane 25.4-28.0 to 23.8-24.3 ms a round, four lanes asking different questions 105.4-105.8 to
+    74.8-75.5 ms.
   - **Partial residency** (when fewer slots can be pinned than records outside the frames: Windows locks only about
     its free memory less 7 to 10 GB, so a 64 GB desktop usually cannot pin all 32.8 GiB; WSL's 30 GB never can). The
     slots that fit are pinned, and the coldest records stay in the artifact file with a null table entry. After each
@@ -339,20 +348,24 @@ speculation (the MTP layer is converted but not loaded). No speed figures are pu
   total; 18.5 misses). `ninfer-serve` (four lanes, greedy, 400-token answers after one 400-token warm-up request):
   23.0 tok/s for one stream, 28.7 tok/s in total for four at once (7.5 each), TTFT 0.7 to 2.9 s for 22-36-token
   prompts; the cache was still warming, which the bench's warm rounds hide. Greedy output equals the WSL build's.
-- **Native Windows, resident** (same card and conditions, 2026-12-21, published). `run.bat nemochonk` (four lanes,
-  32,768 tokens each; 3,157 records in VRAM, 35.6 GiB pinned): 32.4 tok/s for one stream (36.5 decode on a
-  400-token answer) and 30.3-30.5 tok/s in total for four different questions (7.9 each), in two fresh sessions; TTFT
-  0.35-0.8 s alone, 1.9-2.2 s for four arriving together. At 8,192 tokens a lane (3,430 records in VRAM) the four
+- **Native Windows, resident, staged misses** (same card and conditions, 2026-12-22, published; peak 65 C, no
+  throttling). `run.bat nemochonk`'s settings (four lanes, 32,768 tokens each; 3,606 records in VRAM with the token
+  embedding in pinned RAM, 34.2 GiB of slots pinned): 36.8-37.1 tok/s for one stream (38.5-38.7 decode on a 400-token
+  answer) and 50.0 tok/s in total for four different questions (13.1-13.2 each), in two fresh sessions; TTFT
+  0.23-0.7 s alone, 1.4-1.7 s for four arriving together; the golden capital prompt's greedy output unchanged.
+- **Native Windows, resident, misses read in place** (2026-12-21, published then). 3,157 records in VRAM, 35.6 GiB
+  pinned: 32.4 tok/s for one stream (36.5 decode on a 400-token answer) and 30.3-30.5 tok/s in total for four
+  different questions (7.9 each); TTFT 0.35-0.8 s alone, 1.9-2.2 s for four arriving together. At 8,192 tokens a lane (3,430 records in VRAM) the four
   served 32.8 in total. Bench, one lane, golden capital prompt: 18.1-18.6 ms a round fully resident (54-55 tok/s),
   19.3 ms with 20 GiB of slots (partial: 1.2 records a round from the file, 1.5 ms serving them), against 24.5 ms
   file-backed. Four lanes with one prompt each (`--prompt-ids a,b,c,d`, the four smoke questions): 140 ms a round
   at 64 moves, 108 ms at 128 (70% of routed records in VRAM), 120 ms partial with 20 GiB of slots. Pinning: Windows lets a process lock about its free
   memory less 7 to 10 GB, so full residency needed about 47 GB free; with less the startup now pins what fits.
 - **Where four lanes lose.** A round of four different questions routes roughly 1,000 distinct records over the
-  28 banks; with about 30% of them in RAM, the experts kernel reads about 1 GB over PCIe in place, and the moves
-  copy another 0.4 GB, so four lanes take about four times one lane's round and add no throughput. More VRAM for
-  frames (a shorter context) or misses staged on the copy engines rather than read in place are the levers; the
-  second is not tried yet.
+  28 banks; about 30% of them are in RAM, so about 1 GB crosses PCIe as staged misses and the moves copy another
+  0.4 GB. Staging (above) took four lanes from no throughput over one lane to 50 tok/s in total; more VRAM for
+  frames, and a miss copied once into a frame instead of a staging slot and then promoted (a second copy), are the
+  levers left.
 - **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; MTP speculation (the
   layer is in the artifact); decode rows folded into prefill steps; the PCIe levers above.
 
