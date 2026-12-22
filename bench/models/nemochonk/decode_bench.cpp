@@ -53,6 +53,7 @@ struct Args {
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
     std::uint32_t verify = 0; // --verify T: replay the timed rounds' tokens T to a call (one lane)
     std::uint32_t mtp    = 0; // --mtp K: greedy decoding with K MTP drafts a round (resident)
+    float min_joint      = 0.4F; // --min-joint P: a row's drafts end where their joint probability falls below P
     bool greedy          = false;
     int guess = -1; // entries a column guessed for the next block's copies; -1: the default
     bool resident = false, profile = false, exclusive = false, prefetch = true, coded = true, digest = false;
@@ -101,6 +102,7 @@ Args parse(int argc, char** argv) {
         else if (arg == "--verify") { a.verify = std::stoul(next()); }
         else if (arg == "--mtp") { a.mtp = std::stoul(next()); }
         else if (arg == "--greedy") { a.greedy = true; }
+        else if (arg == "--min-joint") { a.min_joint = std::stof(next()); }
         else if (a.artifact.empty() && arg.rfind("--", 0) != 0) { a.artifact = arg; }
         else { throw std::invalid_argument("unknown argument " + arg); }
     }
@@ -257,6 +259,8 @@ int main(int argc, char** argv) try {
     // --mtp: each lane's drafts for its next round, from the token it will run next.
     const std::uint32_t K = args.mtp;
     std::vector<std::int32_t> drafts(std::size_t(args.lanes) * K);
+    std::vector<float> sure(drafts.size());
+    std::vector<std::uint32_t> depth(args.lanes); // the drafts each lane verifies
     std::vector<std::uint64_t> accepted(K + 1, 0);
     std::uint64_t produced = 0;
     double verify_ms = 0, pick_ms = 0, draft_ms = 0; // --mtp: the parts of a round
@@ -265,7 +269,12 @@ int main(int argc, char** argv) try {
     const auto draft_all = [&] {
         std::vector<std::int32_t> slots(args.lanes);
         for (std::uint32_t lane = 0; lane < args.lanes; ++lane) { slots[lane] = std::int32_t(lane); }
-        forward->draft(slots, next, std::int32_t(K), drafts.data());
+        forward->draft(slots, next, std::int32_t(K), drafts.data(), sure.data());
+        for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
+            float joint = 1.0F;
+            depth[lane] = 0;
+            while (depth[lane] < K && (joint *= sure[lane * K + depth[lane]]) >= args.min_joint) { ++depth[lane]; }
+        }
     };
     if (K != 0) {
         draft_all();
@@ -290,19 +299,21 @@ int main(int argc, char** argv) try {
             std::vector<nc::ForwardRow> rows;
             for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
                 tokens[lane].push_back(next[lane]);
-                tokens[lane].insert(tokens[lane].end(), drafts.begin() + std::ptrdiff_t(lane * K), drafts.begin() + std::ptrdiff_t((lane + 1) * K));
+                tokens[lane].insert(tokens[lane].end(), drafts.begin() + std::ptrdiff_t(lane * K), drafts.begin() + std::ptrdiff_t(lane * K + depth[lane]));
                 rows.push_back({.slot = std::int32_t(lane), .start = forward->position(std::int32_t(lane)), .tokens = tokens[lane]});
             }
             const auto t0 = now();
             const ninfer::Tensor& out = forward->verify(rows);
-            download(out, std::size_t(vocab) * args.lanes * (K + 1));
+            download(out, std::size_t(vocab) * std::size_t(out.ne[1]));
             const auto t1 = now();
+            std::size_t first = 0; // the lane's first column
             for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
-                const float* column = logits.data() + std::size_t(lane) * (K + 1) * vocab;
+                const float* column = logits.data() + first * std::size_t(vocab);
+                first += depth[lane] + 1;
                 std::uint32_t a = 0;
                 for (;; ++a) {
                     const std::int32_t pick = greedy_pick(column + std::size_t(a) * vocab, vocab);
-                    if (a < K && pick == drafts[lane * K + a]) { continue; }
+                    if (a < depth[lane] && pick == drafts[lane * K + a]) { continue; }
                     next[lane] = pick;
                     break;
                 }

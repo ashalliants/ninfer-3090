@@ -73,4 +73,13 @@ void nemochonk_wide_write(Tensor& streams, const Tensor& update, const Tensor& w
 void nemochonk_copy_columns(const Tensor& a, const Tensor& b, const Tensor& src_index, const Tensor* dst_index, Tensor& dst,
                             cudaStream_t stream);
 
+/**
+ * How sure a draft head is of its picks: probability[t] = softmax(logits[:, t])[ids[t]] in FP32.
+ *
+ *   logits  FP32 [V, T] contiguous; ids I32 [T], each in [0, V) (outside: trap); probability FP32 [T] contiguous
+ *
+ * One block per column; no workspace or state. A column with a non-finite logit gives NaN or 0.
+ */
+void nemochonk_pick_probability(const Tensor& logits, const Tensor& ids, Tensor& probability, cudaStream_t stream);
+
 } // namespace ninfer::ops

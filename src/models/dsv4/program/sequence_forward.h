@@ -106,8 +106,11 @@ public:
     // The most drafts a verify row carries after its first token (0: no drafting).
     [[nodiscard]] virtual std::uint32_t max_drafts() const noexcept { return 0; }
     // For each slot in `slots`, `depth` (1 .. max_drafts()) drafts of the tokens after `next[i]`, the token its next
-    // row starts with: out[i * depth + k]. Waits for the result.
-    virtual void draft(std::span<const std::int32_t>, std::span<const std::int32_t>, std::int32_t, std::int32_t*) { refuse_drafts(); }
+    // row starts with: out[i * depth + k], and the draft layer's probability of each when `probability` is given (the
+    // same layout). Waits for the result.
+    virtual void draft(std::span<const std::int32_t>, std::span<const std::int32_t>, std::int32_t, std::int32_t*, float* /*probability*/ = nullptr) {
+        refuse_drafts();
+    }
     // Runs rows as run() does (each 1 .. max_drafts() + 1 tokens) and returns every column's logits [vocab, columns]
     // in call order, so read_logits() of the total reads them all. Until keep(), each row's slot stands after its
     // whole row.
@@ -115,6 +118,9 @@ public:
     // Slot `slot` keeps the first `kept` (1 .. its row's length) columns of its row in the last verify call, as if
     // the call had run only those.
     virtual void keep(std::int32_t, std::int32_t) { refuse_drafts(); }
+    // How many calls so far were a shape's first ones, slower than its later calls (a CUDA graph being captured): their
+    // times say nothing about what the shape costs.
+    [[nodiscard]] virtual std::uint64_t warmup_calls() const noexcept { return 0; }
 
 private:
     [[noreturn]] static void refuse_drafts() { throw std::logic_error("this forward has no draft layer"); }

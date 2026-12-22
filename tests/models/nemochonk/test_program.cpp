@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -161,7 +162,7 @@ public:
     // The fake draft layer: the model's own next tokens, except every third draft it makes, which is off by one.
     [[nodiscard]] std::uint32_t max_drafts() const noexcept override { return drafts_; }
 
-    void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out) override {
+    void draft(std::span<const std::int32_t> slots, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out, float* probability) override {
         ++draft_calls;
         for (std::size_t i = 0; i < slots.size(); ++i) {
             std::vector<TokenId> sequence = sequences_.at(std::size_t(slots[i]));
@@ -170,6 +171,7 @@ public:
                 TokenId token = next_token(sequence);
                 if (++drafted % 3 == 0) { token = (token + 1) % static_cast<TokenId>(kDomain); }
                 out[i * std::size_t(depth) + std::size_t(k)] = token;
+                if (probability != nullptr) { probability[i * std::size_t(depth) + std::size_t(k)] = draft_probability(k); }
                 sequence.push_back(token);
             }
         }
@@ -211,6 +213,7 @@ public:
 
     std::vector<Call> calls;
     int draft_calls       = 0;
+    std::function<float(std::int32_t)> draft_probability = [](std::int32_t) { return 1.0F; }; // of draft k
     std::uint64_t drafted = 0;
     std::vector<std::int32_t> kept_columns;
     bool fail_next   = false;
@@ -628,6 +631,21 @@ void speculation() {
     (void)spec_round(d, {&b}, {}, 1);
     check(forward.calls.back().tokens[0].size() == 1, "one token of budget: no drafts");
 
+    // Unsure drafts are not verified: the row ends before the first whose joint probability falls below 0.4.
+    forward.draft_probability = [](std::int32_t k) { return k == 0 ? 0.9F : 0.5F; }; // joint 0.9, 0.45, 0.225
+    (void)spec_round(d, {&b});
+    check(forward.calls.back().tokens[0].size() == 3, "drafts end where their joint probability falls below the limit");
+    forward.draft_probability = [](std::int32_t) { return 0.39F; };
+    const auto unsure = spec_round(d, {&b});
+    check(forward.calls.back().tokens[0].size() == 1 && unsure.front().size() == 1, "an unsure first draft leaves a plain row");
+    check(b.history == [&] {
+        std::vector<TokenId> all(b.history.begin(), b.history.begin() + 5);
+        const auto rest = alone(all, b.history.size() - 5);
+        all.insert(all.end(), rest.begin(), rest.end());
+        return all;
+    }(), "and the text stays what the lane decodes alone");
+    forward.draft_probability = [](std::int32_t) { return 1.0F; };
+
     // A cancelled speculative row keeps its first column, so its held sequence is reused by a follow-up.
     std::vector<dsv4::SequenceHandle> one{b.sequence};
     std::vector<runtime::RoundBudget> budget{{.generated_tokens_remaining = 100}};
@@ -664,30 +682,54 @@ void speculation() {
           "finish reports the request's speculation");
 }
 
-// The adaptive choice over synthetic timings: drafting at 2.5 tokens in 35 ms against one in 19 ms wins and runs
-// except for one plain round in every 32; at 1.6 tokens in 52 ms against one in 27 ms it loses and runs only as the
-// exploring round; a change of content flips it back.
+// With the adaptive choice only a lone row drafts: two rows decode plainly, and the row left over drafts again.
+void drafting_rows() {
+    FakeForward forward(2, 2);
+    auto adaptive              = options(8, "NemoChonk", 2);
+    adaptive.adaptive_drafting = true;
+    Program program(forward, adaptive);
+    Driver d{program, forward};
+    auto a = *d.admit(sequence(1, 9), 0);
+    auto b = *d.admit(sequence(2, 5), 1);
+    d.prefill(a);
+    d.prefill(b);
+    (void)spec_round(d, {&a, &b});
+    check(forward.draft_calls == 0, "two rows do not draft");
+    (void)spec_round(d, {&a});
+    check(forward.draft_calls == 1, "one row does");
+}
+
+// The adaptive choice over synthetic timings: the kind that measures faster runs, but for a burst of the other now and
+// then, rarer while it keeps losing; a change of content flips the choice; a burst's first rounds are not counted.
 void draft_policy() {
     dsv4::DraftPolicy policy;
-    const auto run = [&](int rounds, double spec_ms, double spec_tokens, double plain_ms) {
-        int drafted = 0;
+    const auto run = [&](int rounds, double spec_ms, double spec_tokens, double plain_ms, double cold_ms = 0) {
+        int drafted = 0, in_a_row = 0;
         for (int i = 0; i < rounds; ++i) {
             const bool d = policy.draft(1);
-            policy.observe(1, d, d ? spec_ms : plain_ms, d ? spec_tokens : 1.0);
+            in_a_row     = d ? in_a_row + 1 : 0;
+            policy.observe(1, d, d ? spec_ms + (in_a_row <= 3 ? cold_ms : 0) : plain_ms, d ? spec_tokens : 1.0);
             drafted += d ? 1 : 0;
         }
         return drafted;
     };
     check(policy.draft(1), "the first round drafts");
-    const int fast = run(240, 35, 2.5, 19);
-    check(fast >= 220 && fast < 240, "drafting that measures faster runs, with a plain round now and then");
+    const int fast = run(480, 35, 2.5, 19);
+    check(fast >= 400 && fast < 480, "drafting that measures faster runs, with a plain burst now and then");
     check(policy.speculative_rate(1) > policy.plain_rate(1), "and its estimate leads");
-    const int slow = run(480, 52, 1.6, 27);
-    check(slow < 60, "drafting that measures slower stops, but for the exploring rounds");
+    (void)run(600, 52, 1.6, 27); // the switch
+    const int slow = run(960, 52, 1.6, 27);
+    check(slow <= 5 * 14, "drafting that measures slower runs in ever rarer bursts only"); // at most five bursts: waits 48, 96, 192, 192, 192
     check(policy.speculative_rate(1) < policy.plain_rate(1), "and its estimate falls behind");
-    const int back = run(240, 35, 2.5, 19);
-    check(back >= 180, "drafting starts again when the content makes it pay");
-    check(policy.draft(3), "each row count has its own estimates (four lanes start by drafting)");
+    policy.content_changed();
+    const int back = run(480, 35, 2.5, 19);
+    check(back >= 300, "new content that makes drafting pay brings it back soon");
+    check(policy.draft(3), "each row count has its own estimates (three lanes start by drafting)");
+
+    // Bursts that start slow (the draft layer's experts left VRAM meanwhile) still win on their later rounds.
+    policy = {};
+    const int cold = run(480, 25, 2.0, 15, 40);
+    check(cold >= 400, "the first rounds of a burst are not held against drafting");
 }
 
 } // namespace
@@ -700,6 +742,7 @@ int main() {
     prefill_steps();
     single_lane_messages();
     speculation();
+    drafting_rows();
     draft_policy();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

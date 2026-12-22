@@ -21,7 +21,9 @@
 #include "ninfer/ops/tensor_core_fp32.h"
 
 #include <algorithm>
+#include <map>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -410,7 +412,8 @@ struct Forward::Impl {
     DeviceBuffer hidden_rows;               // BF16 [D, drafts + 1, slots]: each slot's verify row's hiddens
     DeviceBuffer gdp_snapshots;             // per GDP block: conv [C, K-1, drafts, slots] then states
     std::uint64_t snapshot_conv_bytes = 0, snapshot_block_stride = 0;
-    DeviceBuffer draft_logits, draft_logits_bf16, draft_ids;
+    DeviceBuffer draft_logits, draft_logits_bf16;
+    DeviceBuffer draft_ids; // I32 [slots, kMaxDrafts], then each draft's probability, FP32 [slots, kMaxDrafts]
     std::int32_t *host_mtp_tokens = nullptr, *host_mtp_slot = nullptr, *host_mtp_pos = nullptr, *host_mtp_src = nullptr;
     std::int32_t *host_keep_src = nullptr, *host_keep_dst = nullptr, *host_draft_pos = nullptr;
     struct VerifyRow {
@@ -431,14 +434,20 @@ struct Forward::Impl {
         const char* v = std::getenv("NINFER_NEMOCHONK_DUMP_STREAMS");
         return std::string(v != nullptr ? v : "");
     }();
-    // Decode graphs (resident mode): one per row count B, captured on the second decode call of B and replayed after.
+    // Call graphs (resident mode): one per shape, captured on the shape's second call and replayed after. Decode and
+    // verify calls by rows, columns and longest row (a decode call: columns = rows), draft calls by rows and depth. How
+    // the columns fall on the rows is device metadata. Beyond kMaxVerifyGraphs a new verify shape runs eagerly.
     bool graphs = false;
-    struct DecodeGraph {
-        bool warmed           = false; // an eager decode call of this B has run
-        cudaGraphExec_t exec  = nullptr;
+    struct CallGraph {
+        bool warmed          = false; // an eager call of this shape has run
+        cudaGraphExec_t exec = nullptr;
     };
-    std::array<DecodeGraph, kMaxSlots> decode_graphs{};
+    static constexpr std::size_t kMaxVerifyGraphs = 24;
+    std::array<CallGraph, kMaxSlots> decode_graphs{};
+    std::map<std::array<std::int32_t, 3>, CallGraph> verify_graphs;
+    std::array<std::array<CallGraph, kMaxDrafts>, kMaxSlots> draft_graphs{};
     cudaStream_t capture_stream = nullptr;
+    std::uint64_t warmup_calls = 0;
     bool graphed = false; // the last call ran as a graph
     static constexpr int kStages = 6;
     double stage_seconds[kStages] = {};
@@ -636,7 +645,7 @@ struct Forward::Impl {
             hidden_rows          = DeviceBuffer(std::size_t(D) * limits.verify_columns() * 2);
             draft_logits         = DeviceBuffer(std::size_t(c.vocab_size) * L * 4);
             draft_logits_bf16    = DeviceBuffer(std::size_t(c.vocab_size) * L * 2);
-            draft_ids            = DeviceBuffer(std::size_t(kMaxDrafts) * L * 4);
+            draft_ids            = DeviceBuffer(std::size_t(kMaxDrafts) * L * 4 * 2);
             cuda_ok(cudaMemsetAsync(hidden_kept.p, 0, hidden_kept.bytes, stream), "MTP hidden zero");
         }
         verify_rows.assign(limits.slots, {});
@@ -672,14 +681,75 @@ struct Forward::Impl {
     }
 
     ~Impl() {
-        for (DecodeGraph& g : decode_graphs) {
+        each_graph([](CallGraph& g) {
             if (g.exec != nullptr) { (void)cudaGraphExecDestroy(g.exec); }
-        }
+        });
         if (capture_stream != nullptr) { (void)cudaStreamDestroy(capture_stream); }
         if (uploaded != nullptr) { (void)cudaEventDestroy(uploaded); }
     }
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
+
+    template <class Visit> void each_graph(const Visit& visit) {
+        for (CallGraph& g : decode_graphs) { visit(g); }
+        for (auto& [shape_key, g] : verify_graphs) { visit(g); }
+        for (auto& depths : draft_graphs) {
+            for (CallGraph& g : depths) { visit(g); }
+        }
+    }
+    // The graph of a decode or verify call of this shape (null: it runs eagerly).
+    CallGraph* step_graph(const CallShape& call, bool verify) {
+        if (!verify) { return &decode_graphs[std::size_t(call.rows - 1)]; }
+        const std::array<std::int32_t, 3> key{call.rows, call.columns, call.max_len};
+        const auto found = verify_graphs.find(key);
+        if (found != verify_graphs.end()) { return &found->second; }
+        return verify_graphs.size() < kMaxVerifyGraphs ? &verify_graphs[key] : nullptr;
+    }
+
+    // Runs `body`, which enqueues a call's device work on this->stream: as its shape's graph, or eagerly without one and
+    // for the shape's first call.
+    template <class Body> void launch(CallGraph* graph, const Body& body) {
+        if (graph == nullptr || !graph->warmed) {
+            body();
+            if (graph != nullptr) {
+                graph->warmed = true;
+                ++warmup_calls;
+            }
+            return;
+        }
+        cudaStream_t work = stream;
+        if (graph->exec == nullptr) {
+            // Captured on the capture stream (the work stream may be the legacy default stream, which cannot be
+            // captured); the methods enqueue on `stream`, swapped for the capture.
+            ++warmup_calls;
+            cudaGraph_t captured = nullptr;
+            cuda_ok(cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeRelaxed), "graph capture begin");
+            stream = capture_stream;
+            try {
+                body();
+            } catch (...) {
+                stream = work;
+                resident->settle_prefetch(capture_stream); // the capture cannot end with its copy stream forked
+                cudaGraph_t partial = nullptr;
+                (void)cudaStreamEndCapture(capture_stream, &partial);
+                if (partial != nullptr) { (void)cudaGraphDestroy(partial); }
+                (void)cudaGetLastError();
+                throw;
+            }
+            stream             = work;
+            cudaError_t status = cudaStreamEndCapture(capture_stream, &captured);
+            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, cudaGraphInstantiateFlagUseNodePriority); }
+            if (captured != nullptr) { (void)cudaGraphDestroy(captured); }
+            if (status != cudaSuccess) {
+                (void)cudaGetLastError();
+                graph->exec = nullptr;
+                throw std::runtime_error(std::string("nemochonk forward: CUDA graph capture failed: ") + cudaGetErrorString(status) +
+                                         " (NINFER_NEMOCHONK_GRAPHS=0 decodes without graphs)");
+            }
+        }
+        cuda_ok(cudaGraphLaunch(graph->exec, work), "graph launch");
+        graphed = true;
+    }
 
     // The device views of a call of T columns in B rows (the same addresses every call).
     CallMetadata views(std::int32_t T, std::int32_t B) const {
@@ -964,6 +1034,9 @@ struct Forward::Impl {
     // The whole MTP layer over T' columns (a draft step): its final hidden h' (BF16 [D, T']).
     Tensor mtp_layer(const Tensor& hidden, const Tensor& tokens, const CallMetadata& meta) {
         Tensor x  = mtp_input(hidden, tokens);
+        // The router reads the layer's input, so its records can start their way into VRAM while the attention runs.
+        const Tensor xs    = norm(x, mtp->moe.shortcut.norm);
+        const Route chosen = route(mtp->moe, xs);
         Tensor r  = workspace.alloc(DType::BF16, {x.ne[0], x.ne[1]});
         cuda_ok(cudaMemcpyAsync(r.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, stream), "MTP residual");
         {
@@ -973,8 +1046,8 @@ struct Forward::Impl {
         }
         Tensor f;
         {
-            const Tensor xf = norm(r, mtp->ffn_norm), xs = norm(x, mtp->moe.shortcut.norm);
-            f = moe(mtp->moe, xf, xs, route(mtp->moe, xs));
+            const Tensor xf = norm(r, mtp->ffn_norm);
+            f = moe(mtp->moe, xf, xs, chosen);
         }
         ops::residual_add(r, f, stream);
         return norm(f, mtp->final_norm);
@@ -997,7 +1070,7 @@ bool Forward::graphs_enabled() const noexcept { return impl_->graphs; }
 bool Forward::last_call_graphed() const noexcept { return impl_->graphed; }
 std::int32_t Forward::graphs_captured() const noexcept {
     std::int32_t n = 0;
-    for (const auto& g : impl_->decode_graphs) { n += g.exec != nullptr ? 1 : 0; }
+    impl_->each_graph([&n](const Impl::CallGraph& g) { n += g.exec != nullptr ? 1 : 0; });
     return n;
 }
 
@@ -1126,6 +1199,7 @@ void Forward::reset_profile() noexcept {
 const Tensor& Forward::run(std::span<const ForwardRow> rows) { return call(rows, false); }
 
 std::uint32_t Forward::max_drafts() const noexcept { return impl_->limits.drafts; }
+std::uint64_t Forward::warmup_calls() const noexcept { return impl_->warmup_calls; }
 
 void Forward::read_draft_logits(std::size_t rows, float* host) {
     Impl& s = *impl_;
@@ -1180,7 +1254,8 @@ void Forward::keep(std::int32_t slot, std::int32_t kept) {
     v = {};
 }
 
-void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out) {
+void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::int32_t> next, std::int32_t depth, std::int32_t* out,
+                    float* probability) {
     Impl& s             = *impl_;
     const TextConfig& c = s.config;
     if (!s.mtp) { throw std::logic_error("nemochonk forward: draft() without MTP"); }
@@ -1202,6 +1277,7 @@ void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::i
         if (last >= std::int32_t(s.limits.max_context)) { throw std::invalid_argument("nemochonk forward: drafts beyond max_context"); }
         max_keys = std::max(max_keys, last + 1);
     }
+    if (s.graphs) { max_keys = std::int32_t(s.limits.max_context); } // one graph serves every position
     CallShape shape{.columns = B, .rows = B, .max_len = 1, .max_keys = max_keys, .column_order = true};
     s.shape     = shape;
     s.graphed   = false;
@@ -1227,35 +1303,44 @@ void Forward::draft(std::span<const std::int32_t> slots_, std::span<const std::i
     }
     upload_pinned(s.metadata.p, s.staging.data(), s.metadata.bytes, stream);
     cuda_ok(cudaEventRecord(s.uploaded, stream), "metadata event");
-    // Only the MTP layer's experts are routed: the other banks' logs say nothing for this call.
-    for (std::uint32_t bank = 0; bank < c.moe_blocks(); ++bank) {
-        const Tensor ids = s.resident->route_ids(bank, B);
-        cuda_ok(cudaMemsetAsync(ids.data, 0xFF, ids.bytes(), stream), "route log");
-    }
-    const MtpMetadata m = s.mtp_views(B, B);
-    const Tensor kept(s.hidden_kept.p, DType::BF16, {D, L});
-    Tensor hidden = s.workspace.alloc(DType::BF16, {D, B});
-    ops::nemochonk_copy_columns(kept, kept, m.src, nullptr, hidden, stream);
-    Tensor tokens = m.columns.tokens;
-    for (std::int32_t k = 0; k < depth; ++k) {
-        CallMetadata meta = m.columns;
-        meta.col_pos      = s.draft_positions(k, B);
-        hidden            = s.mtp_layer(hidden, tokens, meta);
-        Tensor logits(s.draft_logits.p, DType::FP32, {i32(c.vocab_size), B});
-        s.head_logits(hidden, logits);
-        Tensor narrow(s.draft_logits_bf16.p, DType::BF16, {i32(c.vocab_size), B});
-        ops::cast_fp32_to_bf16(logits, narrow, stream);
-        Tensor ids(static_cast<std::int32_t*>(s.draft_ids.p) + k * L, DType::I32, {B});
-        ops::argmax(narrow, ids, i32(c.vocab_size), stream);
-        tokens = ids;
-    }
+    const auto body = [&] {
+        cudaStream_t st = s.stream;
+        // Only the MTP layer's experts are routed: the other banks' logs say nothing for this call.
+        for (std::uint32_t bank = 0; bank < c.moe_blocks(); ++bank) {
+            const Tensor ids = s.resident->route_ids(bank, B);
+            cuda_ok(cudaMemsetAsync(ids.data, 0xFF, ids.bytes(), st), "route log");
+        }
+        const MtpMetadata m = s.mtp_views(B, B);
+        const Tensor kept(s.hidden_kept.p, DType::BF16, {D, L});
+        Tensor hidden = s.workspace.alloc(DType::BF16, {D, B});
+        ops::nemochonk_copy_columns(kept, kept, m.src, nullptr, hidden, st);
+        Tensor tokens = m.columns.tokens;
+        for (std::int32_t k = 0; k < depth; ++k) {
+            CallMetadata meta = m.columns;
+            meta.col_pos      = s.draft_positions(k, B);
+            hidden            = s.mtp_layer(hidden, tokens, meta);
+            Tensor logits(s.draft_logits.p, DType::FP32, {i32(c.vocab_size), B});
+            s.head_logits(hidden, logits);
+            Tensor narrow(s.draft_logits_bf16.p, DType::BF16, {i32(c.vocab_size), B});
+            ops::cast_fp32_to_bf16(logits, narrow, st);
+            Tensor ids(static_cast<std::int32_t*>(s.draft_ids.p) + k * L, DType::I32, {B});
+            ops::argmax(narrow, ids, i32(c.vocab_size), st);
+            Tensor probability(static_cast<float*>(s.draft_ids.p) + (kMaxDrafts + k) * L, DType::FP32, {B});
+            ops::nemochonk_pick_probability(logits, ids, probability, st);
+            tokens = ids;
+        }
+    };
+    s.launch(s.graphs ? &s.draft_graphs[std::size_t(B - 1)][std::size_t(depth - 1)] : nullptr, body);
     s.resident->after_call(B, stream);
     call_end.ended = true;
-    std::vector<std::int32_t> ids(std::size_t(kMaxDrafts) * L);
+    std::vector<std::int32_t> ids(std::size_t(kMaxDrafts) * L * 2);
     cuda_ok(cudaMemcpyAsync(ids.data(), s.draft_ids.p, ids.size() * 4, cudaMemcpyDeviceToHost, stream), "draft download");
     cuda_ok(cudaStreamSynchronize(stream), "draft sync");
     for (std::int32_t r = 0; r < B; ++r) {
-        for (std::int32_t k = 0; k < depth; ++k) { out[r * depth + k] = ids[std::size_t(k) * L + r]; }
+        for (std::int32_t k = 0; k < depth; ++k) {
+            out[r * depth + k] = ids[std::size_t(k) * L + r];
+            if (probability != nullptr) { probability[r * depth + k] = std::bit_cast<float>(ids[std::size_t(std::int32_t(kMaxDrafts) + k) * L + r]); }
+        }
     }
 }
 
@@ -1287,11 +1372,11 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
     const std::int32_t T = shape.columns;
     bool decode          = shape.decode() && !verify;
     for (const ForwardRow& row : rows) { decode = decode && row.start >= 1; }
-    // A decode call in resident mode runs as its B's graph (eagerly the first time): its DSA selection takes the
-    // capacity as its key bound so the same graph serves every position.
+    // A decode or verify call runs in resident mode as its shape's graph (eagerly the first
+    // time): its DSA selection takes the capacity as its key bound so the same graph serves every position.
     // Decode and verify calls give each column the bits it has alone, so drafting and the lanes beside it change nothing.
     shape.column_order     = decode || verify;
-    const bool graph_shape = s.graphs && decode;
+    const bool graph_shape = s.graphs && shape.column_order;
     if (graph_shape) { shape.max_keys = static_cast<std::int32_t>(s.limits.max_context); }
     s.shape     = shape;
     s.graphed   = false;
@@ -1370,7 +1455,7 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
         Tensor streams(s.streams_buffer.p, DType::FP32, {D, S, T});
         // The streams dump (see Impl::dump_streams): header D, S, T, then each snapshot [T][S][D] as FP32.
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump(nullptr, &std::fclose);
-        if (!s.dump_streams.empty() && !decode && B == 1 && T > 1) {
+        if (!s.dump_streams.empty() && !shape.column_order && B == 1 && T > 1) {
             dump.reset(std::fopen(s.dump_streams.c_str(), "wb"));
             if (dump == nullptr) { throw std::runtime_error("NINFER_NEMOCHONK_DUMP_STREAMS: cannot write " + s.dump_streams); }
             s.dump_streams.clear(); // once
@@ -1394,7 +1479,7 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
         }
         write_streams();
         // One lane misses about one record a block: its guesses save what their router costs.
-        const bool guesses = decode && T >= 2 && s.resident != nullptr && s.resident->guesses();
+        const bool guesses = shape.column_order && T >= 2 && s.resident != nullptr && s.resident->guesses();
         for (std::size_t i = 0; i < s.blocks.size(); ++i) {
             Block& b           = s.blocks[i];
             auto scope         = s.workspace.scope();
@@ -1474,43 +1559,8 @@ const Tensor& Forward::call(std::span<const ForwardRow> rows, bool verify) {
         s.end(5);
     };
 
-    Impl::DecodeGraph* graph = graph_shape ? &s.decode_graphs[std::size_t(B - 1)] : nullptr;
-    if (graph == nullptr || !graph->warmed) {
-        body();
-        if (graph != nullptr) { graph->warmed = true; }
-    } else {
-        if (graph->exec == nullptr) {
-            // Captured on the capture stream (the work stream may be the legacy default stream, which cannot be
-            // captured); the Impl's methods enqueue on s.stream, swapped for the capture.
-            cudaGraph_t captured = nullptr;
-            cuda_ok(cudaStreamBeginCapture(s.capture_stream, cudaStreamCaptureModeRelaxed), "graph capture begin");
-            s.stream = s.capture_stream;
-            try {
-                body();
-            } catch (...) {
-                s.stream = stream;
-                s.resident->settle_prefetch(s.capture_stream); // the capture cannot end with its copy stream forked
-                cudaGraph_t partial = nullptr;
-                (void)cudaStreamEndCapture(s.capture_stream, &partial);
-                if (partial != nullptr) { (void)cudaGraphDestroy(partial); }
-                (void)cudaGetLastError();
-                throw;
-            }
-            s.stream                 = stream;
-            cudaError_t status       = cudaStreamEndCapture(s.capture_stream, &captured);
-            if (status == cudaSuccess) { status = cudaGraphInstantiate(&graph->exec, captured, cudaGraphInstantiateFlagUseNodePriority); }
-            if (captured != nullptr) { (void)cudaGraphDestroy(captured); }
-            if (status != cudaSuccess) {
-                (void)cudaGetLastError();
-                graph->exec = nullptr;
-                throw std::runtime_error(std::string("nemochonk forward: CUDA graph capture failed: ") + cudaGetErrorString(status) +
-                                         " (NINFER_NEMOCHONK_GRAPHS=0 decodes without graphs)");
-            }
-        }
-        cuda_ok(cudaGraphLaunch(graph->exec, stream), "graph launch");
-        s.logits  = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), B});
-        s.graphed = true;
-    }
+    s.launch(graph_shape ? s.step_graph(shape, verify) : nullptr, body);
+    s.logits = Tensor(s.logits_buffer.p, DType::FP32, {i32(c.vocab_size), verify ? T : B});
     // Resident mode: this call's routes go to the host behind it, for the next boundary.
     if (s.resident != nullptr) { s.resident->after_call(T, stream); }
     call_end.ended = true;

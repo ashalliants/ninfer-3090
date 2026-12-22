@@ -535,10 +535,16 @@ int main() {
         const std::size_t vocab = config.vocab_size;
         const auto draft = [&](std::int32_t slot, std::int32_t next, std::int32_t depth, std::vector<std::int32_t>* ids = nullptr) {
             std::vector<std::int32_t> out(static_cast<std::size_t>(depth));
-            mf.draft({&slot, 1}, {&next, 1}, depth, out.data());
+            std::vector<float> sure(static_cast<std::size_t>(depth));
+            mf.draft({&slot, 1}, {&next, 1}, depth, out.data(), sure.data());
             if (ids != nullptr) { *ids = out; }
             std::vector<float> logits(vocab);
             mf.read_draft_logits(1, logits.data());
+            double top = logits[0], sum = 0;
+            for (const float v : logits) { top = std::max(top, double(v)); }
+            for (const float v : logits) { sum += std::exp(double(v) - top); }
+            const double want = std::exp(double(logits[std::size_t(out.back())]) - top) / sum;
+            check(std::abs(sure.back() - want) <= 1e-5 * want, "MTP: a draft's probability is the softmax of its logits at its id");
             return logits;
         };
 

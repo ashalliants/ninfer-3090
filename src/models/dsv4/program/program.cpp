@@ -231,6 +231,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& plan, runtime::
     l.base     = plan.impl_;
     l.extent   = std::min(options_.max_context, base.summary.prompt_tokens + base.summary.effective_output_tokens);
     l.admitted = Clock::now();
+    draft_policy_.content_changed();
     l.epoch    = ++epoch_;
     binding_     = slot;
     out.reserved = true;
@@ -441,12 +442,14 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
         }
     }
     std::array<std::int32_t, kMaximumConcurrency * kMaxRowTokens> drafts{};
+    std::array<float, kMaximumConcurrency * kMaxRowTokens> probability{};
+    const std::uint64_t warmups = forward_->warmup_calls();
     runtime::ExecutionTiming timing;
     const auto wait = Clock::now();
     if (drafting != 0) {
         named(options_.model_name, [&] {
             forward_->draft(std::span<const std::int32_t>(draft_slots.data(), drafting), std::span<const std::int32_t>(draft_next.data(), drafting),
-                            static_cast<std::int32_t>(K), drafts.data());
+                            static_cast<std::int32_t>(K), drafts.data(), probability.data());
         });
     }
     // The verify rows: each lane's last committed token, then its drafts.
@@ -458,6 +461,10 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
         Lane& l = s.lane;
         row_tokens[r].assign(1, l.history.back());
         if (depth[r] != 0) {
+            float joint        = 1.0F;
+            std::uint32_t kept = 0;
+            while (kept < depth[r] && (joint *= probability[d * K + kept]) >= options_.draft_min_joint) { ++kept; }
+            depth[r] = kept;
             row_tokens[r].insert(row_tokens[r].end(), drafts.begin() + static_cast<std::ptrdiff_t>(d * K),
                                  drafts.begin() + static_cast<std::ptrdiff_t>(d * K + depth[r]));
             ++d;
@@ -503,7 +510,7 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
     timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
     const double seconds  = seconds_between(start, Clock::now());
     for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
-    if (drafting != 0) {
+    if (drafting != 0 && forward_->warmup_calls() == warmups) {
         double licensed = 0;
         for (std::size_t r = 0; r < B; ++r) { licensed += counts[r]; }
         draft_policy_.observe(B, true, seconds * 1e3, licensed);
@@ -626,11 +633,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
     }
     const std::span<const std::uint32_t> slots(row_slots.data(), sequences.size());
     try {
-        if (draft_tokens_ != 0 && (!options_.adaptive_drafting || draft_policy_.draft(slots.size()))) {
+        if (draft_tokens_ != 0 && (!options_.adaptive_drafting || (slots.size() <= options_.drafting_rows && draft_policy_.draft(slots.size())))) {
             return decode_speculative(slots, budgets, masks, start);
         }
         runtime::ExecutionTiming timing;
-        const auto wait = Clock::now();
+        const auto wait             = Clock::now();
+        const std::uint64_t warmups = forward_->warmup_calls();
         run_forward(std::span<const SlotRun>(runs.data(), sequences.size()));
         named(options_.model_name, [&] { forward_->read_logits(sequences.size(), options_.token_domain, host_logits_.data()); });
         timing.device_wait_ns = elapsed_ns(wait);
@@ -642,7 +650,9 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
         timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
         const double seconds  = seconds_between(start, Clock::now());
         for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
-        if (draft_tokens_ != 0) { draft_policy_.observe(slots.size(), false, seconds * 1e3, static_cast<double>(slots.size())); }
+        if (draft_tokens_ != 0 && forward_->warmup_calls() == warmups) {
+            draft_policy_.observe(slots.size(), false, seconds * 1e3, static_cast<double>(slots.size()));
+        }
         return open_pending(slots, std::span<const TokenId>(tokens.data(), slots.size()), std::span<const bool>(failed.data(), slots.size()),
                             std::span<const bool>(numerical.data(), slots.size()), timing);
     } catch (...) {
