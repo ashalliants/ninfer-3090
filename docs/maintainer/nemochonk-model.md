@@ -459,10 +459,16 @@ gain for one stream is small and depends on the text. Published speeds: [perform
 - **What MTP gains on an RTX 3090** (Windows, resident, 2026-12-22; `ninfer_nemochonk_decode_bench`, greedy). Verify and
   draft calls run as CUDA graphs, one per shape, and verify calls guess the next block's records. One lane, a real prompt
   (p0): 65-66.7 tok/s plain; two drafts 55.7 before the graphs and guesses and 69.2 after, one draft 67.9, three 62.3.
-  One later repeat with two drafts gave 50.1, not explained yet. It depends on the text: on three other prompts two drafts
+  One later repeat with two drafts gave 50.1 and was never explained; two more on an idle card gave 69.4 and 68.7
+  against 65.3-65.4 plain. It depends on the text: on three other prompts two drafts
   gave 68.7, 64.0 and 74.3 against 66.2, 68.4 and 65.1 plain. Four lanes lose (111 tok/s in total plain, 95 with one
-  draft): each verified column routes its own experts and brings its own misses. Serve-level figures for this version are
-  still to be measured, so none are published and MTP stays off unless asked for.
+  draft): each verified column routes its own experts and brings its own misses.
+  Served (`ninfer-serve`, four lanes of 32,768, 400-token answers after a warm-up request, ABBA of two fresh sessions each,
+  peak 71 C, no throttling, no spill): one stream 63.6-64.6 tok/s with two drafts against 61.0-61.3 plain (at temperature
+  0.7: 63.1-63.3 against 61.1), and four different questions 98.2-98.6 in total against 102.3-102.7 (99.0-99.9 against
+  104.1-104.6). Four do not draft, so that loss is the price of having the layer loaded: its weights, state and graphs leave
+  4,265 records in VRAM instead of 4,468. Every text equals the plain one, sampled ones too. So MTP stays off
+  unless asked for.
 - **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; decode rows folded into prefill steps; the PCIe levers above.
 
 ## Running the reference

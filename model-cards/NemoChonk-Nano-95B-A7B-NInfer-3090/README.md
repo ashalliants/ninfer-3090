@@ -152,7 +152,8 @@ onto the model's low, high and max.
   alone 62.
 - Text only: the vision encoder is not converted.
 - Speculative decoding with the MTP layer is off by default (`--spec mtp --draft-tokens 2` turns it on): on an RTX 3090
-  its gain is small and depends on the text. It drafts for one request at a time and needs the experts resident; when
+  it gives one stream 63.6-64.6 tok/s instead of 61.0-61.3 on our test prompt (more or less by the text), and four at once 98 in total instead
+  of 102, with the same output. It drafts for one request at a time and needs the experts resident; when
   they are read from the model file it stays off.
 - No constrained output (JSON schemas, grammars, a required or named `tool_choice`); such requests are refused
   with a message naming Mistral 5.
