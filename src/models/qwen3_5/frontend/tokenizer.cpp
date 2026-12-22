@@ -1209,10 +1209,10 @@ bool append_normalized_bpe_ids(Pipeline pipeline, std::vector<int>& ids, std::st
 
 // ------------------------------------------------- Nanbeige (Metaspace + byte fallback)
 //
-// The pre-tokenizer replaces spaces with U+2581 and prepends one to the first character; BPE then
-// runs over the whole text as one word, from codepoint-granular initial symbols. A codepoint absent
-// from the vocabulary falls back to its UTF-8 bytes, each a fixed <0xXX> entry that never merges
-// (no merge rule mentions a byte token).
+// The pre-tokenizer replaces spaces with U+2581 and puts one before the start of the input; BPE then
+// runs over each run between added tokens as one word, from codepoint-granular initial symbols. A
+// codepoint absent from the vocabulary falls back to its UTF-8 bytes, each a fixed <0xXX> entry that
+// never merges (no merge rule mentions a byte token).
 
 constexpr std::string_view kNanbeigeMetaspace = "▁";
 
@@ -1276,16 +1276,19 @@ std::string nanbeige_decoded_token(std::string_view token) {
     return bytes;
 }
 
-// Metaspace with prepend_scheme first and split false, as the reference library applies it: one
-// leading space is consumed by the prepend, every other space becomes the marker, and empty input
-// encodes to no tokens (the caller returns before transforming an empty piece).
-std::string nanbeige_transform(std::string_view text) {
+// Metaspace with prepend_scheme first and split false, as the reference library applies it: every
+// space becomes the marker, then the piece that starts the whole input gets one in front unless it
+// already begins with one (from a space or a literal U+2581). A piece after an added token does not
+// start the input, so it gets none: "<|im_start|>user" is the token "user", not the marker and
+// "user".
+std::string nanbeige_transform(std::string_view text, bool starts_input) {
     std::string transformed;
     transformed.reserve(text.size() + kNanbeigeMetaspace.size());
-    std::string_view rest = text;
-    if (!rest.empty() && rest.front() == ' ') { rest.remove_prefix(1); }
-    transformed.append(kNanbeigeMetaspace);
-    for (const char c : rest) {
+    if (starts_input && !text.empty() && text.front() != ' ' &&
+        !text.starts_with(kNanbeigeMetaspace)) {
+        transformed.append(kNanbeigeMetaspace);
+    }
+    for (const char c : text) {
         if (c == ' ') {
             transformed.append(kNanbeigeMetaspace);
         } else {
@@ -1405,9 +1408,19 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
                 TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
         }
     };
+    // The text BPE runs over, for the part of this run that starts at byte `begin` of it. Applied to
+    // consecutive parts it concatenates to the whole run's, which the boundary mapping below needs.
+    const auto to_bpe_text = [&](std::size_t begin, std::size_t count) {
+        const std::string_view part = text.substr(begin, count);
+        return pipeline == Pipeline::Nanbeige ? nanbeige_transform(part, text_offset + begin == 0)
+                                              : normalize_text(pipeline, part);
+    };
+    // Nanbeige's ids for a run depend on whether it starts the input, which the cache's key (the
+    // text) does not say; chat prompts start with a control token, so only that rare run is left out.
+    const bool position_dependent = pipeline == Pipeline::Nanbeige && text_offset == 0;
     // A long run with no marker inside: its ids are the cached ones, cut where the encoder would
     // stop (it returns false once the ids reach max_tokens, even on the run's last id).
-    const bool cacheable = run_cache != nullptr && !has_internal_boundary &&
+    const bool cacheable = run_cache != nullptr && !has_internal_boundary && !position_dependent &&
                            text.size() >= OrdinaryRunCache::kMinimumBytes;
     if (cacheable) {
         if (const auto cached = run_cache->find(text)) {
@@ -1421,8 +1434,7 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
         }
     }
 
-    const std::string normalized =
-        pipeline == Pipeline::Nanbeige ? nanbeige_transform(text) : normalize_text(pipeline, text);
+    const std::string normalized = to_bpe_text(0, text.size());
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
@@ -1459,14 +1471,13 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
     for (std::size_t request = 0; request < boundaries.size(); ++request) {
         const std::size_t raw_end = boundaries[request].offset - text_offset;
         if (raw_end != raw_begin) {
-            independently_normalized +=
-                normalize_text(pipeline, text.substr(raw_begin, raw_end - raw_begin));
+            independently_normalized += to_bpe_text(raw_begin, raw_end - raw_begin);
             raw_begin = raw_end;
         }
         normalized_boundaries[request] = independently_normalized.size();
     }
     if (raw_begin != text.size()) {
-        independently_normalized += normalize_text(pipeline, text.substr(raw_begin));
+        independently_normalized += to_bpe_text(raw_begin, text.size() - raw_begin);
     }
 
     if (independently_normalized != normalized) {

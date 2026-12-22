@@ -1352,6 +1352,12 @@ See [CONTRIBUTORS.md](CONTRIBUTORS.md) for the complete, maintained credit list.
   PR), and found and fixed the premature KV-loan race behind a `std::bad_alloc` on large
   vision prompts in [PR #138](https://github.com/ashalliants/ninfer-3090/pull/138); its
   KV-lending gate was kept in [PR #145](https://github.com/ashalliants/ninfer-3090/pull/145).
+- [jajmangold](https://github.com/jajmangold) contributed Nanbeige4.3-3B support (tokenizer,
+  converter, model and engine) in [PR #797](https://github.com/ashalliants/ninfer-3090/pull/797),
+  [PR #798](https://github.com/ashalliants/ninfer-3090/pull/798) and
+  [PR #800](https://github.com/ashalliants/ninfer-3090/pull/800), and the Tesla V100 speedups for
+  Ternary Bonsai in [PR #659](https://github.com/ashalliants/ninfer-3090/pull/659) and
+  [PR #660](https://github.com/ashalliants/ninfer-3090/pull/660).
 
 ## Support the project
 

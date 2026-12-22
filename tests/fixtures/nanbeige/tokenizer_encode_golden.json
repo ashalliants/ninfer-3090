@@ -1,5 +1,5 @@
 {
- "count": 16,
+ "count": 22,
  "encode_cases": [
   {
    "name": "plain_ascii_sentence",
@@ -285,6 +285,87 @@
     27202
    ],
    "decoded": "def foo(bar, baz=1): return {'key': [1, 2, 3]}"
+  },
+  {
+   "name": "chat_turns",
+   "text": "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHello there, what's up?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "ids": [
+    166100,
+    8481,
+    13,
+    4321,
+    392,
+    8488,
+    152361,
+    166101,
+    13,
+    166100,
+    2714,
+    13,
+    17782,
+    687,
+    152363,
+    880,
+    152402,
+    152350,
+    663,
+    152470,
+    166101,
+    13,
+    166100,
+    66354,
+    13,
+    166103,
+    13
+   ],
+   "decoded": "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHello there, what's up?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "space_after_control_token",
+   "text": "<|im_start|> user",
+   "ids": [
+    166100,
+    2028
+   ],
+   "decoded": "<|im_start|> user"
+  },
+  {
+   "name": "text_before_and_after_control_token",
+   "text": "one<|im_end|>two three",
+   "ids": [
+    609,
+    166101,
+    14506,
+    1358
+   ],
+   "decoded": "one<|im_end|>two three"
+  },
+  {
+   "name": "literal_metaspace_start",
+   "text": "▁hello world",
+   "ids": [
+    32349,
+    1427
+   ],
+   "decoded": "hello world"
+  },
+  {
+   "name": "space_then_literal_metaspace",
+   "text": " ▁hello",
+   "ids": [
+    259,
+    20255
+   ],
+   "decoded": " hello"
+  },
+  {
+   "name": "literal_metaspace_inside",
+   "text": "one▁two",
+   "ids": [
+    609,
+    804
+   ],
+   "decoded": "one two"
   }
  ],
  "decode_cases": [

@@ -187,11 +187,57 @@ void a_nanbeige_tokenizer_loads_and_encodes_metaspace() {
         // The control tokens live in the vocabulary too, and the mixed normalized flags are moot
         // without a normalizer; special flags come from the added tokens.
         expect(tokenizer.encode("a<tool>") == (std::vector<int>{262, 267}), "added tokens match");
+        // Only the start of the input gets the extra marker (prepend_scheme first): text after an
+        // added token does not, and keeps the marker its own space becomes.
+        expect(tokenizer.encode("<tool>a") == (std::vector<int>{267, 260}), "no marker after an added token");
+        expect(tokenizer.encode("<tool> a") == (std::vector<int>{267, 262}), "a space after an added token");
+        expect(tokenizer.encode("a<end>b<tool>ab") == (std::vector<int>{262, 268, 261, 267, 266}),
+               "no marker after any added token");
+        // A literal marker at the start already is the marker.
+        expect(tokenizer.encode("▁a") == std::vector<int>{262}, "a literal marker is not doubled");
+        expect(tokenizer.encode("▁") == std::vector<int>{259}, "a lone literal marker");
+        expect(tokenizer.encode(" ▁a") == (std::vector<int>{259, 262}), "a space, then a literal marker");
         expect(tokenizer.is_special_token(0) && tokenizer.is_special_token(268) &&
                    !tokenizer.is_special_token(267) && !tokenizer.is_special_token(262),
                "special flags are kept");
         expect(tokenizer.decode(std::vector<int>{262, 267}) == "a<tool>", "added tokens decode");
         expect(tokenizer.default_stop_token_ids() == std::vector<int>{268}, "stop at <end>");
+    }
+}
+
+// Byte boundaries inside a run (message, cache and rewrite boundaries) map to exact token frontiers
+// where a token ends there, and only to the run's start where a token spans them.
+void internal_boundaries_map_to_token_frontiers() {
+    const Tokenizer tokenizer = make(
+        build(nanbeige_pre_tokenizer(), nanbeige_decoder(), nanbeige_post_processor(), false));
+    const auto frontiers = [&](std::string_view text, std::vector<std::size_t> at) {
+        std::vector<int> out; // -1: no exact frontier
+        for (const auto& boundary : tokenizer.encode_with_boundaries(text, at).boundaries) {
+            out.push_back(boundary.exact_frontier ? static_cast<int>(*boundary.exact_frontier) : -1);
+        }
+        return out;
+    };
+    // [marker a][marker b]: the byte after "a", and inside the second token.
+    expect(frontiers("a b", {0, 1, 2, 3}) == (std::vector<int>{0, 1, -1, 2}), "the start of the input");
+    // [tool][a][marker b][end][b]: a run after an added token has no leading marker.
+    expect(frontiers("<tool>a b<end>b", {0, 6, 7, 8, 9, 14, 15}) ==
+               (std::vector<int>{0, 1, 2, -1, 3, 4, 5}),
+           "runs after added tokens");
+}
+
+// The cache of long runs is keyed by text alone, so a run that starts the input (extra marker) and
+// the same text after an added token must not share an entry, in either order.
+void long_runs_keep_their_own_ids() {
+    std::string run;
+    while (run.size() < 64U * 1024U) { run += "ab b"; }
+    for (const bool start_first : {false, true}) {
+        const Tokenizer tokenizer = make(
+            build(nanbeige_pre_tokenizer(), nanbeige_decoder(), nanbeige_post_processor(), false));
+        for (int round = 0; round < 2; ++round) {
+            if (start_first) { expect(tokenizer.encode(run).front() == 265, "a long run at the start"); }
+            expect(tokenizer.encode("<tool>" + run).at(1) == 266, "the same run after an added token");
+            if (!start_first) { expect(tokenizer.encode(run).front() == 265, "a long run at the start"); }
+        }
     }
 }
 
@@ -312,6 +358,8 @@ void real_tokenizer_encodes_like_hugging_face() {
 int main() {
     try {
         a_nanbeige_tokenizer_loads_and_encodes_metaspace();
+        internal_boundaries_map_to_token_frontiers();
+        long_runs_keep_their_own_ids();
         other_descriptions_are_refused();
         real_tokenizer_encodes_like_hugging_face();
     } catch (const std::exception& error) {
