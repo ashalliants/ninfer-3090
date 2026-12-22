@@ -77,11 +77,23 @@ struct BlockWeights {
     std::optional<MoeWeights> moe;
 };
 
+// The MTP draft layer (tools/nemochonk/reference.py, class MTP): the input projection of [norm(embed(next));
+// norm(h)], its own DSA attention and MoE with no wide residual (moe.shortcut.logit is invalid: the router and
+// experts read a plain RMSNorm of the layer's input), the final norm. Its routed experts are one more bank, after
+// the MoE blocks'.
+struct MtpWeights {
+    WeightId embed_norm, hidden_norm, projection; // projection: MXFP8 values [D, 2D]
+    WeightId attention_norm, ffn_norm, final_norm;
+    DsaWeights dsa;
+    MoeWeights moe;
+};
+
 struct TextWeights {
     WeightId token_embedding;
     WeightId output_head;
     ReaderWeights readout; // readout_logit and final_norm
     std::vector<BlockWeights> blocks;
+    std::optional<MtpWeights> mtp; // bound only when the load asks for it
 };
 
 } // namespace ninfer::models::nemochonk

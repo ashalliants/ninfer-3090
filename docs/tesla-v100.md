@@ -295,6 +295,10 @@ NINFER_GRAFT="uncensored=$HOME/models/vectors/Qwen3.8-27B-refusal-cvec-GLP-49-L1
 NINFER_DEFAULT_THINKING_BUDGET=2048 scripts/run-v100.sh qwen38-27b
 ```
 
+### MiniCPM5 D128 KV cache
+
+On the combined MiniCPM5 series, [`--kv-dtype k8i4`](performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100. Shorter inputs gave mixed results.
+
 ## Performance
 
 ### Qwen3.8-27B
@@ -967,7 +971,7 @@ Decode against context length, one request each, 256 tokens:
 | 221,567 | 78.8 tok/s | 28.2 | 98.4% |
 
 
-**Two requests at once (2026-11-29).** Flash-Next takes up to two lanes. With the router's flags (MTP7, CPU
+**Two requests at once (2026-11-29).** Flash-Next takes up to eight lanes; two were measured. With the router's flags (MTP7, CPU
 verify of cache misses, 262,144 context) and `--max-concurrency 2`, two different greedy chats of 256 tokens
 at once came to 73.4-91.7 tok/s in total, against 100.5-101.8 for one alone (warm): two requests' routed
 experts miss the device expert cache more often than one's, and the misses go over the link. Keep one lane.
@@ -1174,7 +1178,7 @@ every flag above stays. A B B A against MTP2, 2026-12-05, 200 W, no thermal thro
 The first two rows are seed 7; the 8-seed rows are one reply per prompt for each of 8 seeds (sampled output depends
 on the drafts, so one seed is one trajectory). Greedy (byte-identical answers): code 187.2 against 148.9, maths 253.6
 against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter costs 239 expert-cache frames (77.5% of the experts cached instead of
-79.8%). One request at a time: two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
+79.8%). One request at a time by default (`NINFER_CONCURRENCY=N` takes up to eight, with MTP instead of DFlash2): two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
 (a second lane gives up MTP), 118.5 with `--mtp-rows-verify` (MTP kept for both rows, identical answers), against
 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. Details in the
 [maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
@@ -1322,7 +1326,7 @@ come over the PCIe link when needed.
   Volta. Paths that have not been moved to cuBLAS, to the V100's FP16 tensor cores, or to a
   CUDA-core kernel run correctly but slowly; these are mainly prompt tails under 129 tokens for the
   27B.
-- **One request at a time** has been measured for Flash-Next. Two lanes (`NINFER_CONCURRENCY=2`)
+- **One request at a time** has been measured for Flash-Next. More (`NINFER_CONCURRENCY`, up to 8)
   are allowed but have not been tuned on the V100. Inkling-2-Mini batches up to 16 requests
   (`--max-concurrency 16`), without DSpark or adapters at N > 1.
 - **Known `sm_70` test failures:**

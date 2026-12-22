@@ -27,7 +27,7 @@
 # `c8` are the older reference profiles for the 27B -- one user at 64K of INT8 KV (the quality
 # default), and eight lanes at 8K -- with every serving flag fixed.
 #
-# QWEN3.8-FLASH-NEXT: one request at a time (NINFER_CONCURRENCY=2: two), 32,768 tokens of context,
+# QWEN3.8-FLASH-NEXT: one request at a time (NINFER_CONCURRENCY=N: N, up to 8), 32,768 tokens of context,
 # INT8 KV, prefix reuse from a 4 GiB Host cache (a conversation's next turn prefills only what is
 # new; NINFER_PREFIX_CACHE=off turns it off, NINFER_HOST_CONTEXT_MIB sizes it,
 # NINFER_CONTEXT_NVME_MIB adds a disk tier, NINFER_CONTEXT_STORE keeps it across restarts). MTP
@@ -583,8 +583,8 @@ case "$model_key/$profile" in
     FN_LANES="${NINFER_CONCURRENCY:-1}"
     case "$FN_LANES" in
       1) fn_lanes_label='one request' ;;
-      2) fn_lanes_label='two requests at once' ;;
-      *) printf 'NINFER_CONCURRENCY must be 1 or 2 for Qwen3.8-Flash-Next, got %s\n' "$FN_LANES" >&2; exit 2 ;;
+      [2-8]) fn_lanes_label="up to $FN_LANES requests at once" ;;
+      *) printf 'NINFER_CONCURRENCY must be 1 to 8 for Qwen3.8-Flash-Next, got %s\n' "$FN_LANES" >&2; exit 2 ;;
     esac
     # This box's RLIMIT_MEMLOCK may be capped well below what Flash-Next needs to pin; see the
     # top-of-file note. Off by default: a pin that genuinely cannot be made should still fail loudly.
@@ -770,7 +770,7 @@ case "$model_key/$profile" in
     # NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
     case "${NINFER_SPEC:-none}" in
       none) SPEC=none ;;
-      *) printf 'nemochonk has no speculative decoding yet: clear NINFER_SPEC (got %s)\n' "$NINFER_SPEC" >&2; exit 2 ;;
+      *) printf 'this launcher serves nemochonk without speculative decoding: clear NINFER_SPEC (got %s), or run ninfer-serve with --spec mtp --draft-tokens 2\n' "$NINFER_SPEC" >&2; exit 2 ;;
     esac
     case "${NINFER_CONCURRENCY:-4}" in
       [1-8]) LANES="${NINFER_CONCURRENCY:-4}" ;;
@@ -831,16 +831,24 @@ case "$model_key/$profile" in
     # no host retry.
     use_profile qwen4-35b-a3b-tuned
     CONTEXT="${NINFER_CONTEXT:-1048576}"
-    case "${NINFER_CONCURRENCY:-1}" in
-      1) ;;
-      *) printf 'NINFER_CONCURRENCY must be 1 for Qwen4-35B-A3B (one request at a time is what was measured), got %s\n' \
-           "$NINFER_CONCURRENCY" >&2; exit 2 ;;
+    # One request at a time by default: on the Q8_0 build two lanes serve no more tokens per second than one.
+    Q4_LANES="${NINFER_CONCURRENCY:-1}"
+    case "$Q4_LANES" in
+      1) q4_lanes_label='one request' ;;
+      [2-8]) q4_lanes_label="up to $Q4_LANES requests at once" ;;
+      *) printf 'NINFER_CONCURRENCY must be 1 to 8 for Qwen4-35B-A3B, got %s\n' "$Q4_LANES" >&2; exit 2 ;;
     esac
     # DFlash2 (RadixArk's drafter, which download-model.sh fetches into qwen4-35b-a3b-dflash2/ beside the
     # model) drafts beside MTP when its folder is there: up to 7 drafts a round, 2 of MTP's (fixed in the engine) whenever DFlash2
     # is not confident. Without the folder, MTP alone. NINFER_SPEC=mtp|dflash2|none chooses explicitly.
+    # DFlash2 drafts for one request at a time (the engine refuses it with more), so several lanes take MTP.
     q4_dflash2="${NINFER_DFLASH2_DIR:-$(dirname -- "$MODEL")/qwen4-35b-a3b-dflash2}"
-    if [[ -f "$q4_dflash2/model.safetensors" ]]; then SPEC="${NINFER_SPEC:-dflash2}"; else SPEC="${NINFER_SPEC:-mtp}"; fi
+    if [[ "$Q4_LANES" == 1 && -f "$q4_dflash2/model.safetensors" ]]; then SPEC="${NINFER_SPEC:-dflash2}"; else SPEC="${NINFER_SPEC:-mtp}"; fi
+    if [[ "$SPEC" == dflash2 && "$Q4_LANES" != 1 ]]; then
+      printf 'NINFER_SPEC=dflash2 drafts for one request at a time on Qwen4-35B-A3B: use NINFER_SPEC=mtp with NINFER_CONCURRENCY=%s\n' \
+        "$Q4_LANES" >&2
+      exit 2
+    fi
     if [[ "$SPEC" == dflash2 && ! -f "$q4_dflash2/model.safetensors" ]]; then
       printf 'Missing DFlash2 drafter: %s\n' "$q4_dflash2" >&2
       printf 'Download it with the model (./download-model.sh qwen4-35b-a3b), or point NINFER_DFLASH2_DIR at your copy.\n' >&2
@@ -949,13 +957,13 @@ case "$model_key/$profile" in
     (( ${#fn_sampling[@]} == 0 )) || profile_args+=("${fn_sampling[@]}")
     fn_sampling_note="Sampling: temperature $NINFER_TEMPERATURE, top-p $NINFER_TOP_P, top-k $NINFER_TOP_K${fn_sampling[*]:+, ${fn_sampling[*]}}  (NINFER_TEMPERATURE, NINFER_TOP_P, NINFER_TOP_K)"
     profile_args=(
-      --max-concurrency 1 --max-context "$CONTEXT" --kv-capacity "$CONTEXT"
+      --max-concurrency "$Q4_LANES" --max-context "$CONTEXT" --kv-capacity "$CONTEXT"
       ${spec_args[@]+"${spec_args[@]}"} ${q4_vision_args[@]+"${q4_vision_args[@]}"}
       ${q4_cache_args[@]+"${q4_cache_args[@]}"} ${q4_memlock_args[@]+"${q4_memlock_args[@]}"}
       --ngram-volume "$q4_volume"
       ${profile_args[@]+"${profile_args[@]}"}
     )
-    label="one request  |  context $CONTEXT  |  INT8 KV  |  $q4_input, $spec_label  |  $q4_cache_label"
+    label="$q4_lanes_label  |  context $CONTEXT  |  INT8 KV  |  $q4_input, $spec_label  |  $q4_cache_label"
     prefill_note='Loads in a few minutes: about 32 GiB of experts are pinned in host RAM. Measured on a Tesla V100 32 GB only (run-v100.sh); not run on an RTX 3090'
     profile='qwen4' ;;
 

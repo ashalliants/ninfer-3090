@@ -1,4 +1,5 @@
 #include "product/speculative_options.h"
+#include "ninfer/kv_format.h"
 #include "serve/generation_service.h"
 #include "serve/operational_log.h"
 #include "serve/props.h"

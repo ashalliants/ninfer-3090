@@ -143,7 +143,7 @@ PlannedNvmeTier plan_nvme_tier(const EngineOptions& options) {
     return {.path = dir / (artifact.filename().string() + ".context-" + std::to_string(process_id()) + ".tier"), .bytes = bytes};
 }
 
-// What this release of the model serves: one request at a time by default, two lanes on request (text, or text and images with
+// What this release of the model serves: one request at a time by default, up to eight on request (text, or text and images with
 // --vision), plain or MTP decode, INT8 KV, prefix reuse from a Host and NVMe context cache that the
 // context store can persist. Every option
 // a user can set otherwise is refused with what to change.
@@ -172,7 +172,7 @@ void validate(const EngineOptions& options) {
         refuse("drafts with its MTP drafter, or a DFlash2 drafter beside it: use --spec mtp or --spec dflash2 --draft-model DIR");
     }
     if (dflash2 && options.max_concurrency != 1) {
-        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for two lanes)");
+        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for several)");
     }
     // Copy rounds need the MTP verification (--spec mtp, or DFlash2 beside it). With several lanes they run as
     // MTP's own drafts do: in the round of a row that decodes alone (Program::try_speculate); rows that decode
@@ -188,7 +188,7 @@ void validate(const EngineOptions& options) {
         refuse("has no adaptive draft window: remove --adaptive-draft-tokens");
     }
     if (mtp_batch_drafts_requested(spec)) {
-        // It takes at most two lanes, and two already cost more than one (docs/tesla-v100.md).
+        // Two lanes already cost more than one (docs/tesla-v100.md).
         refuse("has no per-batch-width MTP drafts: remove --mtp-batch-drafts");
     }
     if (options.draft_context_rows != 0) {

@@ -6,8 +6,7 @@ decoder that runs in two passes per token (`num_loops = 2`, 44 layer visits tota
 uses a GQA-style attention block and a dense SiLU MLP, and is fully tied to the
 Hugging Face reference for tokenization and numerics. This page documents how to
 build the artifact, how the tokenizer works, and the verification status of the
-port. The work lives on the `nanbeige` feature branch of the repository; the
-upstream PR series (NB-001 … NB-006) is tracked in the backlog.
+port.
 
 ## What it is
 
@@ -52,10 +51,6 @@ the source model's (verified). Like all recipes, `--name` sets the public model 
 does not select kernels; runtime execution is selected from the architecture, configuration
 and actual bindings stored in the artifact.
 
-> The recipe file and the `src/models/nanbeige/` forward are part of this change set
-> (model slice stacked on the tokenizer slice). The pre-built artifact
-> `models/nanbeige43-3b.bf16.ninfer` is produced by the command above.
-
 ## Tokenizer notes
 
 Nanbeige uses the **Metaspace** pre-tokenizer, which is a built-in Hugging Face
@@ -70,10 +65,12 @@ Key semantics:
 - **Byte-level BPE.** The model is byte-level with a byte fallback for unknown
   codepoints. Byte tokens are stored as uppercase-hex strings (`<0x7F>`, `<0xFF>`) with
   `id = byte + 3`.
-- **Whole-text BPE (`split: false`).** Every space (0x20) is replaced with `▁`, a leading
-  `▁` is prepended if the text does not already start with one, and the entire transformed
-  text is treated as a single segment. This means spaces merge across word boundaries and
-  the BPE merges run over the whole text, not per-word.
+- **Whole-text BPE (`split: false`).** Every space (0x20) is replaced with `▁`, and each run of
+  text between control tokens is treated as a single segment. This means spaces merge across word
+  boundaries and the BPE merges run over the whole run, not per-word.
+- **One leading `▁`, at the start of the input only (`prepend_scheme: "first"`).** It is added
+  when the input does not already start with a space or a `▁`. Text after a control token gets
+  none: `<|im_start|>user` encodes as `<|im_start|>`, `user`.
 - **Native pipeline in C++.** The port implements `Pipeline::Nanbeige` in
   `src/models/qwen3_5/frontend/tokenizer.cpp`, mirroring the Hugging Face pipeline so the
   runtime tokenizer is independent of Python.

@@ -40,8 +40,8 @@ The files are in NInfer's native `.ninfer` format. It is not a Transformers chec
 distribution or GGUF file, and it needs NInfer's executables with NemoChonk support: builds without it refuse
 the artifact at startup.
 
-**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only, no
-speculative decoding yet.
+**Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only.
+Speculative decoding with its MTP layer is optional and off by default (see [Limits](#limits)).
 
 ## Performance
 
@@ -51,13 +51,13 @@ sessions with matching results, no thermal throttling:
 
 | | tok/s |
 |---|---:|
-| one stream | **32.4** (36.5 decode on the 400-token answer) |
-| four different questions at once, total | **30.3-30.5** (7.9 each) |
+| one stream | **62.2** (61.7-62.2; 65.1-65.6 decode on the 400-token answer) |
+| four different questions at once, total | **105.7** (105.3-105.7; 26.3-26.4 each) |
 
-TTFT is 0.35-0.8 s for a short prompt. The routed experts were fully resident (3,157 in VRAM, the rest pinned in
-RAM). Four lanes do not add throughput over one yet: their different routes read about 30% of a round's experts
-from RAM over PCIe. Details and the measurements below the engine are in the
-[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-first-figures-2026-12-21).
+TTFT is 0.2-0.6 s for a short prompt. Every routed expert was pinned in RAM, with 4,469 of them cached in VRAM: an
+expert that is routed and not there is copied once, into the place of the one least worth keeping, while the block's mixer still runs.
+With two requests or more, the experts the next block will probably route are copied ahead as well. Details and the measurements below the engine are in the
+[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22).
 
 ## A lossless conversion
 
@@ -78,12 +78,12 @@ encoder (this artifact is text only).
 
 ## Hardware
 
-- **GPU**: one RTX 3090 (24 GB, `sm_86`). About 10 GB of dense weights live on the card, with the attention
-  state and a working area; what is left holds the most-used experts.
-- **Routed experts**: 44.6 GiB, resident: the most-used in VRAM (about 10 GiB), the rest in pinned RAM read
-  over PCIe in place (about 35.6 GiB), moved between the two as routing shifts.
-- **RAM**: 64 GB for every expert to be resident. Windows lets a process pin only about its free memory less 7 to
-  10 GB, so that needs about 47 GB free at startup. With less, the server pins what fits and reads the rest from
+- **GPU**: one RTX 3090 (24 GB, `sm_86`). About 6.1 GB of dense weights live on the card (the 1.5 GiB token
+  embedding is in pinned RAM), with the attention state and a working area; what is left holds the most-used experts.
+- **Routed experts**: 44.6 GiB, all pinned in RAM, with the most-used also in VRAM (about 13 GiB).
+- **RAM**: 64 GB, with about 50 GiB free at startup, for the figures above (close WSL and other large programs); down
+  to about 45 GiB a few experts live in VRAM only, at the same speed. With about 40 GiB free each expert is in VRAM or in RAM instead, which is slower (37 tok/s for one stream, 50 for
+  four). With less, the server pins what fits and reads the rest from
   the model file when they are routed (partial residency, a little slower); when it cannot pin even about
   3.3 GiB beside its headroom it reads every expert through a pinned RAM cache (8 GiB by default, `--expert-cache-mib`), which a 32 GB machine can run.
   The startup log says which mode it chose and why. Keep the files on an NVMe drive.
@@ -101,7 +101,7 @@ encoder (this artifact is text only).
 | Total size | 59,800,478,464 bytes (55.69 GiB) |
 | Container version | 3 |
 | Architecture | `NemoChonkForCausalLM` (text) |
-| Components | text, MTP (one layer; not used by the engine yet) |
+| Components | text, MTP (one layer; used with `--spec mtp`) |
 | Stored objects | 1,114 (1,110 tensors and 4 resources) |
 
 Keep both files in the same folder: the engine reads the `.part-0001` continuation as part of the model.
@@ -148,9 +148,13 @@ onto the model's low, high and max.
 
 ## Limits
 
-- Up to eight requests at once; more wait in the queue. Four at once share about the throughput of one.
+- Up to eight requests at once; more wait in the queue. On an RTX 3090 four at once give about 105 tok/s in total, one
+  alone 62.
 - Text only: the vision encoder is not converted.
-- No speculative decoding yet: the MTP layer is in the artifact but not used.
+- Speculative decoding with the MTP layer is off by default (`--spec mtp --draft-tokens 2` turns it on): on an RTX 3090
+  it gives one stream 63.6-64.6 tok/s instead of 61.0-61.3 on our test prompt (more or less by the text), and four at once 98 in total instead
+  of 102, with the same output. It drafts for one request at a time and needs the experts resident; when
+  they are read from the model file it stays off.
 - No constrained output (JSON schemas, grammars, a required or named `tool_choice`); such requests are refused
   with a message naming Mistral 5.
 

@@ -1,4 +1,5 @@
 #include "models/qwen3_5/state/decoder_state.h"
+#include "ninfer/kv_format.h"
 
 #include "core/paged_kv_storage.h"
 #include "ops/kv_cache/d256_profile.h"
@@ -47,7 +48,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         }
         for (const KvCacheStorage layer : layer_storage) {
             if (!ops::kv_cache_is_int8_family(layer) || !ops::kv_cache_is_int8_family(storage)) {
-                throw std::invalid_argument("a per-layer KV cache mixes only int8, rk8v4 and rk4v4");
+                throw std::invalid_argument("a per-layer KV cache mixes only " + kv_format_names(", ", true));
             }
         }
     }

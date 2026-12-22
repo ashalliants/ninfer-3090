@@ -67,7 +67,8 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 - `ops::rmsnorm` has a 256-thread CTA route for widths in (3072, 8192] that are multiples of 512, which
   takes 6656.
 
-KV is BF16 (`--kv-dtype bf16`). The D128 attention and KV append kernels have no quantized KV format yet.
+The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
+Tree verification requires BF16. The published Glimmer figures below use BF16.
 
 ## Numerics
 
@@ -202,6 +203,19 @@ path's KL divergence against the FP32 reference is 0.000797 at 8 and 16 columns 
 projection split K four ways; split that way, the current kernel gives 0.000765 again, so the change is
 the same sums in another order.
 
+The lane count alone does not change an answer, but two things that come with it do: the draft window
+(the launcher drafts 15/7 at one lane and 7 from three lanes) and requests that decode in the same
+round, with or without DFlash2. Measured on an RTX 3090 (2026-12-22) with four prompts of up to 320
+greedy tokens:
+
+- Asked one at a time, one-lane and four-lane servers with the same draft window gave the same text,
+  and without drafting the same log-probabilities.
+- Asked together, or with DFlash2 on against off, each answer split from the plain one-lane run at some
+  point. At those 16 split tokens the plain run's top two choices were 0 to 0.25 apart in
+  log-probability; over all 1,280 tokens of that run the median gap is 3.62. Before the split no chosen token's log-probability moved by more than 0.17.
+- About 4.5% of the plain run's tokens had a gap under 0.15, so a few hundred tokens usually meet one.
+  A client that needs repeatable greedy text should send its requests one at a time.
+
 The prose figure is not comparable with the 107.1 tok/s measured before the shared-memory tiles. The
 down projection's new sum order changed the greedy answer at a near-tie: the reasoning now counts the
 words and runs to the 1,536-token limit, text DFlash2 predicts well (720 tokens before). The eight chat
@@ -303,7 +317,7 @@ for N requests, and at three or more lanes `--draft-tokens 7 --adaptive-draft-to
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- Quantized KV formats (the D128 attention kernels read BF16 only) and a sliding-window KV ring (every
+- A sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer

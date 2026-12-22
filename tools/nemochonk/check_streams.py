@@ -31,8 +31,8 @@ import os
 import sys
 from pathlib import Path
 
-if os.environ.get("CUDA_VISIBLE_DEVICES", None) != "":
-    sys.exit("check_streams: run with CUDA_VISIBLE_DEVICES= (CPU only)")
+if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("", "-1"):  # Windows cannot set an empty variable
+    sys.exit("check_streams: run with CUDA_VISIBLE_DEVICES=-1 (CPU only)")
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402

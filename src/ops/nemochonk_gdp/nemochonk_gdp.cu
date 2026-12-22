@@ -89,6 +89,12 @@ struct GdpArgs {
     int super_chunks;    // chunk records in the workspace (one superchunk of one long row)
     std::int64_t channels, cq, ck; // C, H*dk, H*n*dk
     float decay_floor, scale;
+    // Per-column snapshots (nemochonk_gdp's `snapshots`; null: none): after column t < snap_columns of a row that
+    // has a later column, its slot's conv window [K-1][C] and recurrent state [H][dv][dk], at
+    // (slot * snap_columns + t).
+    bf16* snap_conv;
+    float* snap_state;
+    int snap_columns;
 };
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -174,6 +180,34 @@ __device__ __forceinline__ void advance_channel(const GdpArgs& a, bf16* conv, st
 #pragma unroll
     for (int j = 0; j < kMaxKernel - 1; ++j) {
         if (j < keep) { conv[static_cast<std::int64_t>(j) * a.channels + ch] = values[j]; }
+    }
+}
+
+// Writes channel ch of the window a row's slot would hold after its first `len` tokens into `dst` ([K-1][C]),
+// reading the old window `conv` (not yet advanced) and the row's inputs.
+__device__ __forceinline__ void snapshot_channel(const GdpArgs& a, const bf16* conv, bf16* dst, std::int64_t ch, int begin,
+                                                 int len) {
+    std::int64_t stride;
+    const bf16* src = channel_src(a, ch, stride);
+    const int keep  = a.kernel - 1;
+    for (int j = 0; j < keep; ++j) {
+        const int tau = len - keep + j;
+        dst[static_cast<std::int64_t>(j) * a.channels + ch] =
+            tau >= 0 ? src[static_cast<std::int64_t>(begin + tau) * stride] : conv[static_cast<std::int64_t>(len + j) * a.channels + ch];
+    }
+}
+
+// The columns of a row that get a snapshot: every one before its last, up to snap_columns.
+__device__ __forceinline__ int snapshot_count(const GdpArgs& a, const RowInfo& row) {
+    return a.snap_state == nullptr ? 0 : min(row.len - 1, a.snap_columns);
+}
+
+// Channel ch's snapshots of a row, before its window is advanced.
+__device__ __forceinline__ void snapshot_windows(const GdpArgs& a, const bf16* conv, std::int64_t ch, const RowInfo& row) {
+    const int count = snapshot_count(a, row);
+    for (int t = 0; t < count; ++t) {
+        bf16* dst = a.snap_conv + (static_cast<std::int64_t>(row.slot) * a.snap_columns + t) * (a.kernel - 1) * a.channels;
+        snapshot_channel(a, conv, dst, ch, row.begin, t + 1);
     }
 }
 
@@ -301,6 +335,18 @@ __global__ void __launch_bounds__(WARPS * 32, 1) gdp_recurrent_kernel(GdpArgs a)
             const int r   = rb * ROWS + warp * kRowsPerWarp + w;
             if (lane == 0 && r < a.dv) { store_out(out, r, d * a.scale); }
         }
+        if (t < snapshot_count(a, row)) {
+            float* snap = a.snap_state + ((static_cast<std::int64_t>(row.slot) * a.snap_columns + t) * a.heads + h) * a.dv * a.dk;
+#pragma unroll
+            for (int w = 0; w < kRowsPerWarp; ++w) {
+                const int r = rb * ROWS + warp * kRowsPerWarp + w;
+                if (r >= a.dv) { continue; }
+#pragma unroll
+                for (int c = 0; c < COLS; ++c) {
+                    if (c * 32 < a.dk) { snap[static_cast<std::int64_t>(r) * a.dk + lane + 32 * c] = s[w][c]; }
+                }
+            }
+        }
         __syncthreads(); // the next token overwrites qk, vv, inv, beta and alpha
     }
 
@@ -325,6 +371,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) gdp_recurrent_kernel(GdpArgs a)
             } else {
                 ch = a.cq + a.ck + static_cast<std::int64_t>(h) * nv + (c - nqk);
             }
+            snapshot_windows(a, conv, ch, row);
             advance_channel(a, conv, ch, row.begin, row.len);
         }
     }
@@ -336,8 +383,9 @@ __global__ void gdp_conv_advance_kernel(GdpArgs a, int skip_short) {
     const std::int64_t ch = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     RowInfo row;
     if (ch >= a.channels || !load_row(a, blockIdx.y, row) || (skip_short && row.len < a.threshold)) { return; }
-    advance_channel(a, a.conv_state + static_cast<std::int64_t>(row.slot) * (a.kernel - 1) * a.channels, ch,
-                    row.begin, row.len);
+    bf16* conv = a.conv_state + static_cast<std::int64_t>(row.slot) * (a.kernel - 1) * a.channels;
+    snapshot_windows(a, conv, ch, row);
+    advance_channel(a, conv, ch, row.begin, row.len);
 }
 
 // ------------------------------------------------------------------------------------------- chunked route
@@ -848,7 +896,7 @@ void nemochonk_gdp(const Tensor& q_in, const Tensor& k_in, const Tensor& v_in, c
                    const Tensor& k_conv, const Tensor& v_conv, const Tensor& decay_in, const Tensor& beta_in,
                    const Tensor& A_log, const Tensor& dt_bias, const NemochonkGdpDims& dims, const Tensor& row_begin,
                    const Tensor& row_slot, std::int32_t max_len, Tensor& conv_states, Tensor& states, Tensor& out,
-                   Tensor& workspace, cudaStream_t stream) {
+                   Tensor& workspace, cudaStream_t stream, const NemochonkGdpSnapshots* snapshots) {
     constexpr const char* op = "nemochonk_gdp";
     check_dims(dims, op);
     const std::int64_t H = dims.heads, dk = dims.key_dim, dv = dims.value_dim, n = dims.householder,
@@ -918,7 +966,37 @@ void nemochonk_gdp(const Tensor& q_in, const Tensor& k_in, const Tensor& v_in, c
         }
     }
 
+    if (snapshots != nullptr) {
+        const Tensor& sc = snapshots->conv;
+        const Tensor& ss = snapshots->states;
+        const std::int64_t columns = sc.ne[2];
+        require(columns >= 1 && columns < kChunkThreshold - 1, op, "snapshots must have 1 to 30 columns");
+        require(sc.ne[0] == channels && sc.ne[1] == K - 1 && sc.ne[3] == slots, op,
+                "snapshots.conv must be [C, K-1, columns, slots] with the slots of conv_states");
+        check_vector(sc, channels * (K - 1) * columns * slots, DType::BF16, op, "snapshots.conv");
+        require(ss.ne[0] == dk * dv && ss.ne[1] == H && ss.ne[2] == columns && ss.ne[3] == slots, op,
+                "snapshots.states must be [dk*dv, H, columns, slots] with the columns of snapshots.conv");
+        check_vector(ss, dk * dv * H * columns * slots, DType::FP32, op, "snapshots.states");
+        // Only the recurrent route writes snapshots: every row must take it.
+        require(max_len <= columns + 1, op, "with snapshots no row may be longer than their columns + 1");
+        for (const Tensor* other : std::initializer_list<const Tensor*>{&conv_states, &states, &out, &sc}) {
+            require(!overlaps(ss, *other), op, "snapshots overlap");
+        }
+        for (const Tensor* other : std::initializer_list<const Tensor*>{&conv_states, &states, &out}) {
+            require(!overlaps(sc, *other), op, "snapshots overlap");
+        }
+        for (const Tensor* other : std::initializer_list<const Tensor*>{&q_in, &k_in, &v_in, &q_conv, &k_conv, &v_conv, &decay_in, &beta_in, &A_log, &dt_bias,
+                                    &row_begin, &row_slot}) {
+            require(!overlaps(sc, *other) && !overlaps(ss, *other), op, "snapshots overlap an input");
+        }
+    }
+
     GdpArgs a{};
+    if (snapshots != nullptr) {
+        a.snap_conv    = static_cast<bf16*>(snapshots->conv.data);
+        a.snap_state   = static_cast<float*>(snapshots->states.data);
+        a.snap_columns = snapshots->conv.ne[2];
+    }
     a.q = static_cast<const bf16*>(q_in.data), a.q_stride = q_in.nb[1] / 2;
     a.k = static_cast<const bf16*>(k_in.data), a.k_stride = k_in.nb[1] / 2;
     a.v = static_cast<const bf16*>(v_in.data), a.v_stride = v_in.nb[1] / 2;
@@ -1038,6 +1116,26 @@ void nemochonk_gdp_zero_slot(Tensor& conv_states, Tensor& states, std::int32_t s
     const std::size_t state_slot = static_cast<std::size_t>(states.nb[3]);
     CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(conv_states.data) + conv_slot * slot, 0, conv_slot, stream));
     CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(states.data) + state_slot * slot, 0, state_slot, stream));
+}
+
+void nemochonk_gdp_restore_column(const NemochonkGdpSnapshots& snapshots, std::int32_t column, std::int32_t slot,
+                                  Tensor& conv_states, Tensor& states, cudaStream_t stream) {
+    constexpr const char* op = "nemochonk_gdp_restore_column";
+    const Tensor& sc = snapshots.conv;
+    const Tensor& ss = snapshots.states;
+    require(sc.dtype == DType::BF16 && ss.dtype == DType::FP32 && sc.is_contiguous() && ss.is_contiguous(), op,
+            "snapshots must be contiguous BF16 conv and FP32 states");
+    require(column >= 0 && column < sc.ne[2] && column < ss.ne[2], op, "column out of range");
+    require(slot >= 0 && slot < sc.ne[3] && slot < ss.ne[3] && slot < conv_states.ne[2] && slot < states.ne[3], op, "slot out of range");
+    const std::size_t conv_slot  = static_cast<std::size_t>(conv_states.nb[2]);
+    const std::size_t state_slot = static_cast<std::size_t>(states.nb[3]);
+    require(static_cast<std::size_t>(sc.nb[2]) == conv_slot && static_cast<std::size_t>(ss.nb[2]) == state_slot, op,
+            "a snapshot column must be one slot's conv window and state");
+    const std::size_t at = static_cast<std::size_t>(slot) * sc.ne[2] + column;
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(conv_states.data) + conv_slot * slot, static_cast<const char*>(sc.data) + conv_slot * at,
+                               conv_slot, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(states.data) + state_slot * slot, static_cast<const char*>(ss.data) + state_slot * at,
+                               state_slot, cudaMemcpyDeviceToDevice, stream));
 }
 
 void nemochonk_gdp_zero_state(Tensor& conv_state, Tensor& state, cudaStream_t stream) {

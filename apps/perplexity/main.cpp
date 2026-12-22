@@ -2,6 +2,7 @@
 #include "evaluation.h"
 
 #include "ninfer/engine.h"
+#include "ninfer/kv_format.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
@@ -86,7 +87,7 @@ std::string usage_text() {
            "        | --kld-base <llama.kld> [--chunks N] [--decode-window T])\n"
            "       [--kld-write <out.kld>]\n"
            "       [--context N] [--stride N] [--device N]\n"
-           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|k8i4|<per-layer runs, e.g. rk4v4x8,int8x8>]\n"
+           "       [--kv-dtype " + ninfer::kv_format_names() + "|<per-layer runs, e.g. rk4v4x8,int8x8>]\n"
            "       [--kv-value-means auto|off|FILE] [--write-kv-value-means FILE]\n"
            "       (--kv-value-means centres rk8v4/rk4v4 values with the model's bundled means\n"
            "        (auto, the default), none (off) or a means file; --write-kv-value-means\n"
@@ -176,24 +177,10 @@ Options parse_options(int argc, char** argv) {
                 std::vector<ninfer::KvCacheStorage> layers = ninfer::parse_kv_layer_spec(dtype);
                 out.kv = layers.size() == 1 ? layers.front() : ninfer::KvCacheStorage::Int8Group64;
                 if (layers.size() > 1) { out.kv_layers = std::move(layers); }
-            } else if (dtype == "bf16") {
-                out.kv = ninfer::KvCacheStorage::BFloat16;
-            } else if (dtype == "int8") {
-                out.kv = ninfer::KvCacheStorage::Int8Group64;
-            } else if (dtype == "fp8") {
-                out.kv = ninfer::KvCacheStorage::Fp8E4M3Row256;
-            } else if (dtype == "rk8v4") {
-                out.kv = ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
-            } else if (dtype == "rk4v4") {
-                out.kv = ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value;
-            } else if (dtype == "nvfp4") {
-                out.kv = ninfer::KvCacheStorage::Nvfp4Group16;
-            } else if (dtype == "k8v4") {
-                out.kv = ninfer::KvCacheStorage::Fp8KeyNvfp4Value;
-            } else if (dtype == "k8i4") {
-                out.kv = ninfer::KvCacheStorage::Int8KeyInt4Value;
+            } else if (const auto storage = ninfer::find_kv_format(dtype)) {
+                out.kv = *storage;
             } else {
-                usage_error("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, nvfp4, k8v4, or k8i4");
+                usage_error("--kv-dtype must be " + ninfer::kv_format_names());
             }
         } else if (option == "--kv-value-means") {
             out.kv_value_means = std::string(value("--kv-value-means"));
@@ -258,31 +245,9 @@ Options parse_options(int argc, char** argv) {
     return out;
 }
 
-std::string kv_name(ninfer::KvCacheStorage value) {
-    switch (value) {
-    case ninfer::KvCacheStorage::BFloat16:
-        return "bf16";
-    case ninfer::KvCacheStorage::Int8Group64:
-        return "int8-g64";
-    case ninfer::KvCacheStorage::Fp8E4M3Row256:
-        return "fp8-e4m3-r256";
-    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rotated-k8g64-v4g32";
-    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rotated-lloyd4g64-v4g32";
-    case ninfer::KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    case ninfer::KvCacheStorage::Int8KeyInt4Value:
-        return "k8i4";
-    }
-    throw std::logic_error("unknown KV dtype");
-}
-
 // The report's KV label: the dtype, or the per-layer spec of a mixed cache.
 std::string kv_label(const Options& options) {
-    return options.kv_layers.empty() ? kv_name(options.kv) : ninfer::format_kv_layer_spec(options.kv_layers);
+    return options.kv_layers.empty() ? std::string(ninfer::kv_format_name(options.kv)) : ninfer::format_kv_layer_spec(options.kv_layers);
 }
 
 std::string safe_component(std::string_view value) {

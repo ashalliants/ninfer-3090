@@ -2,10 +2,10 @@
 //
 // The pure parts of serving DeepSeek-V4.1-Flash: the options it accepts and refuses, the expert cache
 // and host and device fit arithmetic (runtime/engine/dsv4_plan.h), and the host token selection of its
-// Program (models/dsv4/program/host_sampling.h): greedy, top-k, top-p, min-p, penalties, the grammar
+// Program (models/host_sampling.h): greedy, top-k, top-p, min-p, penalties, the grammar
 // mask and seeded reproducibility.
 
-#include "models/dsv4/program/host_sampling.h"
+#include "models/host_sampling.h"
 #include "runtime/engine/dsv4_plan.h"
 
 #include <array>
@@ -22,8 +22,8 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::runtime;
-using ninfer::models::dsv4::sample_host;
-using ninfer::models::dsv4::TokenCounts;
+using ninfer::models::sample_host;
+using ninfer::models::TokenCounts;
 
 int failures = 0;
 
@@ -175,13 +175,13 @@ void greedy_selection() {
     const std::array<std::uint32_t, 1> mask{(1U << 1) | (1U << 3) | (1U << 4)};
     check(sample_host(logits, greedy, {}, mask, rng) == 3, "the grammar mask excludes unlicensed tokens");
     const std::array<std::uint32_t, 1> none{0};
-    check(sample_host(logits, greedy, {}, none, rng) == ninfer::models::dsv4::kNoLicensedToken, "an empty mask licenses nothing");
+    check(sample_host(logits, greedy, {}, none, rng) == ninfer::models::kNoLicensedToken, "an empty mask licenses nothing");
     // A corrupt licensed logit fails the row; the same value under the mask does not matter.
     auto bad = logits;
     bad[1]   = std::numeric_limits<float>::quiet_NaN();
-    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::dsv4::kNonFiniteLogit, "a NaN logit is a numerical failure");
+    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::kNonFiniteLogit, "a NaN logit is a numerical failure");
     bad[1] = std::numeric_limits<float>::infinity();
-    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::dsv4::kNonFiniteLogit, "a +inf logit is a numerical failure");
+    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::kNonFiniteLogit, "a +inf logit is a numerical failure");
     const std::array<std::uint32_t, 1> without_one{~(1U << 1)};
     check(sample_host(bad, greedy, {}, without_one, rng) == 2, "a corrupt logit the grammar excludes is ignored");
     TokenCounts generated{{2, 3}};

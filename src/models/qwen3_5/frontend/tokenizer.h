@@ -136,7 +136,7 @@ struct BoundaryEncodedText {
 // its chat template makes redundant), so it loads as Inkling2 too. Qwen4 (Qwen4's tiktoken-derived tokenizer): Qwen's split regex and byte level
 // with no normalizer (no NFC), and BPE with ignore_merges, like Inkling2. Tekken (Mistral 5 NemoChonk, from its
 // tekken.json): Inkling2's pipeline with Tekken's word regex (no contractions, digits in threes from the right).
-// Nanbeige: no normalizer, then a Metaspace pre-tokenizer (spaces become U+2581, prepended to the first character)
+// Nanbeige: no normalizer, then a Metaspace pre-tokenizer (spaces become U+2581, plus one at the start of the input)
 // and BPE with byte_fallback over the whole text as one word; the TemplateProcessing post-processor is accepted and
 // ignored (the chat template owns the role markers). Anything else is refused when the tokenizer is loaded.
 enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4, Tekken, Nanbeige };

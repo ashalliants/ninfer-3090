@@ -106,6 +106,54 @@ __global__ void __launch_bounds__(kBlock) wide_write_kernel(float* __restrict__ 
     }
 }
 
+__global__ void copy_columns_kernel(const __nv_bfloat16* __restrict__ a, int a_cols, const __nv_bfloat16* __restrict__ b,
+                                    int b_cols, const std::int32_t* __restrict__ src_index,
+                                    const std::int32_t* __restrict__ dst_index, __nv_bfloat16* __restrict__ dst, int dst_cols,
+                                    int dim) {
+    const int i   = blockIdx.x;
+    const int src = src_index[i];
+    const int to  = dst_index != nullptr ? dst_index[i] : i;
+    const __nv_bfloat16* from;
+    if (src >= 0) {
+        if (src >= a_cols) { __trap(); }
+        from = a + static_cast<std::int64_t>(src) * dim;
+    } else {
+        if (-1 - src >= b_cols) { __trap(); }
+        from = b + static_cast<std::int64_t>(-1 - src) * dim;
+    }
+    if (to < 0 || to >= dst_cols) { __trap(); }
+    __nv_bfloat16* out = dst + static_cast<std::int64_t>(to) * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) { out[d] = from[d]; }
+}
+
+constexpr int kProbabilityThreads = 1024;
+
+__global__ void __launch_bounds__(kProbabilityThreads)
+    pick_probability_kernel(const float* __restrict__ logits, int vocab, const std::int32_t* __restrict__ ids, float* __restrict__ probability) {
+    __shared__ float part[kProbabilityThreads / 32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x / 32;
+    const float* x = logits + static_cast<std::int64_t>(blockIdx.x) * vocab;
+    const int id   = ids[blockIdx.x];
+    if (id < 0 || id >= vocab) { __trap(); }
+    // The block's reduction of every thread's v, for all threads.
+    const auto reduce = [&](float v, auto op) {
+        for (int offset = 16; offset > 0; offset >>= 1) { v = op(v, __shfl_xor_sync(0xffffffffu, v, offset)); }
+        __syncthreads();
+        if (lane == 0) { part[warp] = v; }
+        __syncthreads();
+        v = part[0];
+        for (int w = 1; w < warps; ++w) { v = op(v, part[w]); }
+        return v;
+    };
+    float top = -INFINITY;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) { top = fmaxf(top, x[i]); }
+    top       = reduce(top, [](float a, float b) { return fmaxf(a, b); });
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) { sum += expf(x[i] - top); }
+    sum = reduce(sum, [](float a, float b) { return a + b; });
+    if (threadIdx.x == 0) { probability[blockIdx.x] = expf(x[id] - top) / sum; }
+}
+
 void require(bool ok, const char* op, const char* what) {
     if (!ok) { throw std::invalid_argument(std::string(op) + ": " + what); }
 }
@@ -200,6 +248,42 @@ void nemochonk_wide_write(Tensor& streams, const Tensor& update, const Tensor& w
         wide_write_kernel<<<grid, kBlock, 0, stream>>>(s, static_cast<const float*>(update.data), wl, rl, max_forget,
                                                        dim, nstreams, tokens);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nemochonk_copy_columns(const Tensor& a, const Tensor& b, const Tensor& src_index, const Tensor* dst_index, Tensor& dst,
+                            cudaStream_t stream) {
+    constexpr const char* op = "nemochonk_copy_columns";
+    const auto matrix = [&](const Tensor& t, const char* what) {
+        require(t.dtype == DType::BF16 && t.data != nullptr && t.is_contiguous() && t.ne[2] == 1 && t.ne[3] == 1, op, what);
+        require(t.ne[0] == dst.ne[0], op, "a, b and dst must have one D");
+    };
+    matrix(dst, "dst must be contiguous BF16 [D, columns]");
+    matrix(a, "a must be contiguous BF16 [D, columns]");
+    matrix(b, "b must be contiguous BF16 [D, columns]");
+    const std::int64_t n = src_index.ne[0];
+    require(n >= 1 && n <= 65535 && contiguous_vector(src_index, DType::I32, n), op, "src_index must be contiguous I32 [n], 1 <= n <= 65535");
+    require(dst_index == nullptr || contiguous_vector(*dst_index, DType::I32, n), op, "dst_index must be contiguous I32 [n]");
+    require(!overlaps(dst, a) && !overlaps(dst, b) && !overlaps(dst, src_index) && (dst_index == nullptr || !overlaps(dst, *dst_index)), op,
+            "dst must not overlap a, b or the indices");
+    copy_columns_kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a.data), a.ne[1], static_cast<const __nv_bfloat16*>(b.data), b.ne[1],
+        static_cast<const std::int32_t*>(src_index.data), dst_index != nullptr ? static_cast<const std::int32_t*>(dst_index->data) : nullptr,
+        static_cast<__nv_bfloat16*>(dst.data), dst.ne[1], dst.ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nemochonk_pick_probability(const Tensor& logits, const Tensor& ids, Tensor& probability, cudaStream_t stream) {
+    constexpr const char* op   = "nemochonk_pick_probability";
+    const std::int64_t columns = logits.ne[1];
+    require(logits.dtype == DType::FP32 && logits.data != nullptr && logits.is_contiguous() && logits.ne[2] == 1 && logits.ne[3] == 1, op,
+            "logits must be contiguous FP32 [V, T]");
+    require(logits.ne[0] >= 1 && columns >= 1 && columns <= 65535, op, "V must be positive and T in [1, 65535]");
+    require(contiguous_vector(ids, DType::I32, columns), op, "ids must be contiguous I32 [T]");
+    require(contiguous_vector(probability, DType::FP32, columns), op, "probability must be contiguous FP32 [T]");
+    require(!overlaps(probability, logits) && !overlaps(probability, ids), op, "probability must not overlap the inputs");
+    pick_probability_kernel<<<static_cast<unsigned>(columns), kProbabilityThreads, 0, stream>>>(
+        static_cast<const float*>(logits.data), logits.ne[0], static_cast<const std::int32_t*>(ids.data), static_cast<float*>(probability.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

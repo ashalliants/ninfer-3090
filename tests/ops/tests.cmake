@@ -63,6 +63,11 @@ ninfer_add_op_test(ninfer_nemochonk_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_moe.cpp"
   LIBRARIES ninfer_ops)
 
+# NemoChonk's coded dense matrices (nemochonk_linear.h) against the BF16 linears and head they replace, bit for bit.
+ninfer_add_op_test(ninfer_nemochonk_linear_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_linear.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: NemoChonk's DSA FP64 oracles and FP8 codec (nemochonk_dsa_ref.h) against the Python reference's golden
 # vectors (tools/nemochonk/emit_dsa_golden.py).
 ninfer_add_op_test(ninfer_nemochonk_dsa_reference_test NEEDS_SOURCE_DIR
@@ -87,6 +92,11 @@ ninfer_add_op_test(ninfer_nemochonk_gdp_test
 # the Qwen3.8-Flash-Next GGUF packs (a table in the test mirrors their tensor allocations).
 ninfer_add_op_test(ninfer_ggml_linear_registry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear_registry.cpp"
+  LIBRARIES ninfer_core)
+
+# Host-only: every card's profile and column-route tables, whichever card the build serves.
+ninfer_add_op_test(ninfer_card_profile_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_card_profile.cpp"
   LIBRARIES ninfer_core)
 
 # Host-only: the GGML linears' affine Q4_K/Q5_K arithmetic (ggml_linear_emulation.h, both routes)

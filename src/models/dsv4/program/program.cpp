@@ -68,7 +68,12 @@ Program::Program(std::unique_ptr<BatchedForward> owned, BatchedForward* forward,
                                     " sequences");
     }
     slots_.resize(static_cast<std::size_t>(lanes));
-    host_logits_.resize(static_cast<std::size_t>(options_.token_domain) * slots_.size());
+    draft_tokens_ = options_.draft_tokens;
+    if (draft_tokens_ > forward_->max_drafts() || draft_tokens_ + 1 > kMaxRowTokens) {
+        throw std::invalid_argument(options_.model_name + " program: " + std::to_string(draft_tokens_) + " drafts a round, but the forward takes " +
+                                    std::to_string(std::min(forward_->max_drafts(), kMaxRowTokens - 1)));
+    }
+    host_logits_.resize(static_cast<std::size_t>(options_.token_domain) * slots_.size() * (draft_tokens_ + 1));
     mask_words_.resize((options_.token_domain + 31U) / 32U);
 }
 
@@ -226,6 +231,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& plan, runtime::
     l.base     = plan.impl_;
     l.extent   = std::min(options_.max_context, base.summary.prompt_tokens + base.summary.effective_output_tokens);
     l.admitted = Clock::now();
+    draft_policy_.content_changed();
     l.epoch    = ++epoch_;
     binding_     = slot;
     out.reserved = true;
@@ -360,8 +366,8 @@ void Program::run_forward(std::span<const SlotRun> runs) {
     for (const SlotRun& run : runs) { slots_[run.slot].lane.state_tokens = static_cast<std::uint32_t>(run.to); }
 }
 
-TokenId Program::sample_row(std::uint32_t slot, std::size_t row, runtime::TokenMaskProvider* masks, bool& constraint_failed,
-                            bool& numerical_failure) {
+TokenId Program::sample_row(std::uint32_t slot, std::size_t row, std::size_t column, const TokenCounts& generated,
+                            runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure) {
     Lane& l = slots_[slot].lane;
     std::span<const std::uint32_t> mask;
     constraint_failed = false;
@@ -372,8 +378,8 @@ TokenId Program::sample_row(std::uint32_t slot, std::size_t row, runtime::TokenM
         constraint_failed = (dead & 1U) != 0;
         mask              = mask_words_;
     }
-    const std::span<const float> logits(host_logits_.data() + row * options_.token_domain, options_.token_domain);
-    const TokenId token = sample_host(logits, l.base->sampling, l.generated, mask, l.rng);
+    const std::span<const float> logits(host_logits_.data() + column * options_.token_domain, options_.token_domain);
+    const TokenId token = sample_host(logits, l.base->sampling, generated, mask, l.rng);
     if (token == kNonFiniteLogit) {
         numerical_failure = true; // the Engine ends the request with a numerical failure
         return 0;
@@ -388,24 +394,167 @@ TokenId Program::sample_row(std::uint32_t slot, std::size_t row, runtime::TokenM
 }
 
 PendingBatch Program::open_pending(std::span<const std::uint32_t> slots, std::span<const TokenId> tokens, std::span<const bool> constraint_failed,
-                                   std::span<const bool> numerical, runtime::ExecutionTiming timing) {
+                                   std::span<const bool> numerical, runtime::ExecutionTiming timing, std::uint32_t stride,
+                                   std::span<const std::int32_t> counts) {
     pending_      = ++transaction_;
     pending_rows_ = slots.size();
     PendingBatch batch;
     batch.owner_       = this;
     batch.transaction_ = pending_;
     batch.rows_        = slots.size();
+    batch.stride_      = stride;
     batch.timing_      = timing;
+    std::copy(tokens.begin(), tokens.end(), batch.tokens_.begin());
     for (std::size_t r = 0; r < slots.size(); ++r) {
-        pending_slots_[r]                 = slots[r];
-        batch.slots_[r]                   = slots[r];
-        batch.tokens_[r]                  = tokens[r];
-        batch.constraint_failed_[r]       = constraint_failed[r];
-        batch.token_domain_failed_[r]     = numerical[r];
-        slots_[slots[r]].lane.pending_token = tokens[r];
-        slots_[slots[r]].lane.phase         = Phase::Pending;
+        const std::size_t count       = counts.empty() ? 1 : static_cast<std::size_t>(counts[r]);
+        pending_slots_[r]             = slots[r];
+        batch.slots_[r]               = slots[r];
+        batch.counts_[r]              = static_cast<std::int32_t>(count);
+        batch.constraint_failed_[r]   = constraint_failed[r];
+        batch.token_domain_failed_[r] = numerical[r];
+        Lane& l                       = slots_[slots[r]].lane;
+        l.pending_tokens.assign(tokens.begin() + static_cast<std::ptrdiff_t>(r * stride),
+                                tokens.begin() + static_cast<std::ptrdiff_t>(r * stride + count));
+        l.phase = Phase::Pending;
     }
     return batch;
+}
+
+PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, std::span<const runtime::RoundBudget> budgets,
+                                         runtime::TokenMaskProvider* masks, Clock::time_point start) {
+    const std::uint32_t K      = draft_tokens_;
+    const std::uint32_t stride = K + 1;
+    const std::size_t B        = slots.size();
+    // Each row's drafts: none under a grammar (its masks would have to follow the drafts) or when the budget or the
+    // context leaves room for one token only.
+    std::array<std::uint32_t, kMaximumConcurrency> depth{};
+    std::array<std::int32_t, kMaximumConcurrency> draft_slots{}, draft_next{};
+    std::size_t drafting = 0;
+    // The draft call takes one depth for all its rows: what the deepest row wants, but no more than the context leaves
+    // every row, since the forward runs each step for each row.
+    std::uint32_t wanted = 0, fits = K;
+    for (std::size_t r = 0; r < B; ++r) {
+        const Lane& l       = slots_[slots[r]].lane;
+        const auto room     = static_cast<std::uint32_t>(options_.max_context - std::min<std::size_t>(options_.max_context, l.state_tokens + 1ULL));
+        const bool grammar  = masks != nullptr && masks->constrained(r);
+        depth[r]            = grammar ? 0 : std::min({K, budgets[r].generated_tokens_remaining - 1, room});
+        if (depth[r] != 0) {
+            draft_slots[drafting] = static_cast<std::int32_t>(slots[r]);
+            draft_next[drafting]  = l.history.back();
+            ++drafting;
+            wanted = std::max(wanted, depth[r]);
+            fits   = std::min(fits, room);
+        }
+    }
+    const std::uint32_t steps = std::min(wanted, fits);
+    for (std::uint32_t& d : depth) { d = std::min(d, steps); }
+    std::array<std::int32_t, kMaximumConcurrency * kMaxRowTokens> drafts{};
+    std::array<float, kMaximumConcurrency * kMaxRowTokens> probability{};
+    const std::uint64_t warmups = forward_->warmup_calls();
+    runtime::ExecutionTiming timing;
+    const auto wait = Clock::now();
+    if (drafting != 0) {
+        named(options_.model_name, [&] {
+            forward_->draft(std::span<const std::int32_t>(draft_slots.data(), drafting), std::span<const std::int32_t>(draft_next.data(), drafting),
+                            static_cast<std::int32_t>(steps), drafts.data(), probability.data());
+        });
+    }
+    // The verify rows: each lane's last committed token, then its drafts.
+    std::array<std::vector<std::int32_t>, kMaximumConcurrency> row_tokens;
+    std::array<ForwardRow, kMaximumConcurrency> rows{};
+    std::size_t columns = 0;
+    for (std::size_t r = 0, d = 0; r < B; ++r) {
+        Slot& s = slots_[slots[r]];
+        Lane& l = s.lane;
+        row_tokens[r].assign(1, l.history.back());
+        if (depth[r] != 0) {
+            float joint        = 1.0F;
+            std::uint32_t kept = 0;
+            while (kept < depth[r] && (joint *= probability[d * steps + kept]) >= options_.draft_min_joint) { ++kept; }
+            depth[r] = kept;
+            row_tokens[r].insert(row_tokens[r].end(), drafts.begin() + static_cast<std::ptrdiff_t>(d * steps),
+                                 drafts.begin() + static_cast<std::ptrdiff_t>(d * steps + depth[r]));
+            ++d;
+        }
+        // As run_forward: running from the frontier rewrites the state after it.
+        std::erase_if(s.checkpoints, [&](const HeldCheckpoint& checkpoint) { return checkpoint.position > l.state_tokens; });
+        s.held.resize(std::min<std::size_t>(s.held.size(), l.state_tokens));
+        rows[r]     = {.slot = static_cast<std::int32_t>(slots[r]), .start = static_cast<std::int32_t>(l.state_tokens), .tokens = row_tokens[r]};
+        l.verifying = true;
+        columns += row_tokens[r].size();
+    }
+    named(options_.model_name, [&] {
+        (void)forward_->verify(std::span<const ForwardRow>(rows.data(), B));
+        forward_->read_logits(columns, options_.token_domain, host_logits_.data());
+    });
+    timing.device_wait_ns = elapsed_ns(wait);
+    // Each row's columns in order: accept the next draft while the sample equals it.
+    std::array<TokenId, kMaximumConcurrency * kMaxRowTokens> tokens{};
+    std::array<std::int32_t, kMaximumConcurrency> counts{};
+    std::array<bool, kMaximumConcurrency> failed{}, numerical{};
+    for (std::size_t r = 0, column = 0; r < B; ++r) {
+        Lane& l              = slots_[slots[r]].lane;
+        TokenCounts counted  = depth[r] != 0 ? l.generated : TokenCounts{};
+        const TokenCounts& g = depth[r] != 0 ? counted : l.generated;
+        std::uint32_t taken  = 0;
+        for (std::uint32_t c = 0; c <= depth[r]; ++c) {
+            const TokenId token = sample_row(slots[r], r, column + c, g, masks, failed[r], numerical[r]);
+            tokens[r * stride + c] = token;
+            ++taken;
+            if (failed[r] || numerical[r] || c == depth[r] || token != row_tokens[r][c + 1]) { break; }
+            ++counted[token];
+        }
+        counts[r] = static_cast<std::int32_t>(taken);
+        column += row_tokens[r].size();
+        if (depth[r] != 0) {
+            ++l.spec_rounds;
+            l.spec_drafted += depth[r];
+            l.spec_accepted += taken - 1;
+            if (l.accepted_per_position.size() < K) { l.accepted_per_position.resize(K); }
+            for (std::uint32_t k = 0; k + 1 < taken; ++k) { ++l.accepted_per_position[k]; }
+        }
+    }
+    timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
+    const double seconds  = seconds_between(start, Clock::now());
+    for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
+    if (drafting != 0 && forward_->warmup_calls() == warmups) {
+        double licensed = 0;
+        for (std::size_t r = 0; r < B; ++r) { licensed += counts[r]; }
+        draft_policy_.observe(B, true, seconds * 1e3, licensed);
+    }
+    return open_pending(slots, std::span<const TokenId>(tokens.data(), B * stride), std::span<const bool>(failed.data(), B),
+                        std::span<const bool>(numerical.data(), B), timing, stride, std::span<const std::int32_t>(counts.data(), B));
+}
+
+void Program::keep_verified(std::uint32_t slot, std::uint32_t kept) {
+    Slot& s = slots_[slot];
+    Lane& l = s.lane;
+    if (!l.verifying) { return; }
+    l.verifying = false;
+    try {
+        named(options_.model_name, [&] { forward_->keep(static_cast<std::int32_t>(slot), static_cast<std::int32_t>(kept)); });
+    } catch (...) {
+        drop_held(slot);
+        throw;
+    }
+    // The kept columns' inputs: the last committed token and the accepted drafts before the last licensed token.
+    s.held.insert(s.held.end(), l.history.begin() + static_cast<std::ptrdiff_t>(l.state_tokens),
+                  l.history.begin() + static_cast<std::ptrdiff_t>(l.state_tokens + kept));
+    l.state_tokens += kept;
+}
+
+SpeculativeStats Program::speculative(std::uint32_t slot) const {
+    const Lane& l = slots_[slot].lane;
+    SpeculativeStats out;
+    if (draft_tokens_ == 0) { return out; }
+    out.backend               = SpeculativeBackend::Mtp;
+    out.enabled               = true;
+    out.draft_window          = draft_tokens_;
+    out.rounds                = l.spec_rounds;
+    out.drafted_tokens        = l.spec_drafted;
+    out.accepted_tokens       = l.spec_accepted;
+    out.accepted_per_position = l.accepted_per_position;
+    return out;
 }
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing,
@@ -446,7 +595,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
         if (out.complete) {
             named(options_.model_name, [&] { forward_->read_logits(1, options_.token_domain, host_logits_.data()); });
             bool failed = false, numerical = false;
-            const TokenId token = sample_row(slot, 0, masks, failed, numerical);
+            const TokenId token = sample_row(slot, 0, 0, l.generated, masks, failed, numerical);
             out.pending.emplace(open_pending(std::span<const std::uint32_t>(&slot, 1), std::span<const TokenId>(&token, 1),
                                              std::span<const bool>(&failed, 1), std::span<const bool>(&numerical, 1), out.timing));
         }
@@ -491,23 +640,35 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
     }
     const std::span<const std::uint32_t> slots(row_slots.data(), sequences.size());
     try {
+        if (draft_tokens_ != 0 && (!options_.adaptive_drafting || (slots.size() <= options_.drafting_rows && draft_policy_.draft(slots.size())))) {
+            return decode_speculative(slots, budgets, masks, start);
+        }
         runtime::ExecutionTiming timing;
-        const auto wait = Clock::now();
+        const auto wait             = Clock::now();
+        const std::uint64_t warmups = forward_->warmup_calls();
         run_forward(std::span<const SlotRun>(runs.data(), sequences.size()));
         named(options_.model_name, [&] { forward_->read_logits(sequences.size(), options_.token_domain, host_logits_.data()); });
         timing.device_wait_ns = elapsed_ns(wait);
         std::array<TokenId, kMaximumConcurrency> tokens{};
         std::array<bool, kMaximumConcurrency> failed{}, numerical{};
-        for (std::size_t r = 0; r < slots.size(); ++r) { tokens[r] = sample_row(slots[r], r, masks, failed[r], numerical[r]); }
+        for (std::size_t r = 0; r < slots.size(); ++r) {
+            tokens[r] = sample_row(slots[r], r, r, slots_[slots[r]].lane.generated, masks, failed[r], numerical[r]);
+        }
         timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
         const double seconds  = seconds_between(start, Clock::now());
         for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
+        if (draft_tokens_ != 0 && forward_->warmup_calls() == warmups) {
+            draft_policy_.observe(slots.size(), false, seconds * 1e3, static_cast<double>(slots.size()));
+        }
         return open_pending(slots, std::span<const TokenId>(tokens.data(), slots.size()), std::span<const bool>(failed.data(), slots.size()),
                             std::span<const bool>(numerical.data(), slots.size()), timing);
     } catch (...) {
         if (failed_timing != nullptr) { failed_timing->submit_host_ns += elapsed_ns(start); }
         pending_ = 0;
-        for (const std::uint32_t slot : slots) { release_slot(slot); }
+        for (const std::uint32_t slot : slots) {
+            if (slots_[slot].lane.verifying) { drop_held(slot); } // the forward ran past the held sequence
+            release_slot(slot);
+        }
         throw;
     }
 }
@@ -596,9 +757,9 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
                 release_all();
                 throw std::logic_error(options_.model_name + ": pending decision is invalid");
             }
-        } else if (d.accepted_tokens != 1) {
+        } else if (d.accepted_tokens < 1 || d.accepted_tokens > slots_[pending.slots_[r]].lane.pending_tokens.size()) {
             release_all();
-            throw std::logic_error(options_.model_name + ": a row commits exactly one token");
+            throw std::logic_error(options_.model_name + ": a row commits 1 to its licensed tokens");
         }
     }
     CommitResult out;
@@ -607,15 +768,33 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         const auto& d            = decisions[r];
         const std::uint32_t slot = pending.slots_[r];
         Lane& l                  = slots_[slot].lane;
+        out.rows[r].speculative_counters.rounds          = l.spec_rounds;
+        out.rows[r].speculative_counters.drafted_tokens  = l.spec_drafted;
+        out.rows[r].speculative_counters.accepted_tokens = l.spec_accepted;
         if (d.cancelled || d.failed) {
+            // The verify row's state keeps only its first column (the committed token it ran), so the slot's held
+            // sequence stays usable; a device fault there drops it instead.
+            try {
+                keep_verified(slot, 1);
+            } catch (...) {
+            }
+            out.rows[r].speculative = speculative(slot);
             out.rows[r].timings     = timings(slot);
             out.rows[r].disposition = d.failed ? runtime::CommitDisposition::FailedReleased : runtime::CommitDisposition::CancelledReleased;
             release_slot(slot);
             continue;
         }
         if (l.history.size() == l.prompt_tokens) { l.first_token_seconds = seconds_between(l.admitted, Clock::now()); }
-        l.history.push_back(l.pending_token);
-        ++l.generated[l.pending_token];
+        for (std::uint32_t t = 0; t < d.accepted_tokens; ++t) {
+            l.history.push_back(l.pending_tokens[t]);
+            ++l.generated[l.pending_tokens[t]];
+        }
+        try {
+            keep_verified(slot, d.accepted_tokens);
+        } catch (...) {
+            release_all();
+            throw;
+        }
         l.phase                 = d.terminal ? Phase::Finishable : Phase::Decode;
         out.rows[r].disposition = d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
         out.rows[r].timings     = timings(slot);
@@ -630,7 +809,11 @@ DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
     pending.owner_ = nullptr;
     pending_       = 0;
     out.row_count  = pending.rows_;
-    for (std::size_t r = 0; r < pending.rows_; ++r) { release_slot(pending.slots_[r]); }
+    for (std::size_t r = 0; r < pending.rows_; ++r) {
+        // A verify row the forward was not cut back from: the slot's state is past its held sequence.
+        if (slots_[pending.slots_[r]].lane.verifying) { drop_held(pending.slots_[r]); }
+        release_slot(pending.slots_[r]);
+    }
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
 }
@@ -638,7 +821,8 @@ DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
 FinishResult Program::finish(SequenceHandle sequence) noexcept {
     FinishResult out;
     if (!valid(sequence) || slots_[sequence.slot_].lane.phase != Phase::Finishable || in_pending(sequence.slot_)) { return out; }
-    out.timings = timings(sequence.slot_);
+    out.timings     = timings(sequence.slot_);
+    out.speculative = speculative(sequence.slot_);
     release_slot(sequence.slot_);
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
@@ -647,7 +831,8 @@ FinishResult Program::finish(SequenceHandle sequence) noexcept {
 AbortResult Program::abort(SequenceHandle sequence) noexcept {
     AbortResult out;
     if (!valid(sequence) || in_pending(sequence.slot_)) { return out; }
-    out.timings = timings(sequence.slot_);
+    out.timings     = timings(sequence.slot_);
+    out.speculative = speculative(sequence.slot_);
     try {
         forward_->synchronize();
     } catch (...) {

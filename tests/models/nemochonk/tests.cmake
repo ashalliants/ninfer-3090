@@ -74,9 +74,9 @@ if(ninfer_torch_missing)
   message(STATUS "ninfer_nemochonk_fixture not registered: ${NINFER_TORCH_PYTHON} cannot import torch and safetensors (set NINFER_TORCH_PYTHON)")
 else()
   set(ninfer_nemochonk_fixture_dir "${CMAKE_BINARY_DIR}/nemochonk_fixture")
-  # CUDA_VISIBLE_DEVICES empty: the generator refuses to run with a GPU visible (the reference is CPU only).
+  # CUDA_VISIBLE_DEVICES=-1 (Windows cannot set an empty one): the generator refuses to run with a GPU visible (the reference is CPU only).
   add_test(NAME ninfer_nemochonk_fixture
-    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1
+    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1
       ${NINFER_TORCH_PYTHON} -m tools.nemochonk.make_runtime_fixture --out ${ninfer_nemochonk_fixture_dir}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(ninfer_nemochonk_fixture PROPERTIES FIXTURES_SETUP nemochonk_fixture)
@@ -93,7 +93,7 @@ else()
   set_property(TEST ninfer_nemochonk_forward_test APPEND PROPERTY ENVIRONMENT NINFER_NEMOCHONK_DUMP_STREAMS=${ninfer_nemochonk_streams})
   set_tests_properties(ninfer_nemochonk_forward_test PROPERTIES FIXTURES_SETUP nemochonk_streams)
   add_test(NAME ninfer_nemochonk_streams_check
-    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1
+    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1
       ${NINFER_TORCH_PYTHON} -m tools.nemochonk.check_streams --fixture ${ninfer_nemochonk_fixture_dir}
       --streams ${ninfer_nemochonk_streams}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

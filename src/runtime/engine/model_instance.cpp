@@ -71,7 +71,7 @@ void validate_relaxed_drafting(const EngineOptions& options) {
 
 namespace {
 // Inkling-2's batched decode takes up to kMaximumInkling2Concurrency requests, DeepSeek-V4.1-Flash and NemoChonk
-// kMaximumDraftingConcurrency (their single-lane plans then refuse more than one), and the Qwen3.5 family kMaximumConcurrency (Flash-Next caps its own at two).
+// kMaximumDraftingConcurrency (their single-lane plans then refuse more than one), and the Qwen3.5 family kMaximumConcurrency (Flash-Next and Qwen4 cap their own at eight).
 // Qwen3.5-family startup refines the 16 (rounds above eight lanes must draft nothing).
 std::uint32_t max_concurrency_for(const EngineOptions& options) {
     if (artifact_is_inkling2(options.artifact_path)) { return kMaximumInkling2Concurrency; }
