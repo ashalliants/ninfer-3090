@@ -352,11 +352,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .draft_context_rows = plan.draft_context_rows,
                                          .mtp_plain_rounds   = mtp_plain_rounds(plan),
                                          .draft_tree         = plan.draft_tree,
-                                         .lookup_width =
-                                             plan.speculative_backend == SpeculativeBackend::None &&
-                                                     plan.ngram_draft_tokens
-                                                 ? plan.ngram_draft_tokens + 1U
-                                                 : 0U});
+                                         .lookup_width       = standalone_lookup_width(plan)});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -713,8 +709,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if (!plan.causal_scoring) {
-        if (plan.speculative_backend == SpeculativeBackend::None && plan.ngram_draft_tokens) {
-            const auto width = static_cast<std::int32_t>(plan.ngram_draft_tokens + 1);
+        if (const auto lookup_columns = standalone_lookup_width(plan)) {
+            const auto width = static_cast<std::int32_t>(lookup_columns);
             WorkspaceLayoutBuilder lookup;
             matrix(lookup, DType::BF16, dimension(config.hidden_size), width);
             target_body(lookup, 1, width, qwen3_5::TextPhase::Verify, GdnWorkspacePath::Snapshot, 1,

@@ -217,12 +217,19 @@ replay_record_width(SpeculativeBackend backend, std::uint32_t verify_drafts, boo
     return causal_scoring && scoring_decode_window >= 2 ? scoring_decode_window : 0U;
 }
 
+// Standalone lookup uses the ordinary frame and has no speculative round shapes.
+[[nodiscard]] inline std::uint32_t standalone_lookup_width(const SequencePlanImpl& plan) noexcept {
+    return plan.speculative_backend == SpeculativeBackend::None && plan.ngram_draft_tokens != 0
+               ? plan.ngram_draft_tokens + 1U
+               : 0U;
+}
+
 // The widest forward pass a pipeline stage boundary carries: prefill columns, or every lane's
 // verification columns. Sizes the boundary links and the scratch each stage needs around its layers.
 [[nodiscard]] inline std::uint64_t stage_boundary_columns(const SequencePlanImpl& plan) noexcept {
+    const auto width = std::max(max_verify_drafts(plan.round_shapes) + 1U, standalone_lookup_width(plan));
     return std::max<std::uint64_t>(std::min(plan.prefill_chunk, plan.capacity),
-                                   static_cast<std::uint64_t>(plan.max_concurrency) *
-                                       (max_verify_drafts(plan.round_shapes) + 1U));
+                                   static_cast<std::uint64_t>(plan.max_concurrency) * width);
 }
 
 // How many of the masked draft's feature layers pipeline stage `stage` owns. Zero for stage 0, which
