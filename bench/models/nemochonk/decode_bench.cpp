@@ -16,7 +16,7 @@
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
 // rounds as CUDA graphs. Every record is pinned with the frames as a device-run cache of them, or with --exclusive (or when
-// too few can be pinned) a record is in a frame or in RAM. --routes (resident) writes every decode round's routed ids,
+// too few can be pinned) a record is in a frame or in RAM. --routes (resident, without --mtp) writes every decode round's routed ids,
 // warm-up included, for offline studies of the frame policy: I32 header [banks, experts, top_k, lanes], then
 // [banks][lanes][top_k] a round. --bf16 keeps every dense matrix as BF16; --digest prints a digest of every logit, to
 // compare two builds or placements bit for bit.
@@ -111,6 +111,8 @@ Args parse(int argc, char** argv) {
     if (a.lanes < 1 || a.lanes > nc::kMaxSlots) { throw std::invalid_argument("--lanes must be 1 to 8"); }
     if (a.verify != 0 && (a.lanes != 1 || !a.resident || a.verify > nc::kMaxDrafts + 1)) { throw std::invalid_argument("--verify T takes one lane, resident experts and T of 1 to 5"); }
     if (a.mtp != 0 && (!a.resident || a.mtp > nc::kMaxDrafts || a.verify != 0)) { throw std::invalid_argument("--mtp K takes resident experts, K of 1 to 4"); }
+    // The routes file has one record of --lanes columns a round; a verify call's columns vary, and the draft call after it overwrites its log.
+    if (a.mtp != 0 && !a.routes.empty()) { throw std::invalid_argument("--routes writes plain decode rounds only: remove --mtp"); }
     if (a.rounds < std::max(a.verify, 1U)) { throw std::invalid_argument("--rounds must be at least 1, and with --verify T at least T"); }
     if (a.mtp != 0) { a.greedy = true; }
     return a;
