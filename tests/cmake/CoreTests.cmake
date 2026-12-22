@@ -45,6 +45,11 @@ ninfer_add_test(ninfer_cuda_device_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cuda_device_cache.cpp"
   LIBRARIES ninfer_core)
 
+# Host only: which cards a build's kernels run on (core/cuda_build_target.h), for every pair.
+ninfer_add_test(ninfer_cuda_build_target_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cuda_build_target.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_device_buffer_visibility_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_buffer_visibility.cu"
   LIBRARIES ninfer_core)
