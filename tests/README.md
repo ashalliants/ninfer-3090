@@ -533,3 +533,15 @@ Arguments are K, Graph enabled, optimized head enabled, maximum B, target KV (`b
 `15 1 1 8 bf16 0 3`. Run GPU integration tests serially. The individual Op suites remain the
 numerical/state-transition oracle; the fixed Engine fixture does not define bit parity across
 arbitrary floating-point routes.
+
+### MiniCPM5 standalone prompt lookup
+
+With a MiniCPM5 target artifact, run the one-lane K8I4 graph regression on an
+available GPU. It compares greedy IDs with ordinary decoding for a rejected
+JSON proposal and a file copy, checks accounting, stops, output limits,
+cancellation and replay, and exercises sampled fallback.
+
+```bash
+NINFER_TEST_ARTIFACT=/path/to/minicpm5-15b-a2.5b.ninfer \
+  build-v100/tests/ninfer_tests ninfer_qwen3_5_ngram_real_test minicpm5
+```

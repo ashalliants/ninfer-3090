@@ -351,6 +351,40 @@ void ProgramImpl::prepare_graphs() {
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
             *ordinary_host_egress, state_images->continuation_hidden_store()};
+        if (speculative_backend == SpeculativeBackend::None && ngram_draft_tokens) {
+            const auto width = static_cast<std::int32_t>(ngram_draft_tokens + 1);
+            prepare_representative(0, 1, 0, false, false);
+            ordinary_state.lookup_width         = width;
+            ordinary_host_ingress->lookup_width = width;
+            for (int i = 0; i < width; ++i) {
+                ordinary_host_ingress->cache_positions[i] = i;
+                ordinary_host_ingress->rope_positions[i]  = i;
+            }
+            device.synchronize();
+            // Match ordinary decode's split capacity. A larger reservation changes
+            // reduction order even for the same live query on Volta K8I4.
+            for (const auto& tier : ordinary_profiles) {
+                if (tier.max - tier.min < ngram_draft_tokens) { continue; }
+                const ops::CausalAttentionExecutionEnvelope envelope{tier.min + 1, tier.max + 1};
+                if (lookup_graphs.profiles.empty()) {
+                    execution::ordinary_decode_batch(ordinary_state, 1, envelope, nullptr);
+                    device.synchronize();
+                }
+                auto& profile                  = lookup_graphs.profiles.emplace_back();
+                profile.batch_size             = 1;
+                profile.min_execution_frontier = tier.min;
+                profile.max_execution_frontier = tier.max;
+                profile.topology_class         = tier.topology_class;
+                execution::capture_ordinary_decode_batch(ordinary_state, 1, envelope,
+                                                         profile.definition);
+            }
+            if (!lookup_graphs.profiles.empty()) {
+                instantiate_graph_family(lookup_graphs, "prompt lookup", device);
+                lookup_graphs.install(lookup_graphs.profiles.front()).launch(device.stream);
+                device.synchronize();
+            }
+            ordinary_state.lookup_width = 0;
+        }
         const GraphExecutionProfile code_warm = ordinary_profiles.front();
         for (const bool adapted : {false, true}) {
             if (adapted && !lora_graphs) { continue; }

@@ -1237,6 +1237,12 @@ int main() {
         failures += check(serve_rejects({"ninfer-serve", "model.ninfer", flag, "1048577"}, "out of range"),
                           "a MiB flag accepted a value above the planners' arithmetic domain");
     }
+    const auto lookup_engine =
+        make_engine_options(parse({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "3",
+                                   "--max-concurrency", "1"}));
+    failures += check(lookup_engine.speculative.ngram_draft_tokens == 3 &&
+                          lookup_engine.speculative.backend == ninfer::SpeculativeBackend::None,
+                      "standalone MiniCPM5 lookup options did not reach the engine");
     failures += check(serve_rejects({"ninfer-serve", "model.ninfer", "--ngram-draft-tokens", "15"},
                                     "--spec dflash2"),
                       "serve accepted n-gram copy drafting without a drafter");

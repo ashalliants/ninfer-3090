@@ -77,6 +77,10 @@ void options_refusals() {
     EngineOptions spec = valid();
     spec.speculative.backend = SpeculativeBackend::Mtp;
     check(names(refusal([&] { (void)plan_dsv4_options(spec); }), "--spec"), "speculation is refused");
+    EngineOptions lookup = valid();
+    lookup.speculative.ngram_draft_tokens = 3;
+    check(names(refusal([&] { (void)plan_dsv4_options(lookup); }), "--ngram-draft-tokens"),
+          "standalone prompt lookup is refused");
     EngineOptions vision = valid();
     vision.enable_vision = true;
     check(names(refusal([&] { (void)plan_dsv4_options(vision); }), "--vision"), "vision is refused");

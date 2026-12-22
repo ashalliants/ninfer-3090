@@ -270,7 +270,8 @@ void check_copies(ninfer::Engine& engine, const Reference& reference, std::uint3
     }
 }
 
-void check_lifecycle(ninfer::Engine& engine, const Reference& reference, std::uint32_t budget) {
+void check_lifecycle(ninfer::Engine& engine, const Reference& reference, std::uint32_t budget,
+                     const auto& prepare) {
     const auto& expected = reference.plain;
     require(expected.size() > 80, "reference copy is too short for the lifecycle cases");
     // A stop token deep inside the copy: the first occurrence of a token not seen before it.
@@ -284,14 +285,14 @@ void check_lifecycle(ninfer::Engine& engine, const Reference& reference, std::ui
     require(stop_at.has_value(), "no unique token to stop at");
     auto stopping = greedy(budget);
     stopping.stop.token_ids.push_back(expected[*stop_at]);
-    const auto stopped = engine.generate(engine.prepare(copy_prompt(false)), stopping);
+    const auto stopped = engine.generate(prepare(), stopping);
     require(stopped.finish_reason == ninfer::FinishReason::StopToken &&
                 stopped.generated_token_ids.size() == *stop_at + 1,
             "a stop token inside a copy did not end the output at that token");
     require_prefix(stopped, expected, "stop token");
 
     for (const std::uint32_t limit : {37U, 61U}) {
-        const auto limited = engine.generate(engine.prepare(copy_prompt(false)), greedy(limit));
+        const auto limited = engine.generate(prepare(), greedy(limit));
         require(limited.finish_reason == ninfer::FinishReason::OutputLimit &&
                     limited.generated_token_ids.size() == limit,
                 "an output budget ending mid-copy was not honored");
@@ -300,12 +301,12 @@ void check_lifecycle(ninfer::Engine& engine, const Reference& reference, std::ui
 
     CancelAfter sink(120);
     const auto cancelled =
-        engine.generate(engine.prepare(copy_prompt(false)), greedy(budget), &sink,
+        engine.generate(prepare(), greedy(budget), &sink,
                         ninfer::CancellationView([&sink] { return sink.requested(); }));
     require(cancelled.finish_reason == ninfer::FinishReason::Cancelled,
             "cancellation mid-copy did not cancel");
     require_prefix(cancelled, expected, "cancellation");
-    const auto after = engine.generate(engine.prepare(copy_prompt(false)), greedy(budget));
+    const auto after = engine.generate(prepare(), greedy(budget));
     require_same(after, expected, "after cancellation");
     std::cout << "lifecycle: stop at " << *stop_at << ", cancelled after "
               << cancelled.generated_token_ids.size() << " tokens\n";
@@ -509,6 +510,71 @@ void check_preemption(const char* artifact, ninfer::KvCacheStorage kv, const Ref
               << results[1].speculative.ngram_accepted_tokens << '\n';
 }
 
+// The standalone path loads the same target twice, with no draft component.
+template <class Storage = ninfer::KvCacheStorage>
+void check_minicpm_lookup(const char* artifact) {
+    if constexpr (!requires { Storage::Int8KeyInt4Value; }) {
+        throw std::runtime_error("MiniCPM5 lookup requires K8I4");
+    } else {
+        constexpr std::uint32_t budget = 192;
+        auto options = engine_options(artifact, Storage::Int8KeyInt4Value, false, true);
+        options.prefill_chunk = 256;
+        // A rejected JSON copy exposes changes to the attention split at short contexts.
+        const auto json = [](ninfer::Engine& engine) {
+            auto ids = engine.tokenize_text(
+                "We need to list the planets of the solar system as a JSON array of objects "
+                "with keys: name, diameter_km, moons, orbital_period_days.\n We must only output JSON.");
+            require(ids.size() >= 32, "short JSON lookup fixture");
+            ids.resize(32);
+            auto request = greedy(128);
+            request.stop.include_model_defaults = false;
+            request.output.raw = true;
+            request.output.preserve_special_tokens = true;
+            return engine.generate(engine.prepare_tokens(ids, false), request);
+        };
+        // Seed the answer with a source suffix so the test exercises copying even
+        // if the chat template produces a long reasoning preamble.
+        const auto continuation = [](ninfer::Engine& target) {
+            const auto file = source_file();
+            const auto text = "<|im_start|>user\n" + file + "\n" + kReturnFile +
+                              "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" +
+                              file.substr(0, file.find("double read_inlet"));
+            return target.prepare_tokens(target.tokenize_text(text), false);
+        };
+        std::vector<ninfer::TokenId> expected_json, expected_chat;
+        Reference reference;
+        {
+            ninfer::Engine plain(options);
+            expected_json = json(plain).generated_token_ids;
+            expected_chat =
+                plain.generate(plain.prepare(copy_prompt(false)), greedy(budget)).generated_token_ids;
+            reference.plain = plain.generate(continuation(plain), greedy(budget)).generated_token_ids;
+        }
+        options.speculative.ngram_draft_tokens = 3;
+        ninfer::Engine engine(options);
+        require_same(json(engine), expected_json, "MiniCPM5 rejected JSON lookup");
+        const auto chat = engine.generate(engine.prepare(copy_prompt(false)), greedy(budget));
+        require_same(chat, expected_chat, "MiniCPM5 chat file request");
+        const auto copy = engine.generate(continuation(engine), greedy(budget));
+        require_same(copy, reference.plain, "MiniCPM5 standalone lookup");
+        std::cout << "chat rounds " << chat.speculative.ngram_rounds << ", seeded rounds "
+                  << copy.speculative.ngram_rounds << ", accepted "
+                  << copy.speculative.ngram_accepted_tokens << '\n';
+        const auto& stats = copy.speculative;
+        require(stats.enabled && stats.ngram_accepted_tokens > 0 &&
+                    stats.drafted_tokens == 3 * stats.ngram_rounds &&
+                    stats.rounds == stats.ngram_rounds &&
+                    stats.accepted_tokens == stats.ngram_accepted_tokens,
+                "MiniCPM5 copy rounds missing or miscounted");
+        check_lifecycle(engine, reference, budget, [&] { return continuation(engine); });
+        auto sampled                           = greedy(48);
+        sampled.execution.sampling.temperature = 0.1F;
+        const auto fallback = engine.generate(continuation(engine), sampled);
+        require(fallback.speculative.ngram_rounds == 0 && fallback.speculative.fallback_steps > 0,
+                "sampled requests must use ordinary decoding");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -518,6 +584,10 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
+        if (argc > 1 && std::string(argv[1]) == "minicpm5") {
+            check_minicpm_lookup(artifact);
+            return 0;
+        }
         const auto kv = ninfer::test::parse_kv_cache_storage(argc > 1 ? argv[1] : "rk4v4");
         constexpr std::uint32_t kBudget = 1536;
         const Reference reference       = reference_outputs(artifact, kv, kBudget);
@@ -527,7 +597,8 @@ int main(int argc, char** argv) {
             ninfer::Engine engine(engine_options(artifact, kv, true, graph));
             check_copies(engine, reference, kBudget, graph ? "graphs" : "eager");
             if (graph) {
-                check_lifecycle(engine, reference, kBudget);
+                check_lifecycle(engine, reference, kBudget,
+                                [&] { return engine.prepare(copy_prompt(false)); });
                 check_constrained(engine, reference);
                 check_restore(engine, kBudget);
             }

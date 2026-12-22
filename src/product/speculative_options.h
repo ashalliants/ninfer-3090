@@ -101,10 +101,14 @@ inline void validate_ngram_cli_options(const SpeculativeOptions& options) {
         throw std::invalid_argument("--ngram-min-match must be in [4,64]");
     }
     if (options.ngram_draft_tokens == 0) { return; }
+    if (options.backend == SpeculativeBackend::None && options.ngram_draft_tokens >= 2 &&
+        options.ngram_draft_tokens <= 7) {
+        return;
+    }
     if (options.ngram_draft_tokens != kProductNgramDraftTokens) {
-        throw std::invalid_argument(
-            "--ngram-draft-tokens must be 0 (off) or 15; wider copy windows (31, 63) are not "
-            "built yet");
+        throw std::invalid_argument("--ngram-draft-tokens must be 0 (off), 2..7 (standalone "
+                                    "MiniCPM5) or 15; wider copy windows (31, 63) are not "
+                                    "built yet");
     }
     if (options.backend != SpeculativeBackend::DFlash2 && options.backend != SpeculativeBackend::Mtp) {
         throw std::invalid_argument(

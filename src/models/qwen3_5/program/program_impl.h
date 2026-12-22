@@ -931,6 +931,8 @@ public:
     // Captured transfers and external events reference the buffers and events declared above.
     // Families are destroyed first, including when startup throws.
     DecodeGraphFamily ordinary_graphs;
+    DecodeGraphFamily lookup_graphs;
+    std::int32_t lookup_count = 0;
     // The ordinary rounds with an adapted row (ExecutionCore::lora_round); empty without adapters.
     DecodeGraphFamily ordinary_lora_graphs;
     std::vector<SpeculativeRoundFamily> round_families;

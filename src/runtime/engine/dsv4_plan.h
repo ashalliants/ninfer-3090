@@ -54,6 +54,7 @@ inline Dsv4Plan plan_single_lane_options(const EngineOptions& options, std::stri
         refuse("serves one request at a time (one lane): use --max-concurrency 1; further requests wait in the queue");
     }
     if (options.speculative.backend != SpeculativeBackend::None) { refuse("has no speculative decoding yet: remove --spec"); }
+    if (options.speculative.ngram_draft_tokens != 0) { refuse("has no prompt lookup: remove --ngram-draft-tokens"); }
     if (options.enable_vision) { refuse("is text only: remove --vision"); }
     if (!options.grafts.empty()) { refuse("has no prompt grafts: remove --graft"); }
     if (!options.loras.empty()) { refuse("has no LoRA adapters: remove --lora"); }
