@@ -451,7 +451,7 @@ Forward::Forward(const Model& model, ForwardOptions options, cudaStream_t stream
 
     // The last call's logits (FP32 [vocab, 1]) -- only the last position is ever projected.
     impl.logits = DeviceBuffer(static_cast<std::size_t>(c.vocab_size) * 4);
-    impl.logits_view = Tensor(impl.logits.p, DType::FP32, {c.vocab_size, 1});
+    impl.logits_view = Tensor(impl.logits.p, DType::FP32, {static_cast<std::int32_t>(c.vocab_size), 1});
 
     // Per-visit paged caches: one cache per layer visit, each sized for the full context. The identity
     // block table (physical page == logical page) means a key at absolute position p lives at page p / 64,
