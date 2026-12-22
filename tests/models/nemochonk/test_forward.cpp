@@ -279,12 +279,13 @@ int main() {
 
     // Resident expert mode against the file-backed forward: exclusive (a quarter of the records in frames, so the
     // placement moves records while the rounds run), partial, and inclusive (every record pinned, the frames a cache
-    // one record larger than a block's experts, so nearly every block evicts).
-    enum class Placement { Exclusive, Partial, Inclusive };
+    // one record larger than a block's experts, so nearly every block evicts), also with one record that has no home.
+    enum class Placement { Exclusive, Partial, Inclusive, Homeless };
     const auto resident_case = [&](Placement placement) {
         const bool partial      = placement == Placement::Partial;
-        const bool inclusive    = placement == Placement::Inclusive;
-        const std::string label = partial ? "partial" : inclusive ? "inclusive" : "resident";
+        const bool homeless     = placement == Placement::Homeless;
+        const bool inclusive    = placement == Placement::Inclusive || homeless;
+        const std::string label = partial ? "partial" : homeless ? "homeless" : inclusive ? "inclusive" : "resident";
         nc::ResidentExpertOptions resident_options;
         resident_options.top_k               = config.moe.top_k;
         resident_options.max_columns         = static_cast<std::int32_t>(kChunk);
@@ -301,9 +302,9 @@ int main() {
             check(resident.partial() && resident.slots() == resident.keys() - 3, "partial: three records stay in the file");
         } else if (inclusive) {
             const std::uint32_t frames = config.moe.experts + 1;
-            resident.allocate(frames - resident_options.staging_records, {.inclusive = true}); // which adds the staging slots' memory
-            check(resident.inclusive() && !resident.partial() && resident.frames() == frames && resident.slots() == resident.keys(),
-                  "inclusive: a home for every record");
+            resident.allocate(frames - resident_options.staging_records, {.inclusive = true, .max_slots = homeless ? resident.keys() - 1 : 0}); // which adds the staging slots' memory
+            check(resident.inclusive() && !resident.partial() && resident.frames() == frames && resident.slots() == resident.keys() - (homeless ? 1 : 0),
+                  label + ": the records with a home");
         } else {
             resident.allocate(resident.keys() / 4);
         }
@@ -371,7 +372,10 @@ int main() {
                     static_cast<unsigned long long>(stats.routed), static_cast<unsigned long long>(stats.promotions),
                     static_cast<unsigned long long>(stats.demotions), static_cast<unsigned long long>(stats.faults),
                     static_cast<unsigned long long>(stats.fault_requests));
-        if (inclusive) { check(stats.hits < stats.routed, "inclusive: routed records were copied in"); }
+        if (inclusive) {
+            check(stats.hits < stats.routed, label + ": routed records were copied in");
+            check((stats.home_swaps > 0) == homeless, label + ": " + std::to_string(stats.home_swaps) + " homes changed hands");
+        }
         check((inclusive || stats.logs_observed > 0) && stats.routed > 0, label + ": the routes reach the placement");
         if (partial) {
             check(stats.faults > 0 && stats.fault_requests > 0 && stats.faults >= stats.fault_requests,
@@ -381,6 +385,7 @@ int main() {
     resident_case(Placement::Exclusive);
     resident_case(Placement::Partial);
     resident_case(Placement::Inclusive);
+    resident_case(Placement::Homeless);
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

@@ -8,6 +8,7 @@
 // workspace, the reserve) checked before anything is allocated. No device, no artifact: the byte counts are passed
 // in, so the refusals are testable on any machine.
 
+#include "models/nemochonk/execution/expert_placement.h"
 #include "ninfer/types.h"
 #include "runtime/engine/dsv4_plan.h"
 
@@ -87,9 +88,10 @@ struct NemochonkResidentFit {
     std::uint32_t partial_slots     = 0;
     std::uint32_t min_partial_slots = 0;
     // A home in RAM for every record, with the frames as a cache of them (ResidentExperts' inclusive placement).
+    // All but max_homeless records may do, which then stay in frames. 0: it does not fit.
+    std::uint32_t inclusive_slots = 0;
     std::uint64_t inclusive_bytes = 0;
-    bool inclusive_frames         = false; // the frames hold at least one block's experts
-    [[nodiscard]] bool fits_inclusive() const noexcept { return inclusive_frames && inclusive_bytes + headroom_bytes <= available_bytes; }
+    [[nodiscard]] bool fits_inclusive() const noexcept { return inclusive_slots != 0; }
     [[nodiscard]] bool fits() const noexcept { return pinned_bytes + headroom_bytes <= available_bytes; }
     [[nodiscard]] bool fits_partial() const noexcept { return !fits() && partial_slots != 0; }
 };
@@ -109,8 +111,13 @@ struct NemochonkResidentFit {
     fit.available_bytes = available_bytes;
     fit.headroom_bytes  = headroom_bytes;
     fit.min_partial_slots = min_partial_slots;
-    fit.inclusive_bytes   = fit.records_bytes;
-    fit.inclusive_frames  = block_experts != 0 && fit.frames >= block_experts && fit.frames < keys;
+    if (block_experts != 0 && slot_bytes != 0 && fit.frames >= block_experts && fit.frames < keys && available_bytes > headroom_bytes) {
+        const auto homes = static_cast<std::uint32_t>(std::min<std::uint64_t>(keys, (available_bytes - headroom_bytes) / slot_bytes));
+        if (keys - homes <= models::nemochonk::ExpertPlacement::max_homeless(fit.frames, block_experts)) {
+            fit.inclusive_slots = homes;
+            fit.inclusive_bytes = std::uint64_t(homes) * slot_bytes;
+        }
+    }
     if (min_partial_slots != 0 && slot_bytes != 0 && !fit.fits()) {
         const std::uint64_t room = available_bytes > headroom_bytes ? (available_bytes - headroom_bytes) / slot_bytes : 0;
         const auto slots         = static_cast<std::uint32_t>(std::min<std::uint64_t>(room, fit.slots));
@@ -145,8 +152,9 @@ inline NemochonkExpertChoice choose_nemochonk_expert_mode(NemochonkExpertMode mo
         return {false, false, 0, std::string("file-backed (") + kNemochonkExpertModeEnv + "=file)"};
     }
     if (fit.fits_inclusive()) {
-        return {true, true, 0,
-                "resident, every record in pinned RAM (" + dsv4_gib(fit.inclusive_bytes) + "), " + std::to_string(fit.frames) + " cached in VRAM (" +
+        return {true, true, fit.inclusive_slots,
+                "resident, " + (fit.inclusive_bytes == fit.records_bytes ? std::string("every record") : std::to_string(fit.inclusive_slots) + " records") + " in pinned RAM (" +
+                    dsv4_gib(fit.inclusive_bytes) + "), " + std::to_string(fit.frames) + " cached in VRAM (" +
                     dsv4_gib(fit.frame_bytes) + "), " + dsv4_gib(fit.headroom_bytes) + " RAM headroom, " + dsv4_gib(fit.available_bytes) +
                     " of RAM available" + (mode == NemochonkExpertMode::Resident ? "; forced" : "")};
     }

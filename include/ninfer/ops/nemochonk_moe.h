@@ -232,21 +232,22 @@ void nemochonk_stage_misses(const Tensor& ids, const Tensor& table, const Nemoch
 inline constexpr int kNemochonkCacheMaxFrames = 8192;
 
 /**
- * The device state of an inclusive expert cache: every record has a home in mapped RAM, and some also a copy in a
- * device frame. Keys are bank * E + expert. All pointers are device memory; the caller initialises table = home,
- * frame_key = -1, the rest 0.
+ * The device state of an inclusive expert cache: a record has a home in mapped RAM, a copy in a device frame, or both.
+ * One without a home (home 0) is always in a frame. Keys are bank * E + expert. All pointers are device memory; the
+ * caller initialises table = home and frame_key = -1, except for the records without a home (table = their frame,
+ * frame_key = their key), and the rest 0. At most frame_count - E records may lack a home.
  */
 struct NemochonkExpertCache {
     std::uint64_t* table            = nullptr; // [banks * E] where to read each record: its frame, else its home
-    const std::uint64_t* home       = nullptr; // [banks * E] each record's mapped RAM address (16-byte aligned)
+    std::uint64_t* home             = nullptr; // [banks * E] each record's mapped RAM address (16-byte aligned), 0: none
     const std::uint64_t* frames     = nullptr; // [frame_count] each frame's address (16-byte aligned)
     std::int32_t* frame_key         = nullptr; // [frame_count] the record each frame holds, -1: none
     float* count                    = nullptr; // [banks * E] uses, decayed to the record's last use
     std::uint32_t* used             = nullptr; // [banks * E] the step of its last use
     std::uint32_t* clock            = nullptr; // [1] steps (calls of this Op)
-    std::uint64_t* copies           = nullptr; // [2 * E] scratch: the step's sources, then its destinations
+    std::uint64_t* copies           = nullptr; // [3 * E] scratch: the step's sources, its destinations, where what those hold goes first (0: nowhere)
     std::uint32_t* copy_count       = nullptr; // [1] scratch
-    std::uint64_t* stats            = nullptr; // [2] distinct records routed, and of those the ones already in a frame
+    std::uint64_t* stats            = nullptr; // [3] distinct records routed, of those the ones already in a frame, homes swapped
     int frame_count                 = 0;       // E <= frame_count <= kNemochonkCacheMaxFrames
     std::uint64_t record_bytes      = 0;       // a multiple of 16
     float half_life                 = 0;       // of a count, in steps; positive
@@ -260,6 +261,9 @@ struct NemochonkExpertCache {
  *   every one without a frame takes the frame of the lowest score among those not holding a routed record of this
  *   call (free frames first, ties to the lower key), score = count * 2^(-age / half_life) / age, age = step - used;
  *   the record that leaves is read from its home again (nothing to copy back), the new one is copied home -> frame
+ *   when the one that leaves has no home, it takes the home of the most-used (count * 2^(-age / half_life), ties to the
+ *   higher key) record that was in a frame before the call and still is, and its bytes are copied there; that record is
+ *   the one without a home from then on, so the homes gather under the records that do leave
  *
  * so afterwards every routed entry of `table` names a frame holding the record's bytes. The victims do not depend on
  * thread timing; which of a step's missing records lands in which of them may. A record is copied once a miss. Two

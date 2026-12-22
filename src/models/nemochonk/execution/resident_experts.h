@@ -5,10 +5,11 @@
 // Resident expert mode: every routed-expert record is addressable from the device at once, so a forward call never
 // sends expert ids to the host and a decode round can be one CUDA graph. Two placements:
 //
-// Inclusive (allocate() pinned a home in RAM for every record): the device frames are a cache of the homes, run by the
+// Inclusive (allocate() pinned a home in RAM for every record, or for all but ExpertPlacement::max_homeless): the device frames are a cache of the homes, run by the
 // device itself (ops::nemochonk_cache_experts, after each MoE block's router): a routed record without a frame is
 // copied once, straight into the frame of the coldest record the call does not route, whose home is still there, so
-// nothing is copied back. No host policy, no moves between calls, no table upload; the frames start empty.
+// nothing is copied back. A record without a home stays in its frame until it is the coldest; it then takes the home of
+// the most-used record in a frame, which stays instead. No host policy, no moves between calls, no table upload; the frames start empty.
 //
 // Exclusive (less RAM), the rest of this comment. The hottest records live in device frames,
 // every other one in pinned, mapped host memory (a RAM slot the experts kernel reads over PCIe in place). Nothing is
@@ -97,8 +98,9 @@ struct ResidentExpertOptions {
 
 // How many RAM slots allocate() pins.
 struct ResidentSlotBudget {
-    // Pin a home for every record (the inclusive placement; needs at least one bank's experts of frames). When that
-    // pin fails part way and partial_on_failure is set, what was pinned serves an exclusive placement instead.
+    // The inclusive placement: pin a home for every record, or max_slots of them; needs at least one bank's experts of
+    // frames. When a pin fails part way and partial_on_failure is set, it goes on with the homes it has if at most
+    // ExpertPlacement::max_homeless records lack one, and otherwise as an exclusive placement in what was pinned.
     bool inclusive = false;
     std::uint32_t max_slots = 0;     // at most this many (0: one per record outside the frames, plus the spare ones)
     // When pinning fails part way: keep what was pinned, less give_back_bytes for the rest of the system, as a partial
@@ -112,6 +114,7 @@ public:
     struct Stats {
         std::uint64_t calls = 0, logs_observed = 0, logs_skipped = 0;
         std::uint64_t routed = 0, hits = 0; // distinct (bank, expert) uses; of those, in a frame already
+        std::uint64_t home_swaps = 0; // inclusive placement: records without a home that left their frame
         std::uint64_t promotions = 0, demotions = 0, drops = 0; // exclusive placement
         std::uint64_t fault_requests = 0, faults = 0; // partial residency: requests served, records read from the file
         double fault_seconds = 0;                      // host time serving them (the stream waited as long)
@@ -151,6 +154,8 @@ public:
     // The step after bank `bank`'s router writes `ids` (route_ids) in a partial placement: faults in the routed records
     // the table lacks (see above). Nothing to enqueue when every record has a place.
     void fault_in(std::uint32_t bank, const Tensor& ids, cudaStream_t stream);
+    // How pinning the RAM slots failed part way (empty: it did not).
+    [[nodiscard]] const std::string& pin_note() const noexcept { return pin_note_; }
     [[nodiscard]] bool inclusive() const noexcept { return cache_.table != nullptr; }
     [[nodiscard]] bool partial() const noexcept { return placement_ && placement_->partial(); }
 
@@ -163,7 +168,7 @@ public:
     void drain(cudaStream_t stream);
 
     [[nodiscard]] std::uint32_t frames() const noexcept { return inclusive() ? static_cast<std::uint32_t>(cache_.frame_count) : placement_ ? placement_->frames() : 0; }
-    [[nodiscard]] std::uint32_t slots() const noexcept { return inclusive() ? keys() : placement_ ? placement_->slots() : 0; }
+    [[nodiscard]] std::uint32_t slots() const noexcept { return inclusive() ? homes_ : placement_ ? placement_->slots() : 0; }
     [[nodiscard]] std::uint64_t frame_bytes() const noexcept { return std::uint64_t(frames()) * slot_bytes_; }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return std::uint64_t(slots()) * slot_bytes_; }
     // Device bytes besides the frames: the table and the route log.
@@ -192,7 +197,8 @@ private:
     const std::uint8_t* slot_device(std::uint32_t slot) const noexcept;
     void set_entry(std::uint32_t key);
     [[nodiscard]] const std::uint8_t* address(std::uint32_t key) const noexcept;
-    void make_inclusive(std::uint32_t frames);
+    void make_inclusive(std::uint32_t frames, std::uint32_t homes);
+    void load_inclusive(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream);
     void serve_faults();
     void serve(std::uint32_t request);
     void stop_server() noexcept;
@@ -221,6 +227,7 @@ private:
         std::uint8_t* device = nullptr;
     };
     std::vector<SlotChunk> slot_chunks_;
+    std::string pin_note_;
 
     DeviceBuffer table_device_;
     PinnedHostBuffer table_host_;
@@ -228,6 +235,8 @@ private:
     // chunks' [begin, end) device ranges (set by allocate()).
     ops::NemochonkExpertCache cache_; // the inclusive placement (table null: not in use); its arrays in cache_state_
     DeviceBuffer cache_state_;
+    std::uint32_t homes_ = 0;
+    std::vector<std::int32_t> initial_; // where load() puts each record: its home slot, or -1 - frame
     DeviceBuffer staging_, staged_table_, staging_scratch_, host_ranges_;
     int host_range_count_ = 0;
     bool table_dirty_ = false;

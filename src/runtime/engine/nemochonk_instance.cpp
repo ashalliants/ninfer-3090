@@ -208,11 +208,13 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
         if (choice.resident) {
             log("routed experts: " + choice.reason);
             const auto& placed = *instance->resident_experts;
+            if (!placed.pin_note().empty()) { log("resident experts: " + placed.pin_note()); }
             if (placed.inclusive()) {
-                log("resident experts: " + std::to_string(placed.frames()) + " VRAM frames (" + dsv4_gib(placed.frame_bytes()) + ") cache the " +
-                    std::to_string(placed.keys()) + " records pinned in RAM (" + dsv4_gib(placed.pinned_bytes()) + ")");
+                log("resident experts: " + std::to_string(placed.frames()) + " VRAM frames (" + dsv4_gib(placed.frame_bytes()) + ") cache " +
+                    std::to_string(placed.slots()) + " of " + std::to_string(placed.keys()) + " records pinned in RAM (" + dsv4_gib(placed.pinned_bytes()) + ")" +
+                    (placed.slots() < placed.keys() ? "; the others stay in VRAM" : ""));
             }
-            if (choice.inclusive && !placed.inclusive()) { log("resident experts: not every record could be pinned; each has one place, a VRAM frame or RAM"); }
+            if (choice.inclusive && !placed.inclusive()) { log("resident experts: too few records could be pinned to cache them; each has one place, a VRAM frame or RAM"); }
             if (placed.partial()) {
                 log("resident experts: " + std::to_string(placed.frames()) + " records in VRAM frames (" + dsv4_gib(placed.frame_bytes()) + "), " +
                     std::to_string(placed.slots()) + " RAM slots pinned (" + dsv4_gib(placed.pinned_bytes()) + ") for the " +

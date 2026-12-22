@@ -1082,12 +1082,13 @@ __global__ void __launch_bounds__(kCacheThreads) cache_plan_kernel(const std::in
     __shared__ unsigned char routed[kNemochonkMoeMaxExperts];
     __shared__ std::uint16_t missing[kNemochonkMoeMaxExperts];
     __shared__ int wanted, present;
-    __shared__ unsigned long long lowest;
+    __shared__ unsigned long long lowest, highest, spare_home;
     for (int e = threadIdx.x; e < experts; e += kCacheThreads) { routed[e] = 0; }
     if (threadIdx.x == 0) {
         wanted  = 0;
         present = 0;
         lowest  = kNoFrame;
+        highest = 0;
         *cache.clock += 1;
     }
     __syncthreads();
@@ -1121,6 +1122,7 @@ __global__ void __launch_bounds__(kCacheThreads) cache_plan_kernel(const std::in
     // goes to the lower record, since which frame a record holds may depend on thread timing.
     unsigned long long mine[kCacheFramesThread];
     unsigned long long best = kNoFrame;
+    unsigned fresh          = 0; // of this thread's frames, those filled by this step (their records' homes are being read)
     for (int i = 0; i < kCacheFramesThread; ++i) {
         const int f = threadIdx.x + i * kCacheThreads;
         mine[i]     = kNoFrame;
@@ -1143,16 +1145,45 @@ __global__ void __launch_bounds__(kCacheThreads) cache_plan_kernel(const std::in
         __syncthreads();
         const unsigned long long victim = lowest;
         if (victim == kNoFrame) { __trap(); } // frame_count >= experts leaves a frame for every missing record
+        const int f     = static_cast<int>(victim & (kNemochonkCacheMaxFrames - 1));
+        const int old   = cache.frame_key[f];
+        const bool swap = old >= 0 && cache.home[old] == 0; // block-uniform
         __syncthreads();
         if (threadIdx.x == 0) { lowest = kNoFrame; }
+        if (swap) {
+            unsigned long long giver = 0;
+            for (int i = 0; i < kCacheFramesThread; ++i) {
+                const int g = threadIdx.x + i * kCacheThreads;
+                if (g >= cache.frame_count || g == f || ((fresh >> i) & 1u) != 0) { continue; }
+                const int k = cache.frame_key[g];
+                if (k < 0 || cache.home[k] == 0) { continue; }
+                const float uses = cache.count[k] * exp2f(-static_cast<float>(step - cache.used[k]) / cache.half_life);
+                giver = max(giver, (1ULL << 63) | (static_cast<unsigned long long>(__float_as_uint(uses)) << 32) | static_cast<unsigned>(k));
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) { giver = max(giver, __shfl_xor_sync(0xffffffffu, giver, offset)); }
+            if ((threadIdx.x & 31) == 0) { atomicMax(&highest, giver); }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                if (highest == 0) { __trap(); } // too many records without a home
+                const auto k     = static_cast<std::uint32_t>(highest & 0xffffffffu);
+                spare_home       = cache.home[k];
+                cache.home[k]    = 0;
+                cache.home[old]  = spare_home;
+                highest          = 0;
+                cache.stats[2] += 1;
+            }
+            __syncthreads();
+        }
         if (victim == best) {
-            const int f   = static_cast<int>(victim & (kNemochonkCacheMaxFrames - 1));
-            const int old = cache.frame_key[f], key = base + missing[j];
+            const int key = base + missing[j];
             if (old >= 0) { cache.table[old] = cache.home[old]; }
             cache.frame_key[f]          = key;
             cache.table[key]            = cache.frames[f];
             cache.copies[j]             = cache.home[key];
             cache.copies[experts + j]   = cache.frames[f];
+            cache.copies[2 * experts + j] = swap ? spare_home : 0;
+            fresh |= 1u << (f / kCacheThreads);
             mine[f / kCacheThreads]     = kNoFrame;
             best                        = kNoFrame;
             for (int i = 0; i < kCacheFramesThread; ++i) { best = min(best, mine[i]); }
@@ -1161,9 +1192,11 @@ __global__ void __launch_bounds__(kCacheThreads) cache_plan_kernel(const std::in
     }
 }
 
-// The step's records, home -> frame, 16 bytes at a time, kStageUnroll loads in flight a thread.
+// The step's records, home -> frame, 16 bytes at a time, kStageUnroll loads in flight a thread; what a frame held goes to
+// its new home first, when it had none.
 __global__ void __launch_bounds__(kStageCopyThreads) cache_copy_kernel(const std::uint64_t* __restrict__ sources, const std::uint64_t* __restrict__ targets,
-                                                                       const std::uint32_t* __restrict__ copy_count, std::uint64_t record_bytes) {
+                                                                       const std::uint64_t* __restrict__ evicted, const std::uint32_t* __restrict__ copy_count,
+                                                                       std::uint64_t record_bytes) {
     const std::uint64_t per    = record_bytes / 16;
     const std::uint64_t total  = std::uint64_t(*copy_count) * per;
     const std::uint64_t stride = std::uint64_t(gridDim.x) * blockDim.x;
@@ -1177,7 +1210,11 @@ __global__ void __launch_bounds__(kStageCopyThreads) cache_copy_kernel(const std
 #pragma unroll
         for (int u = 0; u < kStageUnroll; ++u) {
             const std::uint64_t i = base + std::uint64_t(u) * stride;
-            if (i < total) { reinterpret_cast<uint4*>(targets[i / per])[i % per] = v[u]; }
+            if (i < total) {
+                auto* const frame = reinterpret_cast<uint4*>(targets[i / per]) + i % per;
+                if (evicted[i / per] != 0) { reinterpret_cast<uint4*>(evicted[i / per])[i % per] = *frame; }
+                *frame = v[u];
+            }
         }
     }
 }
@@ -1202,7 +1239,8 @@ void nemochonk_cache_experts(const Tensor& ids, int bank, int banks, int experts
     require(ids.data != nullptr, op, "data must be non-null");
     cache_plan_kernel<<<1, kCacheThreads, 0, stream>>>(static_cast<const std::int32_t*>(ids.data), static_cast<int>(count), bank, experts, cache);
     CUDA_CHECK(cudaGetLastError());
-    cache_copy_kernel<<<copy_blocks, kStageCopyThreads, 0, stream>>>(cache.copies, cache.copies + experts, cache.copy_count, cache.record_bytes);
+    cache_copy_kernel<<<copy_blocks, kStageCopyThreads, 0, stream>>>(cache.copies, cache.copies + experts, cache.copies + 2 * experts, cache.copy_count,
+                                                                     cache.record_bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 

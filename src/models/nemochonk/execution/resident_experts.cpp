@@ -2,6 +2,7 @@
 
 #include "models/nemochonk/execution/resident_experts.h"
 
+#include "core/host_memory.h"
 #include "core/pinned_upload.h"
 
 #include <algorithm>
@@ -145,7 +146,8 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
     const std::uint32_t frame_count = std::min(frames, keys());
     const std::uint32_t needed      = ExpertPlacement::slots_needed(keys(), frame_count, options_.spare_slots);
     const std::uint32_t minimum     = ExpertPlacement::min_partial_slots(experts_, options_.moves_per_call, options_.spare_slots);
-    std::uint32_t slot_count        = inclusive ? keys() : budget.max_slots != 0 ? std::min(needed, budget.max_slots) : needed;
+    std::uint32_t slot_count        = inclusive ? keys() : needed;
+    if (budget.max_slots != 0) { slot_count = std::min(slot_count, budget.max_slots); }
     const auto drop_slots = [&] {
         for (SlotChunk& c : slot_chunks_) { cudaFreeHost(c.host); }
         slot_chunks_.clear();
@@ -177,10 +179,17 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
         (void)cudaGetLastError();
         const std::string failure = "NemoChonk: could not pin " + gib(std::uint64_t(slot_count) * slot_bytes_) + " of RAM for " +
                                     std::to_string(slot_count) + " expert records (failed after " + gib(std::uint64_t(first) * slot_bytes_) + ": " +
-                                    cudaGetErrorString(status) + ")";
+                                    cudaGetErrorString(status) + ", " + gib(host_memory_snapshot().available_physical) + " available)";
         // Keep what was pinned, less the give-back, when the budget accepts a partial placement of that size.
+        // The inclusive placement only gives back what the RAM still available is short of it, but always two chunks: the
+        // driver can refuse with gigabytes available, and then refuses the small pins that follow too.
+        std::uint64_t give_back = budget.give_back_bytes;
+        if (inclusive) {
+            const std::uint64_t available = host_memory_snapshot().available_physical;
+            give_back = std::max(give_back > available ? give_back - available : 0, std::min(give_back, 2 * std::uint64_t(kChunkRecords) * slot_bytes_));
+        }
         std::uint64_t given = 0;
-        while (budget.partial_on_failure && !slot_chunks_.empty() && given < budget.give_back_bytes) {
+        while (budget.partial_on_failure && !slot_chunks_.empty() && given < give_back) {
             cudaFreeHost(slot_chunks_.back().host);
             slot_chunks_.pop_back();
             given += std::uint64_t(kChunkRecords) * slot_bytes_;
@@ -194,12 +203,13 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
                                                                : failure);
         }
         slot_count = kept;
-        inclusive  = false;
+        pin_note_  = failure;
         break;
     }
+    inclusive = inclusive && keys() - slot_count <= ExpertPlacement::max_homeless(frame_count, experts_);
     if (inclusive) {
         try {
-            make_inclusive(frame_count);
+            make_inclusive(frame_count, slot_count);
         } catch (const std::exception& error) {
             cache_ = {};
             drop_slots();
@@ -255,7 +265,7 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
     }
 }
 
-void ResidentExperts::make_inclusive(std::uint32_t frames) {
+void ResidentExperts::make_inclusive(std::uint32_t frames, std::uint32_t homes) {
     const std::size_t n = keys();
     std::size_t bytes   = 0;
     const auto take     = [&bytes](std::size_t size) {
@@ -264,17 +274,31 @@ void ResidentExperts::make_inclusive(std::uint32_t frames) {
         return at;
     };
     const std::size_t home = take(n * 8), addresses = take(std::size_t(frames) * 8), frame_key = take(std::size_t(frames) * 4), count = take(n * 4),
-                      used = take(n * 4), clock = take(4), copies = take(std::size_t(experts_) * 16), copy_count = take(4), stats = take(16);
+                      used = take(n * 4), clock = take(4), copies = take(std::size_t(experts_) * 24), copy_count = take(4), stats = take(24);
     cache_state_ = DeviceBuffer(bytes);
     std::vector<std::byte> init(bytes);
-    for (std::size_t key = 0; key < n; ++key) {
-        const auto address = reinterpret_cast<std::uint64_t>(slot_device(static_cast<std::uint32_t>(key)));
-        reinterpret_cast<std::uint64_t*>(init.data() + home)[key] = address;
-        static_cast<std::uint64_t*>(table_host_.data())[key]      = address;
-    }
     for (std::uint32_t f = 0; f < frames; ++f) {
         reinterpret_cast<std::uint64_t*>(init.data() + addresses)[f] = reinterpret_cast<std::uint64_t>(frame_address(f));
         reinterpret_cast<std::int32_t*>(init.data() + frame_key)[f]  = -1;
+    }
+    // The records without a home, spread over the banks (each bank's last ids), start in the first frames.
+    homes_                      = homes;
+    const std::uint32_t without = keys() - homes;
+    std::int32_t slot = 0, frame = 0;
+    initial_.assign(n, 0);
+    for (std::uint32_t key = 0; key < keys(); ++key) {
+        const std::uint32_t bank = key / experts_, last = without / banks_count_ + (bank < without % banks_count_ ? 1 : 0);
+        std::uint64_t address    = 0;
+        if (key % experts_ >= experts_ - last) {
+            address                                                         = reinterpret_cast<std::uint64_t>(frame_address(std::uint32_t(frame)));
+            reinterpret_cast<std::int32_t*>(init.data() + frame_key)[frame] = static_cast<std::int32_t>(key);
+            initial_[key]                                                   = -1 - frame++;
+        } else {
+            address                                                   = reinterpret_cast<std::uint64_t>(slot_device(std::uint32_t(slot)));
+            reinterpret_cast<std::uint64_t*>(init.data() + home)[key] = address;
+            initial_[key]                                             = slot++;
+        }
+        static_cast<std::uint64_t*>(table_host_.data())[key] = address;
     }
     cache_state_.copy_from_host(init.data(), bytes);
     table_device_.copy_from_host(table_host_.data(), table_device_.bytes);
@@ -318,19 +342,7 @@ void ResidentExperts::load(const std::function<void(std::uint64_t, std::uint64_t
     if (!placement_ && !inclusive()) { throw std::logic_error("nemochonk resident experts: load() before allocate()"); }
     std::uint64_t total = 0, done = 0;
     for (const auto& bank : banks_) { total += std::uint64_t(bank.experts) * bank.record_stride; }
-    if (inclusive()) { // record `key`'s home is slot `key`
-        for (std::uint32_t key = 0, n = 0; key < keys(); key += n) {
-            const dsv4::ExpertBank& bank = banks_[key / experts_];
-            const std::uint64_t stride   = bank.record_stride;
-            n = stride != slot_bytes_ ? 1 : std::min({kReadRecords, experts_ - key % experts_, kChunkRecords - key % kChunkRecords});
-            reader_.read_into(bank.artifact_offset + std::uint64_t(key % experts_) * stride,
-                              std::span<std::byte>(reinterpret_cast<std::byte*>(slot_host(key)), std::size_t(n) * stride));
-            done += std::uint64_t(n) * stride;
-            if (progress) { progress(done, total); }
-        }
-        cuda_ok(cudaStreamSynchronize(stream), "load");
-        return;
-    }
+    if (inclusive()) { return load_inclusive(progress, stream); }
     // The frames' records go through a pinned bounce of two halves: one is read into while the other is copied.
     PinnedHostBuffer bounce(2 * std::size_t(kReadRecords) * slot_bytes_);
     cudaEvent_t copied[2] = {nullptr, nullptr};
@@ -391,6 +403,33 @@ void ResidentExperts::load(const std::function<void(std::uint64_t, std::uint64_t
     for (std::uint32_t key = 0; key < keys(); ++key) { set_entry(key); }
     table_device_.copy_from_host(table_host_.data(), table_device_.bytes);
     table_dirty_ = false;
+}
+
+void ResidentExperts::load_inclusive(const std::function<void(std::uint64_t, std::uint64_t)>& progress, cudaStream_t stream) {
+    std::uint64_t total = 0, done = 0;
+    for (const auto& bank : banks_) { total += std::uint64_t(bank.experts) * bank.record_stride; }
+    PinnedHostBuffer bounce(slot_bytes_);
+    for (std::uint32_t key = 0, n = 0; key < keys(); key += n) {
+        const dsv4::ExpertBank& bank = banks_[key / experts_];
+        const std::uint64_t stride = bank.record_stride, offset = bank.artifact_offset + std::uint64_t(key % experts_) * stride;
+        const std::int32_t to      = initial_[key];
+        n                          = 1;
+        if (to < 0) { // no home: into its frame
+            reader_.read_into(offset, std::span<std::byte>(static_cast<std::byte*>(bounce.data()), stride));
+            cuda_ok(cudaMemcpyAsync(const_cast<std::uint8_t*>(frame_address(std::uint32_t(-1 - to))), bounce.data(), stride, cudaMemcpyHostToDevice, stream),
+                    "frame upload");
+            cuda_ok(cudaStreamSynchronize(stream), "frame upload");
+        } else { // a run of consecutive homes in one chunk (one read)
+            while (stride == slot_bytes_ && n < kReadRecords && (key + n) % experts_ != 0 && initial_[key + n] == to + std::int32_t(n) &&
+                   (std::uint32_t(to) + n) % kChunkRecords != 0) {
+                ++n;
+            }
+            reader_.read_into(offset, std::span<std::byte>(reinterpret_cast<std::byte*>(slot_host(std::uint32_t(to))), std::size_t(n) * stride));
+        }
+        done += std::uint64_t(n) * stride;
+        if (progress) { progress(done, total); }
+    }
+    cuda_ok(cudaStreamSynchronize(stream), "load");
 }
 
 Tensor ResidentExperts::route_ids(std::uint32_t bank, std::int32_t columns) const {
@@ -733,10 +772,11 @@ ResidentExperts::Stats ResidentExperts::stats() const {
     const std::lock_guard lock(mutex_);
     Stats out = stats_;
     if (inclusive()) {
-        std::uint64_t counted[2] = {};
+        std::uint64_t counted[3] = {};
         cuda_ok(cudaMemcpy(counted, cache_.stats, sizeof(counted), cudaMemcpyDeviceToHost), "cache counts");
         out.routed = counted[0];
         out.hits   = counted[1];
+        out.home_swaps = counted[2];
     }
     if (placement_) {
         const auto& p  = placement_->stats();
