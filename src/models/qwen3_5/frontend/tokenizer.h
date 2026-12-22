@@ -139,7 +139,8 @@ struct BoundaryEncodedText {
 // Nanbeige: no normalizer, then a Metaspace pre-tokenizer (spaces become U+2581, prepended to the first character)
 // and BPE with byte_fallback over the whole text as one word; the TemplateProcessing post-processor is accepted and
 // ignored (the chat template owns the role markers). Anything else is refused when the tokenizer is loaded.
-enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4, Tekken, Nanbeige };
+// MiniCPM5 isolates numbers in groups of up to three before byte-level BPE.
+enum class Pipeline : std::uint8_t { Qwen, Dsv4, Inkling2, Qwen4, Tekken, Nanbeige, MiniCPM5 };
 
 // Whether the BPE looks a whole word up in the vocabulary before merging (tokenizer.json ignore_merges).
 [[nodiscard]] constexpr bool whole_word_lookup(Pipeline pipeline) noexcept {

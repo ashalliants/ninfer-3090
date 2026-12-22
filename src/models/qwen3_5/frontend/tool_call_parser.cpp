@@ -36,6 +36,7 @@ constexpr std::string_view kToolMarkers[] = {
 struct RawParameter {
     std::string_view name;
     std::string_view value;
+    bool cdata = false;
 };
 
 struct RawToolCall {
@@ -667,10 +668,26 @@ private:
             extract_name_from_tag_header(text_.substr(header_begin, tag_end - header_begin));
         if (name.empty()) { return FallbackReason::MalformedStructure; }
 
-        const std::size_t value_begin = tag_end + 1;
-        std::size_t value_end         = 0;
-        if (!find_parameter_close(value_begin, param_close, value_end)) {
-            return FallbackReason::MalformedStructure;
+        // MiniCPM5 encloses multiline and XML-sensitive arguments in CDATA.
+        // Inside it even a literal </param></function> is part of the argument.
+        std::size_t value_begin = tag_end + 1;
+        std::size_t value_end   = 0;
+        std::size_t close       = 0;
+        constexpr std::string_view opener = "<![CDATA[";
+        std::size_t first = value_begin;
+        skip_format_whitespace(text_, first);
+        const bool cdata = !long_form && starts_with_at(text_, first, opener);
+        if (cdata) {
+            value_begin = first + opener.size();
+            value_end = text_.find("]]>", value_begin);
+            if (value_end == std::string_view::npos) return FallbackReason::MalformedStructure;
+            close = value_end + 3;
+            skip_format_whitespace(text_, close);
+            if (!starts_with_at(text_, close, param_close)) return FallbackReason::MalformedStructure;
+        } else {
+            if (!find_parameter_close(value_begin, param_close, value_end))
+                return FallbackReason::MalformedStructure;
+            close = value_end;
         }
         const std::string_view value = text_.substr(value_begin, value_end - value_begin);
 
@@ -680,12 +697,12 @@ private:
             std::find_if(call.parameters.begin(), call.parameters.end(),
                          [&](const RawParameter& candidate) { return candidate.name == name; });
         if (existing != call.parameters.end()) {
-            existing->value = value;
+            *existing = RawParameter{name, value, cdata};
             ++duplicate_parameters_repaired_;
         } else {
-            call.parameters.push_back(RawParameter{.name = name, .value = value});
+            call.parameters.push_back(RawParameter{name, value, cdata});
         }
-        pos = value_end + param_close.size();
+        pos = close + param_close.size();
         return FallbackReason::None;
     }
 
@@ -748,7 +765,13 @@ GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract
     for (const RawParameter& raw_parameter : raw.parameters) {
         const Contract::Parameter* parameter =
             tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
-        NormalizedParameter normalized = normalize_parameter(raw_parameter.value, parameter);
+        // CDATA delimiters already frame a string. Preserve its leading and
+        // trailing newlines, including the last newline in a file written by a tool.
+        const bool literal = raw_parameter.cdata && parameter &&
+                             admits_type(parameter->types, SchemaType::String);
+        NormalizedParameter normalized =
+            literal ? NormalizedParameter{.json_value = encode_json_string(raw_parameter.value)}
+                    : normalize_parameter(raw_parameter.value, parameter);
         if (tool != nullptr && parameter == nullptr) {
             normalized.disposition = ParameterNormalization::SchemaMismatch;
         }
