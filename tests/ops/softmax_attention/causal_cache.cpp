@@ -3996,19 +3996,26 @@ int verify_sm70_wave_cap_helpers() {
     };
 #if defined(NINFER_SM70)
     // Supply a device size explicitly so these policy checks also run without a GPU.
-    if (!std::getenv("NINFER_SM70_ATTN_WAVE_CAP") && !std::getenv("NINFER_SM70_HMMA_SPLITS") &&
-        ops::detail::causal_sm70_verify_hmma_enabled()) {
+    if (ops::detail::causal_sm70_verify_hmma_enabled()) {
+        const char* cap = std::getenv("NINFER_SM70_ATTN_WAVE_CAP");
+        const bool disabled = cap && cap[0] == '0';
+        const char* override_value = std::getenv("NINFER_SM70_HMMA_SPLITS");
+        const int forced = override_value ? std::atoi(override_value) : 0;
+        const auto expected_hmma = [&](int normal) {
+            if (forced >= 1 && forced <= 64) { return std::min(41, forced); }
+            return disabled ? 20 : normal;
+        };
         const auto capacity = [](int sms, int width, int batch, std::uint32_t keys) {
             return ops::detail::causal_attention_split_capacity(
                 24, width, KvCacheStorage::Int8Group64, {1, keys}, batch, sms);
         };
-        check("verify on 68 SMs", capacity(68, 8, 1, 8192), 17);
-        check("verify on 80 SMs", capacity(80, 8, 1, 8192), 20);
-        check("decode on 68 SMs", capacity(68, 1, 1, 8192), 34);
-        check("decode on 80 SMs", capacity(80, 1, 1, 8192), 40);
+        check("verify on 68 SMs", capacity(68, 8, 1, 8192), expected_hmma(17));
+        check("verify on 80 SMs", capacity(80, 8, 1, 8192), expected_hmma(20));
+        check("decode on 68 SMs", capacity(68, 1, 1, 8192), disabled ? 41 : 34);
+        check("decode on 80 SMs", capacity(80, 1, 1, 8192), disabled ? 41 : 40);
         check("four rows before wave search", capacity(80, 1, 4, 8198), 20);
-        check("four rows on 80 SMs", capacity(80, 1, 4, 16384), 10);
-        check("four rows on 68 SMs", capacity(68, 1, 4, 16384), 17);
+        check("four rows on 80 SMs", capacity(80, 1, 4, 16384), disabled ? 20 : 10);
+        check("four rows on 68 SMs", capacity(68, 1, 4, 16384), disabled ? 20 : 17);
     }
 #endif
     check("hmma splits 68 SMs", ops::detail::sm70_hmma_splits_for_sm_count(68), 17);
@@ -4316,6 +4323,8 @@ int run_batch_profile_validation_cases() {
     }
     return failures;
 }
+
+int run_sm70_wave_cap_tests() { return verify_sm70_wave_cap_helpers(); }
 
 int run_softmax_attention_int8_prompt_tests() {
     int failures = verify_sm70_wave_cap_helpers() + verify_int8_prompt_split_capacity();
