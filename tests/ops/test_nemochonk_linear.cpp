@@ -108,7 +108,12 @@ struct Coded {
         Device counter(8);
         cuda(cudaMemset(counter.p, 0, 8));
         cuda(cudaStreamSynchronize(nullptr));
-        ops::nemochonk_encode(rows.p, m, static_cast<std::uint8_t*>(data.p), static_cast<unsigned long long*>(counter.p), stream);
+        // In two parts, as the loader streams a matrix.
+        const int half = n / 32 * 16;
+        auto* out      = static_cast<std::uint8_t*>(data.p);
+        ops::nemochonk_encode(rows.p, 0, half, m, out, static_cast<unsigned long long*>(counter.p), stream);
+        ops::nemochonk_encode(static_cast<const std::uint16_t*>(rows.p) + static_cast<std::size_t>(half) * k, half, n - half, m, out,
+                              static_cast<unsigned long long*>(counter.p), stream);
         cuda(cudaStreamSynchronize(stream));
         inexact = download<unsigned long long>(counter)[0];
     }
@@ -143,6 +148,14 @@ void run_case(ops::NemochonkCode code, int n, int k, bool head, cudaStream_t str
     cuda(cudaStreamSynchronize(stream));
     check(coded.inexact == 0 && download<std::uint16_t>(back) == w, label + ": decodes to the same words (" + std::to_string(coded.inexact) + " inexact)");
 
+    if (!(head ? ops::nemochonk_coded_head_supports(n, k) : ops::nemochonk_coded_linear_supports(n, k))) {
+#if defined(NINFER_SM70)
+        std::printf("SKIP %s: its product (sm_70 sums in another order, so the loader codes nothing there)\n", label.c_str());
+#else
+        check(false, label + ": a shape the model has is supported");
+#endif
+        return;
+    }
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::vector<std::uint16_t> xs(static_cast<std::size_t>(k) * 16);
     for (auto& v : xs) { v = bf16(normal(rng)); }
@@ -198,8 +211,8 @@ int main() {
     cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     const bool bench = std::getenv("NINFER_BENCH") != nullptr;
     using ops::NemochonkCode;
-    for (const auto& [n, k] : {std::pair{9216, 3072}, {4608, 3072}, {3072, 3072}, {1536, 3072}, {3072, 1536}}) { run_case(NemochonkCode::Bf16c, n, k, false, stream, bench); }
-    for (const auto& [n, k] : {std::pair{12288, 3072}, {4096, 3072}, {3072, 4096}, {3072, 12288}}) { run_case(NemochonkCode::Mxfp8, n, k, false, stream, bench); }
+    for (const auto& [n, k] : {std::pair{18528, 3072}, {18432, 3072}, {9216, 3072}, {4608, 3072}, {3072, 3072}, {1536, 3072}, {3072, 1536}}) { run_case(NemochonkCode::Bf16c, n, k, false, stream, bench); }
+    for (const auto& [n, k] : {std::pair{12288, 3072}, {4096, 3072}, {3072, 4096}, {3072, 6144}, {3072, 12288}}) { run_case(NemochonkCode::Mxfp8, n, k, false, stream, bench); }
     run_case(NemochonkCode::Bf16c, 32768, 3072, true, stream, bench);
     cuda(cudaStreamDestroy(stream));
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);

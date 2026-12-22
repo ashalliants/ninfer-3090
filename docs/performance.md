@@ -19,14 +19,15 @@
 
 ## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B (2026-12-22)
 
-Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 8.5 GB of dense weights
-live on the card (the 1.5 GiB token embedding is in pinned RAM). All 44.6 GiB of routed experts are pinned in RAM and
+Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 6.1 GB of dense weights
+live on the card (the 1.5 GiB token embedding is in pinned RAM): 8.5 GB as BF16, of which the large matrices are coded at load as
+MXFP8 or 12.5-bit BF16 without changing a value. All 44.6 GiB of routed experts are pinned in RAM and
 the VRAM left over is a cache of them that the GPU runs itself: after a MoE block's router, each routed record that
 is not in VRAM is copied once, straight into the place of the record least worth keeping (its RAM copy is still
 there, so nothing is copied back). The router runs before the block's attention or GDP mixer, so these copies cross PCIe on
 a second stream while the mixer computes. A decode round is one CUDA graph with no host synchronization. With a little
 less free RAM (down to about 45 GiB) some records live in VRAM only, at the same speed; with less than that
-each record is in VRAM or in RAM and moves between the two (the second row below); with less still, the startup pins
+each record is in VRAM or in RAM and moves between the two (the fourth row below); with less still, the startup pins
 what fits and the GPU faults the rest in from the model file as they are routed (partial residency). Below that the
 experts are read through a pinned file cache.
 
@@ -37,15 +38,20 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 
 | | 1 stream | 4 at once (total) | 4 at once (each) |
 |---|---:|---:|---:|
-| every expert in RAM, VRAM as their cache, copies beside the mixer (2026-12-22; 3,638 records in VRAM) | **49.2-49.5 tok/s** (51.6-51.9 decode on the 400-token answer) | **68.7-72.1 tok/s** | 17.2-18.0 |
-| the same, copies after the mixer (same day, ABBA with the row above) | 39.0-42.4 (40.5-44.2 decode) | 62.8-63.5 | 15.7-15.9 |
+| the dense weights coded too (2026-12-22; 4,309 records in VRAM) | **58.1 tok/s** (61.0-61.1 decode on the 400-token answer) | **85.5-86.2 tok/s** | 21.4-21.5 |
+| every expert in RAM, VRAM as their cache, copies beside the mixer, dense weights as BF16 (same day, ABBA with the row above; 3,638 in VRAM) | 50.1-50.4 (52.6-53.0 decode) | 73.1-73.4 | 18.3-18.4 |
+| the same, copies after the mixer (same day; the row above gave 49.2-49.5 and 68.7-72.1 in its ABBA) | 39.0-42.4 (40.5-44.2 decode) | 62.8-63.5 | 15.7-15.9 |
 | each expert in VRAM or RAM, staged misses (same day; 3,606 in VRAM) | 36.9-37.2 (38.5-38.7 decode) | 48.9-50.3 | 12.2-12.6 |
 | resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
 | file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-TTFT is 0.39 s for one 36-token prompt and 0.27-0.66 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
-third row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
-and all five 400-token answers were the same text in every session of the first three rows.
+TTFT is 0.34 s for one 36-token prompt and 0.24-0.59 s for four arriving together (0.46-0.47 and 0.66-1.4 s in the
+fourth row). Greedy output matches `reference.py` (Mistral's architecture in PyTorch) for the golden capital prompt,
+and all five 400-token answers were the same text in every session of the first four rows.
+
+Coding the dense weights below the engine (`ninfer_nemochonk_decode_bench`, `--bf16` against the default, 96 rounds after 192):
+one lane 19.1 to 16.5 ms a round, four lanes 55.2 to 47.5 ms, with every logit of the prefills and the 288 rounds the same bits
+(`--digest`). A token reads about 2.3 GB less, and the VRAM saved holds 670 more records (182 copies a round instead of 228 for four lanes).
 
 The cache's gain below the engine (`ninfer_nemochonk_decode_bench`, one real prompt a lane, 128 rounds after 128, `--exclusive`
 against the default): one lane 23.3-23.7 to 21.4-21.6 ms a round, four lanes 71.8-72.5 to 59.0-60.8 ms. Four lanes

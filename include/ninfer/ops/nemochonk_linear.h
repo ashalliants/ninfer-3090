@@ -40,9 +40,15 @@ struct NemochonkCodedMatrix {
 
 [[nodiscard]] std::size_t nemochonk_coded_bytes(NemochonkCode code, std::int32_t n, std::int32_t k);
 
-/// Encodes the BF16 rows [n][k] at `rows` into m.data's bytes at `out` (m.data itself, writable), and adds the values that do
+/// Whether ops::linear runs the wide decode tile for BF16 [n, k], so that nemochonk_coded_linear gives its bits.
+[[nodiscard]] bool nemochonk_coded_linear_supports(std::int32_t n, std::int32_t k);
+/// The same for nemochonk_coded_head and projection_fp32.
+[[nodiscard]] bool nemochonk_coded_head_supports(std::int32_t n, std::int32_t k);
+
+/// Encodes `count` BF16 rows [k] at `rows` as rows first... of m, into m.data's bytes at `out` (m.data itself, writable), and adds the values that do
 /// not decode to the same BF16 word to the device counter *inexact (a zero's sign counts too). A matrix with any must be kept as BF16.
-void nemochonk_encode(const void* rows, const NemochonkCodedMatrix& m, std::uint8_t* out, unsigned long long* inexact, cudaStream_t stream);
+void nemochonk_encode(const void* rows, std::int32_t first, std::int32_t count, const NemochonkCodedMatrix& m, std::uint8_t* out,
+                      unsigned long long* inexact, cudaStream_t stream);
 
 /// The BF16 matrix [k, n] a coded one stands for (the calls wider than kNemochonkCodedColumns multiply by it).
 void nemochonk_decode(const NemochonkCodedMatrix& m, Tensor& out, cudaStream_t stream);

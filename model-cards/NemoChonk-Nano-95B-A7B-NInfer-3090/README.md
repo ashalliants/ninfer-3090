@@ -51,10 +51,10 @@ sessions with matching results, no thermal throttling:
 
 | | tok/s |
 |---|---:|
-| one stream | **49.2-49.5** (51.6-51.9 decode on the 400-token answer) |
-| four different questions at once, total | **68.7-72.1** (17.2-18.0 each) |
+| one stream | **58.1** (61.0-61.1 decode on the 400-token answer) |
+| four different questions at once, total | **85.5-86.2** (21.4-21.5 each) |
 
-TTFT is 0.3-0.7 s for a short prompt. Every routed expert was pinned in RAM, with 3,638 of them cached in VRAM: an
+TTFT is 0.2-0.6 s for a short prompt. Every routed expert was pinned in RAM, with 4,309 of them cached in VRAM: an
 expert that is routed and not there is copied once, into the place of the one least worth keeping, while the block's mixer still runs. Details and the measurements below the engine are in the
 [repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22).
 
@@ -77,9 +77,9 @@ encoder (this artifact is text only).
 
 ## Hardware
 
-- **GPU**: one RTX 3090 (24 GB, `sm_86`). About 8.5 GB of dense weights live on the card (the 1.5 GiB token
+- **GPU**: one RTX 3090 (24 GB, `sm_86`). About 6.1 GB of dense weights live on the card (the 1.5 GiB token
   embedding is in pinned RAM), with the attention state and a working area; what is left holds the most-used experts.
-- **Routed experts**: 44.6 GiB, all pinned in RAM, with the most-used also in VRAM (about 11 GiB).
+- **Routed experts**: 44.6 GiB, all pinned in RAM, with the most-used also in VRAM (about 13 GiB).
 - **RAM**: 64 GB, with about 50 GiB free at startup, for the figures above (close WSL and other large programs); down
   to about 45 GiB a few experts live in VRAM only, at the same speed. With about 40 GiB free each expert is in VRAM or in RAM instead, which is slower (37 tok/s for one stream, 50 for
   four). With less, the server pins what fits and reads the rest from

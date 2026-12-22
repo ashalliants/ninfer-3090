@@ -9,14 +9,15 @@
 //   ninfer_nemochonk_decode_bench <model.ninfer> [--lanes B] [--rounds N] [--warmup W] [--prompt P]
 //                                 [--experts file|resident] [--ram-cache-mib M] [--vram-cache-mib V] [--read-threads R]
 //                                 [--prompt-ids FILE[,FILE...]] [--moves M] [--admissions A] [--spare S] [--slot-mib M] [--profile]
-//                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch]
+//                                 [--staging N] [--routes FILE] [--exclusive] [--no-prefetch] [--bf16] [--digest]
 //
 // file: the file-backed source (a pinned RAM cache of M MiB, default 8192, and a VRAM tier of V MiB, default what is
 // free less 1.5 GiB; R threads read missing records, default 1). resident: every record in a VRAM frame (V MiB of them, same default) or pinned RAM, decode
 // rounds as CUDA graphs. Every record is pinned with the frames as a device-run cache of them, or with --exclusive (or when
 // too few can be pinned) a record is in a frame or in RAM. --routes (resident) writes every decode round's routed ids,
 // warm-up included, for offline studies of the frame policy: I32 header [banks, experts, top_k, lanes], then
-// [banks][lanes][top_k] a round.
+// [banks][lanes][top_k] a round. --bf16 keeps every dense matrix as BF16; --digest prints a digest of every logit, to
+// compare two builds or placements bit for bit.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -28,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -48,7 +50,7 @@ namespace {
 struct Args {
     std::string artifact;
     std::uint32_t lanes = 1, rounds = 64, warmup = 8, prompt = 32;
-    bool resident = false, profile = false, exclusive = false, prefetch = true;
+    bool resident = false, profile = false, exclusive = false, prefetch = true, coded = true, digest = false;
     std::uint64_t ram_cache_mib = 8192;
     std::uint32_t read_threads  = 1;
     std::string prompt_ids, routes;
@@ -78,6 +80,8 @@ Args parse(int argc, char** argv) {
         else if (arg == "--ram-cache-mib") { a.ram_cache_mib = std::stoull(next()); }
         else if (arg == "--read-threads") { a.read_threads = std::stoul(next()); }
         else if (arg == "--prompt-ids") { a.prompt_ids = next(); }
+        else if (arg == "--bf16") { a.coded = false; }
+        else if (arg == "--digest") { a.digest = true; }
         else if (arg == "--no-prefetch") { a.prefetch = false; }
         else if (arg == "--exclusive") { a.exclusive = true; }
         else if (arg == "--routes") { a.routes = next(); }
@@ -126,13 +130,14 @@ int main(int argc, char** argv) try {
     }
 
     ninfer::artifact::Reader reader(args.artifact);
-    auto plan = nc::plan_load(reader);
+    auto plan = nc::plan_load(reader, {.coded_weights = args.coded});
     ninfer::DeviceContext device(0);
     const auto t_load = std::chrono::steady_clock::now();
     auto model          = nc::materialize_model(std::move(plan), device, nullptr);
     const auto& config  = model->config();
     cudaStream_t stream = device.stream;
-    std::printf("weights loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count());
+    std::printf("dense weights loaded in %.1f s, %u matrices coded, %u kept as BF16\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(),
+                model->coded_load_stats().coded, model->coded_load_stats().kept_bf16);
 
     const nc::ForwardLimits limits{.max_context = args.prompt + args.warmup + args.rounds + 16, .max_chunk = std::max(args.prompt, args.lanes),
                                    .slots = args.lanes};
@@ -192,11 +197,15 @@ int main(int argc, char** argv) try {
     std::vector<std::mt19937> rng;
     std::vector<std::int32_t> next(args.lanes);
     std::vector<float> logits(std::size_t(vocab) * args.lanes);
+    std::uint64_t digest = 0xCBF29CE484222325ULL; // of every logit downloaded (--digest)
     // The logits, on the forward's stream: it is non-blocking, so a plain cudaMemcpy would not wait for the call.
     const auto download = [&](const ninfer::Tensor& out, std::size_t floats) {
         if (cudaMemcpyAsync(logits.data(), out.data, floats * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             throw std::runtime_error("logits download failed");
+        }
+        if (args.digest) {
+            for (std::size_t i = 0; i < floats; ++i) { digest = (digest ^ std::bit_cast<std::uint32_t>(logits[i])) * 0x100000001B3ULL; }
         }
     };
     for (std::uint32_t lane = 0; lane < args.lanes; ++lane) {
@@ -271,6 +280,7 @@ int main(int argc, char** argv) try {
                 "(median)%s\n",
                 args.lanes, args.rounds, median, sorted[sorted.size() / 10], sorted[sorted.size() * 9 / 10], total / double(ms.size()),
                 1000.0 / median, 1000.0 * args.lanes / median, forward->last_call_graphed() ? ", CUDA graphs" : "");
+    if (args.digest) { std::printf("digest of every logit: %016llx\n", static_cast<unsigned long long>(digest)); }
     if (file) {
         const auto& s = file->stats();
         std::printf("experts per round: %.1f vram hits, %.1f ram hits, %.1f misses (%.1f MiB read), reads %.2f ms, id waits %.2f ms\n",

@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -400,19 +401,41 @@ std::size_t nemochonk_coded_bytes(NemochonkCode code, std::int32_t n, std::int32
     return code == NemochonkCode::Mxfp8 ? cells + cells / 32 : cells + cells / 2 + cells / kBlock * 16;
 }
 
-void nemochonk_encode(const void* rows, const NemochonkCodedMatrix& m, std::uint8_t* out, unsigned long long* inexact, cudaStream_t stream) {
+bool nemochonk_coded_linear_supports(std::int32_t n, std::int32_t k) {
+#if defined(NINFER_SM70)
+    (void)n, (void)k;
+    return false; // another ladder there
+#else
+    // The registered shapes of the wide row class (src/ops/linear/bf16/bf16_dispatch.cpp, "NemoChonk").
+    const auto in = [](std::int32_t v, std::initializer_list<std::int32_t> set) { return std::find(set.begin(), set.end(), v) != set.end(); };
+    return (k == 3072 && in(n, {18528, 18432, 12288, 9216, 4608, 4096, 3072, 1536})) || (n == 3072 && in(k, {1536, 4096, 6144, 12288}));
+#endif
+}
+
+bool nemochonk_coded_head_supports(std::int32_t n, std::int32_t k) {
+#if defined(NINFER_SM70)
+    (void)n, (void)k;
+    return false;
+#else
+    return k == kHeadK && n > 0 && n % 16 == 0;
+#endif
+}
+
+void nemochonk_encode(const void* rows, std::int32_t first, std::int32_t count, const NemochonkCodedMatrix& m, std::uint8_t* out,
+                      unsigned long long* inexact, cudaStream_t stream) {
     validate(m, "nemochonk_encode");
     require(rows != nullptr && out == m.data && inexact != nullptr, "nemochonk_encode", "null or mismatched arrays");
+    require(first >= 0 && count > 0 && first <= m.n - count, "nemochonk_encode", "rows outside the matrix");
     const Planes p           = planes(m, out);
-    const std::int64_t cells = static_cast<std::int64_t>(m.n) * m.k;
+    const std::int64_t at    = static_cast<std::int64_t>(first) * m.k, cells = static_cast<std::int64_t>(count) * m.k;
+    const auto plane         = [](const std::uint8_t* base, std::int64_t offset) { return const_cast<std::uint8_t*>(base) + offset; };
     const auto grid          = [](std::int64_t items) { return static_cast<unsigned>((items + 255) / 256); };
+    const auto* words        = static_cast<const std::uint16_t*>(rows);
     if (m.code == NemochonkCode::Mxfp8) {
-        mxfp8_encode_kernel<<<grid(cells / 32), 256, 0, stream>>>(static_cast<const std::uint16_t*>(rows), cells / 32, const_cast<std::uint8_t*>(p.codes),
-                                                                  const_cast<std::uint8_t*>(p.heads), inexact);
+        mxfp8_encode_kernel<<<grid(cells / 32), 256, 0, stream>>>(words, cells / 32, plane(p.codes, at), plane(p.heads, at / 32), inexact);
     } else {
-        bf16c_encode_kernel<<<grid(cells / kBlock), 256, 0, stream>>>(static_cast<const std::uint16_t*>(rows), cells / kBlock, const_cast<std::uint8_t*>(p.codes),
-                                                                      const_cast<std::uint8_t*>(p.nibbles),
-                                                                      reinterpret_cast<std::uint16_t*>(const_cast<std::uint8_t*>(p.heads)), inexact);
+        bf16c_encode_kernel<<<grid(cells / kBlock), 256, 0, stream>>>(words, cells / kBlock, plane(p.codes, at), plane(p.nibbles, at / 2),
+                                                                      reinterpret_cast<std::uint16_t*>(plane(p.heads, at / kBlock * 16)), inexact);
     }
     CUDA_CHECK(cudaGetLastError());
 }

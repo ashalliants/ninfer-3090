@@ -8,6 +8,9 @@
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/startup.h"
+#include "core/weight_view.h"
+#include "ninfer/ops/nemochonk_linear.h"
 #include "models/dsv4/model.h"
 #include "models/nemochonk/config.h"
 #include "models/nemochonk/weights.h"
@@ -26,6 +29,28 @@ using FrontendResources = qwen3_5::FrontendResources;
 // A MoE block's bank left in the file: the expert cache reads record e at artifact_offset + e * record_stride.
 using ExpertBank   = dsv4::ExpertBank;
 using InstanceInfo = dsv4::InstanceInfo;
+
+// A dense matrix left out of the BF16 arena and encoded at load in fewer bytes, every value kept
+// (include/ninfer/ops/nemochonk_linear.h). One with a value the code cannot hold stays BF16, in its own memory.
+struct CodedWeight {
+    WeightId id;
+    ops::NemochonkCodedMatrix matrix;
+    std::uint64_t artifact_offset = 0; // its BF16 rows in the file
+};
+
+// What reading and encoding them took, beside the materializer's own counts.
+struct CodedLoadStats {
+    std::uint64_t read_bytes    = 0;
+    std::uint64_t staging_bytes = 0;
+    double seconds              = 0.0;
+    std::uint32_t coded = 0, kept_bf16 = 0; // matrices
+};
+
+struct LoadOptions {
+    // NINFER_NEMOCHONK_CODED=0 turns the coded matrices off. sm_70 has none: its BF16 linears sum in another order.
+    bool coded_weights = coded_weights_by_default();
+    [[nodiscard]] static bool coded_weights_by_default();
+};
 
 class LoadPlan {
 public:
@@ -56,7 +81,7 @@ public:
 private:
     explicit LoadPlan(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
-    friend LoadPlan plan_load(const artifact::Reader&);
+    friend LoadPlan plan_load(const artifact::Reader&, const LoadOptions&);
     friend std::unique_ptr<class Model> materialize_model(LoadPlan&&, DeviceContext&, const StartupObserver*);
 };
 
@@ -69,6 +94,9 @@ public:
     [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
+    // The coded form of a matrix, null for one held as BF16 (weight(id) is its view; a coded one has none).
+    [[nodiscard]] const ops::NemochonkCodedMatrix* coded(WeightId id) const noexcept;
+    [[nodiscard]] const CodedLoadStats& coded_load_stats() const noexcept { return coded_load_; }
     [[nodiscard]] std::span<const ExpertBank> expert_banks() const noexcept { return banks_; }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
@@ -87,6 +115,15 @@ private:
     std::vector<ExpertBank> banks_;
     FrontendResources resources_;
     InstanceInfo info_;
+    // Reads and encodes `coded` (load.cpp).
+    void load_coded(const artifact::Reader& reader, std::vector<CodedWeight> coded, const StartupObserver* observer);
+
+    std::vector<CodedWeight> coded_;
+    DeviceBuffer coded_memory_;
+    // The matrices that did not fit their code, as BF16.
+    std::vector<DeviceBuffer> kept_memory_;
+    std::vector<std::unique_ptr<WeightParent>> kept_parents_;
+    CodedLoadStats coded_load_;
 };
 
 // True when the artifact's text component is NemoChonk.
@@ -94,7 +131,7 @@ private:
 
 // Binds every text parameter (dense weights on the device, the expert banks left in the file) and the frontend
 // resources, reading nothing but the resources. The MTP component, if the artifact has one, is not bound.
-[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader);
+[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, const LoadOptions& options = {});
 
 // Materializes a plan: the dense weights are read into device memory.
 [[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,

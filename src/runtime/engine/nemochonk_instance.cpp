@@ -286,16 +286,18 @@ ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceCon
     resolution.available_after_startup_bytes = device_free();
     resolution.planned_slack_bytes = after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
 
+    // The coded matrices are read outside the materializer: both count.
     const auto& stats = instance->model->storage_stats();
+    const auto& coded = instance->model->coded_load_stats();
     LoadSummary summary;
     summary.architecture         = std::string(models::architecture_name(models::Architecture::NemoChonk));
     summary.model_name           = instance->model->info().name;
     summary.artifact_id          = artifact::artifact_id_hex(instance->model->info().artifact_id);
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.upload_seconds       = stats.upload_seconds + coded.seconds;
+    summary.artifact_bytes_read  = stats.read_bytes + coded.read_bytes;
+    summary.host_to_device_bytes = stats.h2d_bytes + coded.read_bytes;
+    summary.peak_staging_bytes   = std::max<std::uint64_t>(stats.peak_staging_bytes, coded.staging_bytes);
     summary.pinned_weight_bytes  = stats.pinned_bytes + (instance->resident_experts ? instance->resident_experts->pinned_bytes() : 0);
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
