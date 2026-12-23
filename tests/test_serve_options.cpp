@@ -249,7 +249,7 @@ int config_router_model_arguments() {
                  "config: router mode did not pass the file's options on to each model");
 }
 
-// The launchers' profiles (scripts/profiles/, shipped in both release archives): every file there
+// The launchers' profiles (scripts/profiles/, shipped in both release archives): every file there but launcher-flags.txt
 // is a JSON profile with at least one option, and every key in it is a serve option this parser
 // takes, so a typo or a renamed flag fails here instead of at a user's first start.
 int shipped_profiles_parse() {
@@ -260,6 +260,7 @@ int shipped_profiles_parse() {
     if (std::filesystem::is_directory(directory)) {
         for (const auto& entry : std::filesystem::directory_iterator(directory)) {
             const std::string name = entry.path().filename().string();
+            if (name == "launcher-flags.txt") { continue; } // the launchers' list of settings, not a profile
             if (!entry.is_regular_file() || entry.path().extension() != ".json") {
                 std::cerr << "shipped profiles: " << name << " is not a .json file\n";
                 ++failures;
