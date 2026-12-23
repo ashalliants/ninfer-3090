@@ -51,10 +51,6 @@ struct ConstructedNanbeige {
     LoadSummary load;
 };
 
-// True when the artifact's text component is Nanbeige. False for anything unreadable
-// (the other constructions then report it).
-[[nodiscard]] bool artifact_is_nanbeige(const std::filesystem::path& artifact) noexcept;
-
 // Checks the options this model supports, plans before anything is pinned or read, loads the
 // dense weights and builds the forward and Program. `options` is the Engine's, normalized.
 [[nodiscard]] ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceContext& device);

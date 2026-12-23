@@ -53,10 +53,6 @@ struct ConstructedDsv4 {
     LoadSummary load;
 };
 
-// True when the artifact's text component is a DeepSeek-V4.1 config. False for anything unreadable
-// (the other constructions then report it).
-[[nodiscard]] bool artifact_is_dsv4(const std::filesystem::path& artifact) noexcept;
-
 // Checks the options this model supports, plans host and device memory before anything is pinned or
 // read, loads the dense weights and builds the forward and Program. `options` is the Engine's, normalized.
 [[nodiscard]] ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& device);

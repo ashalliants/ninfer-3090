@@ -331,7 +331,7 @@ public:
         engine.speculative.ngram_draft_tokens = copy_window == 0 ? 0 : copy_window - 1U;
         engine.use_cuda_graph  = options.use_cuda_graph;
         engine.max_concurrency = options.batch_size;
-        engine       = ninfer::runtime::normalize_engine_options(std::move(engine));
+        engine       = ninfer::runtime::normalize_engine_options(std::move(engine), ninfer::runtime::ModelProgram::Qwen3_5);
         max_context_ = max_context;
         constructed_ = ninfer::runtime::construct_model(engine, device_);
         execution_.requested_output_tokens = output_tokens;

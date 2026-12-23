@@ -13,11 +13,11 @@
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/model_program.h"
 #include "runtime/engine/validate_options.h"
 #include "runtime/engine/dsv4_instance.h"
 #include "runtime/engine/nemochonk_instance.h"
 #include "runtime/engine/nanbeige_instance.h"
-#include "runtime/engine/nemochonk_plan.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
 #include <algorithm>
@@ -265,11 +265,13 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 }
 
 namespace {
+using runtime::ModelProgram;
+
 // Inkling-2 keeps its context cache in its own host pool (Inkling2Core, "Prefix reuse"), sized by host_capacity_bytes
 // alone: the slot count and the Qwen host tier's other knobs have nothing to size there, so setting one is refused
 // (before normalization fills the slot count in).
-EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
-    if (!runtime::artifact_is_inkling2(options.artifact_path)) { return options; }
+EngineOptions refuse_inkling2_cache_tiers(EngineOptions options, ModelProgram program) {
+    if (program != ModelProgram::Inkling2) { return options; }
     const ContextCacheOptions defaults;
     const auto& cache = options.context_cache;
     std::string set;
@@ -290,20 +292,20 @@ EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
 
 // DSpark's own options (and --mtp-batch-drafts) are refused off their route, not ignored. This runs before normalize_engine_options, which clears
 // a CausalScoring Engine's speculative options: those values would otherwise vanish without a refusal there too.
-EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
+EngineOptions refuse_off_route_dspark_options(EngineOptions options, ModelProgram program) {
     const auto& spec = options.speculative;
     // MTP drafts by batch width shape generation rounds only; scoring would clear the setting below.
     if (options.purpose != EnginePurpose::Generation && mtp_batch_drafts_requested(spec)) {
         throw std::invalid_argument("--mtp-batch-drafts applies to generation with --spec mtp only");
     }
     // A DFlash2 release directory serves Inkling-2 and Qwen4 generation only (scoring would clear it below).
-    const bool dflash2_model = runtime::artifact_is_inkling2(options.artifact_path) || runtime::artifact_is_qwen4_exp(options.artifact_path);
     if (!spec.draft_model.empty() &&
-        !(options.purpose == EnginePurpose::Generation && spec.backend == SpeculativeBackend::DFlash2 && dflash2_model)) {
+        !(options.purpose == EnginePurpose::Generation && spec.backend == SpeculativeBackend::DFlash2 &&
+          runtime::model_traits(program).draft_model)) {
         throw std::invalid_argument("--draft-model applies to Inkling-2 or Qwen4 generation with --spec dflash2 only");
     }
     if (!spec.dspark_window_explicit && spec.draft_min_p == 0.0F && !spec.dspark_adaptive) { return options; }
-    const bool inkling2 = runtime::artifact_is_inkling2(options.artifact_path);
+    const bool inkling2 = program == ModelProgram::Inkling2;
     // Qwen4 reads --draft-min-p (and ignores --dspark-adaptive, which shapes DSpark's rounds; set by default).
     const bool on_route = options.purpose == EnginePurpose::Generation && is_block_drafter(spec) && (inkling2 || !spec.draft_model.empty());
     if ((!on_route || !inkling2) && spec.dspark_window_explicit) {
@@ -318,18 +320,20 @@ EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
 // Program with --spec dflash2 (its planner then refuses a model or setup other than Muse Glimmer's, see
 // draft_tree_enabled). Like the check above, this runs before normalize_engine_options clears a scoring Engine's
 // speculative options.
-EngineOptions refuse_off_route_draft_tree(EngineOptions options) {
+EngineOptions refuse_off_route_draft_tree(EngineOptions options, ModelProgram program) {
     if (options.speculative.draft_tree != SpeculativeOptions::DraftTree::On) { return options; }
-    const bool other_program = runtime::artifact_is_inkling2(options.artifact_path) ||
-                               runtime::artifact_is_qwen4_exp(options.artifact_path) ||
-                               runtime::artifact_is_dsv4(options.artifact_path) ||
-                               runtime::artifact_is_nemochonk(options.artifact_path) ||
-                               runtime::artifact_is_nanbeige(options.artifact_path);
     if (options.purpose != EnginePurpose::Generation || options.speculative.backend != SpeculativeBackend::DFlash2 ||
-        other_program) {
+        program != ModelProgram::Qwen3_5) {
         throw std::invalid_argument("--draft-tree on needs Muse Glimmer generation with --spec dflash2");
     }
     return options;
+}
+
+EngineOptions prepare_options(EngineOptions options, ModelProgram program) {
+    options = refuse_inkling2_cache_tiers(std::move(options), program);
+    options = refuse_off_route_dspark_options(std::move(options), program);
+    options = refuse_off_route_draft_tree(std::move(options), program);
+    return runtime::normalize_engine_options(std::move(options), program);
 }
 } // namespace
 
@@ -368,24 +372,23 @@ public:
                               std::unique_ptr<NemochonkCore>, std::unique_ptr<NanbeigeCore>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(refuse_off_route_draft_tree(
-              refuse_off_route_dspark_options(refuse_inkling2_cache_tiers(std::move(engine_options)))))),
+        : program(runtime::identify_model_program(engine_options.artifact_path)),
+          options(prepare_options(std::move(engine_options), program)),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        if (options.dense_q8 != DenseQ8::Off && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.dense_q8 != DenseQ8::Off && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--dense-q8 re-encodes Inkling-2's dense weights; this model has its own weight options");
         }
-        if (options.experts_mxfp8 != ExpertsMxfp8::Auto && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.experts_mxfp8 != ExpertsMxfp8::Auto && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--mxfp8-experts selects how Inkling-2 holds its BF16 experts; this model has its own weight options");
         }
-        if (!options.speculative.draft_model.empty() && !runtime::artifact_is_inkling2(options.artifact_path) &&
-            !runtime::artifact_is_qwen4_exp(options.artifact_path)) {
+        if (!options.speculative.draft_model.empty() && !runtime::model_traits(program).draft_model) {
             throw std::invalid_argument("--draft-model is Inkling-2's or Qwen4's DFlash2 drafter; this model's DFlash2 drafter is in its artifact");
         }
-        if (!options.split_attention && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (!options.split_attention && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--no-split-attention selects Inkling-2's attention kernel; this model has its own");
         }
-        if (runtime::artifact_is_inkling2(options.artifact_path) && (options.kv_cache != KvCacheStorage::BFloat16 || options.kv_cache_explicit)) {
+        if (program == ModelProgram::Inkling2 && (options.kv_cache != KvCacheStorage::BFloat16 || options.kv_cache_explicit)) {
             // Opt-in, lossy: the global visits' rings in a low-bit coding (int8, rk8v4, rk4v4), the sliding ones FP16.
             const bool lowbit = options.kv_cache == KvCacheStorage::Int8Group64 || options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                                 options.kv_cache == KvCacheStorage::RotatedLloyd4KeyInt4Value;
@@ -395,42 +398,30 @@ public:
         }
         // KV value centring on Inkling-2 centres the int4 values of its rk8v4 and rk4v4 global rings; elsewhere a
         // means file would be read for nothing.
-        if (runtime::artifact_is_inkling2(options.artifact_path) && options.kv_value_means != "auto" && options.kv_value_means != "off" &&
+        if (program == ModelProgram::Inkling2 && options.kv_value_means != "auto" && options.kv_value_means != "off" &&
             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 && options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value) {
             throw std::invalid_argument("--kv-value-means FILE centres int4 KV values: Inkling-2 needs --kv-dtype rk8v4 or rk4v4");
         }
-        if (options.prefill_math != PrefillMath::Default && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.prefill_math != PrefillMath::Default && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--prefill-math selects Inkling-2's prefill arithmetic; this model has its own prefill options");
         }
-        if (options.kv_rings != KvRings::Default && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.kv_rings != KvRings::Default && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--kv-dtype fp16|fp32 are Inkling-2's KV ring forms; this model takes " + kv_format_names());
         }
-        if (!options.kv_layers.empty() &&
-            (runtime::artifact_is_qwen4_exp(options.artifact_path) || runtime::artifact_is_inkling2(options.artifact_path) ||
-             runtime::artifact_is_dsv4(options.artifact_path) || runtime::artifact_is_nemochonk(options.artifact_path) ||
-             runtime::artifact_is_nanbeige(options.artifact_path))) {
+        if (!options.kv_layers.empty() && program != ModelProgram::Qwen3_5) {
             throw std::invalid_argument("--kv-dtype: a per-layer KV spec (e.g. rk4v4x8,int8x8) is for Qwen3.5-family models; this model takes one KV dtype");
         }
-        if (runtime::artifact_is_qwen4_exp(options.artifact_path)) {
-            construct_qwen4_exp();
-            return;
+        switch (program) {
+        case ModelProgram::Qwen4Exp: construct_qwen4_exp(); return;
+        case ModelProgram::Inkling2: construct_inkling2(); return;
+        case ModelProgram::Dsv4: construct_dsv4(); return;
+        case ModelProgram::NemoChonk: construct_nemochonk(); return;
+        case ModelProgram::Nanbeige: construct_nanbeige(); return;
+        case ModelProgram::Qwen3_5: construct_qwen3_5(); return;
         }
-        if (runtime::artifact_is_inkling2(options.artifact_path)) {
-            construct_inkling2();
-            return;
-        }
-        if (runtime::artifact_is_dsv4(options.artifact_path)) {
-            construct_dsv4();
-            return;
-        }
-        if (runtime::artifact_is_nemochonk(options.artifact_path)) {
-            construct_nemochonk();
-            return;
-        }
-        if (runtime::artifact_is_nanbeige(options.artifact_path)) {
-            construct_nanbeige();
-            return;
-        }
+    }
+
+    void construct_qwen3_5() {
         auto constructed    = runtime::construct_model(options, device);
         active              = std::move(constructed.instance);
         load                = std::move(constructed.load);
@@ -617,6 +608,7 @@ public:
         } catch (...) { return LossySummaryProbe::Warm; }
     }
 
+    const ModelProgram program; // set first: preparing the options reads it
     EngineOptions options;
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
@@ -818,7 +810,7 @@ private:
     }
 
     void construct_inkling2() {
-        runtime::validate_engine_options(options); // the bounds every model's route shares
+        runtime::validate_engine_options(options, program); // the bounds every model's route shares
         // LoRA adapters and grafts are the Inkling-2 forms models/inkling2/program/adapters.h reads (a wo_ud LoRA, a
         // per-visit ablation); Inkling2Core refuses any other with the reason.
         if (options.context_store.enabled() || options.devices.size() > 1 || options.suspend.enabled) {
@@ -1795,10 +1787,12 @@ void Engine::reset_memory_peaks() noexcept {
         impl_->core);
 }
 
-bool artifact_takes_video(const std::filesystem::path& artifact) noexcept { return !runtime::artifact_is_inkling2(artifact); }
+bool artifact_takes_video(const std::filesystem::path& artifact) noexcept {
+    return runtime::model_traits(runtime::identify_model_program(artifact)).takes_video;
+}
 
 std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept {
-    return runtime::artifact_is_nemochonk(artifact) ? runtime::kNemochonkDefaultLanes : 1U;
+    return runtime::model_traits(runtime::identify_model_program(artifact)).default_concurrency;
 }
 
 } // namespace ninfer

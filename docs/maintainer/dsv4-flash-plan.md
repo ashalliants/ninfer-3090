@@ -181,7 +181,7 @@ Design rules so that the lane count is never a corner:
 - **The artifact keeps the GGUF layout recognisable** so ISTA builds convert without re-quantising:
   a conversion is a repack of existing tensors, with no numeric change.
 - **Nothing in the engine core knows the model's name.** Add a `dsv4` architecture next to
-  `qwen4_exp`, selected from the artifact, as `runtime::artifact_is_qwen4_exp` does.
+  `qwen4_exp`, selected from the artifact, by `runtime::identify_model_program`.
 
 ## 8. Milestones (each merges to master on its own)
 

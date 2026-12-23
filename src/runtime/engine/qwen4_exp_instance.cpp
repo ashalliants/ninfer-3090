@@ -152,7 +152,7 @@ void validate(const EngineOptions& options) {
     const auto refuse = [&options](const std::string& why) {
         throw std::invalid_argument(std::filesystem::path(options.artifact_path).filename().string() + ": " + why);
     };
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::Qwen4Exp);
     if (options.progress_anchor_tokens != 0) {
         refuse("does not support progress anchors: remove --progress-anchor-tokens");
     }
@@ -353,15 +353,6 @@ void validate(const EngineOptions& options) {
 } // namespace
 
 void validate_qwen4_exp_options(const EngineOptions& options) { validate(options); }
-
-bool artifact_is_qwen4_exp(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::qwen4_exp::is_qwen4_exp(reader);
-    } catch (...) {
-        return false;
-    }
-}
 
 namespace {
 
