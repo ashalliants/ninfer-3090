@@ -1225,7 +1225,7 @@ void Inkling2Core::sweep_queue() {
         try {
             open_result(*job, Clock::now());
             abandon(*job, expired);
-            // A stream starts exactly once, also when it was cancelled while queued.
+            // Only a cancelled request gets here: abandon() threw for an expired one, whose stream never starts.
             if (job->mode == OutputConsumerMode::Streaming) { job->post(GenerationStart{.prompt = job->summary}); }
             if (job->constraint) { job->result.constraint = job->constraint->observation(); }
             job->result.timings.total_seconds = job->result.engine_timing.queue_wait_seconds + job->prepare_seconds;
