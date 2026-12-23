@@ -44,6 +44,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_nemochonk_expert_placement_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
+  ninfer_inkling2_queue_test
   ninfer_inkling2_request_test
   ninfer_inkling2_reasoning_loop_test
   ninfer_dsv4_perf_model_test

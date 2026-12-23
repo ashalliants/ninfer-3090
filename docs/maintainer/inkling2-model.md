@@ -694,7 +694,9 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   min-p, then top-p. Temperature 0 is argmax, lowest id first. A seed repeats its output.
 - The defaults follow `generation_config.json`: temperature 1, top-p 1. It sets no top-k; the default is 20,
   and a request may ask for up to 64 (top_k 0 takes 64).
-- `max_pending_requests` bounds the queue, and `pending_timeout` refuses a request that waited too long.
+- `max_pending_requests` bounds the queue, and `pending_timeout` refuses a request that waited too long. The worker
+  looks for expired and cancelled requests in the queue at every token, prefill chunk and batched round
+  (`sweep_queue`), so they do not hold their places behind a long request.
 - `--max-concurrency N` (N > 1) decodes up to N requests together ([Batched decode](#batched-decode)). There is no context
   store or suspend.
 - Prefix reuse (on unless `context_cache.enabled` is off or a request sets `allow_prefix_reuse` false): after the

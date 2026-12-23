@@ -96,6 +96,13 @@ public:
 private:
     void worker();
     void fail_queued_locked(const char* why); // with mutex_ held
+    // The result's fields an admission sets, whether the request then runs or not.
+    void open_result(Job& job, std::chrono::steady_clock::time_point began);
+    // Counts a request that never ran; throws QueueTimeout when it expired, else its result is a cancelled one.
+    void abandon(Job& job, bool expired);
+    // Ends the queued requests that expired or were cancelled. The worker calls it at every token, prefill chunk and
+    // batched round, so a long request does not make the ones behind it hold their queue places.
+    void sweep_queue();
     struct Active; // one request in its slot
     void run(const std::shared_ptr<Job>& held); // max_concurrency 1: one request, whole
     // max_concurrency > 1: the scheduler (worker_batched) and one request's steps in its slot.

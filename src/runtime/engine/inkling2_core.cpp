@@ -3,6 +3,7 @@
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/inkling2_prefill_plan.h"
 #include "runtime/engine/inkling2_prefix_pool.h"
+#include "runtime/engine/inkling2_queue.h"
 #include "runtime/engine/inkling2_request.h"
 
 #include "artifact/framing.h"
@@ -1187,6 +1188,52 @@ void Inkling2Core::fail_queued_locked(const char* why) {
     queue_.clear();
 }
 
+void Inkling2Core::open_result(Job& job, Clock::time_point began) {
+    GenerationResult& out                = job.result;
+    out.engine_request_id                = job.id;
+    out.prompt                           = job.summary;
+    out.timings.prepare_seconds          = job.prepare_seconds;
+    out.thinking.requested_budget        = job.options.execution.thinking.budget;
+    out.thinking.effective_budget        = job.options.execution.thinking.effective_budget;
+    out.engine_timing.queue_wait_seconds = seconds_between(job.submitted, began);
+}
+
+void Inkling2Core::abandon(Job& job, bool expired) {
+    {
+        std::lock_guard lock(stats_mutex_);
+        ++(expired ? totals_.waiting_expired_requests : totals_.waiting_cancelled_requests);
+        totals_.waiting_abandoned_seconds += job.result.engine_timing.queue_wait_seconds;
+    }
+    if (expired) { throw RequestError(RequestErrorKind::QueueTimeout, "the request waited past its deadline"); }
+    job.result.finish_reason = FinishReason::Cancelled;
+}
+
+void Inkling2Core::sweep_queue() {
+    std::vector<inkling2::DeadRequest<Job>> dead;
+    {
+        std::lock_guard lock(mutex_);
+        dead = inkling2::take_dead_requests(queue_, Clock::now());
+    }
+    for (const auto& [job, expired] : dead) {
+        std::exception_ptr error;
+        try {
+            open_result(*job, Clock::now());
+            abandon(*job, expired);
+            // A stream starts exactly once, also when it was cancelled while queued.
+            if (job->mode == OutputConsumerMode::Streaming) { job->post(GenerationStart{.prompt = job->summary}); }
+            if (job->constraint) { job->result.constraint = job->constraint->observation(); }
+            job->result.timings.total_seconds = job->result.engine_timing.queue_wait_seconds + job->prepare_seconds;
+        } catch (...) { error = std::current_exception(); }
+        // Not end_job: the worker never took it (running_), and it says nothing about the device.
+        {
+            std::lock_guard lock(job->mutex);
+            job->error = error;
+            job->done  = true;
+        }
+        job->changed.notify_all();
+    }
+}
+
 void Inkling2Core::worker() {
     if (slots_ > 1) {
         worker_batched();
@@ -1304,12 +1351,7 @@ void Inkling2Core::run(const std::shared_ptr<Job>& held) {
     a.job                 = held;
     const auto began      = Clock::now();
     GenerationResult& out = job.result;
-    out.engine_request_id = job.id;
-    out.prompt            = job.summary;
-    out.timings.prepare_seconds        = job.prepare_seconds;
-    out.thinking.requested_budget      = job.options.execution.thinking.budget;
-    out.thinking.effective_budget      = job.options.execution.thinking.effective_budget;
-    out.engine_timing.queue_wait_seconds = seconds_between(job.submitted, began);
+    open_result(job, began);
     // However run() leaves, the lane is idle again.
     struct IdleLane {
         Inkling2Core& core;
@@ -1319,14 +1361,7 @@ void Inkling2Core::run(const std::shared_ptr<Job>& held) {
             core.lane_first_token_[0] = {};
         }
     } idle_lane{*this};
-    if (job.deadline != Clock::time_point{} && began > job.deadline) {
-        {
-            std::lock_guard lock(stats_mutex_);
-            ++totals_.waiting_expired_requests;
-            totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        }
-        throw RequestError(RequestErrorKind::QueueTimeout, "the request waited past its deadline");
-    }
+    if (inkling2::past_deadline(job.deadline, began)) { abandon(job, true); }
     const bool streaming = job.mode == OutputConsumerMode::Streaming;
     const auto& prompt   = job.prompt;
     const auto& text_cfg = model_->config();
@@ -1357,10 +1392,7 @@ void Inkling2Core::run(const std::shared_ptr<Job>& held) {
     // A stream starts exactly once, also when it was cancelled while queued.
     if (streaming) { job.post(GenerationStart{.prompt = job.summary, .reused_prompt_tokens = static_cast<std::uint32_t>(resume)}); }
     if (job.cancelled) {
-        std::lock_guard lock(stats_mutex_);
-        ++totals_.waiting_cancelled_requests;
-        totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        out.finish_reason = FinishReason::Cancelled;
+        abandon(job, false);
         return;
     }
     // Bound: the prompt counts once, reused tokens included, as RuntimeStats counts it.
@@ -1431,6 +1463,7 @@ void Inkling2Core::run(const std::shared_ptr<Job>& held) {
     const std::size_t hidden = text_cfg.hidden_size;
     Tensor logits;
     for (std::int32_t s = resume, len = 0; s < n; s += len) {
+        sweep_queue();
         if (job.cancelled) {
             std::lock_guard lock(stats_mutex_);
             ++totals_.cancelled_prefills;
@@ -1730,6 +1763,7 @@ void Inkling2Core::run(const std::shared_ptr<Job>& held) {
     const bool argmax_on_device = exec.sampling.temperature <= 0.0F && exec.sampling.presence_penalty == 0.0F &&
                                   exec.sampling.frequency_penalty == 0.0F && !job.constraint;
     for (;;) {
+        sweep_queue();
         if (job.cancelled) {
             out.finish_reason = FinishReason::Cancelled;
             break;
@@ -1817,20 +1851,8 @@ bool Inkling2Core::start(Active& a) {
     Job& job              = *a.job;
     a.began               = Clock::now();
     GenerationResult& out = job.result;
-    out.engine_request_id = job.id;
-    out.prompt            = job.summary;
-    out.timings.prepare_seconds          = job.prepare_seconds;
-    out.thinking.requested_budget        = job.options.execution.thinking.budget;
-    out.thinking.effective_budget        = job.options.execution.thinking.effective_budget;
-    out.engine_timing.queue_wait_seconds = seconds_between(job.submitted, a.began);
-    if (job.deadline != Clock::time_point{} && a.began > job.deadline) {
-        {
-            std::lock_guard lock(stats_mutex_);
-            ++totals_.waiting_expired_requests;
-            totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        }
-        throw RequestError(RequestErrorKind::QueueTimeout, "the request waited past its deadline");
-    }
+    open_result(job, a.began);
+    if (inkling2::past_deadline(job.deadline, a.began)) { abandon(job, true); }
     const bool streaming = job.mode == OutputConsumerMode::Streaming;
     const auto& prompt   = job.prompt;
     a.n                  = static_cast<std::int32_t>(prompt.tokens.size());
@@ -1842,10 +1864,7 @@ bool Inkling2Core::start(Active& a) {
     out.reused_prompt_tokens = static_cast<std::uint32_t>(a.resume);
     if (streaming) { job.post(GenerationStart{.prompt = job.summary, .reused_prompt_tokens = static_cast<std::uint32_t>(a.resume)}); }
     if (job.cancelled) {
-        std::lock_guard lock(stats_mutex_);
-        ++totals_.waiting_cancelled_requests;
-        totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        out.finish_reason = FinishReason::Cancelled;
+        abandon(job, false);
         return false;
     }
     {
@@ -2265,6 +2284,7 @@ void Inkling2Core::worker_batched() {
                     end_parked(i, nullptr);
                 }
             }
+            sweep_queue();
             // With the pool, a request is admitted when the pages for its whole sequence (and a page of growth for each
             // running request) are free or held by idle caches; the first one into an empty Engine always is. Preempted
             // requests come back first, oldest first, and no fresh request passes a parked one.
