@@ -2939,8 +2939,9 @@ Measured on an RTX 3090 (2026-12-23, Windows, 315 W limit, the launcher's profil
 - **Speed:** without speculation, 47.1 to 47.5 tok/s with the adapter against 48.7 to 48.9 without
   (768 tokens of code, three runs each, whole request). With DFlash2, 184.7 to 192.6 tok/s with it, 190.1 to
   217.4 for `"lora": ""` on the same server, and 217.5 to 217.9 on a server without the adapter.
-- **Context:** with DFlash2 the server starts at 38,912 tokens instead of 65,536, because loading any LoRA
-  doubles the memory reserved for CUDA graphs. With `NINFER_SPEC=none` it is 134,144 tokens.
+- **Context:** the same as without the adapter: 65,536 tokens with DFlash2 (1.63 GiB left free).
+- **Prefix cache:** the adapter and the original model never share cached context, and each reuses its own
+  (584 prompt tokens on the next turn of a test conversation).
 
 ### LoRA on Qwen3.6-35B-A3B
 

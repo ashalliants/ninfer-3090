@@ -329,9 +329,10 @@ The launchers' `glimmer15-uncensored` serves `glimmer15` with
 (`o_proj` and `down_proj` of all 52 layers), which `download-model glimmer15-uncensored` fetches, pinned,
 from its own repository into `glimmer15-uncensored-lora/` beside the model. [Measurements](../serving.md#lora-on-muse-glimmer-15).
 
-With DFlash2 the adapter lowers the 24 GB context from 65,536 to 38,912 tokens. The cost is
-`graph_allowance_bytes`, which `lora_variants` doubles in `startup.cpp` for every model with a LoRA. That
-factor is unmeasured, and the server still had 2.95 GiB free after startup, so it looks too high.
+`ninfer_qwen3_5_glimmer_lora_real_test` (`NINFER_TEST_ARTIFACT`, `NINFER_TEST_LORA`) covers the sites and the
+prefix cache on the real model, ordinary and under DFlash2 with n-gram copies. A reused prefix moves the
+prefill's chunk boundary, so a conversation's next turn may part from its cold answer at a near-tie: the
+base model did at token 34 (0.125 nats), identically with and without an adapter loaded.
 
 ## Not supported yet
 

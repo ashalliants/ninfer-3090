@@ -322,6 +322,12 @@ ninfer_add_test(ninfer_qwen3_5_lora_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_lora_real.cpp"
   LIBRARIES ninfer_engine ninfer::json)
 
+# The same for Muse Glimmer 1.5, which has its own LoRA sites and no MTP: ordinary and DFlash2 with
+# n-gram copies, and prefix-cache separation and reuse. Needs NINFER_TEST_LORA as well.
+ninfer_add_test(ninfer_qwen3_5_glimmer_lora_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_glimmer_lora_real.cpp"
+  LIBRARIES ninfer_engine ninfer::json)
+
 # Batched prefill (--prefill-batch-tokens): eight concurrent prompts, ordinary and MTP, against
 # solo prefill; a second wave reuses cached prefixes and runs through capture frontiers.
 ninfer_add_test(ninfer_qwen3_5_prefill_batch_real_test
@@ -458,6 +464,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_dflash_real_test
   ninfer_qwen3_5_graft_real_test
   ninfer_qwen3_5_lora_real_test
+  ninfer_qwen3_5_glimmer_lora_real_test
   ninfer_qwen3_5_prefill_batch_real_test
   ninfer_qwen3_5_control_vector_real_test
   ninfer_qwen3_5_value_centring_real_test
