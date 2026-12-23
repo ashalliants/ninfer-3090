@@ -139,6 +139,11 @@ int main() {
                           dflash_vision.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
                           dflash_vision.speculative.draft_tokens == 7,
                       "CLI did not preserve the combined DFlash and Vision startup features");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "none"}).speculative.backend ==
+                          ninfer::SpeculativeBackend::None,
+                      "CLI --spec none did not parse as no speculation");
+    failures += check(ninfer::cli::usage_text("ninfer-cli").find("--spec none") != std::string::npos,
+                      "CLI help does not list --spec none");
     for (const char* backend : {"mtp", "dflash", "dflash2"}) {
         const auto implied = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
                                     backend, "--draft-tokens", "3"});

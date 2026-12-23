@@ -53,7 +53,7 @@ sessions with matching results, no thermal throttling:
 |---|---:|
 | one stream | **62.2** (61.7-62.2; 65.1-65.6 decode on the 400-token answer) |
 | four different questions at once, total | **105.7** (105.3-105.7; 26.3-26.4 each) |
-| set to one request at a time (`NINFER_CONCURRENCY=1`), average of eight answers | **71.0** (70.3-71.0; 65 to 86 by the text; 64.1-64.2 without drafting) |
+| set to one request at a time (`NINFER_CONCURRENCY=1`), average of eight answers | **71.0** (69.2-71.0; 65 to 86 by the text; 64.1-64.2 without drafting) |
 
 TTFT is 0.2-0.6 s for a short prompt. Every routed expert was pinned in RAM, with 4,469 of them cached in VRAM: an
 expert that is routed and not there is copied once, into the place of the one least worth keeping, while the block's mixer still runs.

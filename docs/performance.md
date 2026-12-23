@@ -53,7 +53,7 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 **One request at a time** (`--max-concurrency 1`, or `NINFER_CONCURRENCY=1` with the launcher) drafts with the model's MTP layer by
 default, up to two tokens a round: **71 tok/s** (70.8-71.0) over eight different 400-token answers, against 64.1-64.2 with
 `--spec none` (2026-12-23, two fresh sessions each, ABBA, 32,768 tokens of context, `--ram-headroom-mib 8000`, peak 71 C, no thermal flag, no VRAM spill;
-70.3 in a later single session).
+later single sessions gave 70.3, and 69.2 with 49 GB of RAM free and fewer experts pinned).
 The gain depends on the text and no prompt lost:
 
 | 400-token answer | drafting (default) | `--spec none` |
