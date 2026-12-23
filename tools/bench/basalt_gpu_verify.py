@@ -75,7 +75,7 @@ def load_config(path: Path = OPTIONS_FILE) -> dict:
 
 def serve_flags(source: Path = REPO / "src" / "serve" / "serve_options.cpp") -> set[str]:
     """Every flag ninfer-serve compares an argument with (`arg == "--name"`), to catch a misspelt option."""
-    return set(re.findall(r'== "(--[a-z0-9-]+)"', source.read_text(encoding="utf-8")))
+    return set(re.findall(r'[!=]= "(--[a-z0-9-]+)"', source.read_text(encoding="utf-8")))
 
 
 def validate_config(config: dict, known_flags: set[str] | None = None) -> list[str]:
