@@ -21,7 +21,8 @@
 //   - the k8i4 cache (INT8 keys G64 / packed INT4 Hadamard-rotated values G32) on the same profile, global and
 //     windowed, grouped and tiled, against an FP64 oracle over the dequantized plane values.
 //
-// Run: ninfer_softmax_attention_glimmer_test (no arguments). It needs one CUDA device and about
+// Run: ninfer_softmax_attention_glimmer_test (no arguments; --k8i4-flash on sm_70 with
+// NINFER_SM70_FLASH_D128=1 for the tensor-core prompt route). It needs one CUDA device and about
 // 1 GB of device memory; with no device it skips (exit 77).
 
 #include "core/arena.h"
@@ -39,6 +40,7 @@
 #include <exception>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1236,6 +1238,50 @@ int run_k8i4_case(const K8i4Case& c) {
     return failures;
 }
 
+int run_k8i4_list(const std::vector<K8i4Case>& cases) {
+    int failures = 0;
+    for (const auto& c : cases) {
+        int f = 0;
+        try {
+            f = run_k8i4_case(c);
+        } catch (const std::exception& error) {
+            std::cerr << "k8i4 " << c.name << ": threw: " << error.what() << '\n';
+            f = 1;
+        }
+        std::cout << (f ? "FAIL " : "PASS ") << "k8i4 " << c.name << '\n';
+        failures += f != 0;
+    }
+    return failures;
+}
+
+#if defined(NINFER_SM70)
+// The opt-in FP16 tensor-core prompt route (NINFER_SM70_FLASH_D128=1, read once per process, so this
+// is a run of its own): its gather, and the rotation back in its output conversion.
+int run_k8i4_flash_cases() {
+    using enum Entry;
+    const std::vector<K8i4Case> cases = {
+        {"flash first width", 0, 17, {{0, 17, 0}}, false, Append, 201},
+        {"flash crossing page", 0, 37, {{100, 37, 0}}, false, Append, 202},
+        {"flash masked", 0, 64, {{1000, 41, 1}}, true, Append, 203},
+        {"flash W300 @2000", 0, 300, {{2000, 300, 0}}, false, Append, 204},
+        {"flash cached W257 @1000", 0, 257, {{1000, 257, 0}}, false, Cached, 205},
+        {"flash more than one query block", 0, 1100, {{500, 1100, 0}}, false, Append, 206},
+    };
+    int failures = 0;
+    for (const K8i4Case& c : cases) {
+        const auto visible = static_cast<std::uint32_t>(c.rows[0].context + c.rows[0].valid);
+        const auto shape   = ops::causal_softmax_attention_launch_shape(
+            kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{c.window},
+            {visible, visible}, 1, c.width, execution());
+        if (((shape.route >> 18U) & 1U) == 0) {
+            std::cout << "FAIL k8i4 " << c.name << ": it does not take the flash route\n";
+            ++failures;
+        }
+    }
+    return failures + run_k8i4_list(cases);
+}
+#endif
+
 int run_k8i4_cases() {
     int failures = 0;
     using enum Entry;
@@ -1275,17 +1321,7 @@ int run_k8i4_cases() {
          2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true, Append, 109},
         {"decode global @70000 (split)", 0, 1, {{70000, 1, 0}}, false, Append, 110},
     };
-    for (const auto& c : cases) {
-        int f = 0;
-        try {
-            f = run_k8i4_case(c);
-        } catch (const std::exception& error) {
-            std::cerr << "k8i4 " << c.name << ": threw: " << error.what() << '\n';
-            f = 1;
-        }
-        std::cout << (f ? "FAIL " : "PASS ") << "k8i4 " << c.name << '\n';
-        failures += f != 0;
-    }
+    failures += run_k8i4_list(cases);
     // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; its shape is the
     // BF16 route with bit 21 set (append + tiled + rotation back, or append +
     // grouped + merge: 3 nodes either way).
@@ -1346,8 +1382,15 @@ int run_all() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+#if defined(NINFER_SM70)
+        if (argc == 2 && std::string(argv[1]) == "--k8i4-flash") {
+            if (cuda_unavailable()) { return 77; }
+            return run_k8i4_flash_cases() == 0 ? 0 : 1;
+        }
+#endif
+        if (argc != 1) { throw std::invalid_argument("unknown argument"); }
         return run_all();
     } catch (const std::exception& error) {
         std::cerr << "ninfer_softmax_attention_glimmer_test threw: " << error.what() << '\n';
