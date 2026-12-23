@@ -15,10 +15,8 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/model_program.h"
 #include "runtime/engine/validate_options.h"
-#include "runtime/engine/dsv4_instance.h"
-#include "runtime/engine/nemochonk_instance.h"
+#include "runtime/engine/lane_instance.h"
 #include "runtime/engine/nemochonk_plan.h"
-#include "runtime/engine/nanbeige_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
 #include <algorithm>
@@ -355,22 +353,13 @@ public:
     static_assert(Qwen4ExpCore::kLogprobsCapable);
     // Inkling-2: its own core and frontend (runtime/engine/inkling2_core.h).
     using Inkling2Core = runtime::Inkling2Core;
-    // DeepSeek-V4.1-Flash: the common core over its own (minimal) Program; neither is provided.
-    using Dsv4Core = runtime::EngineCore<runtime::Dsv4Instance>;
-    static_assert(!Dsv4Core::kLossyCapable);
-    static_assert(!Dsv4Core::kLogprobsCapable);
-    // NemoChonk: the common core over DeepSeek-V4's Program (its own batched forward, one to eight lanes).
-    using NemochonkCore = runtime::EngineCore<runtime::NemochonkInstance>;
-    static_assert(!NemochonkCore::kLossyCapable);
-    static_assert(!NemochonkCore::kLogprobsCapable);
-    // Nanbeige: the common core over its minimal Program; neither lossy prefill nor logprobs.
-    using NanbeigeCore = runtime::EngineCore<runtime::NanbeigeInstance>;
-    static_assert(!NanbeigeCore::kLossyCapable);
-    static_assert(!NanbeigeCore::kLogprobsCapable);
+    // DeepSeek-V4.1-Flash, NemoChonk, Nanbeige: the common core over the shared minimal Program; neither is provided.
+    using LaneCore = runtime::EngineCore<runtime::LaneInstance>;
+    static_assert(!LaneCore::kLossyCapable);
+    static_assert(!LaneCore::kLogprobsCapable);
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<ScoringCore>, std::unique_ptr<Qwen4ExpCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Dsv4Core>,
-                              std::unique_ptr<NemochonkCore>, std::unique_ptr<NanbeigeCore>>;
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<LaneCore>>;
 
     explicit Impl(EngineOptions engine_options)
         : program(runtime::identify_model_program(engine_options.artifact_path)),
@@ -415,9 +404,9 @@ public:
         switch (program) {
         case ModelProgram::Qwen4Exp: construct_qwen4_exp(); return;
         case ModelProgram::Inkling2: construct_inkling2(); return;
-        case ModelProgram::Dsv4: construct_dsv4(); return;
-        case ModelProgram::NemoChonk: construct_nemochonk(); return;
-        case ModelProgram::Nanbeige: construct_nanbeige(); return;
+        case ModelProgram::Dsv4: start_lanes(runtime::construct_dsv4(options, device), "dsv4"); return;
+        case ModelProgram::NemoChonk: start_lanes(runtime::construct_nemochonk(options, device), "nemochonk"); return;
+        case ModelProgram::Nanbeige: start_lanes(runtime::construct_nanbeige(options, device), "nanbeige"); return;
         case ModelProgram::Qwen3_5: construct_qwen3_5(); return;
         }
     }
@@ -529,21 +518,17 @@ public:
 
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         if (inkling2 != nullptr) { throw std::logic_error("an Inkling-2 Engine has no Qwen3.5 frontend"); }
-        if (dsv4 != nullptr) { return dsv4->frontend; }
-        if (nemochonk != nullptr) { return nemochonk->frontend; }
-        if (nanbeige != nullptr) { return nanbeige->frontend; }
+        if (lanes != nullptr) { return lanes->frontend; }
         return qwen4 != nullptr ? qwen4->frontend : active->frontend;
     }
 
     [[nodiscard]] bool returns_logprobs() const {
-        return inkling2 == nullptr && dsv4 == nullptr && nemochonk == nullptr && nanbeige == nullptr;
+        return inkling2 == nullptr && lanes == nullptr;
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (inkling2 != nullptr) { return options.max_context; }
-        if (dsv4 != nullptr) { return dsv4->capacity; }
-        if (nemochonk != nullptr) { return nemochonk->capacity; }
-        if (nanbeige != nullptr) { return nanbeige->capacity; }
+        if (lanes != nullptr) { return lanes->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
 
@@ -617,12 +602,8 @@ public:
     std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
     // Set (and owned by `core`) instead of either for an Inkling-2 artifact.
     runtime::Inkling2Core* inkling2 = nullptr;
-    // Set instead of `active` for a DeepSeek-V4.1-Flash artifact.
-    std::unique_ptr<runtime::Dsv4Instance> dsv4;
-    // Set instead of `active` for a NemoChonk artifact.
-    std::unique_ptr<runtime::NemochonkInstance> nemochonk;
-    // Set instead of `active` for a Nanbeige artifact.
-    std::unique_ptr<runtime::NanbeigeInstance> nanbeige;
+    // Set instead of `active` for a DeepSeek-V4.1-Flash, NemoChonk or Nanbeige artifact.
+    std::unique_ptr<runtime::LaneInstance> lanes;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     // Declared before `core`: the worker holds hooks that reach the store and the writer queue,
@@ -881,14 +862,14 @@ private:
         finalize_phase.complete();
     }
 
-    // The common EngineCore over the minimal Program (DeepSeek-V4.1-Flash, NemoChonk, Nanbeige): no context cache, so
-    // nothing is ever checkpointed and the context store cannot be used. `instance` is the member that owns the model.
-    template <class CoreT, class Constructed, class Instance>
-    void start_without_cache(Constructed constructed, std::unique_ptr<Instance>& instance, const char* prefill_signature) {
-        instance            = std::move(constructed.instance);
+    // LaneCore has no context cache, so nothing is ever checkpointed and the context store cannot be used.
+    void start_lanes(runtime::ConstructedLanes constructed, const char* prefill_signature) {
+        lanes               = std::move(constructed.instance);
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = instance->frontend.sampling_defaults();
+        sampling_defaults   = lanes->frontend.sampling_defaults();
+        // options() carries what runs: default drafts that startup dropped are not reported by the metrics and logs.
+        if (options.speculative.backend_by_default && !constructed.drafting) { options.speculative = {}; }
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         options.context_cache.auto_host_cache     = false;
         options.context_cache.host_capacity_bytes = 0;
@@ -900,20 +881,9 @@ private:
              .prefill_signature = prefill_signature},
             options.context_cost.preset_path);
         load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<CoreT>(*instance, device, options, std::move(context_cost.model));
+        core              = std::make_unique<LaneCore>(*lanes, device, options, std::move(context_cost.model));
         finalize_phase.complete();
     }
-
-    void construct_dsv4() { start_without_cache<Dsv4Core>(runtime::construct_dsv4(options, device), dsv4, "dsv4"); }
-
-    void construct_nemochonk() {
-        auto constructed = runtime::construct_nemochonk(options, device);
-        // options() carries what runs: default drafts that startup dropped are not reported by the metrics and logs.
-        if (options.speculative.backend_by_default && constructed.instance->forward->max_drafts() == 0) { options.speculative = {}; }
-        start_without_cache<NemochonkCore>(std::move(constructed), nemochonk, "nemochonk");
-    }
-
-    void construct_nanbeige() { start_without_cache<NanbeigeCore>(runtime::construct_nanbeige(options, device), nanbeige, "nanbeige"); }
 
     // Opens the context store and hands the generation core its hooks (both cores: the Qwen3.5
     // models' and Qwen3.8-Flash-Next's).
@@ -969,12 +939,8 @@ private:
             f(**generation);
         } else if (auto* next = std::get_if<std::unique_ptr<Qwen4ExpCore>>(&core); next && *next) {
             f(**next);
-        } else if (auto* v4 = std::get_if<std::unique_ptr<Dsv4Core>>(&core); v4 && *v4) {
-            f(**v4);
-        } else if (auto* nc = std::get_if<std::unique_ptr<NemochonkCore>>(&core); nc && *nc) {
-            f(**nc);
-        } else if (auto* nb = std::get_if<std::unique_ptr<NanbeigeCore>>(&core); nb && *nb) {
-            f(**nb);
+        } else if (auto* lane = std::get_if<std::unique_ptr<LaneCore>>(&core); lane && *lane) {
+            f(**lane);
         }
     }
 

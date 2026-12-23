@@ -4,18 +4,20 @@
 // context cache. The forward runs the looped 22x2-layer model with per-visit KV
 // caches; the Program drives it chunk by chunk.
 
-#include "runtime/engine/nanbeige_instance.h"
+#include "runtime/engine/lane_instance.h"
 
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/startup.h"
-#include "models/qwen3_5/frontend/frontend.h"
+#include "models/nanbeige/execution/forward.h"
+#include "models/nanbeige/model.h"
 #include "models/registry.h"
 #include "runtime/engine/instance_report.h"
 #include "runtime/engine/nanbeige_plan.h"
 #include "runtime/engine/validate_options.h"
 
 #include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -23,21 +25,18 @@ namespace ninfer::runtime {
 
 static_assert(kNanbeigeMaxNgramDrafts < models::lane_program::kMaxRowTokens);
 
-NanbeigeInstance::NanbeigeInstance(std::unique_ptr<artifact::Reader> source_reader,
-                                   std::unique_ptr<models::nanbeige::Model> source,
-                                   const EngineOptions& options)
-    : reader(std::move(source_reader)), model(std::move(source)),
-      frontend(models::qwen3_5::make_frontend(model->resources(),
-                                              {.chat_template_path  = options.chat_template_path,
-                                               .grammar_cache_bytes = options.grammar_cache_bytes,
-                                               .architecture        = models::Architecture::Nanbeige,
-                                               .vision_enabled      = false,
-                                               .max_context         = options.max_context})),
-      capacity(options.max_context) {}
+namespace {
 
-NanbeigeInstance::~NanbeigeInstance() = default;
+// Destroyed bottom to top: the forward goes before the weights.
+struct NanbeigeParts {
+    std::unique_ptr<artifact::Reader> reader;
+    std::unique_ptr<models::nanbeige::Model> model;
+    std::unique_ptr<models::nanbeige::Forward> forward;
+};
 
-ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceContext& device) {
+} // namespace
+
+ConstructedLanes construct_nanbeige(const EngineOptions& options, DeviceContext& device) {
     validate_engine_options(options, ModelProgram::Nanbeige);
     const NanbeigePlan wanted = plan_nanbeige_options(options);
     const auto start          = std::chrono::steady_clock::now();
@@ -63,15 +62,16 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     const std::uint64_t after_weights = device_free_bytes();
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
-    auto instance = std::make_unique<NanbeigeInstance>(std::move(reader), std::move(model), options);
+    auto parts    = std::make_shared<NanbeigeParts>(std::move(reader), std::move(model));
+    auto instance = std::make_unique<LaneInstance>(parts, parts->model->resources(), models::Architecture::Nanbeige, options);
     frontend.complete();
 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::nanbeige::ForwardOptions forward_options;
     forward_options.limits = {.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk};
     try {
-        instance->forward =
-            std::make_unique<models::nanbeige::Forward>(*instance->model, forward_options, device.stream);
+        parts->forward =
+            std::make_unique<models::nanbeige::Forward>(*parts->model, forward_options, device.stream);
     } catch (const std::exception& error) {
         throw std::runtime_error(std::string("Nanbeige: the forward's state and workspace for --max-context ") +
                                  std::to_string(wanted.max_context) + " and --prefill-chunk " +
@@ -83,17 +83,17 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     program_options.model_name    = kNanbeigeName;
     program_options.max_context   = wanted.max_context;
     program_options.prefill_chunk = wanted.prefill_chunk;
-    program_options.token_domain  = instance->model->config().unpadded_vocab_size;
+    program_options.token_domain  = parts->model->config().unpadded_vocab_size;
     program_options.ngram_draft_tokens = wanted.ngram_draft_tokens;
     program_options.ngram_min_match    = wanted.ngram_min_match;
-    instance->program             = std::make_unique<models::lane_program::Program>(*instance->forward, device, program_options);
+    instance->program             = std::make_unique<models::lane_program::Program>(*parts->forward, device, program_options);
     program.complete();
     device.synchronize();
 
     instance->kv_capacity_resolution = explicit_kv_resolution(wanted.max_context, instance->program->memory_summary().kv_capacity_page_groups,
-                                                              instance->forward->device_bytes(), after_weights);
-    LoadSummary summary = base_load_summary(models::Architecture::Nanbeige, instance->model->info().name, instance->model->info().artifact_id,
-                                            instance->model->storage_stats(), start);
+                                                              parts->forward->device_bytes(), after_weights);
+    LoadSummary summary = base_load_summary(models::Architecture::Nanbeige, parts->model->info().name, parts->model->info().artifact_id,
+                                            parts->model->storage_stats(), start);
     summary.weight_formats = {"bf16", "fp32"};
     return {std::move(instance), std::move(summary)};
 }

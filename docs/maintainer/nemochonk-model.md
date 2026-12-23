@@ -147,7 +147,7 @@ serves it with one to eight lanes (`--max-concurrency`, 4 when not given) and no
 lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [performance](../performance.md).
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
-  `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
+  `src/runtime/engine/nemochonk_{plan.h,instance.cpp}` (declared in `lane_instance.h`), dispatched from `engine.cpp` beside DeepSeek-V4. It
   reuses the shared `Program` (`src/models/lane_program/program.{h,cpp}`: host sampling, prefix reuse by
   checkpoint), which drives a `lane_program::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
   per lane, DeepSeek-V4's single-sequence forward is served as a one-slot one (`program_device.cpp`), so DeepSeek-V4

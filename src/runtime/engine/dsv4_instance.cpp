@@ -4,13 +4,15 @@
 // routed experts read from the artifact file through a pinned cache (--expert-cache-mib, 8 GiB by
 // default), one lane, no context cache, no speculation. docs/maintainer/dsv4-flash-plan.md.
 
-#include "runtime/engine/dsv4_instance.h"
+#include "runtime/engine/lane_instance.h"
 
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/startup.h"
-#include "models/qwen3_5/frontend/frontend.h"
+#include "models/dsv4/execution/expert_source.h"
+#include "models/dsv4/execution/forward.h"
+#include "models/dsv4/model.h"
 #include "models/registry.h"
 #include "runtime/engine/dsv4_plan.h"
 #include "runtime/engine/instance_report.h"
@@ -19,25 +21,25 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::runtime {
 
-Dsv4Instance::Dsv4Instance(std::unique_ptr<artifact::Reader> source_reader, std::unique_ptr<models::dsv4::Model> source,
-                           const EngineOptions& options)
-    : reader(std::move(source_reader)), model(std::move(source)),
-      frontend(models::qwen3_5::make_frontend(model->resources(),
-                                              {.chat_template_path  = options.chat_template_path,
-                                               .grammar_cache_bytes = options.grammar_cache_bytes,
-                                               .architecture        = models::Architecture::Dsv4,
-                                               .vision_enabled      = false,
-                                               .max_context         = options.max_context})),
-      capacity(options.max_context) {}
+namespace {
 
-Dsv4Instance::~Dsv4Instance() = default;
+// Destroyed bottom to top: the forward and expert source go before the weights and the open artifact they read.
+struct Dsv4Parts {
+    std::unique_ptr<artifact::Reader> reader;
+    std::unique_ptr<models::dsv4::Model> model;
+    std::unique_ptr<models::dsv4::FileExpertSource> experts;
+    std::unique_ptr<models::dsv4::Forward> forward;
+};
 
-ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& device) {
+} // namespace
+
+ConstructedLanes construct_dsv4(const EngineOptions& options, DeviceContext& device) {
     validate_engine_options(options, ModelProgram::Dsv4);
     const Dsv4Plan wanted = plan_dsv4_options(options);
     const auto start      = std::chrono::steady_clock::now();
@@ -65,7 +67,8 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
     const std::uint64_t after_weights = device_free_bytes();
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
-    auto instance = std::make_unique<Dsv4Instance>(std::move(reader), std::move(model), options);
+    auto parts    = std::make_shared<Dsv4Parts>(std::move(reader), std::move(model));
+    auto instance = std::make_unique<LaneInstance>(parts, parts->model->resources(), models::Architecture::Dsv4, options);
     frontend.complete();
 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
@@ -77,8 +80,8 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
     if (const char* env = std::getenv("NINFER_DSV4_READ_THREADS")) {
         expert_options.read_threads = static_cast<std::uint32_t>(std::max(1L, std::strtol(env, nullptr, 10)));
     }
-    instance->experts =
-        std::make_unique<models::dsv4::FileExpertSource>(*instance->reader, banks, instance->model->config().experts, expert_options);
+    parts->experts =
+        std::make_unique<models::dsv4::FileExpertSource>(*parts->reader, banks, parts->model->config().experts, expert_options);
     models::dsv4::ForwardOptions forward_options;
     forward_options.limits = {.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk};
     // The Engram folder: --engram-dir, else NINFER_DSV4_ENGRAM_DIR, else none.
@@ -87,7 +90,7 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
         if (const char* env = std::getenv("NINFER_DSV4_ENGRAM_DIR"); env != nullptr && env[0] != '\0') { forward_options.engram_dir = env; }
     }
     try {
-        instance->forward = std::make_unique<models::dsv4::Forward>(*instance->model, *instance->experts, forward_options, device.stream);
+        parts->forward = std::make_unique<models::dsv4::Forward>(*parts->model, *parts->experts, forward_options, device.stream);
     } catch (const artifact::ArtifactError&) {
         throw; // the Engram folder is inconsistent with the model: its message says how
     } catch (const std::exception& error) {
@@ -99,8 +102,8 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
     program_options.model_name    = kDsv4Name;
     program_options.max_context   = wanted.max_context;
     program_options.prefill_chunk = wanted.prefill_chunk;
-    program_options.token_domain  = instance->model->resources().public_token_count;
-    instance->program = std::make_unique<models::lane_program::Program>(*instance->forward, device, program_options);
+    program_options.token_domain  = parts->model->resources().public_token_count;
+    instance->program = std::make_unique<models::lane_program::Program>(*parts->forward, device, program_options);
     program.complete();
     device.synchronize();
 
@@ -108,19 +111,19 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
     // NINFER_DSV4_EXPERT_VRAM_MIB sets it, 0 turns it off.
     std::uint64_t expert_vram = dsv4_expert_vram_bytes(device_free_bytes());
     if (const char* env = std::getenv("NINFER_DSV4_EXPERT_VRAM_MIB")) { expert_vram = std::strtoull(env, nullptr, 10) << 20; }
-    instance->experts->set_device_cache_bytes(expert_vram);
+    parts->experts->set_device_cache_bytes(expert_vram);
 
     std::vector<std::string> warnings;
-    if (!instance->forward->engram_applied()) {
+    if (!parts->forward->engram_applied()) {
         warnings.push_back("DeepSeek-V4.1-Flash: no Engram folder was given (--engram-dir DIR or NINFER_DSV4_ENGRAM_DIR; write one with "
                            "python3 -m tools.convert.dsv4_engram_volume), so the Engram layers run without their injection and the "
                            "answers are of reduced quality");
     }
 
     instance->kv_capacity_resolution = explicit_kv_resolution(wanted.max_context, instance->program->memory_summary().kv_capacity_page_groups,
-                                                              instance->forward->device_bytes() + instance->experts->device_bytes(), after_weights);
-    LoadSummary summary = base_load_summary(models::Architecture::Dsv4, instance->model->info().name, instance->model->info().artifact_id,
-                                            instance->model->storage_stats(), start);
+                                                              parts->forward->device_bytes() + parts->experts->device_bytes(), after_weights);
+    LoadSummary summary = base_load_summary(models::Architecture::Dsv4, parts->model->info().name, parts->model->info().artifact_id,
+                                            parts->model->storage_stats(), start);
     summary.warnings       = std::move(warnings);
     summary.weight_formats = {"ggml_blocks_v1", "ggml_expert_record_v1", "bf16", "fp32"};
     return {std::move(instance), std::move(summary)};
