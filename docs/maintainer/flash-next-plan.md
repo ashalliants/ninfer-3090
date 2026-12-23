@@ -1510,7 +1510,7 @@ Infernix is Apache-2.0; each adapted file carries the notice the spec's licensin
 | `src/core/host_memory.{h,cpp}` | same path | The snapshot and working-set reserve only |
 | `src/core/pinned_upload.{h,cu}` | `src/core/device.{h,cu}` (`upload_pinned`) | Own translation unit |
 | `src/models/qwen4_exp/memory_plan.{h,cpp}` | same path | Full RAM mode (fits or refuses; no SSD tier, no `--expert-ram-mib`), or NInfer's partial RAM residency (`plan_partial_ram`); the VRAM sizing and control law unchanged; `kv_growth_frames` is `grow_kv`'s arithmetic as a pure function (PR 12) |
-| `src/models/qwen4_exp/program/expert_cache/expert_{cache,state}.{h,cpp}` | same paths | Verbatim but for `lend` reporting the keys it evicts (PR 12) |
+| `src/models/qwen4_exp/program/expert_cache/expert_{cache,state}.{h,cpp}`, `src/core/expert_lfru.{h,cpp}` | `program/expert_cache/expert_{cache,state}.{h,cpp}` | Verbatim but for `lend` reporting the keys it evicts (PR 12); the LFRU policy and the refill choice moved to core, where NemoChonk uses them too |
 | `src/models/qwen4_exp/program/expert_residency.{h,cpp}` | same path | Per-layer record strides in one frame size; no SSD tier or landing; frame lending (PR 10) whose give-back restores the displaced experts first (PR 12); a grow refills its new frames by score |
 | `src/models/qwen4_exp/program/vram_monitor.{h,cpp}` | same path | Verbatim |
 | `src/models/qwen4_exp/program/program.{h,cpp}` | `program/program.{h,cpp}`, `program/program_impl.h` | NInfer's execution contract (one lane; prefix reuse through NInfer's context cache with a Host or NVMe tier and context store images, [design](flash-next-context-cache.md), not Infernix's hybrid cache); device plan, elastic KV (PR 12: `grow_kv`'s order, frames released before the pool maps; the pool shrinks at the next admission that needs less instead of after 60 s idle, and a growth that does not fit fails the request), decode budget, warm start, VRAM control, link probe and decode graph from Infernix; PR 13: `mtp_draft`, `verify`, `commit_verified`, `mtp_catch_up` and `choose_draft_length` for one lane, the drafts read back for the n-gram rows, graphs per width |
@@ -1520,7 +1520,7 @@ Infernix is Apache-2.0; each adapted file carries the notice the spec's licensin
 | `src/models/qwen4_exp/execution/vision.{h,cpp}` (PR 14) | `program/vision_program.cpp` (`vision_step`), `program/vision_window.h` | Qwen3.5's per-item tower and streamed weights in one lent window; no layer-major pass or stepped placement |
 | `src/models/qwen4_exp/program/rope_positions.{h,cpp}`, `tests/models/qwen4_exp/test_rope_positions.cpp` (PR 14) | `program/rope_positions.{h,cpp}`, `program/vision_window.cpp` (`visual_slice`), their tests | Verbatim but for the namespace; the window placement not ported |
 | `src/models/qwen4_exp/program/program.cpp` (PR 14) | `program/vision_program.cpp` (`plan_vision`, `vision_reserve`, `vision_release`, `stage_vision`, `stage_mtp_vision`) | The whole encode in the first prefill unit; a startup warm-up encode |
-| `tests/models/qwen4_exp/test_{expert_cache,memory_plan}.cpp`, `tests/fixtures/expert_cache/lfru_conformance.txt` | same paths | The memory plan's RAM tests rewritten for full mode |
+| `tests/models/qwen4_exp/test_{expert_cache,memory_plan}.cpp`, `tests/test_expert_lfru.cpp`, `tests/fixtures/expert_cache/lfru_conformance.txt` | same paths (the LFRU cases in `test_expert_cache.cpp`) | The memory plan's RAM tests rewritten for full mode |
 
 ## Export conventions of this GGUF
 

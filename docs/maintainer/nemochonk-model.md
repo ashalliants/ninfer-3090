@@ -272,7 +272,7 @@ lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [per
     experts kernel reads the block's address table (`I64 [512]`), which is always complete: no expert id goes to the
     host during a call, so a decode round is one graph. Between calls (`ResidentExperts::before_call`), with no
     extra synchronization: the previous call's route log, downloaded behind it and complete once the Program has read
-    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 128
+    the logits, steps the LFRU policy qwen4_exp also uses (`core/expert_lfru.h`, one step per bank per call, at most 128
     new records wanted per call, each only if it outranks the one it replaces); moves whose copies have finished are
     published (the table names the new place; the old place is free); new moves start into places freed earlier, at
     most 128 promotions (slot to frame) and 128 demotions (frame to slot) a call, on two copy streams that wait for every

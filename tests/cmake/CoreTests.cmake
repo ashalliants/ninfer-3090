@@ -123,6 +123,11 @@ ninfer_add_test(ninfer_read_only_file_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/..
 ninfer_add_test(ninfer_expert_extents_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_extents.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_expert_lfru_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_lfru.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
   LIBRARIES ninfer_core)
 

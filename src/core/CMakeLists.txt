@@ -26,6 +26,7 @@ add_library(ninfer_core STATIC
   side_stream_delay.cu
   copy_batch.cpp
   expert_extents.cpp
+  expert_lfru.cpp
   cgroup_memory.cpp
   host_memory.cpp
   link_probe.cpp

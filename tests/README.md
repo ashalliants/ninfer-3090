@@ -311,10 +311,11 @@ off); unset or 0 elsewhere launches nothing. It is a test hook: timing runs must
 and `tools/bench/basalt_gpu_verify.py` passes it to none of its children.
 
 The Program and Engine integration adds two host-only tests and one Engine-level real test.
-`ninfer_qwen4_exp_expert_cache_test` (lifted from Infernix with the expert cache) checks the LFRU
-policy decision for decision against `tests/fixtures/expert_cache/lfru_conformance.txt` (the
-replay tool's victims), residency words, frame epochs, pool resizes and relocations, load serials,
-lending, landing, the tier gates and the warm-start state file. `ninfer_qwen4_exp_memory_plan_test`
+`ninfer_qwen4_exp_expert_cache_test` (lifted from Infernix with the expert cache) checks residency
+words, frame epochs, pool resizes and relocations, load serials, lending, landing, held frames and the
+warm-start state file. The LFRU policy it uses is checked decision for decision against
+`tests/fixtures/expert_cache/lfru_conformance.txt` (the replay tool's victims) by
+`ninfer_expert_lfru_test`. `ninfer_qwen4_exp_memory_plan_test`
 checks the RAM ledger (fits or refuses, the reserve applied once, lock overhead, the page-file
 limit, the refusal's shortfall) and the VRAM sizing and control law. `ninfer_qwen4_exp_engine_real_test`
 (skips without `NINFER_TEST_QWEN4EXP_ARTIFACT`) runs the M1 gates through the public Engine: an
