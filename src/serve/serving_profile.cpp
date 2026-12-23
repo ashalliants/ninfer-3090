@@ -473,6 +473,14 @@ std::optional<ArtifactFacts> describe_artifact(const std::filesystem::path& path
     return out;
 }
 
+bool has_drafter(const std::filesystem::path& path, std::string_view method) {
+    if (method != "mtp" && method != "dflash" && method != "dflash2" && method != "dspark") { return true; }
+    if (artifact::Reader(path).directory().components.contains(std::string(method))) { return true; }
+    if (method != "dflash2") { return false; }
+    const std::optional<ArtifactFacts> facts = describe_artifact(path);
+    return facts && !facts->draft_model.empty();
+}
+
 ServingHost this_host() {
     ServingHost host;
     host.volta       = kVoltaBuild;

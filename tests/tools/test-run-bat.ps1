@@ -103,10 +103,14 @@ class Server { static int Main(string[] args) {
     $expected = @($plain.Args)
     foreach ($entry in $entries) {
         $kind, $flag = $entry -split ' '
-        $value = if ($kind -in 'switch', 'setting') { 'on' } else { "x-$flag" }
+        $value = if ($kind -in 'switch', 'setting', 'prefer-switch') { 'on' } else { "x-$flag" }
         $variables['NINFER_' + $flag.ToUpperInvariant().Replace('-', '_')] = $value
-        $expected += "--$flag"
-        if ($kind -in 'value', 'preset') { $expected += $value }
+        $expected += switch ($kind) {
+            'prefer' { '--prefer', "$flag=$value" }
+            'prefer-switch' { '--prefer', $flag }
+            { $_ -in 'value', 'preset' } { "--$flag", $value }
+            default { "--$flag" }
+        }
     }
     $volume = Join-Path $work 'table.ngram'
     Set-Content -LiteralPath $volume -Value ''
@@ -122,7 +126,8 @@ class Server { static int Main(string[] args) {
         @(@{ NINFER_FALLBACK = 'off' }, @('--no-fit-context')),
         @(@{ NINFER_FALLBACK = 'on' }, @()),
         @(@{ NINFER_PREFIX_CACHE = 'off'; NINFER_CONTEXT_STORE = 'C:\s' }, @('--host-context-mib', '0')),
-        @(@{ NINFER_SPEC = 'none'; NINFER_DRAFT_TOKENS = '5' }, @('--spec', 'none')),
+        @(@{ NINFER_SPEC = 'none'; NINFER_DRAFT_TOKENS = '5' }, @('--prefer', 'spec=none')),
+        @(@{ NINFER_MODEL_SUSPEND = 'off' }, @()),
         @(@{ NINFER_VISION = 'off' }, @('--no-vision')),
         @(@{ NINFER_VISION = 'ON' }, @('--vision')),
         @(@{ NINFER_MIN_P = 'default' }, @('--no-min-p')),

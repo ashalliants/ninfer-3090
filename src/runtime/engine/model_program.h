@@ -33,6 +33,7 @@ struct ModelTraits {
     bool draft_model;      // --draft-model names its DFlash2 drafter
     bool kv_value_means;   // reads a --kv-value-means file
     bool graft_checkpoints; // a direct --graft holds a pinned context-cache checkpoint
+    bool suspends;          // --model-suspend
     // The --kv-dtype formats its KV cache can store (check_kv_format). Qwen3.5-family models take them all here; which
     // of them the artifact's head width has is known, and checked, once its config is read.
     std::span<const KvCacheStorage> kv_formats;

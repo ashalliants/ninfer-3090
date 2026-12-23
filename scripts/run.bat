@@ -428,6 +428,16 @@ call :read_env %~1
 if defined PASS_VAL set ARGS=%ARGS% --%~1 "%PASS_VAL%"
 exit /b 0
 
+:pass_prefer
+call :read_env %~1
+if defined PASS_VAL set ARGS=%ARGS% --prefer "%~1=%PASS_VAL%"
+exit /b 0
+
+:pass_prefer-switch
+call :read_switch %~1
+if "%PASS_VAL%"=="on" set ARGS=%ARGS% --prefer %~1
+exit /b 0
+
 :pass_preset
 call :read_env %~1
 if not defined PASS_VAL exit /b 0

@@ -1797,6 +1797,10 @@ bool artifact_takes_video(const std::filesystem::path& artifact) noexcept {
     return runtime::model_traits(runtime::identify_model_program(artifact)).takes_video;
 }
 
+bool artifact_supports_suspend(const std::filesystem::path& artifact) noexcept {
+    return runtime::model_traits(runtime::identify_model_program(artifact)).suspends;
+}
+
 std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept {
     return runtime::model_traits(runtime::identify_model_program(artifact)).default_concurrency;
 }

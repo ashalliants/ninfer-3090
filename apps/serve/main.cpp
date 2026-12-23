@@ -164,6 +164,7 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
             for (std::string& word : words) { model_argv.push_back(word.data()); }
             ninfer::serve::ServeOptions model_options = ninfer::serve::parse_serve_options(
                 static_cast<int>(model_argv.size()), model_argv.data());
+            for (const std::string& line : model_options.unused_preferences) { logger->info("{} | {}", model.id, line); }
             // The multi-device pipeline is parked: a router model runs on one GPU, as a single server
             // does, and a preset's --devices / --stage-layers must not slip past that at startup.
             if (model_options.devices.size() > 1 || !model_options.stage_layers.empty()) {
@@ -338,6 +339,7 @@ int main(int argc, char** argv) {
                      options.tuned_settings);
     }
     if (!options.profile_notice.empty()) { logger->info("{}", options.profile_notice); }
+    for (const std::string& line : options.unused_preferences) { logger->info("{}", line); }
     bool serving = false;
     if (options.router()) {
         return run_router(argv[0], options, logger, startup_log, operational_log);

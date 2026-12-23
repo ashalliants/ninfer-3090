@@ -157,14 +157,16 @@ expect_args 'Glimmer uncensored' "$tmp/glimmer15.ninfer" "${tuned[@]}" \
   --lora "uncensored=$tmp/glimmer15-uncensored-lora" --default-lora uncensored
 
 # Every option of profiles/launcher-flags.txt reaches the server when its variable is set.
-if grep -vE '^(#.*|(value|preset|switch|setting) [a-z0-9-]+)?$' "$root/profiles/launcher-flags.txt" >&2; then
-  printf 'profiles/launcher-flags.txt: the lines above are not "value|preset|switch|setting OPTION"\n' >&2; exit 1
+if grep -vE '^(#.*|(value|preset|switch|setting|prefer|prefer-switch) [a-z0-9-]+)?$' "$root/profiles/launcher-flags.txt" >&2; then
+  printf 'profiles/launcher-flags.txt: the lines above are not "value|preset|switch|setting|prefer|prefer-switch OPTION"\n' >&2; exit 1
 fi
 flag_env=() flag_words=()
 while read -r kind flag; do
   name="NINFER_${flag^^}"; name="${name//-/_}"
   case "$kind" in
     switch|setting) flag_env+=("$name=on"); flag_words+=("--$flag") ;;
+    prefer) flag_env+=("$name=x-$flag"); flag_words+=(--prefer "$flag=x-$flag") ;;
+    prefer-switch) flag_env+=("$name=on"); flag_words+=(--prefer "$flag") ;;
     value|preset)
       value="x-$flag"
       [[ "$flag" != ngram-volume ]] || value="$tmp/qwen4_35b_a3b_q8_0.ngram"
@@ -181,7 +183,8 @@ adds --no-ngram-draft-tokens : NINFER_NGRAM=off
 adds --no-fit-context : NINFER_FALLBACK=off
 adds : NINFER_FALLBACK=on
 adds --host-context-mib 0 : NINFER_PREFIX_CACHE=off NINFER_CONTEXT_STORE=/s NINFER_CONTEXT_STORE_MAX_GIB=4
-adds --spec none : NINFER_SPEC=none NINFER_DRAFT_TOKENS=5
+adds --prefer spec=none : NINFER_SPEC=none NINFER_DRAFT_TOKENS=5
+adds : NINFER_MODEL_SUSPEND=off
 adds --no-vision : NINFER_VISION=off
 adds --vision : NINFER_VISION=on
 adds --no-min-p --no-presence-penalty : NINFER_MIN_P=default NINFER_PRESENCE_PENALTY=default

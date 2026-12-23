@@ -78,6 +78,8 @@ void options_follow_the_program() {
         check(refusal(capture, row.program).empty() == row.capture, name + ": --write-kv-value-means");
 
         const ModelTraits& traits = model_traits(row.program);
+        // Only the Qwen3.5 ModelInstance implements it (EngineCore::kInstanceSuspendable).
+        check(traits.suspends == (row.program == ModelProgram::Qwen3_5), name + ": suspend");
         check(traits.default_concurrency >= 1 && traits.default_concurrency <= traits.max_concurrency,
               name + ": default lanes out of range");
     }

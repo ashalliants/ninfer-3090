@@ -168,13 +168,17 @@ if [[ ! -f "$launcher_flags" ]]; then
   exit 1
 fi
 while read -r kind flag; do
-  case "$kind" in value|preset|switch|setting) ;; *) continue ;; esac
+  case "$kind" in value|preset|switch|setting|prefer|prefer-switch) ;; *) continue ;; esac
   var="NINFER_${flag^^}"
   var="${var//-/_}"
   value="${!var:-}"
   [[ -n "$value" ]] || continue
   case "$kind" in
     value) args+=("--$flag" "$value") ;;
+    prefer) args+=(--prefer "$flag=$value") ;;
+    prefer-switch)
+      value="$(on_off "$var")"
+      [[ "$value" != 'on' ]] || args+=(--prefer "$flag") ;;
     preset) if [[ "$value" == 'default' ]]; then args+=("--no-$flag"); else args+=("--$flag" "$value"); fi ;;
     *)
       value="$(on_off "$var")"
