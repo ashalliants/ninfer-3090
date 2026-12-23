@@ -279,6 +279,25 @@ struct NemochonkDeviceNeed {
     return choice.resident && choice.inclusive && (free_device_bytes == 0 || need.total() <= free_device_bytes);
 }
 
+// Runs `start(plan, default_drafting, dropped)`. Drafts nobody asked for must not fail a start: once `start` has set
+// `default_drafting` (its plan kept them), any exception runs it once more without them, with why in `dropped`. That
+// second failure, and every failure without default drafts, reaches the caller.
+template <class Start>
+auto start_nemochonk(const NemochonkPlan& plan, Start&& start) {
+    bool default_drafting = false;
+    std::string dropped;
+    try {
+        return start(plan, default_drafting, dropped);
+    } catch (const std::exception& error) {
+        if (!default_drafting) { throw; }
+        dropped = std::string("it failed with the layer loaded (") + error.what() + ")";
+    }
+    NemochonkPlan plain = plan;
+    plain.drafts        = 0;
+    default_drafting    = false;
+    return start(plain, default_drafting, dropped);
+}
+
 // Throws std::runtime_error, naming what to lower, when `need` does not fit in `free_device_bytes`.
 inline void check_nemochonk_device_fit(const NemochonkDeviceNeed& need, std::uint64_t free_device_bytes) {
     if (need.total() <= free_device_bytes) { return; }

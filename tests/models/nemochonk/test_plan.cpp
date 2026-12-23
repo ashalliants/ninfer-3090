@@ -116,6 +116,27 @@ void options() {
         check(!nemochonk_keep_default_drafts({.resident = true}, need, need.total()), "default drafts go when records lose their home in RAM");
         check(!nemochonk_keep_default_drafts({}, need, need.total()), "default drafts go with file-backed experts");
     }
+    {
+        // A start that fails while default drafts are loaded runs once more without them; any other failure is final.
+        int starts = 0;
+        std::string why;
+        const auto failing = [&](bool kept, int failures) {
+            starts = 0;
+            why.clear();
+            return [&, kept, failures](const NemochonkPlan& plan, bool& default_drafting, const std::string& dropped) {
+                ++starts;
+                why              = dropped;
+                default_drafting = kept && plan.drafts != 0;
+                if (starts <= failures) { throw std::runtime_error("no memory " + std::to_string(starts)); }
+                return plan.drafts;
+            };
+        };
+        const NemochonkPlan plan = plan_nemochonk_options(implied);
+        check(start_nemochonk(plan, failing(true, 0)) == 2 && starts == 1 && why.empty(), "a start that works keeps the default drafts");
+        check(start_nemochonk(plan, failing(true, 1)) == 0 && starts == 2 && has(why, "no memory 1"), "a failed start runs again without default drafts");
+        check(has(refusal([&] { (void)start_nemochonk(plan, failing(true, 2)); }), "no memory 2") && starts == 2, "the second failure is reported");
+        check(has(refusal([&] { (void)start_nemochonk(plan, failing(false, 1)); }), "no memory 1") && starts == 1, "without default drafts the first failure is final");
+    }
     EngineOptions spec            = valid();
     spec.speculative.backend      = SpeculativeBackend::Mtp;
     spec.speculative.draft_tokens = 3;

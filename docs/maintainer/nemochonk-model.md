@@ -360,8 +360,7 @@ lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [per
   (`nemochonk_keep_default_drafts`), or when the OS pins less than planned and the placement comes out exclusive (startup then
   runs once more without the layer, about 14 s longer). The last one happens on a machine with RAM to spare: 1 of 5
   starts on 2026-12-23 with 51 to 54 GB free was refused at 40.6 GiB (12,544 homes kept, about 12,554 needed with the bank).
-  A failure while the weights load or the forward is allocated restarts the same way (BF16 fallback bytes, for one,
-  are only counted while loading). `Engine::options()` then carries no backend, so the metrics and the request log report what runs. An explicit `--spec mtp` is never dropped for the exclusive placement.
+  Any other failure once the layer is being loaded restarts the same way (`start_nemochonk`), and a log line gives the reason. `Engine::options()` then carries no backend, so the metrics and the request log report what runs. An explicit `--spec mtp` is never dropped for the exclusive placement.
   `ninfer-cli` keeps speculation off: it answers once, and loading the bank costs more than drafting saves.
 - **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
   (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4 (except
