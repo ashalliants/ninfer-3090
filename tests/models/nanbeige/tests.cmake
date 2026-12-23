@@ -13,7 +13,7 @@ set_property(TEST ninfer_nanbeige_forward_test APPEND PROPERTY ENVIRONMENT NINFE
 if(NOT ninfer_torch_missing)
   set(ninfer_nanbeige_fixture_dir "${CMAKE_BINARY_DIR}/nanbeige_fixture")
   add_test(NAME ninfer_nanbeige_fixture
-    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1
+    COMMAND ${CMAKE_COMMAND} -E env CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1
       ${NINFER_TORCH_PYTHON} -m tools.nanbeige.make_runtime_fixture --out ${ninfer_nanbeige_fixture_dir}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(ninfer_nanbeige_fixture PROPERTIES FIXTURES_SETUP nanbeige_fixture)
