@@ -1402,3 +1402,18 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    408-435 at 8): `sparse_moe`'s small-T route (2-46 tokens) costs about the same per token from eight tokens
    up on this card. Next: a V100 small-T MoE route that shares expert reads across tokens (the grouped prefill
    route's floor is 20 tokens, tuned on an RTX 5090).
+
+### D128 attention and rotary embedding
+
+The uniform `--kv-dtype k8i4` cache for the [128,32,2] attention profile uses
+unrotated INT8 keys and packed signed INT4 values. At batch one, global attention
+with up to eight query columns and at most 8192 reserved visible keys consumes
+the packed pages directly. The single-column gated operation rounds attention
+to BF16 before applying the sigmoid gate. The specialized rotary path distributes
+the 34 heads across thread blocks for short full-dimension rotations.
+
+Set `NINFER_SM70_FLASH_D128=1` before startup to opt in to the FP16 tensor-core
+prompt path. This changes intermediate rounding. It requires batch one and global
+attention with at least 17 columns for k8i4 or 65 columns for BF16. The BF16 route
+through 64 columns retains tree verification masks. Sliding windows retain the
+standard attention path.

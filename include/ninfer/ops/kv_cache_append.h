@@ -103,10 +103,10 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 /**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
- * k/v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and counts and
+ * k/v are contiguous BF16 [128,H,T,B] with H=2 or 8, positions is contiguous device I32 [T,B], and counts and
  * table_rows are contiguous device I32 [B]. For row b and i in [0,counts[b]), k/v[:, :, i, b]
  * store K and V bit-for-bit, both BF16, at logical position positions[i,b] through
- * table row table_rows[b]. The paged planes use head-major order [128,64,Nphysical,8]. No byte
+ * table row table_rows[b]. The paged planes use head-major order [128,64,Nphysical,H]. No byte
  * belonging only to the rejected physical tail [counts[b],T) is written. Inputs are unchanged,
  * and the Op neither decides nor publishes a committed frontier.
  *

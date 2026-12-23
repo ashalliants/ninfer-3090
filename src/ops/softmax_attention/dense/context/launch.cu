@@ -49,6 +49,37 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 ContextAttentionPlan context_attention_resolve_plan(std::int32_t tokens,
                                                     ContextAttentionExecutionEnvelope envelope) {
+    return context_attention_resolve_plan(tokens, envelope, kContextQueryKVHeads);
+}
+
+ContextAttentionPlan context_attention_resolve_plan(std::int32_t tokens,
+                                                    ContextAttentionExecutionEnvelope envelope,
+                                                    std::int32_t kv_heads) {
+    if (envelope.min_context > envelope.max_context) {
+        throw std::invalid_argument("context_softmax_attention plan: invalid envelope");
+    }
+    if (kv_heads == kContextG16KVHeads) {
+        if (tokens < 1 || tokens > 7) {
+            throw std::invalid_argument("context_softmax_attention plan: T must be 1..7 for [128,32,2]");
+        }
+        const bool direct = envelope.max_context == 0;
+        std::int32_t splits = 1;
+        if (!direct) {
+            splits = static_cast<std::int32_t>((envelope.max_context + 255u) / 256u);
+            splits = std::min(kContextG16MaxSplit, std::max(1, splits));
+        }
+        return {
+            .route          = ContextAttentionRoute::SplitKv,
+            .tokens         = tokens,
+            .warps          = 1,
+            .key_block      = 32,
+            .split_capacity = splits,
+            .kv_heads       = kv_heads,
+        };
+    }
+    if (kv_heads != kContextQueryKVHeads) {
+        throw std::invalid_argument("context_softmax_attention plan: unsupported KV heads");
+    }
     if (tokens < 1 || tokens > 16) {
         throw std::invalid_argument("context_softmax_attention plan: T must be 1..16");
     }
@@ -78,6 +109,7 @@ ContextAttentionPlan context_attention_resolve_plan(std::int32_t tokens,
         .warps          = warps,
         .key_block      = key_block,
         .split_capacity = splits,
+        .kv_heads       = kv_heads,
     };
 }
 
@@ -89,6 +121,44 @@ void context_attention_launch(const Tensor& q, const Tensor& query_k, const Tens
                               Tensor& partial_m, Tensor& partial_l, Tensor& out,
                               cudaStream_t stream) {
     dispatch_tokens(q.ne[2], [&]<int Tokens, int Warps>() {
+        if (plan.kv_heads == kContextG16KVHeads) {
+            if constexpr (Tokens > 7) {
+                throw std::invalid_argument("context_softmax_attention: T must be 1..7 for [128,32,2]");
+            } else {
+                if (plan.split_capacity < 1 || plan.split_capacity > kContextG16MaxSplit ||
+                    plan.tokens != Tokens) {
+                    throw std::invalid_argument("context_softmax_attention: inconsistent plan");
+                }
+                const dim3 partial_grid(kContextG16QHeads * Tokens, plan.split_capacity, q.ne[3]);
+                context_attention_g16_split_partial_kernel<Tokens>
+                    <<<partial_grid, 32, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(q.data),
+                        static_cast<const __nv_bfloat16*>(query_k.data),
+                        static_cast<const __nv_bfloat16*>(query_v.data),
+                        static_cast<const std::int32_t*>(context_lengths.data),
+                        static_cast<const std::int32_t*>(valid_columns.data),
+                        static_cast<const std::int32_t*>(table_rows.data),
+                        static_cast<const __nv_bfloat16*>(context.k_pages.data),
+                        static_cast<const __nv_bfloat16*>(context.v_pages.data),
+                        static_cast<const std::int32_t*>(context.block_tables.data),
+                        context.k_pages.ne[2], context.block_tables.ne[0],
+                        context.block_tables.ne[0] * kPagedKVPageSize, plan.split_capacity, scale,
+                        static_cast<__nv_bfloat16*>(partial_acc.data),
+                        static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data));
+                CUDA_CHECK(cudaGetLastError());
+                const dim3 reduce_grid(kContextG16QHeads, Tokens, q.ne[3]);
+                context_attention_g16_reduce_kernel<Tokens><<<reduce_grid, 128, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(partial_acc.data),
+                    static_cast<const float*>(partial_m.data),
+                    static_cast<const float*>(partial_l.data),
+                    static_cast<const std::int32_t*>(context_lengths.data),
+                    static_cast<const std::int32_t*>(valid_columns.data),
+                    context.block_tables.ne[0] * kPagedKVPageSize, plan.split_capacity,
+                    static_cast<__nv_bfloat16*>(out.data));
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
         const bool direct = plan.route == ContextAttentionRoute::Direct;
         if (plan.warps != Warps || plan.split_capacity < 1 ||
             plan.split_capacity > kContextQueryMaxSplit) {

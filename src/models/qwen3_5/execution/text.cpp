@@ -958,11 +958,14 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const AttentionInputs inputs = attention_inputs(w, x, ph == Phase::Prefill, fidx);
     Tensor a = inputs.attention.view({dimension(config_.attention->head_dim),
                                       dimension(config_.attention->num_attention_heads), T});
-    attention_core(fidx, inputs.query, inputs.key, inputs.value, a);
-    attention_output(w, inputs.gate, a, x, ph, inputs.output);
+    const auto& projection = std::get<AttentionParameters>(w.mixer).output;
+    const Tensor* gate = rotated(projection.hadamard_signs) ? nullptr : &inputs.gate;
+    const bool gated = attention_core(fidx, inputs.query, inputs.key, inputs.value, a, gate);
+    attention_output(w, gated ? Tensor{} : inputs.gate, a, x, ph, inputs.output);
 }
 
-void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a) {
+bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                 const Tensor* gate) {
     const int T = qn.ne[2];
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
@@ -977,12 +980,14 @@ void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     const ValueCentring* centring = parameters_.value_centring.get();
     const bool centred            = centring != nullptr && centring->centres(layer);
     if (centred) { centre_values(*centring, layer, v, ctx_.stream); }
-    attention_core_cached(fidx, qn, kn, v, a, T);
+    // Centring must be undone before gating.
+    const bool gated = attention_core_cached(fidx, qn, kn, v, a, T, centred ? nullptr : gate);
     if (centred) { restore_output(*centring, layer, a, ctx_.stream); }
+    return gated;
 }
 
-void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
-                                        int T) {
+bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                        int T, const Tensor* gate) {
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
     const Tensor& kv_table_rows =
@@ -1008,13 +1013,28 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         const ops::CausalAttentionTree tree{active_tree_masks_ != nullptr ? *active_tree_masks_
                                                                           : Tensor{}};
+        const auto cache = batch_text_kv_->batch_layer_view(fidx);
+#if defined(NINFER_SM70)
+        if (gate && T == 1 && active_tree_masks_ == nullptr && attention_window(fidx) == 0 &&
+            q_batch.ne[0] == 128 && q_batch.ne[1] == 32 && k_batch.ne[1] == 2 &&
+            cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            active_causal_attention_envelope_->max_visible_keys <= 8192) {
+            ops::gated_attention_decode(q_batch, k_batch, v_batch, *gate, position_batch, valid,
+                                        kv_table_rows, attention_scale(), cache,
+                                        *active_causal_attention_envelope_, work_, a_batch,
+                                        ctx_.execution_view());
+            return true;
+        }
+#else
+        (void)gate;
+#endif
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)}, tree,
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
+            cache, *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
         if (active_tree_masks_ != nullptr) {
@@ -1029,6 +1049,7 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
             ctx_.execution_view());
     }
+    return false;
 }
 
 void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor a, Tensor& x,
@@ -1042,7 +1063,7 @@ void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor
         if (output.data == nullptr || output.ne[0] != x.ne[0] || output.ne[1] != T) {
             throw std::logic_error("Glimmer attention output needs its projection root");
         }
-        ops::sigmoid_mul(gate, a, s);
+        if (gate.data) { ops::sigmoid_mul(gate, a, s); }
         {
             auto scope = work_.scope();
             ops::linear(gated, p.output.weight, output,
@@ -1059,7 +1080,7 @@ void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
         project_add(gated, p.output, x, work_, s, InputBasis::Rotated, ph == Phase::Prefill);
     } else {
-        ops::sigmoid_mul(gate, a, s);
+        if (gate.data) { ops::sigmoid_mul(gate, a, s); }
         project_add(gated, p.output, x, work_, s, InputBasis::Primal, ph == Phase::Prefill);
     }
     if (const LoraBlock* lora = lora_block()) {

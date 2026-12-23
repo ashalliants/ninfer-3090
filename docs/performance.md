@@ -2489,6 +2489,21 @@ minutes per run:
   10 ms, with the same cache decisions.
 - Client TTFT (p50 4.6-5.0 s) and the cached share were the same within run-to-run noise.
 
+### MiniCPM5 D128 KV cache
+
+Measured on the [combined MiniCPM5 series](https://github.com/jajmangold/ninfer-3090/tree/9f07d2217b483fa5154c104245275163bc22a2bc)
+with the mixed Q4/Q5/Q6/Q8 15B-A2.5B conversion, one 80-SM V100 at 150 W, CUDA 12.8,
+one lane, greedy decoding, graphs, 8,192 context, 256-token chunks and no prefix reuse.
+Medians of five requests after one warmup exclude model load. Concurrent model loads
+affected some initial runs. [Full results and ranges](https://github.com/ashalliants/ninfer-3090/pull/830).
+
+On a 6,144-token corpus prefix with 128 output tokens, BF16 decoded at 103.7 tok/s.
+K8I4 decoded at 166.5 and 167.0 tok/s in the initial and repeated runs. With K8I4 and
+`NINFER_SM70_FLASH_D128=1`, prefill rose from 1,009 (repeat) to 1,580 tok/s and total
+time fell from 7.80 to 5.47 seconds. BF16 took 9.18 seconds. At 512 and 2,048 tokens
+the initial K8I4 runs lost 36% and 35% against BF16 while repeats gained 15% and 8%.
+Different cache modes changed greedy continuations. These timings do not measure quality.
+
 ## Published coverage
 
 Published measurements use one NVIDIA GeForce RTX 5090 through NInfer's public HTTP serving route.

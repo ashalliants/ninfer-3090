@@ -108,6 +108,9 @@ inline constexpr D256KVCacheProfile d256_kv_cache_profile(ninfer::KvCacheStorage
         return {DType::FP8_E4M3FN, DType::U8, kD256KVCacheHeadDim, kD256KVCacheHeadDim / 2,
                 256,               DType::FP16, 1,                  DType::U8,
                 kD256KVCacheHeadDim / 16};
+    case ninfer::KvCacheStorage::Int8KeyInt4Value:
+        // k8i4 is a D128 profile ([128,32,2]); its planes come from paged_kv_storage_layout.
+        throw std::invalid_argument("k8i4 has no D256 KV-cache profile");
     }
     throw std::invalid_argument("unknown KV-cache storage profile");
 }

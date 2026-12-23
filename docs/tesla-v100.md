@@ -295,6 +295,10 @@ NINFER_GRAFT="uncensored=$HOME/models/vectors/Qwen3.8-27B-refusal-cvec-GLP-49-L1
 NINFER_DEFAULT_THINKING_BUDGET=2048 scripts/run-v100.sh qwen38-27b
 ```
 
+### MiniCPM5 D128 KV cache
+
+On the combined MiniCPM5 series, [`--kv-dtype k8i4`](performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100. Shorter inputs gave mixed results.
+
 ## Performance
 
 ### Qwen3.8-27B

@@ -58,9 +58,14 @@ constexpr float kGlimmerScale = 3.87F / 11.313708498984761F;
 
 constexpr Geometry kH24Kv4{"d256-h24-kv4", 256, 24, 4, 0.0625F, 0};
 constexpr Geometry kH16Kv2{"d256-h16-kv2", 256, 16, 2, 0.0625F, 0};
-// Glimmer's 13 global layers and its 39 sliding-window layers (window 2048). BF16 KV only.
+// Glimmer's 13 global layers and its 39 sliding-window layers (window 2048). BF16 or K8I4 KV.
 constexpr Geometry kD128H32Kv2{"d128-h32-kv2", 128, 32, 2, kGlimmerScale, 0};
 constexpr Geometry kD128H32Kv2Swa{"d128-h32-kv2-swa2048", 128, 32, 2, kGlimmerScale, 2048};
+
+bool supports_storage(bool d128, KvCacheStorage storage) {
+    if (d128) { return storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value; }
+    return storage != KvCacheStorage::Int8KeyInt4Value;
+}
 
 struct Options {
     Entry entry             = Entry::Both;
@@ -305,10 +310,11 @@ Options parse_options(int argc, char** argv) {
             usage("B>1 only supports W<=16");
         }
     }
-    if ((options.geometry == GeometryChoice::D128H32Kv2 ||
-         options.geometry == GeometryChoice::D128H32Kv2Swa) &&
-        options.kv != KvCacheStorage::BFloat16) {
-        usage("the d128-h32-kv2 geometries take --kv-dtype bf16 (their only registered cache)");
+    const bool d128 = options.geometry == GeometryChoice::D128H32Kv2 ||
+                      options.geometry == GeometryChoice::D128H32Kv2Swa;
+    if (options.kv && options.geometry != GeometryChoice::All &&
+        !supports_storage(d128, *options.kv)) {
+        usage("D128 accepts bf16 and k8i4 only. K8I4 requires D128.");
     }
     if (options.entry == Entry::Cached &&
         std::any_of(options.batches.begin(), options.batches.end(),
@@ -819,7 +825,7 @@ std::vector<Geometry> selected_geometries(GeometryChoice choice) {
     if (choice == GeometryChoice::H16Kv2) { return {kH16Kv2}; }
     if (choice == GeometryChoice::D128H32Kv2) { return {kD128H32Kv2}; }
     if (choice == GeometryChoice::D128H32Kv2Swa) { return {kD128H32Kv2Swa}; }
-    return {kH24Kv4, kH16Kv2};
+    return {kH24Kv4, kH16Kv2, kD128H32Kv2};
 }
 
 std::vector<KvCacheStorage> selected_storages(std::optional<KvCacheStorage> choice) {
@@ -905,6 +911,7 @@ int main(int argc, char** argv) {
             options.row_contexts.empty() ? options.contexts : std::vector<std::int32_t>{0};
         for (const Geometry& geometry : geometries) {
             for (const KvCacheStorage storage : storages) {
+                if (!supports_storage(geometry.head_dim == 128, storage)) { continue; }
                 for (const std::int32_t batch : options.batches) {
                     for (const std::int32_t context : context_profiles) {
                         for (const std::int32_t tokens : options.tokens) {

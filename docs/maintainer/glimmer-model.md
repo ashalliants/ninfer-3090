@@ -67,7 +67,8 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 - `ops::rmsnorm` has a 256-thread CTA route for widths in (3072, 8192] that are multiples of 512, which
   takes 6656.
 
-KV is BF16 (`--kv-dtype bf16`). The D128 attention and KV append kernels have no quantized KV format yet.
+The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
+Tree verification requires BF16. The published Glimmer figures below use BF16.
 
 ## Numerics
 
@@ -316,7 +317,7 @@ for N requests, and at three or more lanes `--draft-tokens 7 --adaptive-draft-to
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- Quantized KV formats (the D128 attention kernels read BF16 only) and a sliding-window KV ring (every
+- A sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer

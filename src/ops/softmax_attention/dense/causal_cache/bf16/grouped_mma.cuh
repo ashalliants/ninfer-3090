@@ -44,6 +44,52 @@ bf16_kv_load_grouped_tile(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
     }
 }
 
+// k8i4 grouped-tile load: dequantize K and V tiles (see bf16_kv_stage_tile_i8). New keys are
+// never read here: the quantized route appends via the standalone append kernel first and
+// enters with a cached input, so every row comes from the cache planes.
+template <class G, class S, int KBits, int VBits, bool Windowed>
+__device__ __forceinline__ void
+bf16_kv_load_grouped_tile_i8(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
+                             const std::int8_t* k_codes, const std::int8_t* v_codes,
+                             const __half* k_scales, const __half* v_scales, int page, int head,
+                             int begin, int end, int lower, int tid) {
+    constexpr int D      = G::kHeadDim;
+    constexpr int KRow   = KBits == 4 ? D / 2 : D, VRow = VBits == 4 ? D / 2 : D;
+    constexpr int KGroup = KBits == 4 ? 32 : 64, VGroup = VBits == 4 ? 32 : 64;
+    const auto k_base    = paged_kv_element_offset<KRow, G::KVHeads>(page, head, begin & kPagedKVPageMask, 0);
+    const auto v_base    = paged_kv_element_offset<VRow, G::KVHeads>(page, head, begin & kPagedKVPageMask, 0);
+#pragma unroll 1
+    for (int i = tid; i < S::kKeyRows * (D / 16); i += S::kThreads) {
+        const int row = i / (D / 16), d = i % (D / 16) * 16, key = begin + row;
+        auto* kd      = key_tile + row * D + causal_swizzle(row, d);
+        auto* kd2     = key_tile + row * D + causal_swizzle(row, d + 8);
+        auto* vd      = value_tile + row * D + causal_swizzle(row, d);
+        auto* vd2     = value_tile + row * D + causal_swizzle(row, d + 8);
+        if (key >= end || (Windowed && key < lower)) {
+            store_vec(reinterpret_cast<int4*>(kd), make_int4(0, 0, 0, 0));
+            store_vec(reinterpret_cast<int4*>(kd2), make_int4(0, 0, 0, 0));
+            store_vec(reinterpret_cast<int4*>(vd), make_int4(0, 0, 0, 0));
+            store_vec(reinterpret_cast<int4*>(vd2), make_int4(0, 0, 0, 0));
+        } else {
+            const int slot = key & kPagedKVPageMask;
+            const float ks = __half2float(k_scales[paged_kv_element_offset<D / KGroup, G::KVHeads>(
+                page, head, slot, d / KGroup)]);
+            const float vs = __half2float(v_scales[paged_kv_element_offset<D / VGroup, G::KVHeads>(
+                page, head, slot, d / VGroup)]);
+            if constexpr (KBits == 4) {
+                i4_kv_dequant16(kd, kd2, k_codes + k_base + row * KRow + d / 2, ks);
+            } else {
+                i8_kv_dequant16(kd, kd2, k_codes + k_base + row * D + d, ks);
+            }
+            if constexpr (VBits == 4) {
+                i4_kv_dequant16(vd, vd2, v_codes + v_base + row * VRow + d / 2, vs);
+            } else {
+                i8_kv_dequant16(vd, vd2, v_codes + v_base + row * D + d, vs);
+            }
+        }
+    }
+}
+
 // Packed-query tiles and KV partitions are independent grid axes. Each KV row
 // has one append owner; all query CTAs read new rows from the immutable inputs.
 //
@@ -56,11 +102,14 @@ bf16_kv_load_grouped_tile(__nv_bfloat16* key_tile, __nv_bfloat16* value_tile,
 // column up to j, and its depth, popcount - 1, places it at position positions[0] + depth for the
 // window. A shallow column can sit at a later slot than its position, so each CTA starts at the
 // block's first window instead of its own first query's.
-template <class G, class S, bool MultiBatch, bool Masked, class Input, bool Windowed = false>
+template <class G, class S, bool MultiBatch, bool Masked, class Input, bool Windowed = false,
+          int Quantized = 0>
 __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     void bf16_kv_grouped_mma_kernel(const __nv_bfloat16* q, Input input, const int* positions,
                                     typename Bf16KvCacheView<Input::writes_cache>::Key* cache_k,
                                     typename Bf16KvCacheView<Input::writes_cache>::Value* cache_v,
+                                    const std::int8_t* cache_k_i8, const std::int8_t* cache_v_i8,
+                                    const __half* cache_k_scales, const __half* cache_v_scales,
                                     const int* tables, const int* validity, const int* table_rows,
                                     int table_stride, int runtime_width, float scale,
                                     Bf16KvPartition partition, CausalPartialView partial,
@@ -128,7 +177,9 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     const int stop      = min(range.begin + range.length, start + work.keys_per_split);
     const int table_row = table_rows ? table_rows[batch] : 0;
     const int* table    = tables + static_cast<std::int64_t>(table_row) * table_stride;
-    if constexpr (Input::writes_cache) {
+    // Quantized launches pre-append through the standalone kernel and enter cached, so the
+    // fused BF16 append write (which would land in the code planes) never runs for them.
+    if constexpr (Input::writes_cache && Quantized == 0) {
         if (tile == 0) {
             for (int i = tid; i < live * (D / 8); i += S::kThreads) {
                 const int token = i / (D / 8), d = i % (D / 8) * 8, key = positions[token];
@@ -204,9 +255,16 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
                 storage->pages[i] = table[page_window + i];
             __syncthreads();
         }
-        bf16_kv_load_grouped_tile<G, S, Windowed>(k_s, v_s, cache_k, cache_v, input,
-                                                  storage->pages[logical_page - page_window], head,
-                                                  k0, end, lower, first, tid);
+        if constexpr (Quantized) {
+            bf16_kv_load_grouped_tile_i8<G, S, kv_key_bits(Quantized), kv_value_bits(Quantized),
+                                         Windowed>(
+                k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales, cache_v_scales,
+                storage->pages[logical_page - page_window], head, k0, end, lower, tid);
+        } else {
+            bf16_kv_load_grouped_tile<G, S, Windowed>(k_s, v_s, cache_k, cache_v, input,
+                                                      storage->pages[logical_page - page_window],
+                                                      head, k0, end, lower, first, tid);
+        }
         cp_commit();
         cp_wait<0>();
         __syncthreads();

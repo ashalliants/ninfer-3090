@@ -14,6 +14,14 @@ void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                               Tensor& out, DeviceExecutionView execution,
                               const unsigned long long* tree_masks = nullptr);
+#if defined(NINFER_SM70)
+void bf16_kv_gated_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
+                           const Tensor& positions, const Tensor& valid_columns,
+                           const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
+                           CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                           Tensor& out, DeviceExecutionView execution);
+#endif
+
 void bf16_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,
                               std::uint32_t sliding_window, const PagedKVLayerView& cache,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
