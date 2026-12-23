@@ -152,6 +152,8 @@ struct ServeOptions {
     std::uint32_t context_store_quiet_seconds  = 0;
     // --context-store-buffer-mib N: the background writer's RAM budget (unset: the model chooses).
     std::optional<std::uint64_t> context_store_buffer_mib;
+    // --context-store-memory-mib N: all RAM the store may hold while serving (unset: 16 GiB).
+    std::optional<std::uint64_t> context_store_memory_mib;
     std::uint32_t context_store_restore_seconds = 120;
     std::uint32_t context_store_flush_seconds   = 60;
     // --context-store-compress: write new chunks zstd-compressed (disk and bucket).
