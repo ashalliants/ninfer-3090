@@ -741,6 +741,7 @@ ProfileMode parse_profile_mode(std::string_view text) {
 struct Preference {
     std::string option;
     std::string value; // empty for a switch
+    bool from_file = false;
 };
 
 Preference parse_preference(std::string_view text) {
@@ -2017,6 +2018,7 @@ std::vector<Preference> take_preferences(std::vector<std::string>& words, Config
         }
         if (i + 1 >= words.size()) { throw std::invalid_argument("--prefer needs a value"); }
         out.push_back(parse_preference(words[i + 1]));
+        out.back().from_file = file != nullptr;
         const auto cut = [&](auto& list) {
             const auto at = list.begin() + static_cast<std::ptrdiff_t>(i);
             list.erase(at, at + 2);
@@ -2033,19 +2035,19 @@ std::vector<Preference> take_preferences(std::vector<std::string>& words, Config
 // The preferences the model can use and the user has not settled outright, added to `given`. `unused` says why others are left out.
 std::vector<Preference> usable_preferences(const std::filesystem::path& artifact, const std::vector<Preference>& preferences,
                                            GivenWords& given, std::vector<std::string>& unused) {
-    std::map<std::string, std::string> wanted; // the last value of each
-    for (const Preference& preference : preferences) { wanted[preference.option] = preference.value; }
+    std::map<std::string, Preference> wanted; // the last of each
+    for (const Preference& preference : preferences) { wanted[preference.option] = preference; }
     const auto settled = [&](const std::string& option) { return given.options.has(option) || given.options.dropped.contains(option); };
     if (wanted.contains("spec") && settled("spec")) { wanted.erase("draft-tokens"); } // it was meant for the preferred method
     std::erase_if(wanted, [&](const auto& entry) { return settled(entry.first); });
     const auto leave_out = [&](const std::string& option, const std::string& why) {
         const auto it = wanted.find(option);
         if (it == wanted.end()) { return; }
-        unused.push_back("left out " + option + (it->second.empty() ? "" : "=" + it->second) + ": " + why);
+        unused.push_back("left out " + option + (it->second.value.empty() ? "" : "=" + it->second.value) + ": " + why);
         wanted.erase(it);
     };
     if (const auto spec = wanted.find("spec"); spec != wanted.end()) {
-        const std::string method = spec->second;
+        const std::string method = spec->second.value;
         bool drafter             = method == "dflash2" && given.options.has("draft-model");
         try {
             drafter = drafter || has_drafter(artifact, method);
@@ -2059,15 +2061,35 @@ std::vector<Preference> usable_preferences(const std::filesystem::path& artifact
     }
     if (wanted.contains("model-suspend") && !artifact_supports_suspend(artifact)) {
         leave_out("model-suspend", "this model cannot be suspended");
-        leave_out("sleep-idle-seconds", "this model cannot be suspended");
+    }
+    if (!wanted.contains("model-suspend") && !given.options.has("model-suspend")) {
+        leave_out("sleep-idle-seconds", "it needs model-suspend, which is off");
     }
     std::vector<Preference> out;
-    for (const auto& [option, value] : wanted) {
-        out.push_back({option, value});
-        given.options.values[option] = value;
+    for (const auto& [option, preference] : wanted) {
+        out.push_back(preference);
+        given.options.values[option] = preference.value;
         if (given.shapes_engine.empty() && !keeps_tuned_settings(option)) { given.shapes_engine = "--" + option; }
     }
     return out;
+}
+
+// The tuned settings, once a preferred draft count that nothing would draft with is left out.
+std::vector<ProfileSetting> settings_with_preferences(const std::filesystem::path& artifact, GivenWords& given,
+                                                      std::vector<Preference>& preferred, std::string& notice,
+                                                      std::vector<std::string>& unused) {
+    std::vector<ProfileSetting> settings = profile_settings(artifact, given, notice);
+    const auto count = std::ranges::find(preferred, "draft-tokens", &Preference::option);
+    if (count == preferred.end()) { return settings; }
+    const auto tuned       = std::ranges::find(settings, "spec", &ProfileSetting::option);
+    const std::string spec = given.options.value_or("spec", tuned == settings.end() ? "none" : tuned->value);
+    if (spec != "none") { return settings; }
+    unused.push_back("left out draft-tokens=" + count->value + ": no drafting method is on");
+    preferred.erase(count);
+    given.options.values.erase("draft-tokens");
+    if (given.shapes_engine == "--draft-tokens") { given.shapes_engine.clear(); }
+    notice.clear();
+    return profile_settings(artifact, given, notice);
 }
 
 } // namespace
@@ -2139,7 +2161,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (rest == 2) {
             preferred = usable_preferences(raw[1], asked, given, unused);
-            for (const ProfileSetting& setting : profile_settings(raw[1], given, notice)) {
+            for (const ProfileSetting& setting : settings_with_preferences(raw[1], given, preferred, notice, unused)) {
                 add("--" + setting.option, {.file = kTunedOrigin, .key = setting.option});
                 tuned += (tuned.empty() ? "--" : " --") + setting.option;
                 if (!setting.value.empty()) { tuned += " " + setting.value; }
@@ -2154,8 +2176,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         add(file.words[i], {.file = *config, .key = file.keys[i], .value = file.values[i]});
     }
     for (const Preference& preference : preferred) {
-        add("--" + preference.option, {});
-        if (!preference.value.empty()) { add(preference.value, {}); }
+        WordOrigin origin;
+        if (preference.from_file) { origin = {.file = *config, .key = "prefer"}; }
+        add("--" + preference.option, origin);
+        origin.value = preference.from_file;
+        if (!preference.value.empty()) { add(preference.value, origin); }
     }
     for (const std::string& word : command_line) { add(word, {}); }
 

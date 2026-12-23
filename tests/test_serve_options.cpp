@@ -389,6 +389,19 @@ int preferences() {
     const std::string file = config_file("prefer.json", R"({"prefer": ["draft-tokens=1", "model-suspend"], "spec": "mtp"})");
     const ServeOptions from_file = parse({"ninfer-serve", path, "--config", file});
     failures += check(from_file.suspend.enabled && from_file.speculative.draft_tokens == 1, "prefer: a file's preferences were lost");
+    failures += check(from_file.setting_sources.at("--model-suspend") == file && used.setting_sources.at("--model-suspend") == "cli",
+                      "prefer: the source of a preference is wrong");
+    // One that depends on another setting is left out without it, instead of failing the start.
+    const auto alone = [](const std::string& artifact, const std::string& preference) {
+        return parse({"ninfer-serve", artifact, "--profile", "tuned", "--prefer", preference});
+    };
+    const ServeOptions sleep = alone(path, "sleep-idle-seconds=60");
+    failures += check(sleep.sleep_idle_seconds == 0 && sleep.unused_preferences.size() == 1, "prefer: idle sleep without suspend");
+    const TunedArtifact nemochonk("nemochonk_text");
+    const ServeOptions count = alone(nemochonk.entry.string(), "draft-tokens=2");
+    failures += check(count.speculative.draft_tokens == 0 && count.max_concurrency == 4 && count.unused_preferences.size() == 1,
+                      "prefer: a draft count with nothing to draft with");
+    failures += check(alone(path, "draft-tokens=2").speculative.draft_tokens == 2, "prefer: a draft count for the tuned drafter was lost");
     failures += check(settings_json(used).find("prefer") == std::string::npos &&
                           settings_json(used).find("\"model-suspend\": true") != std::string::npos,
                       "prefer: the printed settings are not the ones in force");
