@@ -1,6 +1,7 @@
 #include "ops/kv_cache/append/launch.h"
 
 #include "core/device.h"
+#include "ninfer/kv_format.h"
 #include "ops/common/math.h"
 #include "ops/kv_cache/append/kernel.cuh"
 #include "ops/kv_cache/plane_types.h"
@@ -79,7 +80,7 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
         return;
     }
     if constexpr (Geometry::kHeadDim == kKVCacheAppendFullHeadDim) {
-        if (kv_cache_is_int8_family(cache.storage)) {
+        if (is_int8_family_kv_format(cache.storage)) {
             Tensor& cache_k_scale = cache.k_scale_pages;
             Tensor& cache_v_scale = cache.v_scale_pages;
             // A U8 value plane is the packed signed int4 coding (rk8v4, rk4v4); a U8 key plane is the

@@ -87,9 +87,6 @@ void options_refusals() {
     fit.fit_context_floor = 1024;
     check(names(refusal([&] { (void)plan_dsv4_options(fit); }), "--fit-context"), "a context fit is refused");
     // Options the route would silently ignore are refused, by the flag.
-    EngineOptions dtype = valid();
-    dtype.kv_cache      = KvCacheStorage::Int8Group64;
-    check(names(refusal([&] { (void)plan_dsv4_options(dtype); }), "--kv-dtype"), "a KV dtype is refused");
     EngineOptions host = valid();
     host.context_cache.host_capacity_bytes = 1ULL << 30;
     check(names(refusal([&] { (void)plan_dsv4_options(host); }), "--host-context-mib"), "a host context cache is refused");

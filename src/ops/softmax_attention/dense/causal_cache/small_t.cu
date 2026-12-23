@@ -5,11 +5,11 @@
 
 #include "core/paged_kv_storage.h"
 #include "ops/common/math.h"
-#include "ops/kv_cache/d256_profile.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t.cuh"
 #include "ops/softmax_attention/dense/causal_cache/small_t_i8_slices.h"
 #include "core/device.h" // CUDA_CHECK
 #include "ninfer/card_profile.h"
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/softmax_attention.h"
 
 #include <cstdint>
@@ -76,7 +76,7 @@ std::int32_t causal_small_t_split_count(std::int32_t window, std::int32_t tokens
     // A 64-key default split just above a 32-key boundary makes the partial kernel execute a
     // nearly empty second tile. T=5 uses one 32-key tile per split; the short T>=6 profile keeps
     // all newly appended rows in one tail split while retaining a useful B=8 grid.
-    const bool i8_family = kv_cache_is_int8_family(storage);
+    const bool i8_family = is_int8_family_kv_format(storage);
     if (i8_family && tokens == 5 && window > 128 && window <= 512) {
         return div_up(window, 32 / Geometry::SmallTSplitScale);
     }
@@ -210,9 +210,7 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
             // 79,360 keys: 2.05 waves).
             if (kCardProfile.small_t_batch_fills_waves && envelope.max_visible_keys > 8198) {
                 std::int32_t ctas_per_sm = 0;
-                if (cache_storage == KvCacheStorage::Int8Group64 ||
-                    cache_storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                    cache_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value) {
+                if (is_int8_family_kv_format(cache_storage)) {
                     ctas_per_sm = 2;
                 } else if (cache_storage == KvCacheStorage::Fp8E4M3Row256) {
                     ctas_per_sm = causal_attention_small_t_fp8_ctas_per_sm(tokens);

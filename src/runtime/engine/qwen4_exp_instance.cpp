@@ -162,7 +162,6 @@ void validate(const EngineOptions& options) {
     if (options.max_concurrency < 1 || options.max_concurrency > 8) {
         refuse("serves 1 to 8 requests at once: use --max-concurrency 1..8");
     }
-    if (options.kv_cache != KvCacheStorage::Int8Group64) { refuse("its attention cache is INT8: use --kv-dtype int8"); }
     const auto& spec = options.speculative;
     // --spec dflash2 --draft-model DIR: a DFlash2 drafter beside MTP (models/qwen4_exp/program/dflash2_drafter.h); its
     // rounds verify through MTP's, which drafts whenever DFlash2 does not, so every MTP option applies to it too.

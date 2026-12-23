@@ -4,6 +4,7 @@
 
 #include "core/device.h"
 #include "ops/kernel/paged_kv_address.cuh"
+#include "ops/kv_cache/int8_g64_codec.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -177,11 +178,7 @@ __device__ void unit_rms_head(float* v, int head_dim, float eps, int lane) {
 // rk4v4 key codec's 16-level Lloyd-Max indices per 64 dimensions against the group RMS, least-squares FP16 scale;
 // 2: INT8 per 64 dimensions, FP16 scale absmax / 127; 3: signed int4 per 32 dimensions, FP16 scale absmax / 7 (rk8v4's
 // value plane). A warp holds one head of 128, lane l dimensions l + 32 i.
-__device__ __forceinline__ float warp_max_abs(float v) {
-    v = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) { v = fmaxf(v, __shfl_xor_sync(0xffffffffU, v, o)); }
-    return v;
-}
+__device__ __forceinline__ float warp_max_abs(float v) { return warp_max(fabsf(v)); }
 __device__ __forceinline__ void hadamard128(float (&x)[4], int lane) {
 #pragma unroll
     for (int s = 1; s < 32; s <<= 1) {
@@ -194,10 +191,6 @@ __device__ __forceinline__ void hadamard128(float (&x)[4], int lane) {
     const float a = x[0] + x[1], b = x[0] - x[1], c = x[2] + x[3], d = x[2] - x[3];
     constexpr float kNorm = 0.08838834764831845F; // 1 / sqrt(128)
     x[0] = (a + c) * kNorm, x[1] = (b + d) * kNorm, x[2] = (a - c) * kNorm, x[3] = (b - d) * kNorm;
-}
-__device__ __forceinline__ int lloyd4_magnitude(float z) {
-    const float a = fabsf(z);
-    return (a >= 0.25825F) + (a >= 0.52245F) + (a >= 0.79960F) + (a >= 1.09930F) + (a >= 1.43715F) + (a >= 1.84355F) + (a >= 2.40080F);
 }
 __device__ __forceinline__ float lloyd4_code(int m) {
     constexpr float codes[8] = {6, 18, 31, 44, 58, 75, 96, 127};
@@ -213,7 +206,7 @@ __device__ void fake_quant_head(float (&x)[4], int quant, int lane) {
             float x0 = x[2 * g], x1 = x[2 * g + 1];
             const float rms = sqrtf(warp_sum(x0 * x0 + x1 * x1) / 64.0F);
             const float inv = rms > 0.0F ? 1.0F / rms : 0.0F;
-            const float c0 = copysignf(lloyd4_code(lloyd4_magnitude(x0 * inv)), x0), c1 = copysignf(lloyd4_code(lloyd4_magnitude(x1 * inv)), x1);
+            const float c0 = copysignf(lloyd4_code(kv_cache_lloyd4_magnitude(x0 * inv)), x0), c1 = copysignf(lloyd4_code(kv_cache_lloyd4_magnitude(x1 * inv)), x1);
             const float xc = warp_sum(x0 * c0 + x1 * c1), cc = warp_sum(c0 * c0 + c1 * c1);
             const float s = __half2float(__float2half_rn(rms > 0.0F ? xc / cc : 0.0F));
             x[2 * g] = c0 * s, x[2 * g + 1] = c1 * s;
@@ -238,15 +231,6 @@ __device__ void fake_quant_head(float (&x)[4], int quant, int lane) {
 // bytes (dimension 2b in byte b's low nibble, 2b + 1 in its high one), then every head's FP16 scales (keys 2 per 64
 // rotated dimensions, values 4 per 32). Keys: the Lloyd-Max index sign << 3 | magnitude of the rotated key (the
 // rk4v4 key codec, least-squares scale); values: signed int4, scale absmax / 7.
-constexpr unsigned kLloydPosLo = 0x2C1F1206U, kLloydPosHi = 0x7F604B3AU, kLloydNegLo = 0xD4E1EEFAU, kLloydNegHi = 0x81A0B5C6U;
-// Four nibbles (the low 16 bits, dimension order) to four INT8 codes.
-__device__ __forceinline__ unsigned lloyd4_expand4(unsigned nibbles) {
-    const unsigned magnitude = nibbles & 0x7777U;
-    const unsigned pos  = __byte_perm(kLloydPosLo, kLloydPosHi, magnitude);
-    const unsigned neg  = __byte_perm(kLloydNegLo, kLloydNegHi, magnitude);
-    const unsigned mask = __byte_perm(0U, 0xFF00U, ((nibbles >> 3) & 0x1111U) | 0x4444U);
-    return (neg & mask) | (pos & ~mask);
-}
 __device__ __forceinline__ float s8_at(unsigned w, int k) { return static_cast<float>(static_cast<std::int8_t>(w >> (8 * k))); }
 __device__ __forceinline__ float s4_at(unsigned w, int k) { return static_cast<float>(static_cast<int>(w << (28 - 4 * k)) >> 28); }
 
@@ -265,7 +249,7 @@ __device__ void lowbit_store(unsigned char* row, int kv_heads, int h, int quant,
             const float x0 = x[2 * g], x1 = x[2 * g + 1];
             const float rms = sqrtf(warp_sum(x0 * x0 + x1 * x1) / 64.0F);
             const float inv = rms > 0.0F ? 1.0F / rms : 0.0F;
-            const int m0 = lloyd4_magnitude(x0 * inv), m1 = lloyd4_magnitude(x1 * inv);
+            const int m0 = kv_cache_lloyd4_magnitude(x0 * inv), m1 = kv_cache_lloyd4_magnitude(x1 * inv);
             const float c0 = copysignf(lloyd4_code(m0), x0), c1 = copysignf(lloyd4_code(m1), x1);
             const float xc = warp_sum(x0 * c0 + x1 * c1), cc = warp_sum(c0 * c0 + c1 * c1);
             q[2 * g] = (x0 < 0.0F ? 8 : 0) | m0, q[2 * g + 1] = (x1 < 0.0F ? 8 : 0) | m1;
@@ -916,8 +900,8 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_kernel(Attention
                 const bool valid = i < n;
                 unsigned c[4];
                 if constexpr (KB == 4) {
-                    c[0] = lloyd4_expand4(words[u].x), c[1] = lloyd4_expand4(words[u].x >> 16), c[2] = lloyd4_expand4(words[u].y),
-                    c[3] = lloyd4_expand4(words[u].y >> 16);
+                    c[0] = kv_cache_lloyd4_expand4(words[u].x), c[1] = kv_cache_lloyd4_expand4(words[u].x >> 16), c[2] = kv_cache_lloyd4_expand4(words[u].y),
+                    c[3] = kv_cache_lloyd4_expand4(words[u].y >> 16);
                 } else {
                     c[0] = words[u].x, c[1] = words[u].y, c[2] = words[u].z, c[3] = words[u].w;
                 }
@@ -1101,8 +1085,8 @@ __global__ void __launch_bounds__(kThreads, 2) attention_lowbit_group_kernel(Att
             const bool valid = i < n;
             unsigned c[4];
             if constexpr (KB == 4) {
-                c[0] = lloyd4_expand4(words[u].x), c[1] = lloyd4_expand4(words[u].x >> 16), c[2] = lloyd4_expand4(words[u].y),
-                c[3] = lloyd4_expand4(words[u].y >> 16);
+                c[0] = kv_cache_lloyd4_expand4(words[u].x), c[1] = kv_cache_lloyd4_expand4(words[u].x >> 16), c[2] = kv_cache_lloyd4_expand4(words[u].y),
+                c[3] = kv_cache_lloyd4_expand4(words[u].y >> 16);
             } else {
                 c[0] = words[u].x, c[1] = words[u].y, c[2] = words[u].z, c[3] = words[u].w;
             }
@@ -1458,7 +1442,7 @@ __global__ void __launch_bounds__(G * kFlashQueries * 2) attention_flash_kernel(
                         for (int e = 0; e < 4; ++e) { f[e] = s8_at(w.x, e) * sc, f[4 + e] = s8_at(w.y, e) * sc; }
                     } else if (which == 0) {
                         const unsigned w = *reinterpret_cast<const unsigned*>(rowp + g * code + c / 2);
-                        const unsigned lo4 = lloyd4_expand4(w), hi4 = lloyd4_expand4(w >> 16);
+                        const unsigned lo4 = kv_cache_lloyd4_expand4(w), hi4 = kv_cache_lloyd4_expand4(w >> 16);
 #pragma unroll
                         for (int e = 0; e < 4; ++e) { f[e] = s8_at(lo4, e) * sc, f[4 + e] = s8_at(hi4, e) * sc; }
                     } else {

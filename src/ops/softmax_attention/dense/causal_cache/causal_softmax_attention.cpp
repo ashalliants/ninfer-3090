@@ -4,6 +4,7 @@
 #include "core/layout.h"
 #include "core/paged_kv_storage.h"
 #include "ninfer/card_profile.h"
+#include "ninfer/kv_format.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
 #if defined(NINFER_SM8X_COMPAT)
@@ -339,12 +340,6 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
 constexpr std::uint32_t kTwoChunkPromptVisibleKeys   = 512;
 constexpr std::uint32_t kThreeChunkPromptVisibleKeys = 1024;
 
-bool int8_family_storage(KvCacheStorage storage) {
-    return storage == KvCacheStorage::Int8Group64 ||
-           storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-           storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
-}
-
 // A single-row INT8-family verify-width launch (W 6-16) takes the FA2 prompt kernel while its
 // visible-key maximum is at most this, and small-T above it. Indexed by W - 6; rk4v4 has its own
 // row, INT8-G64 and rk8v4 share one. Measured on the RTX 3090 (2026-10-10, ninfer_causal_softmax_
@@ -448,9 +443,9 @@ std::int32_t causal_attention_chunk_tokens(std::int32_t q_heads, std::int32_t wi
         // count the partial kernel's dp4a / CUDA-core path serves (small_t_i8.cuh, SimtDecode); wider
         // chunks run its QK and PV on the shuffle emulation of mma (resolve_route below). Batched
         // verify rows (several lanes) chunk the same way.
-        if (int8_family_storage(storage)) { return kCardProfile.int8_verify_chunk_tokens; }
+        if (is_int8_family_kv_format(storage)) { return kCardProfile.int8_verify_chunk_tokens; }
     }
-    if (batch_size != 1 || !int8_family_storage(storage)) { return q_heads == 16 ? 6 : 8; }
+    if (batch_size != 1 || !is_int8_family_kv_format(storage)) { return q_heads == 16 ? 6 : 8; }
     const std::uint32_t tier = int8_family_chunk_tier(q_heads, envelope.max_visible_keys);
     if (q_heads == 16) { return kH16ChunkTokens[tier][static_cast<std::size_t>(width - 7)]; }
     // INT8-G64 keeps 5 + 4/5 at W 9-10 above 8198 keys too, as it did; there rk8v4 measured 2-3 %
@@ -672,7 +667,7 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
                                                     std::int32_t batch_size, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     if (storage == KvCacheStorage::BFloat16) return CausalAttentionRoute::Bf16;
-    const bool int8_family = int8_family_storage(storage);
+    const bool int8_family = is_int8_family_kv_format(storage);
     if (int8_family && batch_size == 1 &&
         envelope.max_visible_keys <= int8_family_prompt_keys(q_heads, width, storage)) {
         return CausalAttentionRoute::Prompt;
@@ -799,7 +794,7 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     // RTX 3090 (see geometry.cuh); the INT8-family prompt route plans its key splits from the
     // device SM count at the envelope's maximum, which bounds every launch inside the envelope
     // (prompt_i8_fa2_plan.h).
-    const bool int8_family     = int8_family_storage(cache_storage);
+    const bool int8_family     = is_int8_family_kv_format(cache_storage);
     const auto prompt_capacity = [&](std::int32_t width) {
         // The flash route replaces the INT8 prompt kernel wherever it applies (the dispatch in
         // causal_softmax_attention), so it is that call's whole workspace.
@@ -939,7 +934,7 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
                                         envelope.max_visible_keys)) {
         shape.route |= 1U << 19U; // the tensor-core verify kernel (its own split capacity)
     }
-    if (route == detail::CausalAttentionRoute::Prompt && int8_family_storage(cache_storage)) {
+    if (route == detail::CausalAttentionRoute::Prompt && is_int8_family_kv_format(cache_storage)) {
         const detail::CausalPromptFa2Plan plan = detail::causal_prompt_fa2_plan(
             geometry.query_heads, tokens, envelope.max_visible_keys,
             execution.multiprocessor_count,
@@ -956,7 +951,7 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         shape.route |= chunk << 8U;
         shape.kernel_nodes = 2U * ((static_cast<std::uint32_t>(tokens) + chunk - 1U) / chunk);
         // The chunk width is not monotone in the key count; its key tier is.
-        if (batch_size == 1 && int8_family_storage(cache_storage)) {
+        if (batch_size == 1 && is_int8_family_kv_format(cache_storage)) {
             shape.route |= int8_family_chunk_tier(geometry.query_heads,
                                                   envelope.max_visible_keys)
                            << 20U;

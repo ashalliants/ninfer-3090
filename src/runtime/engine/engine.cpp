@@ -1,5 +1,4 @@
 #include "ninfer/engine.h"
-#include "ninfer/kv_format.h"
 
 #include "core/device.h"
 #include "core/nvtx.h"
@@ -385,14 +384,10 @@ public:
         if (!options.split_attention && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--no-split-attention selects Inkling-2's attention kernel; this model has its own");
         }
-        if (program == ModelProgram::Inkling2 && (options.kv_cache != KvCacheStorage::BFloat16 || options.kv_cache_explicit)) {
-            // Opt-in, lossy: the global visits' rings in a low-bit coding (int8, rk8v4, rk4v4), the sliding ones FP16.
-            const bool lowbit = options.kv_cache == KvCacheStorage::Int8Group64 || options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                                options.kv_cache == KvCacheStorage::RotatedLloyd4KeyInt4Value;
-            if (!lowbit || options.kv_rings == KvRings::FP32) {
-                throw std::invalid_argument("--kv-dtype: Inkling-2 takes fp16 (default), fp32, or the opt-in lossy global rings int8, rk8v4 or rk4v4");
-            }
+        if (!options.kv_layers.empty() && program != ModelProgram::Qwen3_5) {
+            throw std::invalid_argument("--kv-dtype: a per-layer KV spec (e.g. rk4v4x8,int8x8) is for Qwen3.5-family models; this model takes one KV dtype");
         }
+        runtime::check_kv_format(options, program);
         // KV value centring on Inkling-2 centres the int4 values of its rk8v4 and rk4v4 global rings; elsewhere a
         // means file would be read for nothing.
         if (program == ModelProgram::Inkling2 && options.kv_value_means != "auto" && options.kv_value_means != "off" &&
@@ -401,12 +396,6 @@ public:
         }
         if (options.prefill_math != PrefillMath::Default && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--prefill-math selects Inkling-2's prefill arithmetic; this model has its own prefill options");
-        }
-        if (options.kv_rings != KvRings::Default && program != ModelProgram::Inkling2) {
-            throw std::invalid_argument("--kv-dtype fp16|fp32 are Inkling-2's KV ring forms; this model takes " + kv_format_names());
-        }
-        if (!options.kv_layers.empty() && program != ModelProgram::Qwen3_5) {
-            throw std::invalid_argument("--kv-dtype: a per-layer KV spec (e.g. rk4v4x8,int8x8) is for Qwen3.5-family models; this model takes one KV dtype");
         }
         switch (program) {
         case ModelProgram::Qwen4Exp: construct_qwen4_exp(); return;

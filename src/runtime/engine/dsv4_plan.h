@@ -88,7 +88,6 @@ inline Dsv4Plan plan_single_lane_options(const EngineOptions& options, std::stri
     note(options.scoring_decode_window != 0, "--scoring-decode-window");
     note(options.vision_residency != defaults.vision_residency || options.vision_max_merged_tokens != defaults.vision_max_merged_tokens,
          "the vision options");
-    note(options.kv_cache != KvCacheStorage::BFloat16, "--kv-dtype");
     note(options.kv_capacity.mode != KvCapacityMode::Explicit || options.kv_capacity.explicit_tokens != options.max_context,
          "--kv-capacity (the context is --max-context)");
     note(!options.use_cuda_graph, "--no-cuda-graph");

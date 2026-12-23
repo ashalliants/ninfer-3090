@@ -2,7 +2,6 @@
 
 #include "core/paged_kv_storage.h"
 #include "ops/kv_cache/append/launch.h"
-#include "ops/kv_cache/d256_profile.h"
 
 #include <cstdint>
 #include <limits>
@@ -36,7 +35,7 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
 }
 
 std::uint32_t validate_full_cache(const PagedKVLayerView& cache, std::int32_t kv_heads) {
-    const D256KVCacheProfile profile = d256_kv_cache_profile(cache.storage);
+    const PagedKVStorageLayout layout = paged_kv_storage_layout(cache.storage, kFullHeadDim);
     if (cache.num_kv_heads != kv_heads || cache.head_dim != kFullHeadDim) {
         throw std::invalid_argument("kv_cache_append: invalid cache geometry or dtype");
     }
@@ -49,13 +48,13 @@ std::uint32_t validate_full_cache(const PagedKVLayerView& cache, std::int32_t kv
         throw std::invalid_argument("kv_cache_append: invalid cache capacity");
     }
 
-    if (cache.k_pages.dtype != profile.key_code_dtype ||
-        cache.v_pages.dtype != profile.value_code_dtype) {
+    if (cache.k_pages.dtype != layout.key.data_dtype ||
+        cache.v_pages.dtype != layout.value.data_dtype) {
         throw std::invalid_argument("kv_cache_append: invalid cache code dtype");
     }
-    require_shape(cache.k_pages, profile.key_leading_extent, kPagedKVPageSize, kv_heads,
+    require_shape(cache.k_pages, layout.key.data_leading_extent, kPagedKVPageSize, kv_heads,
                   physical_pages, kAppendOp, "cache k pages");
-    require_shape(cache.v_pages, profile.value_leading_extent, kPagedKVPageSize, kv_heads,
+    require_shape(cache.v_pages, layout.value.data_leading_extent, kPagedKVPageSize, kv_heads,
                   physical_pages, kAppendOp, "cache v pages");
     require_contiguous_nonnull(cache.k_pages, kAppendOp, "cache k pages");
     require_contiguous_nonnull(cache.v_pages, kAppendOp, "cache v pages");
@@ -72,14 +71,13 @@ std::uint32_t validate_full_cache(const PagedKVLayerView& cache, std::int32_t kv
         return static_cast<std::uint32_t>(capacity);
     }
 
-    if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
-        cache.v_scale_pages.dtype != profile.value_scale_dtype) {
+    if (cache.k_scale_pages.dtype != layout.key.scale_dtype ||
+        cache.v_scale_pages.dtype != layout.value.scale_dtype) {
         throw std::invalid_argument("kv_cache_append: invalid cache scale dtype");
     }
-    require_shape(cache.k_scale_pages, profile.scale_leading_extent, kPagedKVPageSize, kv_heads,
+    require_shape(cache.k_scale_pages, layout.key.scale_leading_extent, kPagedKVPageSize, kv_heads,
                   physical_pages, kAppendOp, "cache k scale pages");
-    require_shape(cache.v_scale_pages, profile.value_scale_leading_extent, kPagedKVPageSize,
-                  kv_heads,
+    require_shape(cache.v_scale_pages, layout.value.scale_leading_extent, kPagedKVPageSize, kv_heads,
                   physical_pages, kAppendOp, "cache v scale pages");
     require_contiguous_nonnull(cache.k_scale_pages, kAppendOp, "cache k scale pages");
     require_contiguous_nonnull(cache.v_scale_pages, kAppendOp, "cache v scale pages");
