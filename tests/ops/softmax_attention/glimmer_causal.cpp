@@ -18,7 +18,7 @@
 //   - workspace and launch-shape contracts of the window, and refusals (window on a D256 profile,
 //     a quantized storage other than k8i4 on the D128 profile, non-positive scale);
 //   - kv_cache_append for the D128 / Hkv = 2 BF16 cache;
-//   - the k8i4 cache (INT8 keys G64 / packed INT4 values G32) on the same profile, global and
+//   - the k8i4 cache (INT8 keys G64 / packed INT4 Hadamard-rotated values G32) on the same profile, global and
 //     windowed, grouped and tiled, against an FP64 oracle over the dequantized plane values.
 //
 // Run: ninfer_softmax_attention_glimmer_test (no arguments). It needs one CUDA device and about
@@ -856,7 +856,24 @@ float f16_to_f32(std::uint16_t h) {
     return out;
 }
 
-// The host mirror of the k8i4 append kernel's quantization of one (position, head) row.
+// The normalized Sylvester H128 (its own inverse), in the append kernel's butterfly order so that
+// an FP32 row reproduces the kernel's values exactly.
+template <typename Real>
+void hadamard_d128(Real* x) {
+    for (const int span : {4, 8, 16, 32, 64, 1, 2}) {
+        for (int d = 0; d < kD; ++d) {
+            if (d & span) continue;
+            const Real low = x[d], high = x[d + span];
+            x[d]        = low + high;
+            x[d + span] = low - high;
+        }
+    }
+    const Real scale = static_cast<Real>(sizeof(Real) == 4 ? 0.08838834764831844f : 1.0 / std::sqrt(128.0));
+    for (int d = 0; d < kD; ++d) x[d] *= scale;
+}
+
+// The host mirror of the k8i4 append kernel's quantization of one (position, head) row: plain keys,
+// Hadamard-rotated values.
 void quantize_k8i4_row(const std::uint16_t* krow, const std::uint16_t* vrow, std::int8_t* k_codes,
                        std::uint16_t* k_scales, std::uint8_t* v_codes, std::uint16_t* v_scales) {
     for (int g = 0; g < 2; ++g) { // keys: INT8, group 64
@@ -869,14 +886,17 @@ void quantize_k8i4_row(const std::uint16_t* krow, const std::uint16_t* vrow, std
             k_codes[d]     = static_cast<std::int8_t>(code);
         }
     }
+    float rotated[kD];
+    for (int d = 0; d < kD; ++d) rotated[d] = bf16_to_f32(vrow[d]);
+    hadamard_d128(rotated);
     for (int g = 0; g < 4; ++g) { // values: packed INT4, group 32
         float amax = 0.0f;
-        for (int d = 32 * g; d < 32 * g + 32; ++d) amax = fmaxf(amax, fabsf(bf16_to_f32(vrow[d])));
+        for (int d = 32 * g; d < 32 * g + 32; ++d) amax = fmaxf(amax, fabsf(rotated[d]));
         const float inv = amax > 0.0f ? 7.0f / amax : 0.0f;
         v_scales[g]     = f32_to_f16(amax * (1.0f / 7.0f));
         for (int d = 32 * g; d < 32 * g + 32; d += 2) {
-            const int c0 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(bf16_to_f32(vrow[d]) * inv))));
-            const int c1 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(bf16_to_f32(vrow[d + 1]) * inv))));
+            const int c0 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(rotated[d] * inv))));
+            const int c1 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(rotated[d + 1] * inv))));
             v_codes[d / 2] = static_cast<std::uint8_t>((c0 & 0xF) | ((c1 & 0xF) << 4));
         }
     }
@@ -1055,6 +1075,8 @@ int run_k8i4_case(const K8i4Case& c) {
                 ref[static_cast<std::size_t>(i) * q_column + head * kD + d] = value;
             },
             oracle_worker_count());
+        // The planes hold rotated values, so the attention over them is the rotated output.
+        for (std::size_t head = 0; head < ref.size(); head += kD) hadamard_d128(&ref[head]);
     }
     std::vector<std::int32_t> valid(static_cast<std::size_t>(batch)), rows(static_cast<std::size_t>(batch));
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -1265,7 +1287,8 @@ int run_k8i4_cases() {
         failures += f != 0;
     }
     // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; its shape is the
-    // BF16 route with bit 21 set (append + tiled = 2 nodes, append + grouped + merge = 3).
+    // BF16 route with bit 21 set (append + tiled + rotation back, or append +
+    // grouped + merge: 3 nodes either way).
     const ops::CausalAttentionExecutionEnvelope envelope{1, 4096};
     for (const std::int32_t width : {1, 257}) {
         const auto bf16_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
@@ -1277,7 +1300,7 @@ int run_k8i4_cases() {
         const auto shape = ops::causal_softmax_attention_launch_shape(
             kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
             width, execution());
-        const std::uint32_t want_nodes = width > 256 ? 2U : 3U;
+        constexpr std::uint32_t want_nodes = 3U;
         if (bf16_ws != k8i4_ws || ((shape.route >> 21U) & 1U) == 0 || shape.kernel_nodes != want_nodes) {
             std::cout << "FAIL k8i4 contracts W=" << width << ": workspace bf16 " << bf16_ws << " k8i4 "
                       << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " nodes "

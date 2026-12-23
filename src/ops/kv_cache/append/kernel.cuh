@@ -6,6 +6,7 @@
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/append/geometry.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
+#include "ops/kv_cache/hadamard_d128.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 
 #include <cuda_bf16.h>
@@ -399,7 +400,9 @@ __launch_bounds__(256) __global__
 
 // k8i4 append (D128 only): one warp per (token, KV head); each lane owns 4 dims. Keys are plain
 // INT8 over group-64 scales (16 lanes per group), values packed signed INT4 over group-32
-// scales (8 lanes per group). No rotation on either plane, matching the dequantizing readers.
+// scales (8 lanes per group). Values are stored in the normalized-Hadamard basis, which spreads
+// each row's outliers over its groups; the readers score against plain keys and rotate the
+// attention output back once.
 template <typename Geometry, typename Metadata, bool MultiBatch = false>
 __launch_bounds__(256) __global__
     void kv_cache_append_full_k8i4_kernel(const __nv_bfloat16* __restrict__ k,
@@ -465,12 +468,12 @@ __launch_bounds__(256) __global__
     { // Values: packed INT4, group 32 (8 lanes per group).
         const __nv_bfloat16* base = v + d0 + D * (kv_head + Geometry::KVHeads * token);
         float x[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(base[j]);
+        normalized_hadamard_d128_inplace(x, lane);
         float amax = 0.0F;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            x[j] = __bfloat162float(base[j]);
-            amax = fmaxf(amax, fabsf(x[j]));
-        }
+        for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(x[j]));
 #pragma unroll
         for (int off = 4; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(FullMask, amax, off));
         const float inv = amax > 0.0F ? 7.0F / amax : 0.0F;

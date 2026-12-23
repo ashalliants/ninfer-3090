@@ -99,14 +99,15 @@ void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheVie
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class G, class S, bool MultiBatch, bool Masked, bool Writable, class Partition>
+template <class G, class S, bool MultiBatch, bool Masked, bool RotatedValues, bool Writable,
+          class Partition>
 void launch_bf16_kv_merge(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
                           Partition partition, CausalPartialView partials,
                           cudaStream_t stream) {
     if (partition.capacity > S::kThreads)
         throw std::invalid_argument("BF16 merge capacity exceeds the reduction block");
     const dim3 grid(G::QHeads, div_up(G::kHeadDim, S::kDChunk), p.width * p.batch);
-    bf16_kv_merge_kernel<G, S, MultiBatch, Masked><<<grid, S::kThreads, 0, stream>>>(
+    bf16_kv_merge_kernel<G, S, MultiBatch, Masked, RotatedValues><<<grid, S::kThreads, 0, stream>>>(
         partials.acc, partials.maximum, partials.sum, p.positions, cache.valid_columns, p.width,
         p.batch, partition, p.out);
     CUDA_CHECK(cudaGetLastError());
@@ -138,6 +139,12 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
             p.q, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales,
             cache.v_scales, metadata, p.positions, p.scale, p.out, p.width, sliding_window);
         CUDA_CHECK(cudaGetLastError());
+        if constexpr (Quantized == kQuantizedK8I4Code) {
+            constexpr int rows = 2;
+            hadamard_d128_rows_kernel<<<div_up(p.width * Geometry::QHeads, rows), rows * 128, 0,
+                                        stream>>>(p.out);
+            CUDA_CHECK(cudaGetLastError());
+        }
     };
     if (!cache.table_rows) {
         launch(PagedKVDirectMetadata{cache.tables});

@@ -910,7 +910,7 @@ The design, the conversion map and every measurement are in
 
 ### MiniCPM5 D128 KV cache
 
-On the combined MiniCPM5 series, [`--kv-dtype k8i4`](docs/performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100. Shorter inputs gave mixed results.
+On the combined MiniCPM5 series, [`--kv-dtype k8i4`](docs/performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100, measured before its values were stored rotated. Shorter inputs gave mixed results.
 
 ## Performance on an RTX 3090
 

@@ -78,7 +78,7 @@ enum class KvCacheStorage : std::uint8_t {
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
     // k8i4: plain (unrotated) INT8 keys over group-64 FP16 scales with a packed signed int4
-    // value plane over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
+    // plane of Hadamard-rotated values over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
     // Opt-in through --kv-dtype k8i4.
     Int8KeyInt4Value,
 };

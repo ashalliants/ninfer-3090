@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/kv_cache/hadamard_d128.cuh"
 #include "ops/common/smem_limit.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/tile_io.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/softmax.cuh"
@@ -409,5 +410,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     causal_zero_rows<Geometry>(out, q_head, tokens, min(q0 + Br, width), tid, Threads);
 }
 
+
+// The tiled route writes its BF16 result directly, so k8i4's rotated values are undone by one pass
+// over the finished rows. Every width is an even number of rows ([128,32,2] has 32 per token).
+__global__ inline void hadamard_d128_rows_kernel(__nv_bfloat16* out) {
+    __shared__ float shared[256];
+    const std::int64_t index = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    out[index] = __float2bfloat16(normalized_hadamard_d128_threads(__bfloat162float(out[index]), shared));
+}
 
 } // namespace ninfer::ops::detail

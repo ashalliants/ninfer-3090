@@ -79,5 +79,12 @@ int main() {
     failures += check(context_store_binding(options, other) != centred,
                       "caches centred with different means shared a binding");
 
+    // k8i4 changed what it stores (rotated values) without a new format value, so its binding says
+    // so: images from before the change are misses.
+    ninfer::EngineOptions k8i4 = options;
+    k8i4.kv_cache              = ninfer::KvCacheStorage::Int8KeyInt4Value;
+    failures += check(context_store_binding(k8i4, load).find("rotated-values") != std::string::npos,
+                      "a k8i4 binding does not name its rotated values");
+
     return failures;
 }
