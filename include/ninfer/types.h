@@ -78,7 +78,7 @@ enum class KvCacheStorage : std::uint8_t {
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
     // k8i4: plain (unrotated) INT8 keys over group-64 FP16 scales with a packed signed int4
-    // value plane over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
+    // plane of Hadamard-rotated values over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
     // Opt-in through --kv-dtype k8i4.
     Int8KeyInt4Value,
 };
@@ -222,6 +222,10 @@ struct SpeculativeOptions {
     // model.safetensors, incoai/Inkling-2-Mini-DFlash2), drafting in DSpark's place with the same round options
     // (--draft-tokens 1..7, --draft-min-p, --dspark-adaptive, --speed fast). Empty: no such drafter.
     std::string draft_model;
+    // The front end chose `backend` for a user who named none (artifact_default_mtp_drafts): startup drops it, instead of
+    // refusing or slowing down, where the drafter would not fit beside what the model needs. Kept last, so that
+    // {backend, draft_tokens} initializers keep their meaning.
+    bool backend_by_default = false;
 };
 
 // Any --mtp-batch-drafts setting (auto, off or a list), whether from the command line or set directly.
@@ -2506,7 +2510,8 @@ struct LoadSummary {
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
     // KV value centring in effect (EngineOptions::kv_value_means): the means' digest as 16 hex
-    // digits, empty when off. Part of the context-store binding.
+    // digits, then "-h256" where the cache stores the centred values Hadamard-rotated (Qwen; Inkling-2
+    // stores them as they are). Empty when off. An opaque identity: part of the context-store binding.
     std::string kv_value_means_digest;
     // Conditions of this load the operator should know about (a model running with reduced quality,
     // say). The application's startup renderer logs each one as a warning once the engine is ready.

@@ -41,3 +41,7 @@ if(MSVC)
   set_source_files_properties(engine/engine.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
 endif()
 add_library(ninfer::engine ALIAS ninfer_engine)
+if(MSVC)
+  # One template instantiation per model core: at the default object format's limit of 65,279 sections (C1128).
+  set_source_files_properties(engine/engine.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+endif()

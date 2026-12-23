@@ -143,7 +143,7 @@ sources. Converting the same sources again gives the same bytes apart from the a
 
 - On a 24 GB card, DFlash2 with eight requests at once leaves 18,432 tokens of context for all of them.
 - BF16 KV is the default. The D128 attention path also supports opt-in `--kv-dtype k8i4`
-  (unrotated INT8 keys and packed INT4 values). Every layer keeps the
+  (INT8 keys and packed INT4 Hadamard-rotated values). Every layer keeps the
   whole context, though 39 of the 52 only read the last 2,048 tokens.
 - Text only, on one CUDA device. No CPU offload, and NInfer does not execute generated tool calls.
 

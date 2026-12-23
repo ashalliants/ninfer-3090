@@ -42,7 +42,7 @@ void bf16_kv_gated_decode(const Tensor& q, const Tensor& k, const Tensor& v, con
         launch_bf16_kv_grouped_mma<G, S, false, Masked, false, false, CausalCachedInput,
                                    kQuantizedK8I4Code>(p, view, {}, partition, storage.view(), nullptr,
                                                        execution.stream);
-        launch_bf16_kv_merge<G, bf16_kv_impl::MergeSchedule<G>, false, Masked>(
+        launch_bf16_kv_merge<G, bf16_kv_impl::MergeSchedule<G>, false, Masked, true>(
             p, view, gated, storage.view(), execution.stream);
     };
     if (view.valid_columns) run.template operator()<true>();

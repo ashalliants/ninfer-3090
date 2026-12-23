@@ -50,7 +50,30 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 | resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
 | file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-With `--spec mtp --draft-tokens 2` (off by default; 2026-12-22, two fresh sessions each, ABBA, the settings above, peak 71 C)
+**One request at a time** (`--max-concurrency 1`, or `NINFER_CONCURRENCY=1` with the launcher) drafts with the model's MTP layer by
+default, up to two tokens a round: **71 tok/s** (70.8-71.0) over eight different 400-token answers, against 64.1-64.2 with
+`--spec none` (2026-12-23, two fresh sessions each, ABBA, 32,768 tokens of context, `--ram-headroom-mib 8000`, peak 71 C, no thermal flag, no VRAM spill;
+later single sessions gave 70.3, and 69.2 with 49 GB of RAM free and fewer experts pinned).
+The gain depends on the text and no prompt lost:
+
+| 400-token answer | drafting (default) | `--spec none` |
+|---|---:|---:|
+| JSON | 86.0-86.1 (95.2-95.3 decode) | 64.3 |
+| maths | 75.9-76.0 | 63.3-63.5 |
+| Python code | 70.5-70.6 | 62.9-63.4 |
+| code, temperature 0.7 | 69.3-69.5 | 62.7-62.9 |
+| chat, temperature 0.7 | 70.4 | 66.9-67.3 |
+| story | 67.3-67.9 | 65.0 |
+| hash map explained | 66.5-66.6 | 62.9-63.0 |
+| chat | 64.6-64.9 | 64.6 |
+
+All eight texts, the sampled ones too, are the same with and without drafting. The layer's experts take RAM as well (46.2 GiB of
+records instead of 44.6), so with too little RAM to keep the expert cache beside it the server starts without it and says so in its log. Windows decides how
+much RAM it lets a process pin, and not always the same way: with 51 to 54 GB free four starts of five drafted, and one was refused
+at 40.6 GiB with 11 GiB still available and ran without drafting, at 63.6 tok/s. Starting the server again can bring it back.
+
+With several lanes drafting is off by default, because only a lone request drafts and the loaded layer leaves less VRAM for experts. With
+`--spec mtp --draft-tokens 2` and four lanes (2026-12-22, two fresh sessions each, ABBA, the settings above, peak 71 C)
 one stream gives **64.6 tok/s** (63.6-64.6; 67.4-68.4 decode) against 61.0-61.3 without it in the same ABBA, and four at once
 98.2-98.6 in total against 102.3-102.7. At temperature 0.7: 63.1-63.3 against 61.1, and 99.0-99.9 against 104.1-104.6. The
 output is the same with and without it, and since the same day a request's output no longer depends on the requests
@@ -2503,6 +2526,8 @@ K8I4 decoded at 166.5 and 167.0 tok/s in the initial and repeated runs. With K8I
 time fell from 7.80 to 5.47 seconds. BF16 took 9.18 seconds. At 512 and 2,048 tokens
 the initial K8I4 runs lost 36% and 35% against BF16 while repeats gained 15% and 8%.
 Different cache modes changed greedy continuations. These timings do not measure quality.
+They predate K8I4's rotated values, which add a rotation to the append and to the merge; the rotated
+format has not been timed on a V100 yet.
 
 ## Published coverage
 

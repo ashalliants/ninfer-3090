@@ -80,7 +80,7 @@ ninfer_bench --weights <artifact.ninfer>
           [--mixed-constraints]
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
           [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4|k8i4>]
-          [--spec <mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft]
+          [--spec <none|mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
 ninfer_bench --preset community-1 --weights <artifact.ninfer> --submitter <name> [--device <id>]
@@ -97,7 +97,7 @@ Example:
   -p 512,2048 -n 128 -pg '2048,128' -r 5 --warmup 1
 ```
 
-Select a backend with `--spec mtp|dflash|dflash2 --draft-tokens K` (K=1..15 for every backend);
+Select a backend with `--spec mtp|dflash|dflash2 --draft-tokens K` (K=1..15 for every backend); `--spec none`, the default, drafts nothing;
 `--lm-head-draft` selects the optimized proposal head. CUDA Graph decode is
 enabled by default.
 

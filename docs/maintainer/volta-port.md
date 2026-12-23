@@ -1406,7 +1406,8 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
 ### D128 attention and rotary embedding
 
 The uniform `--kv-dtype k8i4` cache for the [128,32,2] attention profile uses
-unrotated INT8 keys and packed signed INT4 values. At batch one, global attention
+unrotated INT8 keys and packed signed INT4 values in the normalized-Hadamard basis. The merge
+(or the FP16 tensor-core path's output conversion) rotates each output row back. At batch one, global attention
 with up to eight query columns and at most 8192 reserved visible keys consumes
 the packed pages directly. The single-column gated operation rounds attention
 to BF16 before applying the sigmoid gate. The specialized rotary path distributes

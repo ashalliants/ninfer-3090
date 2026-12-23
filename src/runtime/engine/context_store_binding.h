@@ -44,8 +44,11 @@ inline std::string context_store_binding(const EngineOptions& options, const Loa
     // A per-layer KV cache: its layer list, so a mix never matches another mix of equal page bytes
     // or a uniform cache. Absent for a uniform cache, whose bindings are unchanged.
     if (!options.kv_layers.empty()) { binding += "kv-layers " + format_kv_layer_spec(options.kv_layers) + '\n'; }
-    // KV value centring: a centred cache stores v - mu, so images under other means (or none)
-    // never match. Absent when off, so uncentred bindings are unchanged.
+    // k8i4 stores its values Hadamard-rotated. Images from before that hold plain values under the
+    // same format value, so they must never match.
+    if (options.kv_cache == KvCacheStorage::Int8KeyInt4Value) { binding += "k8i4 rotated-values\n"; }
+    // KV value centring: a centred cache stores v - mu (rotated, when the digest says so), so images
+    // under other means (or none) never match. Absent when off, so uncentred bindings are unchanged.
     if (!load.kv_value_means_digest.empty()) {
         binding += "kv-value-means " + load.kv_value_means_digest + '\n';
     }

@@ -12,7 +12,7 @@ run.sh <model> [profile]
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
 | `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), up to 65,536 tokens, text only | the same |
 | `glimmer15-uncensored` | `tuned` | `glimmer15` plus `--lora uncensored=<model folder>/glimmer15-uncensored-lora --default-lora uncensored` | the same |
-| `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, no speculation, text only; routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them (`profiles/nemochonk-tuned.json`: 2,048-token prefill chunks). No `--fit-context`: the route refuses it | the same |
+| `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, text only; no speculation, except with one lane, where the server drafts up to 2 tokens a round with MTP when memory allows (`NINFER_SPEC=mtp` or `none` chooses, `NINFER_DRAFT_TOKENS` 1 to 4); routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them (`profiles/nemochonk-tuned.json`: 2,048-token prefill chunks). No `--fit-context`: the route refuses it | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and
 the `tuned` profiles set both to the same value. Any one request can use the whole context, but the
@@ -524,7 +524,7 @@ rung: 114688 / 98304 / 90112 / 81920.
 
 ## Muse Glimmer 1.5, `tuned`
 
-One request by default (`NINFER_CONCURRENCY=N` for N), BF16 KV (Glimmer's D128 attention reads no other KV format), text only, and
+One request by default (`NINFER_CONCURRENCY=N` for N), BF16 KV (its D128 attention also reads `k8i4`, through `NINFER_KV_DTYPE`), text only, and
 Meta's sampling presets: the `tuned` block's vision, host context cache and sampling guard are not
 applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` and
 `NINFER_PRESENCE_PENALTY` still pass through when set. `NINFER_CONCURRENCY` that is not a whole number

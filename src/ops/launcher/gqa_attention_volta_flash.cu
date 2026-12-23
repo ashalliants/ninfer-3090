@@ -29,6 +29,7 @@
 #include "core/tensor.h"
 #include "ops/softmax_attention/common/causal_geometry.h"
 #include "ops/kv_cache/append/launch.h"
+#include "ops/kv_cache/hadamard_d128.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/softmax_attention/dense/causal_cache/launch.h"
@@ -249,7 +250,8 @@ __global__ void volta_flash_gather_kv_kernel(
 }
 
 // Paged k8i4 (D128 only: unrotated INT8 keys over group-64 scales, packed signed INT4
-// values over group-32 scales) -> contiguous FP16. The dequantization mirrors the
+// normalized-Hadamard values over group-32 scales) -> contiguous FP16, values still rotated
+// (volta_flash_convert_out_kernel undoes it). The dequantization mirrors the
 // BF16 route's on-stage loaders (bf16/tile_io.cuh) exactly, landing in FP16 instead of
 // BF16 smem; the shared append (the packed branch's) writes these planes.
 template <int kKVHeads, int kDim>
@@ -398,6 +400,8 @@ __launch_bounds__(256) __global__ void volta_flash_convert_q_i8_kernel(
 // FP32 -> BF16 on the way back out, same element order.
 // A masked call (valid_columns) writes zeros to the columns past the valid count, as every other
 // route does; `column_elements` is one token's output, `first_column` the block's first token.
+// RotatedValues (k8i4): each 128-wide output row is rotated back out of the values' Hadamard basis.
+template <bool RotatedValues>
 __global__ void volta_flash_convert_out_kernel(const float* __restrict__ in,
                                                __nv_bfloat16* __restrict__ out,
                                                std::int64_t count,
@@ -407,7 +411,13 @@ __global__ void volta_flash_convert_out_kernel(const float* __restrict__ in,
     if (i >= count) { return; }
     const bool live = valid_columns == nullptr ||
                       first_column + static_cast<int>(i / column_elements) < valid_columns[0];
-    out[i] = __float2bfloat16(live ? in[i] : 0.0f);
+    float value = live ? in[i] : 0.0f;
+    if constexpr (RotatedValues) {
+        // One block is two whole rows, and count is a multiple of it (32 query heads per token).
+        __shared__ float shared[256];
+        value = normalized_hadamard_d128_threads(value, shared);
+    }
+    out[i] = __float2bfloat16(value);
 }
 
 // Causal mask for one Q-block, built from the device-side positions rather than
@@ -822,11 +832,19 @@ void volta_flash_launch_impl(const Tensor& q, const Tensor& k, const Tensor& v,
                            static_cast<float*>(out_f32.data),
                            static_cast<float2*>(dst_meta.data), tokens, n_kv, n_kv, scale, stream);
 
-        volta_flash_convert_out_kernel<<<convert_blocks, kConvertThreads, 0, stream>>>(
-            static_cast<const float*>(out_f32.data),
-            static_cast<__nv_bfloat16*>(out.data) +
-                static_cast<std::int64_t>(begin) * kQHeads * kDim,
-            q_count, valid_ptr, begin, kQHeads * kDim);
+        const auto convert_out = [&]<bool RotatedValues>() {
+            volta_flash_convert_out_kernel<RotatedValues>
+                <<<convert_blocks, kConvertThreads, 0, stream>>>(
+                    static_cast<const float*>(out_f32.data),
+                    static_cast<__nv_bfloat16*>(out.data) +
+                        static_cast<std::int64_t>(begin) * kQHeads * kDim,
+                    q_count, valid_ptr, begin, kQHeads * kDim);
+        };
+        if (cache.storage == KvCacheStorage::Int8KeyInt4Value) {
+            convert_out.template operator()<true>();
+        } else {
+            convert_out.template operator()<false>();
+        }
     }
 }
 

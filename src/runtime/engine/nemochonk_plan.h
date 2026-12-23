@@ -69,10 +69,14 @@ inline constexpr std::uint64_t kNemochonkResidentHeadroomBytes = kDsv4HostReserv
 // --spec mtp --draft-tokens N: the most drafts a decode round verifies after each lane's last token (the forward's
 // limit: models/nemochonk/execution/forward.h, kMaxDrafts).
 inline constexpr std::uint32_t kNemochonkMaxDrafts = 4;
+// The drafts a server takes when --spec is not given: 2 when it serves one request at a time, none otherwise. Only a lone
+// request drafts, and the loaded MTP layer costs expert frames whether or not it does, so several lanes lose by it.
+[[nodiscard]] inline constexpr std::uint32_t nemochonk_default_drafts(std::uint32_t lanes) noexcept { return lanes == 1 ? 2U : 0U; }
 
 struct NemochonkPlan : Dsv4Plan {
     std::uint32_t lanes = 1;
     std::uint32_t drafts = 0; // --spec mtp: drafts a round (0: no speculation)
+    bool drafts_by_default = false; // nobody asked for them: dropped where nemochonk_keep_default_drafts says so
     // Resident mode's RAM headroom (--ram-headroom-mib).
     std::uint64_t ram_headroom_bytes = kNemochonkResidentHeadroomBytes;
 };
@@ -237,6 +241,7 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     plan.prefill_chunk           = std::min(plan.prefill_chunk, kNemochonkMaxPrefillChunk);
     plan.lanes                   = options.max_concurrency;
     plan.drafts                  = drafts;
+    plan.drafts_by_default       = drafts != 0 && options.speculative.backend_by_default;
     if (options.flash_next.ram_headroom_bytes_set || options.flash_next.ram_headroom_bytes != FlashNextOptions{}.ram_headroom_bytes) {
         plan.ram_headroom_bytes = options.flash_next.ram_headroom_bytes;
     }
@@ -264,6 +269,33 @@ struct NemochonkDeviceNeed {
             .checkpoints = checkpoint * kNemochonkCheckpointsPerLane * lanes,
             .workspace   = workspace,
             .lanes       = lanes};
+}
+
+// Whether drafts nobody asked for stay on, from the startup plan that includes the MTP layer: only when every expert
+// record, the MTP bank's too, has a home in RAM (otherwise the bank pushes other records out to VRAM or the artifact
+// file) and the device memory holds it all (0 free bytes: not known).
+[[nodiscard]] inline bool nemochonk_keep_default_drafts(const NemochonkExpertChoice& choice, const NemochonkDeviceNeed& need,
+                                                        std::uint64_t free_device_bytes) noexcept {
+    return choice.resident && choice.inclusive && (free_device_bytes == 0 || need.total() <= free_device_bytes);
+}
+
+// Runs `start(plan, default_drafting, dropped)`. Drafts nobody asked for must not fail a start: once `start` has set
+// `default_drafting` (its plan kept them), any exception runs it once more without them, with why in `dropped`. That
+// second failure, and every failure without default drafts, reaches the caller.
+template <class Start>
+auto start_nemochonk(const NemochonkPlan& plan, Start&& start) {
+    bool default_drafting = false;
+    std::string dropped;
+    try {
+        return start(plan, default_drafting, dropped);
+    } catch (const std::exception& error) {
+        if (!default_drafting) { throw; }
+        dropped = std::string("it failed with the layer loaded (") + error.what() + ")";
+    }
+    NemochonkPlan plain = plan;
+    plain.drafts        = 0;
+    default_drafting    = false;
+    return start(plain, default_drafting, dropped);
 }
 
 // Throws std::runtime_error, naming what to lower, when `need` does not fit in `free_device_bytes`.

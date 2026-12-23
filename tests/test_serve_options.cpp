@@ -249,7 +249,7 @@ int config_router_model_arguments() {
                  "config: router mode did not pass the file's options on to each model");
 }
 
-// The launchers' profiles (scripts/profiles/, shipped in both release archives): every file there
+// The launchers' profiles (scripts/profiles/, shipped in both release archives): every file there but launcher-flags.txt
 // is a JSON profile with at least one option, and every key in it is a serve option this parser
 // takes, so a typo or a renamed flag fails here instead of at a user's first start.
 int shipped_profiles_parse() {
@@ -260,6 +260,7 @@ int shipped_profiles_parse() {
     if (std::filesystem::is_directory(directory)) {
         for (const auto& entry : std::filesystem::directory_iterator(directory)) {
             const std::string name = entry.path().filename().string();
+            if (name == "launcher-flags.txt") { continue; } // the launchers' list of settings, not a profile
             if (!entry.is_regular_file() || entry.path().extension() != ".json") {
                 std::cerr << "shipped profiles: " << name << " is not a .json file\n";
                 ++failures;
@@ -900,6 +901,25 @@ int main() {
                       "--max-concurrency 1 was not recorded as given");
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).max_concurrency_given,
                       "--max-concurrency was recorded as given when it was not");
+    // Without --spec a model's own default (NemoChonk's MTP drafts) may apply; --spec none is speculation refused, and
+    // --speed fast does not override it.
+    {
+        const auto none = parse({"ninfer-serve", "model.ninfer", "--spec", "none"});
+        failures += check(none.spec_given && none.speculative.backend == ninfer::SpeculativeBackend::None &&
+                              make_engine_options(none).speculative.backend == ninfer::SpeculativeBackend::None,
+                          "--spec none did not mean no speculation");
+        failures += check(!parse({"ninfer-serve", "model.ninfer"}).spec_given, "--spec was recorded as given when it was not");
+        const auto one = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "1"})).speculative;
+        failures += check(one.backend == ninfer::SpeculativeBackend::None && !one.backend_by_default, "an unreadable artifact drafts by default");
+        for (const auto& args : {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "none", "--draft-tokens", "2"},
+                                 std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "none", "--speed", "fast"}}) {
+            bool refused = false;
+            try {
+                (void)parse(args);
+            } catch (const std::invalid_argument&) { refused = true; }
+            failures += check(refused, "--spec none was accepted with an option that drafts");
+        }
+    }
     for (const char* n : {"0", "17"}) {
         bool refused = false;
         try {

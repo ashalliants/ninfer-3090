@@ -31,7 +31,8 @@ void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, 
         const auto launch = [&](auto partition) {
             launch_bf16_kv_grouped_mma<G, S, MultiBatch, Masked, Windowed, Writable, Input,
                                         Quantized>(p, cache, input, partition, partial, tree_masks, stream);
-            launch_bf16_kv_merge<G, MergeSchedule<G>, MultiBatch, Masked>(
+            launch_bf16_kv_merge<G, MergeSchedule<G>, MultiBatch, Masked,
+                                 Quantized == kQuantizedK8I4Code>(
                 p, cache, partition, partial, stream);
         };
 #if defined(NINFER_SM70)

@@ -18,10 +18,11 @@
 //   - workspace and launch-shape contracts of the window, and refusals (window on a D256 profile,
 //     a quantized storage other than k8i4 on the D128 profile, non-positive scale);
 //   - kv_cache_append for the D128 / Hkv = 2 BF16 cache;
-//   - the k8i4 cache (INT8 keys G64 / packed INT4 values G32) on the same profile, global and
+//   - the k8i4 cache (INT8 keys G64 / packed INT4 Hadamard-rotated values G32) on the same profile, global and
 //     windowed, grouped and tiled, against an FP64 oracle over the dequantized plane values.
 //
-// Run: ninfer_softmax_attention_glimmer_test (no arguments). It needs one CUDA device and about
+// Run: ninfer_softmax_attention_glimmer_test (no arguments; --k8i4-flash on sm_70 with
+// NINFER_SM70_FLASH_D128=1 for the tensor-core prompt route). It needs one CUDA device and about
 // 1 GB of device memory; with no device it skips (exit 77).
 
 #include "core/arena.h"
@@ -39,6 +40,7 @@
 #include <exception>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -856,7 +858,24 @@ float f16_to_f32(std::uint16_t h) {
     return out;
 }
 
-// The host mirror of the k8i4 append kernel's quantization of one (position, head) row.
+// The normalized Sylvester H128 (its own inverse), in the append kernel's butterfly order so that
+// an FP32 row reproduces the kernel's values exactly.
+template <typename Real>
+void hadamard_d128(Real* x) {
+    for (const int span : {4, 8, 16, 32, 64, 1, 2}) {
+        for (int d = 0; d < kD; ++d) {
+            if (d & span) continue;
+            const Real low = x[d], high = x[d + span];
+            x[d]        = low + high;
+            x[d + span] = low - high;
+        }
+    }
+    const Real scale = static_cast<Real>(sizeof(Real) == 4 ? 0.08838834764831844f : 1.0 / std::sqrt(128.0));
+    for (int d = 0; d < kD; ++d) x[d] *= scale;
+}
+
+// The host mirror of the k8i4 append kernel's quantization of one (position, head) row: plain keys,
+// Hadamard-rotated values.
 void quantize_k8i4_row(const std::uint16_t* krow, const std::uint16_t* vrow, std::int8_t* k_codes,
                        std::uint16_t* k_scales, std::uint8_t* v_codes, std::uint16_t* v_scales) {
     for (int g = 0; g < 2; ++g) { // keys: INT8, group 64
@@ -869,14 +888,17 @@ void quantize_k8i4_row(const std::uint16_t* krow, const std::uint16_t* vrow, std
             k_codes[d]     = static_cast<std::int8_t>(code);
         }
     }
+    float rotated[kD];
+    for (int d = 0; d < kD; ++d) rotated[d] = bf16_to_f32(vrow[d]);
+    hadamard_d128(rotated);
     for (int g = 0; g < 4; ++g) { // values: packed INT4, group 32
         float amax = 0.0f;
-        for (int d = 32 * g; d < 32 * g + 32; ++d) amax = fmaxf(amax, fabsf(bf16_to_f32(vrow[d])));
+        for (int d = 32 * g; d < 32 * g + 32; ++d) amax = fmaxf(amax, fabsf(rotated[d]));
         const float inv = amax > 0.0f ? 7.0f / amax : 0.0f;
         v_scales[g]     = f32_to_f16(amax * (1.0f / 7.0f));
         for (int d = 32 * g; d < 32 * g + 32; d += 2) {
-            const int c0 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(bf16_to_f32(vrow[d]) * inv))));
-            const int c1 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(bf16_to_f32(vrow[d + 1]) * inv))));
+            const int c0 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(rotated[d] * inv))));
+            const int c1 = std::max(-7, std::min(7, static_cast<int>(nearbyintf(rotated[d + 1] * inv))));
             v_codes[d / 2] = static_cast<std::uint8_t>((c0 & 0xF) | ((c1 & 0xF) << 4));
         }
     }
@@ -1055,6 +1077,8 @@ int run_k8i4_case(const K8i4Case& c) {
                 ref[static_cast<std::size_t>(i) * q_column + head * kD + d] = value;
             },
             oracle_worker_count());
+        // The planes hold rotated values, so the attention over them is the rotated output.
+        for (std::size_t head = 0; head < ref.size(); head += kD) hadamard_d128(&ref[head]);
     }
     std::vector<std::int32_t> valid(static_cast<std::size_t>(batch)), rows(static_cast<std::size_t>(batch));
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -1214,6 +1238,50 @@ int run_k8i4_case(const K8i4Case& c) {
     return failures;
 }
 
+int run_k8i4_list(const std::vector<K8i4Case>& cases) {
+    int failures = 0;
+    for (const auto& c : cases) {
+        int f = 0;
+        try {
+            f = run_k8i4_case(c);
+        } catch (const std::exception& error) {
+            std::cerr << "k8i4 " << c.name << ": threw: " << error.what() << '\n';
+            f = 1;
+        }
+        std::cout << (f ? "FAIL " : "PASS ") << "k8i4 " << c.name << '\n';
+        failures += f != 0;
+    }
+    return failures;
+}
+
+#if defined(NINFER_SM70)
+// The opt-in FP16 tensor-core prompt route (NINFER_SM70_FLASH_D128=1, read once per process, so this
+// is a run of its own): its gather, and the rotation back in its output conversion.
+int run_k8i4_flash_cases() {
+    using enum Entry;
+    const std::vector<K8i4Case> cases = {
+        {"flash first width", 0, 17, {{0, 17, 0}}, false, Append, 201},
+        {"flash crossing page", 0, 37, {{100, 37, 0}}, false, Append, 202},
+        {"flash masked", 0, 64, {{1000, 41, 1}}, true, Append, 203},
+        {"flash W300 @2000", 0, 300, {{2000, 300, 0}}, false, Append, 204},
+        {"flash cached W257 @1000", 0, 257, {{1000, 257, 0}}, false, Cached, 205},
+        {"flash more than one query block", 0, 1100, {{500, 1100, 0}}, false, Append, 206},
+    };
+    int failures = 0;
+    for (const K8i4Case& c : cases) {
+        const auto visible = static_cast<std::uint32_t>(c.rows[0].context + c.rows[0].valid);
+        const auto shape   = ops::causal_softmax_attention_launch_shape(
+            kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{c.window},
+            {visible, visible}, 1, c.width, execution());
+        if (((shape.route >> 18U) & 1U) == 0) {
+            std::cout << "FAIL k8i4 " << c.name << ": it does not take the flash route\n";
+            ++failures;
+        }
+    }
+    return failures + run_k8i4_list(cases);
+}
+#endif
+
 int run_k8i4_cases() {
     int failures = 0;
     using enum Entry;
@@ -1253,19 +1321,10 @@ int run_k8i4_cases() {
          2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true, Append, 109},
         {"decode global @70000 (split)", 0, 1, {{70000, 1, 0}}, false, Append, 110},
     };
-    for (const auto& c : cases) {
-        int f = 0;
-        try {
-            f = run_k8i4_case(c);
-        } catch (const std::exception& error) {
-            std::cerr << "k8i4 " << c.name << ": threw: " << error.what() << '\n';
-            f = 1;
-        }
-        std::cout << (f ? "FAIL " : "PASS ") << "k8i4 " << c.name << '\n';
-        failures += f != 0;
-    }
+    failures += run_k8i4_list(cases);
     // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; its shape is the
-    // BF16 route with bit 21 set (append + tiled = 2 nodes, append + grouped + merge = 3).
+    // BF16 route with bit 21 set (append + tiled + rotation back, or append +
+    // grouped + merge: 3 nodes either way).
     const ops::CausalAttentionExecutionEnvelope envelope{1, 4096};
     for (const std::int32_t width : {1, 257}) {
         const auto bf16_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
@@ -1277,7 +1336,7 @@ int run_k8i4_cases() {
         const auto shape = ops::causal_softmax_attention_launch_shape(
             kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
             width, execution());
-        const std::uint32_t want_nodes = width > 256 ? 2U : 3U;
+        constexpr std::uint32_t want_nodes = 3U;
         if (bf16_ws != k8i4_ws || ((shape.route >> 21U) & 1U) == 0 || shape.kernel_nodes != want_nodes) {
             std::cout << "FAIL k8i4 contracts W=" << width << ": workspace bf16 " << bf16_ws << " k8i4 "
                       << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " nodes "
@@ -1323,8 +1382,15 @@ int run_all() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+#if defined(NINFER_SM70)
+        if (argc == 2 && std::string(argv[1]) == "--k8i4-flash") {
+            if (cuda_unavailable()) { return 77; }
+            return run_k8i4_flash_cases() == 0 ? 0 : 1;
+        }
+#endif
+        if (argc != 1) { throw std::invalid_argument("unknown argument"); }
         return run_all();
     } catch (const std::exception& error) {
         std::cerr << "ninfer_softmax_attention_glimmer_test threw: " << error.what() << '\n';
