@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/dtype.h"
-#include "ops/kv_cache/d256_profile.h"
+#include "core/paged_kv_storage.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -11,9 +11,9 @@
 
 namespace ninfer::ops {
 
-// One declaration of the C++ type behind a KV plane, derived from d256_kv_cache_profile so there
+// One declaration of the C++ type behind a KV plane, derived from paged_kv_storage_layout so there
 // is still exactly one table describing the cache. Nothing here restates a dtype; it only turns
-// the dtype the profile already declares into the type a kernel must use.
+// the dtype the table already declares into the type a kernel must use.
 //
 // Why it exists. Every 16-bit KV plane is the same width, so aiming a kernel at the wrong 16-bit
 // type reinterprets the bytes rather than failing to compile: it builds, it runs, and it decodes
@@ -60,14 +60,19 @@ using KvPlaneT = typename KvPlaneStorage<D>::type;
 
 // The four planes of a cache storage, named by role. These are the types a kernel signature should
 // use; getting one wrong is now a compile error at the call site rather than a silent reinterpret.
+// (They are read at D256, or at D128 for k8i4, which exists only there; a format codes the same at any width.)
 template <ninfer::KvCacheStorage S>
-using KvKeyCodeT = KvPlaneT<d256_kv_cache_profile(S).key_code_dtype>;
+[[nodiscard]] constexpr PagedKVStorageLayout kv_plane_layout() {
+    return paged_kv_storage_layout(S, S == ninfer::KvCacheStorage::Int8KeyInt4Value ? 128 : kD256KVCacheHeadDim);
+}
 template <ninfer::KvCacheStorage S>
-using KvValueCodeT = KvPlaneT<d256_kv_cache_profile(S).value_code_dtype>;
+using KvKeyCodeT = KvPlaneT<kv_plane_layout<S>().key.data_dtype>;
 template <ninfer::KvCacheStorage S>
-using KvKeyScaleT = KvPlaneT<d256_kv_cache_profile(S).key_scale_dtype>;
+using KvValueCodeT = KvPlaneT<kv_plane_layout<S>().value.data_dtype>;
 template <ninfer::KvCacheStorage S>
-using KvValueScaleT = KvPlaneT<d256_kv_cache_profile(S).value_scale_dtype>;
+using KvKeyScaleT = KvPlaneT<kv_plane_layout<S>().key.scale_dtype>;
+template <ninfer::KvCacheStorage S>
+using KvValueScaleT = KvPlaneT<kv_plane_layout<S>().value.scale_dtype>;
 
 // Assert that a kernel's actual plane pointer types match what the storage declares. Call it at
 // the top of a launcher: the diagnostic names the offending plane, which a raw type mismatch
@@ -109,7 +114,7 @@ constexpr void assert_kv_planes() {
 }
 
 // This fork's invariant, stated once where it can be checked rather than only in prose: the
-// BFloat16 profile is symmetric, both code planes BF16. If a merge ever flips the value plane to
+// BFloat16 cache is symmetric, both code planes BF16. If a merge ever flips the value plane to
 // FP16, this fails at compile time in every translation unit that includes the header.
 static_assert(std::is_same_v<KvKeyCodeT<ninfer::KvCacheStorage::BFloat16>, __nv_bfloat16>);
 static_assert(std::is_same_v<KvValueCodeT<ninfer::KvCacheStorage::BFloat16>, __nv_bfloat16>,

@@ -7,14 +7,14 @@ ninfer_add_test(ninfer_nemochonk_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
-# The Program's lane logic (models/dsv4/program, shared with DeepSeek-V4) over a fake batched forward: batched decode
+# The Program's lane logic (models/lane_program, shared with DeepSeek-V4) over a fake batched forward: batched decode
 # rounds, admission's slot and reuse choice, cancellation and faults, prefill steps between decode rounds, the
 # single-lane messages. STANDALONE with the Program and frontend sources, so it builds and runs without the kernels.
 set(_ninfer_nc_frontend "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend")
 ninfer_add_test(ninfer_nemochonk_program_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_program.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/dsv4/program/program.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/lane_program/program.cpp"
           "${_ninfer_nc_frontend}/frontend.cpp" "${_ninfer_nc_frontend}/output_session.cpp"
           "${_ninfer_nc_frontend}/reasoning_loop.cpp" "${_ninfer_nc_frontend}/chat_template.cpp"
           "${_ninfer_nc_frontend}/preparation_control.cpp" "${_ninfer_nc_frontend}/bundled_templates.cpp"
@@ -41,15 +41,14 @@ if(TARGET ninfer_nemochonk_program_test)
                     qwen3_8_chat_template)
 endif()
 
-# Resident expert mode's placement (models/nemochonk/execution/expert_placement.h) over qwen4_exp's LFRU policy, host
-# only: the initial placement, the moves that follow the wanted set, every record always in exactly one place, no place
-# written while a table entry names it. STANDALONE with its two sources, so it builds without the kernels.
+# Resident expert mode's placement (models/nemochonk/execution/expert_placement.h) over the LFRU policy
+# (core/expert_lfru.h), host only: the initial placement, the moves that follow the wanted set, every record always in
+# exactly one place, no place written while a table entry names it. STANDALONE with its source, so it builds without the kernels.
 ninfer_add_test(ninfer_nemochonk_expert_placement_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_placement.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/nemochonk/execution/expert_placement.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/qwen4_exp/program/expert_cache/expert_cache.cpp"
-  NEEDS_SOURCE_DIR)
+  LIBRARIES ninfer_core)
 
 # The config parse and its refusals; with NINFER_NEMOCHONK_FIXTURE every parameter binds against the tiny converted
 # artifact (names, shapes, formats per block kind, banks in the file). CPU only.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/kv_cache/hadamard_d128.cuh"
 #include "ops/common/smem_limit.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/tile_io.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/softmax.cuh"
@@ -12,11 +13,16 @@ namespace ninfer::ops::detail {
 // bottom-right causal alignment (query row i sees keys [0, base_pos + i]).
 // Windowed: row i sees keys [max(0, base_pos + i - sliding_window + 1), base_pos + i]; the key
 // loop starts at the tile's first window start, so earlier key tiles are never read.
-template <typename Geometry, class Schedule, typename Metadata, bool Windowed = false>
+template <typename Geometry, class Schedule, typename Metadata, bool Windowed = false,
+          int Quantized = 0>
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     void bf16_kv_tiled_mma_kernel(const __nv_bfloat16* __restrict__ q,
                                   const __nv_bfloat16* __restrict__ cache_k,
-                                  const __nv_bfloat16* __restrict__ cache_v, Metadata metadata,
+                                  const __nv_bfloat16* __restrict__ cache_v,
+                                  const std::int8_t* __restrict__ cache_k_i8,
+                                  const std::int8_t* __restrict__ cache_v_i8,
+                                  const __half* __restrict__ cache_k_scales,
+                                  const __half* __restrict__ cache_v_scales, Metadata metadata,
                                   const std::int32_t* __restrict__ positions, float scale,
                                   __nv_bfloat16* __restrict__ out, std::int32_t width,
                                   std::int32_t sliding_window) {
@@ -136,11 +142,26 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     const float scale_l2 = scale * kLog2E;
     int physical_page    = block_table[(n_block_min * Bc) >> kPagedKVPageShift];
 
+    // Stage one K/V tile: raw cp.async for BF16 planes, dequantizing stores for k8i4 (the
+    // synchronous stores publish at the same cp_wait/__syncthreads points).
+    const auto stage_tile = [&]<int Bits>(__nv_bfloat16* dst, const __nv_bfloat16* bf16_src,
+                                          const std::int8_t* codes, const __half* scales, int k0v,
+                                          int pagev) {
+        if constexpr (Quantized) {
+            bf16_kv_stage_tile_i8<Geometry, Schedule, Bits, Windowed>(
+                dst, codes, scales, kv_head, k0v, max_query_abs, pagev, tid, min_query_low);
+        } else {
+            bf16_kv_stage_tile<Geometry, Schedule, Windowed>(dst, bf16_src, kv_head, k0v,
+                                                             max_query_abs, pagev, tid,
+                                                             min_query_low);
+        }
+    };
+
     // Prologue: commit Q, then kick off K(n_block_min). The loop's wait<0> below drains both.
     ninfer::ops::cp_commit();
-    bf16_kv_stage_tile<Geometry, Schedule, Windowed>(k_s, cache_k, kv_head, n_block_min * Bc,
-                                                     max_query_abs, physical_page, tid,
-                                                     min_query_low);
+    stage_tile.template operator()<kv_key_bits(Quantized)>(k_s, cache_k, cache_k_i8,
+                                                             cache_k_scales, n_block_min * Bc,
+                                                             physical_page);
     ninfer::ops::cp_commit();
 
     const auto step = [&]<bool FullTile>(int kb) {
@@ -154,8 +175,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
         // Overlap V(kb) load against the QK MMA below. V is pure BF16 in the cache
         // (this fork's KV-plane typing), not the mixed-precision FP16 V upstream ships.
-        bf16_kv_stage_tile<Geometry, Schedule, Windowed>(v_s, cache_v, kv_head, k0, max_query_abs,
-                                                         physical_page, tid, min_query_low);
+        stage_tile.template operator()<kv_value_bits(Quantized)>(v_s, cache_v, cache_v_i8,
+                                                                   cache_v_scales, k0,
+                                                                   physical_page);
         ninfer::ops::cp_commit();
 
         // S = Q Kᵀ for this warp's 16 rows over all Bc keys, in registers.
@@ -210,9 +232,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         // Prefetch K(kb+1) into the (now-free) K buffer, overlapping the PV MMA.
         if (kb + 1 < n_block_max) {
             physical_page = next_physical_page;
-            bf16_kv_stage_tile<Geometry, Schedule, Windowed>(k_s, cache_k, kv_head,
-                                                             (kb + 1) * Bc, max_query_abs,
-                                                             physical_page, tid, min_query_low);
+            stage_tile.template operator()<kv_key_bits(Quantized)>(k_s, cache_k, cache_k_i8,
+                                                                     cache_k_scales, (kb + 1) * Bc,
+                                                                     physical_page);
             ninfer::ops::cp_commit();
         }
 
@@ -388,5 +410,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     causal_zero_rows<Geometry>(out, q_head, tokens, min(q0 + Br, width), tid, Threads);
 }
 
+
+// The tiled route writes its BF16 result directly, so k8i4's rotated values are undone by one pass
+// over the finished rows. Every width is an even number of rows ([128,32,2] has 32 per token).
+__global__ inline void hadamard_d128_rows_kernel(__nv_bfloat16* out) {
+    __shared__ float shared[256];
+    const std::int64_t index = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    out[index] = __float2bfloat16(normalized_hadamard_d128_threads(__bfloat162float(out[index]), shared));
+}
 
 } // namespace ninfer::ops::detail

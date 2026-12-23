@@ -8,14 +8,16 @@
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/compaction/summary_strategy.h"
+#include "runtime/engine/context_store/store_memory.h"
+#include "runtime/engine/context_store/store_writer_room.h"
 #include "runtime/engine/context_store_binding.h"
 #include "runtime/engine/engine_core.h"
+#include "runtime/engine/host_cache.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/model_program.h"
 #include "runtime/engine/validate_options.h"
-#include "runtime/engine/dsv4_instance.h"
-#include "runtime/engine/nemochonk_instance.h"
-#include "runtime/engine/nanbeige_instance.h"
+#include "runtime/engine/lane_instance.h"
 #include "runtime/engine/nemochonk_plan.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
@@ -110,21 +112,14 @@ std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_
 // "Alternative strategy").
 constexpr std::chrono::milliseconds kSummaryProbeWait{250};
 
-// Images queued for the writer thread. Each holds a whole continuation, several GB for a deep one;
-// beyond the bound an idle continuation is simply written later.
-constexpr std::size_t kMaximumPendingStoreWrites = 2;
-// A conversation the cache is evicting has no later chance: its image is queued while the queue
-// holds less than this many bytes (always when it is empty), on top of the idle bound: it queues
-// behind idle writes rather than being dropped, because a dropped eviction is a recompute. Host
-// RAM, not pinned memory; it drains at the store's write rate.
-constexpr std::size_t kMaximumPendingEvictionBytes = std::size_t{4} << 30U;
+// What the writer thread may hold (the queue's own limits and the RAM budget) is one rule, shared
+// by the question asked before an export and the queue itself: context_store/store_writer_room.h.
+using runtime::StoreWrite;
 // The writer keeps the buffer of the last image it wrote for the next export: a fresh one of a
 // session's size is several hundred ms of page faults on the Engine worker (690 ms for 1.6 GB on a
 // Linux RTX 3090 box, against 90 ms to copy into one already mapped). One buffer, at most this
 // large, released once the writer has been idle this long.
 constexpr std::size_t kMaximumSpareExportBytes = std::size_t{8} << 30U;
-// The writer's RAM budget when the model sets none (ContextStoreOptions::buffer_bytes).
-constexpr std::uint64_t kDefaultStoreBufferBytes = std::uint64_t{2} << 30U;
 constexpr auto kSpareExportBufferIdle          = std::chrono::seconds(30);
 
 // The store keeps up to this share of the volume's free space when no limit is configured.
@@ -264,11 +259,13 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 }
 
 namespace {
+using runtime::ModelProgram;
+
 // Inkling-2 keeps its context cache in its own host pool (Inkling2Core, "Prefix reuse"), sized by host_capacity_bytes
 // alone: the slot count and the Qwen host tier's other knobs have nothing to size there, so setting one is refused
 // (before normalization fills the slot count in).
-EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
-    if (!runtime::artifact_is_inkling2(options.artifact_path)) { return options; }
+EngineOptions refuse_inkling2_cache_tiers(EngineOptions options, ModelProgram program) {
+    if (program != ModelProgram::Inkling2) { return options; }
     const ContextCacheOptions defaults;
     const auto& cache = options.context_cache;
     std::string set;
@@ -289,20 +286,20 @@ EngineOptions refuse_inkling2_cache_tiers(EngineOptions options) {
 
 // DSpark's own options (and --mtp-batch-drafts) are refused off their route, not ignored. This runs before normalize_engine_options, which clears
 // a CausalScoring Engine's speculative options: those values would otherwise vanish without a refusal there too.
-EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
+EngineOptions refuse_off_route_dspark_options(EngineOptions options, ModelProgram program) {
     const auto& spec = options.speculative;
     // MTP drafts by batch width shape generation rounds only; scoring would clear the setting below.
     if (options.purpose != EnginePurpose::Generation && mtp_batch_drafts_requested(spec)) {
         throw std::invalid_argument("--mtp-batch-drafts applies to generation with --spec mtp only");
     }
     // A DFlash2 release directory serves Inkling-2 and Qwen4 generation only (scoring would clear it below).
-    const bool dflash2_model = runtime::artifact_is_inkling2(options.artifact_path) || runtime::artifact_is_qwen4_exp(options.artifact_path);
     if (!spec.draft_model.empty() &&
-        !(options.purpose == EnginePurpose::Generation && spec.backend == SpeculativeBackend::DFlash2 && dflash2_model)) {
+        !(options.purpose == EnginePurpose::Generation && spec.backend == SpeculativeBackend::DFlash2 &&
+          runtime::model_traits(program).draft_model)) {
         throw std::invalid_argument("--draft-model applies to Inkling-2 or Qwen4 generation with --spec dflash2 only");
     }
     if (!spec.dspark_window_explicit && spec.draft_min_p == 0.0F && !spec.dspark_adaptive) { return options; }
-    const bool inkling2 = runtime::artifact_is_inkling2(options.artifact_path);
+    const bool inkling2 = program == ModelProgram::Inkling2;
     // Qwen4 reads --draft-min-p (and ignores --dspark-adaptive, which shapes DSpark's rounds; set by default).
     const bool on_route = options.purpose == EnginePurpose::Generation && is_block_drafter(spec) && (inkling2 || !spec.draft_model.empty());
     if ((!on_route || !inkling2) && spec.dspark_window_explicit) {
@@ -317,18 +314,20 @@ EngineOptions refuse_off_route_dspark_options(EngineOptions options) {
 // Program with --spec dflash2 (its planner then refuses a model or setup other than Muse Glimmer's, see
 // draft_tree_enabled). Like the check above, this runs before normalize_engine_options clears a scoring Engine's
 // speculative options.
-EngineOptions refuse_off_route_draft_tree(EngineOptions options) {
+EngineOptions refuse_off_route_draft_tree(EngineOptions options, ModelProgram program) {
     if (options.speculative.draft_tree != SpeculativeOptions::DraftTree::On) { return options; }
-    const bool other_program = runtime::artifact_is_inkling2(options.artifact_path) ||
-                               runtime::artifact_is_qwen4_exp(options.artifact_path) ||
-                               runtime::artifact_is_dsv4(options.artifact_path) ||
-                               runtime::artifact_is_nemochonk(options.artifact_path) ||
-                               runtime::artifact_is_nanbeige(options.artifact_path);
     if (options.purpose != EnginePurpose::Generation || options.speculative.backend != SpeculativeBackend::DFlash2 ||
-        other_program) {
+        program != ModelProgram::Qwen3_5) {
         throw std::invalid_argument("--draft-tree on needs Muse Glimmer generation with --spec dflash2");
     }
     return options;
+}
+
+EngineOptions prepare_options(EngineOptions options, ModelProgram program) {
+    options = refuse_inkling2_cache_tiers(std::move(options), program);
+    options = refuse_off_route_dspark_options(std::move(options), program);
+    options = refuse_off_route_draft_tree(std::move(options), program);
+    return runtime::normalize_engine_options(std::move(options), program);
 }
 } // namespace
 
@@ -349,87 +348,55 @@ public:
     static_assert(Qwen4ExpCore::kLogprobsCapable);
     // Inkling-2: its own core and frontend (runtime/engine/inkling2_core.h).
     using Inkling2Core = runtime::Inkling2Core;
-    // DeepSeek-V4.1-Flash: the common core over its own (minimal) Program; neither is provided.
-    using Dsv4Core = runtime::EngineCore<runtime::Dsv4Instance>;
-    static_assert(!Dsv4Core::kLossyCapable);
-    static_assert(!Dsv4Core::kLogprobsCapable);
-    // NemoChonk: the common core over DeepSeek-V4's Program (its own batched forward, one to eight lanes).
-    using NemochonkCore = runtime::EngineCore<runtime::NemochonkInstance>;
-    static_assert(!NemochonkCore::kLossyCapable);
-    static_assert(!NemochonkCore::kLogprobsCapable);
-    // Nanbeige: the common core over its minimal Program; neither lossy prefill nor logprobs.
-    using NanbeigeCore = runtime::EngineCore<runtime::NanbeigeInstance>;
-    static_assert(!NanbeigeCore::kLossyCapable);
-    static_assert(!NanbeigeCore::kLogprobsCapable);
+    // DeepSeek-V4.1-Flash, NemoChonk, Nanbeige: the common core over the shared minimal Program; neither is provided.
+    using LaneCore = runtime::EngineCore<runtime::LaneInstance>;
+    static_assert(!LaneCore::kLossyCapable);
+    static_assert(!LaneCore::kLogprobsCapable);
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<ScoringCore>, std::unique_ptr<Qwen4ExpCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Dsv4Core>,
-                              std::unique_ptr<NemochonkCore>, std::unique_ptr<NanbeigeCore>>;
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<LaneCore>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(refuse_off_route_draft_tree(
-              refuse_off_route_dspark_options(refuse_inkling2_cache_tiers(std::move(engine_options)))))),
+        : program(runtime::identify_model_program(engine_options.artifact_path)),
+          options(prepare_options(std::move(engine_options), program)),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        if (options.dense_q8 != DenseQ8::Off && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.dense_q8 != DenseQ8::Off && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--dense-q8 re-encodes Inkling-2's dense weights; this model has its own weight options");
         }
-        if (options.experts_mxfp8 != ExpertsMxfp8::Auto && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.experts_mxfp8 != ExpertsMxfp8::Auto && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--mxfp8-experts selects how Inkling-2 holds its BF16 experts; this model has its own weight options");
         }
-        if (!options.speculative.draft_model.empty() && !runtime::artifact_is_inkling2(options.artifact_path) &&
-            !runtime::artifact_is_qwen4_exp(options.artifact_path)) {
+        if (!options.speculative.draft_model.empty() && !runtime::model_traits(program).draft_model) {
             throw std::invalid_argument("--draft-model is Inkling-2's or Qwen4's DFlash2 drafter; this model's DFlash2 drafter is in its artifact");
         }
-        if (!options.split_attention && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (!options.split_attention && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--no-split-attention selects Inkling-2's attention kernel; this model has its own");
         }
-        if (runtime::artifact_is_inkling2(options.artifact_path) && (options.kv_cache != KvCacheStorage::BFloat16 || options.kv_cache_explicit)) {
-            // Opt-in, lossy: the global visits' rings in a low-bit coding (int8, rk8v4, rk4v4), the sliding ones FP16.
-            const bool lowbit = options.kv_cache == KvCacheStorage::Int8Group64 || options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                                options.kv_cache == KvCacheStorage::RotatedLloyd4KeyInt4Value;
-            if (!lowbit || options.kv_rings == KvRings::FP32) {
-                throw std::invalid_argument("--kv-dtype: Inkling-2 takes fp16 (default), fp32, or the opt-in lossy global rings int8, rk8v4 or rk4v4");
-            }
+        if (!options.kv_layers.empty() && program != ModelProgram::Qwen3_5) {
+            throw std::invalid_argument("--kv-dtype: a per-layer KV spec (e.g. rk4v4x8,int8x8) is for Qwen3.5-family models; this model takes one KV dtype");
         }
+        runtime::check_kv_format(options, program);
         // KV value centring on Inkling-2 centres the int4 values of its rk8v4 and rk4v4 global rings; elsewhere a
         // means file would be read for nothing.
-        if (runtime::artifact_is_inkling2(options.artifact_path) && options.kv_value_means != "auto" && options.kv_value_means != "off" &&
+        if (program == ModelProgram::Inkling2 && options.kv_value_means != "auto" && options.kv_value_means != "off" &&
             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 && options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value) {
             throw std::invalid_argument("--kv-value-means FILE centres int4 KV values: Inkling-2 needs --kv-dtype rk8v4 or rk4v4");
         }
-        if (options.prefill_math != PrefillMath::Default && !runtime::artifact_is_inkling2(options.artifact_path)) {
+        if (options.prefill_math != PrefillMath::Default && program != ModelProgram::Inkling2) {
             throw std::invalid_argument("--prefill-math selects Inkling-2's prefill arithmetic; this model has its own prefill options");
         }
-        if (options.kv_rings != KvRings::Default && !runtime::artifact_is_inkling2(options.artifact_path)) {
-            throw std::invalid_argument("--kv-dtype fp16|fp32 are Inkling-2's KV ring forms; this model takes bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4");
+        switch (program) {
+        case ModelProgram::Qwen4Exp: construct_qwen4_exp(); return;
+        case ModelProgram::Inkling2: construct_inkling2(); return;
+        case ModelProgram::Dsv4: start_lanes(runtime::construct_dsv4(options, device), "dsv4"); return;
+        case ModelProgram::NemoChonk: start_lanes(runtime::construct_nemochonk(options, device), "nemochonk"); return;
+        case ModelProgram::Nanbeige: start_lanes(runtime::construct_nanbeige(options, device), "nanbeige"); return;
+        case ModelProgram::Qwen3_5: construct_qwen3_5(); return;
         }
-        if (!options.kv_layers.empty() &&
-            (runtime::artifact_is_qwen4_exp(options.artifact_path) || runtime::artifact_is_inkling2(options.artifact_path) ||
-             runtime::artifact_is_dsv4(options.artifact_path) || runtime::artifact_is_nemochonk(options.artifact_path) ||
-             runtime::artifact_is_nanbeige(options.artifact_path))) {
-            throw std::invalid_argument("--kv-dtype: a per-layer KV spec (e.g. rk4v4x8,int8x8) is for Qwen3.5-family models; this model takes one KV dtype");
-        }
-        if (runtime::artifact_is_qwen4_exp(options.artifact_path)) {
-            construct_qwen4_exp();
-            return;
-        }
-        if (runtime::artifact_is_inkling2(options.artifact_path)) {
-            construct_inkling2();
-            return;
-        }
-        if (runtime::artifact_is_dsv4(options.artifact_path)) {
-            construct_dsv4();
-            return;
-        }
-        if (runtime::artifact_is_nemochonk(options.artifact_path)) {
-            construct_nemochonk();
-            return;
-        }
-        if (runtime::artifact_is_nanbeige(options.artifact_path)) {
-            construct_nanbeige();
-            return;
-        }
+    }
+
+    void construct_qwen3_5() {
         auto constructed    = runtime::construct_model(options, device);
         active              = std::move(constructed.instance);
         load                = std::move(constructed.load);
@@ -536,21 +503,17 @@ public:
 
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         if (inkling2 != nullptr) { throw std::logic_error("an Inkling-2 Engine has no Qwen3.5 frontend"); }
-        if (dsv4 != nullptr) { return dsv4->frontend; }
-        if (nemochonk != nullptr) { return nemochonk->frontend; }
-        if (nanbeige != nullptr) { return nanbeige->frontend; }
+        if (lanes != nullptr) { return lanes->frontend; }
         return qwen4 != nullptr ? qwen4->frontend : active->frontend;
     }
 
     [[nodiscard]] bool returns_logprobs() const {
-        return inkling2 == nullptr && dsv4 == nullptr && nemochonk == nullptr && nanbeige == nullptr;
+        return inkling2 == nullptr && lanes == nullptr;
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (inkling2 != nullptr) { return options.max_context; }
-        if (dsv4 != nullptr) { return dsv4->capacity; }
-        if (nemochonk != nullptr) { return nemochonk->capacity; }
-        if (nanbeige != nullptr) { return nanbeige->capacity; }
+        if (lanes != nullptr) { return lanes->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
 
@@ -616,6 +579,7 @@ public:
         } catch (...) { return LossySummaryProbe::Warm; }
     }
 
+    const ModelProgram program; // set first: preparing the options reads it
     EngineOptions options;
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
@@ -623,12 +587,8 @@ public:
     std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
     // Set (and owned by `core`) instead of either for an Inkling-2 artifact.
     runtime::Inkling2Core* inkling2 = nullptr;
-    // Set instead of `active` for a DeepSeek-V4.1-Flash artifact.
-    std::unique_ptr<runtime::Dsv4Instance> dsv4;
-    // Set instead of `active` for a NemoChonk artifact.
-    std::unique_ptr<runtime::NemochonkInstance> nemochonk;
-    // Set instead of `active` for a Nanbeige artifact.
-    std::unique_ptr<runtime::NanbeigeInstance> nanbeige;
+    // Set instead of `active` for a DeepSeek-V4.1-Flash, NemoChonk or Nanbeige artifact.
+    std::unique_ptr<runtime::LaneInstance> lanes;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     // Declared before `core`: the worker holds hooks that reach the store and the writer queue,
@@ -647,15 +607,18 @@ public:
     std::atomic<std::uint64_t> store_write_failures{0};
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
-    enum class StoreWrite : std::uint8_t { Idle, Eviction, SharedPrefix };
+    // An image on its way to the disk, with the charge for its memory.
+    using QueuedImage = runtime::ChargedImage<CheckpointImage>;
     struct PendingWrite {
-        CheckpointImage image;
+        // Shared with a request reading the image back before it is on disk (read_queued_image).
+        std::shared_ptr<QueuedImage> image;
         bool shared = false;
         std::string id; // the store id the image is written under
     };
     std::deque<PendingWrite> pending_writes;
     bool writer_active = false;
     std::string active_write_id; // the write in progress, while writer_active
+    std::shared_ptr<const CheckpointImage> active_write_image;
     std::mutex store_flush_mutex; // one Engine::flush_context_store at a time
     // Set by a flush for the moment between its final check and its count of unsaved sessions:
     // an idle or shared-prefix write offered then is refused, so its session counts as unsaved;
@@ -746,8 +709,12 @@ public:
         return report;
     }
 
-    std::vector<std::uint8_t> spare_export_buffer; // see kMaximumSpareExportBytes
-    // The capacity of the image the writer is writing, under writer_mutex (writer_held_bytes_locked).
+    // The spare buffer (see kMaximumSpareExportBytes) and the approved image, under writer_mutex.
+    runtime::ExportMemory export_memory;
+    // The limit on all RAM the store holds while serving (store_memory.h), set by
+    // open_context_store.
+    std::shared_ptr<runtime::StoreMemory> store_memory;
+    // The capacity of the image the writer is writing, under writer_mutex (writer_load_locked).
     std::uint64_t active_write_bytes = 0;
     // Set by store_put_streamed when its source stopped (worker only).
     bool store_stream_abandoned = false;
@@ -817,7 +784,7 @@ private:
     }
 
     void construct_inkling2() {
-        runtime::validate_engine_options(options); // the bounds every model's route shares
+        runtime::validate_engine_options(options, program); // the bounds every model's route shares
         // LoRA adapters and grafts are the Inkling-2 forms models/inkling2/program/adapters.h reads (a wo_ud LoRA, a
         // per-visit ablation); Inkling2Core refuses any other with the reason.
         if (options.context_store.enabled() || options.devices.size() > 1 || options.suspend.enabled) {
@@ -887,14 +854,14 @@ private:
         finalize_phase.complete();
     }
 
-    // DeepSeek-V4.1-Flash (models/dsv4): the common EngineCore over its minimal Program. It has no
-    // context cache, so nothing is ever checkpointed and the context store cannot be used.
-    void construct_dsv4() {
-        auto constructed    = runtime::construct_dsv4(options, device);
-        dsv4                = std::move(constructed.instance);
+    // LaneCore has no context cache, so nothing is ever checkpointed and the context store cannot be used.
+    void start_lanes(runtime::ConstructedLanes constructed, const char* prefill_signature) {
+        lanes               = std::move(constructed.instance);
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = dsv4->frontend.sampling_defaults();
+        sampling_defaults   = lanes->frontend.sampling_defaults();
+        // options() carries what runs: default drafts that startup dropped are not reported by the metrics and logs.
+        if (options.speculative.backend_by_default && !constructed.drafting) { options.speculative = {}; }
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         options.context_cache.auto_host_cache     = false;
         options.context_cache.host_capacity_bytes = 0;
@@ -903,56 +870,10 @@ private:
         auto context_cost = runtime::resolve_context_machine_cost(
             {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
                                                                        device.props.minor),
-             .prefill_signature = "dsv4"},
+             .prefill_signature = prefill_signature},
             options.context_cost.preset_path);
         load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<Dsv4Core>(*dsv4, device, options, std::move(context_cost.model));
-        finalize_phase.complete();
-    }
-
-    // NemoChonk (models/nemochonk): the common EngineCore over DeepSeek-V4's Program (one lane per forward slot), set up as
-    // construct_dsv4 sets it up (no context cache, nothing checkpointed into the context store).
-    void construct_nemochonk() {
-        auto constructed    = runtime::construct_nemochonk(options, device);
-        nemochonk           = std::move(constructed.instance);
-        load                = std::move(constructed.load);
-        load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = nemochonk->frontend.sampling_defaults();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-        options.context_cache.auto_host_cache     = false;
-        options.context_cache.host_capacity_bytes = 0;
-        options.context_cache.enabled             = false;
-        options.context_cache.device_state_slots  = 0U; // no state images: the lane's own state is the Forward's
-        auto context_cost = runtime::resolve_context_machine_cost(
-            {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
-                                                                       device.props.minor),
-             .prefill_signature = "nemochonk"},
-            options.context_cost.preset_path);
-        load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<NemochonkCore>(*nemochonk, device, options, std::move(context_cost.model));
-        finalize_phase.complete();
-    }
-
-    // Nanbeige (models/nanbeige): the common EngineCore over its minimal Program. It has no
-    // context cache, so nothing is ever checkpointed and the context store cannot be used.
-    void construct_nanbeige() {
-        auto constructed    = runtime::construct_nanbeige(options, device);
-        nanbeige            = std::move(constructed.instance);
-        load                = std::move(constructed.load);
-        load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = nanbeige->frontend.sampling_defaults();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-        options.context_cache.auto_host_cache     = false;
-        options.context_cache.host_capacity_bytes = 0;
-        options.context_cache.enabled             = false;
-        options.context_cache.device_state_slots  = 0U; // no state images: the lane's own state is the Forward's
-        auto context_cost = runtime::resolve_context_machine_cost(
-            {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
-                                                                       device.props.minor),
-             .prefill_signature = "nanbeige"},
-            options.context_cost.preset_path);
-        load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<NanbeigeCore>(*nanbeige, device, options, std::move(context_cost.model));
+        core              = std::make_unique<LaneCore>(*lanes, device, options, std::move(context_cost.model));
         finalize_phase.complete();
     }
 
@@ -976,6 +897,11 @@ private:
             },
             .ready   =[this] { return store_queue_idle(); },
             .queued  = [this](const std::string& id) { return store_write_queued(id); },
+            .for_each_queued =
+                [this](const typename Hooks::VisitQueued& visit) { for_each_queued_image(visit); },
+            .read_queued = [this](const std::string& id, std::vector<std::uint8_t>& bytes) {
+                return read_queued_image(id, bytes);
+            },
             .failures = [this] { return store_write_failures.load(std::memory_order_relaxed); },
             .failed_writes =
                 [this] {
@@ -994,7 +920,10 @@ private:
                        : store_stream_abandoned                         ? Result::Abandoned
                                                                         : Result::Failed;
             },
-            .may_buffer = [this](std::uint64_t bytes) { return may_buffer_export(bytes); },
+            .may_buffer = [this](std::uint64_t bytes, StoreWrite kind) { return may_buffer_export(bytes, kind); },
+            .export_dropped = [this] { drop_export_charge(); },
+            .memory = store_memory,
+            .release_export_buffer = [this] { release_export_buffer(); },
             .quiet = std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.quiet),
             .hydration_budget =
                 std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.restore_budget),
@@ -1010,17 +939,16 @@ private:
             f(**generation);
         } else if (auto* next = std::get_if<std::unique_ptr<Qwen4ExpCore>>(&core); next && *next) {
             f(**next);
-        } else if (auto* v4 = std::get_if<std::unique_ptr<Dsv4Core>>(&core); v4 && *v4) {
-            f(**v4);
-        } else if (auto* nc = std::get_if<std::unique_ptr<NemochonkCore>>(&core); nc && *nc) {
-            f(**nc);
-        } else if (auto* nb = std::get_if<std::unique_ptr<NanbeigeCore>>(&core); nb && *nb) {
-            f(**nb);
+        } else if (auto* lane = std::get_if<std::unique_ptr<LaneCore>>(&core); lane && *lane) {
+            f(**lane);
         }
     }
 
     void open_context_store() {
         const ContextStoreOptions& config = options.context_store;
+        store_memory = std::make_shared<runtime::StoreMemory>(
+            config.memory_bytes.value_or(runtime::kDefaultStoreMemoryBytes),
+            [] { return runtime::available_host_memory_bytes(); });
         std::error_code error;
         std::filesystem::create_directories(config.directory, error);
         if (!std::filesystem::is_directory(config.directory)) {
@@ -1225,6 +1153,30 @@ private:
                            [&](const PendingWrite& pending) { return pending.id == id; });
     }
 
+    // The images the writer still holds: a conversation is offered from here until the store has it.
+    void for_each_queued_image(
+        const std::function<void(const std::string&, const CheckpointImage&)>& visit) {
+        std::scoped_lock lock(writer_mutex);
+        if (active_write_image) { visit(active_write_id, *active_write_image); }
+        for (const auto& pending : pending_writes) { visit(pending.id, *pending.image); }
+    }
+
+    // Copies the image `id` into `bytes` if the writer still holds it; the copy, seconds for the
+    // deepest, is made without the lock.
+    [[nodiscard]] bool read_queued_image(const std::string& id, std::vector<std::uint8_t>& bytes) {
+        std::shared_ptr<const CheckpointImage> image;
+        {
+            std::scoped_lock lock(writer_mutex);
+            if (active_write_image && active_write_id == id) { image = active_write_image; }
+            for (const auto& pending : pending_writes) {
+                if (pending.id == id) { image = pending.image; }
+            }
+        }
+        if (!image) { return false; }
+        bytes.assign(image->bytes.begin(), image->bytes.end());
+        return true;
+    }
+
     // The ids of writes that failed since the last call. Under writer_mutex.
     void record_failed_write_locked(std::string id) {
         if (failed_write_ids.size() >= kMaximumFailedWriteIds) {
@@ -1234,44 +1186,81 @@ private:
         failed_write_ids.push_back(std::move(id));
     }
 
-    // The writer's RAM budget (ContextStoreOptions::buffer_bytes, as the model resolved it).
-    [[nodiscard]] std::uint64_t store_buffer_budget() const noexcept {
-        return options.context_store.buffer_bytes.value_or(kDefaultStoreBufferBytes);
+    // The writer's RAM budget: what was configured, or what a model with a RAM ledger planned for
+    // it. Unset for the other models, whose images are copied out whole and cannot be streamed: a
+    // budget nobody asked for would leave every session deeper than it out of the store for good.
+    [[nodiscard]] std::optional<std::uint64_t> store_buffer_budget() const noexcept {
+        return options.context_store.buffer_bytes;
     }
+
+    // Whether the model's start-up RAM plan keeps that budget for the writer. It gives the rest of the
+    // machine to its other tables, so little may be available by design. Reads are in no plan.
+    [[nodiscard]] bool writer_memory_planned() const noexcept { return qwen4 != nullptr; }
 
     // What the writer holds: queued images, the one being written and the spare buffer. Under
     // writer_mutex.
-    [[nodiscard]] std::uint64_t writer_held_bytes_locked() const noexcept {
-        std::uint64_t held = active_write_bytes + spare_export_buffer.capacity();
-        for (const auto& pending : pending_writes) { held += pending.image.bytes.capacity(); }
-        return held;
+    [[nodiscard]] runtime::StoreWriterLoad writer_load_locked() const noexcept {
+        runtime::StoreWriterLoad load{.queued_images = pending_writes.size(),
+                                      .active_bytes  = active_write_bytes,
+                                      .spare_bytes   = export_memory.spare_bytes()};
+        for (const auto& pending : pending_writes) { load.queued_bytes += pending.image->bytes.capacity(); }
+        return load;
     }
 
-    // Whether an image of `bytes` may be copied out for the writer: it goes into the spare buffer
-    // when there is one (take_export_buffer), so that much is not counted twice.
-    [[nodiscard]] bool may_buffer_export(std::uint64_t bytes) {
+    // Whether an image of `bytes` may be copied out for the writer. A yes is one enqueue_store_write
+    // honours: both ask store_writer_room.h.
+    // The image's memory is charged here and handed to it when it is queued.
+    [[nodiscard]] bool may_buffer_export(std::uint64_t bytes, StoreWrite kind) {
+        runtime::ChargedBytes withdrawn; // freed outside the lock
+        runtime::ChargedBytes released;
+        std::unique_lock lock(writer_mutex);
+        withdrawn       = export_memory.withdraw();
+        const bool room = runtime::store_writer_has_room(writer_load_locked(), kind, bytes, store_buffer_budget(),
+                                              kind == StoreWrite::Eviction
+                                                  ? runtime::available_host_memory_bytes().value_or(0)
+                                                  : 0);
+        if (!room) { return false; }
+        if (export_memory.approve_reuse(bytes)) { return true; }
+        released = export_memory.release_spare();
+        lock.unlock();
+        withdrawn   = {};
+        released    = {};
+        auto charge = store_memory->charge(bytes, writer_memory_planned());
+        if (!charge) { return false; }
+        lock.lock();
+        export_memory.approve(std::move(*charge));
+        return true;
+    }
+
+    void drop_export_charge() {
+        runtime::ChargedBytes withdrawn; // freed outside the lock
         std::scoped_lock lock(writer_mutex);
-        const std::uint64_t spare = spare_export_buffer.capacity();
-        return writer_held_bytes_locked() - spare + std::max<std::uint64_t>(bytes, spare) <=
-               store_buffer_budget();
+        withdrawn = export_memory.withdraw();
     }
 
-    // The spare buffer for the next export, if the writer holds one.
+    void release_export_buffer() {
+        runtime::ChargedBytes released; // freed outside the lock
+        std::scoped_lock lock(writer_mutex);
+        released = export_memory.release_spare();
+    }
+
+    // The buffer the approved image is copied into (empty: a new one).
     [[nodiscard]] std::vector<std::uint8_t> take_export_buffer() {
         std::scoped_lock lock(writer_mutex);
-        return std::exchange(spare_export_buffer, {});
+        return export_memory.take_buffer();
     }
 
     // Keeps a written image's buffer for the next export when it is the larger of the two and not
     // too large. Under writer_mutex; whatever it does not keep is freed by the caller's `bytes`.
-    void keep_export_buffer_locked(std::vector<std::uint8_t>& bytes) noexcept {
-        if (bytes.capacity() <= spare_export_buffer.capacity() ||
-            bytes.capacity() > kMaximumSpareExportBytes ||
-            writer_held_bytes_locked() - spare_export_buffer.capacity() + bytes.capacity() >
-                store_buffer_budget()) {
+    void keep_export_buffer_locked(QueuedImage& image) noexcept {
+        auto& bytes       = image.bytes;
+        const auto load   = writer_load_locked();
+        const auto budget = store_buffer_budget();
+        if (bytes.capacity() <= load.spare_bytes || bytes.capacity() > kMaximumSpareExportBytes ||
+            (budget && load.held() - load.spare_bytes + export_memory.approved_bytes() + bytes.capacity() > *budget)) {
             return;
         }
-        std::swap(spare_export_buffer, bytes);
+        export_memory.keep(bytes, image.charge);
     }
 
     // Hands over the failed writes not yet taken, and whether some were lost.
@@ -1287,6 +1276,7 @@ private:
     // store as it would be without write-on-evict.
     bool enqueue_store_write(CheckpointImage&& image, StoreWrite kind) {
         std::unique_lock lock(writer_mutex);
+        auto charge = export_memory.take_charge();
         if (writer_stop) { return false; } // shutting down: the final flush writes it instead
         // A flush is counting what is unsaved: this session counts, and is written after it. An
         // evicted session has no later chance, so it is queued, and the flush told it missed one.
@@ -1294,24 +1284,27 @@ private:
             if (kind != StoreWrite::Eviction) { return false; }
             store_write_during_close = true;
         }
-        // The memory the queue holds: a reused export buffer can be larger than its image.
-        std::size_t queued_bytes = 0;
-        for (const auto& pending : pending_writes) { queued_bytes += pending.image.bytes.capacity(); }
-        const bool full =
-            kind == StoreWrite::Eviction
-                ? !pending_writes.empty() &&
-                      queued_bytes + image.bytes.capacity() > kMaximumPendingEvictionBytes
-                : pending_writes.size() >= kMaximumPendingStoreWrites;
-        // Whatever the kind, the writer never holds more than its RAM budget: the image is dropped
-        // (an idle one is written later, streamed once the Engine is idle).
-        if (full || writer_held_bytes_locked() + image.bytes.capacity() > store_buffer_budget()) {
+        // The memory it takes: a reused export buffer can be larger than its image. The worker asked
+        // may_buffer_export before copying the image out, so a refusal here is not expected.
+        bool taken = runtime::store_writer_takes(writer_load_locked(), kind, image.bytes.capacity(),
+                                                 store_buffer_budget());
+        if (taken && charge.bytes() < image.bytes.capacity()) {
+            charge   = {};
+            auto now = store_memory->charge(image.bytes.capacity(), writer_memory_planned());
+            taken    = now.has_value();
+            if (now) { charge = std::move(*now); }
+        }
+        if (!taken) {
             store_dropped.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         if (!writer.joinable()) { writer = std::thread([this] { writer_loop(); }); }
         const bool shared = kind == StoreWrite::SharedPrefix;
         std::string id    = image_id(image, shared);
-        pending_writes.push_back({std::move(image), shared, std::move(id)});
+        charge.arrived();
+        auto queued    = std::make_shared<QueuedImage>(std::move(image));
+        queued->charge = std::move(charge);
+        pending_writes.push_back({std::move(queued), shared, std::move(id)});
         lock.unlock();
         writer_cv.notify_one();
         return true;
@@ -1320,15 +1313,15 @@ private:
     void writer_loop() noexcept {
         for (;;) {
             PendingWrite write;
-            std::vector<std::uint8_t> released; // freed outside the lock
+            runtime::ChargedBytes released; // freed outside the lock
             {
                 std::unique_lock lock(writer_mutex);
                 const auto woken = [&] { return writer_stop || !pending_writes.empty(); };
                 // Idle with a spare export buffer: let it go once nothing was written for a while,
                 // so an Engine that stopped writing does not keep a session's worth of memory.
-                while (!woken() && !spare_export_buffer.empty()) {
+                while (!woken() && export_memory.spare_bytes() != 0) {
                     if (!writer_cv.wait_for(lock, kSpareExportBufferIdle, woken)) {
-                        released = std::exchange(spare_export_buffer, {});
+                        released = export_memory.release_spare();
                     }
                 }
                 if (!woken()) {
@@ -1344,17 +1337,18 @@ private:
                 }
                 write = std::move(pending_writes.front());
                 pending_writes.pop_front();
-                active_write_bytes = write.image.bytes.capacity();
-                writer_active   = true;
-                active_write_id = write.id;
+                active_write_bytes = write.image->bytes.capacity();
+                active_write_image = write.image;
+                writer_active      = true;
+                active_write_id    = write.id;
             }
             ContextStoreWriteEvent event;
             event.id           = write.id;
-            event.tokens       = write.image.tokens;
-            event.bytes        = write.image.bytes.size();
+            event.tokens       = write.image->tokens;
+            event.bytes        = write.image->bytes.size();
             const auto started = std::chrono::steady_clock::now();
             try {
-                store_put(write.image, write.shared);
+                store_put(*write.image, write.shared);
             } catch (const std::exception& error) {
                 event.error = error.what();
             } catch (...) { event.error = "unknown context store write failure"; }
@@ -1363,6 +1357,7 @@ private:
                 writer_active      = false;
                 active_write_bytes = 0;
                 active_write_id.clear();
+                active_write_image.reset();
                 // The continuation was counted as stored when it was queued; have it written
                 // again. The id goes with the failure, so the core retries exactly this image
                 // whatever it concluded about it meanwhile.
@@ -1370,7 +1365,11 @@ private:
                     record_failed_write_locked(write.id);
                     store_write_failures.fetch_add(1, std::memory_order_relaxed);
                 }
-                keep_export_buffer_locked(write.image.bytes);
+                // Nobody new can come to share it now; a request still copying it keeps it.
+                if (write.image.use_count() == 1) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    keep_export_buffer_locked(*write.image);
+                }
             }
             event.seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1794,10 +1793,23 @@ void Engine::reset_memory_peaks() noexcept {
         impl_->core);
 }
 
-bool artifact_takes_video(const std::filesystem::path& artifact) noexcept { return !runtime::artifact_is_inkling2(artifact); }
+bool artifact_takes_video(const std::filesystem::path& artifact) noexcept {
+    return runtime::model_traits(runtime::identify_model_program(artifact)).takes_video;
+}
+
+bool artifact_supports_suspend(const std::filesystem::path& artifact) noexcept {
+    return runtime::model_traits(runtime::identify_model_program(artifact)).suspends;
+}
 
 std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept {
-    return runtime::artifact_is_nemochonk(artifact) ? runtime::kNemochonkDefaultLanes : 1U;
+    return runtime::model_traits(runtime::identify_model_program(artifact)).default_concurrency;
+}
+
+std::uint32_t artifact_default_mtp_drafts(const std::filesystem::path& artifact, std::uint32_t max_concurrency) noexcept {
+    const std::uint32_t drafts = runtime::nemochonk_default_drafts(max_concurrency);
+    const bool supported       = drafts != 0 && runtime::identify_model_program(artifact) == runtime::ModelProgram::NemoChonk &&
+                                 runtime::nemochonk_artifact_has_mtp(artifact);
+    return supported ? drafts : 0U;
 }
 
 } // namespace ninfer

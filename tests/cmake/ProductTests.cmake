@@ -21,6 +21,9 @@ ninfer_add_test(ninfer_perplexity_evaluation_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_perplexity_evaluation.cpp"
   LIBRARIES ninfer_perplexity_evaluation ninfer_core)
 
+ninfer_add_test(ninfer_kv_format_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_format.cpp")
+
 ninfer_add_test(ninfer_cli_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_options.cpp" ${PROJECT_SOURCE_DIR}/apps/cli/options.cpp
   LIBRARIES ninfer_runtime_support ninfer_product_logging)
@@ -50,7 +53,7 @@ ninfer_add_test(ninfer_anthropic_schema_test
 # NEEDS_SOURCE_DIR: shipped_profiles_parse reads the launchers' profiles under scripts/profiles/.
 ninfer_add_test(ninfer_serve_options_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_options.cpp"
-  LIBRARIES ninfer_serve ninfer_serve_config_file)
+  LIBRARIES ninfer_serve ninfer_serve_config_file ninfer_artifact)
 
 ninfer_add_test(ninfer_model_registry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_model_registry.cpp"
@@ -95,6 +98,10 @@ ninfer_add_test(ninfer_http_security_test
 ninfer_add_test(ninfer_serve_config_file_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_config_file.cpp"
   LIBRARIES ninfer_serve_config_file)
+
+ninfer_add_test(ninfer_serving_profile_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serving_profile.cpp"
+  LIBRARIES ninfer_serve_profile ninfer_artifact)
 
 ninfer_add_test(ninfer_dashboard_page_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_dashboard_page.cpp"

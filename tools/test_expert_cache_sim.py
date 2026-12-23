@@ -142,7 +142,7 @@ def test_trace_roundtrip():
 
 
 def test_lfru_matches_cpp_conformance_fixture():
-    # The C++ LfruPolicy is held to this file decision for decision (test_expert_cache.cpp). The
+    # The C++ LfruPolicy is held to this file decision for decision (test_expert_lfru.cpp). The
     # simulator's on-demand mode must produce the same victims, in the same order, and the same
     # hit and miss totals: that ties the Python model of policy (a) to the shipped code.
     with open(FIXTURE) as f:

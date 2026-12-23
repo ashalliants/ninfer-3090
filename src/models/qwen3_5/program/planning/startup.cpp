@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -553,7 +554,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
                                                                phase == TextPhase::Verify, prefill));
                 if (lora != nullptr) {
-                    if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
+                    const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn);
+                    if (dense != nullptr && config.glimmer) {
+                        // glimmer_mlp_tail keeps the fused SwiGLU: the down site's scratch is taken
+                        // beside the activation it reads.
+                        auto adapted            = layout.scope();
+                        const std::int32_t width = dense->gate_up.weight.n / 2;
+                        (void)layout.alloc(DType::BF16, {width, last});
+                        lora_scratch(layout, 1, static_cast<std::uint64_t>(width), last);
+                    } else if (dense != nullptr) {
                         scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
                     } else {
                         scratch(layout, execution::moe_shared_lora_workspace_bytes(
@@ -1395,12 +1404,28 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             .target_storages      = target_kv_storages(impl->kv_layers),
             .multiprocessor_count = impl->multiprocessor_count};
         // LoRA adapters capture every target-running family twice (prepare_graphs: the base
-        // graphs and the adapted ones); the adapted executables are charged like the base ones.
-        // Not measured yet: an adapted graph adds ~5 nodes per adapted site to the same topology.
-        const std::uint64_t lora_variants = impl->parameters->lora != nullptr ? 2 : 1;
+        // graphs and the adapted ones). The base graphs come first and pay for the driver storage
+        // the base allowances cover, so an adapted class costs its own executable. Measured on
+        // sm_86 with every supported module of the 27B adapted, and with Glimmer's o_proj/down_proj
+        // (docs/maintainer/qwen3_5-model.md, LoRA adapters): at most 11 MiB a class. No MoE model
+        // has been measured, so those still charge the adapted graphs like the base ones.
+        const bool lora       = impl->parameters->lora != nullptr;
+        const bool lora_dense =
+            lora && !std::holds_alternative<MoeConfig>(impl->parameters->model.config().text.ffn);
+        const auto with_adapted = [&](std::size_t base, std::size_t classes) {
+            if (!lora) { return base; }
+            const std::size_t adapted =
+                lora_dense ? checked_mul(16ULL * kMiB, classes, "adapted graph allowance") : base;
+            return checked_add(base, adapted, "adapted graph allowance");
+        };
+        const auto topology_classes = [](const std::vector<GraphExecutionProfile>& profiles) {
+            std::set<std::uint32_t> classes;
+            for (const GraphExecutionProfile& profile : profiles) { classes.insert(profile.topology_class); }
+            return classes.size();
+        };
         if (impl->speculative_backend == SpeculativeBackend::None) {
             impl->graph_allowance_bytes =
-                checked_mul(12ULL * kMiB * lora_variants, impl->max_concurrency,
+                checked_mul(with_adapted(12ULL * kMiB, 1), impl->max_concurrency,
                             "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             const auto profiles =
@@ -1425,7 +1450,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 },
                 "MTP graph allowance");
             impl->graph_allowance_bytes =
-                checked_mul(per_batch_allowance * lora_variants, impl->max_concurrency,
+                checked_mul(with_adapted(per_batch_allowance, topology_classes(profiles)),
+                            impl->max_concurrency,
                             "MTP exact-b graph allowance");
         } else {
             const auto class_allowance = [&](const SpeculativeRoundShape& shape,
@@ -1434,7 +1460,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 const auto profiles =
                     dflash_graph_profiles(impl->speculative_backend, impl->capacity,
                                           verify_drafts, batch_size, target_attention);
-                return graph_topology_allowance(
+                const std::size_t base = graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) {
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
@@ -1457,6 +1483,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                         return (final_visible <= 4096 ? 64ULL : 192ULL) * kMiB;
                     },
                     "DFlash graph allowance");
+                return with_adapted(base, topology_classes(profiles));
             };
             // Each round family captures its own executables. Forward retains the draft's
             // topology classes; finish has one small executable per exact B, independently of
@@ -1467,7 +1494,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
                     impl->graph_allowance_bytes =
                         checked_add(impl->graph_allowance_bytes,
-                                    class_allowance(shape, batch_size) * lora_variants + 8ULL * kMiB,
+                                    class_allowance(shape, batch_size) + 8ULL * kMiB,
                                     "DFlash exact-b graph allowance");
                 }
             }

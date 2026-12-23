@@ -3,6 +3,8 @@
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/inkling2_prefill_plan.h"
 #include "runtime/engine/inkling2_prefix_pool.h"
+#include "runtime/engine/inkling2_queue.h"
+#include "runtime/engine/inkling2_request.h"
 
 #include "artifact/framing.h"
 #include "artifact/reader.h"
@@ -16,7 +18,6 @@
 #include "ninfer/ops/dspark_fp32.h"
 #include "ninfer/ops/sampling.h"
 #include "models/inkling2/program/text_program.h"
-#include "models/inkling2/frontend/reasoning_loop.h"
 #include "models/qwen3_5/execution/value_centring.h"
 #include "models/inkling2/program/vision_program.h"
 #include "text/grammar.h"
@@ -45,6 +46,7 @@ namespace {
 
 namespace ink = models::inkling2;
 using Clock   = std::chrono::steady_clock;
+using inkling2::kCloseTokens;
 using inkling2::prefill_call_width;
 using inkling2::prefill_is_fp32;
 using inkling2::prefill_snapshot_at;
@@ -107,9 +109,6 @@ void extend_drafter(ink::Drafter& drafter, std::span<const Tensor> taps, std::in
         drafter.extend(piece, len);
     }
 }
-// <|end_message|><|message_model|><|content_text|>: what a thinking budget injects to close the reasoning.
-constexpr std::uint32_t kCloseTokens = 3;
-
 // <|message_model|><|content_thinking|>: the model opens its own turn (the template has no generation prompt).
 constexpr std::uint32_t kOpenTokens = 2;
 
@@ -333,6 +332,12 @@ struct Inkling2Core::Programs {
     std::vector<DeviceBuffer> held_memory;
     std::vector<Tensor> held;
     DeviceBuffer argmax{64 * 4}; // I32 [<= 64]: a forward's greedy tokens, one per column
+    // The last forward's taps, one per held one.
+    [[nodiscard]] std::vector<Tensor> taps() const {
+        std::vector<Tensor> out;
+        for (std::size_t i = 0; i < held.size(); ++i) { out.push_back(text.tap(i)); }
+        return out;
+    }
     // dense_q8 is a view: the caller keeps the owner until build_programs succeeds, so a failed attempt never takes it.
     Programs(const ink::Model& model, const ink::DenseWeightsQ8* dense_q8, ink::ProgramLimits limits, cudaStream_t stream)
         : text(model, with_dense(std::move(limits), dense_q8), stream) {}
@@ -1189,6 +1194,52 @@ void Inkling2Core::fail_queued_locked(const char* why) {
     queue_.clear();
 }
 
+void Inkling2Core::open_result(Job& job, Clock::time_point began) {
+    GenerationResult& out                = job.result;
+    out.engine_request_id                = job.id;
+    out.prompt                           = job.summary;
+    out.timings.prepare_seconds          = job.prepare_seconds;
+    out.thinking.requested_budget        = job.options.execution.thinking.budget;
+    out.thinking.effective_budget        = job.options.execution.thinking.effective_budget;
+    out.engine_timing.queue_wait_seconds = seconds_between(job.submitted, began);
+}
+
+void Inkling2Core::abandon(Job& job, bool expired) {
+    {
+        std::lock_guard lock(stats_mutex_);
+        ++(expired ? totals_.waiting_expired_requests : totals_.waiting_cancelled_requests);
+        totals_.waiting_abandoned_seconds += job.result.engine_timing.queue_wait_seconds;
+    }
+    if (expired) { throw RequestError(RequestErrorKind::QueueTimeout, "the request waited past its deadline"); }
+    job.result.finish_reason = FinishReason::Cancelled;
+}
+
+void Inkling2Core::sweep_queue() {
+    std::vector<inkling2::DeadRequest<Job>> dead;
+    {
+        std::lock_guard lock(mutex_);
+        dead = inkling2::take_dead_requests(queue_, Clock::now());
+    }
+    for (const auto& [job, expired] : dead) {
+        std::exception_ptr error;
+        try {
+            open_result(*job, Clock::now());
+            abandon(*job, expired);
+            // Only a cancelled request gets here: abandon() threw for an expired one, whose stream never starts.
+            if (job->mode == OutputConsumerMode::Streaming) { job->post(GenerationStart{.prompt = job->summary}); }
+            if (job->constraint) { job->result.constraint = job->constraint->observation(); }
+            job->result.timings.total_seconds = job->result.engine_timing.queue_wait_seconds + job->prepare_seconds;
+        } catch (...) { error = std::current_exception(); }
+        // Not end_job: the worker never took it (running_), and it says nothing about the device.
+        {
+            std::lock_guard lock(job->mutex);
+            job->error = error;
+            job->done  = true;
+        }
+        job->changed.notify_all();
+    }
+}
+
 void Inkling2Core::worker() {
     if (slots_ > 1) {
         worker_batched();
@@ -1211,7 +1262,7 @@ void Inkling2Core::worker() {
         }
         std::exception_ptr error;
         try {
-            run(*job);
+            run(job);
         } catch (...) { error = std::current_exception(); }
         end_job(*job, error, 0);
     }
@@ -1274,15 +1325,39 @@ void Inkling2Core::end_job(Job& job, std::exception_ptr error, std::uint32_t lan
     }
 }
 
-void Inkling2Core::run(Job& job) {
-    const auto began      = Clock::now();
-    GenerationResult& out = job.result;
-    out.engine_request_id = job.id;
-    out.prompt            = job.summary;
-    out.timings.prepare_seconds        = job.prepare_seconds;
-    out.thinking.requested_budget      = job.options.execution.thinking.budget;
-    out.thinking.effective_budget      = job.options.execution.thinking.effective_budget;
-    out.engine_timing.queue_wait_seconds = seconds_between(job.submitted, began);
+// One request in its slot (slot 0 with max_concurrency 1).
+struct Inkling2Core::Active {
+    std::shared_ptr<Job> job;
+    std::int32_t slot = 0;
+    Clock::time_point began, vision_start, prefill_start;
+    std::vector<std::uint64_t> keys;      // prompt_keys
+    std::vector<std::uint64_t> hashes;    // prefix_page_hashes of the keys (with the pool)
+    ink::AdapterSelection adapters;       // the prompt's (adapters.h); none with several slots
+    std::uint64_t adapter_key = 0;        // what its snapshots are keyed on; 0 is the base model
+    std::optional<Programs::Pool::Hit> hit; // find_prefix's, until place() loads it
+    std::optional<std::uint64_t> parent;  // the pool entry the prompt resumed from
+    std::int32_t branch_at = 0;           // a shared prefix's end to keep an entry at (branch_point), or 0
+    std::vector<DeviceBuffer> encoded;    // the images' embeddings
+    std::int32_t n = 0, resume = 0, keep_at = 0, at = 0; // prompt length, reused positions, the snapshot's, the next
+    Tensor logits;                        // the last prefill chunk's, valid until the next forward
+    bool decoding = false;                // the prompt is prefilled and `next` is the token to forward
+    std::optional<inkling2::RequestOutput<ink::OutputDecoder>> output; // once the prompt is in
+    std::mt19937_64 rng;
+    std::unordered_map<TokenId, std::uint32_t> counts;
+    std::vector<float> host;    // a sampled request's logits column
+    Clock::time_point first_token{}, decode_mark{};
+    bool argmax_on_device = false;
+    TokenId next = 0;
+    // Preempted by the shared KV pool (recompute): the generated tokens already forwarded, prefilled again after the
+    // prompt on readmission, and whether decoding goes on from `next` once they are in (no new first token).
+    std::vector<TokenId> replay;
+    bool resumed = false;
+    [[nodiscard]] std::int32_t end() const noexcept { return n + static_cast<std::int32_t>(replay.size()); }
+};
+
+void Inkling2Core::run(const std::shared_ptr<Job>& held) {
+    Active a;
+    a.job = held;
     // However run() leaves, the lane is idle again.
     struct IdleLane {
         Inkling2Core& core;
@@ -1292,197 +1367,26 @@ void Inkling2Core::run(Job& job) {
             core.lane_first_token_[0] = {};
         }
     } idle_lane{*this};
-    if (job.deadline != Clock::time_point{} && began > job.deadline) {
-        {
-            std::lock_guard lock(stats_mutex_);
-            ++totals_.waiting_expired_requests;
-            totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        }
-        throw RequestError(RequestErrorKind::QueueTimeout, "the request waited past its deadline");
+    bool going = start(a);
+    while (going && a.at < a.end()) {
+        sweep_queue();
+        going = prefill_step(a);
     }
-    const bool streaming = job.mode == OutputConsumerMode::Streaming;
-    const auto& prompt   = job.prompt;
-    const auto& text_cfg = model_->config();
-    const std::int32_t n = static_cast<std::int32_t>(prompt.tokens.size());
-    // Prefix reuse: the pool's longest entry whose positions are this prompt's first ones (tokens and images alike), at
-    // least one position remaining to compute the first token's logits from.
-    auto* pool              = programs_->pool.get();
-    const auto keys         = prompt_keys(prompt);
-    // The adapters the prompt selected (adapters.h), and the key of that pair: a snapshot computed with other adapters
-    // (or none) is never resumed, as the dense models key their cached prefixes on the LoRA digest. 0 is the base model.
-    const ink::AdapterSelection adapters{prompt.lora >= 0 ? loras_.at(static_cast<std::size_t>(prompt.lora)).get() : nullptr,
-                                         prompt.graft >= 0 ? grafts_.at(static_cast<std::size_t>(prompt.graft)).get() : nullptr};
-    const std::uint64_t adapter_key = [&]() -> std::uint64_t {
-        if (adapters.lora == nullptr && adapters.ablation == nullptr) { return 0; }
-        const std::uint64_t l = prompt.lora >= 0 ? lora_digests_[static_cast<std::size_t>(prompt.lora)] : 0;
-        const std::uint64_t g = prompt.graft >= 0 ? graft_digests_[static_cast<std::size_t>(prompt.graft)] : 0;
-        const std::uint64_t key = (l * 0x9E3779B97F4A7C15ULL) ^ (g + 0x632BE59BD9B4E019ULL + (l << 6U) + (l >> 2U));
-        return key == 0 ? 1 : key;
-    }();
-    // Requests speculate (DSpark), greedy and sampled alike: the drafter follows the prompt only for them, so they resume
-    // only from a snapshot that kept the drafter's state too.
-    const bool speculate = programs_->drafter != nullptr;
-    const auto hashes = pool != nullptr ? prefix_page_hashes(keys, adapter_key, chunk_) : std::vector<std::uint64_t>{};
-    const auto hit    = pool != nullptr && job.options.execution.allow_prefix_reuse ? pool->find(keys, hashes, adapter_key, speculate, 0)
-                                                                                     : std::nullopt;
-    const std::int32_t resume = hit ? hit->position : 0;
-    out.reused_prompt_tokens = static_cast<std::uint32_t>(resume);
-    // A stream starts exactly once, also when it was cancelled while queued.
-    if (streaming) { job.post(GenerationStart{.prompt = job.summary, .reused_prompt_tokens = static_cast<std::uint32_t>(resume)}); }
-    if (job.cancelled) {
-        std::lock_guard lock(stats_mutex_);
-        ++totals_.waiting_cancelled_requests;
-        totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        out.finish_reason = FinishReason::Cancelled;
+    if (!going) {
+        finish(a);
         return;
     }
-    // Bound: the prompt counts once, reused tokens included, as RuntimeStats counts it.
-    {
-        std::lock_guard lock(stats_mutex_);
-        totals_.prompt_tokens += static_cast<std::uint64_t>(n);
-        totals_.reused_prompt_tokens += static_cast<std::uint64_t>(resume);
-        if (resume > 0) { ++totals_.root_selections; }
-        lanes_[0] = {.state                = RuntimeLaneStats::State::Prefill,
-                 .request_id           = job.id,
-                 .prompt_tokens        = n,
-                 .reused_prompt_tokens = resume,
-                 .context_tokens       = resume};
-    }
+    begin_decode(a);
 
-    // Images: each encoding copied out, since a chunk may need the end of one and the start of the next.
-    job.unit = "prefill"; // the image encodes and the prompt's forwards
-    const auto vision_start = Clock::now();
-    std::vector<DeviceBuffer> encoded;
-    for (const ink::PromptImage& image : prompt.images) {
-        if (image.column + image.image.tokens() <= resume) { // wholly in the reused prefix
-            encoded.emplace_back();
-            continue;
-        }
-        const Tensor emb = programs_->vision->encode(image.image, programs_->text.workspace());
-        encoded.emplace_back(emb.bytes());
-        check_cuda(cudaMemcpyAsync(encoded.back().p, emb.data, emb.bytes(), cudaMemcpyDeviceToDevice, stream_), "image copy");
-    }
-    if (std::any_of(encoded.begin(), encoded.end(), [](const DeviceBuffer& b) { return b.p != nullptr; })) {
-        check_cuda(cudaStreamSynchronize(stream_), "vision");
-        out.timings.vision_seconds = seconds_between(vision_start, Clock::now());
-    }
-
-    // Prefill in chunks from position 0, or from the reused snapshot's position (a whole number of chunks, so the
-    // forwards are the ones a prefill from 0 runs from there, bit for bit: see inkling2_prefill_plan.h).
-    auto& program  = programs_->text;
-    // The drafter runs no adapter: it only proposes, and the target (adapted) verifies every draft, so the output is
-    // what plain decoding with the adapters gives; the drafts' acceptance may differ.
-    program.set_adapters(adapters);
-    // Only a request that drafts reads the taps: a sampled one runs its forwards without the copies.
-    program.set_taps(speculate);
-    auto* drafter  = programs_->drafter.get();
-    const auto taps_of = [&] {
-        std::vector<Tensor> taps;
-        for (std::size_t i = 0; i < programs_->held.size(); ++i) { taps.push_back(program.tap(i)); }
-        return taps;
-    };
-    if (resume > 0) {
-        pool->touch(hit->entry);
-        // The global rows the slot no longer holds (another prompt ran in it since), then the snapshot.
-        program.load_global_rows(global_rows(hit->uploads, chunk_));
-        program.restore(hit->state->text);
-        if (speculate) { drafter->restore(hit->state->draft); }
-    } else {
-        program.reset();
-        if (speculate) { drafter->reset(); }
-    }
-    // From here the slot's rows past the resumed position are this prompt's.
-    if (pool != nullptr) { pool->set_resident(0, std::span(keys).first(static_cast<std::size_t>(resume)), adapter_key); }
-    // The state after the last whole chunk that leaves a position to compute, kept for the next prompt. Every cut is a
-    // multiple of chunk_, so a prompt's forwards are the same whether it resumes or not (reuse is chunk-grained).
-    const std::int32_t keep_at = pool != nullptr ? prefill_snapshot_at(n, chunk_) : 0;
-    // Where this prompt leaves pages another prompt already left in the pool (a shared system prompt, say): a position
-    // of its own, so the next prompt that shares the prefix resumes there however it goes on.
-    const std::int32_t branch_at = pool != nullptr ? branch_point(*pool, keys, hashes, adapter_key, resume, keep_at, chunk_) : 0;
-    const std::optional<std::uint64_t> parent = hit ? std::optional(hit->entry) : std::nullopt;
-    const auto prefill_start = Clock::now();
-    const std::size_t hidden = text_cfg.hidden_size;
-    Tensor logits;
-    for (std::int32_t s = resume, len = 0; s < n; s += len) {
-        if (job.cancelled) {
-            std::lock_guard lock(stats_mutex_);
-            ++totals_.cancelled_prefills;
-            totals_.cancelled_prefill_computed_tokens += static_cast<std::uint64_t>(s - resume);
-            totals_.prefill_seconds_total += seconds_between(prefill_start, Clock::now());
-            out.finish_reason = FinishReason::Cancelled;
-            return;
-        }
-        len = prefill_call_width(s, n, chunk_);
-        std::vector<ink::InputEmbeddings> inputs;
-        for (std::size_t i = 0; i < prompt.images.size(); ++i) {
-            const std::int32_t first = prompt.images[i].column, count = prompt.images[i].image.tokens();
-            const std::int32_t lo = std::max(s, first), hi = std::min(s + len, first + count);
-            if (lo >= hi) { continue; }
-            const Tensor all(encoded[i].p, DType::FP32, {static_cast<std::int32_t>(hidden), count});
-            inputs.push_back({lo - s, all.slice(1, lo - first, hi - lo)});
-        }
-        logits = program.forward(std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len)), inputs);
-        if (speculate) { extend_drafter(*drafter, taps_of(), len); }
-        if (const std::int32_t at = s + len; (at == keep_at && keep_at > resume) || (at == branch_at && branch_at > resume)) {
-            // To the host beside the rest of the prompt and the first decode steps (copy_stream_): the text Program's
-            // forwards wait only where they would write ring slots the copy still reads, visit by visit, and the
-            // drafter's extends for its rings. The copy that the next forward needs first goes first: the text rings
-            // when that forward is wide enough to reach them (a chunk past the rings' spare slots), else the drafter's.
-            pool->set_resident(0, std::span(keys).first(static_cast<std::size_t>(at)), adapter_key);
-            auto saved = pool->insert(std::span(keys).first(static_cast<std::size_t>(at)), hashes, adapter_key, speculate, 0,
-                                      at == keep_at ? parent : std::nullopt, at == branch_at);
-            if (saved) try {
-                const auto rows        = global_rows(saved->fills, chunk_);
-                const bool rings_first = n - at >= ink::local_ring_chunk(chunk_) + 1;
-                const auto save_drafter = [&] {
-                    if (speculate) { drafter->save_async(saved->state->draft, copy_stream_); }
-                };
-                if (!rings_first) { save_drafter(); }
-                program.save_async(saved->state->text, copy_stream_, rows);
-                if (rings_first) { save_drafter(); }
-            } catch (...) {
-                pool->discard(saved->entry); // never resumed from with half its copies enqueued
-                throw;
-            }
-        }
-        {
-            std::lock_guard lock(stats_mutex_);
-            totals_.computed_prefill_tokens += static_cast<std::uint64_t>(len);
-            lanes_[0].computed_prompt_tokens = s + len - resume;
-            lanes_[0].context_tokens         = s + len;
-        }
-        if (job.observation.prompt_progress && streaming) {
-            check_cuda(cudaStreamSynchronize(stream_), "prefill");
-            job.post(PromptProgress{.total_prompt_tokens     = static_cast<std::uint32_t>(n),
-                                    .reused_prompt_tokens    = static_cast<std::uint32_t>(resume),
-                                    .processed_prompt_tokens = static_cast<std::uint32_t>(s + len),
-                                    .elapsed_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                                                 Clock::now() - prefill_start).count())});
-        }
-    }
-    out.computed_prefill_tokens = static_cast<std::uint32_t>(n - resume);
-    if (pool != nullptr) { pool->set_resident(0, keys, adapter_key); } // every whole page of the prompt is in the slot now
-
-    // Decode.
-    job.unit = "decode";
-    const auto& exec  = job.options.execution;
-    const auto& stop  = job.options.stop;
-    std::vector<TokenId> stop_ids = stop.token_ids;
-    if (stop.include_model_defaults) { stop_ids.push_back(ink::token::kEndSampling); }
-    ink::OutputDecoder decoder(*frontend_, stop.strings, job.options.tool_choice.mode != ToolChoiceMode::None, prompt.tools);
-    std::mt19937_64 rng(exec.sampling.seed);
-    std::unordered_map<TokenId, std::uint32_t> counts;
-    std::vector<float> host(text_cfg.unpadded_vocab_size);
-    std::deque<TokenId> forced; // a thinking budget's close: end the reasoning, open the answer
-    const auto decode_start = Clock::now();
-    Clock::time_point first_token{};
-    Clock::time_point decode_mark{}; // where the decode time counted so far ends
-    std::uint32_t thinking_tokens = 0;
-    ink::LoopWatch loop(exec.thinking.loop);
-    const auto emit = [&](std::vector<OutputDelta> deltas) {
-        if (!streaming) { return; }
-        for (OutputDelta& d : deltas) { job.post(std::move(d)); }
-    };
+    Job& job              = *a.job;
+    GenerationResult& out = job.result;
+    const auto& prompt    = job.prompt;
+    const auto& text_cfg  = model_->config();
+    const auto& exec      = job.options.execution;
+    auto& program         = programs_->text;
+    auto* drafter         = programs_->drafter.get();
+    const bool speculate  = drafter != nullptr;
+    Tensor logits         = a.logits;
     // DSpark: a round drafts n tokens after the anchor and verifies [anchor, drafts] in one forward; each draft the
     // target's own choice agrees with is consumed without a forward, the first that differs ends the round (keep() cuts
     // the target back). Every token still goes through the loop below one at a time, from the target's logits, so the
@@ -1593,7 +1497,7 @@ void Inkling2Core::run(Job& job) {
     const auto close_round = [&] {
         const std::int32_t kept = col + 1; // the anchor and the drafts consumed
         program.keep(kept);
-        extend_drafter(*drafter, taps_of(), kept);
+        extend_drafter(*drafter, programs_->taps(), kept);
         count_round();
         if (width && !round_lookup) { width->observe(round_drafts, col); }
         accept_ema = 0.8 * accept_ema + 0.2 * col;
@@ -1623,7 +1527,7 @@ void Inkling2Core::run(Job& job) {
         // take: a round whose drafts could not be emitted would pay the draft and verify cost for nothing.
         const auto budget_left = static_cast<std::int64_t>(exec.requested_output_tokens) - static_cast<std::int64_t>(out.generated_token_ids.size());
         auto drafts = static_cast<std::int32_t>(std::min<std::int64_t>(n_drafts, budget_left - 1));
-        bool round = speculate && !injected && forced.empty() && drafts >= 1 &&
+        bool round = speculate && !injected && !a.output->injecting() && drafts >= 1 &&
                      program.position() + 1 + drafts <= static_cast<std::int64_t>(options_.max_context);
         if (round && plain_seconds == 0.0) { round = false; }
         if (round && width && round_seconds != 0.0) {
@@ -1660,7 +1564,7 @@ void Inkling2Core::run(Job& job) {
             if (sampled) {
                 // The uniforms the target's sampler draws for the next `drafts` tokens (sampler_uniform, one a token),
                 // read off a copy of its generator: the live one advances only as tokens are emitted.
-                std::mt19937_64 ahead = rng;
+                std::mt19937_64 ahead = a.rng;
                 uniforms.resize(static_cast<std::size_t>(drafts));
                 for (double& u : uniforms) { u = sampler_uniform(ahead); }
             }
@@ -1710,25 +1614,24 @@ void Inkling2Core::run(Job& job) {
         }
         col = 0;
     };
-    // Greedy without penalties reads its tokens off the device (ops::argmax_fp32 is sample()'s argmax: the lowest id
-    // among the maxima, NaN never winning) instead of downloading each column's logits.
-    // A constrained request masks each column's logits on the host first (ConstrainedOutput::restrict).
-    const bool argmax_on_device = exec.sampling.temperature <= 0.0F && exec.sampling.presence_penalty == 0.0F &&
-                                  exec.sampling.frequency_penalty == 0.0F && !job.constraint;
-    out.finish_reason = FinishReason::OutputLimit;
     for (;;) {
+        sweep_queue();
+        const bool prompt_only = a.first_token == Clock::time_point{};
         if (job.cancelled) {
-            out.finish_reason = FinishReason::Cancelled;
+            if (prompt_only) {
+                cancel_prefill(a);
+            } else {
+                out.finish_reason = FinishReason::Cancelled;
+            }
             break;
         }
         TokenId next = 0;
         bool injected = false;
-        if (!forced.empty()) {
-            next     = forced.front();
+        if (const auto close = a.output->take_injected()) {
+            next     = *close;
             injected = true;
-            forced.pop_front();
         } else {
-            if (argmax_on_device) {
+            if (a.argmax_on_device) {
                 // Every column's greedy token in one launch, downloaded once per forward.
                 // Columns col.. only: a prefill chunk's earlier columns are never read.
                 if (argmax_stale) {
@@ -1752,8 +1655,7 @@ void Inkling2Core::run(Job& job) {
                 if (greedy_keep > 0.0F && in_round && !round_lookup && col < static_cast<std::int32_t>(drafted.size()) &&
                     drafted[static_cast<std::size_t>(col)] != next) {
                     const TokenId d = drafted[static_cast<std::size_t>(col)];
-                    const bool stops = std::find(stop_ids.begin(), stop_ids.end(), d) != stop_ids.end() ||
-                                       std::find(stop_ids.begin(), stop_ids.end(), next) != stop_ids.end();
+                    const bool stops = a.output->is_stop(d) || a.output->is_stop(next);
                     if (!stops && d >= 0 && d < static_cast<TokenId>(text_cfg.unpadded_vocab_size)) {
                         const auto* column = reinterpret_cast<const float*>(static_cast<const char*>(logits.data) +
                                                                             static_cast<std::size_t>(col) * static_cast<std::size_t>(logits.nb[1]));
@@ -1771,106 +1673,20 @@ void Inkling2Core::run(Job& job) {
                 }
             } else {
                 const Tensor last = logits.slice(1, col, 1);
-                check_cuda(cudaMemcpyAsync(host.data(), last.data, host.size() * 4, cudaMemcpyDeviceToHost, stream_), "logits");
+                a.host.resize(text_cfg.unpadded_vocab_size);
+                check_cuda(cudaMemcpyAsync(a.host.data(), last.data, a.host.size() * 4, cudaMemcpyDeviceToHost, stream_), "logits");
                 check_cuda(cudaStreamSynchronize(stream_), "logits");
-                restrict_to_constraint(job.constraint.get(), host);
-                next = sample(host, exec.sampling, counts, rng);
+                restrict_to_constraint(job.constraint.get(), a.host);
+                next = sample(a.host, exec.sampling, a.counts, a.rng);
             }
         }
-        if (first_token == Clock::time_point{}) {
-            first_token = Clock::now();
-            decode_mark = first_token;
-            {
-                std::lock_guard lock(stats_mutex_);
-                totals_.prefill_seconds_total += seconds_between(prefill_start, first_token);
-                lanes_[0].state       = RuntimeLaneStats::State::Decoding;
-                lane_first_token_[0] = first_token;
-            }
-            out.timings.prefill_seconds     = seconds_between(prefill_start, first_token);
-            out.timings.first_token_seconds = seconds_between(job.submitted, first_token) + job.prepare_seconds;
-            job.post(GenerationFirstTokenObservation{.prepare_seconds              = job.prepare_seconds,
-                                                     .elapsed_since_submit_seconds = seconds_between(job.submitted, first_token),
-                                                     .queue_wait_seconds           = out.engine_timing.queue_wait_seconds});
-        }
-        const bool is_stop = !injected && std::find(stop_ids.begin(), stop_ids.end(), next) != stop_ids.end();
-        if (job.constraint) { job.constraint->accept(next); }
-        out.generated_token_ids.push_back(next);
-        ++counts[next];
-        {
-            // Every committed token, injected controls included; those after the first are decode's.
-            const auto now = Clock::now();
-            std::lock_guard lock(stats_mutex_);
-            ++totals_.generated_tokens;
-            ++lanes_[0].generated_tokens;
-            ++lanes_[0].context_tokens;
-            if (out.generated_token_ids.size() > 1) {
-                ++totals_.committed_decode_tokens;
-                totals_.decode_seconds_total += seconds_between(decode_mark, now);
-                decode_mark = now;
-                const double since_first = seconds_between(first_token, now);
-                lanes_[0].decode_tokens_per_second =
-                    since_first > 0.0 ? static_cast<double>(lanes_[0].generated_tokens - 1) / since_first : 0.0;
-            }
-        }
-        if (is_stop) {
-            out.finish_reason = FinishReason::StopToken;
+        // The choice above waited for the prompt's last forward: a cancellation meanwhile ends the request before its
+        // first token commits.
+        if (prompt_only && job.cancelled) {
+            cancel_prefill(a);
             break;
         }
-        const bool reasoning_before = decoder.in_reasoning();
-        const std::size_t calls_before = decoder.tool_calls().size();
-        auto step = decoder.push(next);
-        emit(std::move(step.deltas));
-        if (!job.options.tool_choice.parallel && decoder.tool_calls().size() > calls_before) {
-            // parallel_tool_calls false: the first complete call ends the turn, as the model's end token would.
-            out.finish_reason = FinishReason::StopToken;
-            break;
-        }
-        if (reasoning_before && !injected) { ++thinking_tokens; }
-        if (step.stop) {
-            out.finish_reason       = FinishReason::StopString;
-            out.matched_stop_string = decoder.matched_stop();
-            break;
-        }
-        // The close also comes early when only it and one answer token still fit (a longer opening than kOpenTokens).
-        const bool no_room = out.generated_token_ids.size() + kCloseTokens + 1 >= exec.requested_output_tokens;
-        // Forwarding this token and the close must fit; the answer token after them is only sampled.
-        const bool close_fits = committed() + 1 + kCloseTokens <= static_cast<std::int64_t>(options_.max_context);
-        if (exec.thinking.effective_budget && decoder.in_reasoning() && forced.empty() && !out.thinking.applied &&
-            (thinking_tokens >= *exec.thinking.effective_budget || no_room) && close_fits) {
-            forced                    = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
-            out.thinking.applied      = true;
-            out.thinking.injected_tokens += kCloseTokens;
-        }
-        const auto loop_step = !injected && decoder.in_reasoning() && forced.empty() && !out.thinking.applied
-                                   ? loop.after_token(decoder.reasoning(), thinking_tokens, out.generated_token_ids.size(),
-                                                      exec.requested_output_tokens, kCloseTokens, close_fits)
-                                   : ink::LoopWatch::Step::Continue;
-        if (loop_step != ink::LoopWatch::Step::Continue) {
-            out.thinking.loop_detected        = true;
-            out.thinking.loop_thinking_tokens = thinking_tokens;
-            out.thinking.loop_coverage        = static_cast<float>(loop.coverage());
-            if (loop_step == ink::LoopWatch::Step::Conclude) {
-                forced                    = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
-                out.thinking.applied      = true;
-                out.thinking.injected_tokens += kCloseTokens;
-            } else {
-                out.finish_reason = FinishReason::OutputLimit;
-                break;
-            }
-        }
-        if (job.observation.live_timings && streaming) {
-            const auto now = Clock::now();
-            job.post(GenerationTimingObservation{
-                .generated_tokens      = static_cast<std::uint32_t>(out.generated_token_ids.size()),
-                .prompt_elapsed_ns     = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(first_token - prefill_start).count()),
-                .generation_elapsed_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - first_token).count())});
-        }
-        if (out.generated_token_ids.size() >= exec.requested_output_tokens) { break; }
-        // Forwarding `next` needs one more position; a full context still yields the token sampled from it.
-        if (committed() + 1 > static_cast<std::int64_t>(options_.max_context)) {
-            out.finish_reason = FinishReason::ContextCapacity;
-            break;
-        }
+        if (!commit(a, next, injected, committed())) { break; }
         advance(next, injected);
     }
     if (in_round) {
@@ -1882,110 +1698,62 @@ void Inkling2Core::run(Job& job) {
         }
         count_round();
     }
-    emit(decoder.finish());
-    if (decoder.matched_stop() && out.finish_reason != FinishReason::StopString) {
-        // A stop string inside an unfinished call's text, which finish() publishes as content.
-        out.finish_reason       = FinishReason::StopString;
-        out.matched_stop_string = decoder.matched_stop();
-    }
-    out.content                 = decoder.content();
-    out.reasoning               = decoder.reasoning();
-    out.tool_calls              = decoder.tool_calls();
-    out.tool_call_parse         = decoder.tool_call_parse();
-    out.reasoning_tokens        = decoder.reasoning_tokens();
-    out.thinking.model_thinking_tokens = thinking_tokens;
-    if (job.constraint) { out.constraint = job.constraint->observation(); }
-    const auto end              = Clock::now();
-    out.timings.decode_seconds  = first_token == Clock::time_point{} ? 0.0 : seconds_between(first_token, end);
-    out.timings.prompt_wall_seconds     = first_token == Clock::time_point{} ? 0.0 : seconds_between(vision_start, first_token);
-    out.timings.generation_wall_seconds = out.timings.decode_seconds;
-    out.timings.total_seconds   = seconds_between(job.submitted, end) + job.prepare_seconds;
+    finish(a);
 }
 
-// ---- Batched decode (max_concurrency > 1) ----
-//
-// The worker keeps up to slots_ requests, each in its own slot of the text Program. Every iteration it prefills one
-// chunk of one request that is still prefilling (round robin; prompts prefill alone, as run() does), then decodes
-// every request that has a token to forward as one column of TextProgram::forward_batch, whose columns have the bits
-// of a one-token forward in their slot. Each request's tokens are chosen and committed (stops, the thinking budget,
-// limits) as run() does them; there is no drafter. Prefix reuse is the pool's, as in run(): a prompt resumes in the slot
-// it is given from any entry, loading the global rows that slot does not hold (choose_slot prefers the slot that holds
-// the most of them).
-
-struct Inkling2Core::Active {
-    std::shared_ptr<Job> job;
-    std::int32_t slot = 0;
-    Clock::time_point began, vision_start, prefill_start;
-    std::vector<std::uint64_t> keys;      // prompt_keys
-    std::vector<std::uint64_t> hashes;    // prefix_page_hashes of the keys (with the pool)
-    std::optional<std::uint64_t> parent;  // the pool entry the prompt resumed from
-    std::int32_t branch_at = 0;           // a shared prefix's end to keep an entry at (branch_point), or 0
-    std::vector<DeviceBuffer> encoded;    // the images' embeddings
-    std::int32_t n = 0, resume = 0, keep_at = 0, at = 0; // prompt length, reused positions, the snapshot's, the next
-    bool decoding = false;                // the prompt is prefilled and `next` is the token to forward
-    std::unique_ptr<ink::OutputDecoder> decoder;
-    std::vector<TokenId> stop_ids;
-    std::mt19937_64 rng;
-    std::unordered_map<TokenId, std::uint32_t> counts;
-    std::deque<TokenId> forced; // a thinking budget's close
-    std::vector<float> host;    // a sampled request's logits column
-    Clock::time_point first_token{}, decode_mark{};
-    std::uint32_t thinking_tokens = 0;
-    std::unique_ptr<ink::LoopWatch> loop; // the reasoning-loop guard, set at start()
-    bool argmax_on_device = false;
-    TokenId next = 0;
-    // Preempted by the shared KV pool (recompute): the generated tokens already forwarded, prefilled again after the
-    // prompt on readmission, and whether decoding goes on from `next` once they are in (no new first token).
-    std::vector<TokenId> replay;
-    bool resumed = false;
-    [[nodiscard]] std::int32_t end() const noexcept { return n + static_cast<std::int32_t>(replay.size()); }
-};
+// ---- One request's steps in its slot, for run() and worker_batched() alike ----
 
 bool Inkling2Core::start(Active& a) {
     Job& job              = *a.job;
     a.began               = Clock::now();
     GenerationResult& out = job.result;
-    out.engine_request_id = job.id;
-    out.prompt            = job.summary;
-    out.timings.prepare_seconds          = job.prepare_seconds;
-    out.thinking.requested_budget        = job.options.execution.thinking.budget;
-    out.thinking.effective_budget        = job.options.execution.thinking.effective_budget;
-    out.engine_timing.queue_wait_seconds = seconds_between(job.submitted, a.began);
-    if (job.deadline != Clock::time_point{} && a.began > job.deadline) {
-        {
-            std::lock_guard lock(stats_mutex_);
-            ++totals_.waiting_expired_requests;
-            totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        }
-        throw RequestError(RequestErrorKind::QueueTimeout, "the request waited past its deadline");
-    }
+    open_result(job, a.began);
+    if (inkling2::past_deadline(job.deadline, a.began)) { abandon(job, true); }
     const bool streaming = job.mode == OutputConsumerMode::Streaming;
     const auto& prompt   = job.prompt;
     a.n                  = static_cast<std::int32_t>(prompt.tokens.size());
-    a.keys               = prompt_keys(prompt);
-    auto* pool = programs_->pool.get();
-    if (pool != nullptr) { a.hashes = prefix_page_hashes(a.keys, 0, chunk_); } // batched decode takes no adapters
-    const auto hit = pool != nullptr && job.options.execution.allow_prefix_reuse ? pool->find(a.keys, a.hashes, 0, false, a.slot) : std::nullopt;
-    a.resume = hit ? hit->position : 0;
+    // The adapters the prompt selected, and the key of that pair: a snapshot computed with other adapters (or none) is
+    // never resumed, as the dense models key their cached prefixes on the LoRA digest. 0 is the base model.
+    a.adapters = {prompt.lora >= 0 ? loras_.at(static_cast<std::size_t>(prompt.lora)).get() : nullptr,
+                  prompt.graft >= 0 ? grafts_.at(static_cast<std::size_t>(prompt.graft)).get() : nullptr};
+    if (a.adapters.lora != nullptr || a.adapters.ablation != nullptr) {
+        const std::uint64_t l   = prompt.lora >= 0 ? lora_digests_[static_cast<std::size_t>(prompt.lora)] : 0;
+        const std::uint64_t g   = prompt.graft >= 0 ? graft_digests_[static_cast<std::size_t>(prompt.graft)] : 0;
+        const std::uint64_t key = (l * 0x9E3779B97F4A7C15ULL) ^ (g + 0x632BE59BD9B4E019ULL + (l << 6U) + (l >> 2U));
+        a.adapter_key           = key == 0 ? 1 : key;
+    }
+    a.keys = prompt_keys(prompt);
+    if (programs_->pool != nullptr) { a.hashes = prefix_page_hashes(a.keys, a.adapter_key, chunk_); }
+    find_prefix(a);
     out.reused_prompt_tokens = static_cast<std::uint32_t>(a.resume);
+    // A stream starts exactly once, also when it was cancelled while queued.
     if (streaming) { job.post(GenerationStart{.prompt = job.summary, .reused_prompt_tokens = static_cast<std::uint32_t>(a.resume)}); }
     if (job.cancelled) {
-        std::lock_guard lock(stats_mutex_);
-        ++totals_.waiting_cancelled_requests;
-        totals_.waiting_abandoned_seconds += out.engine_timing.queue_wait_seconds;
-        out.finish_reason = FinishReason::Cancelled;
+        abandon(job, false);
         return false;
     }
+    // Bound: the prompt counts once, reused tokens included, as RuntimeStats counts it.
     {
         std::lock_guard lock(stats_mutex_);
         totals_.prompt_tokens += static_cast<std::uint64_t>(a.n);
         totals_.reused_prompt_tokens += static_cast<std::uint64_t>(a.resume);
         if (a.resume > 0) { ++totals_.root_selections; }
     }
-    job.unit       = "prefill";
+    job.unit       = "prefill"; // the image encodes and the prompt's forwards
     a.vision_start = Clock::now();
     place(a);
     return true;
+}
+
+void Inkling2Core::find_prefix(Active& a) {
+    // The pool's longest entry whose positions are this prompt's first ones (tokens and images alike), at least one
+    // position remaining to compute the first token's logits from. With a drafter every request speculates, so it
+    // resumes only from a snapshot that kept the drafter's state too.
+    auto* pool = programs_->pool.get();
+    a.hit      = pool != nullptr && a.job->options.execution.allow_prefix_reuse
+                     ? pool->find(a.keys, a.hashes, a.adapter_key, programs_->drafter != nullptr, a.slot)
+                     : std::nullopt;
+    a.resume   = a.hit ? a.hit->position : 0;
 }
 
 void Inkling2Core::place(Active& a) {
@@ -1993,8 +1761,7 @@ void Inkling2Core::place(Active& a) {
     GenerationResult& out = job.result;
     const auto& prompt    = job.prompt;
     auto* pool            = programs_->pool.get();
-    const auto hit = pool != nullptr && job.options.execution.allow_prefix_reuse ? pool->find(a.keys, a.hashes, 0, false, a.slot) : std::nullopt;
-    a.resume       = hit ? hit->position : 0;
+    const auto hit        = std::exchange(a.hit, std::nullopt);
     {
         std::lock_guard lock(stats_mutex_);
         lanes_[static_cast<std::size_t>(a.slot)] = {.state                = RuntimeLaneStats::State::Prefill,
@@ -2003,7 +1770,8 @@ void Inkling2Core::place(Active& a) {
                                                     .reused_prompt_tokens = a.resume,
                                                     .context_tokens       = a.resume};
     }
-    // The images the forwards from the resumed position read (a preempted request's readmission may resume from less,
+    // Each encoding is copied out, since a chunk may need the end of one image and the start of the next. Only the
+    // images the forwards from the resumed position read (a preempted request's readmission may resume from less,
     // so it encodes what its first admission skipped).
     a.encoded.resize(prompt.images.size());
     const auto vision_from = Clock::now();
@@ -2021,38 +1789,59 @@ void Inkling2Core::place(Active& a) {
         out.timings.vision_seconds += seconds_between(vision_from, Clock::now());
     }
     auto& program = programs_->text;
-    program.select(a.slot);
-    program.set_taps(false);
+    auto* drafter = programs_->drafter.get();
+    select_slot(a);
+    // The drafter runs no adapter: it only proposes, and the target (adapted) verifies every draft, so the output is
+    // what plain decoding with the adapters gives; the drafts' acceptance may differ.
+    program.set_adapters(a.adapters);
+    program.set_taps(drafter != nullptr); // only a drafter reads them: without one the forwards skip the copies
     if (a.resume > 0) {
         pool->touch(hit->entry);
+        // The global rows the slot no longer holds (another prompt ran in it since), then the snapshot.
         program.load_global_rows(global_rows(hit->uploads, chunk_));
         program.restore(hit->state->text);
+        if (drafter != nullptr) { drafter->restore(hit->state->draft); }
         a.parent = hit->entry;
     } else {
         program.reset();
+        if (drafter != nullptr) { drafter->reset(); }
     }
-    if (pool != nullptr) { pool->set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(a.resume)), 0); }
-    // The same chunk-multiple cuts as the single-request path (inkling2_prefill_plan.h): resumed forwards are the cold ones.
+    // From here the slot's rows past the resumed position are this prompt's.
+    if (pool != nullptr) { pool->set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(a.resume)), a.adapter_key); }
+    // The state after the last whole chunk that leaves a position to compute, kept for the next prompt. Every cut is a
+    // multiple of chunk_, so a prompt's forwards are the same whether it resumes or not (inkling2_prefill_plan.h).
     a.keep_at       = pool != nullptr ? prefill_snapshot_at(a.n, chunk_) : 0;
-    a.branch_at     = pool != nullptr ? branch_point(*pool, a.keys, a.hashes, 0, a.resume, a.keep_at, chunk_) : 0;
+    // Where this prompt leaves pages another prompt already left in the pool (a shared system prompt, say): a position
+    // of its own, so the next prompt that shares the prefix resumes there however it goes on.
+    a.branch_at     = pool != nullptr ? branch_point(*pool, a.keys, a.hashes, a.adapter_key, a.resume, a.keep_at, chunk_) : 0;
     a.at            = a.resume;
     a.prefill_start = Clock::now();
 }
 
+void Inkling2Core::select_slot(const Active& a) {
+    // One slot is always selected, and selecting it again would wait for its snapshot's whole copy (save_async), which
+    // the forwards otherwise run beside.
+    if (slots_ > 1) { programs_->text.select(a.slot); }
+}
+
+void Inkling2Core::cancel_prefill(Active& a) {
+    std::lock_guard lock(stats_mutex_);
+    ++totals_.cancelled_prefills;
+    totals_.cancelled_prefill_computed_tokens += static_cast<std::uint64_t>(a.at - a.resume);
+    totals_.prefill_seconds_total += seconds_between(a.prefill_start, Clock::now());
+    a.job->result.finish_reason = FinishReason::Cancelled;
+}
+
 bool Inkling2Core::prefill_step(Active& a) {
-    Job& job              = *a.job;
-    GenerationResult& out = job.result;
+    Job& job = *a.job;
     if (job.cancelled) {
-        std::lock_guard lock(stats_mutex_);
-        ++totals_.cancelled_prefills;
-        totals_.cancelled_prefill_computed_tokens += static_cast<std::uint64_t>(a.at - a.resume);
-        totals_.prefill_seconds_total += seconds_between(a.prefill_start, Clock::now());
-        out.finish_reason = FinishReason::Cancelled;
+        cancel_prefill(a);
         return false;
     }
     const auto& prompt = job.prompt;
     auto& program      = programs_->text;
-    program.select(a.slot);
+    auto* drafter      = programs_->drafter.get();
+    select_slot(a);
     const std::int32_t s = a.at, len = prefill_call_width(s, a.end(), chunk_);
     const auto hidden    = static_cast<std::int32_t>(model_->config().hidden_size);
     std::vector<ink::InputEmbeddings> inputs;
@@ -2069,18 +1858,35 @@ bool Inkling2Core::prefill_step(Active& a) {
             replayed.push_back(p < a.n ? prompt.tokens[static_cast<std::size_t>(p)] : a.replay[static_cast<std::size_t>(p - a.n)]);
         }
     }
-    const Tensor logits = program.forward(replayed.empty() ? std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len))
-                                                           : std::span<const std::int32_t>(replayed),
-                                          inputs);
+    a.logits = program.forward(replayed.empty() ? std::span(prompt.tokens).subspan(static_cast<std::size_t>(s), static_cast<std::size_t>(len))
+                                                : std::span<const std::int32_t>(replayed),
+                               inputs);
+    if (drafter != nullptr) { extend_drafter(*drafter, programs_->taps(), len); }
     if (const std::int32_t at = s + len; (at == a.keep_at && a.keep_at > a.resume) || (at == a.branch_at && a.branch_at > a.resume)) {
         auto& pool = *programs_->pool;
-        pool.set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(at)), 0);
-        auto saved = pool.insert(std::span(a.keys).first(static_cast<std::size_t>(at)), a.hashes, 0, false, a.slot,
+        pool.set_resident(a.slot, std::span(a.keys).first(static_cast<std::size_t>(at)), a.adapter_key);
+        auto saved = pool.insert(std::span(a.keys).first(static_cast<std::size_t>(at)), a.hashes, a.adapter_key, drafter != nullptr, a.slot,
                                  at == a.keep_at ? a.parent : std::nullopt, at == a.branch_at);
         if (saved) try {
-            program.save(saved->state->text, global_rows(saved->fills, chunk_));
+            const auto rows = global_rows(saved->fills, chunk_);
+            if (slots_ > 1) {
+                program.save(saved->state->text, rows); // save_async holds one slot's rings only
+            } else {
+                // To the host beside the rest of the prompt and the first decode steps (copy_stream_): the text
+                // Program's forwards wait only where they would write ring slots the copy still reads, visit by visit,
+                // and the drafter's extends for its rings. The copy that the next forward needs first goes first: the
+                // text rings when that forward is wide enough to reach them (a chunk past the rings' spare slots), else
+                // the drafter's.
+                const bool rings_first  = a.n - at >= ink::local_ring_chunk(chunk_) + 1;
+                const auto save_drafter = [&] {
+                    if (drafter != nullptr) { drafter->save_async(saved->state->draft, copy_stream_); }
+                };
+                if (!rings_first) { save_drafter(); }
+                program.save_async(saved->state->text, copy_stream_, rows);
+                if (rings_first) { save_drafter(); }
+            }
         } catch (...) {
-            pool.discard(saved->entry);
+            pool.discard(saved->entry); // never resumed from with half its copies enqueued
             throw;
         }
     }
@@ -2100,65 +1906,28 @@ bool Inkling2Core::prefill_step(Active& a) {
                                 .elapsed_ns = static_cast<std::uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - a.prefill_start).count())});
     }
-    if (a.at < a.end()) { return true; }
-    if (programs_->pool != nullptr) { programs_->pool->set_resident(a.slot, a.keys, 0); } // the prompt's whole pages are in the slot
-    if (a.resumed) {
-        // A readmitted request: its context is back, and `next` (chosen before the preemption) is the token to forward.
-        std::lock_guard lock(stats_mutex_);
-        auto& lane            = lanes_[static_cast<std::size_t>(a.slot)];
-        lane.state            = RuntimeLaneStats::State::Decoding;
-        lane.generated_tokens = static_cast<std::uint32_t>(out.generated_token_ids.size());
-        a.decoding            = true;
-        return true;
-    }
-
-    // The prompt is in: the decode state, then the first token from the last column.
-    out.computed_prefill_tokens = static_cast<std::uint32_t>(a.n - a.resume);
-    job.unit          = "decode";
-    const auto& exec  = job.options.execution;
-    const auto& stop  = job.options.stop;
-    a.stop_ids        = stop.token_ids;
-    if (stop.include_model_defaults) { a.stop_ids.push_back(ink::token::kEndSampling); }
-    a.decoder = std::make_unique<ink::OutputDecoder>(*frontend_, stop.strings, job.options.tool_choice.mode != ToolChoiceMode::None, prompt.tools);
-    a.loop = job.options.execution.thinking.loop == ReasoningLoopAction::Off ? nullptr : std::make_unique<ink::LoopWatch>(job.options.execution.thinking.loop);
-    a.rng.seed(exec.sampling.seed);
-    a.argmax_on_device = exec.sampling.temperature <= 0.0F && exec.sampling.presence_penalty == 0.0F && exec.sampling.frequency_penalty == 0.0F &&
-                         !job.constraint;
-    out.finish_reason  = FinishReason::OutputLimit;
-    TokenId next = 0;
-    const Tensor last = logits.slice(1, logits.ne[1] - 1, 1);
-    const auto vocab  = static_cast<std::int32_t>(model_->config().unpadded_vocab_size);
-    if (a.argmax_on_device) {
-        Tensor ids(programs_->argmax.p, DType::I32, {1});
-        ops::argmax_fp32(last, vocab, ids, stream_, ops::kSamplerNonFiniteToken);
-        check_cuda(cudaMemcpyAsync(&next, ids.data, 4, cudaMemcpyDeviceToHost, stream_), "argmax");
-        check_cuda(cudaStreamSynchronize(stream_), "argmax");
-        if (next == ops::kSamplerNonFiniteToken) { throw RequestError(RequestErrorKind::NumericalFailure, "inkling2: the logits are not finite"); }
-    } else {
-        a.host.resize(static_cast<std::size_t>(vocab));
-        check_cuda(cudaMemcpyAsync(a.host.data(), last.data, a.host.size() * 4, cudaMemcpyDeviceToHost, stream_), "logits");
-        check_cuda(cudaStreamSynchronize(stream_), "logits");
-        restrict_to_constraint(job.constraint.get(), a.host);
-        next = sample(a.host, exec.sampling, a.counts, a.rng);
-    }
-    // A cancellation during the last forward or its logits ends the request before its first token commits.
-    if (job.cancelled) {
-        std::lock_guard lock(stats_mutex_);
-        ++totals_.cancelled_prefills;
-        totals_.cancelled_prefill_computed_tokens += static_cast<std::uint64_t>(a.at - a.resume);
-        totals_.prefill_seconds_total += seconds_between(a.prefill_start, Clock::now());
-        out.finish_reason = FinishReason::Cancelled;
-        return false;
-    }
-    if (!commit(a, next, false)) { return false; }
-    a.decoding = true;
+    // Every whole page of the prompt is in the slot now.
+    if (a.at == a.end() && programs_->pool != nullptr) { programs_->pool->set_resident(a.slot, a.keys, a.adapter_key); }
     return true;
 }
 
-bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
+void Inkling2Core::begin_decode(Active& a) {
+    Job& job                           = *a.job;
+    job.result.computed_prefill_tokens = static_cast<std::uint32_t>(a.n - a.resume);
+    job.unit                           = "decode";
+    const auto& p                      = job.options.execution.sampling;
+    a.output.emplace(ink::OutputDecoder(*frontend_, job.options.stop.strings, job.options.tool_choice.mode != ToolChoiceMode::None, job.prompt.tools),
+                     job.options, options_.max_context);
+    a.rng.seed(p.seed);
+    // Greedy without penalties reads its tokens off the device (ops::argmax_fp32 is sample()'s argmax: the lowest id
+    // among the maxima, NaN never winning) instead of downloading each column's logits. A constrained request masks each
+    // column's logits on the host first (ConstrainedOutput::restrict).
+    a.argmax_on_device = p.temperature <= 0.0F && p.presence_penalty == 0.0F && p.frequency_penalty == 0.0F && !job.constraint;
+}
+
+bool Inkling2Core::commit(Active& a, TokenId next, bool injected, std::int64_t position) {
     Job& job              = *a.job;
     GenerationResult& out = job.result;
-    const auto& exec      = job.options.execution;
     const bool streaming  = job.mode == OutputConsumerMode::Streaming;
     auto& lane            = lanes_[static_cast<std::size_t>(a.slot)];
     if (a.first_token == Clock::time_point{}) {
@@ -2176,17 +1945,16 @@ bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
                                                  .elapsed_since_submit_seconds = seconds_between(job.submitted, a.first_token),
                                                  .queue_wait_seconds           = out.engine_timing.queue_wait_seconds});
     }
-    const bool is_stop = !injected && std::find(a.stop_ids.begin(), a.stop_ids.end(), next) != a.stop_ids.end();
     if (job.constraint) { job.constraint->accept(next); }
-    out.generated_token_ids.push_back(next);
     ++a.counts[next];
     {
+        // Every committed token, injected controls included; those after the first are decode's.
         const auto now = Clock::now();
         std::lock_guard lock(stats_mutex_);
         ++totals_.generated_tokens;
         ++lane.generated_tokens;
         ++lane.context_tokens;
-        if (out.generated_token_ids.size() > 1) {
+        if (!out.generated_token_ids.empty()) {
             ++totals_.committed_decode_tokens;
             totals_.decode_seconds_total += seconds_between(a.decode_mark, now);
             a.decode_mark = now;
@@ -2194,52 +1962,11 @@ bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
             lane.decode_tokens_per_second = since_first > 0.0 ? static_cast<double>(lane.generated_tokens - 1) / since_first : 0.0;
         }
     }
-    if (is_stop) {
-        out.finish_reason = FinishReason::StopToken;
-        return false;
-    }
-    const bool reasoning_before    = a.decoder->in_reasoning();
-    const std::size_t calls_before = a.decoder->tool_calls().size();
-    auto step                      = a.decoder->push(next);
-    if (streaming) {
-        for (OutputDelta& d : step.deltas) { job.post(std::move(d)); }
-    }
-    if (!job.options.tool_choice.parallel && a.decoder->tool_calls().size() > calls_before) {
-        out.finish_reason = FinishReason::StopToken;
-        return false;
-    }
-    if (reasoning_before && !injected) { ++a.thinking_tokens; }
-    if (step.stop) {
-        out.finish_reason       = FinishReason::StopString;
-        out.matched_stop_string = a.decoder->matched_stop();
-        return false;
-    }
-    const std::int64_t committed = programs_->text.position_of(a.slot); // every chosen token but `next` is forwarded
-    const bool no_room    = out.generated_token_ids.size() + kCloseTokens + 1 >= exec.requested_output_tokens;
-    const bool close_fits = committed + 1 + kCloseTokens <= static_cast<std::int64_t>(options_.max_context);
-    if (exec.thinking.effective_budget && a.decoder->in_reasoning() && a.forced.empty() && !out.thinking.applied &&
-        (a.thinking_tokens >= *exec.thinking.effective_budget || no_room) && close_fits) {
-        a.forced             = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
-        out.thinking.applied = true;
-        out.thinking.injected_tokens += kCloseTokens;
-    }
-    const auto loop_step = a.loop && !injected && a.decoder->in_reasoning() && a.forced.empty() && !out.thinking.applied
-                               ? a.loop->after_token(a.decoder->reasoning(), a.thinking_tokens, out.generated_token_ids.size(),
-                                                     exec.requested_output_tokens, kCloseTokens, close_fits)
-                               : ink::LoopWatch::Step::Continue;
-    if (loop_step != ink::LoopWatch::Step::Continue) {
-        out.thinking.loop_detected        = true;
-        out.thinking.loop_thinking_tokens = a.thinking_tokens;
-        out.thinking.loop_coverage        = static_cast<float>(a.loop->coverage());
-        if (loop_step == ink::LoopWatch::Step::Conclude) {
-            a.forced             = {ink::token::kEndMessage, ink::token::kMessageModel, ink::token::kContentText};
-            out.thinking.applied = true;
-            out.thinking.injected_tokens += kCloseTokens;
-        } else {
-            out.finish_reason = FinishReason::OutputLimit;
-            return false;
-        }
-    }
+    const auto emit = [&](std::vector<OutputDelta> deltas) {
+        if (!streaming) { return; }
+        for (OutputDelta& d : deltas) { job.post(std::move(d)); }
+    };
+    if (!a.output->commit(next, injected, position, out, emit)) { return false; }
     if (job.observation.live_timings && streaming) {
         const auto now = Clock::now();
         job.post(GenerationTimingObservation{
@@ -2247,11 +1974,7 @@ bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
             .prompt_elapsed_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(a.first_token - a.prefill_start).count()),
             .generation_elapsed_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - a.first_token).count())});
     }
-    if (out.generated_token_ids.size() >= exec.requested_output_tokens) { return false; }
-    if (committed + 1 > static_cast<std::int64_t>(options_.max_context)) {
-        out.finish_reason = FinishReason::ContextCapacity;
-        return false;
-    }
+    if (a.output->at_limit(position, out)) { return false; }
     a.next = next;
     return true;
 }
@@ -2259,21 +1982,11 @@ bool Inkling2Core::commit(Active& a, TokenId next, bool injected) {
 void Inkling2Core::finish(Active& a) {
     Job& job              = *a.job;
     GenerationResult& out = job.result;
-    if (a.decoder) {
-        auto deltas = a.decoder->finish();
-        if (job.mode == OutputConsumerMode::Streaming) {
+    if (a.output) {
+        a.output->finish(out, [&](std::vector<OutputDelta> deltas) {
+            if (job.mode != OutputConsumerMode::Streaming) { return; }
             for (OutputDelta& d : deltas) { job.post(std::move(d)); }
-        }
-        if (a.decoder->matched_stop() && out.finish_reason != FinishReason::StopString) {
-            out.finish_reason       = FinishReason::StopString;
-            out.matched_stop_string = a.decoder->matched_stop();
-        }
-        out.content                        = a.decoder->content();
-        out.reasoning                      = a.decoder->reasoning();
-        out.tool_calls                     = a.decoder->tool_calls();
-        out.tool_call_parse                = a.decoder->tool_call_parse();
-        out.reasoning_tokens               = a.decoder->reasoning_tokens();
-        out.thinking.model_thinking_tokens = a.thinking_tokens;
+        });
     }
     if (job.constraint) { out.constraint = job.constraint->observation(); }
     const auto end                      = Clock::now();
@@ -2281,6 +1994,55 @@ void Inkling2Core::finish(Active& a) {
     out.timings.prompt_wall_seconds     = a.first_token == Clock::time_point{} ? 0.0 : seconds_between(a.vision_start, a.first_token);
     out.timings.generation_wall_seconds = out.timings.decode_seconds;
     out.timings.total_seconds           = seconds_between(job.submitted, end) + job.prepare_seconds;
+}
+
+// ---- Batched decode (max_concurrency > 1) ----
+//
+// The worker keeps up to slots_ requests, each in its own slot of the text Program. Every iteration it prefills one
+// chunk of one request that is still prefilling (round robin; prompts prefill alone, as run() does), then decodes
+// every request that has a token to forward as one column of TextProgram::forward_batch, whose columns have the bits
+// of a one-token forward in their slot. Each request's tokens are chosen and committed (stops, the thinking budget,
+// limits) as run() does them; there is no drafter. Prefix reuse is the pool's, as in run(): a prompt resumes in the slot
+// it is given from any entry, loading the global rows that slot does not hold (choose_slot prefers the slot that holds
+// the most of them).
+
+bool Inkling2Core::join_batch(Active& a) {
+    Job& job = *a.job;
+    if (a.resumed) {
+        // A readmitted request: its context is back, and `next` (chosen before the preemption) is the token to forward.
+        std::lock_guard lock(stats_mutex_);
+        auto& lane            = lanes_[static_cast<std::size_t>(a.slot)];
+        lane.state            = RuntimeLaneStats::State::Decoding;
+        lane.generated_tokens = static_cast<std::uint32_t>(job.result.generated_token_ids.size());
+        a.decoding            = true;
+        return true;
+    }
+    begin_decode(a);
+    // The first token, from the prompt's last column.
+    TokenId next = 0;
+    const Tensor last = a.logits.slice(1, a.logits.ne[1] - 1, 1);
+    const auto vocab  = static_cast<std::int32_t>(model_->config().unpadded_vocab_size);
+    if (a.argmax_on_device) {
+        Tensor ids(programs_->argmax.p, DType::I32, {1});
+        ops::argmax_fp32(last, vocab, ids, stream_, ops::kSamplerNonFiniteToken);
+        check_cuda(cudaMemcpyAsync(&next, ids.data, 4, cudaMemcpyDeviceToHost, stream_), "argmax");
+        check_cuda(cudaStreamSynchronize(stream_), "argmax");
+        if (next == ops::kSamplerNonFiniteToken) { throw RequestError(RequestErrorKind::NumericalFailure, "inkling2: the logits are not finite"); }
+    } else {
+        a.host.resize(static_cast<std::size_t>(vocab));
+        check_cuda(cudaMemcpyAsync(a.host.data(), last.data, a.host.size() * 4, cudaMemcpyDeviceToHost, stream_), "logits");
+        check_cuda(cudaStreamSynchronize(stream_), "logits");
+        restrict_to_constraint(job.constraint.get(), a.host);
+        next = sample(a.host, job.options.execution.sampling, a.counts, a.rng);
+    }
+    // A cancellation during the last forward or its logits ends the request before its first token commits.
+    if (job.cancelled) {
+        cancel_prefill(a);
+        return false;
+    }
+    if (!commit(a, next, false, programs_->text.position_of(a.slot))) { return false; }
+    a.decoding = true;
+    return true;
 }
 
 void Inkling2Core::worker_batched() {
@@ -2454,6 +2216,7 @@ void Inkling2Core::worker_batched() {
                     end_parked(i, nullptr);
                 }
             }
+            sweep_queue();
             // With the pool, a request is admitted when the pages for its whole sequence (and a page of growth for each
             // running request) are free or held by idle caches; the first one into an empty Engine always is. Preempted
             // requests come back first, oldest first, and no fresh request passes a parked one.
@@ -2513,6 +2276,7 @@ void Inkling2Core::worker_batched() {
                 Active& a = *active.back();
                 try {
                     (void)free_up(pages_for(a.end() + 1));
+                    find_prefix(a);
                     place(a);
                     const auto replayed = static_cast<std::uint64_t>(a.end() - a.resume);
                     ++a.job->result.scheduling.replay_restores;
@@ -2547,7 +2311,7 @@ void Inkling2Core::worker_batched() {
                 try {
                     // The chunk's pages first: a preemption for them may be of this request itself (it waits, parked).
                     if (kv == nullptr || make_room(kv->pages_needed(p->slot, p->at + prefill_call_width(p->at, p->end(), chunk_)), p)) {
-                        if (!prefill_step(*p)) { end(index_of(p), nullptr); }
+                        if (!prefill_step(*p) || (p->at == p->end() && !join_batch(*p))) { end(index_of(p), nullptr); }
                     }
                 } catch (...) { end(index_of(p), std::current_exception()); }
             }
@@ -2606,10 +2370,9 @@ void Inkling2Core::worker_batched() {
                 try {
                     TokenId next  = 0;
                     bool injected = false;
-                    if (!a.forced.empty()) {
-                        next     = a.forced.front();
+                    if (const auto close = a.output->take_injected()) {
+                        next     = *close;
                         injected = true;
-                        a.forced.pop_front();
                     } else if (a.argmax_on_device) {
                         next = greedy[c];
                         if (next == ops::kSamplerNonFiniteToken) { throw RequestError(RequestErrorKind::NumericalFailure, "inkling2: the logits are not finite"); }
@@ -2626,7 +2389,7 @@ void Inkling2Core::worker_batched() {
                     if (a.job->cancelled) {
                         a.job->result.finish_reason = FinishReason::Cancelled;
                     } else {
-                        more = commit(a, next, injected);
+                        more = commit(a, next, injected, programs_->text.position_of(a.slot));
                     }
                 } catch (...) { error = std::current_exception(); }
                 if (!more) {
@@ -2651,13 +2414,6 @@ void Inkling2Core::worker_batched() {
             while (!active.empty()) { (void)release(active.size() - 1, error); }
         }
     }
-}
-
-bool artifact_is_inkling2(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::inkling2::is_inkling2(reader);
-    } catch (...) { return false; }
 }
 
 std::uint32_t Inkling2Core::kv_pool_tokens() const noexcept {

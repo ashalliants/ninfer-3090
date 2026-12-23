@@ -17,7 +17,7 @@ PyTorch model, and the kernels are checked against that. Formats are in [tensor-
 | CPU reference | `tools/nemochonk/reference.py` (FP32, about 11 GB of RAM, about 20 s a token; greedy output is coherent and the MTP head predicts 22 of 29 next tokens) |
 | Output parsing (`[THINK]`, `[TOOL_CALLS]`) | `MistralOutputDecoder`; agrees with vLLM's Mistral parser on 10 replies (`ninfer_mistral5_output_test`); see [Frontend](#frontend) |
 | Frontend wiring | `Architecture::NemoChonk`: prompts equal mistral_common's ids on 22 chats, model-card sampling, `</s>` stop (`ninfer_nemochonk_frontend_test`) |
-| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, MTP speculation opt-in with `--spec mtp`; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 62 tok/s for one stream, 105 in total for four) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
+| CUDA kernels and runtime | Runtime written (one to eight lanes decoded together, resident or file-backed experts, decode rounds as CUDA graphs in resident mode, no context cache, MTP speculation by default at one lane and with `--spec mtp` at more; see [Runtime](#runtime)). Its GPU tests pass on an RTX 3090; it serves the real artifact natively on Windows (resident experts: 62 tok/s for one stream, 105 in total for four; 71 for one stream when serving one at a time, with MTP) and under WSL (file-backed; partial residency is not run there yet), with greedy output equal to `reference.py`'s ([performance](../performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)) |
 | Vision encoder | Not converted |
 
 ## Shape
@@ -143,13 +143,13 @@ NemoChonk is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend
 
 `ninfer-serve --model <artifact>` recognises the artifact by its text config (`model_type` `nemochonk_text`) and
 serves it with one to eight lanes (`--max-concurrency`, 4 when not given) and no context cache. MTP speculation
-(`--spec mtp --draft-tokens 1-4`, [below](#mtp-speculation)) is off unless asked for: on an RTX 3090 its
-gain for one stream is small and depends on the text. Published speeds: [performance](../performance.md).
+([below](#mtp-speculation)) is on by default at `--max-concurrency 1` (two drafts, where memory allows) and off with more
+lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [performance](../performance.md).
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
-  `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
-  reuses DeepSeek-V4's `Program` (`src/models/dsv4/program/program.{h,cpp}`: host sampling, prefix reuse by
-  checkpoint), which drives a `dsv4::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
+  `src/runtime/engine/nemochonk_{plan.h,instance.cpp}` (declared in `lane_instance.h`), dispatched from `engine.cpp` beside DeepSeek-V4. It
+  reuses the shared `Program` (`src/models/lane_program/program.{h,cpp}`: host sampling, prefix reuse by
+  checkpoint), which drives a `lane_program::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
   per lane, DeepSeek-V4's single-sequence forward is served as a one-slot one (`program_device.cpp`), so DeepSeek-V4
   keeps one lane and its messages. The routed experts are resident (`execution/resident_experts.{h,cpp}`,
   `execution/expert_placement.{h,cpp}`) or come from DeepSeek-V4's file-backed `dsv4::FileExpertSource`, reached
@@ -272,7 +272,7 @@ gain for one stream is small and depends on the text. Published speeds: [perform
     experts kernel reads the block's address table (`I64 [512]`), which is always complete: no expert id goes to the
     host during a call, so a decode round is one graph. Between calls (`ResidentExperts::before_call`), with no
     extra synchronization: the previous call's route log, downloaded behind it and complete once the Program has read
-    the logits, steps qwen4_exp's LFRU policy (`expert_cache.h`'s `LfruPolicy`, one step per bank per call, at most 128
+    the logits, steps the LFRU policy qwen4_exp also uses (`core/expert_lfru.h`, one step per bank per call, at most 128
     new records wanted per call, each only if it outranks the one it replaces); moves whose copies have finished are
     published (the table names the new place; the old place is free); new moves start into places freed earlier, at
     most 128 promotions (slot to frame) and 128 demotions (frame to slot) a call, on two copy streams that wait for every
@@ -353,9 +353,18 @@ gain for one stream is small and depends on the text. Published speeds: [perform
 - **Default lanes.** Without `--max-concurrency`, ninfer-serve asks the Engine for the model's default
   (`artifact_default_max_concurrency`, include/ninfer/engine.h): 4 for NemoChonk (`kNemochonkDefaultLanes`), which fit
   easily at the default context (above); 1 for every other model. An explicit `--max-concurrency` always wins.
+- <a id="default-drafting"></a>**Default drafting.** Without `--spec`, ninfer-serve asks `artifact_default_mtp_drafts` (include/ninfer/engine.h):
+  two drafts for a NemoChonk artifact with its MTP layer at one lane, none otherwise. The choice is marked
+  `SpeculativeOptions::backend_by_default`, and startup drops it wherever it would cost speed or fail: when the plan
+  has no RAM for the inclusive placement with the MTP bank in it, when the device memory does not hold the layer
+  (`nemochonk_keep_default_drafts`), or when the OS pins less than planned and the placement comes out exclusive (startup then
+  runs once more without the layer, about 14 s longer). The last one happens on a machine with RAM to spare: 1 of 5
+  starts on 2026-12-23 with 51 to 54 GB free was refused at 40.6 GiB (12,544 homes kept, about 12,554 needed with the bank).
+  Any other failure once the layer is being loaded restarts the same way (`start_nemochonk`), and a log line gives the reason. `Engine::options()` then carries no backend, so the metrics and the request log report what runs. An explicit `--spec mtp` is never dropped for the exclusive placement.
+  `ninfer-cli` keeps speculation off: it answers once, and loading the bank costs more than drafting saves.
 - **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
   (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4 (except
-  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec` other than `mtp`, `--draft-tokens` without it,
+  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec` other than `mtp` or `none`, `--draft-tokens` without `mtp`,
   `--spec mtp` with file-backed experts (served without speculation, with a log line),
   vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this route would
   ignore.
@@ -447,7 +456,7 @@ gain for one stream is small and depends on the text. Published speeds: [perform
   in order with the request's own sampling and accepts a draft only when the sample equals it, so the output is the
   one plain decoding gives, sampled or greedy. Rows under a grammar and rows with one token of budget left do not
   draft. By default only a lone lane drafts (`ProgramOptions::drafting_rows`), its drafts end where their joint
-  probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`)
+  probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/lane_program/draft_policy.h`)
   compares bursts of drafting and plain rounds and runs the kind that gives more tokens per millisecond. These decide
   speed only. `--draft-tokens` is required; `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused, since nothing
   here implements them. A draft call runs one depth for all its rows, no deeper than the context leaves each. Verify and
@@ -467,8 +476,11 @@ gain for one stream is small and depends on the text. Published speeds: [perform
   peak 71 C, no throttling, no spill): one stream 63.6-64.6 tok/s with two drafts against 61.0-61.3 plain (at temperature
   0.7: 63.1-63.3 against 61.1), and four different questions 98.2-98.6 in total against 102.3-102.7 (99.0-99.9 against
   104.1-104.6). Four do not draft, so that loss is the price of having the layer loaded: its weights, state and graphs leave
-  4,265 records in VRAM instead of 4,468. Every text equals the plain one, sampled ones too. So MTP stays off
-  unless asked for.
+  4,265 records in VRAM instead of 4,468. Every text equals the plain one, sampled ones too. So with several
+  lanes MTP stays off unless asked for.
+  With one lane it wins (2026-12-23, same method, eight different 400-token answers, two of them sampled): 70.8-71.0 tok/s
+  against 64.1-64.2, from no gain on a chat answer to 34% on JSON, with 4,589 records in VRAM instead of 4,716. That
+  is the [default](#default-drafting).
 - **Next.** Persist the expert usage so a fresh start begins with the hot records in VRAM; decode rows folded into prefill steps; the PCIe levers above.
 
 ## Running the reference

@@ -1,6 +1,7 @@
 #include "ops/kv_cache/append/launch.h"
 
 #include "core/device.h"
+#include "ninfer/kv_format.h"
 #include "ops/common/math.h"
 #include "ops/kv_cache/append/kernel.cuh"
 #include "ops/kv_cache/plane_types.h"
@@ -26,28 +27,25 @@ bool is_d128_kv8_geometry(const Tensor& k) {
     return k.ne[0] == KVCacheAppendD128Kv8::kHeadDim && k.ne[1] == KVCacheAppendD128Kv8::KVHeads;
 }
 
-// The full-append writers know exactly four geometries: D256 with 2 or 4 KV heads (every
-// storage), D128 with 2 KV heads (Glimmer, BF16 only) and D128 with 8 KV heads (Nanbeige,
-// BF16 only; the quantized codecs are D256 row/group formats). Anything else must throw here
-// rather than fall through to a writer for another geometry, which would stride wrongly over
-// the rows and corrupt the cache.
 void require_supported_geometry(const Tensor& k, KvCacheStorage storage, const char* message) {
     if (is_d256_geometry(k)) return;
-    if ((is_d128_kv2_geometry(k) || is_d128_kv8_geometry(k)) &&
-        storage == KvCacheStorage::BFloat16)
+    if (is_d128_kv8_geometry(k) && storage == KvCacheStorage::BFloat16) return;
+    if (is_d128_kv2_geometry(k) &&
+        (storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value))
         return;
     throw std::invalid_argument(message);
 }
 
-template <typename Geometry, typename CacheView, typename Metadata>
+template <typename Geometry, typename CacheView, typename Metadata, bool MultiBatch = false>
 void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, CacheView cache,
                  Metadata metadata, cudaStream_t stream) {
     const auto tokens = static_cast<std::int32_t>(k.ne[2]);
     Tensor& cache_k   = cache.k_pages;
     Tensor& cache_v   = cache.v_pages;
     if constexpr (Geometry::kHeadDim != kKVCacheAppendFullHeadDim) {
-        if (cache.storage != KvCacheStorage::BFloat16)
-            throw std::invalid_argument("kv_cache_append: D128 caches are BF16 only");
+        if (cache.storage != KvCacheStorage::BFloat16 &&
+            cache.storage != KvCacheStorage::Int8KeyInt4Value)
+            throw std::invalid_argument("kv_cache_append: D128 caches are BF16 or k8i4 only");
     } else if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
         Tensor& cache_k_scale = cache.k_scale_pages;
         Tensor& cache_v_scale = cache.v_scale_pages;
@@ -82,7 +80,7 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
         return;
     }
     if constexpr (Geometry::kHeadDim == kKVCacheAppendFullHeadDim) {
-        if (kv_cache_is_int8_family(cache.storage)) {
+        if (is_int8_family_kv_format(cache.storage)) {
             Tensor& cache_k_scale = cache.k_scale_pages;
             Tensor& cache_v_scale = cache.v_scale_pages;
             // A U8 value plane is the packed signed int4 coding (rk8v4, rk4v4); a U8 key plane is the
@@ -133,6 +131,27 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
         }
     }
 
+    if constexpr (Geometry::kHeadDim == 128 && Geometry::KVHeads == 2) {
+        if (cache.storage == KvCacheStorage::Int8KeyInt4Value) {
+            constexpr int Warps = kBlock / 32;
+            const std::int64_t units =
+                static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
+            const dim3 grid(static_cast<unsigned>(div_up(units, static_cast<std::int64_t>(Warps))),
+                            1, MultiBatch ? static_cast<unsigned>(k.ne[3]) : 1U);
+            kv_cache_append_full_k8i4_kernel<Geometry, Metadata, MultiBatch>
+                <<<grid, kBlock, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(k.data),
+                    static_cast<const __nv_bfloat16*>(v.data),
+                    static_cast<const std::int32_t*>(positions.data), metadata,
+                    static_cast<std::int8_t*>(cache_k.data),
+                    static_cast<std::uint8_t*>(cache_v.data),
+                    static_cast<__half*>(cache.k_scale_pages.data),
+                    static_cast<__half*>(cache.v_scale_pages.data), tokens);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+
     constexpr int Block         = Geometry::KVHeads == 2 ? 96 : 128;
     constexpr int VecElems      = 8;
     const std::int64_t elements = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
@@ -171,10 +190,15 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
     const auto* rows    = static_cast<const std::int32_t*>(table_rows.data);
     const auto* tables  = static_cast<const std::int32_t*>(cache.block_tables.data);
 
-    const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
-    kv_cache_append_prefix_paged_kernel<<<grid, kBlock, 0, stream>>>(
-        input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
-        cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+    const auto launch = [&]<int Heads>() {
+        constexpr int TokensPerBlock = kBlock / (Heads * 8);
+        const dim3 grid(1 + (plan.max_count - 1) / TokensPerBlock, k.ne[3], 1);
+        kv_cache_append_prefix_paged_kernel<Heads><<<grid, kBlock, 0, stream>>>(
+            input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
+            cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+    };
+    if (cache.num_kv_heads == 2) launch.template operator()<2>();
+    else launch.template operator()<8>();
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -239,8 +263,7 @@ void kv_cache_append_launch(const Tensor& k, const Tensor& v, const Tensor& posi
         return;
     }
     const PagedKVDirectMetadata metadata{static_cast<const std::int32_t*>(cache.block_table.data)};
-    if (k.ne[0] == KVCacheAppendD128Kv2::kHeadDim &&
-        k.ne[1] == KVCacheAppendD128Kv2::KVHeads) {
+    if (is_d128_kv2_geometry(k)) {
         launch_full<KVCacheAppendD128Kv2>(k, v, positions, cache, metadata, stream);
         return;
     }
@@ -325,7 +348,12 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
             return;
         }
         if (is_d128_kv2_geometry(k)) {
-            launch_full<KVCacheAppendD128Kv2>(k, v, positions, cache, metadata, stream);
+            if (k.ne[3] > 1)
+                launch_full<KVCacheAppendD128Kv2, PagedKVBatchLayerView,
+                            PagedKVBatchMetadata<Masked>, true>(k, v, positions, cache, metadata,
+                                                               stream);
+            else
+                launch_full<KVCacheAppendD128Kv2>(k, v, positions, cache, metadata, stream);
             return;
         }
         if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {

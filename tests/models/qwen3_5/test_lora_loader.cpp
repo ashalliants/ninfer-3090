@@ -278,6 +278,35 @@ int main() {
                           "linear_attn.out_proj on a GDN layer of a dense model is [hidden, value width]");
     }
 
+    // Muse Glimmer: every layer attends, q_proj holds the query rows alone, and gate/up have no route.
+    {
+        q::TextConfig glimmer = model();
+        glimmer.layer_types   = {q::MixerKind::FullAttention, q::MixerKind::FullAttention};
+        glimmer.gdn.reset();
+        glimmer.glimmer.emplace();
+        const auto load_glimmer = [&](const Adapter& a) {
+            const fs::path dir = root / std::to_string(case_index++);
+            write(dir, a);
+            return q::load_lora_adapter({.name = "pi", .path = dir}, glimmer);
+        };
+        Adapter a;
+        add_pair(a, 0, "self_attn", "o_proj", 16, 8, 100);
+        add_pair(a, 0, "mlp", "down_proj", 16, 24, 102);
+        add_pair(a, 1, "self_attn", "q_proj", 8, 16, 104);
+        const q::LoraAdapter adapter = load_glimmer(a);
+        failures += check(adapter.adapted_modules == 3 && adapter.layers[0][q::LoraModule::Output] &&
+                              adapter.layers[0][q::LoraModule::Down] &&
+                              adapter.layers[1][q::LoraModule::Query]->out == 8,
+                          "Glimmer takes o_proj, down_proj and a query-only q_proj");
+        for (const char* module : {"gate_proj", "up_proj"}) {
+            Adapter bad = a;
+            add_pair(bad, 1, "mlp", module, 24, 16, 106);
+            const std::string message = refusal([&] { (void)load_glimmer(bad); });
+            failures += check(contains(message, "no LoRA route on Muse Glimmer") && contains(message, "'pi'"),
+                              std::string("Glimmer refuses ") + module + " (got: " + message + ")");
+        }
+    }
+
     // Refusals, each named.
     const auto refused = [&](const Adapter& a, const std::string& expect, const std::string& what) {
         const std::string message = refusal([&] { (void)load(a); });

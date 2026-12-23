@@ -94,7 +94,8 @@ add_test(NAME ninfer_bench_rows_check_test
   COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/bench/check_bench_rows.py --self-test)
 
 # The randomised soak harness's self-test (tools/bench/serve_soak.py), against a fake server that stalls,
-# answers 400/500, grows its resident memory and goes away. Pure Python, no GPU, about 12 s.
+# answers 400/500, grows its resident memory and goes away. Pure Python, no GPU, about 40 s on
+# Windows (half of it waiting for refused connections, 2 s each).
 add_test(NAME ninfer_serve_soak_test
   COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/bench/test_serve_soak.py)
 

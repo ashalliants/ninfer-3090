@@ -42,6 +42,10 @@ namespace ops = ninfer::ops;
 using ninfer::DType;
 using ninfer::Tensor;
 
+// Bytes per position and KV head of a low-bit row (keys and values in 4 and 8 bits).
+static_assert(ops::lowbit_key_bytes(4) == 68 && ops::lowbit_key_bytes(8) == 132);
+static_assert(ops::lowbit_value_bytes(4) == 72 && ops::lowbit_value_bytes(8) == 132);
+
 int failures = 0;
 int compared = 0;
 

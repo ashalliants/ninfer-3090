@@ -2,6 +2,7 @@
 #include "ops/launcher/rope.h"
 
 #include "core/device.h" // CUDA_CHECK
+#include "ninfer/card_profile.h"
 #include "ops/kernel/rope.cuh"
 
 #include <cstdint>
@@ -194,7 +195,14 @@ void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor
     constexpr int block = 128;
     Tensor& sample      = q != nullptr ? *q : *k;
     const int tokens    = sample.ne[2];
-    rope_generic_kernel<<<tokens, block, 0, stream>>>(
+    dim3 grid(tokens);
+    // Short windows otherwise serialize 34 heads on four warps of one SM.
+    if (tokens <= kCardProfile.rope_head_split_tokens && q && k && q->ne[1] == 32 && k->ne[1] == 2 &&
+        sample.ne[0] == 128 && rotary_dim == 128) {
+        constexpr int warps = block / 32;
+        grid.y = (q->ne[1] + k->ne[1] + warps - 1) / warps;
+    }
+    rope_generic_kernel<<<grid, block, 0, stream>>>(
         static_cast<const std::int32_t*>(positions.data), positions.ne[1],
         q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
         k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data), sample.ne[0], rotary_dim,

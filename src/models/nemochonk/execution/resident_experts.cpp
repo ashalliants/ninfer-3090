@@ -97,6 +97,7 @@ void ResidentExperts::stop_server() noexcept {
         wake_.notify_all();
         server_.join();
     }
+    read_pool_.reset();
     if (mailbox_host_ != nullptr) { cudaFreeHost(mailbox_host_); }
     mailbox_host_   = nullptr;
     mailbox_device_ = nullptr;
@@ -261,6 +262,7 @@ void ResidentExperts::allocate(std::uint32_t frames, const ResidentSlotBudget& b
             mailbox_device_ = static_cast<ops::NemochonkExpertFaultMailbox*>(device);
             sequence_       = DeviceBuffer(sizeof(std::uint32_t));
             cuda_ok(cudaMemset(sequence_.p, 0, sequence_.bytes), "fault counter");
+            if (options_.read_threads > 1) { read_pool_ = std::make_unique<HostWorkerPool>(options_.read_threads - 1, options_.read_threads - 1); }
             server_ = std::thread([this] { serve_faults(); });
         }
     } catch (const std::exception& error) {
@@ -758,29 +760,7 @@ void ResidentExperts::serve(std::uint32_t request) {
             reader_.read_into(bank.artifact_offset + std::uint64_t(key % experts_) * bank.record_stride,
                               std::span<std::byte>(reinterpret_cast<std::byte*>(slot_host(slot)), bank.record_stride));
         };
-        const std::size_t helpers = std::min<std::size_t>(reads.size(), std::max<std::uint32_t>(options_.read_threads, 1)) - (reads.empty() ? 0 : 1);
-        if (helpers == 0) {
-            for (std::size_t i = 0; i < reads.size(); ++i) { read(i); }
-        } else {
-            std::atomic<std::size_t> next{0};
-            std::exception_ptr error;
-            std::mutex error_mutex;
-            const auto work = [&] {
-                for (std::size_t i = next.fetch_add(1); i < reads.size(); i = next.fetch_add(1)) {
-                    try {
-                        read(i);
-                    } catch (...) {
-                        const std::lock_guard g(error_mutex);
-                        if (!error) { error = std::current_exception(); }
-                    }
-                }
-            };
-            std::vector<std::thread> threads;
-            for (std::size_t t = 0; t < helpers; ++t) { threads.emplace_back(work); }
-            work();
-            for (std::thread& t : threads) { t.join(); }
-            if (error) { std::rethrow_exception(error); }
-        }
+        run_indexed(read_pool_.get(), reads.size(), read);
         const std::lock_guard lock(mutex_);
         auto* table = static_cast<const std::uint8_t**>(table_host_.data());
         for (const auto& [key, slot] : reads) {

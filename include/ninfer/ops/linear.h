@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/card_profile.h"
 
 #include <cuda_runtime.h>
 
@@ -143,11 +144,9 @@ inline constexpr std::int32_t kCublasPrefillMinTokens = 129;
 /// tiles to whole multiples of their widths' useful range.
 /// Elsewhere the narrow gate is the wide one (the int8 route loses at narrow aligned widths on the
 /// 3090: see above).
-#if defined(NINFER_SM70)
-inline constexpr std::int32_t kCublasPrefillNarrowMinTokens = 65;
-#else
-inline constexpr std::int32_t kCublasPrefillNarrowMinTokens = kCublasPrefillMinTokens;
-#endif
+inline constexpr std::int32_t kCublasPrefillNarrowMinTokens =
+    kCardProfile.cublas_prefill_narrow_min_tokens != 0 ? kCardProfile.cublas_prefill_narrow_min_tokens
+                                                       : kCublasPrefillMinTokens;
 
 /// The width from which `policy` admits the cuBLAS prefill route.
 [[nodiscard]] constexpr std::int32_t cublas_prefill_min_tokens(LinearPolicy policy) noexcept {

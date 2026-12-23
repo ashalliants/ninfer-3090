@@ -9,6 +9,7 @@
 
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "ninfer/card_profile.h"
 
 #include <cuda_runtime.h>
 
@@ -119,12 +120,7 @@ inline constexpr int kMaxColumns   = 8; // columns of one CPU-served expert (one
 // The widest job a channel may hand the CPU (MoeCpuChannel::max_job_columns): a job of w > 8
 // columns takes ceil(w / 8) consecutive request slots of the same expert, 8 columns each and the
 // last the rest. Every column's output is the same bits in any grouping.
-// Volta (volta-revival port, NINFER_SM70): 256; other cards 64.
-#if defined(NINFER_SM70)
-inline constexpr int kMaxCpuSplitColumns = 256;
-#else
-inline constexpr int kMaxCpuSplitColumns = 64;
-#endif
+inline constexpr int kMaxCpuSplitColumns = kCardProfile.cpu_split_columns;
 
 inline constexpr int kMaxCpuJobs        = 512;  // CPU-served experts per layer call
 // Columns of a CPU-served call: a Qwen3.8-Flash-Next wide prefill call's 8192. cpu_plan_kernel holds
@@ -280,12 +276,7 @@ void moe_dispatch(const MoeRouting& routing, std::int32_t experts, MoeDispatch& 
                   std::int32_t* route_log, cudaStream_t stream);
 
 /// The widest call moe_route_dispatch routes and dispatches in one launch (decode, MTP rounds).
-/// Volta (volta-revival port, NINFER_SM70): 16; other cards 8.
-#if defined(NINFER_SM70)
-inline constexpr std::int32_t kMoeRouteDispatchColumns = 16;
-#else
-inline constexpr std::int32_t kMoeRouteDispatchColumns = 8;
-#endif
+inline constexpr std::int32_t kMoeRouteDispatchColumns = kCardProfile.moe_route_dispatch_columns;
 
 /// moe_route(logits, top_k, routing) then moe_dispatch(routing, E, dispatch, route_log) with
 /// E = logits.ne[0] - 1, with the same requirements: the same routing bits (the same device code),

@@ -50,7 +50,30 @@ row; the throttle state was sampled every 2 s with no thermal flag (peak 70 C). 
 | resident, misses read in place (2026-12-21; 3,157 records in VRAM) | 32.4 (36.5 decode) | 30.3-30.5 | 7.9 |
 | file-backed, 20 GiB cache (8,192 context, cache still warming) | 23.0 | 28.7 | 7.5 |
 
-With `--spec mtp --draft-tokens 2` (off by default; 2026-12-22, two fresh sessions each, ABBA, the settings above, peak 71 C)
+**One request at a time** (`--max-concurrency 1`, or `NINFER_CONCURRENCY=1` with the launcher) drafts with the model's MTP layer by
+default, up to two tokens a round: **71 tok/s** (70.8-71.0) over eight different 400-token answers, against 64.1-64.2 with
+`--spec none` (2026-12-23, two fresh sessions each, ABBA, 32,768 tokens of context, `--ram-headroom-mib 8000`, peak 71 C, no thermal flag, no VRAM spill;
+later single sessions gave 70.3, and 69.2 with 49 GB of RAM free and fewer experts pinned).
+The gain depends on the text and no prompt lost:
+
+| 400-token answer | drafting (default) | `--spec none` |
+|---|---:|---:|
+| JSON | 86.0-86.1 (95.2-95.3 decode) | 64.3 |
+| maths | 75.9-76.0 | 63.3-63.5 |
+| Python code | 70.5-70.6 | 62.9-63.4 |
+| code, temperature 0.7 | 69.3-69.5 | 62.7-62.9 |
+| chat, temperature 0.7 | 70.4 | 66.9-67.3 |
+| story | 67.3-67.9 | 65.0 |
+| hash map explained | 66.5-66.6 | 62.9-63.0 |
+| chat | 64.6-64.9 | 64.6 |
+
+All eight texts, the sampled ones too, are the same with and without drafting. The layer's experts take RAM as well (46.2 GiB of
+records instead of 44.6), so with too little RAM to keep the expert cache beside it the server starts without it and says so in its log. Windows decides how
+much RAM it lets a process pin, and not always the same way: with 51 to 54 GB free four starts of five drafted, and one was refused
+at 40.6 GiB with 11 GiB still available and ran without drafting, at 63.6 tok/s. Starting the server again can bring it back.
+
+With several lanes drafting is off by default, because only a lone request drafts and the loaded layer leaves less VRAM for experts. With
+`--spec mtp --draft-tokens 2` and four lanes (2026-12-22, two fresh sessions each, ABBA, the settings above, peak 71 C)
 one stream gives **64.6 tok/s** (63.6-64.6; 67.4-68.4 decode) against 61.0-61.3 without it in the same ABBA, and four at once
 98.2-98.6 in total against 102.3-102.7. At temperature 0.7: 63.1-63.3 against 61.1, and 99.0-99.9 against 104.1-104.6. The
 output is the same with and without it, and since the same day a request's output no longer depends on the requests
@@ -1256,7 +1279,7 @@ table.
 | `--hc-int8 --hc-fused-read` | Qwen4-35B-A3B UD-IQ4_XS, every expert in VRAM (2026-12-06, A B B A, two passes, five-prompt means) | **+10.3%** plain, **+10.6%** MTP2, **+5.2%** DFlash2 + MTP | 2/2 each | win; on by default on sm_80+ where the expert cache keeps 95% of the experts beside the copies; changes output (weight-level relative RMS 2.2e-3) |
 | `--hc-int8 --hc-fused-read` | Qwen4-35B-A3B UD-Q4_K_XL, about 73% of the experts in VRAM (same method) | +2.3% plain, +0.5% MTP2, -4.0% DFlash2 + MTP | mixed | wash: the copies cost 165 expert frames; the default leaves them off here |
 
-The launchers' tuned configuration (`scripts/profiles/qwen38-flash-next-tuned.json`, plus `--mtp-joint-acceptance` and `--gdn-async-commit`, which they add with `--spec mtp`) enables every confirmed win and wash above except
+The tuned settings (`--profile tuned`, which the launchers use) enables every confirmed win and wash above except
 `--hot-embedding-rows` (a deliberate VRAM/RAM sizing tradeoff, not a speed call) and
 `--moe-fused-route` (slight negative, excluded conservatively).
 
@@ -1543,6 +1566,19 @@ is guaranteed is per-configuration determinism, not cross-configuration equality
 
 *An earlier version of this section claimed DFlash2 and MTP "produce the same output as each other".
 That was inferred from one prompt and is wrong; the hashes above are the measurement.*
+
+<a id="prefill-splits-and-greedy-output"></a>
+**Prefill splits are part of the configuration too.** Where a prompt is cut into prefill calls decides
+how wide each call is, and calls of different widths can use different kernels and sum in a different
+order. A setting that moves a cut can therefore flip a near-tie in greedy output, even on a cold prompt.
+`--prefill-chunk` moves the cuts, and so can `--progress-anchor-tokens`, with or without
+`--progress-anchors-shared`. With the cuBLAS prefill route on (the default on `sm_70`, `--prefill-cublas`
+elsewhere), a step is shortened so that the piece after it is not too narrow for the route (65 tokens on
+`sm_70`, 129 elsewhere). An anchor is a fixed stop, so it overrides that. From the code, an 8,232-token
+prompt at chunk 2048 on `sm_70` has its fourth cut at about 8,150 without anchors and at exactly 8,192
+with them. To compare greedy text between two runs, keep these flags the same in both.
+([#843](https://github.com/ashalliants/ninfer-3090/issues/843) is a report of changed wording on a Volta
+fork; that these cuts are its cause has not been confirmed on a card.)
 
 **Acceptance on realistic text, which the committed corpus cannot measure.** 27B DFlash2, INT8 KV,
 greedy, 256 generated tokens of the model's own prose, medians of three. `bench/fixtures/bench_corpus.ids`
@@ -2475,6 +2511,23 @@ minutes per run:
 - Sharing one release plan per step cuts reclaim time by about 20% and halves the steps over
   10 ms, with the same cache decisions.
 - Client TTFT (p50 4.6-5.0 s) and the cached share were the same within run-to-run noise.
+
+### MiniCPM5 D128 KV cache
+
+Measured on the [combined MiniCPM5 series](https://github.com/jajmangold/ninfer-3090/tree/9f07d2217b483fa5154c104245275163bc22a2bc)
+with the mixed Q4/Q5/Q6/Q8 15B-A2.5B conversion, one 80-SM V100 at 150 W, CUDA 12.8,
+one lane, greedy decoding, graphs, 8,192 context, 256-token chunks and no prefix reuse.
+Medians of five requests after one warmup exclude model load. Concurrent model loads
+affected some initial runs. [Full results and ranges](https://github.com/ashalliants/ninfer-3090/pull/830).
+
+On a 6,144-token corpus prefix with 128 output tokens, BF16 decoded at 103.7 tok/s.
+K8I4 decoded at 166.5 and 167.0 tok/s in the initial and repeated runs. With K8I4 and
+`NINFER_SM70_FLASH_D128=1`, prefill rose from 1,009 (repeat) to 1,580 tok/s and total
+time fell from 7.80 to 5.47 seconds. BF16 took 9.18 seconds. At 512 and 2,048 tokens
+the initial K8I4 runs lost 36% and 35% against BF16 while repeats gained 15% and 8%.
+Different cache modes changed greedy continuations. These timings do not measure quality.
+They predate K8I4's rotated values, which add a rotation to the append and to the merge; the rotated
+format has not been timed on a V100 yet.
 
 ## Published coverage
 

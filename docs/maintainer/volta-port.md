@@ -13,6 +13,13 @@ emulates the instructions underneath it.
 
 ## What the port changes
 
+Host code reads every choice that differs between the cards from `include/ninfer/card_profile.h`: defaults,
+column limits and which route comes first, one table for the V100 and one for the RTX 3090. Both tables, and
+both branches of code that reads them, compile in every build, and `ninfer_card_profile_test` checks both in
+the host-only CI job. To change a V100 choice, edit `kVoltaProfile`; a choice only one card needs is a new field with a
+value for each. Only device code whose instructions one card lacks, and the launchers of kernels only one
+card builds, still choose with `#if defined(NINFER_SM70)`.
+
 | Piece | Where | What it does on sm_70 |
 |---|---|---|
 | Instruction emulation | `src/ops/common/volta_compat.cuh`, dispatched from `mma.cuh`, `memory.cuh`, `math.cuh` | `ldmatrix` x2/x4 (plain and `.trans`) from warp shuffles and `ld.shared`; `mma` m16n8k16 BF16 and FP16, m16n8k8 TF32, m16n8k32 and k16 S8 (`dp4a`), m16n8k64 S4 (nibbles split to bytes, `dp4a`), the FP16-accumulate form; `cp.async` as a synchronous copy |
@@ -21,8 +28,8 @@ emulates the instructions underneath it.
 | Shared-memory limit | `ops/common/smem_limit.h`, `NINFER_SM70` from CMake | `kMaxDynamicSharedBytes` is 96 KiB on Volta and 99 KiB elsewhere. Every schedule static-asserts against it, so a schedule that cannot launch fails to compile |
 | Build gates | root `CMakeLists.txt`, `src/ops/CMakeLists.txt`, `softmax_attention/sources.cmake`, the Qwen3.5 startup check | arch 70 takes the sm_8x path (no PDL, FP8 A8 and NVFP4 A4 stubbed) |
 | `sigmoid_approx` | `ops/common/math.cuh` | `tanh.approx` is sm_75; Volta uses `1 / (1 + exp(-x))` |
-| Decode GEMVs | `ops/linear/common/stream_gemv.cuh` (+ `stream_gemv_decode.cuh`, `Q4StreamFormat` / `Q5StreamFormat` / `Q6StreamFormat` / `Q8StreamFormat` in the row-split storage headers) | every Q4/Q5 T = 1 GEMV, routed from `launch_q4_a16_gemv`, `launch_q5_a16_gemv`, the Q4 SwiGLU pair and the Q5 residual linear; the Q6 head from `launch_q6_gemv_t1`; and T = 2..8 (speculative verification) from the Q4/Q5 `linear_add`, Q4 SwiGLU, Q6 head and Q8 sliced-K launchers. See "Decode" below. See "Decode" below |
-| Decode routes for the fused input projections and Q4 `linear_add` | `q4_q5_gdn_input_plan.cpp`, `q4_q5_attn_input_plan.cpp`, `q4_linear_add.cu` | T = 1..6 (input projections) and T = 1 (`linear_add`) take their GEMV/SIMT schedules instead of the emulated small-T `mma` |
+| Decode GEMVs | `ops/linear/common/stream_gemv.cuh` (+ `stream_gemv_decode.cuh`, `Q4StreamFormat` / `Q5StreamFormat` / `Q6StreamFormat` / `Q8StreamFormat` in the row-split storage headers) | every Q4/Q5 T = 1 GEMV, routed from `launch_q4_a16_gemv`, `launch_q5_a16_gemv`, the Q4 SwiGLU pair and the Q5 residual linear; the Q6 head from `launch_q6_gemv_t1`; and T = 2..8 (speculative verification) from the Q4/Q5 `linear_add`, Q4 SwiGLU, Q6 head and Q8 sliced-K launchers. See "Decode" below |
+| Decode routes for the fused input projections and Q4 `linear_add` | `q4_q5_gdn_input_routes.h`, `q4_q5_attn_input_routes.h`, `q4_linear_add.cu` | T = 1..6 (input projections) and T = 1 (`linear_add`) take their GEMV/SIMT schedules instead of the emulated small-T `mma` |
 
 The mma emulations accumulate in FP32 (INT32 for the integer shapes) exactly as the instruction
 does, so results match the hardware up to summation order. `mma_f16_acc16` rounds once at the end
@@ -79,7 +86,8 @@ The model's weight floor at 879 GB/s is 17.4 ms per token (`tools/perf_model.py`
 but the 27B calls the fused ops (`gdn_input_proj`, `attn_input_proj`, `linear_add`) whose plans
 kept their sm_86 routes: emulated small-T `mma` at T = 1, compute-bound at ~6.5 TFLOP/s because a
 T = 1 tile still pays for 16 padded columns. Those were ~43 of 67 ms per token. Each plan now has a
-`NINFER_SM70` table that sends decode to the GEMV/SIMT schedule it already had.
+V100 table (`q4_q5_gdn_input_routes.h`, `q4_q5_attn_input_routes.h`) that sends decode to the GEMV/SIMT
+schedule it already had.
 
 **Why the GEMVs needed their own kernel.** With `mma` gone, the Q4/Q5 GEMVs ran at 35-61% of the
 read rate. They are instruction-bound on Volta, not memory-bound: every weight went through an
@@ -1394,3 +1402,19 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    408-435 at 8): `sparse_moe`'s small-T route (2-46 tokens) costs about the same per token from eight tokens
    up on this card. Next: a V100 small-T MoE route that shares expert reads across tokens (the grouped prefill
    route's floor is 20 tokens, tuned on an RTX 5090).
+
+### D128 attention and rotary embedding
+
+The uniform `--kv-dtype k8i4` cache for the [128,32,2] attention profile uses
+unrotated INT8 keys and packed signed INT4 values in the normalized-Hadamard basis. The merge
+(or the FP16 tensor-core path's output conversion) rotates each output row back. At batch one, global attention
+with up to eight query columns and at most 8192 reserved visible keys consumes
+the packed pages directly. The single-column gated operation rounds attention
+to BF16 before applying the sigmoid gate. The specialized rotary path distributes
+the 34 heads across thread blocks for short full-dimension rotations.
+
+Set `NINFER_SM70_FLASH_D128=1` before startup to opt in to the FP16 tensor-core
+prompt path. This changes intermediate rounding. It requires batch one and global
+attention with at least 17 columns for k8i4 or 65 columns for BF16. The BF16 route
+through 64 columns retains tree verification masks. Sliding windows retain the
+standard attention path.

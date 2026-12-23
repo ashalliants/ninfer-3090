@@ -37,7 +37,7 @@
 #include "models/dsv4/execution/expert_source.h"
 #include "models/dsv4/execution/ffn.h"
 #include "models/dsv4/model.h"
-#include "models/dsv4/program/sequence_forward.h"
+#include "models/lane_program/sequence_forward.h"
 
 #include <cuda_runtime.h>
 
@@ -50,7 +50,10 @@
 
 namespace ninfer::models::dsv4 {
 
-// ForwardCheckpoint (program/sequence_forward.h) holds the state of a sequence at one position, small (a few MiB):
+using lane_program::ForwardCheckpoint;
+using lane_program::SequenceForward;
+
+// ForwardCheckpoint (lane_program/sequence_forward.h) holds the state of a sequence at one position, small (a few MiB):
 // see AttentionState::capture.
 
 struct ForwardOptions {

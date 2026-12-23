@@ -13,10 +13,10 @@
 // the file) before the experts read it. The slots a fault takes are only ever its own evictions, never the spare
 // slots the moves below use (resident_experts.h says why).
 //
-// Which records should be in frames is qwen4_exp's LFRU policy (program/expert_cache/expert_cache.h, LfruPolicy, used
-// as it is; model-independent host code): its resident set, of capacity = frames, is the wanted set. One step per
-// bank per observed call (the bank's distinct routed experts), with a small admission budget per call so a new
-// record enters only when it outranks the one it replaces, and the wanted set moves no faster than the copies.
+// Which records should be in frames is the LFRU policy's choice (core/expert_lfru.h, shared with qwen4_exp): its
+// resident set, of capacity = frames, is the wanted set. One step per bank per observed call
+// (the bank's distinct routed experts), with a small admission budget per call so a new record enters only when it
+// outranks the one it replaces, and the wanted set moves no faster than the copies.
 //
 // Moves make the physical placement follow the wanted set, between forward calls:
 //   promote  a wanted record in a slot -> a free frame   (host-to-device copy; frees the slot when it completes)
@@ -33,7 +33,7 @@
 // Initial placement (before any route is seen): the frames are spread evenly over the banks (each bank's lowest
 // expert ids); so are the slots (each bank's next ids; every other record when they all fit), the spare slots last.
 
-#include "models/qwen4_exp/program/expert_cache/expert_cache.h"
+#include "core/expert_lfru.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -140,7 +140,7 @@ public:
     [[nodiscard]] Fault fault(std::uint32_t key, std::span<const std::uint64_t> routed);
 
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
-    [[nodiscard]] const qwen4_exp::expert_cache::LfruPolicy& policy() const noexcept { return policy_; }
+    [[nodiscard]] const LfruPolicy& policy() const noexcept { return policy_; }
 
 private:
     void recheck(std::uint32_t key);
@@ -148,8 +148,8 @@ private:
     std::uint32_t banks_ = 0, experts_ = 0, frames_ = 0, slots_ = 0;
     bool partial_ = false;
     ExpertPlacementOptions options_;
-    qwen4_exp::expert_cache::LfruPolicy policy_;
-    qwen4_exp::expert_cache::LfruPolicy::Step step_;
+    LfruPolicy policy_;
+    LfruPolicy::Step step_;
     std::vector<std::int32_t> frame_of_, slot_of_; // per key: -1 when not there
     std::vector<std::int32_t> slot_key_;           // per slot: its record, -1 when free
     std::vector<std::uint8_t> referenced_;         // per slot: observed or faulted since the clock hand passed

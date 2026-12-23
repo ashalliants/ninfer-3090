@@ -4,6 +4,7 @@
 // contracts. Decode, small-T, prompt, split-KV, and kernel selection remain private production
 // implementation details and never enter this benchmark's dispatch or output schema.
 
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/kv_cache_append.h"
 
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,7 +39,6 @@ constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 
 enum class Entry : std::uint8_t { Append, Cached, Both };
 enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, D128H32Kv2, D128H32Kv2Swa, All };
-enum class KvChoice : std::uint8_t { Bf16, Int8, Fp8, Rk8V4, Rk4V4, Nvfp4, K8V4, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
@@ -57,14 +58,19 @@ constexpr float kGlimmerScale = 3.87F / 11.313708498984761F;
 
 constexpr Geometry kH24Kv4{"d256-h24-kv4", 256, 24, 4, 0.0625F, 0};
 constexpr Geometry kH16Kv2{"d256-h16-kv2", 256, 16, 2, 0.0625F, 0};
-// Glimmer's 13 global layers and its 39 sliding-window layers (window 2048). BF16 KV only.
+// Glimmer's 13 global layers and its 39 sliding-window layers (window 2048). BF16 or K8I4 KV.
 constexpr Geometry kD128H32Kv2{"d128-h32-kv2", 128, 32, 2, kGlimmerScale, 0};
 constexpr Geometry kD128H32Kv2Swa{"d128-h32-kv2-swa2048", 128, 32, 2, kGlimmerScale, 2048};
+
+bool supports_storage(bool d128, KvCacheStorage storage) {
+    if (d128) { return storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value; }
+    return storage != KvCacheStorage::Int8KeyInt4Value;
+}
 
 struct Options {
     Entry entry             = Entry::Both;
     GeometryChoice geometry = GeometryChoice::All;
-    KvChoice kv             = KvChoice::All;
+    std::optional<KvCacheStorage> kv; // unset: every format
     Execution execution     = Execution::Graph;
     CacheMode cache         = CacheMode::Cold;
     PageMapping mapping     = PageMapping::Identity;
@@ -117,7 +123,7 @@ struct Result {
                  "[--entry append|cached|both] "
                  "[--geometry d256-h24-kv4|d256-h16-kv2|d128-h32-kv2|d128-h32-kv2-swa2048|all "
                  "(the two D256 geometries)] "
-                 "[--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|all] [--batch B,...] [--tokens W,...] "
+                 "[--kv-dtype FORMAT|all] [--batch B,...] [--tokens W,...] "
                  "[--context L,...] [--row-contexts L0,...] [--valid-columns V0,...] "
                  "[--table-rows R0,...] "
                  "[--envelope-max N] "
@@ -192,24 +198,10 @@ Options parse_options(int argc, char** argv) {
                       "d128-h32-kv2-swa2048, or all");
         } else if (argument == "--kv-dtype") {
             const std::string_view value(next("--kv-dtype requires a value"));
-            if (value == "bf16")
-                options.kv = KvChoice::Bf16;
-            else if (value == "int8")
-                options.kv = KvChoice::Int8;
-            else if (value == "fp8")
-                options.kv = KvChoice::Fp8;
-            else if (value == "rk8v4")
-                options.kv = KvChoice::Rk8V4;
-            else if (value == "rk4v4")
-                options.kv = KvChoice::Rk4V4;
-            else if (value == "nvfp4")
-                options.kv = KvChoice::Nvfp4;
-            else if (value == "k8v4")
-                options.kv = KvChoice::K8V4;
-            else if (value == "all")
-                options.kv = KvChoice::All;
-            else
-                usage("--kv-dtype expects bf16, int8, fp8, rk8v4, rk4v4, nvfp4, k8v4, or all");
+            options.kv = ninfer::find_kv_format(value);
+            if (!options.kv && value != "all") {
+                usage(("--kv-dtype expects " + ninfer::kv_format_names() + "|all").c_str());
+            }
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--batch") {
@@ -318,10 +310,11 @@ Options parse_options(int argc, char** argv) {
             usage("B>1 only supports W<=16");
         }
     }
-    if ((options.geometry == GeometryChoice::D128H32Kv2 ||
-         options.geometry == GeometryChoice::D128H32Kv2Swa) &&
-        options.kv != KvChoice::Bf16) {
-        usage("the d128-h32-kv2 geometries take --kv-dtype bf16 (their only registered cache)");
+    const bool d128 = options.geometry == GeometryChoice::D128H32Kv2 ||
+                      options.geometry == GeometryChoice::D128H32Kv2Swa;
+    if (options.kv && options.geometry != GeometryChoice::All &&
+        !supports_storage(d128, *options.kv)) {
+        usage("D128 accepts bf16 and k8i4 only. K8I4 requires D128.");
     }
     if (options.entry == Entry::Cached &&
         std::any_of(options.batches.begin(), options.batches.end(),
@@ -330,7 +323,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.profile &&
         (options.entry == Entry::Both || options.geometry == GeometryChoice::All ||
-         options.kv == KvChoice::All || options.batches.size() != 1 || options.tokens.size() != 1 ||
+         !options.kv || options.batches.size() != 1 || options.tokens.size() != 1 ||
          (options.row_contexts.empty() && options.contexts.size() != 1) ||
          options.execution == Execution::Both || options.cache == CacheMode::Both)) {
         usage("--profile requires one entry, geometry, dtype, B, W, row profile, execution, and "
@@ -605,26 +598,6 @@ private:
 
 const char* entry_name(Entry entry) { return entry == Entry::Append ? "append" : "cached"; }
 
-const char* storage_name(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::BFloat16:
-        return "bf16";
-    case KvCacheStorage::Int8Group64:
-        return "int8";
-    case KvCacheStorage::Fp8E4M3Row256:
-        return "fp8";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rk4v4";
-    case KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
-}
-
 const char* execution_name(Execution execution) {
     return execution == Execution::Eager ? "eager" : "graph";
 }
@@ -757,7 +730,7 @@ void report(const Result& result) {
         "B=%d W=%d contexts=%s valid=%s rows=%s envelope=[%u,%u] "
         "workspace=%9zu peak=%9zu nodes=%zu calls=%d median=%10.3f us min=%10.3f us p95=%10.3f us "
         "logical_payload=%8.1f GB/s physical_payload=%8.1f GB/s math=%7.2f TFLOP/s\n",
-        entry_name(result.entry), result.geometry.name, storage_name(result.storage),
+        entry_name(result.entry), result.geometry.name, ninfer::kv_format_name(result.storage),
         mapping_name(result.mapping), execution_name(result.execution), cache_name(result.cache),
         result.batch, result.tokens, result.row_contexts.c_str(), result.valid_columns.c_str(),
         result.table_rows.c_str(), result.envelope.min_visible_keys,
@@ -788,7 +761,7 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
               "envelope_min,envelope_max\n";
     for (const Result& result : results) {
         output << entry_name(result.entry) << ',' << result.geometry.name << ','
-               << storage_name(result.storage) << ',' << mapping_name(result.mapping) << ','
+               << ninfer::kv_format_name(result.storage) << ',' << mapping_name(result.mapping) << ','
                << execution_name(result.execution) << ',' << cache_name(result.cache) << ','
                << result.batch << ',' << result.tokens << ',' << result.row_contexts << ','
                << result.valid_columns << ',' << result.table_rows << ',' << result.workspace_bytes
@@ -832,7 +805,7 @@ void profile(Case& data, Entry entry, const Geometry& geometry, KvCacheStorage s
     std::printf(
         "PROFILE entry=%s geometry=%s kv=%s mapping=%s dispatch=public execution=%s cache=%s "
         "B=%d W=%d contexts=%.*s valid=%.*s rows=%.*s graph_calls=%d\n",
-        entry_name(entry), geometry.name, storage_name(storage), mapping_name(options.mapping),
+        entry_name(entry), geometry.name, ninfer::kv_format_name(storage), mapping_name(options.mapping),
         execution_name(execution), cache_name(cache), batch, width,
         static_cast<int>(contexts.size()), contexts.data(), static_cast<int>(valid_columns.size()),
         valid_columns.data(), static_cast<int>(table_rows.size()), table_rows.data(),
@@ -852,24 +825,14 @@ std::vector<Geometry> selected_geometries(GeometryChoice choice) {
     if (choice == GeometryChoice::H16Kv2) { return {kH16Kv2}; }
     if (choice == GeometryChoice::D128H32Kv2) { return {kD128H32Kv2}; }
     if (choice == GeometryChoice::D128H32Kv2Swa) { return {kD128H32Kv2Swa}; }
-    return {kH24Kv4, kH16Kv2};
+    return {kH24Kv4, kH16Kv2, kD128H32Kv2};
 }
 
-std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
-    if (choice == KvChoice::Bf16) { return {KvCacheStorage::BFloat16}; }
-    if (choice == KvChoice::Int8) { return {KvCacheStorage::Int8Group64}; }
-    if (choice == KvChoice::Fp8) { return {KvCacheStorage::Fp8E4M3Row256}; }
-    if (choice == KvChoice::Rk8V4) { return {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64}; }
-    if (choice == KvChoice::Rk4V4) { return {KvCacheStorage::RotatedLloyd4KeyInt4Value}; }
-    if (choice == KvChoice::Nvfp4) { return {KvCacheStorage::Nvfp4Group16}; }
-    if (choice == KvChoice::K8V4) { return {KvCacheStorage::Fp8KeyNvfp4Value}; }
-    return {KvCacheStorage::BFloat16,
-            KvCacheStorage::Int8Group64,
-            KvCacheStorage::Fp8E4M3Row256,
-            KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
-            KvCacheStorage::RotatedLloyd4KeyInt4Value,
-            KvCacheStorage::Nvfp4Group16,
-            KvCacheStorage::Fp8KeyNvfp4Value};
+std::vector<KvCacheStorage> selected_storages(std::optional<KvCacheStorage> choice) {
+    if (choice) { return {*choice}; }
+    std::vector<KvCacheStorage> all;
+    for (const ninfer::KvFormat& format : ninfer::kKvFormats) { all.push_back(format.storage); }
+    return all;
 }
 
 struct RowProfile {
@@ -948,6 +911,7 @@ int main(int argc, char** argv) {
             options.row_contexts.empty() ? options.contexts : std::vector<std::int32_t>{0};
         for (const Geometry& geometry : geometries) {
             for (const KvCacheStorage storage : storages) {
+                if (!supports_storage(geometry.head_dim == 128, storage)) { continue; }
                 for (const std::int32_t batch : options.batches) {
                     for (const std::int32_t context : context_profiles) {
                         for (const std::int32_t tokens : options.tokens) {

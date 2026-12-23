@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/card_profile.h"
 #include "ninfer/object_store.h"
 
 #include <array>
@@ -76,86 +77,11 @@ enum class KvCacheStorage : std::uint8_t {
     // group-64 FP16 scale, paired with rk8v4's packed signed int4 group-32 value plane. Opt-in
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
+    // k8i4: plain (unrotated) INT8 keys over group-64 FP16 scales with a packed signed int4
+    // plane of Hadamard-rotated values over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
+    // Opt-in through --kv-dtype k8i4.
+    Int8KeyInt4Value,
 };
-
-// A per-layer KV cache (--kv-dtype rk4v4x8,int8x8): the storage of each full-attention layer of the
-// text model, in model order, as runs of FORMATxCOUNT. Only the INT8 family (int8, rk8v4, rk4v4)
-// mixes: its formats share one plane set and one kernel family. The MTP layer's cache stays int8.
-// A spec whose layers all agree is that plain format (parse_kv_layer_spec returns one entry).
-// Opt-in and lossy like its members; see docs/serving.md.
-inline constexpr std::size_t kMaximumKvLayerSpecLayers = 1024;
-
-[[nodiscard]] inline const char* kv_layer_format_name(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::Int8Group64: return "int8";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return "rk8v4";
-    case KvCacheStorage::RotatedLloyd4KeyInt4Value: return "rk4v4";
-    default: throw std::invalid_argument("a per-layer KV spec mixes only int8, rk8v4 and rk4v4");
-    }
-}
-
-// True when text is a per-layer spec (it names a count), so callers can tell it from a plain dtype.
-[[nodiscard]] inline bool is_kv_layer_spec(std::string_view text) {
-    return text.find('x') != std::string_view::npos;
-}
-
-// The layers a per-layer spec names, one storage each, or a single entry when every layer agrees.
-// Throws std::invalid_argument on anything else.
-[[nodiscard]] inline std::vector<KvCacheStorage> parse_kv_layer_spec(std::string_view text) {
-    const auto bad = [&](const char* why) {
-        return std::invalid_argument("invalid per-layer --kv-dtype '" + std::string(text) + "': " + why +
-                                     " (expected runs FORMATxCOUNT of int8, rk8v4 or rk4v4, e.g. rk4v4x8,int8x8)");
-    };
-    std::vector<KvCacheStorage> layers;
-    std::string_view rest = text;
-    while (true) {
-        const std::size_t comma = rest.find(',');
-        const std::string_view run = rest.substr(0, comma);
-        const std::size_t x = run.rfind('x');
-        if (x == std::string_view::npos || x == 0 || x + 1 == run.size()) { throw bad("a run is not FORMATxCOUNT"); }
-        const std::string_view name = run.substr(0, x), count_text = run.substr(x + 1);
-        KvCacheStorage storage;
-        if (name == "int8") {
-            storage = KvCacheStorage::Int8Group64;
-        } else if (name == "rk8v4") {
-            storage = KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
-        } else if (name == "rk4v4") {
-            storage = KvCacheStorage::RotatedLloyd4KeyInt4Value;
-        } else {
-            throw bad("only int8, rk8v4 and rk4v4 mix");
-        }
-        std::size_t count = 0;
-        for (const char c : count_text) {
-            if (c < '0' || c > '9') { throw bad("a count is not a number"); }
-            count = count * 10U + static_cast<std::size_t>(c - '0');
-            if (count > kMaximumKvLayerSpecLayers) { throw bad("too many layers"); }
-        }
-        if (count == 0) { throw bad("a count is zero"); }
-        if (layers.size() + count > kMaximumKvLayerSpecLayers) { throw bad("too many layers"); }
-        layers.insert(layers.end(), count, storage);
-        if (comma == std::string_view::npos) { break; }
-        rest = rest.substr(comma + 1);
-    }
-    for (const KvCacheStorage storage : layers) {
-        if (storage != layers.front()) { return layers; }
-    }
-    return {layers.front()};
-}
-
-// The canonical spec of a per-layer list: maximal runs, e.g. "rk4v4x8,int8x8".
-[[nodiscard]] inline std::string format_kv_layer_spec(const std::vector<KvCacheStorage>& layers) {
-    std::string out;
-    for (std::size_t i = 0; i < layers.size();) {
-        std::size_t j = i;
-        while (j < layers.size() && layers[j] == layers[i]) { ++j; }
-        if (!out.empty()) { out += ','; }
-        out += kv_layer_format_name(layers[i]);
-        out += 'x';
-        out += std::to_string(j - i);
-        i = j;
-    }
-    return out;
-}
 
 enum class EnginePurpose : std::uint8_t {
     Generation,
@@ -296,6 +222,10 @@ struct SpeculativeOptions {
     // model.safetensors, incoai/Inkling-2-Mini-DFlash2), drafting in DSpark's place with the same round options
     // (--draft-tokens 1..7, --draft-min-p, --dspark-adaptive, --speed fast). Empty: no such drafter.
     std::string draft_model;
+    // The front end chose `backend` for a user who named none (artifact_default_mtp_drafts): startup drops it, instead of
+    // refusing or slowing down, where the drafter would not fit beside what the model needs. Kept last, so that
+    // {backend, draft_tokens} initializers keep their meaning.
+    bool backend_by_default = false;
 };
 
 // Any --mtp-batch-drafts setting (auto, off or a list), whether from the command line or set directly.
@@ -436,8 +366,16 @@ struct ContextStoreOptions {
     // Host RAM the background writer may hold: images queued for it, the one being written and the
     // buffer kept for the next export. An image that does not fit is not copied out (an idle one is
     // streamed once the Engine has nothing to run, which needs no such RAM). Unset: chosen by the
-    // model (Qwen3.8-Flash-Next and Qwen4: what the RAM ledger spares, at most 2 GiB; others 2 GiB).
+    // model (Qwen3.8-Flash-Next and Qwen4: what the RAM ledger spares, at most 2 GiB). The other
+    // models cannot stream an image, so for them unset means no such bound, only the queue's own
+    // limits: a session deeper than a bound could never be stored.
     std::optional<std::uint64_t> buffer_bytes;
+    // The most RAM the store holds while the Engine serves, on top of the Host tier: images on
+    // their way to the disk (within buffer_bytes), stored sessions being read back, and the
+    // buffers kept for the next of either. A session that does not fit is not written, or waits
+    // to be read. Unset: 16 GiB. Models without a RAM plan also leave the machine 1 GiB.
+    // Restoring at start-up and the last writes at shutdown hold one image at a time besides.
+    std::optional<std::uint64_t> memory_bytes;
     // Upper bound on the time spent restoring sessions into the cache at start-up, and on how long
     // a request waits for its stored session to be read back.
     std::chrono::seconds restore_budget{120};
@@ -971,20 +909,12 @@ struct ModelSuspendOptions {
 // it is not a quality trade there -- +0.007% perplexity against the A16 reference on a V100, 7.6x
 // faster -- and the integer routes it replaces run emulated mma; elsewhere it is the int8 trade
 // and stays opt-in. Keyed on the build's target, which every in-tree consumer of this header shares.
-#if defined(NINFER_SM70)
-inline constexpr bool kPrefillCublasDefault = true;
-#else
-inline constexpr bool kPrefillCublasDefault = false;
-#endif
+inline constexpr bool kPrefillCublasDefault = kCardProfile.prefill_cublas;
 
 // Whether EngineOptions::verify_a8 starts on: the int8-activation dp4a streaming GEMV exists only
 // in sm_70 builds (ops/linear/common/stream_dp4a.cuh), where it keeps speculative verify widths at
 // the cost of the weight stream; the setting is inert elsewhere.
-#if defined(NINFER_SM70)
-inline constexpr bool kVerifyA8Default = true;
-#else
-inline constexpr bool kVerifyA8Default = false;
-#endif
+inline constexpr bool kVerifyA8Default = kCardProfile.verify_a8;
 
 struct EngineOptions {
     std::filesystem::path artifact_path;
@@ -2580,7 +2510,8 @@ struct LoadSummary {
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
     // KV value centring in effect (EngineOptions::kv_value_means): the means' digest as 16 hex
-    // digits, empty when off. Part of the context-store binding.
+    // digits, then "-h256" where the cache stores the centred values Hadamard-rotated (Qwen; Inkling-2
+    // stores them as they are). Empty when off. An opaque identity: part of the context-store binding.
     std::string kv_value_means_digest;
     // Conditions of this load the operator should know about (a model running with reduced quality,
     // say). The application's startup renderer logs each one as a warning once the engine is ready.

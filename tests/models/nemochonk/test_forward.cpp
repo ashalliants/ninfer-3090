@@ -323,7 +323,7 @@ int main() {
     compare(chunked, prefill, 1e-3, "prompt (5 + 7) against one chunk");
 
     // A checkpoint after the prompt replays the first decode step exactly; another slot cannot restore it.
-    dsv4::ForwardCheckpoint checkpoint;
+    ninfer::models::lane_program::ForwardCheckpoint checkpoint;
     forward.capture(0, checkpoint);
     const std::int32_t first = decode[0];
     const std::vector<float> once = download(run(forward, {&first, 1}, forward.position(0)), stream);
@@ -550,7 +550,7 @@ int main() {
 
         // Slot 0: the MTP pass changes no trunk logit, and each draft against the reference's.
         compare(download(run(mf, prompt, 0), stream), prefill, 1e-6, "MTP: prompt against file-backed");
-        dsv4::ForwardCheckpoint after_prompt;
+        ninfer::models::lane_program::ForwardCheckpoint after_prompt;
         mf.capture(0, after_prompt);
         std::vector<std::vector<float>> drafted;
         for (std::size_t i = 0; i < decode.size(); ++i) {

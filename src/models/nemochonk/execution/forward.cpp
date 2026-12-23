@@ -345,7 +345,7 @@ struct MtpLayer {
 
 // A checkpoint: one slot's GDP states at a position (every block's conv windows, then every block's recurrent
 // states, each packed densely) and, with MTP, the slot's last final hidden.
-struct NemochonkCheckpoint final : dsv4::ForwardCheckpoint::State {
+struct NemochonkCheckpoint final : lane_program::ForwardCheckpoint::State {
     DeviceBuffer gdp;
     DeviceBuffer hidden;
     std::int32_t slot = 0;
@@ -1110,7 +1110,7 @@ void Forward::read_logits(std::size_t columns, std::uint32_t domain, float* host
 
 // A slot's GDP slices: the conv windows (one per block, `gdp_block_stride` apart) and the recurrent states, each copied
 // as one 2D copy between the strided state block and the checkpoint's dense halves.
-void Forward::capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) {
+void Forward::capture(std::int32_t slot, lane_program::ForwardCheckpoint& into) {
     Impl& s = *impl_;
     if (slot < 0 || slot >= slots() || s.positions[std::size_t(slot)] < 0) { throw std::invalid_argument("nemochonk forward: capture of a slot with no valid state"); }
     auto* c = into.state_as<NemochonkCheckpoint>();
@@ -1145,7 +1145,7 @@ void Forward::capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) {
     c->owner    = &s;
 }
 
-void Forward::restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) {
+void Forward::restore(std::int32_t slot, const lane_program::ForwardCheckpoint& from) {
     Impl& s       = *impl_;
     const auto* c = from.state_as<NemochonkCheckpoint>();
     if (slot < 0 || slot >= slots() || c == nullptr || c->gdp.bytes + c->hidden.bytes != checkpoint_bytes() || c->owner != &s || c->slot != slot ||

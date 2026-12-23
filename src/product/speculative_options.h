@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/card_profile.h"
 #include "ninfer/types.h"
 
 #include <stdexcept>
@@ -9,6 +10,7 @@
 namespace ninfer::product {
 
 [[nodiscard]] inline SpeculativeBackend parse_speculative_backend(std::string_view value) {
+    if (value == "none") { return SpeculativeBackend::None; }
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash") { return SpeculativeBackend::DFlash; }
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
@@ -117,11 +119,7 @@ inline void validate_ngram_cli_options(const SpeculativeOptions& options) {
 // width, timed by the columns it verifies, narrows chat rounds itself: on a V100 structured output +18% against 3,
 // chats -0.7%, Lapilli's conv prompt -2.4% (docs/maintainer/inkling2-model.md, "Candidate picks"). Elsewhere 3, the
 // measured best before them (the RTX 3090 is not measured at 7).
-#if defined(NINFER_SM70)
-inline constexpr std::uint32_t kDSparkDefaultDraftTokens = 7;
-#else
-inline constexpr std::uint32_t kDSparkDefaultDraftTokens = 3;
-#endif
+inline constexpr std::uint32_t kDSparkDefaultDraftTokens = kCardProfile.dspark_draft_tokens;
 // --spec dspark without --draft-min-p or --dspark-adaptive: drafts stop under a drafter probability of 0.5 and each
 // round picks its draft count (+8.4% over a fixed 3 on 12 serve chats, ABBA on a V100;
 // docs/maintainer/inkling2-model.md, "Draft floor and adaptive width").
@@ -134,6 +132,7 @@ inline constexpr std::uint32_t kSpeedFastLookupMatch = 3;
 
 // What the command line set explicitly (an omitted value may take a default).
 struct SpeculativeCliGiven {
+    bool backend         = false; // --spec, `none` included
     bool draft_tokens    = false;
     bool draft_min_p     = false;
     bool dspark_adaptive = false;

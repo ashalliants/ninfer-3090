@@ -29,14 +29,17 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
   ninfer_nemochonk_tokenizer_test
+  ninfer_card_profile_test
   ninfer_chunked_reservation_test
   ninfer_stream_a8_registration_test
   ninfer_cli_dispatch_test
+  ninfer_kv_format_test
   ninfer_cli_options_test
   ninfer_context_cost_measure_test
   ninfer_context_cost_test
   ninfer_context_store_binding_test
   ninfer_context_store_test
+  ninfer_store_writer_room_test
   ninfer_cooperative_kernels_env_test
   ninfer_cuda_build_target_test
   ninfer_cuda_device_cache_test
@@ -52,20 +55,21 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_nemochonk_expert_placement_test
   ninfer_nemochonk_load_test
   ninfer_nanbeige_engine_plan_test
-  ninfer_nanbeige_artifact_test
+  ninfer_model_program_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
+  ninfer_inkling2_queue_test
+  ninfer_inkling2_request_test
   ninfer_inkling2_reasoning_loop_test
   ninfer_dsv4_frontend_real_test
   ninfer_dsv4_perf_model_test
   ninfer_qwen3_5_dsv4_tokenizer_test
   ninfer_qwen3_5_inkling2_tokenizer_test
   ninfer_qwen3_5_nanbeige_tokenizer_test
-  ninfer_expert_tier_plan_test
   ninfer_dsv4_expert_tiers_test
   ninfer_dsv4_prefix_reuse_test
   ninfer_dsv4_expert_trace_replay_test
-  ninfer_expert_extents_test
+  ninfer_expert_lfru_test
   ninfer_flash_next_perf_model_test
   ninfer_gdn_head_map_test
   ninfer_gdn_replay_records_test
@@ -81,6 +85,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_host_arena_replay_test
   ninfer_host_cache_test
   ninfer_host_timing_test
+  ninfer_host_worker_pool_test
   ninfer_http_error_handler_test
   ninfer_http_residency_routes_test
   ninfer_http_security_test
@@ -183,6 +188,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_serve_config_file_test
   ninfer_serve_soak_test
   ninfer_serve_options_test
+  ninfer_serving_profile_test
   ninfer_side_stream_delay_test
   ninfer_slots_report_test
   ninfer_stderr_logging_check_test

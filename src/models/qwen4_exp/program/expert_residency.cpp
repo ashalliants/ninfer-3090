@@ -486,23 +486,16 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
     ++round_;
     commands_.clear();
     for (std::uint32_t layer = 0; layer < layers_; ++layer) {
-        group_.clear();
-        const std::int32_t* ids = routes + static_cast<std::size_t>(layer) * route_stride_;
-        for (std::size_t i = 0; i < used; ++i) {
-            const auto expert = static_cast<std::uint32_t>(ids[i]);
-            if (expert >= experts_ || seen_[expert]) { continue; }
-            seen_[expert] = 1;
-            group_.push_back(layer * experts_ + expert);
-        }
+        distinct_expert_keys({routes + static_cast<std::size_t>(layer) * route_stride_, used}, layer, experts_, seen_,
+                             group_);
         for (const auto key : group_) {
-            seen_[key - layer * experts_] = 0;
             ++stats_.routed;
             if (table[key] >= 0) { ++stats_.hits; }
         }
         if (homes_) {
             // An expert held only in VRAM may leave only when its layer has a slot for its write-back.
             const partial::Residency::Score score = [this](std::uint32_t key) { return controller_->policy().score(key); };
-            const expert_cache::LfruPolicy::Admissible gate = [&](std::uint32_t key) {
+            const LfruPolicy::Admissible gate = [&](std::uint32_t key) {
                 return homes_->reserve_eviction(key, &score);
             };
             controller_->on_route(group_, round_, commands_, per_layer_budget, nullptr, &gate);
@@ -783,8 +776,8 @@ std::uint32_t ExpertResidency::refill(cudaStream_t compute, std::span<const std:
     if (homes_) {
         eligible = [this](std::uint32_t key) { return homes_->in_ram(key); };
     }
-    const auto keys = expert_cache::select_refill_keys(controller_->policy(), controller_->free_frames(), first,
-                                                       unused_too || homes_ != nullptr, eligible);
+    const auto keys = select_refill_keys(controller_->policy(), controller_->free_frames(), first,
+                                         unused_too || homes_ != nullptr, eligible);
     const std::uint32_t loaded = keys.empty() ? 0 : controller_->seed(keys, {}, commands_);
     issue_loads(compute); // with any load commands_ already held (a give-back's queued experts)
     return loaded;
