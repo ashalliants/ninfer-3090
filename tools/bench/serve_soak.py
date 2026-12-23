@@ -29,7 +29,9 @@ It exits non-zero when any of these happened (exit codes: 0 clean, 1 findings, 2
   - a server queue (/v1/load requests.queue_total > 0) that sits behind an idle lane (/slots) for
     --stall-seconds;
   - resident memory that grew by more than --rss-growth-mib over the last half of the run;
-  - a server that stopped answering its sampling endpoints (3 rounds in a row), or a bug in the sampler.
+  - a server that stopped answering its sampling endpoints (3 rounds in a row; a run that ends on an
+    unanswered round keeps sampling until the server answers or the third round fails), or a bug in the
+    sampler.
 
 Ctrl-C cancels what is in flight and writes a partial report (exit 2 unless it already holds findings).
 
@@ -69,6 +71,7 @@ KINDS = ("chat", "cancel", "near", "over", "oversize", "image")
 # Kinds that cost a lot (a context-sized prefill, a 384 MiB body) are rationed per run.
 RATIONED = ("near", "over", "oversize")
 WEIGHTS = {"chat": 0.70, "cancel": 0.13, "near": 0.03, "over": 0.04, "oversize": 0.01, "image": 0.09}
+LOST_ROUNDS = 3   # sampling rounds in a row with no endpoint answering: the server is gone
 EXIT_CLEAN, EXIT_FINDINGS, EXIT_USAGE = 0, 1, 2
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
                ".gif": "image/gif"}
@@ -656,7 +659,7 @@ class Soak:
             sample["failed"] = sum(1 for r in self.requests if r.done and r.outcome == "failed")
             self.samples.append(sample)
         self.sample_failures = self.sample_failures + 1 if reached == 0 else 0
-        if self.sample_failures >= 3 and not self.server_lost:
+        if self.sample_failures >= LOST_ROUNDS and not self.server_lost:
             self.server_lost = True
             print("server stopped answering /v1/load, /metrics and /slots; ending the run", flush=True)
             self.stop.set()
@@ -719,9 +722,26 @@ class Soak:
                 if all(r.done for r in self.requests):
                     break
             time.sleep(0.05)
-        sampler.join(timeout=args.sample_seconds + 5)
-        self.guarded(self.sample_once)
+        try:
+            self.final_samples(sampler)
+        except KeyboardInterrupt:
+            self.interrupted = True
         return self.report(started_wall)
+
+    def final_samples(self, sampler: threading.Thread) -> None:
+        """Take the closing sample; if the server does not answer it, go on until that is a verdict.
+
+        A server that dies late leaves fewer than LOST_ROUNDS unanswered rounds by the end of the run,
+        because a round can be slow: Windows takes 2 s to refuse each connection, so 6 s a round.
+        """
+        # Wait for the round in progress (its reads have --timeout-seconds), so that two rounds never
+        # overlap and count as two in a row. After Ctrl-C, do not hold the report up for it.
+        sampler.join(timeout=self.args.sample_seconds + 5 if self.interrupted else None)
+        for _ in range(LOST_ROUNDS):
+            self.guarded(self.sample_once)
+            if self.interrupted or not 0 < self.sample_failures < LOST_ROUNDS:
+                break
+            time.sleep(self.args.sample_seconds)
 
     def report(self, started_wall: float) -> dict[str, Any]:
         args = self.args
