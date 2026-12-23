@@ -17,8 +17,8 @@ Host code reads every choice that differs between the cards from `include/ninfer
 column limits and which route comes first, one table for the V100 and one for the RTX 3090. Both tables, and
 both branches of code that reads them, compile in every build, and `ninfer_card_profile_test` checks both in
 the host-only CI job. To change a V100 choice, edit `kVoltaProfile`; a choice only one card needs is a new field with a
-value for each. Two places still choose with `#if defined(NINFER_SM70)`: device code whose instructions one
-card lacks, and the causal and packed attention wrappers.
+value for each. Only device code whose instructions one card lacks, and the launchers of kernels only one
+card builds, still choose with `#if defined(NINFER_SM70)`.
 
 | Piece | Where | What it does on sm_70 |
 |---|---|---|

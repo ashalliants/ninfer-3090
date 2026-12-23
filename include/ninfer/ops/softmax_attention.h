@@ -247,20 +247,19 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                               Tensor& out, DeviceExecutionView execution);
 
-#if defined(NINFER_SM70)
 /**
  * Single-token global [128,32,2] K8I4 append and attention with a sigmoid gate.
  * The gate is a separate contiguous BF16 tensor shaped like q, disjoint from out.
  * Round attention to BF16 before multiplying by sigmoid(gate), then store BF16.
  * One sequence, up to 8192 visible keys. Masked output is zero. Same workspace,
  * cache writes and launch count as the corresponding ungated append.
+ * Only on cards whose CardProfile::gated_attention_decode is set; it throws elsewhere.
  */
 void gated_attention_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
                             const Tensor& positions, const Tensor& valid_columns,
                             const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
                             CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                             Tensor& out, DeviceExecutionView execution);
-#endif
 
 /**
  * Read-only single-sequence causal attention over an already populated cache.

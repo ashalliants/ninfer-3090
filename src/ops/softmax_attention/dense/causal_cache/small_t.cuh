@@ -3,6 +3,7 @@
 // Quantized-cache split-KV scaffolding: layout helpers, split policies and the
 // INT8 reducer. BF16 templates own their geometry, policy and merge in bf16/.
 
+#include "ninfer/card_profile.h"
 #include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
@@ -74,16 +75,12 @@ __device__ __forceinline__ bool causal_valid_q_head(int kv_head, int q_head) {
 // sm_70 halves every tier. There the partial kernel's QK runs on emulated mma in one producer warp
 // per CTA while the other warps wait at a barrier, so a CTA's time is set by that serial chain and
 // shorter splits (more CTAs, each with less of it) win until the grid fills the card.
+inline constexpr int kCausalSmallTSplitDivisor = kCardProfile.small_t_split_divisor;
 struct CausalSmallTSplitTiers {
-#if defined(NINFER_SM70)
-    static constexpr int kDivisor = 2;
-#else
-    static constexpr int kDivisor = 1;
-#endif
-    static constexpr int kKeysUpTo4096   = 64 / kDivisor;
-    static constexpr int kKeysUpTo8198   = 128 / kDivisor;
-    static constexpr int kKeysUpTo16390  = 256 / kDivisor;
-    static constexpr int kKeysBeyond     = 480 / kDivisor;
+    static constexpr int kKeysUpTo4096   = 64 / kCausalSmallTSplitDivisor;
+    static constexpr int kKeysUpTo8198   = 128 / kCausalSmallTSplitDivisor;
+    static constexpr int kKeysUpTo16390  = 256 / kCausalSmallTSplitDivisor;
+    static constexpr int kKeysBeyond     = 480 / kCausalSmallTSplitDivisor;
 };
 
 // The small-T partial kernels (small_t_i8/fp8/k8v4/nvfp4.cuh) stage their split's physical page
