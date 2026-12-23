@@ -1,3 +1,4 @@
+#include "artifact/fixture.h"
 #include "product/speculative_options.h"
 #include "ninfer/kv_format.h"
 #include "serve/generation_service.h"
@@ -5,6 +6,7 @@
 #include "serve/props.h"
 #include "serve/serve_config_file.h"
 #include "serve/serve_options.h"
+#include "serve/serving_profile.h"
 #include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
@@ -18,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -172,10 +175,9 @@ int cli_overrides_file() {
 
 int bool_without_negation_errors() {
     int failures = 0;
-    const std::string vision = config_file("vision.json", R"({"vision": true})");
-    failures += check(refusal({"ninfer-serve", "model.ninfer", "--config", vision,
-                               "--no-vision"}) ==
-                          vision + ": \"vision\" is set and has no command-line override",
+    const std::string cors = config_file("cors.json", R"({"cors": true})");
+    failures += check(refusal({"ninfer-serve", "model.ninfer", "--config", cors, "--no-cors"}) ==
+                          cors + ": \"cors\" is set and has no command-line override",
                       "config: a switch the command line cannot negate was not refused");
     const std::string thinking = config_file("no-thinking.json", R"({"no-thinking": true})");
     failures += check(refusal({"ninfer-serve", "model.ninfer", "--config", thinking,
@@ -183,9 +185,9 @@ int bool_without_negation_errors() {
                           thinking + ": \"no-thinking\" is set and has no command-line override",
                       "config: a negation the command line cannot undo was not refused");
     // Without the file the same flag is an unknown argument.
-    failures += check(refusal({"ninfer-serve", "model.ninfer", "--no-vision"}) ==
-                          "unknown argument: --no-vision",
-                      "config: --no-vision changed meaning without a file");
+    failures += check(refusal({"ninfer-serve", "model.ninfer", "--no-cors"}) ==
+                          "unknown argument: --no-cors",
+                      "config: --no-cors changed meaning without a file");
     // Where the negation exists, the command line resolves it.
     const std::string autoload = config_file("autoload.json", R"({"models-autoload": true})");
     failures += check(!parse({"ninfer-serve", "--models-dir", "models", "--config", autoload,
@@ -249,7 +251,199 @@ int config_router_model_arguments() {
                  "config: router mode did not pass the file's options on to each model");
 }
 
-// The launchers' profiles (scripts/profiles/, shipped in both release archives): every file there
+// --no-X leaves out a setting the tuned settings or a file would turn on; it is not an option of its own.
+int dropped_settings() {
+    const std::string file = config_file("drop.json", R"({"vision": true, "min-p": 0.1, "max-context": 4096})");
+    const ServeOptions options =
+        parse({"ninfer-serve", "model.ninfer", "--config", file, "--no-vision", "--no-min-p"});
+    int failures = 0;
+    failures += check(!options.enable_vision && options.max_context == 4096 &&
+                          options.setting_sources.count("--min-p") == 0,
+                      "--no-X did not undo the file's option");
+    failures += check(!parse({"ninfer-serve", "model.ninfer", "--no-vision"}).enable_vision,
+                      "--no-vision was refused with nothing to drop");
+    failures += check(refusal({"ninfer-serve", "model.ninfer", "--vision", "--no-vision"}).find("cannot be combined") !=
+                          std::string::npos,
+                      "--vision and --no-vision were accepted together");
+    // Both of these are options of their own, so the later one wins.
+    const auto cublas = [](const std::vector<std::string>& words) {
+        std::vector<std::string> all{"ninfer-serve", "model.ninfer"};
+        all.insert(all.end(), words.begin(), words.end());
+        return make_engine_options(parse(all)).prefill_cublas;
+    };
+    const auto off = cublas({"--no-prefill-cublas"});
+    const auto on  = cublas({"--prefill-cublas"});
+    failures += check(on != off && cublas({"--prefill-cublas", "--no-prefill-cublas"}) == off &&
+                          cublas({"--no-prefill-cublas", "--prefill-cublas"}) == on,
+                      "--no-prefill-cublas: the later option did not win");
+    return failures;
+}
+
+// A file holding a model with measured settings: its directory is all --profile reads.
+struct TunedArtifact : ninfer::test::artifact_fixture::Fixture {
+    explicit TunedArtifact(const char* model_type) {
+        root["components"]["text"]["config"] = {{"model_type", model_type}};
+        root["components"]["mtp"]            = {{"config", {{"model_type", "unused"}}}, {"target", "text"}};
+        write(true);
+    }
+};
+
+int tuned_profile() {
+    const TunedArtifact model("qwen3_5_moe_text");
+    const std::string path = model.entry.string();
+    int failures           = 0;
+    // On by default; an option about the server rather than the engine leaves them on.
+    const ServeOptions automatic = parse({"ninfer-serve", path, "--port", "9000"});
+    failures += check(automatic.prefill_chunk == 4096 && automatic.speculative.draft_tokens == 3 && automatic.enable_vision &&
+                          automatic.port == 9000 && !automatic.tuned_settings.empty() && automatic.profile_notice.empty(),
+                      "profile: the tuned settings are not the default");
+    failures += check(automatic.setting_sources.at("--spec") == kTunedSettingsSource &&
+                          automatic.setting_sources.at("--port") == "cli",
+                      "profile: the settings' source is not recorded");
+    // A command line that shapes the engine means what it says, and the log says why.
+    const ServeOptions written = parse({"ninfer-serve", path, "--max-concurrency", "4"});
+    failures += check(written.tuned_settings.empty() && !written.enable_vision && written.max_concurrency == 4 &&
+                          written.profile_notice.find("--max-concurrency") != std::string::npos,
+                      "profile: a written-out command line gained settings");
+    const std::string shaped = config_file("shaped.json", R"({"max-context": 4096})");
+    failures += check(parse({"ninfer-serve", path, "--config", shaped}).tuned_settings.empty(),
+                      "profile: a written-out file gained settings");
+    // Asked for, they fill in around the user's options, whichever source those come from.
+    const ServeOptions asked = parse({"ninfer-serve", path, "--profile", "tuned", "--config", shaped, "--no-vision",
+                                      "--draft-tokens", "2"});
+    failures += check(asked.max_context == 4096 && asked.speculative.draft_tokens == 2 && !asked.enable_vision &&
+                          asked.prefill_chunk == 4096,
+                      "profile: a tuned setting beat one the user gave");
+    failures += check(parse({"ninfer-serve", path, "--profile", "none"}).tuned_settings.empty(), "profile: none added settings");
+
+    // Each setting can be left out without the rest being refused. A backend needs its draft count.
+    for (const char* type : {"qwen3_5_moe_text", "muse_glimmer_text", "nemochonk_text"}) {
+        const TunedArtifact each(type);
+        const std::string file = each.entry.string();
+        std::istringstream settings(parse({"ninfer-serve", file, "--profile", "tuned"}).tuned_settings);
+        for (std::string word; settings >> word;) {
+            if (word.rfind("--", 0) != 0 || word == "--draft-tokens") { continue; }
+            const std::string drop = "--no-" + word.substr(2);
+            try {
+                (void)parse({"ninfer-serve", file, "--profile", "tuned", drop});
+            } catch (const std::exception& error) {
+                failures += check(false, (std::string(type) + " " + drop + ": " + error.what()).c_str());
+            }
+        }
+    }
+    // A flag with an optional value: the words after it still count, and its value is printed.
+    const ServeOptions relaxed = parse({"ninfer-serve", path, "--profile", "tuned", "--relaxed-drafting", "0.25", "--no-vision"});
+    failures += check(!relaxed.enable_vision && relaxed.relaxed_drafting == 0.25F &&
+                          settings_json(relaxed).find("\"relaxed-drafting\": 0.25") != std::string::npos,
+                      "profile: --relaxed-drafting lost its value or the options after it");
+
+    // What --print-settings writes serves the same thing when it is read back.
+    const std::string printed = config_file("printed.json", settings_json(asked));
+    const ServeOptions again  = parse({"ninfer-serve", path, "--config", printed});
+    failures += check(settings_json(again) == settings_json(asked) && again.tuned_settings.empty(),
+                      "profile: the printed settings do not read back as the same settings");
+    failures += check(settings_json(parse({"ninfer-serve", path, "--api-key", "secret"})).find("secret") == std::string::npos,
+                      "profile: the API key was printed");
+
+    const TunedArtifact other("inkling2_text");
+    failures += check(parse({"ninfer-serve", other.entry.string()}).tuned_settings.empty(),
+                      "profile: a model without measured settings gained some");
+    failures += check(refusal({"ninfer-serve", other.entry.string(), "--profile", "tuned"}).find("without measured settings") !=
+                          std::string::npos,
+                      "profile: tuned was accepted for a model without measured settings");
+    failures += check(refusal({"ninfer-serve", path, "--profile", "fast"}) == "--profile takes auto, tuned or none",
+                      "profile: an unknown profile was accepted");
+    return failures;
+}
+
+// --prefer: a setting shared by several models applies where the model can use it.
+int preferences() {
+    int failures = 0;
+    const std::vector<std::string> shared{"--profile", "tuned", "--prefer", "spec=mtp", "--prefer", "draft-tokens=2",
+                                          "--prefer", "model-suspend", "--prefer", "sleep-idle-seconds=60"};
+    const auto serve = [&](const std::string& file, std::vector<std::string> more = {}) {
+        std::vector<std::string> words{"ninfer-serve", file};
+        words.insert(words.end(), shared.begin(), shared.end());
+        words.insert(words.end(), more.begin(), more.end());
+        return parse(words);
+    };
+    const TunedArtifact moe("qwen3_5_moe_text");
+    const std::string path  = moe.entry.string();
+    const ServeOptions used = serve(path);
+    failures += check(used.speculative.backend == ninfer::SpeculativeBackend::Mtp && used.speculative.draft_tokens == 2 &&
+                          used.suspend.enabled && used.sleep_idle_seconds == 60 && used.unused_preferences.empty(),
+                      "prefer: a setting the model can use was not applied");
+    // This Glimmer file has no MTP drafter; a preference for one leaves the model's own settings.
+    TunedArtifact glimmer("muse_glimmer_text");
+    glimmer.root["components"].erase("mtp");
+    glimmer.root["components"]["dflash2"] = {{"config", {{"model_type", "unused"}}}, {"target", "text"}};
+    glimmer.write(true);
+    const ServeOptions other = serve(glimmer.entry.string());
+    failures += check(other.speculative.backend == ninfer::SpeculativeBackend::DFlash2 && other.speculative.draft_tokens == 15 &&
+                          other.unused_preferences.size() == 2 &&
+                          other.unused_preferences[0] == "left out spec=mtp: this model file has no mtp drafter",
+                      "prefer: a missing drafter did not leave the tuned one");
+    // An option given outright wins, in a file too, and a file can hold preferences.
+    failures += check(serve(path, {"--spec", "none"}).speculative.backend == ninfer::SpeculativeBackend::None,
+                      "prefer: it beat an option given outright");
+    const std::string file = config_file("prefer.json", R"({"prefer": ["draft-tokens=1", "model-suspend"], "spec": "mtp"})");
+    const ServeOptions from_file = parse({"ninfer-serve", path, "--config", file});
+    failures += check(from_file.suspend.enabled && from_file.speculative.draft_tokens == 1, "prefer: a file's preferences were lost");
+    failures += check(from_file.setting_sources.at("--model-suspend") == file && used.setting_sources.at("--model-suspend") == "cli",
+                      "prefer: the source of a preference is wrong");
+    // One that depends on another setting is left out without it, instead of failing the start.
+    const auto alone = [](const std::string& artifact, const std::string& preference) {
+        return parse({"ninfer-serve", artifact, "--profile", "tuned", "--prefer", preference});
+    };
+    const ServeOptions sleep = alone(path, "sleep-idle-seconds=60");
+    failures += check(sleep.sleep_idle_seconds == 0 && sleep.unused_preferences.size() == 1, "prefer: idle sleep without suspend");
+    const TunedArtifact nemochonk("nemochonk_text");
+    const ServeOptions count = alone(nemochonk.entry.string(), "draft-tokens=2");
+    failures += check(count.speculative.draft_tokens == 0 && count.max_concurrency == 4 && count.unused_preferences.size() == 1,
+                      "prefer: a draft count with nothing to draft with");
+    // Under the default profile too: a preference leaves the tuned settings on.
+    const ServeOptions automatic = parse({"ninfer-serve", path, "--prefer", "draft-tokens=2", "--prefer", "model-suspend"});
+    failures += check(automatic.speculative.draft_tokens == 2 && automatic.suspend.enabled && automatic.prefill_chunk == 4096 &&
+                          automatic.unused_preferences.empty() && automatic.profile_notice.empty(),
+                      "prefer: it turned the tuned settings off");
+    const ServeOptions no_count = parse({"ninfer-serve", path, "--profile", "none", "--prefer", "spec=mtp"});
+    failures += check(no_count.speculative.backend == ninfer::SpeculativeBackend::None && no_count.unused_preferences.size() == 1,
+                      "prefer: a drafter without a draft count");
+    failures += check(alone(path, "draft-tokens=2").speculative.draft_tokens == 2, "prefer: a draft count for the tuned drafter was lost");
+    failures += check(settings_json(used).find("prefer") == std::string::npos &&
+                          settings_json(used).find("\"model-suspend\": true") != std::string::npos,
+                      "prefer: the printed settings are not the ones in force");
+    // No mix of them stops a model from starting, whatever it holds and whichever profile is on.
+    const std::vector<std::string> every{"spec=mtp", "spec=dflash2", "spec=none", "draft-tokens=2", "model-suspend", "sleep-idle-seconds=60"};
+    for (const char* type : {"qwen3_5_moe_text", "muse_glimmer_text", "nemochonk_text", "inkling2_text"}) {
+        const TunedArtifact each(type);
+        for (const char* profile : {"auto", "tuned", "none"}) {
+            if (std::string_view(profile) == "tuned" && std::string_view(type) == "inkling2_text") { continue; } // refused by itself
+            for (unsigned mix = 0; mix < 1U << every.size(); ++mix) {
+                std::vector<std::string> words{"ninfer-serve", each.entry.string(), "--profile", profile};
+                for (std::size_t i = 0; i < every.size(); ++i) {
+                    if ((mix >> i & 1U) != 0) { words.insert(words.end(), {"--prefer", every[i]}); }
+                }
+                const std::string refused = refusal(words);
+                if (!refused.empty()) {
+                    std::string what = std::string("prefer: ") + type;
+                    for (std::size_t i = 2; i < words.size(); ++i) { what += " " + words[i]; }
+                    failures += check(false, (what + ": " + refused).c_str());
+                }
+            }
+        }
+    }
+    // A router leaves the choice to each model.
+    const std::vector<std::string> passed = parse({"ninfer-serve", "--models-dir", "models", "--prefer", "spec=mtp"}).model_arguments;
+    failures += check(passed == std::vector<std::string>{"--prefer", "spec=mtp"}, "prefer: a router did not pass it on");
+    for (const char* wrong : {"vision", "spec", "spec=", "model-suspend=on"}) {
+        failures += check(refusal({"ninfer-serve", path, "--prefer", wrong}).find("--prefer") != std::string::npos,
+                          "prefer: a malformed preference was accepted");
+    }
+    return failures;
+}
+
+// The launchers' fixed profiles (scripts/profiles/, shipped in both release archives): every file there but launcher-flags.txt
 // is a JSON profile with at least one option, and every key in it is a serve option this parser
 // takes, so a typo or a renamed flag fails here instead of at a user's first start.
 int shipped_profiles_parse() {
@@ -260,6 +454,7 @@ int shipped_profiles_parse() {
     if (std::filesystem::is_directory(directory)) {
         for (const auto& entry : std::filesystem::directory_iterator(directory)) {
             const std::string name = entry.path().filename().string();
+            if (name == "launcher-flags.txt") { continue; } // the launchers' list of settings, not a profile
             if (!entry.is_regular_file() || entry.path().extension() != ".json") {
                 std::cerr << "shipped profiles: " << name << " is not a .json file\n";
                 ++failures;
@@ -797,6 +992,9 @@ int main() {
     const ServeOptions k8v4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    const ServeOptions k8i4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8i4"});
+    failures += check(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value,
+                      "--kv-dtype k8i4 did not select asymmetric K8I4 KV");
     {
         // A per-layer INT8-family spec: runs FORMATxCOUNT in layer order, canonicalised by
         // format_kv_layer_spec, with the MTP cache at int8; a uniform spec is the plain format.
@@ -897,6 +1095,25 @@ int main() {
                       "--max-concurrency 1 was not recorded as given");
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).max_concurrency_given,
                       "--max-concurrency was recorded as given when it was not");
+    // Without --spec a model's own default (NemoChonk's MTP drafts) may apply; --spec none is speculation refused, and
+    // --speed fast does not override it.
+    {
+        const auto none = parse({"ninfer-serve", "model.ninfer", "--spec", "none"});
+        failures += check(none.spec_given && none.speculative.backend == ninfer::SpeculativeBackend::None &&
+                              make_engine_options(none).speculative.backend == ninfer::SpeculativeBackend::None,
+                          "--spec none did not mean no speculation");
+        failures += check(!parse({"ninfer-serve", "model.ninfer"}).spec_given, "--spec was recorded as given when it was not");
+        const auto one = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "1"})).speculative;
+        failures += check(one.backend == ninfer::SpeculativeBackend::None && !one.backend_by_default, "an unreadable artifact drafts by default");
+        for (const auto& args : {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "none", "--draft-tokens", "2"},
+                                 std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "none", "--speed", "fast"}}) {
+            bool refused = false;
+            try {
+                (void)parse(args);
+            } catch (const std::invalid_argument&) { refused = true; }
+            failures += check(refused, "--spec none was accepted with an option that drafts");
+        }
+    }
     for (const char* n : {"0", "17"}) {
         bool refused = false;
         try {
@@ -1816,6 +2033,13 @@ int main() {
         failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", "cache",
                                     "--context-store-buffer-mib", "99999999"}),
                           "an out-of-range --context-store-buffer-mib was accepted");
+        failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--context-store", "store",
+                                                     "--context-store-memory-mib", "8192"}))
+                                  .context_store.memory_bytes == std::uint64_t{8} << 30U,
+                          "--context-store-memory-mib does not reach the Engine");
+        failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", "store",
+                                    "--context-store-memory-mib", "0"}),
+                          "--context-store-memory-mib 0 was accepted");
     }
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", ""}),
                       "an empty --context-store was accepted");
@@ -2491,6 +2715,9 @@ int main() {
     failures += cli_overrides_file();
     failures += bool_without_negation_errors();
     failures += sources_recorded();
+    failures += dropped_settings();
+    failures += tuned_profile();
+    failures += preferences();
     failures += config_relative_paths_follow_cwd();
     failures += config_router_model_arguments();
     failures += shipped_profiles_parse();

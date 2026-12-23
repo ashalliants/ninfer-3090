@@ -276,17 +276,17 @@ int main() {
 
         ninfer::EngineOptions plain;
         plain.max_concurrency = 2;
-        const auto base       = ninfer::runtime::normalize_engine_options(plain);
+        const auto base       = ninfer::runtime::normalize_engine_options(plain, ninfer::runtime::ModelProgram::Qwen3_5);
         ninfer::EngineOptions with_graft = plain;
         with_graft.grafts.push_back(source);
-        const auto grown = ninfer::runtime::normalize_engine_options(with_graft);
+        const auto grown = ninfer::runtime::normalize_engine_options(with_graft, ninfer::runtime::ModelProgram::Qwen3_5);
         failures += check(*grown.context_cache.device_state_slots ==
                               *base.context_cache.device_state_slots + 1,
                           "a direct graft was not counted in the Device state pool");
 
         const auto rejected = [](ninfer::EngineOptions options) {
             try {
-                (void)ninfer::runtime::normalize_engine_options(std::move(options));
+                (void)ninfer::runtime::normalize_engine_options(std::move(options), ninfer::runtime::ModelProgram::Qwen3_5);
             } catch (const std::invalid_argument&) { return true; }
             return false;
         };

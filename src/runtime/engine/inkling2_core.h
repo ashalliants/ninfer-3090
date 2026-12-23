@@ -96,14 +96,27 @@ public:
 private:
     void worker();
     void fail_queued_locked(const char* why); // with mutex_ held
-    void run(Job& job);
-    // max_concurrency > 1: the scheduler (worker_batched) and one request's steps in its slot.
-    struct Active;
-    void worker_batched();
+    // The result's fields an admission sets, whether the request then runs or not.
+    void open_result(Job& job, std::chrono::steady_clock::time_point began);
+    // Counts a request that never ran; throws QueueTimeout when it expired, else its result is a cancelled one.
+    void abandon(Job& job, bool expired);
+    // Ends the queued requests that expired or were cancelled. The worker calls it at every token, prefill chunk and
+    // batched round, so a long request does not make the ones behind it hold their queue places.
+    void sweep_queue();
+    struct Active; // one request in its slot
+    void run(const std::shared_ptr<Job>& held); // max_concurrency 1: one request, whole
+    void worker_batched(); // max_concurrency > 1: the scheduler over every slot
+    // One request's steps, for run() and worker_batched() alike.
     bool start(Active& a);                       // admission to the first prefill chunk; false when already finished
+    void find_prefix(Active& a);                 // the reused prefix place() then loads; nothing else touches the pool between
     void place(Active& a);                       // the slot's state for the prompt: a reused prefix loaded, or reset
+    void select_slot(const Active& a);
     bool prefill_step(Active& a);                // one chunk; false when finished (cancelled)
-    bool commit(Active& a, TokenId next, bool injected); // a chosen token; false when the request is finished
+    void cancel_prefill(Active& a);              // counts it and marks the result cancelled
+    void begin_decode(Active& a);                // the prompt is in: what choosing and committing tokens needs
+    bool join_batch(Active& a);                  // worker_batched: the first token, or a preempted request's next; false when finished
+    // A token chosen after `position` forwarded ones; false when the request is finished.
+    bool commit(Active& a, TokenId next, bool injected, std::int64_t position);
     void finish(Active& a);                      // the result and the job's end, after its last token
     void end_job(Job& job, std::exception_ptr error, std::uint32_t lane); // marks it done; reports a fault
     void release_stream() noexcept; // the programs, then the stream they run on
@@ -159,8 +172,5 @@ private:
     std::array<std::chrono::steady_clock::time_point, kMaximumInkling2Concurrency> lane_first_token_{};
     std::thread thread_;
 };
-
-// True when the artifact's text component is Inkling-2.
-[[nodiscard]] bool artifact_is_inkling2(const std::filesystem::path& artifact) noexcept;
 
 } // namespace ninfer::runtime

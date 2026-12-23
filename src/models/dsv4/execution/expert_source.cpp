@@ -3,18 +3,12 @@
 #include "models/dsv4/execution/expert_source.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
-#include <functional>
-#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace ninfer::models::dsv4 {
 namespace {
@@ -54,92 +48,6 @@ using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
 } // namespace
-
-// Persistent threads that run the n jobs of one call (the calling thread works too).
-class FileExpertSource::ReadPool {
-public:
-    explicit ReadPool(std::uint32_t threads) {
-        try {
-            for (std::uint32_t t = 1; t < threads; ++t) { workers_.emplace_back([this] { loop(); }); }
-        } catch (...) { // a std::thread destroyed joinable terminates: stop and join the ones already started
-            shutdown();
-            throw;
-        }
-    }
-    ~ReadPool() { shutdown(); }
-    void run(std::size_t n, const std::function<void(std::size_t)>& job) {
-        if (workers_.empty() || n < 2) {
-            for (std::size_t i = 0; i < n; ++i) { job(i); }
-            return;
-        }
-        {
-            std::lock_guard lock(mutex_);
-            job_   = &job;
-            n_     = n;
-            next_  = 0;
-            busy_  = workers_.size();
-            error_ = nullptr;
-            ++generation_;
-        }
-        wake_.notify_all();
-        drain();
-        std::unique_lock lock(mutex_);
-        done_.wait(lock, [this] { return busy_ == 0; });
-        if (error_) { std::rethrow_exception(error_); }
-    }
-
-private:
-    void shutdown() {
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        wake_.notify_all();
-        for (auto& w : workers_) {
-            if (w.joinable()) { w.join(); }
-        }
-    }
-    void drain() {
-        for (;;) {
-            const std::size_t i = next_.fetch_add(1);
-            if (i >= n_) { return; }
-            try {
-                (*job_)(i);
-            } catch (...) {
-                std::lock_guard lock(mutex_);
-                if (!error_) { error_ = std::current_exception(); }
-                next_ = n_;
-            }
-        }
-    }
-    void loop() {
-        std::uint64_t seen = 0;
-        for (;;) {
-            {
-                std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
-                if (stop_) { return; }
-                seen = generation_;
-            }
-            drain();
-            {
-                std::lock_guard lock(mutex_);
-                --busy_;
-            }
-            done_.notify_one();
-        }
-    }
-
-    std::vector<std::thread> workers_;
-    std::mutex mutex_;
-    std::condition_variable wake_, done_;
-    const std::function<void(std::size_t)>* job_ = nullptr;
-    std::size_t n_ = 0, busy_ = 0;
-    std::atomic<std::size_t> next_{0};
-    std::uint64_t generation_ = 0;
-    bool stop_                = false;
-    std::exception_ptr error_;
-};
 
 ResidentExpertSource::ResidentExpertSource(std::span<const ExpertBank> banks, std::uint32_t experts)
     : banks_(banks.begin(), banks.end()), experts_(experts) {
@@ -200,7 +108,7 @@ FileExpertSource::FileExpertSource(const artifact::Reader& reader, std::span<con
         // A non-blocking stream: the caller's stream may be the legacy default stream, which would serialize with it.
         cuda_require(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking), "cudaStreamCreate");
         cuda_require(cudaEventCreateWithFlags(&ids_event_, cudaEventDisableTiming), "cudaEventCreate");
-        pool_ = std::make_unique<ReadPool>(options_.read_threads);
+        if (const std::uint32_t helpers = options_.read_threads - 1; helpers > 0) { pool_ = std::make_unique<HostWorkerPool>(helpers, helpers); }
         if (options_.trace_path.empty()) {
             if (const char* env = std::getenv("NINFER_DSV4_EXPERT_TRACE")) { options_.trace_path = env; }
         }
@@ -356,7 +264,7 @@ std::vector<std::uint8_t> FileExpertSource::route(std::uint32_t layer, const std
     stats_.hits = stats_.vram_hits + stats_.ram_hits;
     t0          = Clock::now();
     try {
-        pool_->run(reads.size(), [&](std::size_t i) {
+        run_indexed(pool_.get(), reads.size(), [&](std::size_t i) {
             auto* destination = reinterpret_cast<std::byte*>(cache_host_ + static_cast<std::uint64_t>(reads[i].slot) * slot_bytes_);
             reader_.read_into(bank.artifact_offset + static_cast<std::uint64_t>(reads[i].expert) * bank.record_stride,
                               std::span<std::byte>(destination, static_cast<std::size_t>(bank.record_stride)));

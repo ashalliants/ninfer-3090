@@ -250,11 +250,17 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 | `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
 | `run glimmer15` | Meta's Muse Glimmer 1.5 30B: DFlash2 15/7 with n-gram copies, 64K context, text only; `NINFER_CONCURRENCY=N` serves N requests at once (`NINFER_SPEC=none`: up to 134,144 tokens, slower decode) |
+| `run glimmer15-uncensored` | The same model and settings with an [uncensoring LoRA](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) on every request; `"lora": ""` in a request gets the original model |
 | `run nemochonk` | **Preview.** Mistral 5 NemoChonk-Nano-95B-A7B from the official MXFP4 weights: four requests at once, 32K context each, text only, routed experts resident in VRAM and pinned RAM (keep the model on NVMe). See [NemoChonk](#nemochonk-nano-95b-a7b-mistral-5-nano-preview-rtx-3090) |
 | `run qwen38-27b int8` | Reference profile: one user, INT8 KV (the quality default), 64K context |
 | `run qwen38-27b c8` | Reference profile: eight lanes at 8K, highest aggregate throughput |
 | `run.bat qwen38-flash-next` | **Preview, Windows.** Qwen3.8-Flash-Next from the IQ2_XS GGUF: one user, 32K, MTP speculation with the drafter artifact, images with the vision artifact; needs ~38 GiB of free host RAM (~40 with images). See [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) |
 | `run.bat qwen38-flash-next-iq3` | **Preview, Windows.** The same model from Unsloth's UD-IQ3_XXS GGUF: better text quality, about half the speed, text only; needs ~42 GiB of available host RAM and runs with `--partial-ram-residency`. See [which build](#which-flash-next-build) |
+
+The defaults are the server's own: `ninfer-serve models/qwen3_8_27b.ninfer` alone uses the same settings, which it picks
+for the model and the card. `--print-settings` shows them, and once you give an option that shapes the engine (lanes,
+context, KV, speculation) it does as you say; add `--profile tuned` to keep the rest. The launchers find the files, turn
+your `NINFER_` variables into options, and explain a failed start ([serving](docs/serving.md#tuned-settings)).
 
 Every default profile but Flash-Next's and Glimmer's serves images (vision in overlay residency, which costs about 10 MiB of
 device reservation), uses `rk4v4` KV, and backs the context cache with 8 GiB of pinned host RAM
@@ -267,7 +273,7 @@ now pins all of it too (earlier releases clamped it there to about 4.6 GiB).
 `gpubox.lan`; see [Host and Origin checks](docs/serving.md#host-and-origin-checks)) for every profile, plus `NINFER_CONTEXT`, `NINFER_CONCURRENCY`,
 `NINFER_KV_CAPACITY`, `NINFER_KV_DTYPE`, `NINFER_SPEC`, `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`,
 `NINFER_VISION`, `NINFER_HOST_CONTEXT_MIB` (8192), `NINFER_MIN_P` (0.03) and `NINFER_PRESENCE_PENALTY` (0.5) for the
-default ones; the last two are the loop guard, and `default` leaves the registered sampling preset in force. On Qwen3.8-Flash-Next those two are passed only when set, so its registered presets stay in force by default, and `NINFER_REASONING_LOOP` applies there too. Other serving flags are opt-in overrides too: `NINFER_AUTO_HOST_CACHE=on`, `NINFER_MAX_OUTPUT_TOKENS`, `NINFER_MLP_A8_DECODE=on`, `NINFER_CONTEXT_STORE` and `NINFER_REASONING_LOOP=stop|conclude` (listed with their caps at the top of `run.sh` / `run.bat`). Any other `ninfer-serve` flag works the same way as `NINFER_<FLAG>` (`--cors` is `NINFER_CORS=on`, `--prefill-stall-budget-ms 40` is `NINFER_PREFILL_STALL_BUDGET_MS=40`). The reasoning-loop guard stays off unless set: it has not yet fired on a real Qwen3.8 run, and its thresholds were measured on other models ([serving](docs/serving.md#openai-chat-completions), under `--reasoning-loop`). The launchers bind `127.0.0.1`;
+default ones; the last two are the loop guard, and `default` leaves the registered sampling preset in force. On Qwen3.8-Flash-Next those two are passed only when set, so its registered presets stay in force by default, and `NINFER_REASONING_LOOP` applies there too. Other serving flags are opt-in overrides too: `NINFER_AUTO_HOST_CACHE=on`, `NINFER_MAX_OUTPUT_TOKENS`, `NINFER_MLP_A8_DECODE=on`, `NINFER_CONTEXT_STORE` and `NINFER_REASONING_LOOP=stop|conclude`. Any other `ninfer-serve` flag works the same way as `NINFER_<FLAG>` (`--cors` is `NINFER_CORS=on`, `--prefill-stall-budget-ms 40` is `NINFER_PREFILL_STALL_BUDGET_MS=40`). The reasoning-loop guard stays off unless set: it has not yet fired on a real Qwen3.8 run, and its thresholds were measured on other models ([serving](docs/serving.md#openai-chat-completions), under `--reasoning-loop`). The launchers bind `127.0.0.1`;
 `NINFER_HOST=0.0.0.0` exposes the server to the LAN, **unauthenticated**. On Windows,
 `set NINFER_SPEC=mtp && run.bat qwen38-27b`; on Linux, `NINFER_SPEC=mtp ./run.sh qwen38-27b`.
 
@@ -510,7 +516,7 @@ with the unquantized model. How its files are made, including the one place the 
 A later session measured a batch of opt-in speed options from #383 ("Basalt learnings") against
 off, each on an RTX 3090, ABBA A/B, 12 repetitions: `--prefill-cpu-share 0.4` is the clear win on
 prefill (+15.47% median, every repetition faster); `--moe-gate-up-registers` the best decode-side
-gain (+2.49%). The launchers' tuned configuration (`scripts/profiles/qwen38-flash-next-tuned.json`, plus `--mtp-joint-acceptance` and `--gdn-async-commit`, which they add with `--spec mtp`) turns on every option that
+gain (+2.49%). The tuned settings (`--profile tuned`, which the launchers use) turns on every option that
 measured as a confirmed win or wash; the full per-option table, including the regressions left off
 (`--ngram-prefetch`, `--cpu-verify-misses`, `--hc-int8`, `--ggml-decode-mma`), is in
 [docs/performance.md](docs/performance.md#basalt-learnings-options-measured-relative-to-off-rtx-3090-2026-11-11)
@@ -590,7 +596,7 @@ On Bazzite and other distributions the Dockerfile is the shortest path:
   A4000 hardware.
 - Per-request prompt grafts: named phantom-KV prefixes injected by token replay or direct KV
   injection, including under MTP and DFlash2 speculation.
-- Per-request LoRA adapters on the dense models, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: PEFT adapters
+- Per-request LoRA adapters on the dense models, Muse Glimmer 1.5, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: PEFT adapters
   loaded with `--lora NAME=PATH` and selected with `"lora": "NAME"`, served beside the base model
   ([LoRA adapters](docs/serving.md#lora-adapters)). On Qwen3.8-Flash-Next and Qwen4-35B-A3B that includes output-head
   (`lm_head`) adapters such as the Qwen4-35B-A3B Multilingual-Fix LoRA.
@@ -685,8 +691,8 @@ a 24 GB card and the server can reuse fast CUDA Graphs instead of rebuilding wor
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/tree/32968213d0d64711b23333074e4a13ed751fc937) | 23.58 GiB + a 10.90 GiB n-gram volume | Unsloth's Dynamic UD-Q4_K_XL GGUF (Q4_K/Q5_K/Q6_K experts) with the MTP drafter (Qwen's 2026-12-07 update since that day; re-download an older copy), text only, measured under WSL with 32 GB of RAM with the earlier drafter (NOT RE-MEASURED with the update). See the [model card](model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md); `download-model qwen4-35b-a3b-q4-k-xl` fetches it |
 | **Qwen4-35B-A3B, UD-IQ4_XS** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/tree/e5aed9bde549e1bcf980d2ac4f7ca9fefc703494) | 19.47 GiB + a 10.90 GiB n-gram volume | Unsloth's Dynamic UD-IQ4_XS GGUF (IQ4_XS/Q4_K experts, all resident in VRAM) with the MTP drafter (Qwen's 2026-12-07 update since that day; re-download an older copy), text only, measured under WSL with 32 GB of RAM: **269.3 tok/s** with DFlash2 beside MTP, 248.6 with MTP2, 171.4 with no drafts (five-prompt greedy mean, 315 W, the earlier drafter; NOT RE-MEASURED with the update). See the [model card](model-cards/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-3090/README.md); `download-model qwen4-35b-a3b-iq4-xs` fetches it. |
 | **Qwen4-35B-A3B** (new, Tesla V100) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100/tree/ba1040f43473854ca29ca16da799b73b05ca73fe) | 39.5 GB in two files + a 21.8 GB n-gram volume + RadixArk's 0.8 GB DFlash2 drafter | Qwen's 35B-A3B MoE from Unsloth's Q8_0 GGUF, streamed from Hugging Face during conversion, with the MTP drafter (Qwen's 2026-12-07 update since that day: MTP3 alone +12% on the V100; re-download an older copy) and the vision tower (images and video, `--vision`); the download adds RadixArk's DFlash2 drafter (from their repository), which the launcher drafts with beside MTP. Linux, one request at a time (up to eight opt-in; two were measured), 1,048,576 context, 31.9 GiB of pinned host RAM for the experts. RTX 3090: NOT RUN. See the [maintainer doc](docs/maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-q8_0-gguf) |
-| **Muse Glimmer 1.5** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/tree/36da0f3a4783bcb8d763a2c7ba25631b739fd22f) | 18.25 GiB with Meta's DFlash2 drafter | Meta's 30B dense model (2026-12-18) from its INT4 QAT weights, re-encoded as Q4_K without re-rounding a code, so the artifact holds the weights as trained. With Meta's DFlash2 drafter for `--spec dflash2` (3.3x on chat), its wide projections at Q4_K. Text only, BF16 KV, one or several requests at once. KL divergence 0.0008 against an FP32 reference of the same weights. See the [maintainer doc](docs/maintainer/glimmer-model.md) |
-| **NemoChonk-Nano-95B-A7B** (preview, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090/tree/cf8e8183b97d1158ed2d73a0025a08dcf0506689) | 55.69 GiB in two files | Mistral 5 Nano Preview (95.2B total, 6.7B active) from Mistral's official MXFP4 checkpoint, converted losslessly: the routed experts byte for byte, the MXFP8 linears as their coded values. About 6.1 GB of dense weights on the card (coded in fewer bytes at load, every value kept); the 44.6 GiB of routed experts pinned in RAM with the most-used cached in VRAM (with less RAM, each in one of the two, or partly read from the artifact). Four requests at once, text only; 62 tok/s for one stream and 105 in total for four on Windows with 64 GB of RAM. See the [model card](model-cards/NemoChonk-Nano-95B-A7B-NInfer-3090/README.md) |
+| **Muse Glimmer 1.5** (new, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/tree/36da0f3a4783bcb8d763a2c7ba25631b739fd22f) | 18.25 GiB with Meta's DFlash2 drafter | Meta's 30B dense model (2026-12-18) from its INT4 QAT weights, re-encoded as Q4_K without re-rounding a code, so the artifact holds the weights as trained. With Meta's DFlash2 drafter for `--spec dflash2` (3.3x on chat), its wide projections at Q4_K. Text only, BF16 KV or opt-in `k8i4`, one or several requests at once. Tree verification requires BF16. KL divergence 0.0008 against an FP32 reference of the same weights. See the [maintainer doc](docs/maintainer/glimmer-model.md) |
+| **NemoChonk-Nano-95B-A7B** (preview, RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090/tree/cf8e8183b97d1158ed2d73a0025a08dcf0506689) | 55.69 GiB in two files | Mistral 5 Nano Preview (95.2B total, 6.7B active) from Mistral's official MXFP4 checkpoint, converted losslessly: the routed experts byte for byte, the MXFP8 linears as their coded values. About 6.1 GB of dense weights on the card (coded in fewer bytes at load, every value kept); the 44.6 GiB of routed experts pinned in RAM with the most-used cached in VRAM (with less RAM, each in one of the two, or partly read from the artifact). Four requests at once, text only; 62 tok/s for one stream and 105 in total for four on Windows with 64 GB of RAM, or 71 tok/s when set to serve one request at a time. See the [model card](model-cards/NemoChonk-Nano-95B-A7B-NInfer-3090/README.md) |
 
 `download-model qwen38-27b`, `qwen38-27b-qad`, `bonsai2-27b`, `qwen36-35b-a3b`, `qwen36-27b`, `inkling2-mini`, `qwen4-35b-a3b`, `qwen4-35b-a3b-q4-k-xl`, `qwen4-35b-a3b-iq4-xs` or `glimmer15` (`.bat` on Windows, `.sh` on Linux)
 fetches the pinned revision into `models/` and verifies it (`download-model nemochonk` fetches NemoChonk's two files). `download-model qwen38-flash-next`
@@ -736,7 +742,9 @@ scripts/run.sh nemochonk                   # scripts\run.bat nemochonk
 The launcher serves four requests at once with 32,768 tokens of context each (`NINFER_CONCURRENCY` sets 1 to 8,
 `NINFER_CONTEXT` the context), text only, with reasoning effort (low, high, max) and tool calls as Mistral's
 template defines them. On an RTX 3090 under Windows with 64 GB of RAM it decodes **62 tok/s for one stream**
-(65 tok/s once it is answering) and **105 tok/s in total for four different questions at once**
+(65 tok/s once it is answering) and **105 tok/s in total for four different questions at once**. If you only ever send one
+request at a time, set `NINFER_CONCURRENCY=1`: the model then drafts with its own MTP layer, for **71 tok/s** on average with the same
+output, 65 to 86 by the text; `NINFER_SPEC=none` turns drafting off
 ([figures](docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22)). The model's architecture and the state of its
 support are in the [maintainer doc](docs/maintainer/nemochonk-model.md); its license is Mistral's
 [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B/blob/main/LICENSE.md),
@@ -774,6 +782,12 @@ prefill and decode batched together: 446 tok/s in all with DFlash2 (140 each), 4
 2.78k tok/s of prefill across four prompts arriving together. From three lanes the launcher drafts 7
 tokens a round, and from five it prefills in 1,024-token chunks so DFlash2 fits beside the extra lanes
 on a 24 GB card ([measurements](docs/performance.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)).
+
+`glimmer15-uncensored` in place of `glimmer15`, in both scripts, serves the same model with an 8 MB LoRA
+adapter made to remove its refusals
+([grumd0's](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA), Apache-2.0,
+downloaded from their repository). A request that sends `"lora": ""` gets the original model
+([measurements](docs/serving.md#lora-on-muse-glimmer-15)).
 
 The target verifies every token. Its verify linears read each weight once for all 16 columns on the
 int8 tensor cores, which halves a verify layer's time (up to 64 columns, so several requests verify in one batch); the drafter's wide projections run on the same
@@ -901,6 +915,10 @@ python3 -m tools.convert --recipe inkling2_gguf --device cpu \
 The design, the conversion map and every measurement are in
 [docs/maintainer/inkling2-model.md](docs/maintainer/inkling2-model.md).
 
+### MiniCPM5 D128 KV cache
+
+On the combined MiniCPM5 series, [`--kv-dtype k8i4`](docs/performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100, measured before its values were stored rotated. Shorter inputs gave mixed results.
+
 ## Performance on an RTX 3090
 
 Headline numbers; the full measurements, methods, rejected experiments and earlier baselines are in
@@ -930,7 +948,7 @@ forked as 1+2+4, each branch could be continued again and reused its whole share
 A batch of opt-in options from #383 ("Basalt learnings") were measured on an RTX 3090 (2026-11-11,
 each against the same option off, ABBA, 12 reps): **+15.47% prefill** with `--prefill-cpu-share 0.4`
 (the clear win, every repetition faster), **+2.49% decode** with `--moe-gate-up-registers` (the best
-decode-side gain). The launchers' tuned configuration (`scripts/profiles/qwen38-flash-next-tuned.json`, plus `--mtp-joint-acceptance` and `--gdn-async-commit`, which they add with `--spec mtp`) turns on every option that
+decode-side gain). The tuned settings (`--profile tuned`, which the launchers use) turns on every option that
 measured as a win or a wash; two options measured as clear regressions and stayed off
 (`--ngram-prefetch`, `--cpu-verify-misses`). [Details](docs/performance.md#basalt-learnings-options-measured-relative-to-off-rtx-3090-2026-11-11).
 
@@ -1084,11 +1102,11 @@ has the 4K and 16K points and the same sweep for the 35B-A3B, Bonsai and Qwen3.6
   0.00002, below this harness's own reproducibility — and it has the flattest decode curve on the
   27B (−4.5% from 4K to 32K).
 - **`rk4v4`** is what the launchers use, for context: 31% smaller than `rk8v4` at nearly the same
-  decode and prefill speed, for +0.13% perplexity over `int8` (+0.21% before
+  decode and prefill speed, for +0.12% perplexity over `int8` (+0.21% before
   [KV value centring](docs/maintainer/kv-value-centring.md), on by default since 2026-12). It is the format that reaches the
   native 262,144-token context on the 27B, even alongside MTP3 and the draft head.
 - **`rk8v4`** is the fastest format at a 32K cache on both the 27B (46.3 tok/s) and the 35B
-  (187.6 tok/s), 23% smaller than `int8`, for +0.08% perplexity with value centring (+0.15%
+  (187.6 tok/s), 23% smaller than `int8`, for +0.06% perplexity with value centring (+0.15%
   without).
 - **`nvfp4`** is superseded by `rk4v4`, which is 3% smaller, scores better, and decodes 16% faster
   at 32K on both models.
@@ -1111,11 +1129,12 @@ Keys keep the rotated INT8 group-64 encoding; values are stored as signed 4-bit 
 over a **group-32** scale. Values use a finer group than keys because four bits resolve a group to
 only 15 levels, so a single outlier would otherwise set the quantization step for 64 neighbours.
 Halving the value group to 32 costs one extra FP16 scale per 64 dimensions and **halves the
-perplexity penalty**, from +0.146% to +0.082%, without costing any context at the automatic-sizing
+perplexity penalty**, from +0.146% to +0.082% (both without value centring), without costing any context at the automatic-sizing
 boundary — but recovers only about 15% of the acceptance loss, because acceptance turns on exact
-token agreement rather than mean error. **Values are not rotated**: upstream's `kv_cache_append`
-contract stores values from the represented BF16 source directly, and measurement showed that is
-sufficient, so there is no inverse-rotation pass over the attention output.
+token agreement rather than mean error. The cache append stores the values it is given. On Qwen3.8-27B and
+Qwen3.6-35B-A3B, [KV value centring](docs/maintainer/kv-value-centring.md) (on by default) first
+subtracts a calibrated mean and rotates what is left, and undoes both on the attention output. With
+centring off, or on a model without means, values are stored as they are and nothing is undone.
 
 ### Lloyd-Max 4-bit keys (`rk4v4`)
 

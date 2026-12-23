@@ -455,6 +455,13 @@ int main() {
     const auto execution = device.execution_view().on_stream(nullptr);
     int failures         = 0;
 
+    for (int position : {0, 255, 8191}) {
+        for (int width : {1, 2, 3, 4, 5, 6}) {
+            failures += run_pair_case(execution, {"MiniCPM5 short", 128, 128, 1, width, 5.0e6F},
+                                      32, 2, position);
+        }
+    }
+
     // Text pair form: both registered checkpoint geometries, decode/prefill, and 1-D/MRoPE.
     for (int axes : {1, 3}) {
         for (int width : {2, 7, 16}) {

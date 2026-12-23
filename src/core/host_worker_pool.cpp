@@ -1,7 +1,10 @@
 #include "core/host_worker_pool.h"
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -112,6 +115,35 @@ HostWorkerPool::Snapshot HostWorkerPool::snapshot() const {
     std::lock_guard lock(impl_->mutex);
     return Snapshot{
         .threads = impl_->threads_count, .queued = impl_->queue.size(), .active = impl_->active};
+}
+
+void run_indexed(HostWorkerPool* pool, std::size_t count,
+                 const std::function<void(std::size_t)>& job) {
+    std::atomic<std::size_t> next{0};
+    std::mutex error_mutex;
+    std::exception_ptr error;
+    const auto fail = [&] {
+        std::lock_guard lock(error_mutex);
+        if (!error) { error = std::current_exception(); }
+        next = count;
+    };
+    const auto work = [&] {
+        try {
+            for (std::size_t i = next++; i < count; i = next++) { job(i); }
+        } catch (...) { fail(); }
+    };
+    std::vector<std::future<void>> helpers;
+    if (pool != nullptr && count > 1) {
+        const std::size_t wanted = std::min<std::size_t>(pool->snapshot().threads, count - 1);
+        // Reserved so that no submitted helper's future is lost to a failed push_back.
+        helpers.reserve(wanted);
+        try {
+            while (helpers.size() < wanted) { helpers.push_back(pool->submit(work)); }
+        } catch (...) { fail(); } // the helpers already queued use this frame: wait for them below
+    }
+    work();
+    for (const std::future<void>& helper : helpers) { helper.wait(); }
+    if (error) { std::rethrow_exception(error); }
 }
 
 } // namespace ninfer

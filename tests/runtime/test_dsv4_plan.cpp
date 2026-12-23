@@ -66,7 +66,7 @@ void options_defaults() {
     check(plan_dsv4_options(small).prefill_chunk == 100, "a chunk never exceeds the context");
     EngineOptions large = valid();
     large.prefill_chunk = 100000;
-    check(plan_dsv4_options(large).prefill_chunk == kDsv4MaxPrefillChunk, "a chunk is bounded by the forward's widest call");
+    check(plan_dsv4_options(large).prefill_chunk == kSingleLaneMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
 }
 
 void options_refusals() {
@@ -77,10 +77,12 @@ void options_refusals() {
     EngineOptions spec = valid();
     spec.speculative.backend = SpeculativeBackend::Mtp;
     check(names(refusal([&] { (void)plan_dsv4_options(spec); }), "--spec"), "speculation is refused");
-    EngineOptions lookup = valid();
-    lookup.speculative.ngram_draft_tokens = 3;
-    check(names(refusal([&] { (void)plan_dsv4_options(lookup); }), "--ngram-draft-tokens"),
-          "standalone prompt lookup is refused");
+    EngineOptions ngram = valid();
+    ngram.speculative.ngram_draft_tokens = 15;
+    check(names(refusal([&] { (void)plan_dsv4_options(ngram); }), "--ngram-draft-tokens"), "n-gram drafts are refused, not ignored");
+    EngineOptions engram = valid();
+    engram.flash_next.engram_dir = "engram";
+    check(refusal([&] { (void)plan_dsv4_options(engram); }).empty(), "--engram-dir is served");
     EngineOptions vision = valid();
     vision.enable_vision = true;
     check(names(refusal([&] { (void)plan_dsv4_options(vision); }), "--vision"), "vision is refused");
@@ -91,9 +93,6 @@ void options_refusals() {
     fit.fit_context_floor = 1024;
     check(names(refusal([&] { (void)plan_dsv4_options(fit); }), "--fit-context"), "a context fit is refused");
     // Options the route would silently ignore are refused, by the flag.
-    EngineOptions dtype = valid();
-    dtype.kv_cache      = KvCacheStorage::Int8Group64;
-    check(names(refusal([&] { (void)plan_dsv4_options(dtype); }), "--kv-dtype"), "a KV dtype is refused");
     EngineOptions host = valid();
     host.context_cache.host_capacity_bytes = 1ULL << 30;
     check(names(refusal([&] { (void)plan_dsv4_options(host); }), "--host-context-mib"), "a host context cache is refused");
@@ -164,8 +163,8 @@ void expert_vram_sizing() {
 std::vector<float> row() { return {0.0F, 1.0F, 5.0F, 4.0F, -1.0F, 5.0F}; }
 
 void context_limit() {
-    check(refusal([&] { check_dsv4_context(8192, 1048576); }).empty(), "a context inside the artifact's positions is accepted");
-    const std::string over = refusal([&] { check_dsv4_context(2000000, 1048576); });
+    check(refusal([&] { check_context_positions(kDsv4Name, 8192, 1048576); }).empty(), "a context inside the artifact's positions is accepted");
+    const std::string over = refusal([&] { check_context_positions(kDsv4Name, 2000000, 1048576); });
     check(over.find("--max-context") != std::string::npos, "a context beyond the artifact's positions is refused");
 }
 

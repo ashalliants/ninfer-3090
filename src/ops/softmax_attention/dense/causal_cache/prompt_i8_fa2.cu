@@ -5,7 +5,6 @@
 
 #include "core/device.h" // CUDA_CHECK
 #include "ops/common/math.h"
-#include "ops/kv_cache/d256_profile.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_i8_fa2.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_i8_fa2_plan.h"
 

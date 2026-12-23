@@ -248,6 +248,20 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               Tensor& out, DeviceExecutionView execution);
 
 /**
+ * Single-token global [128,32,2] K8I4 append and attention with a sigmoid gate.
+ * The gate is a separate contiguous BF16 tensor shaped like q, disjoint from out.
+ * Round attention to BF16 before multiplying by sigmoid(gate), then store BF16.
+ * One sequence, up to 8192 visible keys. Masked output is zero. Same workspace,
+ * cache writes and launch count as the corresponding ungated append.
+ * Only on cards whose CardProfile::gated_attention_decode is set; it throws elsewhere.
+ */
+void gated_attention_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
+                            const Tensor& positions, const Tensor& valid_columns,
+                            const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
+                            CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                            Tensor& out, DeviceExecutionView execution);
+
+/**
  * Read-only single-sequence causal attention over an already populated cache.
  *
  * q/out are contiguous BF16 [D,Hq,T] of a registered profile, positions is contiguous sequential
@@ -369,11 +383,12 @@ void causal_gqa_attention_cached(const Tensor& q, const Tensor& positions,
 /**
  * Non-causal grouped-query attention over persistent context plus one live query block.
  *
- * The registered profile is D=128, Hq=32, Hkv=8 (group 4), scale=1/sqrt(128), T=1..16, and
+ * Profiles use D=128 and Hq=32. Hkv=8 takes scale=1/sqrt(128) and T=1..16.
+ * Hkv=2 takes a finite positive scale and T=1..7. Both support
  * B=1..8. q/out are contiguous BF16 [128,32,T,B], query_k/query_v are contiguous BF16
- * [128,8,T,B], and context_lengths, valid_columns, and table_rows are contiguous device I32 [B].
+ * [128,Hkv,T,B], and context_lengths, valid_columns, and table_rows are contiguous device I32 [B].
  * The read-only paged BFloat16 context uses head-major BF16 K and V planes
- * [128,64,Nphysical,8].
+ * [128,64,Nphysical,Hkv].
  *
  * For row b, let L=context_lengths[b] and V=valid_columns[b]. Every live query i<V attends the
  * complete logical set consisting of context rows [0,L) followed by every temporary query K/V row

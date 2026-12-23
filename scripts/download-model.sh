@@ -64,6 +64,9 @@ set -euo pipefail
 #                    re-encoded as Q4_K unchanged, with Meta's DFlash2 drafter converted in
 #                    (WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090, recipe glimmer_1_5_int4). Text only, one
 #                    request at a time. Serve it with scripts/run.sh glimmer15.
+#   glimmer15-uncensored  glimmer15 plus an 8 MB LoRA adapter that removes most refusals
+#                    (grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA, Apache-2.0). Serve it with
+#                    scripts/run.sh glimmer15-uncensored.
 #   nemochonk        Mistral 5 NemoChonk-Nano-95B-A7B (RTX 3090, preview), 55.7 GiB in two files: the
 #                    official MXFP4 checkpoint converted losslessly, its routed experts byte for byte, with
 #                    the MTP layer (WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090, recipe nemochonk). Two
@@ -85,15 +88,20 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)\n  glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)\n  nemochonk (RTX 3090, Mistral 5 NemoChonk-Nano-95B-A7B, preview)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n  qwen4-35b-a3b (Tesla V100, Linux)\n  qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)\n  qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)\n  glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)\n  glimmer15-uncensored (glimmer15 plus an adapter that removes most refusals)\n  nemochonk (RTX 3090, Mistral 5 NemoChonk-Nano-95B-A7B, preview)\n' \
     "${0##*/}" >&2
 }
 
 # Only the qwen38-flash-next models, qwen4-35b-a3b and nemochonk have continuation parts; all but nemochonk
 # have an n-gram volume.
 # ngram_gib and ngram_title describe the volume in the messages below (Flash-Next's unless a block sets them).
-part_sizes=() part_sha256s=() ngram_name='' ngram_repo='' draft_vocab='' dflash2=''
+part_sizes=() part_sha256s=() ngram_name='' ngram_repo='' draft_vocab='' dflash2='' uncensored=''
 ngram_gib='27.1' ngram_title='Qwen3.8-Flash-Next' serve_hint=''
+# glimmer15-uncensored is the glimmer15 file plus a LoRA adapter (fetch_uncensored).
+if [ "${1:-}" = 'glimmer15-uncensored' ]; then
+  uncensored=1
+  set -- glimmer15
+fi
 case "${1:-}" in
   qwen38-27b)
     artifact='qwen3_8_27b.ninfer'
@@ -270,7 +278,7 @@ case "${1:-}" in
     revision='36da0f3a4783bcb8d763a2c7ba25631b739fd22f'
     expected_size=19597438208
     expected_sha256='1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a'
-    serve_hint='scripts/run.sh glimmer15'
+    serve_hint="scripts/run.sh glimmer15${uncensored:+-uncensored}"
     label='the Muse Glimmer 1.5 30B model (18.3 GiB)'
     tests_variable=''  # no real-model test reads this artifact yet
     ;;
@@ -477,6 +485,21 @@ fetch_dflash2() {
   printf 'Serve with:  --spec dflash2 --draft-model %s\n' "$dir"
 }
 
+# Muse Glimmer 1.5's uncensoring adapter: grumd0's rank-1 PEFT LoRA of OpenUncensored's edit (Apache-2.0),
+# fetched from their repository rather than copied into ours, into glimmer15-uncensored-lora/ beside the
+# model, where run.sh glimmer15-uncensored looks. Pinned like the model.
+fetch_uncensored() {
+  [ -n "$uncensored" ] || return 0
+  local dir="$model_dir/glimmer15-uncensored-lora" rev='4479d318f7950b5dd4d5233c4840a7b7fd1aef34'
+  owner='grumd0' repo='Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA'
+  mkdir -p -- "$dir" || return 1
+  fetch_file "$dir" adapter_config.json 1139 'b701d9abf7bcd54c2a83c849f9ea89bed21428196bb89f62c9ef4e902bbb63eb' \
+    "$rev" "the uncensoring adapter's config" adapter || return 1
+  fetch_file "$dir" adapter_model.safetensors 7804440 '2d2f3761dd0d28c0532ddc925390cab998a985851fbc390d1baa0e038818c1e0' \
+    "$rev" 'the uncensoring adapter (8 MB)' adapter || return 1
+  printf 'Uncensoring adapter ready: %s\n' "$dir"
+}
+
 # Fetches one pinned file: folder, name, size, sha256, revision, description, and kind (model, part or
 # volume). Returns non-zero unless the file ends at its final name, verified. A file already there that
 # verifies is kept without any download.
@@ -597,4 +620,5 @@ fi
 [ -z "$tests_variable" ] || printf 'Point the tests at it with:  export %s=%s\n' "$tests_variable" "$model"
 fetch_draft_vocab
 fetch_dflash2 || exit 1
+fetch_uncensored || exit 1
 fetch_graft "$1"

@@ -152,7 +152,7 @@ void validate(const EngineOptions& options) {
     const auto refuse = [&options](const std::string& why) {
         throw std::invalid_argument(std::filesystem::path(options.artifact_path).filename().string() + ": " + why);
     };
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::Qwen4Exp);
     if (options.progress_anchor_tokens != 0) {
         refuse("does not support progress anchors: remove --progress-anchor-tokens");
     }
@@ -162,7 +162,6 @@ void validate(const EngineOptions& options) {
     if (options.max_concurrency < 1 || options.max_concurrency > 8) {
         refuse("serves 1 to 8 requests at once: use --max-concurrency 1..8");
     }
-    if (options.kv_cache != KvCacheStorage::Int8Group64) { refuse("its attention cache is INT8: use --kv-dtype int8"); }
     const auto& spec = options.speculative;
     // --spec dflash2 --draft-model DIR: a DFlash2 drafter beside MTP (models/qwen4_exp/program/dflash2_drafter.h); its
     // rounds verify through MTP's, which drafts whenever DFlash2 does not, so every MTP option applies to it too.
@@ -353,15 +352,6 @@ void validate(const EngineOptions& options) {
 } // namespace
 
 void validate_qwen4_exp_options(const EngineOptions& options) { validate(options); }
-
-bool artifact_is_qwen4_exp(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::qwen4_exp::is_qwen4_exp(reader);
-    } catch (...) {
-        return false;
-    }
-}
 
 namespace {
 

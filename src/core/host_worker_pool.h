@@ -49,4 +49,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Runs job(0) .. job(count - 1), each once, on the calling thread and at most count - 1 of the
+// pool's; a null pool runs them all on the calling thread. Returns when no job is running. The
+// first exception stops the jobs not yet started and is rethrown. Not for use from one of the
+// pool's own threads: it would wait for helpers queued behind itself.
+void run_indexed(HostWorkerPool* pool, std::size_t count,
+                 const std::function<void(std::size_t)>& job);
+
 } // namespace ninfer

@@ -67,7 +67,7 @@ API key blank.
 | `ninfer_bench.exe` | throughput benchmark against the public Engine route |
 | `download-model.bat` | pinned, resumable artifact downloads with verification |
 | `run.bat` | serving profiles: `run.bat <model> [profile]`, or double-click it to pick a model |
-| `profiles/` | each profile's fixed flags, as `ninfer-serve --config` files that `run.bat` passes |
+| `profiles/` | the `int8` and `c8` sets, and the list of options the launcher passes on |
 | `*.dll` | the FFmpeg and libcurl runtime dependencies, and NVIDIA's cuBLAS (`cublas64_12.dll`, `cublasLt64_12.dll`) |
 | `NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
 | `LICENSE` | NInfer's licence (Apache-2.0) |
@@ -84,9 +84,9 @@ space-separated, each passed as `--allowed-host`). The default (`tuned`) profile
 
 | profile | also reads |
 |---|---|
-| `run.bat qwen38-27b` | `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_DTYPE`, `NINFER_SPEC` (`dflash2`, `mtp`, `none`), `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_VISION`, `NINFER_VISION_RESIDENCY`, `NINFER_HOST_CONTEXT_MIB` (pinned host RAM for the context cache, default 8192), `NINFER_FALLBACK` (`off` makes the profile's context exact instead of fitting it to free GPU memory) |
+| `run.bat qwen38-27b` | `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_DTYPE`, `NINFER_SPEC` (`dflash2`, `mtp`, `none`), `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_VISION`, `NINFER_VISION_RESIDENCY`, `NINFER_HOST_CONTEXT_MIB` (pinned host RAM for the context cache, default 8192), `NINFER_FALLBACK` (`off` makes the profile's context exact instead of fitting it to free GPU memory); `NINFER_PRINT_SETTINGS=on` prints the settings and stops |
 | `run.bat qwen36-35b-a3b` | the same, except `NINFER_SPEC` is `mtp` or `none` |
-| `run.bat qwen38-27b int8`, `run.bat qwen38-27b c8` | nothing further; every serving flag is fixed |
+| `run.bat qwen38-27b int8`, `run.bat qwen38-27b c8` | the same; one you set replaces the fixed value |
 | `download-model.bat <model>` | `NINFER_MODEL_DIR`; `NINFER_NGRAM_DIR` (qwen38-flash-next: the folder for the n-gram volume, skipping the question) |
 
 > `NINFER_HOST=0.0.0.0` exposes the server to your network **unauthenticated**. The launchers bind

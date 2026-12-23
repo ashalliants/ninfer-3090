@@ -677,6 +677,10 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   prompt that repeats a checklist in its reasoning: 2,560 thinking tokens, 66.5% repeated, V100) under conclude, stop,
   an exact-fit limit and one token less, solo and at 4 slots, with the same tokens and loop report either way.
 
+- What a chosen token does to its request (stop tokens and strings, one tool call at a time, the thinking budget's and
+  the loop guard's close, the output and context limits) is one function for both decode paths, in
+  `runtime/engine/inkling2_request.h`. `ninfer_inkling2_request_test` runs it on the CPU with a fake decoder.
+
 **Execution** (`Inkling2Core`).
 - One worker thread takes requests in submission order. Each request:
   - resets the `TextProgram`;
@@ -690,7 +694,9 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   min-p, then top-p. Temperature 0 is argmax, lowest id first. A seed repeats its output.
 - The defaults follow `generation_config.json`: temperature 1, top-p 1. It sets no top-k; the default is 20,
   and a request may ask for up to 64 (top_k 0 takes 64).
-- `max_pending_requests` bounds the queue, and `pending_timeout` refuses a request that waited too long.
+- `max_pending_requests` bounds the queue, and `pending_timeout` refuses a request that waited too long. The worker
+  looks for expired and cancelled requests in the queue at every token, prefill chunk and batched round
+  (`sweep_queue`), so they do not hold their places behind a long request.
 - `--max-concurrency N` (N > 1) decodes up to N requests together ([Batched decode](#batched-decode)). There is no context
   store or suspend.
 - Prefix reuse (on unless `context_cache.enabled` is off or a request sets `allow_prefix_reuse` false): after the
@@ -1992,8 +1998,8 @@ by prompt, either way), and the 12 chats decode at 78.87-78.89 plain and 90.00-9
 ## Batched decode
 
 `--max-concurrency N` (2 to 16; default 1) runs up to N requests at once. Inkling-2 takes up to 16
-(`ninfer::kMaximumInkling2Concurrency`); every other model's route stays at 8 (`kMaximumConcurrency`), and the Engine
-refuses more there. Each request gets its own slot in the text
+(`ninfer::kMaximumInkling2Concurrency`). Qwen3.5-family models also take up to 16 (`kMaximumConcurrency`) when their
+rounds above 8 requests draft nothing; every other model stops at 8 (`kMaximumDraftingConcurrency`) or fewer. Each request gets its own slot in the text
 Program, and every decode step is one forward with one column per decoding request
 (`TextProgram::forward_batch`, `Inkling2Core::worker_batched`). The default (N = 1) is unchanged: one request at a
 time on the single-sequence decode graph, with DSpark when configured.

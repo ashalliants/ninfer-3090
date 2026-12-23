@@ -4,7 +4,6 @@ add_library(ninfer_core STATIC
   device.cu
   stage_link.cu
   host_gather.cu
-  dtype.cpp
   host_worker_pool.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp
@@ -25,7 +24,7 @@ add_library(ninfer_core STATIC
   host_flag_wait.cu
   side_stream_delay.cu
   copy_batch.cpp
-  expert_extents.cpp
+  expert_lfru.cpp
   cgroup_memory.cpp
   host_memory.cpp
   link_probe.cpp

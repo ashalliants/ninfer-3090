@@ -117,10 +117,16 @@ ninfer_add_test(ninfer_pinned_upload_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_host_worker_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_worker_pool.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_read_only_file_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_expert_extents_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_extents.cpp"
+ninfer_add_test(ninfer_expert_lfru_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_lfru.cpp"
+  NEEDS_SOURCE_DIR
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
@@ -140,10 +146,6 @@ ninfer_add_test(ninfer_host_arena_model_test
 
 ninfer_add_test(ninfer_chunked_reservation_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_chunked_reservation.cpp"
-  LIBRARIES ninfer_core)
-
-ninfer_add_test(ninfer_expert_tier_plan_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_tier_plan.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_state_store_test

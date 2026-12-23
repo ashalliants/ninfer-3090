@@ -67,7 +67,29 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 - `ops::rmsnorm` has a 256-thread CTA route for widths in (3072, 8192] that are multiples of 512, which
   takes 6656.
 
-KV is BF16 (`--kv-dtype bf16`). The D128 attention and KV append kernels have no quantized KV format yet.
+The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
+Tree verification requires BF16. The published Glimmer figures below use BF16.
+
+`k8i4` stores plain INT8 keys and int4 values rotated by the normalised order-128 Hadamard transform,
+which spreads a row's outliers over its groups of 32. The attention output is rotated back once: in
+the merge of the split routes, and in one extra pass after the tiled prompt route. On this model
+(RTX 3090, 2026-12-23, 18,423 tokens of four texts, decode window 8, KL divergence from the BF16
+cache):
+
+| `k8i4` values | KLD mean | median | p99 | same top-1 |
+|---|---|---|---|---|
+| plain (before) | 0.01314 | 0.00256 | 0.150 | 96.80% |
+| rotated | 0.00945 | 0.00167 | 0.104 | 97.43% |
+
+What else was tried, by rounding a BF16 cache in place (KLD mean against plain values, 95% block
+bootstrap range), and why it is not built:
+
+| variant | KLD against plain | |
+|---|---|---|
+| rotated values (shipped) | 0.66 (0.59-0.74) | |
+| and rotated keys | 0.57 (0.52-0.64) | every reader would rotate its queries, for about 10% |
+| and centred values | 0.60 (0.50-0.70) | needs calibrated means per model, and gating apart from the merge on a V100 |
+| 4-bit keys, best variant (centred, rotated, Lloyd-Max values) | 1.30 (1.17-1.47) | worse than `k8i4` was |
 
 ## Numerics
 
@@ -308,15 +330,36 @@ ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context
 The first is the fastest for one request; the second has the longest context. Add `--max-concurrency N`
 for N requests, and at three or more lanes `--draft-tokens 7 --adaptive-draft-tokens 0` without
 `--ngram-draft-tokens` (the launchers do). `scripts/run.sh glimmer15` and
-`run.bat glimmer15` serve them (`NINFER_SPEC=none` for the second), from
-`scripts/profiles/glimmer15-tuned-{dflash2,none}.json` plus the context fit. The published artifact is
+`run.bat glimmer15` serve them (`NINFER_SPEC=none` for the second), with the
+context fit ([settings](launcher-profiles.md#muse-glimmer-15-tuned)). The published artifact is
 [WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090)
 (`download-model glimmer15`), converted by the second command under Speculative decoding.
+
+## LoRA adapters
+
+`--lora` works as for the Qwen3.5 dense models ([mapping](qwen3_5-model.md#lora-adapters)), with these
+differences:
+
+- `o_proj` and `down_proj` update the projection's own output, before the sandwich post-norm; the Qwen
+  models have no post-norm and update the residual.
+- `q_proj` holds the query rows alone (Glimmer's gate is another module), so its `B` is not split.
+- `gate_proj` and `up_proj` are refused. `linear_swiglu` never materializes the pre-activation, and the
+  unfused route's plane would take 327 MB more at 4,096-token chunks.
+
+The launchers' `glimmer15-uncensored` serves `glimmer15` with
+[grumd0's rank-1 adapter](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA)
+(`o_proj` and `down_proj` of all 52 layers), which `download-model glimmer15-uncensored` fetches, pinned,
+from its own repository into `glimmer15-uncensored-lora/` beside the model. [Measurements](../serving.md#lora-on-muse-glimmer-15).
+
+`ninfer_qwen3_5_glimmer_lora_real_test` (`NINFER_TEST_ARTIFACT`, `NINFER_TEST_LORA`) covers the sites and the
+prefix cache on the real model, ordinary and under DFlash2 with n-gram copies. A reused prefix moves the
+prefill's chunk boundary, so a conversation's next turn may part from its cold answer at a near-tie: the
+base model did at token 34 (0.125 nats), identically with and without an adapter loaded.
 
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- Quantized KV formats (the D128 attention kernels read BF16 only) and a sliding-window KV ring (every
+- A sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer

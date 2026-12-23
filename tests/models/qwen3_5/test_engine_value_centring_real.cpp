@@ -1,10 +1,9 @@
 // KV value centring on the real dense model (GPU). NINFER_TEST_ARTIFACT is a Qwen3.8-27B artifact;
 // skipped (77) without it.
 //
-//   zero       A means file of zeros: centring then subtracts and adds exactly zero, so an rk4v4
-//              Engine's greedy tokens must equal the uncentred Engine's bit for bit, on the plain
-//              decode route and under MTP (the verify forward). This pins the wiring: every write
-//              of the text cache and every read of the output goes through it, under CUDA graphs.
+//   wiring     A centred rk4v4 cache, with zero means and with the bundled ones, scores a text like a
+//              BF16 cache does on the prefill, decode and verify routes: every write of the text
+//              cache and every read of the output goes through the mapping.
 //   bundled    "auto" on rk4v4 finds the means shipped for qwen3.8-27b and reports them; CUDA
 //              graphs on and off give the same tokens; an int8 cache is not centred.
 //   refusals   A means file of another geometry, and a means file beside a capture, are refused.
@@ -36,6 +35,13 @@ constexpr std::uint32_t kHeadDim = 256;
 const std::string kPrompt =
     "Write a short paragraph about why lighthouses were built on rocky coasts, and what replaced "
     "their keepers.";
+
+const std::string kScoredText =
+    "Lighthouses were built on rocky coasts because ships could not see the rocks at night or in "
+    "fog. A keeper lived in the tower, trimmed the lamp, wound the clockwork that turned the lens "
+    "and wrote down the weather. In the twentieth century electric lamps, automatic fog signals "
+    "and radio beacons did that work without anyone there, and satellite navigation later told "
+    "every ship its own position. Many of the towers are still lit, but few people live in them.";
 
 struct TempDir {
     fs::path path;
@@ -139,27 +145,51 @@ bool refuses(Construct&& construct) {
     return false;
 }
 
-int zero_scenario(const char* artifact, const fs::path& zero) {
-    int failures = 0;
-    for (const bool mtp : {false, true}) {
-        const char* label = mtp ? " under MTP" : "";
-        std::vector<ninfer::TokenId> plain;
-        {
-            ninfer::Engine engine(
-                options(artifact, ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value, "off", mtp));
-            failures += check(engine.load_summary().kv_value_means_digest.empty(),
-                              "an uncentred Engine reported a means digest");
-            plain = run(engine);
+// The scores of `tokens` by every way the text layers run: the prefill pass, the decode step, and
+// the speculative verify forward.
+std::vector<std::vector<float>> scores(const char* artifact, ninfer::KvCacheStorage kv,
+                                       const std::string& means, int& failures) {
+    constexpr std::uint32_t kWindow = 4;
+    ninfer::EngineOptions o         = options(artifact, kv, means);
+    o.purpose                       = ninfer::EnginePurpose::CausalScoring;
+    o.scoring_decode_window         = kWindow;
+    ninfer::Engine engine(std::move(o));
+    const ninfer::LoadSummary load = engine.load_summary();
+    const bool centred             = means != "off";
+    failures += check(load.kv_value_means_digest.empty() != centred,
+                      "the means digest does not say whether the cache is centred");
+    failures += check(notes_mention(load, "KV value centring: 16 attention layers") == centred,
+                      "the startup notes do not say whether the cache is centred");
+    const std::vector<ninfer::TokenId> tokens = engine.tokenize_text(kScoredText);
+    using Phase = ninfer::ScoringOptions::Phase;
+    std::vector<std::vector<float>> out;
+    for (const ninfer::ScoringOptions& route :
+         {ninfer::ScoringOptions{Phase::Prefill, 1}, ninfer::ScoringOptions{Phase::Decode, 1},
+          ninfer::ScoringOptions{Phase::Decode, static_cast<int>(kWindow)}}) {
+        out.push_back(engine.score_tokens(tokens, 16, route, nullptr));
+    }
+    return out;
+}
+
+// A centred rk4v4 cache scores like a full-size one, on every route and with any means: the
+// stored values and the output are mapped by exact inverses, so a write or a read that missed the
+// mapping would score nonsense, not differ by a rounding.
+int wiring_scenario(const char* artifact, const fs::path& zero) {
+    int failures        = 0;
+    const auto expected = scores(artifact, ninfer::KvCacheStorage::BFloat16, "off", failures);
+    for (const std::string& means : {zero.string(), std::string("auto")}) {
+        const auto got = scores(artifact, ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value, means,
+                                failures);
+        for (std::size_t route = 0; route < expected.size(); ++route) {
+            double error = 0.0;
+            for (std::size_t i = 0; i < expected[route].size(); ++i) {
+                error += std::abs(got[route][i] - expected[route][i]);
+            }
+            error /= static_cast<double>(expected[route].size());
+            std::cout << "route " << route << ", means " << means << ": mean |dlogp| " << error
+                      << '\n';
+            failures += check(error < 0.15, "a centred cache scores unlike a full-size one");
         }
-        ninfer::Engine engine(options(artifact, ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value,
-                                      zero.string(), mtp));
-        const ninfer::LoadSummary load = engine.load_summary();
-        failures += check(!load.kv_value_means_digest.empty(),
-                          std::string("a centred Engine reported no means digest") + label);
-        failures += check(notes_mention(load, "KV value centring: 16 attention layers"),
-                          std::string("the startup notes do not report the centring") + label);
-        failures += check(run(engine) == plain,
-                          std::string("zero means changed the greedy tokens") + label);
     }
     return failures;
 }
@@ -269,7 +299,7 @@ int main() {
     try {
         const TempDir dir;
         const fs::path zero = write_means(dir.path / "zero.kvmeans", kLayers, 0.0F);
-        failures += zero_scenario(artifact, zero);
+        failures += wiring_scenario(artifact, zero);
         failures += bundled_scenario(artifact);
         failures += refusal_scenario(artifact, dir);
         failures += capture_scenario(artifact, dir);

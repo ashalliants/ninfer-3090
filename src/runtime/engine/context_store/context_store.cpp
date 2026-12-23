@@ -2039,6 +2039,13 @@ std::optional<std::vector<std::uint8_t>> ContextStore::load(
     return std::nullopt;
 }
 
+std::uint64_t ContextStore::load_scratch_bytes(std::uint64_t image_bytes) const noexcept {
+    if (!options_.remote) { return 0; }
+    // Each fetcher holds one chunk: as it arrives, in a buffer that grows by doubling (old and new
+    // are both held while it does), and then also decompressed.
+    return 3 * std::min<std::uint64_t>(image_bytes, kFetchThreads * options_.chunk_bytes);
+}
+
 std::vector<ContextStore::Info> ContextStore::list() const {
     std::scoped_lock lock(mutex_);
     std::vector<Info> out;

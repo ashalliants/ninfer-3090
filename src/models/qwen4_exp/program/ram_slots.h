@@ -98,7 +98,7 @@ public:
     // Moves a resident key to `frame` during a pool shrink (keeps its RAM state unchanged).
     void relocate(ExpertKey key, std::uint32_t frame);
 
-    // The eviction gate (expert_cache::LfruPolicy's `evictable`): whether the key may leave VRAM now.
+    // The eviction gate (LfruPolicy's `evictable`): whether the key may leave VRAM now.
     // It may when it is not in VRAM or has a RAM copy, or when its layer has a slot for its write-back:
     // a free one not yet reserved, else one reclaimed now from the layer's VRAM resident with a copy
     // that `score` ranks highest (lowest key without one), which then lives only in VRAM. Approved
@@ -107,7 +107,7 @@ public:
     // further VRAM-only keys of that layer are refused in O(1), without searching it again.
     using Score = std::function<double(ExpertKey)>;
     [[nodiscard]] bool reserve_eviction(ExpertKey key, const Score* score = nullptr);
-    // The gate's classes (expert_cache::LfruPolicy::set_gate_classes): 2 * layer + 1 for a key held
+    // The gate's classes (LfruPolicy::set_gate_classes): 2 * layer + 1 for a key held
     // only in VRAM (refused exactly when its layer has no slot to give, which lasts the step), else
     // 2 * layer (always approved). gate_classes() of them.
     [[nodiscard]] std::uint32_t gate_class(ExpertKey key) const {

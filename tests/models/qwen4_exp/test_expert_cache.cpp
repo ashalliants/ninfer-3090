@@ -1,33 +1,25 @@
 // Adapted from Infernix a3edb450 tests/models/qwen4_exp/test_expert_cache.cpp (Apache-2.0).
-// Modified for NInfer-3090: NInfer's namespace and source-directory macro; the expert cache it
-// tests is lifted unchanged (its lending, landing and tier gates stay covered though this
-// fork's Program does not use them yet).
+// Modified for NInfer-3090: NInfer's namespace; the LFRU policy's cases are in
+// tests/test_expert_lfru.cpp.
 
 // Host expert cache of Qwen3.8-Flash-Next (docs/maintainer/qwen3_8-flash-next-design.md §9):
-// LFRU decisions equal tools/expert_cache_replay step for step, residency words round-trip,
-// frames are never reused while a round that may read them is in flight, and a resized pool (design
-// §19.3.7, RT8) evicts the lowest-score experts wherever they sit, moves the survivors below the new
-// top and never names a frame above it.
+// residency words round-trip, frames are never reused while a round that may read them is in flight,
+// and a resized pool (design §19.3.7, RT8) evicts the lowest-score experts wherever they sit, moves
+// the survivors below the new top and never names a frame above it.
 
 #include "models/qwen4_exp/program/expert_cache/expert_cache.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 
 #include <algorithm>
-#include <chrono>
 #include <filesystem>
 #include <cstdio>
 #include <fstream>
 #include <optional>
 #include <random>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#ifndef NINFER_SOURCE_DIR
-#    define NINFER_SOURCE_DIR "."
-#endif
 
 using namespace ninfer::models::qwen4_exp::expert_cache;
 
@@ -42,45 +34,6 @@ void check(bool ok, const char* what) {
     }
 }
 
-void test_lfru_conformance() {
-    const std::string path = std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/expert_cache/lfru_conformance.txt";
-    std::ifstream in(path);
-    if (!in) {
-        check(false, "conformance fixture readable");
-        return;
-    }
-    std::string line;
-    std::getline(in, line);
-    unsigned keys = 0, capacity = 0;
-    long hits = 0, misses = 0;
-    std::sscanf(line.c_str(), "# keys %u capacity %u hits %ld misses %ld", &keys, &capacity, &hits, &misses);
-    LfruPolicy policy(keys, capacity);
-    LfruPolicy::Step step;
-    long got_hits = 0, got_misses = 0, groups = 0, mismatches = 0;
-    while (std::getline(in, line)) {
-        std::istringstream s(line);
-        std::string token;
-        s >> token; // "G"
-        std::vector<std::uint32_t> group, victims;
-        bool after_bar = false;
-        while (s >> token) {
-            if (token == "|") {
-                after_bar = true;
-                continue;
-            }
-            (after_bar ? victims : group).push_back(static_cast<std::uint32_t>(std::stoul(token)));
-        }
-        policy.step(group, step);
-        got_hits += static_cast<long>(step.hits.size());
-        got_misses += static_cast<long>(step.misses.size());
-        if (step.victims != victims) { ++mismatches; }
-        ++groups;
-    }
-    std::printf("LFRU conformance: %ld groups, %ld mismatching steps\n", groups, mismatches);
-    check(groups > 1000 && mismatches == 0, "LFRU victims equal the replay tool's, step for step");
-    check(got_hits == hits && got_misses == misses, "LFRU hit and miss totals equal the replay tool's");
-}
-
 void test_residency_entries() {
     ResidencyEntry e{ResidencyState::kReady, 63, ResidencyEntry::kMaxFrame};
     check(ResidencyEntry::decode(e.encode()).frame == ResidencyEntry::kMaxFrame, "frame round trip");
@@ -92,73 +45,6 @@ void test_residency_entries() {
         (void)ResidencyEntry::decode(0xC0000000U);
     } catch (const std::exception&) { threw = true; }
     check(threw, "state 3 is invalid");
-}
-
-void test_budgeted_admission() {
-    std::mt19937 rng(4);
-    LfruPolicy policy(1024, 100);
-    LfruPolicy::Step step;
-    for (int i = 0; i < 5000; ++i) {
-        std::set<std::uint32_t> g;
-        while (g.size() < 10) { g.insert(static_cast<std::uint32_t>(rng() % (i % 500 < 250 ? 300 : 1024))); }
-        const std::vector<std::uint32_t> group(g.begin(), g.end());
-        const std::size_t budget = i % 3;
-        policy.step(group, step, budget);
-        check(step.admitted.size() <= std::max<std::size_t>(budget, 0) || budget >= step.misses.size(), "budget respected");
-        check(policy.resident_count() <= policy.capacity(), "capacity respected");
-        for (std::uint32_t v : step.victims) { check(!g.count(v), "current group never evicted"); }
-        // With one admission, the victim is the lowest (score, key) resident outside the group, as
-        // a full sort of the residents would order them (scores of other keys are unchanged by
-        // the eviction).
-        if (budget == 1 && step.victims.size() == 1) {
-            const std::uint32_t v = step.victims[0];
-            for (std::uint32_t r : policy.residents()) {
-                if (g.count(r) || std::find(step.admitted.begin(), step.admitted.end(), r) != step.admitted.end()) {
-                    continue;
-                }
-                const double sr = policy.score(r), sv = policy.score(v);
-                check(sr > sv || (sr == sv && r > v), "the single victim is the lowest (score, key) resident");
-            }
-        }
-        if (g_failures) { return; }
-    }
-    // The cost of one budgeted step at production size (9,000 residents of 24,576 keys), reported
-    // for comparison; no bound is asserted.
-    LfruPolicy big(24576, 9000);
-    std::mt19937 rng2(5);
-    for (int i = 0; i < 9000 / 8 + 200; ++i) {
-        std::set<std::uint32_t> g;
-        while (g.size() < 8) { g.insert(static_cast<std::uint32_t>(rng2() % 24576)); }
-        big.step(std::vector<std::uint32_t>(g.begin(), g.end()), step);
-    }
-    const auto start = std::chrono::steady_clock::now();
-    constexpr int kSteps = 2000;
-    for (int i = 0; i < kSteps; ++i) {
-        std::set<std::uint32_t> g;
-        while (g.size() < 8) { g.insert(static_cast<std::uint32_t>(rng2() % 24576)); }
-        big.step(std::vector<std::uint32_t>(g.begin(), g.end()), step, 1);
-    }
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
-    // The previous selection (a (score, key) pair per resident, partially sorted) on the same
-    // residents, for the comparison; it must name the same key as a scan.
-    std::vector<std::pair<double, std::uint32_t>> pairs;
-    std::uint32_t named = 0;
-    const auto start_sort = std::chrono::steady_clock::now();
-    for (int i = 0; i < kSteps; ++i) {
-        pairs.clear();
-        for (std::uint32_t k : big.residents()) { pairs.emplace_back(big.score(k), k); }
-        std::partial_sort(pairs.begin(), pairs.begin() + 1, pairs.end());
-        named = pairs[0].second;
-    }
-    const double us_sort = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start_sort).count();
-    std::uint32_t scanned = big.residents()[0];
-    for (std::uint32_t k : big.residents()) {
-        const double s = big.score(k), b = big.score(scanned);
-        if (s < b || (s == b && k < scanned)) { scanned = k; }
-    }
-    check(named == scanned, "a scan names the partial sort's first resident");
-    std::printf("budgeted LFRU step at 9,000 residents: %.2f us; one sort-based victim selection: %.2f us\n",
-                us / kSteps, us_sort / kSteps);
 }
 
 void test_frame_epochs() {
@@ -278,25 +164,28 @@ void test_controller_resize() {
 
 // An agent-and-device simulation. Each round reads the frames named by READY entries; the agent
 // applies the route log while that round runs and its commands become visible to later rounds.
-// Invariants: a READY entry's frame holds its expert, and a frame is overwritten only after every
-// round that read its previous expert has finished (design §9.5).
+// Invariants: a READY entry's frame holds its expert, and a frame is overwritten only once the round
+// that read its previous expert has finished (on_quiescent; design §9.5).
 void test_agent_simulation() {
     const std::uint32_t keys = 6 * 64, frames = 120;
-    // Slack covers peak admissions per round times (D + 1): ~27 per round here, held one extra round.
+    // Slack covers the peak admissions of a round (~27 here), whose victims' frames retire until it ends.
     CacheController cache(keys, frames + 48, 48, 1);
     std::vector<std::uint32_t> device_entry(keys, 0);
     std::vector<std::int64_t> frame_content(frames + 48, -1);
     std::vector<std::uint64_t> frame_last_read(frames + 48, 0);
     std::vector<CacheController::Command> cmds;
     std::mt19937 rng(77);
-    std::uint64_t round_done = 0;
     long cpu_served = 0, gpu_served = 0, policy_hits = 0, violations = 0;
+    // `done`: the last finished round; the next one is running.
     auto apply = [&](std::uint64_t done) {
         for (const auto& c : cmds) {
             if (c.kind == CacheController::Command::Kind::kCopy) {
                 if (frame_content[c.frame] >= 0 && frame_last_read[c.frame] > done) { ++violations; }
                 frame_content[c.frame] = c.key;
             } else {
+                // The running round may have looked an evicted expert up before this write.
+                const auto old = ResidencyEntry::decode(device_entry[c.key]);
+                if (old.state == ResidencyState::kReady) { frame_last_read[old.frame] = done + 1; }
                 device_entry[c.key] = c.word;
             }
         }
@@ -319,11 +208,10 @@ void test_agent_simulation() {
             }
             const std::vector<std::uint32_t> group(g.begin(), g.end());
             cache.on_route(group, round, cmds);
-            apply(round_done);
+            apply(round - 1);
         }
-        round_done = (rng() % 2 == 0 || round == 1) ? round : round - 1; // completion lags by 0 or 1
-        cache.on_round_done(round_done, cmds);
-        apply(round_done);
+        cache.on_quiescent(cmds);
+        apply(round);
     }
     std::printf("agent simulation: %ld GPU-served, %ld CPU-served, %ld policy hits, %zu loads still queued\n",
                 gpu_served, cpu_served, policy_hits, cache.queued_loads());
@@ -672,86 +560,6 @@ void test_default_state() {
     fs::remove_all(dir);
 }
 
-// Fill-phase landing (design §19.3.5 S4): reserve_free pops free frames only while the policy has
-// room; adopt makes a landed key READY and resident in its frame, drops its queued load (no second
-// copy), refuses a key loading elsewhere, and release returns unused frames.
-void test_landing() {
-    constexpr std::uint32_t kKeys = 32, kFrames = 6;
-    CacheController cache(kKeys, kFrames, 0, 1);
-    std::vector<CacheController::Command> cmds;
-    std::vector<std::uint32_t> reserved;
-    check(cache.reserve_free(4, reserved) == 4 && cache.free_frames() == kFrames - 4, "reserve_free pops free frames");
-    // Key 3 lands in reserved[0]; key 5 is loading elsewhere when it lands: refused.
-    const std::uint32_t group[] = {3, 5};
-    check(cache.adopt(3, reserved[0], group, 1, cmds), "a landed key is adopted");
-    check(cache.entry(3).state == ResidencyState::kReady && cache.entry(3).frame == reserved[0] &&
-              cache.policy().resident(3) && cache.frame_key(reserved[0]) == 3U,
-          "an adopted key is READY and resident in its frame");
-    check(!cache.adopt(3, reserved[1], group, 1, cmds), "a resident key is not adopted twice");
-    cache.release(reserved[1]);
-    cmds.clear();
-    const std::uint32_t five[] = {5};
-    cache.on_route(five, 1, cmds); // admitted and loaded into a free frame
-    check(cache.entry(5).state != ResidencyState::kAbsent, "key 5 loads through on_route");
-    check(!cache.adopt(5, reserved[2], group, 1, cmds), "a key loading elsewhere is refused");
-    cache.release(reserved[2]);
-    cache.release(reserved[3]);
-    check(cache.free_frames() == kFrames - 2, "released frames return to the pool");
-    // Room: the policy holds 2 of 6; reserve_free never reserves past capacity - residents.
-    reserved.clear();
-    check(cache.reserve_free(10, reserved) == 4, "reserve_free stops at the policy's room");
-    for (const auto f : reserved) { cache.release(f); }
-}
-
-// The SSD tier's pieces (design §19.3.7): the admission filter and the eviction gate of the LFRU step,
-// and a demoted expert's frame held past quiescence until its copy completes.
-void test_tier_gates() {
-    LfruPolicy policy(16, 2);
-    LfruPolicy::Step step;
-    const LfruPolicy::Admissible only_even = [](std::uint32_t key) { return key % 2 == 0; };
-    const std::uint32_t first[] = {0, 1, 2};
-    policy.step(first, step, static_cast<std::size_t>(-1), &only_even);
-    check(policy.resident(0) && policy.resident(2) && !policy.resident(1) && step.misses.size() == 3,
-          "a key without a host copy counts as used but is not admitted");
-    // A hotter key would replace the coldest resident, but the gate refuses that victim.
-    for (int i = 0; i < 5; ++i) {
-        const std::uint32_t hot[] = {4};
-        const LfruPolicy::Admissible refuse = [](std::uint32_t) { return false; };
-        policy.step(hot, step, static_cast<std::size_t>(-1), nullptr, &refuse);
-        check(step.victims.empty() && !policy.resident(4), "a refused victim stops the admission");
-    }
-    const std::uint32_t hot[] = {4};
-    const LfruPolicy::Admissible allow = [](std::uint32_t) { return true; };
-    policy.step(hot, step, static_cast<std::size_t>(-1), nullptr, &allow);
-    check(policy.resident(4) && step.victims.size() == 1, "an allowed victim makes room");
-
-    CacheController cache(8, 2, 0, 1);
-    std::vector<CacheController::Command> cmds;
-    const std::uint32_t a[] = {1, 2};
-    cache.on_route(a, 1, cmds);
-    cache.on_quiescent(cmds);
-    std::uint32_t frame_of_1 = cache.entry(1).frame;
-    // Key 3 replaces key 1 (key 2 is in the group); key 1's frame is held for its demotion.
-    for (int i = 0; i < 3; ++i) {
-        const std::uint32_t b[] = {2, 3};
-        cmds.clear();
-        cache.on_route(b, 2, cmds);
-    }
-    if (cache.entry(1).state == ResidencyState::kAbsent) {
-        cache.hold(frame_of_1);
-        cmds.clear();
-        cache.on_quiescent(cmds);
-        check(cache.free_frames() == 0 && cache.entry(3).state == ResidencyState::kAbsent,
-              "a held frame is not freed by quiescence and its newcomer waits");
-        cmds.clear();
-        cache.release_held(frame_of_1, cmds);
-        check(cache.entry(3).state != ResidencyState::kAbsent && cache.entry(3).frame == frame_of_1,
-              "releasing the held frame loads the queued newcomer into it");
-    } else {
-        check(false, "key 1 should have been evicted");
-    }
-}
-
 // Partial RAM residency (--partial-ram-residency): an expert held only in VRAM is written back before
 // its frame is reused. Its eviction emits a WriteBack of its frame and holds the frame: quiescence
 // does not free it, no load targets it and the admitted expert waits in the queue until
@@ -779,7 +587,6 @@ void test_writeback_before_reuse() {
     const std::uint32_t frame = writeback->frame, victim = writeback->key;
     check(cache.writing_back(frame) && !cache.frame_key(frame), "the victim's frame is held for its write-back");
     cache.on_quiescent(cmds);
-    cache.on_round_done(round + 10, cmds);
     const bool loaded_early = std::any_of(cmds.begin(), cmds.end(), [&](const CacheController::Command& c) {
         return c.kind == CacheController::Command::Kind::kCopy && c.frame == frame;
     });
@@ -819,48 +626,9 @@ void test_writeback_before_reuse() {
     check(lend_refused, "lending a frame whose expert lives only in VRAM is refused");
 }
 
-void test_select_refill_keys() {
-    // 8 keys; 1 and 6 resident; key 3 used 5 times, key 4 used once, the rest never.
-    LfruPolicy policy(8, 4);
-    const std::vector<std::uint32_t> resident{1, 6};
-    const std::vector<std::uint32_t> counts{0, 1, 0, 5, 1, 0, 1, 0};
-    policy.seed(resident, counts);
-    const auto none = std::span<const std::uint32_t>{};
-    const auto has_dup = [](const std::vector<std::uint32_t>& v) { return std::set<std::uint32_t>(v.begin(), v.end()).size() != v.size(); };
-
-    // Fresh start: nothing used, nothing resident; unused keys fill in key order.
-    LfruPolicy fresh(8, 8);
-    check(select_refill_keys(fresh, 3, none, true) == std::vector<std::uint32_t>({0, 1, 2}), "fresh start fills by key order");
-    check(select_refill_keys(fresh, 3, none, false).empty(), "fresh start without unused_too stays empty");
-    check(select_refill_keys(fresh, 20, none, true).size() == 8, "room above the key count fills each key once");
-    check(select_refill_keys(fresh, 0, none, true).empty(), "no room selects nothing");
-
-    // Mixed: used keys first by score (3 then 4), residents never chosen, then unused by key.
-    const auto mixed = select_refill_keys(policy, 5, none, true);
-    check(mixed == std::vector<std::uint32_t>({3, 4, 0, 2, 5}), "used by score, then unused in key order");
-    check(!has_dup(mixed), "mixed selection has no duplicates");
-    check(select_refill_keys(policy, 5, none, false) == std::vector<std::uint32_t>({3, 4}), "used only without unused_too");
-
-    // Limited room keeps LFRU order for used keys.
-    check(select_refill_keys(policy, 1, none, true) == std::vector<std::uint32_t>({3}), "limited room takes the best used key");
-
-    // `first` leads, is deduplicated, and skips residents and out-of-range keys.
-    const std::vector<std::uint32_t> first{7, 7, 1, 99, 2};
-    const auto led = select_refill_keys(policy, 5, first, true);
-    check(!has_dup(led), "first with duplicates yields no duplicates");
-    check(led.size() == 5 && (led[0] == 2 || led[0] == 7) && (led[1] == 2 || led[1] == 7), "first keys lead");
-    check(std::find(led.begin(), led.end(), 1) == led.end() && std::find(led.begin(), led.end(), 6) == led.end(), "residents are never chosen");
-    // `first` that does not fit in the room is not lost to the later passes as a duplicate.
-    const auto tight = select_refill_keys(policy, 1, first, true);
-    check(tight.size() == 1 && (tight[0] == 2 || tight[0] == 7), "tight room takes first before used keys");
-}
-
 int main() {
     test_writeback_before_reuse();
     test_residency_entries();
-    test_tier_gates();
-    test_lfru_conformance();
-    test_budgeted_admission();
     test_frame_epochs();
     test_agent_simulation();
     test_pool_resize();
@@ -868,10 +636,8 @@ int main() {
     test_load_serials();
     test_lending();
     test_seed();
-    test_landing();
     test_state_file();
     test_default_state();
-    test_select_refill_keys();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

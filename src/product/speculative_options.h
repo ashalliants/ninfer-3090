@@ -10,6 +10,7 @@
 namespace ninfer::product {
 
 [[nodiscard]] inline SpeculativeBackend parse_speculative_backend(std::string_view value) {
+    if (value == "none") { return SpeculativeBackend::None; }
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash") { return SpeculativeBackend::DFlash; }
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
@@ -135,6 +136,7 @@ inline constexpr std::uint32_t kSpeedFastLookupMatch = 3;
 
 // What the command line set explicitly (an omitted value may take a default).
 struct SpeculativeCliGiven {
+    bool backend         = false; // --spec, `none` included
     bool draft_tokens    = false;
     bool draft_min_p     = false;
     bool dspark_adaptive = false;

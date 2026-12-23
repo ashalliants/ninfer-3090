@@ -51,10 +51,10 @@ void options() {
     check(plan.lanes == 1, "one lane by default (the Engine's --max-concurrency)");
     check(plan.max_context == 8192, "the context is the option's");
     check(plan.expert_cache_bytes == kNemochonkDefaultExpertCacheBytes, "the expert cache defaults to 8 GiB");
-    check(plan.prefill_chunk >= 1 && plan.prefill_chunk <= kNemochonkMaxPrefillChunk, "the default chunk is inside the forward's bound");
+    check(plan.prefill_chunk >= 1 && plan.prefill_chunk <= kSingleLaneMaxPrefillChunk, "the default chunk is inside the forward's bound");
     EngineOptions large = valid();
     large.prefill_chunk = 100000;
-    check(plan_nemochonk_options(large).prefill_chunk == kNemochonkMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
+    check(plan_nemochonk_options(large).prefill_chunk == kSingleLaneMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
     EngineOptions sized = valid();
     sized.flash_next.expert_cache_bytes = 3ULL << 30;
     check(plan_nemochonk_options(sized).expert_cache_bytes == (3ULL << 30), "--expert-cache-mib sets the cache");
@@ -91,6 +91,8 @@ void options() {
     EngineOptions ngram                  = spec4;
     ngram.speculative.ngram_draft_tokens = 15;
     check(has(refusal([&] { (void)plan_nemochonk_options(ngram); }), "--ngram-draft-tokens"), "n-gram drafting is refused, not ignored");
+    ngram.speculative = {.ngram_draft_tokens = 15};
+    check(has(refusal([&] { (void)plan_nemochonk_options(ngram); }), "--ngram-draft-tokens"), "nor without --spec mtp");
     for (int form = 0; form < 3; ++form) { // auto, off, a table
         EngineOptions batch                       = spec4;
         batch.speculative.mtp_batch_drafts_given = true;
@@ -99,6 +101,44 @@ void options() {
         check(has(refusal([&] { (void)plan_nemochonk_options(batch); }), "--mtp-batch-drafts"), "--mtp-batch-drafts is refused, not ignored");
     }
     check(plan_nemochonk_options(valid()).drafts == 0, "no --spec: no drafts");
+    // What a server asks for without --spec: drafts for one request at a time only, marked as nobody's request.
+    check(nemochonk_default_drafts(1) == 2 && nemochonk_default_drafts(2) == 0 && nemochonk_default_drafts(4) == 0, "only one lane drafts by default");
+    check(!plan_nemochonk_options(spec4).drafts_by_default, "--spec mtp is not a default");
+    EngineOptions implied                  = valid();
+    implied.speculative.backend            = SpeculativeBackend::Mtp;
+    implied.speculative.backend_by_default = true;
+    implied.speculative.draft_tokens       = nemochonk_default_drafts(1);
+    check(plan_nemochonk_options(implied).drafts == 2 && plan_nemochonk_options(implied).drafts_by_default, "default drafts are marked");
+    {
+        const NemochonkDeviceNeed need{.dense = 6ULL << 30};
+        const NemochonkExpertChoice inclusive{.resident = true, .inclusive = true};
+        check(nemochonk_keep_default_drafts(inclusive, need, need.total()) && nemochonk_keep_default_drafts(inclusive, need, 0),
+              "default drafts stay when everything fits");
+        check(!nemochonk_keep_default_drafts(inclusive, need, need.total() - 1), "default drafts go when the VRAM does not hold the layer");
+        check(!nemochonk_keep_default_drafts({.resident = true}, need, need.total()), "default drafts go when records lose their home in RAM");
+        check(!nemochonk_keep_default_drafts({}, need, need.total()), "default drafts go with file-backed experts");
+    }
+    {
+        // A start that fails while default drafts are loaded runs once more without them; any other failure is final.
+        int starts = 0;
+        std::string why;
+        const auto failing = [&](bool kept, int failures) {
+            starts = 0;
+            why.clear();
+            return [&, kept, failures](const NemochonkPlan& plan, bool& default_drafting, const std::string& dropped) {
+                ++starts;
+                why              = dropped;
+                default_drafting = kept && plan.drafts != 0;
+                if (starts <= failures) { throw std::runtime_error("no memory " + std::to_string(starts)); }
+                return plan.drafts;
+            };
+        };
+        const NemochonkPlan plan = plan_nemochonk_options(implied);
+        check(start_nemochonk(plan, failing(true, 0)) == 2 && starts == 1 && why.empty(), "a start that works keeps the default drafts");
+        check(start_nemochonk(plan, failing(true, 1)) == 0 && starts == 2 && has(why, "no memory 1"), "a failed start runs again without default drafts");
+        check(has(refusal([&] { (void)start_nemochonk(plan, failing(true, 2)); }), "no memory 2") && starts == 2, "the second failure is reported");
+        check(has(refusal([&] { (void)start_nemochonk(plan, failing(false, 1)); }), "no memory 1") && starts == 1, "without default drafts the first failure is final");
+    }
     EngineOptions spec            = valid();
     spec.speculative.backend      = SpeculativeBackend::Mtp;
     spec.speculative.draft_tokens = 3;

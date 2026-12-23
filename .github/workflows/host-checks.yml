@@ -84,6 +84,17 @@ jobs:
           done < <(git ls-files '*.sh')
           exit $status
 
+  # The Windows launcher's half of the guard above: what run.bat hands to ninfer-serve. cmd.exe parses it,
+  # so this one needs a Windows runner.
+  windows-launcher:
+    name: Windows launcher guard
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests/tools/test-run-bat.ps1
+        shell: pwsh
+        run: ./tests/tools/test-run-bat.ps1
+
   # The static import check scripts/package-release.ps1 falls back to on a build box with no
   # NVIDIA driver. It runs on dumpbin output kept in tests/release/dumpbin, so it needs no
   # Windows machine; the GitHub-hosted Ubuntu runner ships PowerShell.

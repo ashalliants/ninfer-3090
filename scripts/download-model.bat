@@ -85,6 +85,7 @@ set "NGRAM_GIB=27.1"
 set "NGRAM_FREE=28"
 set "NGRAM_TITLE=Qwen3.8-Flash-Next"
 set "MODEL_KEY="
+set "UNCENSORED="
 
 if "%~1"=="" goto :menu
 if /i "%~1"=="qwen38-27b" goto :model_qwen38_27b
@@ -99,6 +100,7 @@ if /i "%~1"=="qwen4-35b-a3b-iq4-xs" goto :model_qwen4_35b_a3b_iq4_xs
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
 if /i "%~1"=="glimmer15" goto :model_glimmer15
+if /i "%~1"=="glimmer15-uncensored" goto :model_glimmer15_uncensored
 if /i "%~1"=="nemochonk" goto :model_nemochonk
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
@@ -120,11 +122,13 @@ echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, ne
 echo   A = Qwen4-35B-A3B UD-IQ4_XS        qwen4-35b-a3b-iq4-xs   (RTX 3090, needs 32 GB of RAM; smaller and faster)
 echo   B = Muse Glimmer 1.5 30B           glimmer15   (RTX 3090, text only)
 echo   C = Mistral 5 NemoChonk 95B-A7B    nemochonk   (RTX 3090, preview, text only; 56 GiB, keep it on NVMe)
+echo   D = Muse Glimmer 1.5 30B, uncensored   glimmer15-uncensored   (the same model plus an 8 MB adapter that removes most refusals)
 echo.
-choice /c 1234567890ABC /n /m "Choose 1-9, 0, A, B or C: "
+choice /c 1234567890ABCD /n /m "Choose 1-9, 0, A, B, C or D: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 14 goto :model_glimmer15_uncensored
 if errorlevel 13 goto :model_nemochonk
 if errorlevel 12 goto :model_glimmer15
 if errorlevel 11 goto :model_qwen4_35b_a3b_iq4_xs
@@ -163,6 +167,7 @@ echo   qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)
 echo   inkling2-mini
 echo   qwen4-35b-a3b (Tesla V100, Linux)
 echo   glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)
+echo   glimmer15-uncensored (glimmer15 plus an adapter that removes most refusals)
 echo   nemochonk (RTX 3090, Mistral 5 NemoChonk-Nano-95B-A7B, preview)
 exit /b 0
 
@@ -322,6 +327,9 @@ goto :model_selected
 
 rem Meta's Muse Glimmer 1.5 30B (Apache-2.0) from its INT4 QAT checkpoint, with Meta's DFlash2 drafter
 rem converted in. Text only; served by run.bat glimmer15. Pinned to the revision that holds it.
+rem glimmer15-uncensored is the same file plus a LoRA adapter (:fetch_uncensored).
+:model_glimmer15_uncensored
+set "UNCENSORED=1"
 :model_glimmer15
 set "ARTIFACT=glimmer15.ninfer"
 set "OWNER=WarlaxZ"
@@ -417,6 +425,8 @@ if defined TESTS_VARIABLE echo Point the tests at it with:  set %TESTS_VARIABLE%
 call :fetch_graft
 if defined DFLASH2 call :fetch_dflash2
 if defined DFLASH2 if not "!FETCH_OK!"=="1" exit /b 1
+if defined UNCENSORED call :fetch_uncensored
+if defined UNCENSORED if not "!FETCH_OK!"=="1" exit /b 1
 exit /b 0
 :model_dir_rejected
 echo The model folder "!MODEL_DIR!" has a percent sign, caret or exclamation mark in its name, which 1>&2
@@ -440,6 +450,23 @@ call :fetch_file "!DFLASH2_DIR!" model.safetensors 989975616 217980ab00d116693fa
 if not "!FETCH_OK!"=="1" exit /b 0
 echo DFlash2 drafter ready: "!DFLASH2_DIR!"
 echo Serve with:  --spec dflash2 --draft-model "!DFLASH2_DIR!"
+exit /b 0
+
+rem Muse Glimmer 1.5's uncensoring adapter: grumd0's rank-1 PEFT LoRA of OpenUncensored's edit (Apache-2.0),
+rem fetched from their repository rather than copied into ours, into glimmer15-uncensored-lora\ beside the
+rem model, where run.bat glimmer15-uncensored looks. Pinned like the model.
+:fetch_uncensored
+set "FETCH_OK=1"
+set "LORA_DIR=!MODEL_DIR!\glimmer15-uncensored-lora"
+if not exist "!LORA_DIR!" mkdir "!LORA_DIR!"
+set "OWNER=grumd0"
+set "REPO=Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA"
+call :fetch_file "!LORA_DIR!" adapter_config.json 1139 b701d9abf7bcd54c2a83c849f9ea89bed21428196bb89f62c9ef4e902bbb63eb 4479d318f7950b5dd4d5233c4840a7b7fd1aef34 "the uncensoring adapter's config" adapter
+if not "!FETCH_OK!"=="1" exit /b 0
+call :fetch_file "!LORA_DIR!" adapter_model.safetensors 7804440 2d2f3761dd0d28c0532ddc925390cab998a985851fbc390d1baa0e038818c1e0 4479d318f7950b5dd4d5233c4840a7b7fd1aef34 "the uncensoring adapter (8 MB)" adapter
+if not "!FETCH_OK!"=="1" exit /b 0
+echo Uncensoring adapter ready: "!LORA_DIR!"
+echo Start it with:  run.bat glimmer15-uncensored
 exit /b 0
 
 rem Fetches one pinned file: folder %1, name %2, size %3, sha256 %4, revision %5, description %6, and
