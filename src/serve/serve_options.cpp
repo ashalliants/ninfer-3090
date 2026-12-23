@@ -1871,6 +1871,13 @@ FlagKind flag_kind(const std::string& flag) {
     return FlagKind::Switch;
 }
 
+// Whether words[i], a flag of this kind, takes the word after it.
+bool takes_next(FlagKind kind, const std::vector<std::string>& words, std::size_t i) {
+    if (i + 1 >= words.size()) { return false; }
+    // The one flag whose value is optional: a number after it is its own.
+    return kind == FlagKind::Value || (words[i] == "--relaxed-drafting" && looks_like_number(words[i + 1].c_str()));
+}
+
 struct GivenWords {
     GivenOptions options;
     ProfileMode mode = ProfileMode::Auto;
@@ -1886,7 +1893,7 @@ GivenWords read_given(const std::vector<std::string>& words) {
         if (kind == FlagKind::Unknown || flag.rfind("--", 0) != 0) { break; }
         if (kind == FlagKind::Value && i + 1 >= words.size()) { break; }
         const std::string option = flag.substr(2);
-        const std::string value  = kind == FlagKind::Value ? words[++i] : std::string();
+        const std::string value  = takes_next(kind, words, i) ? words[++i] : std::string();
         if (option == "profile") {
             out.mode = parse_profile_mode(value);
         } else if (option == "prefill-cublas" || option == "no-prefill-cublas") {
@@ -2076,10 +2083,9 @@ std::string settings_json(const ServeOptions& options) {
     for (std::size_t i = 1; i < words.size(); ++i) {
         const std::string& flag = words[i];
         if (flag.rfind("--", 0) != 0) { continue; } // the artifact
-        const bool takes_value       = flag_kind(flag) == FlagKind::Value;
         const std::string option     = flag.substr(2);
         nlohmann::ordered_json value = true;
-        if (takes_value) {
+        if (takes_next(flag_kind(flag), words, i)) {
             value = words[++i];
             // Numbers as numbers, where that writes the same word.
             const auto number = nlohmann::ordered_json::parse(words[i], nullptr, false);

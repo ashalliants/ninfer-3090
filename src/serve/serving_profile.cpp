@@ -387,16 +387,9 @@ static_assert(std::ranges::is_sorted(kSettings));
 
 // Options about the address, keys, logs, request defaults and files: they say nothing about how the
 // engine is laid out.
-constexpr std::array<std::string_view, 40> kNeutral{"allowed-host",
+constexpr std::array<std::string_view, 36> kNeutral{"allowed-host",
                                                     "api-key",
                                                     "chat-template",
-                                                    "context-store",
-                                                    "context-store-compress",
-                                                    "context-store-flush-seconds",
-                                                    "context-store-idle-seconds",
-                                                    "context-store-max-gib",
-                                                    "context-store-restore-seconds",
-                                                    "context-store-ttl-hours",
                                                     "cors",
                                                     "default-graft",
                                                     "default-lora",
@@ -422,6 +415,9 @@ constexpr std::array<std::string_view, 40> kNeutral{"allowed-host",
                                                     "reasoning-effort",
                                                     "reasoning-loop",
                                                     "request-log-jsonl",
+                                                    "request-log-lossy-detail",
+                                                    "response-store-max-mib",
+                                                    "response-store-max-records",
                                                     "seed",
                                                     "temperature",
                                                     "tolerant-tool-calls",
@@ -504,8 +500,28 @@ bool measured_on(const ArtifactFacts& artifact, const ServingHost& host) {
     return false;
 }
 
-std::vector<ProfileSetting> tuned_settings(const ArtifactFacts& artifact, const ServingHost& host,
-                                           const GivenOptions& given) {
+namespace {
+
+// A dropped setting takes the server's own default, and the settings that follow from it must fit
+// that: written out, it is an option like any other here.
+GivenOptions with_dropped_defaults(const GivenOptions& given, ServedModel model) {
+    GivenOptions out = given;
+    const auto write = [&](const char* option, const char* value) {
+        if (given.dropped.contains(option)) { out.values.emplace(option, value); }
+    };
+    write("spec", "none");
+    write("max-concurrency", model == ServedModel::NemoChonk ? "4" : "1");
+    write("max-context", "8192");
+    return out;
+}
+
+} // namespace
+
+std::vector<ProfileSetting> tuned_settings(const ArtifactFacts& measured, const ServingHost& host,
+                                           const GivenOptions& asked) {
+    const GivenOptions given = with_dropped_defaults(asked, measured.model);
+    ArtifactFacts artifact   = measured;
+    if (given.dropped.contains("draft-model")) { artifact.draft_model.clear(); }
     Settings settings(given);
     switch (artifact.model) {
     case ServedModel::Qwen27B:
@@ -534,7 +550,7 @@ bool droppable_setting(std::string_view option) {
 }
 
 bool keeps_tuned_settings(std::string_view option) {
-    return std::ranges::binary_search(kNeutral, option);
+    return option.starts_with("context-store") || std::ranges::binary_search(kNeutral, option);
 }
 
 } // namespace ninfer::serve

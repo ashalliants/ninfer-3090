@@ -323,6 +323,23 @@ void nemochonk() {
                 "!--spec mtp");
 }
 
+// What follows from a dropped setting follows from the server's default for it.
+void dropped() {
+    const ArtifactFacts dense = facts(ServedModel::Qwen27B);
+    expect_part("no context", dense, kLinux, "--no-max-context", "!--fit-context");
+    expect_part("no lanes", facts(ServedModel::Qwen35BMoe), kLinux, "--no-max-concurrency",
+                "!--max-concurrency");
+    for (const char* option :
+         {"--spec", "--draft-tokens", "--ngram-draft-tokens", "--lm-head-draft"}) {
+        expect_part("no speculation", dense, kLinux, "--no-spec", std::string("!") + option);
+    }
+    ArtifactFacts qwen4 = facts(ServedModel::Qwen4_35B);
+    qwen4.draft_model   = "/m/dflash2";
+    expect_part("no drafter", qwen4, kLinux, "--no-draft-model", "--spec mtp");
+    expect_part("no drafter", qwen4, kLinux, "--no-draft-model", "!--draft-min-p");
+    expect_part("no speculation", qwen4, kLinux, "--no-spec", "!--mtp-joint-acceptance");
+}
+
 // --profile auto uses the settings only where they were measured.
 void measured() {
     ArtifactFacts qwen4 = facts(ServedModel::Qwen4_35B);
@@ -366,7 +383,9 @@ void overrides() {
     }
     check(!droppable_setting("port") && !droppable_setting("cuda-graph"),
           "--no- was accepted for any option");
-    for (const char* option : {"port", "api-key", "lora", "min-p", "context-store"}) {
+    for (const char* option :
+         {"port", "api-key", "lora", "min-p", "context-store", "context-store-s3-bucket",
+          "context-store-peer", "request-log-lossy-detail"}) {
         check(keeps_tuned_settings(option), std::string(option) + " turned the tuned settings off");
     }
     for (const char* option :
@@ -449,6 +468,7 @@ int main() {
     qwen4_35b();
     glimmer();
     nemochonk();
+    dropped();
     measured();
     overrides();
     identification();

@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -314,6 +315,27 @@ int tuned_profile() {
                           asked.prefill_chunk == 4096,
                       "profile: a tuned setting beat one the user gave");
     failures += check(parse({"ninfer-serve", path, "--profile", "none"}).tuned_settings.empty(), "profile: none added settings");
+
+    // Each setting can be left out without the rest being refused. A backend needs its draft count.
+    for (const char* type : {"qwen3_5_moe_text", "muse_glimmer_text", "nemochonk_text"}) {
+        const TunedArtifact each(type);
+        const std::string file = each.entry.string();
+        std::istringstream settings(parse({"ninfer-serve", file, "--profile", "tuned"}).tuned_settings);
+        for (std::string word; settings >> word;) {
+            if (word.rfind("--", 0) != 0 || word == "--draft-tokens") { continue; }
+            const std::string drop = "--no-" + word.substr(2);
+            try {
+                (void)parse({"ninfer-serve", file, "--profile", "tuned", drop});
+            } catch (const std::exception& error) {
+                failures += check(false, (std::string(type) + " " + drop + ": " + error.what()).c_str());
+            }
+        }
+    }
+    // A flag with an optional value: the words after it still count, and its value is printed.
+    const ServeOptions relaxed = parse({"ninfer-serve", path, "--profile", "tuned", "--relaxed-drafting", "0.25", "--no-vision"});
+    failures += check(!relaxed.enable_vision && relaxed.relaxed_drafting == 0.25F &&
+                          settings_json(relaxed).find("\"relaxed-drafting\": 0.25") != std::string::npos,
+                      "profile: --relaxed-drafting lost its value or the options after it");
 
     // What --print-settings writes serves the same thing when it is read back.
     const std::string printed = config_file("printed.json", settings_json(asked));
