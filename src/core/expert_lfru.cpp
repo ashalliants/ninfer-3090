@@ -219,20 +219,6 @@ std::optional<std::uint32_t> LfruPolicy::evictable_victim(std::span<const std::u
     }
 }
 
-std::optional<std::uint32_t> LfruPolicy::promote(std::uint32_t key, std::span<const std::uint32_t> protect) {
-    if (resident(key)) { return std::nullopt; }
-    std::optional<std::uint32_t> victim;
-    if (residents_.size() >= capacity_) {
-        victim_.clear();
-        select_victims(1, protect, victim_);
-        if (victim_.empty()) { throw std::logic_error("LFRU: every resident is protected"); }
-        erase(victim_[0]);
-        victim = victim_[0];
-    }
-    insert(key);
-    return victim;
-}
-
 void LfruPolicy::seed(std::span<const std::uint32_t> resident_keys, std::span<const std::uint32_t> counts) {
     if (!counts.empty()) {
         if (counts.size() != count_.size()) { throw std::invalid_argument("LFRU seed: count size mismatch"); }

@@ -61,10 +61,6 @@ public:
     using Classifier = std::function<std::uint32_t(std::uint32_t)>;
     void set_gate_classes(Classifier classify, std::uint32_t count);
 
-    // Promote a non-resident key (for example a staged prefetch whose frame changes role).
-    // Returns the victim, or nothing when the pool still has room.
-    std::optional<std::uint32_t> promote(std::uint32_t key, std::span<const std::uint32_t> protect);
-
     [[nodiscard]] bool resident(std::uint32_t key) const { return slot_[key] != kNone; }
     [[nodiscard]] std::size_t resident_count() const { return residents_.size(); }
     [[nodiscard]] std::uint32_t capacity() const { return capacity_; }

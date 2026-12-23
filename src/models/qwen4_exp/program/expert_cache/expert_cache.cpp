@@ -128,7 +128,7 @@ void FramePool::hold(std::uint32_t frame) {
 }
 
 void FramePool::release_held(std::uint32_t frame) {
-    if (state_.at(frame) != kDemoting) { throw std::logic_error("frame released while not held for a demotion"); }
+    if (state_.at(frame) != kDemoting) { throw std::logic_error("frame released while not held for a write-back"); }
     state_[frame] = kFree;
     free_.push_back(frame);
 }
@@ -176,37 +176,6 @@ std::uint32_t CacheController::seed(std::span<const std::uint32_t> keys, std::sp
     return loaded;
 }
 
-std::uint32_t CacheController::reserve_free(std::uint32_t count, std::vector<std::uint32_t>& out) {
-    const std::size_t residents = policy_.resident_count();
-    const std::size_t room      = policy_.capacity() > residents ? policy_.capacity() - residents : 0;
-    std::uint32_t reserved      = 0;
-    while (reserved < count && reserved < room) {
-        const auto frame = frames_.acquire();
-        if (!frame) { break; }
-        out.push_back(*frame);
-        ++reserved;
-    }
-    return reserved;
-}
-
-bool CacheController::adopt(std::uint32_t key, std::uint32_t frame, std::span<const std::uint32_t> protect,
-                            std::uint64_t round_started, std::vector<Command>& out) {
-    if (key >= table_.size() || table_[key].state != ResidencyState::kAbsent) { return false; }
-    if (const auto victim = policy_.promote(key, protect)) {
-        if (table_[*victim].state != ResidencyState::kAbsent) { retire_victim(*victim, round_started, out); }
-    }
-    // A queued load of the key is dropped by drain_queue (the key is no longer absent); a copy of
-    // it still in flight never publishes (complete_load compares the serial).
-    table_[key] = table_[key].next(ResidencyState::kLoading, frame);
-    table_[key] = table_[key].next(ResidencyState::kReady, frame);
-    out.push_back({Command::Kind::kWriteEntry, key, frame, table_[key].encode()});
-    load_serial_[key] = ++next_serial_;
-    frame_key_[frame] = key;
-    return true;
-}
-
-void CacheController::release(std::uint32_t frame) { frames_.release_now(frame); }
-
 bool CacheController::complete_load(std::uint32_t key, std::uint32_t frame, std::uint64_t serial) const {
     return table_[key].state == ResidencyState::kReady && table_[key].frame == frame && load_serial_[key] == serial;
 }
@@ -214,7 +183,7 @@ bool CacheController::complete_load(std::uint32_t key, std::uint32_t frame, std:
 void CacheController::drain_queue(std::vector<Command>& out) {
     while (!queued_.empty()) {
         const std::uint32_t key = queued_.front();
-        // Evicted before it could load, or landed by a round meanwhile (adopt).
+        // Evicted before it could load, or loaded by seed meanwhile.
         if (!policy_.resident(key) || table_[key].state != ResidencyState::kAbsent) {
             queued_.pop_front();
             is_queued_[key] = 0;
@@ -245,11 +214,6 @@ void CacheController::on_route(std::span<const std::uint32_t> group, std::uint64
     drain_queue(out);
 }
 
-void CacheController::release_held(std::uint32_t frame, std::vector<Command>& out) {
-    frames_.release_held(frame);
-    drain_queue(out);
-}
-
 void CacheController::retire_victim(std::uint32_t key, std::uint64_t round_started, std::vector<Command>& out) {
     const bool write_back = writeback_ && writeback_(key);
     const std::uint32_t frame = make_absent(key, out);
@@ -274,11 +238,6 @@ void CacheController::refuse_writeback(std::span<const std::uint32_t> keys) cons
             throw std::logic_error("expert cache: an expert held only in VRAM cannot be evicted without a write-back");
         }
     }
-}
-
-void CacheController::on_round_done(std::uint64_t round_done, std::vector<Command>& out) {
-    frames_.on_round_done(round_done);
-    drain_queue(out);
 }
 
 void CacheController::on_quiescent(std::vector<Command>& out) {

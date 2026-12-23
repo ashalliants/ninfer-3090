@@ -1,7 +1,6 @@
 // Adapted from Infernix a3edb450 tests/models/qwen4_exp/test_expert_cache.cpp (Apache-2.0).
 // Modified for NInfer-3090: NInfer's namespace; the LFRU policy's cases are in
-// tests/test_expert_lfru.cpp. The expert cache it tests is lifted unchanged (its landing and held
-// frames stay covered though this fork's Program does not use them yet).
+// tests/test_expert_lfru.cpp.
 
 // Host expert cache of Qwen3.8-Flash-Next (docs/maintainer/qwen3_8-flash-next-design.md §9):
 // residency words round-trip, frames are never reused while a round that may read them is in flight,
@@ -165,25 +164,28 @@ void test_controller_resize() {
 
 // An agent-and-device simulation. Each round reads the frames named by READY entries; the agent
 // applies the route log while that round runs and its commands become visible to later rounds.
-// Invariants: a READY entry's frame holds its expert, and a frame is overwritten only after every
-// round that read its previous expert has finished (design §9.5).
+// Invariants: a READY entry's frame holds its expert, and a frame is overwritten only once the round
+// that read its previous expert has finished (on_quiescent; design §9.5).
 void test_agent_simulation() {
     const std::uint32_t keys = 6 * 64, frames = 120;
-    // Slack covers peak admissions per round times (D + 1): ~27 per round here, held one extra round.
+    // Slack covers the peak admissions of a round (~27 here), whose victims' frames retire until it ends.
     CacheController cache(keys, frames + 48, 48, 1);
     std::vector<std::uint32_t> device_entry(keys, 0);
     std::vector<std::int64_t> frame_content(frames + 48, -1);
     std::vector<std::uint64_t> frame_last_read(frames + 48, 0);
     std::vector<CacheController::Command> cmds;
     std::mt19937 rng(77);
-    std::uint64_t round_done = 0;
     long cpu_served = 0, gpu_served = 0, policy_hits = 0, violations = 0;
+    // `done`: the last finished round; the next one is running.
     auto apply = [&](std::uint64_t done) {
         for (const auto& c : cmds) {
             if (c.kind == CacheController::Command::Kind::kCopy) {
                 if (frame_content[c.frame] >= 0 && frame_last_read[c.frame] > done) { ++violations; }
                 frame_content[c.frame] = c.key;
             } else {
+                // The running round may have looked an evicted expert up before this write.
+                const auto old = ResidencyEntry::decode(device_entry[c.key]);
+                if (old.state == ResidencyState::kReady) { frame_last_read[old.frame] = done + 1; }
                 device_entry[c.key] = c.word;
             }
         }
@@ -206,11 +208,10 @@ void test_agent_simulation() {
             }
             const std::vector<std::uint32_t> group(g.begin(), g.end());
             cache.on_route(group, round, cmds);
-            apply(round_done);
+            apply(round - 1);
         }
-        round_done = (rng() % 2 == 0 || round == 1) ? round : round - 1; // completion lags by 0 or 1
-        cache.on_round_done(round_done, cmds);
-        apply(round_done);
+        cache.on_quiescent(cmds);
+        apply(round);
     }
     std::printf("agent simulation: %ld GPU-served, %ld CPU-served, %ld policy hits, %zu loads still queued\n",
                 gpu_served, cpu_served, policy_hits, cache.queued_loads());
@@ -559,67 +560,6 @@ void test_default_state() {
     fs::remove_all(dir);
 }
 
-// Fill-phase landing (design §19.3.5 S4): reserve_free pops free frames only while the policy has
-// room; adopt makes a landed key READY and resident in its frame, drops its queued load (no second
-// copy), refuses a key loading elsewhere, and release returns unused frames.
-void test_landing() {
-    constexpr std::uint32_t kKeys = 32, kFrames = 6;
-    CacheController cache(kKeys, kFrames, 0, 1);
-    std::vector<CacheController::Command> cmds;
-    std::vector<std::uint32_t> reserved;
-    check(cache.reserve_free(4, reserved) == 4 && cache.free_frames() == kFrames - 4, "reserve_free pops free frames");
-    // Key 3 lands in reserved[0]; key 5 is loading elsewhere when it lands: refused.
-    const std::uint32_t group[] = {3, 5};
-    check(cache.adopt(3, reserved[0], group, 1, cmds), "a landed key is adopted");
-    check(cache.entry(3).state == ResidencyState::kReady && cache.entry(3).frame == reserved[0] &&
-              cache.policy().resident(3) && cache.frame_key(reserved[0]) == 3U,
-          "an adopted key is READY and resident in its frame");
-    check(!cache.adopt(3, reserved[1], group, 1, cmds), "a resident key is not adopted twice");
-    cache.release(reserved[1]);
-    cmds.clear();
-    const std::uint32_t five[] = {5};
-    cache.on_route(five, 1, cmds); // admitted and loaded into a free frame
-    check(cache.entry(5).state != ResidencyState::kAbsent, "key 5 loads through on_route");
-    check(!cache.adopt(5, reserved[2], group, 1, cmds), "a key loading elsewhere is refused");
-    cache.release(reserved[2]);
-    cache.release(reserved[3]);
-    check(cache.free_frames() == kFrames - 2, "released frames return to the pool");
-    // Room: the policy holds 2 of 6; reserve_free never reserves past capacity - residents.
-    reserved.clear();
-    check(cache.reserve_free(10, reserved) == 4, "reserve_free stops at the policy's room");
-    for (const auto f : reserved) { cache.release(f); }
-}
-
-// The SSD tier's demotion (design §19.3.7): a demoted expert's frame is held past quiescence until its
-// copy completes.
-void test_held_frame() {
-    CacheController cache(8, 2, 0, 1);
-    std::vector<CacheController::Command> cmds;
-    const std::uint32_t a[] = {1, 2};
-    cache.on_route(a, 1, cmds);
-    cache.on_quiescent(cmds);
-    std::uint32_t frame_of_1 = cache.entry(1).frame;
-    // Key 3 replaces key 1 (key 2 is in the group); key 1's frame is held for its demotion.
-    for (int i = 0; i < 3; ++i) {
-        const std::uint32_t b[] = {2, 3};
-        cmds.clear();
-        cache.on_route(b, 2, cmds);
-    }
-    if (cache.entry(1).state == ResidencyState::kAbsent) {
-        cache.hold(frame_of_1);
-        cmds.clear();
-        cache.on_quiescent(cmds);
-        check(cache.free_frames() == 0 && cache.entry(3).state == ResidencyState::kAbsent,
-              "a held frame is not freed by quiescence and its newcomer waits");
-        cmds.clear();
-        cache.release_held(frame_of_1, cmds);
-        check(cache.entry(3).state != ResidencyState::kAbsent && cache.entry(3).frame == frame_of_1,
-              "releasing the held frame loads the queued newcomer into it");
-    } else {
-        check(false, "key 1 should have been evicted");
-    }
-}
-
 // Partial RAM residency (--partial-ram-residency): an expert held only in VRAM is written back before
 // its frame is reused. Its eviction emits a WriteBack of its frame and holds the frame: quiescence
 // does not free it, no load targets it and the admitted expert waits in the queue until
@@ -647,7 +587,6 @@ void test_writeback_before_reuse() {
     const std::uint32_t frame = writeback->frame, victim = writeback->key;
     check(cache.writing_back(frame) && !cache.frame_key(frame), "the victim's frame is held for its write-back");
     cache.on_quiescent(cmds);
-    cache.on_round_done(round + 10, cmds);
     const bool loaded_early = std::any_of(cmds.begin(), cmds.end(), [&](const CacheController::Command& c) {
         return c.kind == CacheController::Command::Kind::kCopy && c.frame == frame;
     });
@@ -690,7 +629,6 @@ void test_writeback_before_reuse() {
 int main() {
     test_writeback_before_reuse();
     test_residency_entries();
-    test_held_frame();
     test_frame_epochs();
     test_agent_simulation();
     test_pool_resize();
@@ -698,7 +636,6 @@ int main() {
     test_load_serials();
     test_lending();
     test_seed();
-    test_landing();
     test_state_file();
     test_default_state();
     if (g_failures) {

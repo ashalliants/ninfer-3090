@@ -312,7 +312,7 @@ and `tools/bench/basalt_gpu_verify.py` passes it to none of its children.
 
 The Program and Engine integration adds two host-only tests and one Engine-level real test.
 `ninfer_qwen4_exp_expert_cache_test` (lifted from Infernix with the expert cache) checks residency
-words, frame epochs, pool resizes and relocations, load serials, lending, landing, held frames and the
+words, frame epochs, pool resizes and relocations, load serials, lending, write-backs and the
 warm-start state file. The LFRU policy it uses is checked decision for decision against
 `tests/fixtures/expert_cache/lfru_conformance.txt` (the replay tool's victims) by
 `ninfer_expert_lfru_test`. `ninfer_qwen4_exp_memory_plan_test`

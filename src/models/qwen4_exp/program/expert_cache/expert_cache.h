@@ -72,7 +72,7 @@ public:
     // §19.3.2, "Frame lending"); they are neither acquired nor resized until given back.
     void lend(std::uint32_t first, std::uint32_t count);
     void give_back(std::uint32_t first, std::uint32_t count);
-    // A retired frame whose expert is being copied out (the SSD tier's demotion) is held: neither
+    // A retired frame whose expert is being copied out (a write-back) is held: neither
     // freed by on_quiescent nor acquired until release_held.
     void hold(std::uint32_t frame);
     void release_held(std::uint32_t frame);
@@ -127,15 +127,10 @@ public:
     void on_route(std::span<const std::uint32_t> group, std::uint64_t round_started,
                   std::vector<Command>& out, std::size_t admission_budget = static_cast<std::size_t>(-1),
                   const LfruPolicy::Admissible* admissible = nullptr, const LfruPolicy::Admissible* evictable = nullptr);
-    // The SSD tier's demotion (design §19.3.7 T4/T7): after on_route evicted an expert and before
-    // on_quiescent, its retired frame is held while its record is copied to RAM; release_held frees
-    // it once the copy completed and loads queued experts into free frames.
-    void hold(std::uint32_t frame) { frames_.hold(frame); }
-    void release_held(std::uint32_t frame, std::vector<Command>& out);
     // Partial RAM residency (--partial-ram-residency): `needs` names the experts held only in VRAM.
-    // A round that evicts one (on_route, adopt) emits kWriteBack for its frame and holds the frame:
-    // neither quiescence nor a finished round frees it and no load targets it until
-    // complete_writeback, once the copy has landed, frees it and loads queued experts into it.
+    // A round that evicts one (on_route) emits kWriteBack for its frame and holds the frame:
+    // quiescence does not free it and no load targets it until complete_writeback, once the copy has
+    // landed, frees it and loads queued experts into it.
     // Lending or shrinking over such an expert is refused (std::logic_error, nothing changed): they
     // evict without a round to write it back in. Empty: every expert has a host copy (full mode).
     void set_writeback(LfruPolicy::Admissible needs) { writeback_ = std::move(needs); }
@@ -144,7 +139,6 @@ public:
     }
     void complete_writeback(std::uint32_t frame, std::vector<Command>& out);
     [[nodiscard]] bool writing_back(std::uint32_t frame) const { return frames_.is_demoting(frame); }
-    void on_round_done(std::uint64_t round_done, std::vector<Command>& out);
     void on_quiescent(std::vector<Command>& out);
     // Resizes the pool to `frames` while no round is in flight, every issued load has landed and no
     // frame is lent. Shrinking evicts the lowest-score residents (ABSENT writes) and relocates the
@@ -175,17 +169,6 @@ public:
     // round only. Returns the number of keys loaded.
     std::uint32_t seed(std::span<const std::uint32_t> keys, std::span<const std::uint32_t> counts,
                        std::vector<Command>& out);
-    // Fill-phase landing (design §19.3.5 S4). reserve_free pops up to `count` free frames into
-    // `out` while the policy has room for that many more residents (the LFRU state is untouched)
-    // and returns how many it reserved. adopt makes `key`, copied into the reserved `frame` during
-    // a round, resident there: READY in the table, admitted by the policy (a victim outside
-    // `protect` is evicted as in on_route), a queued load of it dropped; false when the key is
-    // already loading or resident elsewhere (the caller then releases the frame). release returns
-    // a reserved frame that received no expert.
-    std::uint32_t reserve_free(std::uint32_t count, std::vector<std::uint32_t>& out);
-    bool adopt(std::uint32_t key, std::uint32_t frame, std::span<const std::uint32_t> protect,
-               std::uint64_t round_started, std::vector<Command>& out);
-    void release(std::uint32_t frame);
     [[nodiscard]] std::uint32_t loaned_frames() const { return frames_.loaned_count(); }
     // The key held in `frame`, or nothing.
     [[nodiscard]] std::optional<std::uint32_t> frame_key(std::uint32_t frame) const;
