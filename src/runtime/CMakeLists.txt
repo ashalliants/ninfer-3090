@@ -36,6 +36,10 @@ target_link_libraries(ninfer_engine PRIVATE
   ninfer_text
   ninfer_grammar
   ninfer_media_decode)
+if(MSVC)
+  # engine.cpp instantiates the Engine for every model: more sections than a plain COFF object holds.
+  set_source_files_properties(engine/engine.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+endif()
 add_library(ninfer::engine ALIAS ninfer_engine)
 if(MSVC)
   # One template instantiation per model core: at the default object format's limit of 65,279 sections (C1128).

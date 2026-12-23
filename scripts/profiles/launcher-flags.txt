@@ -1,11 +1,29 @@
 # Settings both launchers (run.sh, run.bat) hand straight to ninfer-serve.
 #
-# "value FLAG"   NINFER_<FLAG>=X passes --FLAG X
-# "switch FLAG"  NINFER_<FLAG>=on passes --FLAG; off or unset passes nothing
+# "value FLAG"    NINFER_<FLAG>=X passes --FLAG X
+# "preset FLAG"   the same, and NINFER_<FLAG>=default passes --no-FLAG: not the tuned value, the model's own
+# "switch FLAG"   NINFER_<FLAG>=on passes --FLAG; off or unset passes nothing
+# "setting FLAG"  NINFER_<FLAG>=on passes --FLAG, off passes --no-FLAG: the tuned settings turn it on for some models
 #
 # <FLAG> is the flag in capitals with dashes as underscores: --log-level is NINFER_LOG_LEVEL. An unset
 # variable passes nothing, and a set one wins over the profile. `ninfer-serve --help` explains each flag.
 # A flag that needs launcher logic of its own does not belong here. One entry per line, no trailing comments.
+
+# What the tuned settings choose for each model
+value kv-capacity
+value kv-dtype
+value spec
+value draft-tokens
+value prefill-chunk
+value host-context-mib
+value vision-residency
+value ngram-volume
+preset min-p
+preset presence-penalty
+setting vision
+setting cpu-verify-misses
+setting mtp-staged-drafts
+setting partial-ram-residency
 
 # Server
 value device-state-slots
@@ -19,14 +37,17 @@ value max-request-mib
 value response-store-max-records
 value response-store-max-mib
 value context-cost-presets
+value chat-template
 value sleep-idle-seconds
 value suspend-snapshot
 value suspend-weights
 
 # Request defaults
 value default-max-tokens
+value max-output-tokens
 value default-thinking-budget
 value reasoning-effort
+value reasoning-loop
 value temperature
 value top-p
 value top-k
@@ -48,13 +69,16 @@ value prefill-layer-slices
 value prefill-order
 value progress-anchor-tokens
 
-# The qwen38-27b profiles keep 8192 of the token embedding's rows in VRAM; 0: all of them
+# Rows of the token embedding kept in VRAM (8192 in the 27B's tuned settings); 0: all of them
 value hot-embedding-rows
 
 # Context cache on the host and on disk
 value host-pause-reserve-mib
+value context-store
+value context-store-max-gib
 value context-store-ttl-hours
 value context-store-idle-seconds
+value context-store-memory-mib
 value context-store-restore-seconds
 value context-store-flush-seconds
 value context-store-peer-poll-ms
@@ -64,6 +88,10 @@ value context-store-s3-prefix
 value context-store-s3-region
 value context-store-s3-upload-delay-seconds
 value context-nvme-dir
+value context-nvme-mib
+value host-cache-percent
+value host-cache-reserve-mib
+value host-cache-max-mib
 
 # Lossy prefill (experimental: the model does not see part of a long cold prompt)
 value lossy-prefill-min-tokens
@@ -95,6 +123,10 @@ value ngram-ram-mib
 
 # On or off
 switch cors
+switch auto-host-cache
+switch allow-unlocked-host-memory
+switch mlp-a8-decode
+switch numeric-tripwire
 switch greedy
 switch no-thinking
 switch preserve-thinking
@@ -117,5 +149,4 @@ switch embedding-q6
 switch lossy-prefill-scout-a4
 switch request-log-lossy-detail
 switch no-expert-state
-switch mtp-staged-drafts
 switch no-mtp-constrained
