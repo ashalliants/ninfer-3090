@@ -1095,11 +1095,11 @@ has the 4K and 16K points and the same sweep for the 35B-A3B, Bonsai and Qwen3.6
   0.00002, below this harness's own reproducibility — and it has the flattest decode curve on the
   27B (−4.5% from 4K to 32K).
 - **`rk4v4`** is what the launchers use, for context: 31% smaller than `rk8v4` at nearly the same
-  decode and prefill speed, for +0.13% perplexity over `int8` (+0.21% before
+  decode and prefill speed, for +0.12% perplexity over `int8` (+0.21% before
   [KV value centring](docs/maintainer/kv-value-centring.md), on by default since 2026-12). It is the format that reaches the
   native 262,144-token context on the 27B, even alongside MTP3 and the draft head.
 - **`rk8v4`** is the fastest format at a 32K cache on both the 27B (46.3 tok/s) and the 35B
-  (187.6 tok/s), 23% smaller than `int8`, for +0.08% perplexity with value centring (+0.15%
+  (187.6 tok/s), 23% smaller than `int8`, for +0.06% perplexity with value centring (+0.15%
   without).
 - **`nvfp4`** is superseded by `rk4v4`, which is 3% smaller, scores better, and decodes 16% faster
   at 32K on both models.

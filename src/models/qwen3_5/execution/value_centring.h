@@ -9,7 +9,11 @@
 //
 //   sum_j p_j (v_j - mu) + mu = sum_j p_j v_j.
 //
-// Only the rounding changes: the cache stores the smaller residual. mu is calibrated offline
+// The residual is stored in the normalized Hadamard basis H, which spreads a row's outliers over its
+// int4 groups, and H is applied again to the output before mu is added back. H is linear and its own
+// inverse, so that is exact too. Attention itself is unchanged: it sees ordinary values.
+//
+// Only the rounding changes: the cache stores the smaller, flatter residual. mu is calibrated offline
 // (ninfer-perplexity --write-kv-value-means) and shipped per model; nothing depends on the request.
 
 #include "core/arena.h"
@@ -88,10 +92,10 @@ make_value_centring(const ValueMeans& means, std::uint32_t layers, std::uint32_t
                     std::uint32_t kv_heads, std::uint32_t head_dim,
                     std::span<const KvCacheStorage> layer_storage);
 
-// v -= mu on BF16 [head_dim, kv_heads, T] values, before they reach the cache.
+// v = H (v - mu) on BF16 [head_dim, kv_heads, T] values, before they reach the cache.
 void centre_values(const ValueCentring& centring, std::uint32_t layer, Tensor values,
                    cudaStream_t stream);
-// a += mu on the BF16 [head_dim, heads, T] attention output.
+// a = H a + mu on the BF16 [head_dim, heads, T] attention output.
 void restore_output(const ValueCentring& centring, std::uint32_t layer, Tensor output,
                     cudaStream_t stream);
 

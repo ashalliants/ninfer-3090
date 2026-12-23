@@ -806,7 +806,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         char digest[17];
         std::snprintf(digest, sizeof(digest), "%016llx",
                       static_cast<unsigned long long>(centring->digest));
-        summary.kv_value_means_digest = digest;
+        // Names the basis too: an image of v - mu must never be read as one of H (v - mu).
+        summary.kv_value_means_digest = std::string(digest) + "-h256";
         summary.notes.push_back("KV value centring: " + std::to_string(centring->centred_layers) +
                                 " attention layers, means " + centring->source);
     }

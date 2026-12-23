@@ -13,7 +13,11 @@ one, so the result is exact in real arithmetic:
 sum_j p_j (v_j - mu) + mu = sum_j p_j v_j
 ```
 
-Only the rounding changes: the cache stores the smaller residual. Nothing depends on the request,
+The residual is stored rotated, as `H (v - mu)` with `H` the normalised order-256 Hadamard transform,
+and the output is mapped back by `H` before `mu` is added. `H` is linear and its own inverse, so this
+is exact too. It spreads each row's outliers over its int4 groups, whose scale is their largest value.
+
+Only the rounding changes: the cache stores the smaller, flatter residual. Nothing depends on the request,
 so cached prefixes, checkpoints and the context store work as before (see "Persistence" below).
 
 The idea comes from Diff4Diff (arXiv 2611.36272), which centres diffusion-transformer activations
@@ -34,7 +38,28 @@ Qwen3.8-27B, `ninfer-ppl-1m-v1 --quick`, context 4096 / stride 2048, 261,167 sco
 That removes 35% of `rk4v4`'s quality cost and 49% of `rk8v4`'s, at the same size. Centred `rk4v4`
 is now level with uncentred `rk8v4` (4.308275 against 4.308870) while still being 31% smaller.
 
-Qwen3.6-35B-A3B, same corpus, settings and date (int8 4.364996):
+### With the residual rotated
+
+The table above stores `v - mu` as it is. Since 2026-12-23 the residual is rotated as well. Same model,
+corpus and settings; the centred figures and `int8` reproduced to the digit before the change:
+
+| cache | centred | centred and rotated | change | cost vs `int8` |
+|---|---|---|---|---|
+| `rk4v4` | 4.308275 | **4.307514** | -0.018% (-1.8 ± 2.6 e-4 nats/token) | +0.134% → **+0.116%** |
+| `rk8v4` | 4.305768 | **4.305080** | -0.016% (-1.6 ± 1.9 e-4 nats/token) | +0.076% → **+0.060%** |
+
+Perplexity alone cannot tell these apart: both changes are within one standard error. The KL divergence
+from the BF16 cache can (18,423 tokens of four texts, decode window 8, 95% block bootstrap range):
+
+| cache | centred | centred and rotated | ratio |
+|---|---|---|---|
+| `rk4v4` | 0.00363 | **0.00276** | 0.76 (0.68-0.85) |
+| `rk8v4` | 0.00258 | **0.00160** | 0.62 (0.43-0.83) |
+
+Rotation without centring did not help `rk4v4` (0.99 of the centred cache's KLD with rare large
+shifts capped, 1.09 without), so a model without means still stores its values as they are.
+
+Qwen3.6-35B-A3B, before the residual was rotated (not measured since), same corpus, settings and date (int8 4.364996):
 
 | cache | uncentred | centred | change | cost vs `int8` |
 |---|---|---|---|---|
@@ -53,16 +78,17 @@ plain 4-bit ones (attention-output error), so this does not open a narrower form
 - `execution/value_centring.{h,cpp}`: the means file, the bundled table, the device vectors and
   the calibration capture.
 - `TextContext::attention_core` (`execution/text.cpp`) is the only place text-layer values reach
-  the cache during a forward. On a centred layer it runs `ops::add_bias(-mu)` on the BF16 values,
-  then the unchanged causal attention, then `ops::add_bias(+mu)` on the output. That is two
-  elementwise launches per attention layer, captured in CUDA graphs like everything else.
+  the cache during a forward. On a centred layer it runs `ops::rotate_values` (add `-mu`, then
+  rotate) on the BF16 values, then the unchanged causal attention, then `ops::unrotate_output`
+  (rotate, then add `+mu`) on the output. That is two small launches per attention layer, captured
+  in CUDA graphs like everything else. No attention or append kernel knows about either step.
   - Every rk8v4/rk4v4 attention route reads the new tokens' values back from what it stored
     (fused append in small-T, `kv_cache_append_batch_launch` then the cache in the prompt route).
-    So the output is exactly the attention of the stored values, plus `mu`.
+    So the output is exactly the attention of the stored values, mapped back.
   - The +mu is added before the output gate (`sigmoid(gate) * a`). Adding it after the gate would
     be wrong.
 - Graft install (`program/storage/graft_checkpoint.cpp`) appends a graft file's raw values to the
-  text cache. On a centred layer it subtracts `mu` first.
+  text cache. On a centred layer it runs `rotate_values` first.
 - The MTP layer's own cache, and DFlash's draft cache, are not centred: they have no means and
   their own attention.
 - Only rk8v4 and rk4v4 layers are centred (`centres_values`). A per-layer mix
@@ -100,6 +126,7 @@ A centred cache stores `v - mu`. Its images must never be read by an engine with
 with none. `LoadSummary::kv_value_means_digest` (FNV-1a over the geometry and the FP32 means) goes
 into the context-store binding as a `kv-value-means` line (`runtime/engine/context_store_binding.h`):
 - Images written with other means, or with none, are misses.
+- The digest ends in `-h256`, the basis, so images from before the rotation are misses too.
 - Uncentred engines keep their old binding unchanged, so turning this on does not invalidate their
   stores.
 - In-process prefix reuse and the host tier need no fingerprint: the means are fixed for the
@@ -163,7 +190,7 @@ The means of a model do not depend on its weight quantization in any way that ma
 
 | model name | calibrated on | rk4v4 uncentred → centred (vs int8) |
 |---|---|---|
-| `qwen3.8-27b` | local `qwen3_8_27b.ninfer` | +0.207% → +0.134% |
+| `qwen3.8-27b` | local `qwen3_8_27b.ninfer` | +0.207% → +0.116% (+0.134% before rotation) |
 | `qwen3.6-35b-a3b` | local `qwen3_6_35b_a3b.ninfer` | +0.366% → +0.236% |
 | `inkling2-mini` | local `inkling2-mini-q8.ninfer` (8 global visits; see "Inkling-2") | KLD vs FP16 rings: `rk4v4` 6.18e-3 → 6.05e-3, `rk8v4` 4.67e-3 → 4.02e-3 |
 
@@ -269,3 +296,16 @@ speed gain is claimed. A third MTP pair was lost when the run was stopped.
 
 The two extra launches per attention layer (32 per token on the 27B) are small elementwise kernels
 inside the decode CUDA graph.
+
+Rotating the residual (2026-12-23) adds no measurable cost either. Same model and card, `ninfer-serve`,
+`rk4v4`, greedy, centred against centred and rotated, alternated in one GPU-lock hold per row:
+
+| | centred | centred and rotated |
+|---|---|---|
+| four requests at once, no drafting, total | 176.3 / 176.1 tok/s | 175.6 / 176.0 tok/s |
+| 32 prompts, four at a time, DFlash2, total | 209.9 / 209.9 tok/s | 208.9 / 209.4 tok/s |
+| prefill, 6,420 tokens | 2,661 / 2,665 tok/s | 2,661 / 2,666 tok/s |
+
+DFlash2 accepted 35.3% of its drafts before and 35.6% after. Texts differ between the two, so a few
+prompts are not enough to compare drafting speed: one set of four came out 5% slower, every time.
+One of the rotated 32-prompt runs had one sample of software thermal slowdown.

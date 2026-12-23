@@ -975,9 +975,9 @@ bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     if (parameters_.value_mean_capture != nullptr) {
         parameters_.value_mean_capture->add(layer, v, ctx_.stream);
     }
-    // KV value centring (execution/value_centring.h): the cache stores v - mu, and the output gets
-    // mu back. Every attention route reads the new tokens' values from what it stored, so the
-    // output is the attention of the stored values, plus mu.
+    // KV value centring (execution/value_centring.h): the cache stores H (v - mu), and the
+    // output is mapped back by H and + mu. Every attention route reads the new tokens' values from
+    // what it stored, so its output is the attention of the stored values.
     const ValueCentring* centring = parameters_.value_centring.get();
     const bool centred            = centring != nullptr && centring->centres(layer);
     if (centred) { centre_values(*centring, layer, v, ctx_.stream); }
