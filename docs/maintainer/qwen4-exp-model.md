@@ -626,7 +626,7 @@ before that, rows are read from the drive.
 ### Fresh start fills the expert cache (Tesla V100, 2026-12-07)
 
 On a slow link (under half of x16 Gen3, such as the V100's x4 eGPU) the startup fills every free
-expert frame in the background (`expert_cache::select_refill_keys`): experts the saved state has seen
+expert frame in the background (`select_refill_keys`): experts the saved state has seen
 first, most-used first, then the rest. With no saved state, a Q5_K/Q6_K-expert requant whose 10,239
 frames hold every routed expert took **TTFT 12.6 s at a 100% expert hit rate** on the first
 16,780-token prompt, against 1 min 58 s at 7.2% before (200 W, router flags, fresh start). Warm starts

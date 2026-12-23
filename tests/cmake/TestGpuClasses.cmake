@@ -64,11 +64,10 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_qwen3_5_dsv4_tokenizer_test
   ninfer_qwen3_5_inkling2_tokenizer_test
   ninfer_qwen3_5_nanbeige_tokenizer_test
-  ninfer_expert_tier_plan_test
   ninfer_dsv4_expert_tiers_test
   ninfer_dsv4_prefix_reuse_test
   ninfer_dsv4_expert_trace_replay_test
-  ninfer_expert_extents_test
+  ninfer_expert_lfru_test
   ninfer_flash_next_perf_model_test
   ninfer_gdn_head_map_test
   ninfer_gdn_replay_records_test
@@ -84,6 +83,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_host_arena_replay_test
   ninfer_host_cache_test
   ninfer_host_timing_test
+  ninfer_host_worker_pool_test
   ninfer_http_error_handler_test
   ninfer_http_residency_routes_test
   ninfer_http_security_test

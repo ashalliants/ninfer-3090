@@ -2,7 +2,7 @@
 """Offline replay of expert-routing traces through the VRAM expert cache's promotion policies.
 
 Compares (a) the policy the Flash-Next engine runs today (LFRU, modelled step for step from
-src/models/qwen4_exp/program/expert_cache/expert_cache.cpp and the promotion budget in program.cpp)
+src/core/expert_lfru.cpp and the promotion budget in program.cpp)
 with (b) a windowed-statistics policy: rank experts by routed hits in the last N rounds, re-select
 every M rounds, swap only when the gain clears a hysteresis margin, at a bounded number of swaps.
 
