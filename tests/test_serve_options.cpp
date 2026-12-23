@@ -264,6 +264,17 @@ int dropped_settings() {
     failures += check(refusal({"ninfer-serve", "model.ninfer", "--vision", "--no-vision"}).find("cannot be combined") !=
                           std::string::npos,
                       "--vision and --no-vision were accepted together");
+    // Both of these are options of their own, so the later one wins.
+    const auto cublas = [](const std::vector<std::string>& words) {
+        std::vector<std::string> all{"ninfer-serve", "model.ninfer"};
+        all.insert(all.end(), words.begin(), words.end());
+        return make_engine_options(parse(all)).prefill_cublas;
+    };
+    const auto off = cublas({"--no-prefill-cublas"});
+    const auto on  = cublas({"--prefill-cublas"});
+    failures += check(on != off && cublas({"--prefill-cublas", "--no-prefill-cublas"}) == off &&
+                          cublas({"--no-prefill-cublas", "--prefill-cublas"}) == on,
+                      "--no-prefill-cublas: the later option did not win");
     return failures;
 }
 

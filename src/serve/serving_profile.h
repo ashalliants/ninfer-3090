@@ -41,9 +41,11 @@ struct ArtifactFacts {
     bool dflash2    = false;
     bool vision     = false;
     bool draft_head = false; // a reduced head for drafting (--lm-head-draft)
-    // Flash-Next's experts do not all fit in RAM beside the OS on a 64 GB machine (the 3-bit
-    // builds).
+    // The bigger of the model's builds: Flash-Next's 3-bit ones, whose experts do not all fit in
+    // RAM beside the OS on a 64 GB machine, and Qwen4-35B-A3B's Q8_0, whose experts no 24 GB card
+    // holds.
     bool large_experts = false;
+    bool iq4_experts   = false; // Qwen4-35B-A3B's UD-IQ4_XS build
     std::filesystem::path
         draft_model; // the DFlash2 release beside the model (Qwen4-35B-A3B); empty: none
     std::filesystem::path
@@ -88,6 +90,10 @@ struct ProfileSetting {
     std::string value;  // empty for a switch
     friend bool operator==(const ProfileSetting&, const ProfileSetting&) = default;
 };
+
+// Whether the settings were measured with this build of the model on this card. --profile auto
+// leaves the others alone; --profile tuned uses the nearest there are.
+[[nodiscard]] bool measured_on(const ArtifactFacts& artifact, const ServingHost& host);
 
 // The settings for `artifact` that `given` neither names nor drops, fitted to what it does name.
 [[nodiscard]] std::vector<ProfileSetting>

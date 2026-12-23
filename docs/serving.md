@@ -67,15 +67,20 @@ host cache and sampling, for the card the build is for. With only a model file t
 - `--profile auto`, the default, uses them only when none of your options shapes the engine, such as `--max-concurrency`,
   `--max-context`, `--kv-dtype`, `--spec` or `--vision`: a command line written out in full keeps meaning what it
   says. Addresses, keys, templates, grafts, LoRAs, sampling and the context store leave them on. When they are off for
-  this reason, the startup log names the option that did it.
+  this reason, the startup log names the option that did it. They are also off for a model on a card its settings were
+  not measured on, and the log says so.
 - `--profile tuned` keeps them beside your options: `--profile tuned --max-concurrency 4` picks the rest to suit four
-  lanes. The launchers pass it. A model without measured settings is refused.
+  lanes. The launchers pass it. It also uses them on a card they were not measured on. A model without measured
+  settings is refused.
 - `--profile none` turns them off.
 - A [router](#several-models-router) that may hold several models at once starts each without them, since the settings
   give one model the whole card. Set `profile` in a model's preset to choose.
 
 The models are Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and NemoChonk;
-[launcher profiles](maintainer/launcher-profiles.md) has the values and the measurements.
+[launcher profiles](maintainer/launcher-profiles.md) has the values and the measurements. Measured on one card only:
+Glimmer, NemoChonk (RTX 3090), the 27B's NVFP4 QAD build and Qwen4-35B-A3B's Q8_0 build (Tesla V100). Qwen4-35B-A3B's
+4-bit builds get their model cards' commands on the RTX 3090, with DFlash2 when its drafter is in
+`qwen4-35b-a3b-dflash2/` beside the model.
 
 ### Options from a file
 

@@ -249,6 +249,28 @@ void flash_next() {
 
 void qwen4_35b() {
     ArtifactFacts model = facts(ServedModel::Qwen4_35B);
+    model.vision        = false;
+    // The 4-bit builds: the commands on their model cards.
+    const std::string rtx3090 =
+        kQueue +
+        "--partial-ram-residency --max-concurrency 1 --max-context 32768 --kv-dtype int8 "
+        "--prefill-chunk 1024 --shared-expert-stream --gdn-head-map --prefill-cpu-share 0.4 ";
+    const std::string rounds = "--mtp-joint-acceptance --gdn-async-commit ";
+    expect("Qwen4-35B UD-Q4_K_XL", model, kLinux, "",
+           rtx3090 + rounds + "--moe-precast-input --spec mtp --draft-tokens 2");
+    expect("Qwen4-35B UD-Q4_K_XL, no speculation", model, kLinux, "--spec none",
+           rtx3090 + "--moe-precast-input");
+    model.iq4_experts = true;
+    expect("Qwen4-35B UD-IQ4_XS", model, kLinux, "",
+           rtx3090 + rounds + "--spec mtp --draft-tokens 2");
+    model.draft_model = "/m/dflash2";
+    expect("Qwen4-35B UD-IQ4_XS with DFlash2", model, kLinux, "",
+           rtx3090 + rounds +
+               "--spec dflash2 --draft-model /m/dflash2 --draft-tokens 7 --draft-min-p 0.5");
+    expect_part("Qwen4-35B 4-bit on the V100", model, kV100, "", "--max-context 262144");
+
+    model               = facts(ServedModel::Qwen4_35B);
+    model.large_experts = true;
     const std::string shape =
         kQwen4 + "--max-context 1048576 --vision --reasoning-loop conclude "
                  "--default-thinking-budget 4096 --temperature 1.0 --top-p 0.95 --top-k 20 ";
@@ -299,6 +321,27 @@ void nemochonk() {
                 "--max-concurrency 1 --draft-tokens 3", "--spec mtp");
     expect_part("NemoChonk, not beside other lanes", model, kLinux, "--draft-tokens 3",
                 "!--spec mtp");
+}
+
+// --profile auto uses the settings only where they were measured.
+void measured() {
+    ArtifactFacts qwen4 = facts(ServedModel::Qwen4_35B);
+    check(measured_on(qwen4, kLinux) && measured_on(qwen4, kV100), "a 4-bit Qwen4-35B, both cards");
+    qwen4.large_experts = true;
+    check(!measured_on(qwen4, kLinux) && measured_on(qwen4, kV100),
+          "the Q8_0 Qwen4-35B, V100 only");
+    for (const ServedModel model : {ServedModel::Glimmer, ServedModel::NemoChonk}) {
+        check(measured_on(facts(model), kWindows) && !measured_on(facts(model), kV100),
+              "Glimmer and NemoChonk, RTX 3090 only");
+    }
+    check(!measured_on(facts(ServedModel::Qwen27BNvfp4), kLinux) &&
+              measured_on(facts(ServedModel::Qwen27BNvfp4), kV100),
+          "the 27B's NVFP4 build, V100 only");
+    for (const ServedModel model :
+         {ServedModel::Qwen27B, ServedModel::Qwen35BMoe, ServedModel::FlashNext}) {
+        check(measured_on(facts(model), kWindows) && measured_on(facts(model), kV100),
+              "a model measured on both cards");
+    }
 }
 
 // Every setting can be given, dropped, and then stays out of the way.
@@ -369,6 +412,11 @@ void identification() {
     qwen4["hidden_size"] = 2048U;
     check(model_of(directory(qwen4, "bf16", 1)) == static_cast<int>(ServedModel::Qwen4_35B),
           "Qwen4-35B");
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    check(describe_artifact(directory(qwen4, "ggml_rec_q8_0_q8_0", 32 * kGiB))->large_experts,
+          "Qwen4-35B Q8_0");
+    const auto iq4 = describe_artifact(directory(qwen4, "ggml_rec_iq4_xs_q4_k", 17 * kGiB));
+    check(iq4->iq4_experts && !iq4->large_experts, "Qwen4-35B UD-IQ4_XS");
     qwen4["num_experts"] = 0U;
     check(model_of(directory(qwen4, "bf16", 1)) == -1,
           "the dense Qwen4-27B has no measured settings");
@@ -382,7 +430,6 @@ void identification() {
           "Inkling-2 has no measured settings");
     check(!describe_artifact(ninfer::artifact::Directory{}), "a file without a text model");
 
-    constexpr std::uint64_t kGiB = 1ULL << 30;
     check(!describe_artifact(directory(flash, "ggml_rec_iq2_s_q2_0", 33 * kGiB))->large_experts,
           "33 GiB of experts fit");
     check(describe_artifact(directory(flash, "ggml_rec_iq3_xxs_iq4_nl", 42 * kGiB))->large_experts,
@@ -402,6 +449,7 @@ int main() {
     qwen4_35b();
     glimmer();
     nemochonk();
+    measured();
     overrides();
     identification();
     if (failures == 0) { std::cout << "serving profile: ok\n"; }

@@ -18,6 +18,8 @@ using artifact::Json;
 // What a 64 GB machine pins beside the OS: the 33 GiB of the 2-bit build fit, the 42 GiB of
 // UD-IQ3_XXS do not.
 constexpr std::uint64_t kPinnableExpertBytes = 38ULL << 30;
+// Between Qwen4-35B-A3B's Q8_0 experts (32.7 GiB) and those of its smaller builds (22 GiB at most).
+constexpr std::uint64_t kQ8ExpertBytes = 28ULL << 30;
 
 std::string text_field(const Json& config, std::string_view key) {
     const auto it = config.find(key);
@@ -239,15 +241,44 @@ void flash_next(Settings& s, const ArtifactFacts& a, const ServingHost& host,
     }
 }
 
-void qwen4_35b(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
+// The 4-bit builds on an RTX 3090, as their model cards serve them.
+void qwen4_35b_3090(Settings& s, const ArtifactFacts& a, const std::string& spec) {
+    s.set("max-concurrency", 1U);
+    s.set("max-context", 32768U);
+    s.set("kv-dtype", "int8");
+    s.set("prefill-chunk", 1024U);
+    s.queue();
+    s.set("partial-ram-residency");
+    s.set("shared-expert-stream");
+    s.set("gdn-head-map");
+    if (!a.iq4_experts) { s.set("moe-precast-input"); }
+    s.set("prefill-cpu-share", "0.4");
+    if (spec == "dflash2" || spec == "mtp") {
+        s.set("spec", spec);
+        if (spec == "dflash2" && !a.draft_model.empty()) {
+            s.set("draft-model", a.draft_model.string());
+        }
+        s.set("draft-tokens", spec == "dflash2" ? 7U : 2U);
+        if (spec == "dflash2") { s.set("draft-min-p", "0.5"); }
+        mtp_rounds(s, false, false);
+    }
+}
+
+void qwen4_35b(Settings& s, const ArtifactFacts& a, const ServingHost& host,
+               const GivenOptions& given) {
     // DFlash2 drafts for one request at a time.
     const std::uint32_t lanes = lanes_or(given, 1U);
     const bool drafter        = !a.draft_model.empty() || given.has("draft-model");
     const std::string spec    = given.value_or("spec", lanes == 1 && drafter ? "dflash2"
                                                        : a.mtp               ? "mtp"
                                                                              : "none");
+    if (!host.volta && !a.large_experts) {
+        qwen4_35b_3090(s, a, spec);
+        return;
+    }
     s.set("max-concurrency", 1U);
-    s.set("max-context", 1048576U);
+    // The longest context each build was tested at.
+    s.set("max-context", a.large_experts ? 1048576U : 262144U);
     qwen4_common(s);
     if (spec == "dflash2" || spec == "mtp") {
         s.set("spec", spec);
@@ -306,11 +337,12 @@ void nemochonk(Settings& s, const GivenOptions& given) {
 }
 
 // Every option a profile sets.
-constexpr std::array<std::string_view, 45> kSettings{"adaptive-draft-tokens",
+constexpr std::array<std::string_view, 46> kSettings{"adaptive-draft-tokens",
                                                      "cpu-verify-misses",
                                                      "cpu-verify-workers",
                                                      "default-thinking-budget",
                                                      "device-state-slots",
+                                                     "draft-min-p",
                                                      "draft-model",
                                                      "draft-tokens",
                                                      "fit-context",
@@ -414,8 +446,12 @@ std::optional<ArtifactFacts> describe_artifact(const Directory& directory) {
     out.dflash2    = directory.components.contains("dflash2");
     out.vision     = directory.components.contains("vision");
     out.draft_head = directory.component("text").proposal.has_value();
-    out.large_experts =
-        *model == ServedModel::FlashNext && expert_bytes(directory) > kPinnableExpertBytes;
+    if (*model == ServedModel::FlashNext) {
+        out.large_experts = expert_bytes(directory) > kPinnableExpertBytes;
+    } else if (*model == ServedModel::Qwen4_35B) {
+        out.large_experts = expert_bytes(directory) > kQ8ExpertBytes;
+        out.iq4_experts   = holds_format(directory, "ggml_rec_iq4_xs");
+    }
     return out;
 }
 
@@ -430,7 +466,8 @@ std::optional<ArtifactFacts> describe_artifact(const std::filesystem::path& path
     };
     // Published under names of their own: one volume serves both Flash-Next builds.
     if (out->model == ServedModel::Qwen4_35B) {
-        out->ngram_volume = beside("qwen4_35b_a3b_q8_0.ngram");
+        // The Q8_0 build's; the others' are <model>.ngram.
+        if (out->large_experts) { out->ngram_volume = beside("qwen4_35b_a3b_q8_0.ngram"); }
         if (!beside("qwen4-35b-a3b-dflash2/model.safetensors").empty()) {
             out->draft_model = folder / "qwen4-35b-a3b-dflash2";
         }
@@ -450,6 +487,23 @@ ServingHost this_host() {
     return host;
 }
 
+bool measured_on(const ArtifactFacts& artifact, const ServingHost& host) {
+    switch (artifact.model) {
+    case ServedModel::Qwen27B:
+    case ServedModel::Qwen35BMoe:
+    case ServedModel::FlashNext:
+        return true;
+    case ServedModel::Qwen27BNvfp4:
+        return host.volta;
+    case ServedModel::Qwen4_35B:
+        return host.volta || !artifact.large_experts;
+    case ServedModel::Glimmer:
+    case ServedModel::NemoChonk:
+        return !host.volta;
+    }
+    return false;
+}
+
 std::vector<ProfileSetting> tuned_settings(const ArtifactFacts& artifact, const ServingHost& host,
                                            const GivenOptions& given) {
     Settings settings(given);
@@ -463,7 +517,7 @@ std::vector<ProfileSetting> tuned_settings(const ArtifactFacts& artifact, const 
         flash_next(settings, artifact, host, given);
         break;
     case ServedModel::Qwen4_35B:
-        qwen4_35b(settings, artifact, given);
+        qwen4_35b(settings, artifact, host, given);
         break;
     case ServedModel::Glimmer:
         glimmer(settings, artifact, given);

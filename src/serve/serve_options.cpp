@@ -1889,6 +1889,16 @@ GivenWords read_given(const std::vector<std::string>& words) {
         const std::string value  = kind == FlagKind::Value ? words[++i] : std::string();
         if (option == "profile") {
             out.mode = parse_profile_mode(value);
+        } else if (option == "prefill-cublas" || option == "no-prefill-cublas") {
+            // Both are options of their own, and the later one wins.
+            out.options.values.erase("prefill-cublas");
+            out.options.dropped.erase("prefill-cublas");
+            if (option == "prefill-cublas") {
+                out.options.values["prefill-cublas"] = value;
+                if (out.shapes_engine.empty()) { out.shapes_engine = flag; }
+            } else {
+                out.options.dropped.insert("prefill-cublas");
+            }
         } else if (option.rfind("no-", 0) == 0 && droppable_setting(std::string_view(option).substr(3))) {
             if (out.options.has(std::string_view(option).substr(3))) {
                 throw std::invalid_argument(flag + " and --" + option.substr(3) + " cannot be combined");
@@ -1938,6 +1948,11 @@ std::vector<ProfileSetting> profile_settings(const std::filesystem::path& artifa
             notice = "the settings measured for this model are off because " + given.shapes_engine +
                      " was given; add --profile tuned to use them beside your own options";
         }
+        return {};
+    }
+    if (given.mode == ProfileMode::Auto && !measured_on(*facts, this_host())) {
+        notice = "the settings for this model were not measured with this build of it on this card, so they are off; "
+                 "--profile tuned uses them anyway";
         return {};
     }
     if (!facts) {
