@@ -95,8 +95,8 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  *
  * NVFP4-G16 and K8V4 KV-cache profiles are also ported on this fork: both planes use the e2m1
  * codec (Nvfp4Group16) or an FP8 key paired with an e2m1 value plane (Fp8KeyNvfp4Value), each with
- * a raw E4M3-byte group-16 scale on their e2m1 plane(s). See d256_kv_cache_profile's KvCacheStorage
- * overload for the exact per-plane encoding.
+ * a raw E4M3-byte group-16 scale on their e2m1 plane(s). See core/paged_kv_storage.h for the exact
+ * per-plane encoding.
  */
 void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, cudaStream_t stream);

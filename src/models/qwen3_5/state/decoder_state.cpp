@@ -2,7 +2,6 @@
 #include "ninfer/kv_format.h"
 
 #include "core/paged_kv_storage.h"
-#include "ops/kv_cache/d256_profile.h"
 
 #include <algorithm>
 #include <limits>
@@ -38,7 +37,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                                         std::to_string(head_dim));
         }
     };
-    const bool scaled = layout_of(storage).planes_per_layer() == 4;
+    const bool scaled = layout_of(storage).has_scales();
     if (!layer_storage.empty()) {
         // Mixing is for formats that share one plane set (four scaled planes) and kernel family.
         if (layer_storage.size() != layers) {
@@ -47,7 +46,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                                         " full-attention layers");
         }
         for (const KvCacheStorage layer : layer_storage) {
-            if (!ops::kv_cache_is_int8_family(layer) || !ops::kv_cache_is_int8_family(storage)) {
+            if (!is_int8_family_kv_format(layer) || !is_int8_family_kv_format(storage)) {
                 throw std::invalid_argument("a per-layer KV cache mixes only " + kv_format_names(", ", true));
             }
         }
@@ -75,7 +74,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
     plane_rank.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const PagedKVStorageLayout planes = layout_of(storage_of(layer));
-        if ((planes.planes_per_layer() == 4) != scaled) {
+        if (planes.has_scales() != scaled) {
             throw std::invalid_argument("a per-layer KV spec mixes scaled and unscaled storage");
         }
         geometry.planes.push_back({planes.key.data_dtype, planes.key.data_leading_extent, kv_heads, 256});
@@ -175,20 +174,16 @@ PagedKVCacheView PagedKVCache::execution_view(const KVExecutionRowLease& row) co
 
 std::size_t PagedKVCache::layer_rank(std::uint32_t layer) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
-    // k8i4 is D128-only and has scale planes (stride 4) but no D256 profile.
-    const bool scaled        = storage_ == KvCacheStorage::Int8KeyInt4Value ||
-                               ops::d256_kv_cache_profile(storage_).quant_group != 0;
-    const std::size_t stride = scaled ? 4ULL : 2ULL;
+    const std::size_t stride = paged_kv_storage_layout(storage_, head_dim_).planes_per_layer();
     return pages_.plane_rank(static_cast<std::size_t>(layer) * stride);
 }
 
 PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer,
                                           const KVExecutionRowHandle* row) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
-    const bool scaled        = storage_ == KvCacheStorage::Int8KeyInt4Value ||
-                               ops::d256_kv_cache_profile(storage_).quant_group != 0;
-    const std::size_t stride = scaled ? 4ULL : 2ULL;
-    const std::size_t base   = static_cast<std::size_t>(layer) * stride;
+    const PagedKVStorageLayout planes = paged_kv_storage_layout(storage_, head_dim_);
+    const bool scaled                 = planes.has_scales();
+    const std::size_t base            = static_cast<std::size_t>(layer) * planes.planes_per_layer();
     // The layer reads the copy of the table on its own rank; a kernel cannot follow a pointer into
     // another device's memory.
     const Tensor block_table =

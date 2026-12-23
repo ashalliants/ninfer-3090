@@ -3,6 +3,7 @@
 
 #include "runtime/engine/model_program.h"
 
+#include "ninfer/kv_format.h"
 #include "ninfer/types.h"
 #include "runtime/engine/model_instance.h"
 
@@ -82,11 +83,55 @@ void options_follow_the_program() {
     }
 }
 
+// Every program against every --kv-dtype form: the formats, and Inkling-2's fp16 | fp32 rings.
+void kv_formats_follow_the_program() {
+    const auto refusal = [](KvCacheStorage format, bool named, KvRings rings, ModelProgram program) -> std::string {
+        EngineOptions options;
+        options.artifact_path     = "model.ninfer";
+        options.kv_cache          = format;
+        options.kv_cache_explicit = named;
+        options.kv_rings          = rings;
+        try {
+            check_kv_format(options, program);
+        } catch (const std::invalid_argument& error) { return error.what(); }
+        return {};
+    };
+    struct Row {
+        ModelProgram program;
+        std::string takes; // the formats, as the refusal lists them
+    };
+    for (const Row& row : {Row{ModelProgram::Qwen3_5, "bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|k8i4"}, Row{ModelProgram::Qwen4Exp, "int8"},
+                           Row{ModelProgram::Inkling2, "int8|rk8v4|rk4v4"}, Row{ModelProgram::Dsv4, "bf16"},
+                           Row{ModelProgram::NemoChonk, "bf16"}, Row{ModelProgram::Nanbeige, "bf16"}}) {
+        const bool has_rings = row.program == ModelProgram::Inkling2;
+        for (const KvFormat& format : kKvFormats) {
+            const std::string name = format.name, id = "program " + std::to_string(static_cast<int>(row.program)) + ", " + name;
+            const bool takes = ("|" + row.takes + "|").find("|" + name + "|") != std::string::npos;
+            for (const bool named : {false, true}) {
+                // The default BF16 is not a request on Inkling-2: its rings are FP16 or FP32.
+                const bool unset = has_rings && format.storage == KvCacheStorage::BFloat16 && !named;
+                const std::string why = refusal(format.storage, named, KvRings::Default, row.program);
+                check(why.empty() == (takes || unset), id + ": accepted or refused wrongly");
+                check(why.empty() || (why.find(name) != std::string::npos && why.find("--kv-dtype") != std::string::npos &&
+                                      why.ends_with(row.takes)),
+                      id + ": the refusal names the format and what to use: " + why);
+                check(refusal(format.storage, named, KvRings::FP16, row.program).empty() == (has_rings && (takes || unset)), id + " with fp16 rings");
+                check(refusal(format.storage, named, KvRings::FP32, row.program).empty() == unset, id + " with fp32 rings");
+            }
+        }
+    }
+    EngineOptions scoring;
+    scoring.purpose  = EnginePurpose::CausalScoring;
+    scoring.kv_cache = KvCacheStorage::Int8Group64;
+    check_kv_format(scoring, ModelProgram::Dsv4); // left to the model's own "generation only" refusal
+}
+
 } // namespace
 
 int main() {
     unreadable_artifacts_fall_to_qwen3_5();
     options_follow_the_program();
+    kv_formats_follow_the_program();
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }
