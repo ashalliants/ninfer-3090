@@ -22,7 +22,9 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kLayers             = static_cast<int>(ops::kContextKVMaterializeLayers);
-constexpr int kHidden             = 5120;
+// The context width under test, set per suite: 5120 (Qwen3.8-27B's drafter) or 6656 (Muse
+// Glimmer 1.5 30B's). Both drafters have 32 query and 8 KV heads of 128.
+int g_hidden                      = 5120;
 constexpr int kRows               = 1024;
 constexpr int kHeadDim            = 128;
 constexpr int kHeads              = 8;
@@ -30,8 +32,23 @@ constexpr int kCapacity           = 2048;
 constexpr int kLaneCapacity       = 8;
 constexpr int kPaddedCapacity     = 2056;
 constexpr std::uint16_t kSentinel = 0xa5a5U;
-constexpr double kEpsilon         = 1.0e-6;
-constexpr double kTheta           = 1.0e7;
+
+// The key RMSNorm epsilon and RoPE theta the FP64 oracle evaluates. They are written out here, not
+// read from ops::draft_rope_constants, so a wrong registered constant cannot pass by agreeing with
+// itself: Qwen3.5's drafters use (1e-6, 1e7), Muse Glimmer's (1e-5, 5e5).
+struct OracleConstants {
+    double epsilon;
+    double theta;
+};
+constexpr OracleConstants kQwenOracle{1.0e-6, 1.0e7};
+constexpr OracleConstants kGlimmerOracle{1.0e-5, 5.0e5};
+
+// The profile under test and its oracle constants, set per case like g_hidden.
+ops::DraftRopeProfile g_profile = ops::DraftRopeProfile::Qwen3_5;
+OracleConstants g_oracle        = kQwenOracle;
+// Negative controls for the case under test: each must miss the oracle by far more than the key
+// criterion admits, which shows the case can tell the registered profile from the wrong constant.
+std::vector<OracleConstants> g_controls;
 
 constexpr ReductionCriterion kKeyCriterion{
     3.0e-3,
@@ -57,15 +74,16 @@ std::size_t cache_index(int lane, int head, int slot, int dim) {
                     (static_cast<std::size_t>(head) + static_cast<std::size_t>(kHeads) * lane));
 }
 
-std::vector<float> make_context(int columns, std::uint32_t seed) {
-    std::vector<float> result(static_cast<std::size_t>(kHidden) * columns);
+// `scale` is a power of two, so scaled context values stay exactly representable in BF16.
+std::vector<float> make_context(int columns, std::uint32_t seed, float scale = 1.0F) {
+    std::vector<float> result(static_cast<std::size_t>(g_hidden) * columns);
     for (int column = 0; column < columns; ++column) {
-        for (int row = 0; row < kHidden; ++row) {
+        for (int row = 0; row < g_hidden; ++row) {
             const std::uint32_t coordinate = static_cast<std::uint32_t>(row) * 29U +
                                              static_cast<std::uint32_t>(column) * 47U + seed * 13U;
             const int centered = static_cast<int>(coordinate % 257U) - 128;
-            result[static_cast<std::size_t>(column) * kHidden + row] =
-                bf16_to_f32(f32_to_bf16(static_cast<float>(centered) * (1.0F / 192.0F)));
+            result[static_cast<std::size_t>(column) * g_hidden + row] =
+                bf16_to_f32(f32_to_bf16(static_cast<float>(centered) * (1.0F / 192.0F))) * scale;
         }
     }
     return result;
@@ -103,17 +121,17 @@ struct Fixture {
         for (int layer = 0; layer < kLayers; ++layer) {
             LayerStorage& target = storage[static_cast<std::size_t>(layer)];
             target.key_host      = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, kHidden, 0x310U + 2U * layer, weight_options);
+                QType::Q8_G32_FP16, kRows, g_hidden, 0x310U + 2U * layer, weight_options);
             target.value_host = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, kHidden, 0x311U + 2U * layer, weight_options);
-            constexpr std::size_t parent_codes = 6144ULL * kHidden;
-            target.parent_host.resize(parent_codes + 6144ULL * (kHidden / 32) * 2, 0x63);
+                QType::Q8_G32_FP16, kRows, g_hidden, 0x311U + 2U * layer, weight_options);
+            const std::size_t parent_codes = 6144ULL * g_hidden;
+            target.parent_host.resize(parent_codes + 6144ULL * (g_hidden / 32) * 2, 0x63);
             const auto put = [&](const quantized_weight::PackedWeight& weight, int row) {
                 std::copy_n(weight.payload.data(), weight.code_plane_bytes,
-                            target.parent_host.data() + row * kHidden);
+                            target.parent_host.data() + row * g_hidden);
                 std::copy_n(weight.payload.data() + weight.scale_plane_offset,
                             weight.scale_plane_bytes,
-                            target.parent_host.data() + parent_codes + row * (kHidden / 32) * 2);
+                            target.parent_host.data() + parent_codes + row * (g_hidden / 32) * 2);
             };
             put(target.key_host, 4096);
             put(target.value_host, 5120);
@@ -121,9 +139,9 @@ struct Fixture {
             const auto row_view  = [&](const quantized_weight::PackedWeight& weight, int row) {
                 auto result = weight.device_weight(target.parent_device.p);
                 result.qdata =
-                    static_cast<const std::uint8_t*>(target.parent_device.p) + row * kHidden;
+                    static_cast<const std::uint8_t*>(target.parent_device.p) + row * g_hidden;
                 result.scales = static_cast<const std::uint8_t*>(target.parent_device.p) +
-                                parent_codes + row * (kHidden / 32) * 2;
+                                parent_codes + row * (g_hidden / 32) * 2;
                 result.payload_bytes = target.parent_host.size();
                 return result;
             };
@@ -162,7 +180,7 @@ struct Fixture {
 
 float represented_projection(const quantized_weight::PackedWeight& weight, int row,
                              const float* input) {
-    const double dot = quantized_weight::dot_fp64(weight, row, input, kHidden);
+    const double dot = quantized_weight::dot_fp64(weight, row, input, g_hidden);
     // Round the FP64 mathematical dot directly to the semantic BF16 V boundary.
     // BF16 has eight significand bits and a minimum subnormal quantum of 2^-133.
     int exponent = 0;
@@ -172,23 +190,23 @@ float represented_projection(const quantized_weight::PackedWeight& weight, int r
 }
 
 void append_key_oracle(const LayerStorage& layer, const float* input, int head, int position,
-                       std::vector<double>& expected) {
+                       const OracleConstants& constants, std::vector<double>& expected) {
     std::array<double, kHeadDim> raw{};
     double square_sum = 0.0;
     for (int dim = 0; dim < kHeadDim; ++dim) {
         const int row = head * kHeadDim + dim;
         raw[static_cast<std::size_t>(dim)] =
-            quantized_weight::dot_fp64(layer.key_host, row, input, kHidden);
+            quantized_weight::dot_fp64(layer.key_host, row, input, g_hidden);
         square_sum += raw[static_cast<std::size_t>(dim)] * raw[static_cast<std::size_t>(dim)];
     }
-    const double inverse = 1.0 / std::sqrt(square_sum / kHeadDim + kEpsilon);
+    const double inverse = 1.0 / std::sqrt(square_sum / kHeadDim + constants.epsilon);
     for (int pair = 0; pair < kHeadDim / 2; ++pair) {
         const double first = raw[static_cast<std::size_t>(pair)] * inverse *
                              layer.norm_host[static_cast<std::size_t>(pair)];
         const double second = raw[static_cast<std::size_t>(pair + kHeadDim / 2)] * inverse *
                               layer.norm_host[static_cast<std::size_t>(pair + kHeadDim / 2)];
         const double angle = static_cast<double>(position) *
-                             std::pow(kTheta, -2.0 * static_cast<double>(pair) / kHeadDim);
+                             std::pow(constants.theta, -2.0 * static_cast<double>(pair) / kHeadDim);
         const double cosine = std::cos(angle);
         const double sine   = std::sin(angle);
         expected.push_back(first * cosine - second * sine);
@@ -264,6 +282,7 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
         std::vector<double> key_expected;
         std::vector<double> value_got;
         std::vector<double> value_expected;
+        std::vector<std::vector<double>> control_expected(g_controls.size());
         const std::vector<int> heads = (width == 1 || width == 8 || width == 16 || width > 16)
                                            ? std::vector<int>{0, 3, 7}
                                            : std::vector<int>{width % 8};
@@ -273,10 +292,21 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
             const int position = positions[static_cast<std::size_t>(column)];
             const int slot     = position & (kCapacity - 1);
             const int lane     = state_slots[static_cast<std::size_t>(batch)];
-            const float* input = context.data() + static_cast<std::size_t>(column) * kHidden;
+            const float* input = context.data() + static_cast<std::size_t>(column) * g_hidden;
             for (const int head : heads) {
                 std::vector<double> head_expected;
-                append_key_oracle(source, input, head, position, head_expected);
+                append_key_oracle(source, input, head, position, g_oracle, head_expected);
+                for (std::size_t control = 0; control < g_controls.size(); ++control) {
+                    std::vector<double> control_head;
+                    append_key_oracle(source, input, head, position, g_controls[control],
+                                      control_head);
+                    for (int pair = 0; pair < kHeadDim / 2; ++pair) {
+                        control_expected[control].push_back(
+                            control_head[static_cast<std::size_t>(2 * pair)]);
+                        control_expected[control].push_back(
+                            control_head[static_cast<std::size_t>(2 * pair + 1)]);
+                    }
+                }
                 for (int pair = 0; pair < kHeadDim / 2; ++pair) {
                     const int first_dim  = pair;
                     const int second_dim = pair + kHeadDim / 2;
@@ -301,6 +331,23 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
         }
         failures += verify_reduction(label + " K layer=" + std::to_string(layer), key_got,
                                      key_expected, kKeyCriterion);
+        for (std::size_t control = 0; control < g_controls.size(); ++control) {
+            double error_square_sum = 0.0, reference_square_sum = 0.0;
+            for (std::size_t index = 0; index < key_expected.size(); ++index) {
+                const double error = control_expected[control][index] - key_expected[index];
+                error_square_sum += error * error;
+                reference_square_sum += key_expected[index] * key_expected[index];
+            }
+            const double distance = std::sqrt(error_square_sum / reference_square_sum);
+            if (!(distance > 10.0 * kKeyCriterion.relative_l2)) {
+                std::cerr << label << " K layer=" << layer << ": control (eps="
+                          << g_controls[control].epsilon
+                          << ", theta=" << g_controls[control].theta
+                          << ") is within relative L2 " << distance
+                          << " of the oracle, so the case cannot detect the wrong constant\n";
+                ++failures;
+            }
+        }
         failures += verify_reduction(label + " V layer=" + std::to_string(layer), value_got,
                                      value_expected, kValueCriterion);
     }
@@ -310,9 +357,9 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
 int run_case(Fixture& fixture, const std::string& label, int width, int batch,
              const std::vector<int>& counts, const std::vector<int>& state_slots,
              std::vector<int> positions, std::uint32_t input_seed, bool narrow = false,
-             bool zero_input = false) {
+             bool zero_input = false, float context_scale = 1.0F) {
     const int columns          = width * batch;
-    std::vector<float> context = make_context(columns, input_seed);
+    std::vector<float> context = make_context(columns, input_seed, context_scale);
     if (zero_input) std::fill(context.begin(), context.end(), 0.0f);
     DeviceBuffer context_device   = to_device_bf16(context);
     DeviceBuffer positions_device = to_device_i32(positions);
@@ -322,7 +369,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
         ops::context_kv_materialize_workspace_capacity_bytes(batch, width, width);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(workspace_bytes, 1));
     WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
-    Tensor context_tensor(context_device.p, DType::BF16, {kHidden, width, batch});
+    Tensor context_tensor(context_device.p, DType::BF16, {g_hidden, width, batch});
     Tensor positions_tensor(positions_device.p, DType::I32, {width, batch});
     Tensor counts_tensor(counts_device.p, DType::I32, {batch});
     Tensor slots_tensor(slots_device.p, DType::I32, {batch});
@@ -332,7 +379,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
                : static_cast<std::uint32_t>(width)};
     const auto launch = [&](cudaStream_t stream) {
         ops::context_kv_materialize(context_tensor, positions_tensor, counts_tensor, slots_tensor,
-                                    fixture.views, envelope, workspace, stream);
+                                    fixture.views, envelope, workspace, stream, g_profile);
     };
     launch(nullptr);
     cuda_synchronize();
@@ -400,6 +447,117 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     return failures;
 }
 
+// Muse Glimmer's drafter profile (eps 1e-5, theta 5e5) at H=6656, on one shape per key-store path:
+// 3x3 (9 columns) takes a scratch route (KSplit16) and its key post kernel, prefill W=97 the
+// in-register Fused64 route plus its graph replays. Each case carries the negative controls it can
+// resolve: at the suite's context scale the keys' mean square is far above both epsilons, so only
+// theta is visible; at 2^-14 of that scale it is comparable to them, and the case is checked against
+// Qwen3.5's epsilon as well.
+int run_glimmer_cases(Fixture& fixture, const std::string& prefix) {
+    g_profile = ops::DraftRopeProfile::Glimmer;
+    g_oracle  = kGlimmerOracle;
+    const OracleConstants qwen_theta{kGlimmerOracle.epsilon, kQwenOracle.theta};
+    const OracleConstants qwen_epsilon{kQwenOracle.epsilon, kGlimmerOracle.theta};
+    int failures = 0;
+    for (const float scale : {1.0F, 1.0F / 16384.0F}) {
+        g_controls = scale == 1.0F ? std::vector<OracleConstants>{qwen_theta}
+                                   : std::vector<OracleConstants>{qwen_theta, qwen_epsilon};
+        const std::string tag = prefix + "Glimmer scale=" + std::to_string(scale) + " ";
+        fixture.reset_cache();
+        failures += run_case(fixture, tag + "W=3 B=3", 3, 3, {0, 1, 3}, {-1, 6, 2},
+                             {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0x706U, false,
+                             false, scale);
+        fixture.reset_cache();
+        std::vector<int> positions(97);
+        for (int i = 0; i < 97; ++i) positions[static_cast<std::size_t>(i)] = 131070 + i;
+        failures += run_case(fixture, tag + "prefill W=97", 97, 1, {97}, {5}, positions, 0x707U,
+                             false, false, scale);
+    }
+    g_profile = ops::DraftRopeProfile::Qwen3_5;
+    g_oracle  = kQwenOracle;
+    g_controls.clear();
+    return failures;
+}
+
+int run_suite(int hidden, bool full) {
+    g_hidden                 = hidden;
+    const std::string prefix = "H=" + std::to_string(hidden) + " ";
+    Fixture fixture;
+    int failures = 0;
+    // The routes follow columns = count * B: <=16 and 25..32 KSplit16, 17..24 KSplit24, 33..64
+    // Mma32, 65..80 Mma80, 81..96 Mma96, 97..256 Fused64, and Mma64 above. The subset's widths
+    // reach every one of them (3x7, 8x5, 11x7, 11x8, 16x7, and prefill W=257).
+    const std::vector<int> widths =
+        full ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+             : std::vector<int>{1, 3, 8, 11, 16};
+    for (int width : widths)
+        for (int batch = 1; batch <= 8; ++batch) {
+            std::vector<int> counts(batch), slots(batch), positions(width * batch, -12345);
+            for (int b = 0; b < batch; ++b) {
+                counts[b] = b == batch - 1 || b % 3 == 2 ? width
+                            : b % 3 == 1                 ? std::max(1, width / 2)
+                                                         : 0;
+                slots[b]  = counts[b] ? (b * 3 + 2) % 8 : -1;
+                for (int i = 0; i < counts[b]; ++i) positions[b * width + i] = 2046 + b * 4096 + i;
+            }
+            fixture.reset_cache();
+            failures += run_case(
+                fixture, prefix + "W=" + std::to_string(width) + " B=" + std::to_string(batch),
+                width, batch, counts, slots, positions, 0x701U + width);
+        }
+    for (int width : widths)
+        for (int count : {0, 1, std::max(1, width / 2)}) {
+            fixture.reset_cache();
+            std::vector<int> positions(width * 8, -1), counts(8, count), slots(8, -1);
+            for (int b = 0; b < 8; ++b) {
+                if (count) slots[b] = 7 - b;
+                for (int i = 0; i < count; ++i) positions[b * width + i] = 262140 + b * 4096 + i;
+            }
+            failures += run_case(fixture,
+                                 prefix + "narrow W=" + std::to_string(width) +
+                                     " count=" + std::to_string(count),
+                                 width, 8, counts, slots, positions, 0x704U, true);
+        }
+    for (int width : full ? std::vector<int>{17, 81, 85, 86, 97, 128, 129, 256, 257, 2048}
+                          : std::vector<int>{17, 85, 97, 257, 2048}) {
+        fixture.reset_cache();
+        std::vector<int> positions(width);
+        for (int i = 0; i < width; ++i) positions[i] = 262140 + i;
+        failures += run_case(fixture, prefix + "prefill W=" + std::to_string(width), width, 1,
+                             {width}, {7}, positions, 0x702U);
+    }
+    for (int count : full ? std::vector<int>{0, 1, 96, 128, 257} : std::vector<int>{1, 257}) {
+        fixture.reset_cache();
+        std::vector<int> positions(2048, -1);
+        for (int i = 0; i < count; ++i) positions[i] = 262140 + i;
+        failures += run_case(fixture, prefix + "wide narrow count=" + std::to_string(count), 2048,
+                             1, {count}, {count ? 3 : -1}, positions, 0x705U, true);
+    }
+    fixture.reset_cache();
+    failures += run_case(fixture, prefix + "zero projection", 3, 3, {0, 1, 3}, {-1, 7, 2},
+                         {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0, true, true);
+    // The interval capacity is reached only by the complete width set.
+    for (int batch = 1; full && batch <= 8; ++batch) {
+        const auto capacity =
+            ops::context_kv_materialize_workspace_capacity_bytes(batch, 1, batch == 1 ? 2048 : 16);
+        if (capacity != fixture.observed_peak[batch]) {
+            std::cerr << prefix << "workspace interval peak mismatch B=" << batch << "\n";
+            ++failures;
+        }
+    }
+    if (hidden == 6656) failures += run_glimmer_cases(fixture, prefix);
+    for (const auto& layer : fixture.storage) {
+        failures +=
+            verify_exact((prefix + "QKV parent readonly").c_str(),
+                         from_device<std::uint8_t>(layer.parent_device, layer.parent_host.size()),
+                         layer.parent_host);
+        failures += verify_exact(
+            (prefix + "norm readonly").c_str(), from_device_bf16(layer.norm_device, kHeadDim),
+            std::vector<double>(layer.norm_host.begin(), layer.norm_host.end()));
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -409,74 +567,9 @@ int main() {
             return 77;
         }
 
-        Fixture fixture;
-        int failures = 0;
-        const std::vector<int> widths{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-        for (int width : widths)
-            for (int batch = 1; batch <= 8; ++batch) {
-                std::vector<int> counts(batch), slots(batch), positions(width * batch, -12345);
-                for (int b = 0; b < batch; ++b) {
-                    counts[b] = b == batch - 1 || b % 3 == 2 ? width
-                                : b % 3 == 1                 ? std::max(1, width / 2)
-                                                             : 0;
-                    slots[b]  = counts[b] ? (b * 3 + 2) % 8 : -1;
-                    for (int i = 0; i < counts[b]; ++i)
-                        positions[b * width + i] = 2046 + b * 4096 + i;
-                }
-                fixture.reset_cache();
-                failures +=
-                    run_case(fixture, "W=" + std::to_string(width) + " B=" + std::to_string(batch),
-                             width, batch, counts, slots, positions, 0x701U + width);
-            }
-        for (int width : widths)
-            for (int count : {0, 1, std::max(1, width / 2)}) {
-                fixture.reset_cache();
-                std::vector<int> positions(width * 8, -1), counts(8, count), slots(8, -1);
-                for (int b = 0; b < 8; ++b) {
-                    if (count) slots[b] = 7 - b;
-                    for (int i = 0; i < count; ++i)
-                        positions[b * width + i] = 262140 + b * 4096 + i;
-                }
-                failures += run_case(fixture,
-                                     "narrow W=" + std::to_string(width) +
-                                         " count=" + std::to_string(count),
-                                     width, 8, counts, slots, positions, 0x704U, true);
-            }
-        for (int width : {17, 81, 85, 86, 97, 128, 129, 256, 257, 2048}) {
-            fixture.reset_cache();
-            std::vector<int> positions(width);
-            for (int i = 0; i < width; ++i) positions[i] = 262140 + i;
-            failures += run_case(fixture, "prefill W=" + std::to_string(width), width, 1, {width},
-                                 {7}, positions, 0x702U);
-        }
-        for (int count : {0, 1, 96, 128, 257}) {
-            fixture.reset_cache();
-            std::vector<int> positions(2048, -1);
-            for (int i = 0; i < count; ++i) positions[i] = 262140 + i;
-            failures += run_case(fixture, "wide narrow count=" + std::to_string(count), 2048, 1,
-                                 {count}, {count ? 3 : -1}, positions, 0x705U, true);
-        }
-        fixture.reset_cache();
-        failures += run_case(fixture, "zero projection", 3, 3, {0, 1, 3}, {-1, 7, 2},
-                             {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0, true, true);
-        for (int batch = 1; batch <= 8; ++batch) {
-            const auto capacity = ops::context_kv_materialize_workspace_capacity_bytes(
-                batch, 1, batch == 1 ? 2048 : 16);
-            if (capacity != fixture.observed_peak[batch]) {
-                std::cerr << "workspace interval peak mismatch B=" << batch << "\n";
-                ++failures;
-            }
-        }
-        for (const auto& layer : fixture.storage) {
-            failures += verify_exact(
-                "QKV parent readonly",
-                from_device<std::uint8_t>(layer.parent_device, layer.parent_host.size()),
-                layer.parent_host);
-            failures +=
-                verify_exact("norm readonly", from_device_bf16(layer.norm_device, kHeadDim),
-                             std::vector<double>(layer.norm_host.begin(), layer.norm_host.end()));
-        }
-
+        int failures = run_suite(5120, true);
+        // 6656 runs a subset that still selects every route (see run_suite).
+        failures += run_suite(6656, false);
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

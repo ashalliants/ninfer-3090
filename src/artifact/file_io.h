@@ -3,12 +3,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <span>
 
 namespace ninfer::artifact {
 
 // Direct reads require aligned offsets and buffers. A short final direct block is allowed;
-// read_exact always requires the complete requested byte range.
+// read_exact always requires the complete requested byte range. Both reads are safe to call from
+// several threads at once.
 class InputFile {
 public:
     explicit InputFile(std::filesystem::path path);
@@ -33,6 +35,8 @@ private:
     mutable int direct_fd_ = -1;
 #endif
     std::uint64_t bytes_ = 0;
+    // The direct handle opens on the first direct read, once even when several threads start one.
+    mutable std::once_flag direct_open_;
 };
 
 } // namespace ninfer::artifact

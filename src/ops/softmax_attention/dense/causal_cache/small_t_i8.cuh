@@ -285,6 +285,8 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
             kv_cache_i8_family_store_key_group<Geometry, PackedKeys>(
                 cache_k_i8, cache_k_scale, physical_page, kv_head, grp, page_offset, lane, kv0,
                 kv1);
+            // Not kv_cache_i8_family_store_value_group: indexing from its one code base compiles these
+            // kernels differently on sm_70.
             // The vv0 lanes span dimensions [64g, 64g+32) and the vv1 lanes the next 32, so the
             // packed coding's two G32 groups fall out of the lane assignment directly.
             const float vamax_lo = warp_max(fabsf(vv0), FullMask);

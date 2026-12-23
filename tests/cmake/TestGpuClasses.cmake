@@ -16,38 +16,60 @@
 set(NINFER_CPU_ONLY_TESTS
   ninfer_a4_g64_reference_test
   ninfer_anthropic_schema_test
+  ninfer_artifact_mxfp4_test
   ninfer_artifact_reader_test
   ninfer_basalt_gpu_verify_test
   ninfer_bench_rows_check_test
   ninfer_bench_support_test
   ninfer_chat_templates_test
+  ninfer_glimmer_chat_template_test
+  ninfer_mistral5_chat_template_test
+  ninfer_mistral5_output_test
+  ninfer_nemochonk_frontend_test
+  ninfer_glimmer_output_test
+  ninfer_glimmer_tokenizer_test
+  ninfer_nemochonk_tokenizer_test
+  ninfer_card_profile_test
   ninfer_chunked_reservation_test
   ninfer_stream_a8_registration_test
   ninfer_cli_dispatch_test
+  ninfer_kv_format_test
   ninfer_cli_options_test
   ninfer_context_cost_measure_test
   ninfer_context_cost_test
   ninfer_context_store_binding_test
   ninfer_context_store_test
+  ninfer_store_writer_room_test
   ninfer_cooperative_kernels_env_test
+  ninfer_cuda_build_target_test
   ninfer_cuda_device_cache_test
   ninfer_dashboard_page_test
   ninfer_device_sync_invalid_test
+  ninfer_display_outputs_test
   ninfer_effective_thinking_budget_test
   ninfer_engine_scheduling_test
+  ninfer_host_sampling_test
   ninfer_dsv4_engine_plan_test
+  ninfer_nemochonk_plan_test
+  ninfer_nemochonk_program_test
+  ninfer_nemochonk_expert_placement_test
+  ninfer_nemochonk_load_test
+  ninfer_nanbeige_engine_plan_test
+  ninfer_model_program_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
+  ninfer_inkling2_queue_test
+  ninfer_inkling2_request_test
   ninfer_inkling2_reasoning_loop_test
   ninfer_dsv4_frontend_real_test
   ninfer_dsv4_perf_model_test
   ninfer_qwen3_5_dsv4_tokenizer_test
   ninfer_qwen3_5_inkling2_tokenizer_test
-  ninfer_expert_tier_plan_test
+  ninfer_qwen3_5_nanbeige_tokenizer_test
   ninfer_dsv4_expert_tiers_test
   ninfer_dsv4_prefix_reuse_test
   ninfer_dsv4_expert_trace_replay_test
-  ninfer_expert_extents_test
+  ninfer_expert_lfru_test
   ninfer_flash_next_perf_model_test
   ninfer_gdn_head_map_test
   ninfer_gdn_replay_records_test
@@ -63,12 +85,16 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_host_arena_replay_test
   ninfer_host_cache_test
   ninfer_host_timing_test
+  ninfer_host_worker_pool_test
   ninfer_http_error_handler_test
   ninfer_http_residency_routes_test
   ninfer_http_security_test
   ninfer_http_transport_test
   ninfer_inkling2_lora_loader_test
   ninfer_inkling2_reference_test
+  ninfer_nemochonk_moe_reference_test
+  ninfer_nemochonk_dsa_reference_test
+  ninfer_nemochonk_gdp_reference_test
   ninfer_interleaved_ab_test
   ninfer_jinja_test
   ninfer_json_schema_oracle_test
@@ -162,6 +188,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_serve_config_file_test
   ninfer_serve_soak_test
   ninfer_serve_options_test
+  ninfer_serving_profile_test
   ninfer_side_stream_delay_test
   ninfer_slots_report_test
   ninfer_stderr_logging_check_test
@@ -183,6 +210,13 @@ get_property(ninfer_all_tests DIRECTORY PROPERTY TESTS)
 # Pure-Python, registered only where NumPy imports (BenchSupportTests.cmake), so never a stale name.
 if("ninfer_dsv4_tools_test" IN_LIST ninfer_all_tests)
   list(APPEND NINFER_CPU_ONLY_TESTS ninfer_dsv4_tools_test)
+endif()
+# Registered only where NINFER_TORCH_PYTHON imports torch (models/nemochonk/tests.cmake); CPU only by construction.
+if("ninfer_nemochonk_fixture" IN_LIST ninfer_all_tests)
+  list(APPEND NINFER_CPU_ONLY_TESTS ninfer_nemochonk_fixture)
+endif()
+if("ninfer_nanbeige_fixture" IN_LIST ninfer_all_tests)
+  list(APPEND NINFER_CPU_ONLY_TESTS ninfer_nanbeige_fixture)
 endif()
 foreach(test IN LISTS NINFER_CPU_ONLY_TESTS)
   # A stale name must not silently turn into "no test", leaving it on the GPU list unnoticed.

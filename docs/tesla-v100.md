@@ -136,12 +136,11 @@ scripts/download-model.sh qwen36-35b-a3b   # 21.2 GiB, resumable
 scripts/run-v100.sh qwen36-35b-a3b
 ```
 
-This serves `run.sh`'s `tuned` profile for the 35B (`scripts/profiles/qwen36-35b-a3b-tuned-mtp.json`:
-`rk4v4` KV, MTP3 with the draft head and Q4 MTP experts, FP16 GDN state, cuBLAS prefill at chunk
+This serves the tuned settings for the 35B (`rk4v4` KV, MTP3 with the draft head and Q4 MTP experts, FP16 GDN state, cuBLAS prefill at chunk
 4096) with two V100 changes: two lanes, and the Vision tower **resident** in VRAM. Overlay
-residency (`run.sh`'s default) fails at startup on this model, because an encode window needs 2,256
-MiB of evict-ranked weights and the 35B has only 1,552 MiB, so the launcher refuses
-`NINFER_VISION_RESIDENCY=overlay` before starting. Resident fits beside the full context.
+residency (the RTX 3090's setting) fails at startup on this model, because an encode window needs 2,256
+MiB of evict-ranked weights and the 35B has only 1,552 MiB, so the server refuses
+`NINFER_VISION_RESIDENCY=overlay` as it loads. Resident fits beside the full context.
 
 Checked through the launcher on master `d309f3d8e` (2026-11-25, 200 W): startup took 23 s and fitted
 the full 262,144-token context (`KV 262,144 tokens, rk4v4`, 7.2 GiB still free). A code prompt decoded at 280-290 tok/s
@@ -162,7 +161,7 @@ These are the model defaults it sets:
 | `NINFER_PARTIAL_RAM_RESIDENCY=on` | Flash-Next UD-IQ3_XXS | Pins only the experts the VRAM cache does not hold (`--partial-ram-residency`), so the 42 GiB bank fits; no images, context 32,768. `off` pins every expert (about 50 GiB) and restores images and the 262,144-token context |
 | `NINFER_HOT_EMBEDDING_ROWS=8192` | Flash-Next | Only the common embedding rows stay in VRAM, freeing room for 216 more cached experts |
 | `NINFER_SPEC=mtp`, `NINFER_KV_DTYPE=int8` | 27B | MTP3 with INT8 KV: on this card it beats DFlash2 (`--draft-tokens 7`) on story, Chinese and French (71.9 / 73.5 / 78.9 tok/s against 61.5 / 41.4 / 69.0); DFlash2 with `--ngram-draft-tokens 15` wins on code (147.0 against 110.2 tok/s), thinking (116.5 against 97.0) and long structured output (190.0 against 126.1). Master `d309f3d8`, 2026-11-25, 200 W; see [Methodology and sources](#methodology-and-sources) |
-| `NINFER_VISION_RESIDENCY=resident` | 35B-A3B | Keeps the Vision tower in VRAM. `run.sh`'s overlay residency does not work for this model on the V100: the server refuses to start ("needs 2256 MiB of evict-ranked weights ... provide 1552 MiB"), so the launcher refuses `NINFER_VISION_RESIDENCY=overlay` before starting. `NINFER_VISION=off` serves text only |
+| `NINFER_VISION_RESIDENCY=resident` | 35B-A3B | Keeps the Vision tower in VRAM. Overlay residency does not work for this model on the V100: the server refuses to start ("needs 2256 MiB of evict-ranked weights ... provide 1552 MiB"). `NINFER_VISION=off` serves text only |
 | `NINFER_CONCURRENCY=2` | 35B-A3B | Two lanes sharing one 262,144-token `rk4v4` KV pool (`run.sh` gives the 3090 three) |
 | `NINFER_GGML_STAGED=0` | Flash-Next | Returns the GGML dense linears' verify GEMVs (2-8 columns) to the kernel that casts the input in every CTA, instead of the default staged route that casts it once per call: the same output, about 2% slower decode on code |
 | `NINFER_DRAFT_A8=0` | 27B, DFlash2 | Runs the DFlash2 drafter's linears on its A16 kernels instead of the default int8-activation `dp4a` route: about 9 ms slower per K = 7 round, the same acceptance on most measured prompts |
@@ -296,6 +295,10 @@ INT8 KV, greedy unless stated):
 NINFER_GRAFT="uncensored=$HOME/models/vectors/Qwen3.8-27B-refusal-cvec-GLP-49-L10-58-a1.gguf" \
 NINFER_DEFAULT_THINKING_BUDGET=2048 scripts/run-v100.sh qwen38-27b
 ```
+
+### MiniCPM5 D128 KV cache
+
+On the combined MiniCPM5 series, [`--kv-dtype k8i4`](performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100, measured before its values were stored rotated. Shorter inputs gave mixed results.
 
 ## Performance
 
@@ -1033,7 +1036,7 @@ Decode against context length, one request each, 256 tokens:
 | 221,567 | 78.8 tok/s | 28.2 | 98.4% |
 
 
-**Two requests at once (2026-11-29).** Flash-Next takes up to two lanes. With the router's flags (MTP7, CPU
+**Two requests at once (2026-11-29).** Flash-Next takes up to eight lanes; two were measured. With the router's flags (MTP7, CPU
 verify of cache misses, 262,144 context) and `--max-concurrency 2`, two different greedy chats of 256 tokens
 at once came to 73.4-91.7 tok/s in total, against 100.5-101.8 for one alone (warm): two requests' routed
 experts miss the device expert cache more often than one's, and the misses go over the link. Keep one lane.
@@ -1240,7 +1243,7 @@ every flag above stays. A B B A against MTP2, 2026-12-05, 200 W, no thermal thro
 The first two rows are seed 7; the 8-seed rows are one reply per prompt for each of 8 seeds (sampled output depends
 on the drafts, so one seed is one trajectory). Greedy (byte-identical answers): code 187.2 against 148.9, maths 253.6
 against 155.0, chat 144.8 against 136.8, story 112.3 against 119.0. The drafter costs 239 expert-cache frames (77.5% of the experts cached instead of
-79.8%). One request at a time: two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
+79.8%). One request at a time by default (`NINFER_CONCURRENCY=N` takes up to eight, with MTP instead of DFlash2): two requests at once with `--max-concurrency 2` served 93.1 tok/s in total
 (a second lane gives up MTP), 118.5 with `--mtp-rows-verify` (MTP kept for both rows, identical answers), against
 119.5-120.2 queued with MTP2 and 123.0 with DFlash2. Details in the
 [maintainer doc](maintainer/qwen4-exp-model.md#dflash2-drafter-qwen4-35b-a3b).
@@ -1388,7 +1391,7 @@ come over the PCIe link when needed.
   Volta. Paths that have not been moved to cuBLAS, to the V100's FP16 tensor cores, or to a
   CUDA-core kernel run correctly but slowly; these are mainly prompt tails under 129 tokens for the
   27B.
-- **One request at a time** has been measured for Flash-Next. Two lanes (`NINFER_CONCURRENCY=2`)
+- **One request at a time** has been measured for Flash-Next. More (`NINFER_CONCURRENCY`, up to 8)
   are allowed but have not been tuned on the V100. Inkling-2-Mini batches up to 16 requests
   (`--max-concurrency 16`), without DSpark or adapters at N > 1.
 - **Known `sm_70` test failures:**

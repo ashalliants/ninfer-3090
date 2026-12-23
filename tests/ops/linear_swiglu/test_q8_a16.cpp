@@ -17,9 +17,16 @@ int dflash2_conformance() {
     for (int t : {129, 175, 176, 207, 208, 256, 1024}) tokens.push_back(t);
     constexpr std::array graphs{1,  16, 32, 40, 41, 51, 52, 63,  64,
                                 65, 80, 81, 88, 89, 96, 97, 128, 129};
-    return run_profile("LinearSwiGLU Q8_A16 DFlash2",
-                       {QType::Q8_G32_FP16, 34816, 5120, 17408, 1603U, ActivationCompute::A16},
-                       tokens, graphs);
+    int failures =
+        run_profile("LinearSwiGLU Q8_A16 DFlash2",
+                    {QType::Q8_G32_FP16, 34816, 5120, 17408, 1603U, ActivationCompute::A16},
+                    tokens, graphs);
+    // Muse Glimmer 1.5's drafter (hidden 6656) shares every DFlash2 route.
+    failures +=
+        run_profile("LinearSwiGLU Q8_A16 DFlash2 hidden 6656",
+                    {QType::Q8_G32_FP16, 39936, 6656, 19968, 1607U, ActivationCompute::A16},
+                    tokens, graphs);
+    return failures;
 }
 
 int main() {

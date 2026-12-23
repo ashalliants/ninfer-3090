@@ -1,5 +1,6 @@
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_shapes.h"
+#include "ops/linear/bf16/shapes/nemochonk_shapes.h"
 #include <array>
 #include <stdexcept>
 
@@ -32,6 +33,23 @@ constexpr std::array kShapes{
     ShapeEntry{4608, 4608, select_bf16_n4608_k4608},
     ShapeEntry{2560, 4608, select_bf16_n2560_k4608},
     ShapeEntry{256, 5120, select_bf16_n256_k5120},
+    // NemoChonk (shapes/nemochonk_ladder.cuh).
+    ShapeEntry{18528, 3072, select_bf16_n18528_k3072},
+    ShapeEntry{18432, 3072, select_bf16_n18432_k3072},
+    ShapeEntry{12288, 3072, select_bf16_n12288_k3072},
+    ShapeEntry{9216, 3072, select_bf16_n9216_k3072},
+    ShapeEntry{4608, 3072, select_bf16_n4608_k3072},
+    ShapeEntry{4096, 3072, select_bf16_n4096_k3072},
+    ShapeEntry{3072, 3072, select_bf16_n3072_k3072},
+    ShapeEntry{1536, 3072, select_bf16_n1536_k3072},
+    ShapeEntry{768, 3072, select_bf16_n768_k3072},
+    ShapeEntry{512, 3072, select_bf16_n512_k3072},
+    ShapeEntry{256, 3072, select_bf16_n256_k3072},
+    ShapeEntry{3072, 1536, select_bf16_n3072_k1536},
+    ShapeEntry{3072, 768, select_bf16_n3072_k768},
+    ShapeEntry{3072, 4096, select_bf16_n3072_k4096},
+    ShapeEntry{3072, 12288, select_bf16_n3072_k12288},
+    ShapeEntry{3072, 6144, select_bf16_n3072_k6144},
 };
 } // namespace
 

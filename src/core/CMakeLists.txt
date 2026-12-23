@@ -1,9 +1,9 @@
 add_library(ninfer_core STATIC
   arena.cu
+  cuda_build_target.cpp
   device.cu
   stage_link.cu
   host_gather.cu
-  dtype.cpp
   host_worker_pool.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp
@@ -24,7 +24,7 @@ add_library(ninfer_core STATIC
   host_flag_wait.cu
   side_stream_delay.cu
   copy_batch.cpp
-  expert_extents.cpp
+  expert_lfru.cpp
   cgroup_memory.cpp
   host_memory.cpp
   link_probe.cpp
@@ -32,6 +32,10 @@ add_library(ninfer_core STATIC
   vram_budget.cpp
   nvml.cpp
 )
+# device.cu checks that each card can run this build's kernels (cuda_build_target.h). Defined on that one
+# file, so the values are not part of any other object's compile command.
+set_source_files_properties(device.cu PROPERTIES COMPILE_DEFINITIONS
+  "NINFER_BUILD_COMPUTE_CAPABILITY=${CMAKE_CUDA_ARCHITECTURES};NINFER_BUILD_PTX=$<BOOL:${NINFER_CUDA_PTX_EFFECTIVE}>")
 if(WIN32)
   target_sources(ninfer_core PRIVATE read_only_file_win32.cpp scratch_file_win32.cpp)
   # vram_budget.cpp reads the OS video-memory budget through DXGI.

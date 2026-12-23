@@ -31,6 +31,67 @@ void destroy_graph(cudaGraph_t& graph) noexcept {
     }
 }
 
+// The node an update refused, for the error message: its type and, for a kernel, its function, so
+// a failure names the launch whose parameters changed between two profiles of one topology class.
+std::string describe_node(cudaGraphNode_t node) {
+    if (node == nullptr) { return "no node reported"; }
+    cudaGraphNodeType type{};
+    if (cudaGraphNodeGetType(node, &type) != cudaSuccess) { return "unknown node"; }
+    switch (type) {
+    case cudaGraphNodeTypeKernel: {
+        cudaKernelNodeParams params{};
+        const char* name = nullptr;
+        if (cudaGraphKernelNodeGetParams(node, &params) == cudaSuccess && params.func != nullptr &&
+            cudaFuncGetName(&name, params.func) == cudaSuccess && name != nullptr) {
+            return std::string("kernel ") + name + " grid " + std::to_string(params.gridDim.x) +
+                   "x" + std::to_string(params.gridDim.y) + "x" + std::to_string(params.gridDim.z) +
+                   " block " + std::to_string(params.blockDim.x) + " shared " +
+                   std::to_string(params.sharedMemBytes);
+        }
+        return "kernel";
+    }
+    case cudaGraphNodeTypeMemcpy: {
+        cudaMemcpy3DParms params{};
+        if (cudaGraphMemcpyNodeGetParams(node, &params) != cudaSuccess) { return "memcpy"; }
+        const auto memory = [](const void* pointer) {
+            cudaPointerAttributes attributes{};
+            if (pointer == nullptr ||
+                cudaPointerGetAttributes(&attributes, pointer) != cudaSuccess) {
+                return std::string("?");
+            }
+            switch (attributes.type) {
+            case cudaMemoryTypeDevice:
+                return std::string("device");
+            case cudaMemoryTypeHost:
+                return std::string("pinned host");
+            case cudaMemoryTypeManaged:
+                return std::string("managed");
+            default:
+                return std::string("pageable host");
+            }
+        };
+        return "memcpy " + std::to_string(params.extent.width) + "x" +
+               std::to_string(params.extent.height) + "x" + std::to_string(params.extent.depth) +
+               " kind " + std::to_string(static_cast<int>(params.kind)) + " " +
+               memory(params.srcPtr.ptr) + " -> " + memory(params.dstPtr.ptr);
+    }
+    case cudaGraphNodeTypeMemset:
+        return "memset";
+    case cudaGraphNodeTypeHost:
+        return "host";
+    case cudaGraphNodeTypeGraph:
+        return "child graph";
+    case cudaGraphNodeTypeEmpty:
+        return "empty";
+    case cudaGraphNodeTypeWaitEvent:
+        return "event wait";
+    case cudaGraphNodeTypeEventRecord:
+        return "event record";
+    default:
+        return "node type " + std::to_string(static_cast<int>(type));
+    }
+}
+
 void discard_capture(cudaStream_t stream) noexcept {
     cudaGraph_t discard = nullptr;
     log_cuda_error("cudaStreamEndCapture(discard)", cudaStreamEndCapture(stream, &discard));
@@ -127,7 +188,11 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
     if (err != cudaSuccess || result.result != cudaGraphExecUpdateSuccess) {
         throw std::runtime_error(
             "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +
-            " (update result " + std::to_string(static_cast<int>(result.result)) + ")");
+            " (update result " + std::to_string(static_cast<int>(result.result)) + ", " +
+            describe_node(result.errorNode) +
+            (result.errorFromNode != nullptr ? "; edge from " + describe_node(result.errorFromNode)
+                                             : "") +
+            ")");
     }
 }
 

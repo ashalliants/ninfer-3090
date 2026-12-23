@@ -5,10 +5,11 @@
 
 #include "core/paged_kv_storage.h"
 #include "ops/common/math.h"
-#include "ops/kv_cache/d256_profile.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t.cuh"
 #include "ops/softmax_attention/dense/causal_cache/small_t_i8_slices.h"
 #include "core/device.h" // CUDA_CHECK
+#include "ninfer/card_profile.h"
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/softmax_attention.h"
 
 #include <cstdint>
@@ -75,7 +76,7 @@ std::int32_t causal_small_t_split_count(std::int32_t window, std::int32_t tokens
     // A 64-key default split just above a 32-key boundary makes the partial kernel execute a
     // nearly empty second tile. T=5 uses one 32-key tile per split; the short T>=6 profile keeps
     // all newly appended rows in one tail split while retaining a useful B=8 grid.
-    const bool i8_family = kv_cache_is_int8_family(storage);
+    const bool i8_family = is_int8_family_kv_format(storage);
     if (i8_family && tokens == 5 && window > 128 && window <= 512) {
         return div_up(window, 32 / Geometry::SmallTSplitScale);
     }
@@ -180,15 +181,15 @@ int sm70_hmma_splits(int sms, int batch_size) {
 } // namespace
 
 bool causal_sm70_verify_hmma_enabled() noexcept {
-#if defined(NINFER_SM70)
-    static const bool enabled = [] {
-        const char* v = std::getenv("NINFER_SM70_VERIFY_ATTN_HMMA");
-        return !(v != nullptr && v[0] == '0');
-    }();
-    return enabled;
-#else
-    return false;
-#endif
+    if constexpr (kCardProfile.int8_verify_fp16_tensor_cores) {
+        static const bool enabled = [] {
+            const char* v = std::getenv("NINFER_SM70_VERIFY_ATTN_HMMA");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        return enabled;
+    } else {
+        return false;
+    }
 }
 
 bool causal_sm70_verify_hmma(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage,
@@ -259,17 +260,15 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
                         lower, capacity, CausalD256H24Kv4::KVHeads * batch_size, 2 * sms);
                 }
             }
-#else
+#endif
             // Past 8198 keys the grid's waves are known, so fill them. Every INT8-family partial
             // route runs two CTAs per SM there (launch_tc_partial_i8); the fp8, nvfp4 and k8v4
             // kernels report their own residency. The CTA targets below date from a 170-SM card
             // and left the 3090's waves part-empty (e.g. 21 splits x 4 heads x 4 rows past
             // 79,360 keys: 2.05 waves).
-            if (envelope.max_visible_keys > 8198) {
+            if (kCardProfile.small_t_batch_fills_waves && envelope.max_visible_keys > 8198) {
                 std::int32_t ctas_per_sm = 0;
-                if (cache_storage == KvCacheStorage::Int8Group64 ||
-                    cache_storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                    cache_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value) {
+                if (is_int8_family_kv_format(cache_storage)) {
                     ctas_per_sm = 2;
                 } else if (cache_storage == KvCacheStorage::Fp8E4M3Row256) {
                     ctas_per_sm = causal_attention_small_t_fp8_ctas_per_sm(tokens);
@@ -290,7 +289,6 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
                                                              ctas_per_sm * multiprocessor_count);
                 }
             }
-#endif
             // Keep complete grids within one or two 170-SM waves. Rounding from 160 CTAs
             // leaves room for the indivisible 4*B group, including B=3/5/6/7.
             const bool narrow = tokens <= 5;

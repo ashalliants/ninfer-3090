@@ -120,6 +120,15 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                 reinterpret_cast<const __nv_bfloat162*>(w_bf16),
                 reinterpret_cast<const __nv_bfloat162*>(z_bf16),
                 reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
+    } else if (aligned2 && d > 3072 && d <= 8192 && d % 512 == 0) {
+        // Widths a multiple of 512 but not of 1024 (Muse Glimmer's 6656): 256 threads of up to 16 pairs each.
+        // The generic fallback below took 21.5 us for one 6656-wide row.
+        rmsnorm_cta_bf16x2_kernel<Epilogue, 256, 16, true>
+            <<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
     } else {
         rmsnorm_generic_kernel<Epilogue><<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
             x_bf16, w_bf16, z_bf16, out_bf16, d, rows, eps);

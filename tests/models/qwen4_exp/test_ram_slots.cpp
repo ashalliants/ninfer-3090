@@ -294,7 +294,7 @@ void swap_plan_invariant() {
 // spent (a gate that ended the round at its first refusal froze the whole cache there).
 void gate_keeps_admitting() {
     using ninfer::models::qwen4_exp::expert_cache::CacheController;
-    using ninfer::models::qwen4_exp::expert_cache::LfruPolicy;
+    using ninfer::LfruPolicy;
     using ninfer::models::qwen4_exp::expert_cache::ResidencyEntry;
     using ninfer::models::qwen4_exp::expert_cache::ResidencyState;
     constexpr std::uint32_t kLayers = 4, kExperts = 32, kFrames = 48, kSpares = 2;
@@ -377,7 +377,7 @@ void gate_keeps_admitting() {
 // blocked layer's VRAM-only experts outrank the others.
 void gate_work_bounded() {
     using ninfer::models::qwen4_exp::expert_cache::CacheController;
-    using ninfer::models::qwen4_exp::expert_cache::LfruPolicy;
+    using ninfer::LfruPolicy;
     using ninfer::models::qwen4_exp::expert_cache::ResidencyEntry;
     using ninfer::models::qwen4_exp::expert_cache::ResidencyState;
     constexpr std::uint32_t kLayers = 48, kExperts = 512, kFrames = 10'000, kVram = 9'800, kSpares = 16;

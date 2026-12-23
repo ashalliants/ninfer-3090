@@ -2,9 +2,10 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "core/paged_kv_storage.h"
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/softmax_attention.h"
-#include "ops/kv_cache/d256_profile.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/dense/causal_cache/launch.h"
@@ -39,7 +40,7 @@ constexpr std::int32_t kNvfp4QuantGroup  = 16;
 constexpr std::int32_t kNvfp4QuantGroups = kHeadDim / kNvfp4QuantGroup;
 constexpr std::int32_t kNvfp4CodeBytes   = kHeadDim / 2;
 // The rk8v4 value plane groups 32 values per scale, not the key plane's 64 (see
-// D256KVCacheProfile); its packed byte holds the dimension pair (2p, 2p+1).
+// core/paged_kv_storage.h); its packed byte holds the dimension pair (2p, 2p+1).
 constexpr std::int32_t kRk8ValueGroup  = 32;
 constexpr std::int32_t kRk8ValueGroups = kHeadDim / kRk8ValueGroup;
 constexpr float kAttentionScale        = 0.0625f;
@@ -59,7 +60,7 @@ DeviceExecutionView test_execution(cudaStream_t stream = nullptr) {
 }
 
 // The Op contract pairs the family/key-plane dtype with the value plane's code dtype
-// (D256KVCacheProfile); the harness names the pair. A DType::U8 value code selects the rk8v4
+// (core/paged_kv_storage.h); the harness names the pair. A DType::U8 value code selects the rk8v4
 // packed signed int4 profile.
 struct CachePlan {
     DType dtype;
@@ -625,7 +626,7 @@ struct HostCache {
     KvCacheStorage storage;
     std::int32_t max_context;
     std::int32_t logical_capacity;
-    ops::D256KVCacheProfile profile;
+    PagedKVStorageLayout profile;
     std::vector<std::uint16_t> k_bf16;
     std::vector<std::uint16_t> v_fp16;
     std::vector<std::int8_t> k_i8;
@@ -648,11 +649,11 @@ struct HostCache {
     std::vector<float> rotated_k_quantized;
     std::vector<float> rotated_v_quantized;
 
-    [[nodiscard]] bool packed_values() const { return profile.packed_int4_values(); }
+    [[nodiscard]] bool packed_values() const { return profile.value.data_dtype == DType::U8; }
     [[nodiscard]] bool packed_keys() const { return storage == KvCacheStorage::RotatedLloyd4KeyInt4Value; }
-    [[nodiscard]] std::int32_t value_extent() const { return profile.value_leading_extent; }
-    [[nodiscard]] std::int32_t k_scale_extent() const { return profile.scale_leading_extent; }
-    [[nodiscard]] std::int32_t v_scale_extent() const { return profile.value_scale_leading_extent; }
+    [[nodiscard]] std::int32_t value_extent() const { return profile.value.data_leading_extent; }
+    [[nodiscard]] std::int32_t k_scale_extent() const { return profile.key.scale_leading_extent; }
+    [[nodiscard]] std::int32_t v_scale_extent() const { return profile.value.scale_leading_extent; }
 };
 
 void encode_group(std::span<const float> source, std::size_t source_base,
@@ -984,9 +985,8 @@ void apply_v_step(const Geometry& geometry, std::int32_t logical_capacity,
 HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32_t max_context,
                      std::uint32_t seed, float v_amplitude = 1.0f, std::int32_t v_step_key = 0,
                      float v_step_gain = 1.0f) {
-    const ops::D256KVCacheProfile profile =
-        plan.packed_keys ? ops::d256_kv_cache_profile(KvCacheStorage::RotatedLloyd4KeyInt4Value)
-                         : ops::d256_kv_cache_profile(plan.dtype, plan.value_code_dtype);
+    const KvCacheStorage storage       = cache_plan_storage(plan);
+    const PagedKVStorageLayout profile = paged_kv_storage_layout(storage, kHeadDim);
     const std::int32_t logical_capacity = align_up_page(max_context);
     const std::size_t elements          = cache_elements(geometry, logical_capacity);
     std::vector<float> logical_k        = make_bf16_values(elements, seed, -0.25f, 0.25f);
@@ -994,7 +994,6 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
         make_bf16_values(elements, seed + 1u, -v_amplitude, v_amplitude);
     apply_v_step(geometry, logical_capacity, logical_v, v_step_key, v_step_gain);
 
-    const KvCacheStorage storage = cache_plan_storage(plan);
     HostCache cache{.geometry         = geometry,
                     .dtype            = plan.dtype,
                     .value_code_dtype = plan.value_code_dtype,
@@ -1009,10 +1008,10 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
     }
 
     cache.k_scale.assign(plane_scale_elements(geometry, logical_capacity,
-                                              profile.scale_leading_extent),
+                                              profile.key.scale_leading_extent),
                          0);
     cache.v_scale.assign(plane_scale_elements(geometry, logical_capacity,
-                                              profile.value_scale_leading_extent),
+                                              profile.value.scale_leading_extent),
                          0);
     cache.logical_k_quantized.assign(elements, 0.0f);
     if (plan.dtype == DType::FP8_E4M3FN) {
@@ -1041,7 +1040,7 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
     } else {
         cache.k_i8.assign(elements, 0);
     }
-    if (profile.packed_int4_values()) {
+    if (cache.packed_values()) {
         cache.v_packed.assign(elements / 2, 0);
     } else {
         cache.v_i8.assign(elements, 0);
@@ -1059,7 +1058,7 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
                 encode_rotated_key_row(logical_k, code, cache.k_i8, code, cache.k_scale, scale,
                                        cache.logical_k_quantized, code);
             }
-            if (profile.packed_int4_values()) {
+            if (cache.packed_values()) {
                 for (std::int32_t group = 0; group < kRk8ValueGroups; ++group) {
                     const std::int32_t d = group * kRk8ValueGroup;
                     const std::size_t group_code =
@@ -1069,7 +1068,7 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
                                            group * (kRk8ValueGroup / 2));
                     const std::size_t group_scale =
                         plane_scale_index(geometry, logical_capacity, head, position, group,
-                                          profile.value_scale_leading_extent);
+                                          profile.value.scale_leading_extent);
                     encode_group_i4(logical_v, group_code, cache.v_packed, group_packed,
                                     cache.v_scale, group_scale);
                 }
@@ -1091,7 +1090,7 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
 
 // KvCacheStorage overload: covers every publicly-selectable profile; the packed rk8v4 and rk4v4
 // codings are built by the CachePlan overload above. dtype, value_code_dtype and profile are
-// populated too for the three profiles d256_kv_cache_profile covers
+// populated too for the three profiles left here
 // (BFloat16/Int8Group64/Fp8E4M3Row256), so DeviceCache/verify_cache work identically whichever
 // overload produced the HostCache; nvfp4/k8v4 never read those fields.
 HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int32_t max_context,
@@ -1176,7 +1175,7 @@ HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int3
         return cache;
     }
 
-    const ops::D256KVCacheProfile profile = ops::d256_kv_cache_profile(storage);
+    const PagedKVStorageLayout profile = paged_kv_storage_layout(storage, kHeadDim);
     const DType dtype = storage == KvCacheStorage::BFloat16        ? DType::BF16
                         : storage == KvCacheStorage::Fp8E4M3Row256 ? DType::FP8_E4M3FN
                                                                     : DType::I8;
@@ -1194,10 +1193,10 @@ HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int3
     }
 
     cache.k_scale.assign(plane_scale_elements(geometry, logical_capacity,
-                                              profile.scale_leading_extent),
+                                              profile.key.scale_leading_extent),
                          0);
     cache.v_scale.assign(plane_scale_elements(geometry, logical_capacity,
-                                              profile.value_scale_leading_extent),
+                                              profile.value.scale_leading_extent),
                          0);
     cache.logical_k_quantized.assign(elements, 0.0f);
     if (storage == KvCacheStorage::Fp8E4M3Row256) {
@@ -1636,17 +1635,17 @@ public:
         };
     }
 
-    // dtype/value_code_dtype/profile are populated for the four profiles d256_kv_cache_profile
-    // covers (BFloat16/Int8Group64/Fp8E4M3Row256/RotatedInt8KeyInt4ValueGroup64) so verify_cache's
+    // dtype/value_code_dtype/profile are populated for the four profiles built from scaled or BF16
+    // planes (BFloat16/Int8Group64/Fp8E4M3Row256/RotatedInt8KeyInt4ValueGroup64) so verify_cache's
     // packed_values() check still works; nvfp4/k8v4 snapshots leave them at their harmless
     // defaults since verify_cache never reads them for those two storages.
     HostCache snapshot() const {
         HostCache cache{.geometry = geometry_, .storage = storage_, .max_context = max_context_,
                         .logical_capacity = logical_capacity_};
         if (storage_ != KvCacheStorage::Nvfp4Group16 && storage_ != KvCacheStorage::Fp8KeyNvfp4Value) {
-            const ops::D256KVCacheProfile profile = ops::d256_kv_cache_profile(storage_);
-            cache.dtype            = profile.key_code_dtype;
-            cache.value_code_dtype = profile.value_code_dtype;
+            const PagedKVStorageLayout profile = paged_kv_storage_layout(storage_, kHeadDim);
+            cache.dtype            = profile.key.data_dtype;
+            cache.value_code_dtype = profile.value.data_dtype;
             cache.profile          = profile;
         }
         if (storage_ == KvCacheStorage::BFloat16) {
@@ -2308,7 +2307,7 @@ ReductionCriterion attention_criterion(KvCacheStorage storage);
 ReductionCriterion attention_criterion(KvCacheStorage storage, std::int32_t tokens,
                                        std::int32_t batch = 1) {
 #if defined(NINFER_SM70)
-    if (ops::kv_cache_is_int8_family(storage) && batch == 1 && tokens >= kVoltaFlashMinimumWidth) {
+    if (is_int8_family_kv_format(storage) && batch == 1 && tokens >= kVoltaFlashMinimumWidth) {
         return kAttentionVoltaFlashCriterion;
     }
 #endif
@@ -4074,8 +4073,8 @@ int verify_int8_prompt_split_capacity() {
 
 int verify_workspace_capacity_contract() {
     int failures = 0;
-    // NVFP4/K8V4 are recognized KvCacheStorage selections but not ported on this fork (see
-    // d256_kv_cache_profile), so causal_softmax_attention_workspace_capacity_bytes always rejects
+    // NVFP4/K8V4 are recognized KvCacheStorage selections but not ported on this fork, so
+    // causal_softmax_attention_workspace_capacity_bytes always rejects
     // them; there is no capacity contract to verify for a format this fork never plans a route
     // for.
     for (const KvCacheStorage storage :

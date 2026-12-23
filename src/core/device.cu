@@ -1,5 +1,7 @@
 #include "core/device.h"
 
+#include "core/cuda_build_target.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -174,6 +176,11 @@ DeviceContext::DeviceContext(std::span<const int> device_ids) {
             if (err != cudaSuccess) {
                 throw std::runtime_error(
                     cuda_error_message("cudaGetDeviceProperties failed", err));
+            }
+            if (const auto mismatch = cuda_build_mismatch(
+                    {.compute_capability = NINFER_BUILD_COMPUTE_CAPABILITY, .ptx = NINFER_BUILD_PTX != 0},
+                    endpoint.device, endpoint.props.name, endpoint.compute_capability())) {
+                throw std::runtime_error(*mismatch);
             }
             err = cudaStreamCreateWithFlags(&endpoint.stream, cudaStreamNonBlocking);
             if (err != cudaSuccess) {

@@ -1,11 +1,11 @@
 #include "ops/linear/q6/q6_shapes.h"
+#include "ninfer/card_profile.h"
 
 #include <cstdlib>
 #include <cstring>
 
 namespace ninfer::ops::detail {
 
-#if defined(NINFER_SM70)
 namespace {
 
 // sm_70: the 35B-A3B output head on the streaming GEMV (ops/linear/common/stream_gemv.cuh) before
@@ -29,14 +29,13 @@ void stream_first(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
 }
 
 } // namespace
-#endif
 
 Q6Launch select_q6_n248320_k2048(std::int32_t tokens) {
-#if defined(NINFER_SM70)
-    if (tokens <= 1) return stream_first<launch_q6_a16_gemv_r4_w2_g16>;
-    if (tokens <= 16) return stream_first<launch_q6_a16_sliced_r32_t16_w4_s2>;
-    if (tokens <= 32) return stream_first<launch_q6_a16_sliced_r32_t32_w4_s1>;
-#endif
+    if constexpr (kCardProfile.stream_small_t) {
+        if (tokens <= 1) return stream_first<launch_q6_a16_gemv_r4_w2_g16>;
+        if (tokens <= 16) return stream_first<launch_q6_a16_sliced_r32_t16_w4_s2>;
+        if (tokens <= 32) return stream_first<launch_q6_a16_sliced_r32_t32_w4_s1>;
+    }
     // Capacity routes come from complete-Op cold Graph comparisons on RTX 5090.
     if (tokens <= 1) return launch_q6_a16_gemv_r4_w2_g16;
     if (tokens <= 16) return launch_q6_a16_sliced_r32_t16_w4_s2;

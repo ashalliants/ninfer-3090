@@ -335,6 +335,10 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.fit_context_floor        = options.fit_context_floor;
     engine_options.max_concurrency          = options.max_concurrency;
+    // NemoChonk batches decode across lanes, so without --max-concurrency it serves several requests at once.
+    if (!options.max_concurrency_given) {
+        engine_options.max_concurrency = std::max(options.max_concurrency, ninfer::artifact_default_max_concurrency(options.artifact_path));
+    }
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
@@ -374,6 +378,15 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
+    // Without --spec, a model that decodes one request faster with its own MTP layer drafts with it (NemoChonk).
+    if (!options.spec_given && options.speculative.backend == SpeculativeBackend::None) {
+        if (const std::uint32_t drafts = ninfer::artifact_default_mtp_drafts(options.artifact_path, engine_options.max_concurrency); drafts != 0) {
+            engine_options.speculative.backend            = SpeculativeBackend::Mtp;
+            engine_options.speculative.backend_by_default = true;
+            engine_options.speculative.draft_tokens       = drafts;
+            engine_options.speculative.proposal_head      = ProposalHead::Optimized;
+        }
+    }
     engine_options.relaxed_drafting         = options.relaxed_drafting;
     engine_options.draft_context_rows       = options.draft_context_rows;
     engine_options.context_cache            = options.context_cache;
@@ -388,6 +401,9 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.context_store.quiet = std::chrono::seconds(options.context_store_quiet_seconds);
     if (options.context_store_buffer_mib) {
         engine_options.context_store.buffer_bytes = *options.context_store_buffer_mib << 20U;
+    }
+    if (options.context_store_memory_mib) {
+        engine_options.context_store.memory_bytes = *options.context_store_memory_mib << 20U;
     }
     engine_options.context_store.restore_budget =
         std::chrono::seconds(options.context_store_restore_seconds);

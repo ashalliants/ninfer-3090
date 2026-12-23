@@ -1,5 +1,5 @@
 # DeepSeek-V4.1-Flash (dsv4): config and parameter binding, and the execution pieces built on it (the FFN
-# sublayer and where its expert records come from). The Program behind the Engine is a later piece
+# sublayer and where its expert records come from). The Program behind the Engine is models/lane_program
 # (docs/maintainer/dsv4-flash-plan.md).
 target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
@@ -11,7 +11,6 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/expert_source.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/ffn.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
 )
 
 # The Engram injection of layers 1 and 14: the n-gram hash, the row reader over the Engram volume

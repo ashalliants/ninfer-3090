@@ -13,6 +13,7 @@ from tools.artifact.formats import (
     DirectFormat,
     Fp8RowFormat,
     GgmlBlockFormat,
+    Mxfp4Format,
     Nvfp4Format,
     get_format,
 )
@@ -27,6 +28,7 @@ from .methods import (
     grouped_absmax,
     grouped_search,
     fp8_row_maxabs,
+    ggml_q4_k_quantize,
     import_encoded,
 )
 from .model import Model
@@ -72,6 +74,8 @@ def default_layout(format: str) -> str:
         return "block_scale_k16_m128x4_v1"
     if isinstance(kind, GgmlBlockFormat):
         return "ggml_blocks_v1"
+    if isinstance(kind, Mxfp4Format):
+        return "mxfp4_up_down_record_v1"
     return "row_split_k128_v1"
 
 
@@ -388,7 +392,14 @@ class Recipe:
                 )
             emit([(name, self.selections[name][0]) for name in names], chosen)
             used.update(names)
-        standard = (cast_direct, grouped_absmax, grouped_search, fp8_row_maxabs, import_encoded)
+        standard = (
+            cast_direct,
+            grouped_absmax,
+            grouped_search,
+            fp8_row_maxabs,
+            import_encoded,
+            ggml_q4_k_quantize,
+        )
         for names in self.model.packing_groups:
             if any(
                 name in used or name in self.aliases or name in self.separate_parameters

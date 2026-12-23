@@ -420,12 +420,34 @@ private:
                 negate = true;
             }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (test_argument_follows()) {
+                // NInfer-3090: Jinja2's one-argument form without parentheses (`x is sameas false`,
+                // `n is divisibleby 3`): a primary expression with its postfix, as Jinja2's
+                // parse_test reads it.
+                size_t arg_pos = current;
+                statements args;
+                args.push_back(parse_member_expression(parse_primary_expression()));
+                test_id = mk_stmt<call_expression>(arg_pos, std::move(test_id), std::move(args));
+            }
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;
+    }
+
+    // Whether the token after a test name starts its unparenthesised argument: what Jinja2 accepts
+    // there (a name, literal, list or dict), less the operators that may follow a bare test.
+    bool test_argument_follows() const {
+        if (is(token::identifier)) {
+            for (const char* keyword : {"else", "or", "and", "is", "if", "in", "not"}) {
+                if (is_identifier(keyword)) return false;
+            }
+            return true;
+        }
+        return is(token::numeric_literal) || is(token::string_literal) ||
+               is(token::open_square_bracket) || is(token::open_curly_bracket);
     }
 
     statement_ptr parse_filter_expression() {

@@ -459,6 +459,11 @@ public:
     [[nodiscard]] bool has_context_transaction() const noexcept {
         return context_transaction_.has_value();
     }
+    // False for a model without Linear Attention layers (Muse Glimmer): it has no recurrent state,
+    // so a verify or scoring forward records nothing and an accepted prefix folds nothing.
+    [[nodiscard]] bool has_linear_attention() const noexcept {
+        return parameters.model.config().text.linear_attention_layers != 0;
+    }
 
     // Model suspend (see Program::suspend_device_state).
     [[nodiscard]] std::uint64_t device_state_backing_bytes() const noexcept;

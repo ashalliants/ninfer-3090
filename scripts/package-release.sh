@@ -136,9 +136,9 @@ cp -- "$repo_root/$readme_source" "$product_root/README.md"
 # in the archive.
 cp -- "$repo_root"/scripts/{run.sh,download-model.sh} "$product_root/"
 for extra in ${extra_scripts[@]+"${extra_scripts[@]}"}; do cp -- "$repo_root/scripts/$extra" "$product_root/"; done
-# run.sh serves each profile from its --config file, which it looks for in profiles/ beside itself.
+# run.sh reads the int8 and c8 sets, and the list of options it hands to the server, from profiles/ beside itself.
 mkdir -- "$product_root/profiles"
-cp -- "$repo_root"/scripts/profiles/*.json "$product_root/profiles/"
+cp -- "$repo_root"/scripts/profiles/{*.json,launcher-flags.txt} "$product_root/profiles/"
 (
   cd -- "$product_root"
   mapfile -d '' files < <( { find . -maxdepth 1 \( -type f -o -type l \) ! -name SHA256SUMS.txt -print0

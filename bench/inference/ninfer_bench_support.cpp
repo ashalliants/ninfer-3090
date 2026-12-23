@@ -1,4 +1,5 @@
 #include "ninfer_bench_support.h"
+#include "ninfer/kv_format.h"
 #include "product/constraint_observation.h"
 #include "product/speculative_options.h"
 
@@ -78,17 +79,6 @@ std::uint32_t parse_u32(std::string_view text, const char* label, bool allow_zer
         throw std::invalid_argument(std::string("invalid ") + label + ": " + std::string(text));
     }
     return static_cast<std::uint32_t>(value);
-}
-
-KvCacheStorage parse_kv_cache(std::string_view text) {
-    if (text == "bf16") { return KvCacheStorage::BFloat16; }
-    if (text == "int8") { return KvCacheStorage::Int8Group64; }
-    if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
-    if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
-    if (text == "rk4v4") { return KvCacheStorage::RotatedLloyd4KeyInt4Value; }
-    if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
-    if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    throw std::invalid_argument("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, nvfp4, or k8v4");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -445,14 +435,14 @@ std::string usage_text(std::string_view program) {
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: " << kDefaultPrefillChunk << ")\n"
-        << "  --kv-dtype <bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4>  KV cache storage (default: bf16)\n"
-        << "  --spec <mtp|dflash|dflash2> speculative backend (default: none)\n"
+        << "  --kv-dtype <" << kv_format_names() << ">  KV cache storage (default: bf16)\n"
+        << "  --spec <none|mtp|dflash|dflash2> speculative backend (default: none)\n"
         << "  --draft-tokens <n>         MTP, DFlash, DFlash2: 1..15\n"
         << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
            "backend\n"
         << "  --ngram-draft-tokens <0|15> n-gram copy drafting beside DFlash2 (default: 0, off)\n"
         << "  --ngram-min-match <n>       tokens a copy must match first, 4..64 (default: 12)\n"
-        << "  --adaptive-draft-tokens <0|3> adaptive DFlash2 draft window (default: 0, off)\n"
+        << "  --adaptive-draft-tokens <0|N> adaptive DFlash2 draft window (default: 0, off)\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --no-prefill-a8             full prefill tiles keep their A16 routes\n"
@@ -541,7 +531,7 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value("--kv-dtype"));
+            options.kv_cache = parse_kv_format(value("--kv-dtype"));
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value("--spec"));
         } else if (arg == "--draft-tokens") {
@@ -853,7 +843,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << "  corpus:     " << env.corpus_path << " (" << env.corpus_tokens << " tokens)\n"
         << "  config:     max_context=" << env.max_context << " prefill_chunk=" << env.prefill_chunk
         << " concurrency=" << env.concurrency << " constraint=" << constraint_name(env.constraint)
-        << (env.mixed_constraints ? " (mixed)" : "") << " kv_cache=" << kv_cache_name(env.kv_cache)
+        << (env.mixed_constraints ? " (mixed)" : "") << " kv_cache=" << kv_format_name(env.kv_cache)
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
         << " draft_tokens=" << env.speculative.draft_tokens
         << " proposal_head=" << proposal_head_name(env.speculative.proposal_head)
@@ -969,7 +959,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"kv_capacity_page_groups\": " << env.memory.kv_capacity_page_groups << ",\n"
         << "    \"kv_capacity_max_page_groups\": " << env.memory.kv_capacity_max_page_groups
         << ",\n"
-        << "    \"kv_cache\": \"" << kv_cache_name(env.memory.kv_cache) << "\",\n";
+        << "    \"kv_cache\": \"" << kv_format_name(env.memory.kv_cache) << "\",\n";
     append_arena_json(out, "weights", env.memory.weights, "    ", true);
     append_arena_json(out, "sequence", env.memory.sequence, "    ", true);
     append_arena_json(out, "workspace", env.memory.workspace, "    ", true);
@@ -998,7 +988,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"mixed_constraints\": " << (env.mixed_constraints ? "true" : "false") << ",\n"
         << "    \"max_context\": " << env.max_context << ",\n"
         << "    \"prefill_chunk\": " << env.prefill_chunk << ",\n"
-        << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
+        << "    \"kv_cache\": \"" << kv_format_name(env.kv_cache) << "\",\n"
         << "    \"speculative_backend\": \""
         << product::speculative_backend_name(env.speculative.backend) << "\",\n"
         << "    \"draft_tokens\": " << env.speculative.draft_tokens << ",\n"
@@ -1142,7 +1132,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << env.speculative.draft_tokens << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
             << decode_path_name(env.use_cuda_graph, env.speculative) << ','
-            << kv_cache_name(env.kv_cache) << ',' << env.memory.kv_payload_bytes << ','
+            << kv_format_name(env.kv_cache) << ',' << env.memory.kv_payload_bytes << ','
             << env.load.host_to_device_bytes << ',' << env.memory.weights.capacity_bytes << ','
             << env.memory.sequence.capacity_bytes << ',' << env.memory.workspace.capacity_bytes
             << ','
@@ -1369,26 +1359,6 @@ std::string json_escape(std::string_view value) {
         }
     }
     return out;
-}
-
-std::string kv_cache_name(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::BFloat16:
-        return "bf16";
-    case KvCacheStorage::Int8Group64:
-        return "int8-group64";
-    case KvCacheStorage::Fp8E4M3Row256:
-        return "fp8-e4m3-row256";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rk4v4";
-    case KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
 }
 
 std::string proposal_head_name(ProposalHead head) {

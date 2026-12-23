@@ -62,8 +62,9 @@ inline CausalAttentionOperands make_causal_operands(const Tensor& q, const Tenso
 
 template <class Allocator>
 CausalPartialStorage allocate_causal_partials(Allocator& allocator, int heads, int width,
-                                              int splits, int batch) {
-    return {allocator.alloc(DType::FP32, {kCausalHeadDim, heads, width, splits * batch}),
+                                              int splits, int batch,
+                                              int head_dim = kCausalHeadDim) {
+    return {allocator.alloc(DType::FP32, {head_dim, heads, width, splits * batch}),
             allocator.alloc(DType::FP32, {heads, width, splits * batch}),
             allocator.alloc(DType::FP32, {heads, width, splits * batch})};
 }

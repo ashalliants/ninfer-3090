@@ -24,6 +24,7 @@
 # The launcher profiles are read by run.sh and run.bat alike: LF on every checkout, so run.sh's line
 # reader never sees a stray CR (run.bat's for /f reads either).
 /scripts/profiles/*.json text eol=lf
+/scripts/profiles/*.txt text eol=lf
 # The community rows file is checked byte for byte (LF line ends) by its ctest; a CRLF checkout
 # from core.autocrlf would fail that check on every Windows clone.
 /bench/community/rows.json text eol=lf
@@ -34,6 +35,8 @@
 artifacts/grafts/*.bin filter=lfs diff=lfs merge=lfs -text
 # Golden GGML decoder fixtures are raw little-endian bytes; never convert line endings.
 /tests/fixtures/ggml/** binary
+# The MXFP4 decoder fixture (tools/artifact/gen_mxfp4_fixture.py) likewise.
+/tests/fixtures/mxfp4/** binary
 # The Flash-Next model card's LICENSE is Qwen's text byte for byte (CRLF), the same bytes as the copy
 # in the Hugging Face repository.
 /model-cards/Qwen3.8-Flash-Next-NInfer-3090/LICENSE -text

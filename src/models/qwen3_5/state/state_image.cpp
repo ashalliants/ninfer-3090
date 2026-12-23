@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "models/qwen3_5/state/state_image.h"
 
 #include "core/device.h"
@@ -83,13 +84,16 @@ bool same_host_layout(const StateImageHostLayout& left,
 }
 
 StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
-    if (spec.linear.layers == 0 || spec.linear.conv_channels <= 0 || spec.linear.conv_width <= 0 ||
-        spec.linear.value_heads <= 0 || spec.linear.value_head_dim <= 0 ||
-        spec.linear.key_head_dim <= 0 || spec.linear.slot_count <= 0 ||
-        (spec.linear.conv_dtype != DType::BF16 && spec.linear.conv_dtype != DType::FP32) ||
-        (spec.linear.recurrent_dtype != DType::FP32 &&
-         spec.linear.recurrent_dtype != DType::FP16) ||
-        spec.hidden <= 0) {
+    // A model with no Linear Attention layer (Muse Glimmer: every layer attends through the paged cache) has an
+    // image of the continuation hidden (and DFlash local state) alone; its linear geometry is not read.
+    const bool linear = spec.linear.layers != 0;
+    if ((linear && (spec.linear.conv_channels <= 0 || spec.linear.conv_width <= 0 ||
+                    spec.linear.value_heads <= 0 || spec.linear.value_head_dim <= 0 ||
+                    spec.linear.key_head_dim <= 0 ||
+                    (spec.linear.conv_dtype != DType::BF16 && spec.linear.conv_dtype != DType::FP32) ||
+                    (spec.linear.recurrent_dtype != DType::FP32 &&
+                     spec.linear.recurrent_dtype != DType::FP16))) ||
+        spec.linear.slot_count <= 0 || spec.hidden <= 0) {
         throw std::invalid_argument("StateImage host geometry is invalid");
     }
     if (spec.dflash_local && (spec.dflash_local->layers == 0 || spec.dflash_local->kv_heads <= 0 ||
@@ -100,21 +104,23 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     LayoutBuilder builder;
     StateImageHostLayout host;
     host.spec = spec;
-    const Tensor conv_slot(nullptr, spec.linear.conv_dtype,
-                           {spec.linear.conv_channels, spec.linear.conv_width});
-    const Tensor recurrent_slot(
-        nullptr, spec.linear.recurrent_dtype,
-        {spec.linear.key_head_dim, spec.linear.value_head_dim, spec.linear.value_heads});
     const Tensor hidden_slot(nullptr, DType::BF16, {spec.hidden});
-    host.linear_conv_layer_bytes = conv_slot.bytes();
-    host.linear_conv = builder.add(checked_mul(host.linear_conv_layer_bytes, spec.linear.layers,
-                                               "StateImage host convolution bytes overflow"),
-                                   kStateImageAlignment, "StateImage host convolution");
-    host.linear_recurrent_layer_bytes = recurrent_slot.bytes();
-    host.linear_recurrent =
-        builder.add(checked_mul(host.linear_recurrent_layer_bytes, spec.linear.layers,
-                                "StateImage host recurrent bytes overflow"),
-                    kStateImageAlignment, "StateImage host recurrent");
+    if (linear) {
+        const Tensor conv_slot(nullptr, spec.linear.conv_dtype,
+                               {spec.linear.conv_channels, spec.linear.conv_width});
+        const Tensor recurrent_slot(
+            nullptr, spec.linear.recurrent_dtype,
+            {spec.linear.key_head_dim, spec.linear.value_head_dim, spec.linear.value_heads});
+        host.linear_conv_layer_bytes = conv_slot.bytes();
+        host.linear_conv = builder.add(checked_mul(host.linear_conv_layer_bytes, spec.linear.layers,
+                                                   "StateImage host convolution bytes overflow"),
+                                       kStateImageAlignment, "StateImage host convolution");
+        host.linear_recurrent_layer_bytes = recurrent_slot.bytes();
+        host.linear_recurrent =
+            builder.add(checked_mul(host.linear_recurrent_layer_bytes, spec.linear.layers,
+                                    "StateImage host recurrent bytes overflow"),
+                        kStateImageAlignment, "StateImage host recurrent");
+    }
     host.continuation_hidden = builder.add(hidden_slot.bytes(), kStateImageAlignment,
                                            "StateImage host continuation hidden");
     if (spec.dflash_local) {
@@ -152,7 +158,8 @@ StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                                     const StateImageSpec& spec) {
     LayoutBuilder* const builders[] = {&builder};
     const StateImageShard whole[]   = {{.rank = 0, .first_layer = 0, .layers = spec.linear.layers}};
-    return plan_state_image_device_pool(builders, whole, spec);
+    return plan_state_image_device_pool(
+        builders, spec.linear.layers == 0 ? std::span<const StateImageShard>{} : whole, spec);
 }
 
 StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* const> builders,
@@ -161,7 +168,9 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
     if (spec.hidden <= 0) {
         throw std::invalid_argument("StateImage hidden width must be positive");
     }
-    if (shards.empty()) { throw std::invalid_argument("StateImage needs at least one shard"); }
+    if (shards.empty() != (spec.linear.layers == 0)) {
+        throw std::invalid_argument("StateImage has shards exactly when it has Linear Attention layers");
+    }
     std::uint32_t next_layer = 0;
     for (const StateImageShard& shard : shards) {
         if (shard.first_layer != next_layer || shard.layers == 0 || shard.rank >= builders.size() ||
@@ -323,8 +332,10 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
                                            const StateImageDeviceLayout& layout)
     : shards_(layout.shards),
       continuation_hidden_(layout.continuation_hidden.bind(backings.front())),
-      host_layout_(layout.host) {
-    if (layout.shards.empty() || layout.shards.size() != layout.linear.size()) {
+      host_layout_(layout.host),
+      slot_count_(layout.host.spec.linear.slot_count) {
+    if (layout.shards.size() != layout.linear.size() ||
+        layout.shards.empty() != (host_layout_.spec.linear.layers == 0)) {
         throw std::invalid_argument("StateImage shard inventory is inconsistent");
     }
     linear_.reserve(layout.shards.size());
@@ -337,7 +348,9 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
     }
     if (continuation_hidden_.dtype != DType::BF16 || !continuation_hidden_.is_contiguous() ||
         continuation_hidden_.ne[0] != host_layout_.spec.hidden ||
-        continuation_hidden_.ne[1] != linear_.front()->slot_count()) {
+        continuation_hidden_.ne[1] != slot_count_ ||
+        std::any_of(linear_.begin(), linear_.end(),
+                    [&](const auto& pool) { return pool->slot_count() != slot_count_; })) {
         throw std::invalid_argument("StateImage continuation hidden layout is inconsistent");
     }
     if (layout.dflash_local.has_value() != host_layout_.spec.dflash_local.has_value()) {
@@ -345,8 +358,9 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
     }
     // The device components must add up to the host image's geometry: rebuild the whole-model spec
     // from the shards and compare.
-    LinearAttentionStatePoolSpec whole = layout.linear.front().spec;
-    whole.layers                       = 0;
+    LinearAttentionStatePoolSpec whole =
+        layout.linear.empty() ? host_layout_.spec.linear : layout.linear.front().spec;
+    whole.layers = 0;
     for (const auto& shard_layout : layout.linear) { whole.layers += shard_layout.spec.layers; }
     StateImageSpec device_spec{.linear = whole, .hidden = continuation_hidden_.ne[0]};
     if (layout.dflash_local) {
@@ -361,7 +375,7 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
         throw std::invalid_argument("StateImage host layout does not match its device components");
     }
     if (layout.dflash_local) {
-        if (layout.dflash_local->lane_capacity != linear_.front()->slot_count()) {
+        if (layout.dflash_local->lane_capacity != slot_count_) {
             throw std::invalid_argument("StateImage components do not share one slot geometry");
         }
         dflash_local_.emplace(backings.front(), *layout.dflash_local);
@@ -369,6 +383,7 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
 }
 
 LinearAttentionStatePool* StateImageDevicePool::single_shard() const {
+    if (linear_.empty()) { throw std::logic_error("StateImage has no Linear Attention layers"); }
     if (linear_.size() != 1) {
         throw std::logic_error("StateImage pool is sharded across ranks: address a shard");
     }

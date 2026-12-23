@@ -24,6 +24,7 @@
 
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/host_worker_pool.h"
 #include "models/dsv4/execution/expert_tiers.h"
 #include "models/dsv4/model.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
@@ -86,7 +87,6 @@ struct FileExpertOptions {
     std::uint64_t device_cache_bytes = 0;
     // Threads that pread the missing records of a call (the calling thread is one of them): a drive that
     // serves several requests at once (an SSD) wants 8 or more, a hard disk 1.
-    // Clamped to 1 on Windows, whose artifact file reads do not run concurrently.
     std::uint32_t read_threads = 1;
     // Misses of a one-column call the Op reads zero-copy over PCIe instead of staging them (the Op's
     // zero_copy_misses); 0 stages every miss.
@@ -125,6 +125,14 @@ public:
     void begin(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream) override;
     [[nodiscard]] bool graph_capturable() const noexcept override { return false; }
 
+    // The same call as prepare() (the same reads, tiers and promotions; begin() may precede it), for an Op that reads
+    // each expert's record through one address: a device array [experts] (valid until the next call), whose entry e
+    // for a routed expert e is the record in its device frame or else in its pinned RAM slot (mapped host memory, read
+    // over PCIe in place); entries of experts not routed in this call are unspecified. Nothing is staged. NemoChonk's
+    // MoE (models/nemochonk) reads its MXFP4 records this way; the records are any bank's bytes, unchanged.
+    [[nodiscard]] const std::uint8_t* const* prepare_pointers(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                                              cudaStream_t stream);
+
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     void reset_stats() noexcept { stats_ = {}; }
     // Forgets every cached record (a cold cache again).
@@ -144,11 +152,13 @@ public:
     [[nodiscard]] std::uint64_t slot_bytes() const noexcept { return slot_bytes_; }
 
 private:
-    class ReadPool;
     void release() noexcept; // frees the pinned and device allocations (also on a failed construction)
     void issue_ids_copy(const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream);
     void poll_copies();
     void trace_call(std::uint32_t layer, const std::vector<std::uint8_t>& routed);
+    // The host half of a call (ids, policy, reads, this call's host tables) and the promotions after its upload.
+    std::vector<std::uint8_t> route(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream);
+    void promote(std::uint32_t layer, const std::vector<std::uint8_t>& routed);
 
     const artifact::Reader& reader_;
     std::vector<ExpertBank> banks_;
@@ -174,7 +184,7 @@ private:
     std::vector<cudaEvent_t> free_events_;
     std::uint64_t batch_id_ = 0, waited_batch_ = 0;
     bool ids_pending_       = false;
-    std::unique_ptr<ReadPool> pool_;
+    std::unique_ptr<HostWorkerPool> pool_; // the read threads beside the calling one; null for one thread
     const std::uint8_t** table_device_ = nullptr; // device [E]: the call's record addresses
     const std::uint8_t** table_host_   = nullptr; // pinned [E]
     std::int32_t* ids_host_            = nullptr; // pinned [max_entries]

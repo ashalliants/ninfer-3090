@@ -45,6 +45,10 @@ constexpr std::string_view kInkling2SplitPattern =
     R"ink(|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?)ink"
     R"ink(|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)ink";
 
+// Mistral's Tekken word regex (NemoChonk's tekken.json "pattern"), as the converter's tokenizer.json spells it.
+constexpr std::string_view kTekkenSplitPattern =
+    R"tek([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)tek";
+
 Pipeline validate_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
@@ -72,6 +76,13 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         !root.contains("normalizer") || root["normalizer"].is_null() ||
         (type(root["normalizer"], "Sequence") && root["normalizer"].contains("normalizers") &&
          root["normalizer"]["normalizers"].is_array() && root["normalizer"]["normalizers"].empty());
+    // Nanbeige's SentencePiece-style pre-tokenizer (tokenizer.json spells the replacement inline).
+    const auto is_metaspace = [&](const Json& pre) {
+        return pre.is_object() && type(pre, "Metaspace") &&
+               pre.value("replacement", std::string{}) == "▁" &&
+               pre.value("prepend_scheme", std::string{}) == "first" &&
+               pre.value("split", Json(true)) == false;
+    };
     const auto split_pattern = [](const Json& pre) {
         if (!pre.is_object() || !pre.contains("pretokenizers") || !pre["pretokenizers"].is_array() ||
             pre["pretokenizers"].size() != 2 || !pre["pretokenizers"][0].is_object() ||
@@ -80,13 +91,49 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         }
         return pre["pretokenizers"][0]["pattern"].value("Regex", std::string{});
     };
-    if (root.contains("pre_tokenizer") && split_pattern(root["pre_tokenizer"]) == kInkling2SplitPattern) {
+    if (root.contains("pre_tokenizer") && is_metaspace(root["pre_tokenizer"])) {
+        require(is_metaspace(root["pre_tokenizer"]), "pre_tokenizer");
+        require(no_normalizer, "normalizer");
+        require(model.value("byte_fallback", Json(false)) == true, "model.byte_fallback");
+        require(model.value("ignore_merges", Json(true)) == false, "model.ignore_merges");
+        if (root.contains("decoder")) {
+            const auto& dec = root["decoder"];
+            require(type(dec, "Sequence") && dec.contains("decoders") &&
+                        dec["decoders"].is_array() && dec["decoders"].size() == 4,
+                    "decoder");
+            const auto& stages = dec["decoders"];
+            require(type(stages[0], "Replace") && stages[0].contains("pattern") &&
+                        stages[0]["pattern"].is_object() &&
+                        stages[0]["pattern"].value("String", std::string{}) == "▁" &&
+                        stages[0].value("content", std::string{}) == " ",
+                    "decoder.Replace");
+            require(type(stages[1], "ByteFallback"), "decoder.ByteFallback");
+            require(type(stages[2], "Fuse"), "decoder.Fuse");
+            require(type(stages[3], "Strip") && stages[3].value("content", std::string{}) == " " &&
+                        stages[3].value("start", -1) == 1 && stages[3].value("stop", -1) == 0,
+                    "decoder.Strip");
+        }
+        // The TemplateProcessing post-processor only prepends the role marker the chat template
+        // already emits; the encoder never applies it.
+        if (root.contains("post_processor") && !root["post_processor"].is_null()) {
+            require(type(root["post_processor"], "TemplateProcessing"), "post_processor");
+        }
+        pipeline = Pipeline::Nanbeige;
+    } else if (root.contains("pre_tokenizer") &&
+               split_pattern(root["pre_tokenizer"]) == kInkling2SplitPattern) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && is_split(pre["pretokenizers"][0], kInkling2SplitPattern),
                 "pre_tokenizer.Split");
         require(is_plain_byte_level(pre["pretokenizers"][1]), "pre_tokenizer.ByteLevel");
         require(no_normalizer, "normalizer");
         pipeline = Pipeline::Inkling2;
+    } else if (root.contains("pre_tokenizer") && split_pattern(root["pre_tokenizer"]) == kTekkenSplitPattern) {
+        const auto& pre = root["pre_tokenizer"];
+        require(type(pre, "Sequence") && is_split(pre["pretokenizers"][0], kTekkenSplitPattern),
+                "pre_tokenizer.Split");
+        require(is_plain_byte_level(pre["pretokenizers"][1]), "pre_tokenizer.ByteLevel");
+        require(no_normalizer, "normalizer");
+        pipeline = Pipeline::Tekken;
     } else if (root.contains("pre_tokenizer") && root["pre_tokenizer"].is_object() &&
         root["pre_tokenizer"].contains("pretokenizers") &&
         root["pre_tokenizer"]["pretokenizers"].is_array() &&
@@ -116,9 +163,28 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
             require(is_plain_byte_level(pre["pretokenizers"][1]), "pre_tokenizer.ByteLevel");
         }
     }
-    if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
-    if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-        require(type(root["post_processor"], "ByteLevel"), "post_processor");
+    // Nanbeige's Sequence decoder and TemplateProcessing post-processor were validated above.
+    if (pipeline != Pipeline::Nanbeige) {
+        if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
+        // Muse Glimmer 1.5 (Inkling-2's pipeline) describes a TemplateProcessing post-processor that puts one special
+        // token (its BOS) before a single sequence, for callers that ask for special tokens. Its chat template writes
+        // the BOS itself, and this tokenizer never runs a post-processor, so only that shape is accepted and ignored.
+        const auto special_token_then_sequence = [&](const Json& post) {
+            if (!type(post, "TemplateProcessing") || !post.contains("single") || !post["single"].is_array() ||
+                post["single"].size() != 2) {
+                return false;
+            }
+            const Json& first  = post["single"][0];
+            const Json& second = post["single"][1];
+            return first.is_object() && first.contains("SpecialToken") && second.is_object() &&
+                   second.contains("Sequence") && second["Sequence"].is_object() &&
+                   second["Sequence"].value("id", std::string{}) == "A";
+        };
+        if (root.contains("post_processor") && !root["post_processor"].is_null()) {
+            const Json& post = root["post_processor"];
+            require(type(post, "ByteLevel") || (pipeline == Pipeline::Inkling2 && special_token_then_sequence(post)),
+                    "post_processor");
+        }
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
         require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");
@@ -126,8 +192,9 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    // Inkling-2's and Qwen4's BPE look a whole word up in the vocabulary before merging; the others always merge.
-    const bool whole_words = pipeline == Pipeline::Inkling2 || pipeline == Pipeline::Qwen4;
+    // Inkling-2's, Qwen4's and Tekken's BPE look a whole word up in the vocabulary before merging (tiktoken's rule);
+    // the others always merge.
+    const bool whole_words = whole_word_lookup(pipeline);
     require(model.value("ignore_merges", Json(false)) == whole_words, "model.ignore_merges");
     require(!whole_words || model.value("byte_fallback", Json(false)) == false,
             "model.byte_fallback");
@@ -338,11 +405,13 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
         validate_supported_added_token(token, label, pipeline);
         present_qwen4_markup(token, pipeline);
         const auto index = static_cast<std::size_t>(token.id);
-        // DeepSeek-V4's tokenizer.json lists its first control tokens (BOS, EOS, pad) in the vocabulary too,
-        // with the same id and content: that is the same token twice, not a clash.
+        // DeepSeek-V4's tokenizer.json lists its first control tokens (BOS, EOS, pad) in the vocabulary too, a
+        // Tekken one all of its specials and Nanbeige's <unk>, <s> and </s>, with the same id and content: that is
+        // the same token twice, not a clash.
         const auto in_vocab = occupied_vocab_tokens.find(token.content);
-        const bool same_as_vocab_entry = pipeline == Pipeline::Dsv4 && in_vocab != occupied_vocab_tokens.end() &&
-                                         in_vocab->second == token.id;
+        const bool same_as_vocab_entry =
+            (pipeline == Pipeline::Dsv4 || pipeline == Pipeline::Tekken || pipeline == Pipeline::Nanbeige) &&
+            in_vocab != occupied_vocab_tokens.end() && in_vocab->second == token.id;
         if (occupied_vocab_ids.contains(token.id) && !same_as_vocab_entry) {
             throw std::invalid_argument("field added_tokens overlaps existing id in " +
                                         std::string(label));
@@ -867,6 +936,65 @@ std::size_t inkling2_word_end(std::string_view text, std::size_t begin) {
     return count >= 2 ? last_begin : end;
 }
 
+// ---------------------------------------------------------------- Tekken pre-tokenizer
+//
+// kTekkenSplitPattern is Inkling-2's word regex without the contraction suffixes, with another digit rule:
+//   1. P? U* L+   2. P? U+ L*   3. \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))   4. \p{N}{1,2}
+//   5. ' '? O+ [\r\n/]*   6. \s*[\r\n]+   7. \s+(?!\S)   8. \s+
+// A run of r numbers from a piece start splits from the right in threes: alternative 3 takes the longest k <= 3
+// that leaves a multiple of three after it, k = r mod 3 or 3 (some k always exists, so 4 never applies).
+
+// Alternative 1 from `at`: U* L+, or npos.
+std::size_t tekken_lower_word(std::string_view text, std::size_t at) {
+    const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
+    if (upper_end < text.size() && inkling2_is_lower(qwen_codepoint_at(text, upper_end).value)) {
+        return inkling2_run_end(text, upper_end, inkling2_is_lower);
+    }
+    // U* gives back code points until L+ can start: the last code point of the run that is also in L.
+    std::size_t last_lower = std::string_view::npos;
+    for (std::size_t p = at; p < upper_end;) {
+        const uni::CodepointSpan value = qwen_codepoint_at(text, p);
+        if (inkling2_is_lower(value.value)) { last_lower = p + value.length; }
+        p += value.length;
+    }
+    return last_lower;
+}
+
+// Alternative 2 from `at`: U+ L*, or npos.
+std::size_t tekken_upper_word(std::string_view text, std::size_t at) {
+    const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
+    if (upper_end == at) { return std::string_view::npos; }
+    return inkling2_run_end(text, upper_end, inkling2_is_lower);
+}
+
+std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = qwen_codepoint_at(text, begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+    const bool prefix = !is_newline(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
+    for (const auto word : {tekken_lower_word, tekken_upper_word}) {
+        if (prefix && after_first < text.size()) {
+            const std::size_t end = word(text, after_first);
+            if (end != std::string_view::npos) { return end; }
+        }
+        const std::size_t end = word(text, begin);
+        if (end != std::string_view::npos) { return end; }
+    }
+    if (uni::is_number(cp)) {
+        std::vector<std::size_t> ends;  // ends[i]: the end of the run's first i + 1 numbers
+        for (std::size_t end = begin; end < text.size();) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!uni::is_number(value.value)) { break; }
+            end += value.length;
+            ends.push_back(end);
+        }
+        const std::size_t take = ends.size() % 3 == 0 ? 3 : ends.size() % 3;
+        return ends[take - 1];
+    }
+    // Alternatives 5 to 8 are Inkling-2's 4 to 7.
+    return inkling2_word_end(text, begin);
+}
+
 // Walks a text word by word. Stateful for DeepSeek-V4 (the stage 1/2 piece end, see dsv4_word_end); Qwen's
 // splitter looks at one word at a time.
 class WordCursor {
@@ -879,6 +1007,11 @@ public:
             return dsv4_word_end(text_, begin, limit_);
         case Pipeline::Inkling2:
             return inkling2_word_end(text_, begin);
+        case Pipeline::Nanbeige:
+            // Metaspace with split=false: the whole text is one BPE word.
+            return text_.size();
+        case Pipeline::Tekken:
+            return tekken_word_end(text_, begin);
         case Pipeline::Qwen:
         case Pipeline::Qwen4:
             break;
@@ -948,6 +1081,72 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
     return ids;
 }
 
+// Runs the BPE merge heap over scratch.nodes (filled by the caller: one entry per initial symbol,
+// `end` is the symbol's end byte offset within the piece) and appends the surviving symbols to ids.
+// end_base shifts the recorded token ends into the caller's coordinates. Returns false when
+// max_tokens is reached.
+bool merge_bpe_nodes(const BpeMergeTable& merge_rules, std::size_t end_base, std::vector<int>& ids,
+                     std::size_t max_tokens, BpeScratch& scratch,
+                     std::vector<std::size_t>* token_ends) {
+    auto& nodes = scratch.nodes;
+    auto& queue = scratch.candidates;
+    queue.clear();
+    const auto push_candidate = [&](int left, bool heap_ready) {
+        if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
+        const int right = nodes[static_cast<std::size_t>(left)].next;
+        if (right < 0) { return; }
+        const BpeMergeEntry* rule =
+            merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
+                                            nodes[static_cast<std::size_t>(right)].symbol));
+        if (rule == nullptr) { return; }
+        queue.push_back(BpeCandidate{
+            .rank             = rule->rank,
+            .left             = left,
+            .right            = right,
+            .result           = rule->result,
+            .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
+            .right_generation = nodes[static_cast<std::size_t>(right)].generation,
+        });
+        if (heap_ready) { std::push_heap(queue.begin(), queue.end(), LaterBpeCandidate{}); }
+    };
+    for (std::size_t index = 0; index + 1 < nodes.size(); ++index) {
+        push_candidate(static_cast<int>(index), false);
+    }
+    std::make_heap(queue.begin(), queue.end(), LaterBpeCandidate{});
+    while (!queue.empty()) {
+        std::pop_heap(queue.begin(), queue.end(), LaterBpeCandidate{});
+        const BpeCandidate candidate = queue.back();
+        queue.pop_back();
+        BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
+        BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
+        if (!left.live || !right.live || left.next != candidate.right ||
+            left.generation != candidate.left_generation ||
+            right.generation != candidate.right_generation) {
+            continue;
+        }
+        left.symbol = candidate.result;
+        left.end    = right.end;
+        ++left.generation;
+        left.next  = right.next;
+        right.live = false;
+        ++right.generation;
+        if (left.next >= 0) {
+            nodes[static_cast<std::size_t>(left.next)].previous = candidate.left;
+        }
+        push_candidate(left.previous, true);
+        push_candidate(candidate.left, true);
+    }
+    for (int node = nodes.empty() ? -1 : 0; node >= 0;
+         node     = nodes[static_cast<std::size_t>(node)].next) {
+        ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
+        if (token_ends != nullptr) {
+            token_ends->push_back(end_base + nodes[static_cast<std::size_t>(node)].end);
+        }
+        if (ids.size() == max_tokens) { return false; }
+    }
+    return true;
+}
+
 bool append_normalized_bpe_ids(Pipeline pipeline, std::vector<int>& ids, std::string_view normalized,
                                const BpeMergeTable& merge_rules,
                                const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
@@ -996,60 +1195,8 @@ bool append_normalized_bpe_ids(Pipeline pipeline, std::vector<int>& ids, std::st
                         .end      = index + 1});
         }
 
-        auto& queue = scratch.candidates;
-        queue.clear();
-        const auto push_candidate = [&](int left, bool heap_ready) {
-            if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
-            const int right = nodes[static_cast<std::size_t>(left)].next;
-            if (right < 0) { return; }
-            const BpeMergeEntry* rule =
-                merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
-                                                nodes[static_cast<std::size_t>(right)].symbol));
-            if (rule == nullptr) { return; }
-            queue.push_back(BpeCandidate{
-                .rank             = rule->rank,
-                .left             = left,
-                .right            = right,
-                .result           = rule->result,
-                .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
-                .right_generation = nodes[static_cast<std::size_t>(right)].generation,
-            });
-            if (heap_ready) { std::push_heap(queue.begin(), queue.end(), LaterBpeCandidate{}); }
-        };
-        for (std::size_t index = 0; index + 1 < nodes.size(); ++index) {
-            push_candidate(static_cast<int>(index), false);
-        }
-        std::make_heap(queue.begin(), queue.end(), LaterBpeCandidate{});
-        while (!queue.empty()) {
-            std::pop_heap(queue.begin(), queue.end(), LaterBpeCandidate{});
-            const BpeCandidate candidate = queue.back();
-            queue.pop_back();
-            BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
-            BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
-            if (!left.live || !right.live || left.next != candidate.right ||
-                left.generation != candidate.left_generation ||
-                right.generation != candidate.right_generation) {
-                continue;
-            }
-            left.symbol = candidate.result;
-            left.end    = right.end;
-            ++left.generation;
-            left.next  = right.next;
-            right.live = false;
-            ++right.generation;
-            if (left.next >= 0) {
-                nodes[static_cast<std::size_t>(left.next)].previous = candidate.left;
-            }
-            push_candidate(left.previous, true);
-            push_candidate(candidate.left, true);
-        }
-        for (int node = nodes.empty() ? -1 : 0; node >= 0;
-             node     = nodes[static_cast<std::size_t>(node)].next) {
-            ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
-            if (token_ends != nullptr) {
-                token_ends->push_back(begin + nodes[static_cast<std::size_t>(node)].end);
-            }
-            if (ids.size() == max_tokens) { return false; }
+        if (!merge_bpe_nodes(merge_rules, begin, ids, max_tokens, scratch, token_ends)) {
+            return false;
         }
         if (word_ends != nullptr) {
             word_ends->push_back(
@@ -1060,17 +1207,185 @@ bool append_normalized_bpe_ids(Pipeline pipeline, std::vector<int>& ids, std::st
     return true;
 }
 
+// ------------------------------------------------- Nanbeige (Metaspace + byte fallback)
+//
+// The pre-tokenizer replaces spaces with U+2581 and puts one before the start of the input; BPE then
+// runs over each run between added tokens as one word, from codepoint-granular initial symbols. A
+// codepoint absent from the vocabulary falls back to its UTF-8 bytes, each a fixed <0xXX> entry that
+// never merges (no merge rule mentions a byte token).
+
+constexpr std::string_view kNanbeigeMetaspace = "▁";
+
+// Names a byte token (<0x00>..<0xFF>) into `out`, which must hold at least 6 chars.
+void format_nanbeige_byte_token(unsigned char byte, char* out) {
+    constexpr char kHex[] = "0123456789ABCDEF";
+    out[0] = '<';
+    out[1] = '0';
+    out[2] = 'x';
+    out[3] = kHex[(byte >> 4) & 0xf];
+    out[4] = kHex[byte & 0xf];
+    out[5] = '>';
+}
+
+bool parse_nanbeige_byte_token(std::string_view token, unsigned char* byte) {
+    if (token.size() != 6 || token[0] != '<' || token[1] != '0' ||
+        (token[2] != 'x' && token[2] != 'X') || token[5] != '>') {
+        return false;
+    }
+    unsigned value = 0;
+    for (std::size_t i = 3; i < 5; ++i) {
+        const char c = token[i];
+        value <<= 4;
+        if (c >= '0' && c <= '9') {
+            value |= static_cast<unsigned>(c - '0');
+        } else if (c >= 'A' && c <= 'F') {
+            value |= static_cast<unsigned>(c - 'A' + 10);
+        } else if (c >= 'a' && c <= 'f') {
+            value |= static_cast<unsigned>(c - 'a' + 10);
+        } else {
+            return false;
+        }
+    }
+    *byte = static_cast<unsigned char>(value);
+    return true;
+}
+
+std::array<int, 256> load_nanbeige_byte_token_ids(
+    const std::unordered_map<std::string, int>& token_to_id) {
+    std::array<int, 256> ids;
+    ids.fill(-1);
+    char name[7] = {'<', '0', 'x', 0, 0, '>', '\0'};
+    for (int byte = 0; byte < 256; ++byte) {
+        format_nanbeige_byte_token(static_cast<unsigned char>(byte), name);
+        const auto token = token_to_id.find(std::string(name, 6));
+        if (token != token_to_id.end()) { ids[static_cast<std::size_t>(byte)] = token->second; }
+    }
+    return ids;
+}
+
+// Decodes one vocabulary token to the bytes Tokenizer::decode concatenates: byte tokens become
+// their single byte, every other token keeps its text with the word-boundary marker as a space.
+std::string nanbeige_decoded_token(std::string_view token) {
+    unsigned char byte = 0;
+    if (parse_nanbeige_byte_token(token, &byte)) { return std::string(1, static_cast<char>(byte)); }
+    std::string bytes(token);
+    for (std::size_t at = bytes.find(kNanbeigeMetaspace); at != std::string::npos;
+         at = bytes.find(kNanbeigeMetaspace, at + 1)) {
+        bytes.replace(at, kNanbeigeMetaspace.size(), " ");
+    }
+    return bytes;
+}
+
+// Metaspace with prepend_scheme first and split false, as the reference library applies it: every
+// space becomes the marker, then the piece that starts the whole input gets one in front unless it
+// already begins with one (from a space or a literal U+2581). A piece after an added token does not
+// start the input, so it gets none: "<|im_start|>user" is the token "user", not the marker and
+// "user".
+std::string nanbeige_transform(std::string_view text, bool starts_input) {
+    std::string transformed;
+    transformed.reserve(text.size() + kNanbeigeMetaspace.size());
+    if (starts_input && !text.empty() && text.front() != ' ' &&
+        !text.starts_with(kNanbeigeMetaspace)) {
+        transformed.append(kNanbeigeMetaspace);
+    }
+    for (const char c : text) {
+        if (c == ' ') {
+            transformed.append(kNanbeigeMetaspace);
+        } else {
+            transformed.push_back(c);
+        }
+    }
+    return transformed;
+}
+
+// ByteFallback renders undecodable bytes as one replacement character each; the concatenative
+// byte assembly in decode can leave invalid sequences behind, so repair them the same way.
+std::string replace_invalid_utf8(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t offset = 0; offset < text.size();) {
+        if (static_cast<unsigned char>(text[offset]) < 0x80U) {
+            out.push_back(text[offset]);
+            ++offset;
+            continue;
+        }
+        try {
+            const uni::CodepointSpan codepoint =
+                uni::utf8_codepoint_at(text, offset, "Tokenizer::decode");
+            out.append(text.data() + offset, codepoint.length);
+            offset += codepoint.length;
+        } catch (const std::invalid_argument&) {
+            out.append("�");
+            ++offset;
+        }
+    }
+    return out;
+}
+
+bool append_nanbeige_bpe_ids(std::vector<int>& ids, std::string_view transformed,
+                             const BpeMergeTable& merge_rules,
+                             const std::array<int, 256>& byte_token_ids,
+                             const std::unordered_map<std::string, int>& token_to_id,
+                             std::size_t max_tokens, BpeScratch& scratch,
+                             std::vector<std::size_t>* token_ends,
+                             std::vector<BpeWordEnd>* word_ends) {
+    if (transformed.empty()) { return true; }
+    if (ids.size() == max_tokens) { return false; }
+    auto& nodes = scratch.nodes;
+    nodes.clear();
+    nodes.reserve(transformed.size());
+    for (std::size_t offset = 0; offset < transformed.size();) {
+        const uni::CodepointSpan codepoint =
+            uni::utf8_codepoint_at(transformed, offset, "Tokenizer::encode input");
+        const std::string key(transformed.data() + offset, codepoint.length);
+        const auto found = token_to_id.find(key);
+        if (found != token_to_id.end()) {
+            nodes.push_back(BpeNode{.symbol = found->second,
+                                    .previous = nodes.empty() ? -1
+                                                              : static_cast<int>(nodes.size() - 1),
+                                    .next = -1,
+                                    .end = offset + codepoint.length});
+        } else {
+            for (std::size_t i = 0; i < codepoint.length; ++i) {
+                const unsigned char byte = static_cast<unsigned char>(transformed[offset + i]);
+                const int symbol = byte_token_ids[byte];
+                if (symbol < 0) {
+                    throw std::invalid_argument(
+                        "Tokenizer::encode produced byte symbol outside vocabulary");
+                }
+                nodes.push_back(BpeNode{
+                    .symbol = symbol,
+                    .previous = nodes.empty() ? -1 : static_cast<int>(nodes.size() - 1),
+                    .next = -1,
+                    .end = offset + i + 1});
+            }
+        }
+        offset += codepoint.length;
+    }
+    for (std::size_t index = 1; index < nodes.size(); ++index) {
+        nodes[index - 1].next = static_cast<int>(index);
+    }
+    if (!merge_bpe_nodes(merge_rules, 0, ids, max_tokens, scratch, token_ends)) { return false; }
+    if (word_ends != nullptr) {
+        word_ends->push_back(
+            BpeWordEnd{.normalized_offset = transformed.size(), .token_frontier = ids.size()});
+    }
+    return true;
+}
+
 struct IndexedByteBoundary {
     std::size_t offset = 0;
     std::size_t index  = 0;
 };
 
+using WordMap = std::unordered_map<std::string, int>;
+
 bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpeMergeTable& merge_rules,
                           const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                          BpeScratch& scratch, const std::unordered_map<std::string, int>* whole_words,
-                          OrdinaryRunCache* run_cache) {
+                          BpeScratch& scratch, const WordMap* whole_words, OrdinaryRunCache* run_cache,
+                          const WordMap* vocab_token_to_id = nullptr) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -1093,9 +1408,19 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
                 TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
         }
     };
+    // The text BPE runs over, for the part of this run that starts at byte `begin` of it. Applied to
+    // consecutive parts it concatenates to the whole run's, which the boundary mapping below needs.
+    const auto to_bpe_text = [&](std::size_t begin, std::size_t count) {
+        const std::string_view part = text.substr(begin, count);
+        return pipeline == Pipeline::Nanbeige ? nanbeige_transform(part, text_offset + begin == 0)
+                                              : normalize_text(pipeline, part);
+    };
+    // Nanbeige's ids for a run depend on whether it starts the input, which the cache's key (the
+    // text) does not say; chat prompts start with a control token, so only that rare run is left out.
+    const bool position_dependent = pipeline == Pipeline::Nanbeige && text_offset == 0;
     // A long run with no marker inside: its ids are the cached ones, cut where the encoder would
     // stop (it returns false once the ids reach max_tokens, even on the run's last id).
-    const bool cacheable = run_cache != nullptr && !has_internal_boundary &&
+    const bool cacheable = run_cache != nullptr && !has_internal_boundary && !position_dependent &&
                            text.size() >= OrdinaryRunCache::kMinimumBytes;
     if (cacheable) {
         if (const auto cached = run_cache->find(text)) {
@@ -1109,14 +1434,25 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
         }
     }
 
-    const std::string normalized = normalize_text(pipeline, text);
+    const std::string normalized = to_bpe_text(0, text.size());
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
-    if (!append_normalized_bpe_ids(pipeline, encoded.input_ids, normalized, merge_rules, byte_token_ids,
-                                   max_tokens, scratch,
-                                   has_internal_boundary ? &token_ends : nullptr,
-                                   has_internal_boundary ? &word_ends : nullptr, whole_words)) {
+    if (pipeline == Pipeline::Nanbeige) {
+        if (vocab_token_to_id == nullptr) {
+            throw std::invalid_argument("Tokenizer::encode needs the vocabulary for Nanbeige");
+        }
+        if (!append_nanbeige_bpe_ids(encoded.input_ids, normalized, merge_rules, byte_token_ids,
+                                     *vocab_token_to_id, max_tokens, scratch,
+                                     has_internal_boundary ? &token_ends : nullptr,
+                                     has_internal_boundary ? &word_ends : nullptr)) {
+            return false;
+        }
+    } else if (!append_normalized_bpe_ids(pipeline, encoded.input_ids, normalized, merge_rules,
+                                          byte_token_ids, max_tokens, scratch,
+                                          has_internal_boundary ? &token_ends : nullptr,
+                                          has_internal_boundary ? &word_ends : nullptr,
+                                          whole_words)) {
         return false;
     }
     const std::size_t token_end = encoded.input_ids.size();
@@ -1135,14 +1471,13 @@ bool append_ordinary_text(Pipeline pipeline, BoundaryEncodedText& encoded, std::
     for (std::size_t request = 0; request < boundaries.size(); ++request) {
         const std::size_t raw_end = boundaries[request].offset - text_offset;
         if (raw_end != raw_begin) {
-            independently_normalized +=
-                normalize_text(pipeline, text.substr(raw_begin, raw_end - raw_begin));
+            independently_normalized += to_bpe_text(raw_begin, raw_end - raw_begin);
             raw_begin = raw_end;
         }
         normalized_boundaries[request] = independently_normalized.size();
     }
     if (raw_begin != text.size()) {
-        independently_normalized += normalize_text(pipeline, text.substr(raw_begin));
+        independently_normalized += to_bpe_text(raw_begin, text.size() - raw_begin);
     }
 
     if (independently_normalized != normalized) {
@@ -1280,8 +1615,12 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
                                       vocab_metadata.occupied_ids, vocab_token_to_id_, pipeline_);
-    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_, pipeline_);
+    // transformers 5 writes the added tokens to tokenizer.json alone (Muse Glimmer's tokenizer_config.json has no
+    // added_tokens_decoder); then tokenizer.json's list is the whole set.
+    if (tokenizer_config.contains("added_tokens_decoder") || added_tokens_.empty()) {
+        merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
+                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_, pipeline_);
+    }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
         if (!content.empty()) {
@@ -1299,14 +1638,25 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         added_token_ids.at(index)    = true;
         special_token_ids_.at(index) = token.special;
     }
-    for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
-        if (valid_token_ids_[index] && !added_token_ids[index]) {
-            decoded_token_bytes_[index] =
-                decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
+    if (pipeline_ == Pipeline::Nanbeige) {
+        // Metaspace tokens decode to their text with the word-boundary marker as a space; byte
+        // tokens decode to their single byte. Added tokens keep their content.
+        for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
+            if (valid_token_ids_[index] && !added_token_ids[index]) {
+                decoded_token_bytes_[index] = nanbeige_decoded_token(decoded_token_bytes_[index]);
+            }
         }
+        byte_token_ids_ = load_nanbeige_byte_token_ids(vocab_token_to_id_);
+    } else {
+        for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
+            if (valid_token_ids_[index] && !added_token_ids[index]) {
+                decoded_token_bytes_[index] =
+                    decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
+            }
+        }
+        byte_token_ids_ = load_byte_token_ids(vocab_token_to_id_);
     }
     bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
-    byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
 }
 
@@ -1354,10 +1704,11 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  bpe_merge_rules_, byte_token_ids_, options.max_tokens, scratch,
-                                 pipeline_ == Pipeline::Inkling2 || pipeline_ == Pipeline::Qwen4
+                                 whole_word_lookup(pipeline_)
                                      ? &vocab_token_to_id_
                                      : nullptr,
-                                 run_cache_.get());
+                                 run_cache_.get(),
+                                 pipeline_ == Pipeline::Nanbeige ? &vocab_token_to_id_ : nullptr);
         boundary_cursor = request_end;
         return complete;
     };
@@ -1423,6 +1774,12 @@ std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) c
         const int id = ids[i];
         if (i == terminal_stop_index) { continue; }
         text += decode_token_bytes(id, options.skip_special_tokens);
+    }
+    if (pipeline_ == Pipeline::Nanbeige) {
+        // The decoder's Strip step removes exactly one leading space and no trailing spaces.
+        text = replace_invalid_utf8(text);
+        if (!text.empty() && text.front() == ' ') { text.erase(0, 1); }
+        return text;
     }
     (void)uni::utf8_codepoints(text, "Tokenizer::decode reconstructed output");
     return text;

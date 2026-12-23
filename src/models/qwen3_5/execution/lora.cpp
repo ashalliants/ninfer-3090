@@ -173,7 +173,10 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
             if (attention_parameters != nullptr) {
                 stacked(site.attention_input, {LoraModule::Query, LoraModule::Key, LoraModule::Value},
                         static_cast<std::int32_t>(text.hidden_size), attention_in_signs);
-                if (const auto& q = modules[LoraModule::Query]) {
+                if (const auto& q = modules[LoraModule::Query]; q && text.glimmer) {
+                    // Glimmer's gate is a module of its own: q_proj holds the query rows alone.
+                    up(site.attention_input, 0, q->b, q->out, q->rank);
+                } else if (q) {
                     const QueryGateRows rows = lora_split_query_gate(*q, attention.num_attention_heads, attention.head_dim);
                     const auto width         = static_cast<std::int32_t>(attention.query_width());
                     up(site.attention_input, 0, rows.query, width, q->rank);

@@ -9,7 +9,9 @@
 
 namespace ninfer::ops::detail {
 namespace {
-constexpr int kHidden = 5120, kCoefficientRows = 1280, kBlockK = 64, kStages = 2;
+// Hidden is 5120 (Qwen3.8-27B's drafter) or 6656 (Muse Glimmer 1.5 30B's); the projection has
+// Hidden / 4 coefficient rows (G = Hidden / 16 groups, two sides, two taps).
+constexpr int kBlockK = 64, kStages = 2;
 
 __device__ __forceinline__ int shared_col(int row, int col) { return gemm_swz64(row, col); }
 
@@ -20,11 +22,13 @@ struct Tile {
     static constexpr int mmas         = Columns / column_warps / 8;
 };
 
-template <int Rows, int Columns, int SplitK>
+template <int Hidden, int Rows, int Columns, int SplitK>
 __global__
 __launch_bounds__(Tile<Rows, Columns>::threads, 1) void dynamic_grouped_conv_prepare_partial_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ weight,
     float* __restrict__ partial, int tokens) {
+    constexpr int kHidden = Hidden, kCoefficientRows = Hidden / 4;
+    static_assert(kHidden % (kBlockK * SplitK) == 0 && kCoefficientRows % Rows == 0);
     constexpr int threads         = Tile<Rows, Columns>::threads;
     constexpr int mmas            = Tile<Rows, Columns>::mmas;
     constexpr int tiles_per_split = kHidden / kBlockK / SplitK;
@@ -102,25 +106,25 @@ __launch_bounds__(Tile<Rows, Columns>::threads, 1) void dynamic_grouped_conv_pre
     }
 }
 
-template <int R, int C, int S>
+template <int H, int R, int C, int S>
 void launch(const Tensor& input, const Weight& weight, float* partial, cudaStream_t stream) {
     const int tokens = input.ne[1] * input.ne[2];
-    const dim3 grid(kCoefficientRows / R, (tokens + C - 1) / C, S);
-    dynamic_grouped_conv_prepare_partial_kernel<R, C, S><<<grid, Tile<R, C>::threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(input.data),
-        static_cast<const __nv_bfloat16*>(weight.qdata), partial, tokens);
+    const dim3 grid(H / 4 / R, (tokens + C - 1) / C, S);
+    dynamic_grouped_conv_prepare_partial_kernel<H, R, C, S>
+        <<<grid, Tile<R, C>::threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(input.data),
+                                                   static_cast<const __nv_bfloat16*>(weight.qdata),
+                                                   partial, tokens);
     CUDA_CHECK(cudaGetLastError());
 }
-} // namespace
 
-void bf16_dynamic_grouped_conv_prepare_partial_launch(DynamicConvPrepareRoute route,
-                                                      const Tensor& input, const Weight& weight,
-                                                      float* partial, cudaStream_t stream) {
+template <int H>
+void launch_route(DynamicConvPrepareRoute route, const Tensor& input, const Weight& weight,
+                  float* partial, cudaStream_t stream) {
     if (route.rows == 16 && route.split_k == 8) {
         switch (route.columns) {
 #define COL(C)                                                                                     \
     case C:                                                                                        \
-        return launch<16, C, 8>(input, weight, partial, stream)
+        return launch<H, 16, C, 8>(input, weight, partial, stream)
             COL(8);
             COL(16);
             COL(32);
@@ -129,9 +133,22 @@ void bf16_dynamic_grouped_conv_prepare_partial_launch(DynamicConvPrepareRoute ro
         }
     }
     if (route.rows == 32 && route.split_k == 4) {
-        if (route.columns == 32) return launch<32, 32, 4>(input, weight, partial, stream);
-        if (route.columns == 64) return launch<32, 64, 4>(input, weight, partial, stream);
+        if (route.columns == 32) return launch<H, 32, 32, 4>(input, weight, partial, stream);
+        if (route.columns == 64) return launch<H, 32, 64, 4>(input, weight, partial, stream);
     }
     throw std::logic_error("dynamic grouped conv prepare: invalid production tile");
+}
+} // namespace
+
+void bf16_dynamic_grouped_conv_prepare_partial_launch(DynamicConvPrepareRoute route,
+                                                      const Tensor& input, const Weight& weight,
+                                                      float* partial, cudaStream_t stream) {
+    switch (input.ne[0]) {
+    case 5120:
+        return launch_route<5120>(route, input, weight, partial, stream);
+    case 6656:
+        return launch_route<6656>(route, input, weight, partial, stream);
+    }
+    throw std::logic_error("dynamic grouped conv prepare: unsupported hidden size");
 }
 } // namespace ninfer::ops::detail

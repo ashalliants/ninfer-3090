@@ -48,6 +48,11 @@ rem                    the model and its .part-0001 (36.8 GiB together) and a 20
 rem                    asked about like Flash-Next's. Served on a Tesla V100 under Linux only
 rem                    (scripts/run-v100.sh); it has not been run on Windows or an RTX 3090, and
 rem                    run.bat does not serve it.
+rem   nemochonk        Mistral 5 NemoChonk-Nano-95B-A7B (RTX 3090, preview), 55.7 GiB in two files: the
+rem                    official MXFP4 checkpoint converted losslessly, its routed experts byte for byte,
+rem                    with the MTP layer (WarlaxZ/NemoChonk-Nano-95B-A7B-NInfer-3090). The experts are
+rem                    read from the files while it serves, so keep them on NVMe. Text only, one request
+rem                    at a time. Serve it with run.bat nemochonk.
 rem
 rem To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
 rem the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
@@ -68,7 +73,8 @@ rem Uses aria2c (16 parallel ranges) when it is on PATH, since single-stream cur
 rem artifacts has been observed to throttle to ~1 MB/s or stall outright; falls back to curl
 rem otherwise. Install it with `winget install aria2.aria2` or `choco install aria2` to opt in.
 
-rem Only the qwen38-flash-next models and qwen4-35b-a3b have continuation parts and an n-gram volume.
+rem Only the qwen38-flash-next models, qwen4-35b-a3b and nemochonk have continuation parts; all but
+rem nemochonk have an n-gram volume.
 rem Cleared here because setlocal inherits the caller's environment. NGRAM_GIB, NGRAM_FREE and
 rem NGRAM_TITLE describe the volume in the messages (Flash-Next's unless a block sets them); MODEL_KEY
 rem is the name the closing lines tell the user to start.
@@ -79,6 +85,7 @@ set "NGRAM_GIB=27.1"
 set "NGRAM_FREE=28"
 set "NGRAM_TITLE=Qwen3.8-Flash-Next"
 set "MODEL_KEY="
+set "UNCENSORED="
 
 if "%~1"=="" goto :menu
 if /i "%~1"=="qwen38-27b" goto :model_qwen38_27b
@@ -92,6 +99,9 @@ if /i "%~1"=="qwen4-35b-a3b-q4-k-xl" goto :model_qwen4_35b_a3b_q4_k_xl
 if /i "%~1"=="qwen4-35b-a3b-iq4-xs" goto :model_qwen4_35b_a3b_iq4_xs
 if /i "%~1"=="inkling2-mini" goto :model_inkling2_mini
 if /i "%~1"=="qwen4-35b-a3b" goto :model_qwen4_35b_a3b
+if /i "%~1"=="glimmer15" goto :model_glimmer15
+if /i "%~1"=="glimmer15-uncensored" goto :model_glimmer15_uncensored
+if /i "%~1"=="nemochonk" goto :model_nemochonk
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
 goto :usage_error
@@ -110,11 +120,17 @@ echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, s
 echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Linux only; needs 64 GB of RAM)
 echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo   A = Qwen4-35B-A3B UD-IQ4_XS        qwen4-35b-a3b-iq4-xs   (RTX 3090, needs 32 GB of RAM; smaller and faster)
+echo   B = Muse Glimmer 1.5 30B           glimmer15   (RTX 3090, text only)
+echo   C = Mistral 5 NemoChonk 95B-A7B    nemochonk   (RTX 3090, preview, text only; 56 GiB, keep it on NVMe)
+echo   D = Muse Glimmer 1.5 30B, uncensored   glimmer15-uncensored   (the same model plus an 8 MB adapter that removes most refusals)
 echo.
-choice /c 1234567890A /n /m "Choose 1-9, 0 or A: "
+choice /c 1234567890ABCD /n /m "Choose 1-9, 0, A, B, C or D: "
 rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
 rem let that fall through and pick a model nobody chose.
 if errorlevel 255 exit /b 2
+if errorlevel 14 goto :model_glimmer15_uncensored
+if errorlevel 13 goto :model_nemochonk
+if errorlevel 12 goto :model_glimmer15
 if errorlevel 11 goto :model_qwen4_35b_a3b_iq4_xs
 if errorlevel 10 goto :model_qwen4_35b_a3b_q4_k_xl
 if errorlevel 9 goto :model_qwen4_35b_a3b
@@ -150,6 +166,9 @@ echo   qwen4-35b-a3b-q4-k-xl (RTX 3090, Unsloth UD-Q4_K_XL)
 echo   qwen4-35b-a3b-iq4-xs (RTX 3090, Unsloth UD-IQ4_XS: smaller and faster)
 echo   inkling2-mini
 echo   qwen4-35b-a3b (Tesla V100, Linux)
+echo   glimmer15 (RTX 3090, Muse Glimmer 1.5 30B)
+echo   glimmer15-uncensored (glimmer15 plus an adapter that removes most refusals)
+echo   nemochonk (RTX 3090, Mistral 5 NemoChonk-Nano-95B-A7B, preview)
 exit /b 0
 
 :model_qwen38_27b
@@ -306,6 +325,39 @@ set "LABEL=the Qwen4-35B-A3B UD-IQ4_XS model (19.5 GiB)"
 set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
+rem Meta's Muse Glimmer 1.5 30B (Apache-2.0) from its INT4 QAT checkpoint, with Meta's DFlash2 drafter
+rem converted in. Text only; served by run.bat glimmer15. Pinned to the revision that holds it.
+rem glimmer15-uncensored is the same file plus a LoRA adapter (:fetch_uncensored).
+:model_glimmer15_uncensored
+set "UNCENSORED=1"
+:model_glimmer15
+set "ARTIFACT=glimmer15.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=Muse-Glimmer-1.5-30B-NInfer-3090"
+set "REVISION=36da0f3a4783bcb8d763a2c7ba25631b739fd22f"
+set "EXPECTED_SIZE=19597438208"
+set "EXPECTED_SHA256=1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a"
+set "LABEL=the Muse Glimmer 1.5 30B model (18.3 GiB)"
+set "TESTS_VARIABLE="
+goto :model_selected
+
+rem Mistral's NemoChonk-Nano-95B-A7B (Mistral 5 Ecosystem Open-Weight License), the official MXFP4 experts
+rem unchanged, with the MTP layer. Text only; served by run.bat nemochonk. The model file and its part are
+rem pinned to the revision that uploaded them.
+:model_nemochonk
+set "ARTIFACT=nemochonk-mxfp4.ninfer"
+set "OWNER=WarlaxZ"
+set "REPO=NemoChonk-Nano-95B-A7B-NInfer-3090"
+set "REVISION=cf8e8183b97d1158ed2d73a0025a08dcf0506689"
+set "EXPECTED_SIZE=32000000000"
+set "EXPECTED_SHA256=321ba2d08c948ca6b72210a4bfce671cf7262ca61cc87c35e4089c92ac69867e"
+set "PART_COUNT=1"
+set "PART_1_SIZE=27800478464"
+set "PART_1_SHA256=4ac117965b60cb62cb495237d2a70075ce7f100b6985ed0df55d05ff44a1da62"
+set "LABEL=the NemoChonk-Nano-95B-A7B model (55.7 GiB in two files)"
+set "TESTS_VARIABLE="
+goto :model_selected
+
 rem Qwen4-35B-A3B from Unsloth's Q8_0 GGUF with the MTP drafter and the vision tower. Its volume is not
 rem named <model>.ngram, so run-v100.sh passes --ngram-volume. No draft-vocab file and no DFlash2.
 :model_qwen4_35b_a3b
@@ -373,6 +425,8 @@ if defined TESTS_VARIABLE echo Point the tests at it with:  set %TESTS_VARIABLE%
 call :fetch_graft
 if defined DFLASH2 call :fetch_dflash2
 if defined DFLASH2 if not "!FETCH_OK!"=="1" exit /b 1
+if defined UNCENSORED call :fetch_uncensored
+if defined UNCENSORED if not "!FETCH_OK!"=="1" exit /b 1
 exit /b 0
 :model_dir_rejected
 echo The model folder "!MODEL_DIR!" has a percent sign, caret or exclamation mark in its name, which 1>&2
@@ -396,6 +450,23 @@ call :fetch_file "!DFLASH2_DIR!" model.safetensors 989975616 217980ab00d116693fa
 if not "!FETCH_OK!"=="1" exit /b 0
 echo DFlash2 drafter ready: "!DFLASH2_DIR!"
 echo Serve with:  --spec dflash2 --draft-model "!DFLASH2_DIR!"
+exit /b 0
+
+rem Muse Glimmer 1.5's uncensoring adapter: grumd0's rank-1 PEFT LoRA of OpenUncensored's edit (Apache-2.0),
+rem fetched from their repository rather than copied into ours, into glimmer15-uncensored-lora\ beside the
+rem model, where run.bat glimmer15-uncensored looks. Pinned like the model.
+:fetch_uncensored
+set "FETCH_OK=1"
+set "LORA_DIR=!MODEL_DIR!\glimmer15-uncensored-lora"
+if not exist "!LORA_DIR!" mkdir "!LORA_DIR!"
+set "OWNER=grumd0"
+set "REPO=Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA"
+call :fetch_file "!LORA_DIR!" adapter_config.json 1139 b701d9abf7bcd54c2a83c849f9ea89bed21428196bb89f62c9ef4e902bbb63eb 4479d318f7950b5dd4d5233c4840a7b7fd1aef34 "the uncensoring adapter's config" adapter
+if not "!FETCH_OK!"=="1" exit /b 0
+call :fetch_file "!LORA_DIR!" adapter_model.safetensors 7804440 2d2f3761dd0d28c0532ddc925390cab998a985851fbc390d1baa0e038818c1e0 4479d318f7950b5dd4d5233c4840a7b7fd1aef34 "the uncensoring adapter (8 MB)" adapter
+if not "!FETCH_OK!"=="1" exit /b 0
+echo Uncensoring adapter ready: "!LORA_DIR!"
+echo Start it with:  run.bat glimmer15-uncensored
 exit /b 0
 
 rem Fetches one pinned file: folder %1, name %2, size %3, sha256 %4, revision %5, description %6, and

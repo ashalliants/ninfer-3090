@@ -1,4 +1,5 @@
 #include "options.h"
+#include "ninfer/kv_format.h"
 #include "product/reasoning_loop_options.h"
 #include "product/speculative_options.h"
 
@@ -110,19 +111,6 @@ float parse_tripwire_limit(const char* text) {
                        std::numeric_limits<float>::max());
 }
 
-KvCacheStorage parse_kv_cache(std::string_view text) {
-    if (text == "bf16") { return KvCacheStorage::BFloat16; }
-    if (text == "int8") { return KvCacheStorage::Int8Group64; }
-    if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
-    // RotorQuant rk8v4: rotated INT8 keys with a packed signed int4 value plane. Opt-in.
-    if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
-    // rk4v4: rotated 4-bit Lloyd-Max keys with rk8v4's packed int4 value plane. Opt-in.
-    if (text == "rk4v4") { return KvCacheStorage::RotatedLloyd4KeyInt4Value; }
-    if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
-    if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
-}
-
 KvCapacityPolicy parse_kv_capacity(const char* text) {
     if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
     return KvCapacityPolicy::explicit_capacity(parse_u32(text, "kv-capacity"));
@@ -146,8 +134,8 @@ std::string usage_text(const char* argv0) {
            " <model.ninfer> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N] [--devices N,M,...] [--stage-layers A,B,...]\n"
-           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] [--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)]\n"
-           "       [--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|3]\n"
+           "       [--kv-dtype " + kv_format_names() + "|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] [--spec none | --spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] [--draft-tree auto|on|off]\n"
+           "       [--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|N]\n"
            "       [--mtp-batch-drafts auto|off|N,N,...]\n"
            "       [--lm-head-draft] [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4]\n"
            "       [--gdn-state-fp16] [--mlp-a8-decode] [--verify-a8 | --no-verify-a8] [--no-prefill-a8]\n"
@@ -205,11 +193,16 @@ std::string usage_text(const char* argv0) {
            "proposal. Verification licenses every token, so a wrong copy costs speed, never "
            "output. 0 (the default) disables it; --ngram-min-match N (4..64, default 12) is how "
            "many tokens must match before a copy is proposed.\n"
-           "--adaptive-draft-tokens 3 (with --spec dflash2 and --draft-tokens above 3) captures a "
+           "--adaptive-draft-tokens N (with --spec dflash2 and --draft-tokens above N; 3 suits the "
+           "Qwen3.5 models, 7 beside 15 Muse Glimmer) captures a "
            "second, narrower draft window and runs it on rounds where recent acceptance is low, "
            "where the wide window wastes time on drafts that are rejected. It costs one more set of "
            "CUDA Graphs (startup refuses when they do not fit); output is still verified by the "
            "target. 0 (the default) disables it.\n"
+           "--draft-tree auto|on|off: Muse Glimmer with --spec dflash2 verifies the best tree of the "
+           "drafter's candidates for greedy requests instead of one chain, at the same verify width; "
+           "auto (the default) uses it where it is supported (the bf16 KV cache, one device), on "
+           "refuses to start elsewhere, off keeps the chain.\n"
            "--mtp-batch-drafts auto|off|N,N,... With --spec mtp, how many drafts a round makes when several requests decode together: entry i is for i + 1 requests, the last repeats, and 0 decodes without drafting while keeping the MTP head current. Drafting pays when one request decodes, but a batch of several verifies every draft of every request, and on the 35B-A3B their experts then cover most of the bank. auto (the default) uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100), else --draft-tokens at every width; off always uses --draft-tokens. Output is the same either way.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
@@ -287,7 +280,7 @@ Options parse_options(int argc, char** argv) {
                 options.kv_cache_explicit = true;
             } else {
                 options.kv_layers.clear();
-                options.kv_cache          = parse_kv_cache(form);
+                options.kv_cache          = parse_kv_format(form);
                 options.kv_rings          = KvRings::Default;
                 options.kv_cache_explicit = true;
             }
@@ -341,6 +334,17 @@ Options parse_options(int argc, char** argv) {
             options.speculative.ngram_draft_tokens = parse_u32(value(arg), "ngram-draft-tokens", true);
         } else if (arg == "--mtp-batch-drafts") {
             product::parse_mtp_batch_drafts(value(arg), options.speculative);
+        } else if (arg == "--draft-tree") {
+            const std::string_view form = value(arg);
+            if (form == "auto") {
+                options.speculative.draft_tree = SpeculativeOptions::DraftTree::Auto;
+            } else if (form == "on") {
+                options.speculative.draft_tree = SpeculativeOptions::DraftTree::On;
+            } else if (form == "off") {
+                options.speculative.draft_tree = SpeculativeOptions::DraftTree::Off;
+            } else {
+                throw std::invalid_argument("--draft-tree takes auto, on or off");
+            }
         } else if (arg == "--adaptive-draft-tokens") {
             options.speculative.adaptive_draft_tokens =
                 parse_u32(value(arg), "adaptive-draft-tokens", true);
@@ -435,7 +439,9 @@ Options parse_options(int argc, char** argv) {
             options.sampling.top_p = parse_float(value(arg), "top-p", 0.0F, 1.0F);
         } else if (arg == "--top-k") {
             const std::uint32_t top_k = parse_u32(value(arg), "top-k", true);
-            if (top_k > 20) { throw std::invalid_argument("--top-k must be in [0,20]"); }
+            if (top_k > static_cast<std::uint32_t>(ninfer::kMaximumTopK)) {
+                throw std::invalid_argument("--top-k must be in [0," + std::to_string(ninfer::kMaximumTopK) + "]");
+            }
             options.sampling.top_k = static_cast<std::int32_t>(top_k);
         } else if (arg == "--min-p") {
             options.sampling.min_p = parse_float(value(arg), "min-p", 0.0F, 1.0F);

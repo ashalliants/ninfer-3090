@@ -1,4 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/types.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -98,22 +99,32 @@ struct AcceptExpected {
 
 constexpr int kSparsePhysicalRows = 248320;
 constexpr int kSparseTokenDomain  = 248077;
+// Muse Glimmer's vocabulary: 202048 logit rows, every id a token (ids from 200000 are its special
+// tokens), so its registered domains are [16,202048] with no padding rows at the full domain.
+constexpr int kGlimmerPhysicalRows = 202048;
 constexpr int kSparseCandidates   = 16;
-constexpr int kTargetCandidateCap = 20;
+constexpr int kTargetCandidateCap = ninfer::kMaximumTopK;
 
 struct SparseAcceptSuite {
     const int kSparseDrafts;
     const int kSparseColumns;
     const int kSparseBatch;
+    // The registered vocabulary: Qwen3.5's (248077 over 248320 rows) by default, or a Muse Glimmer
+    // domain over its 202048 rows.
+    const int token_domain;
+    const int physical_rows;
+    const int mask_words;
     std::size_t observed_workspace = 0;
     std::vector<std::uint32_t> masks;
-    static constexpr int mask_words = (kSparseTokenDomain + 31) / 32;
 
-    SparseAcceptSuite(int drafts, int batch)
-        : kSparseDrafts(drafts), kSparseColumns(drafts + 1), kSparseBatch(batch) {}
+    SparseAcceptSuite(int drafts, int batch, int domain = kSparseTokenDomain)
+        : kSparseDrafts(drafts), kSparseColumns(drafts + 1), kSparseBatch(batch),
+          token_domain(domain),
+          physical_rows(domain == kSparseTokenDomain ? kSparsePhysicalRows : kGlimmerPhysicalRows),
+          mask_words((domain + 31) / 32) {}
 
     std::size_t sparse_logit_index(int row, int column, int token) {
-        return (static_cast<std::size_t>(row) * kSparseColumns + column) * kSparsePhysicalRows +
+        return (static_cast<std::size_t>(row) * kSparseColumns + column) * physical_rows +
                token;
     }
 
@@ -163,7 +174,7 @@ struct SparseAcceptSuite {
                   (1u << (token % 32))))
                 return -std::numeric_limits<double>::infinity();
             double value = bf16_to_f32(logits[sparse_logit_index(row, column, token)]);
-            int count    = token_counts[static_cast<std::size_t>(row) * kSparseTokenDomain + token];
+            int count    = token_counts[static_cast<std::size_t>(row) * token_domain + token];
             for (int previous = 0; previous < column; ++previous) {
                 if (drafts[static_cast<std::size_t>(row) * kSparseDrafts + previous] == token) {
                     ++count;
@@ -179,7 +190,7 @@ struct SparseAcceptSuite {
 
         if (!(config.temperature > 0.0f)) {
             std::pair<double, std::int32_t> best{-std::numeric_limits<double>::infinity(), 0};
-            for (int token = 0; token < kSparseTokenDomain; ++token) {
+            for (int token = 0; token < token_domain; ++token) {
                 const std::pair<double, std::int32_t> candidate{adjusted(token), token};
                 if (better(candidate, best)) best = candidate;
             }
@@ -188,10 +199,10 @@ struct SparseAcceptSuite {
 
         int cap = kTargetCandidateCap;
         if (config.top_k > 0 && config.top_k < cap) cap = config.top_k;
-        cap = std::min(cap, kSparseTokenDomain);
+        cap = std::min(cap, token_domain);
         std::vector<std::pair<double, std::int32_t>> ranked(
-            static_cast<std::size_t>(kSparseTokenDomain));
-        for (int token = 0; token < kSparseTokenDomain; ++token) {
+            static_cast<std::size_t>(token_domain));
+        for (int token = 0; token < token_domain; ++token) {
             ranked[static_cast<std::size_t>(token)] = {adjusted(token), token};
         }
         std::partial_sort(ranked.begin(), ranked.begin() + cap, ranked.end(), better);
@@ -376,7 +387,7 @@ struct SparseAcceptSuite {
     }
 
     int execute_sparse_accept_case(
-        const std::string& label, const std::vector<std::int32_t>& target_tokens,
+        const std::string& case_label, const std::vector<std::int32_t>& target_tokens,
         const std::vector<std::uint16_t>& logits, const std::vector<std::int32_t>& drafts,
         const std::vector<std::int32_t>& candidate_ids, const std::vector<float>& proposal_q,
         const std::vector<std::int32_t>& extents, const std::vector<std::int32_t>& initial_lengths,
@@ -389,6 +400,12 @@ struct SparseAcceptSuite {
         // non-finite fixture deliberately poisons that same logit, so the oracle cannot describe
         // it -- those cases state their expectation directly instead. Graph replay is skipped with
         // an override for the same reason: it re-runs the oracle against mutated extents.
+        const std::string label =
+            (physical_rows == kSparsePhysicalRows
+                 ? std::string()
+                 : "glimmer R=" + std::to_string(physical_rows) +
+                       " D=" + std::to_string(token_domain) + " ") +
+            case_label;
         const SparseExpected expected =
             expected_override != nullptr
                 ? *expected_override
@@ -406,7 +423,7 @@ struct SparseAcceptSuite {
         for (int row = 0; row < kSparseBatch; ++row) {
             device_configs[static_cast<std::size_t>(row)].token_counts =
                 static_cast<std::int32_t*>(d_token_counts.p) +
-                static_cast<std::size_t>(row) * kSparseTokenDomain;
+                static_cast<std::size_t>(row) * token_domain;
         }
         std::optional<DeviceBuffer> d_masks;
         if (!masks.empty()) {
@@ -432,7 +449,7 @@ struct SparseAcceptSuite {
 
         Tensor target_tensor(d_target_tokens.p, DType::I32, {kSparseColumns, kSparseBatch});
         Tensor logits_tensor(d_logits.p, DType::BF16,
-                             {kSparsePhysicalRows, kSparseColumns, kSparseBatch});
+                             {physical_rows, kSparseColumns, kSparseBatch});
         Tensor drafts_tensor(d_drafts.p, DType::I32, {kSparseDrafts, kSparseBatch});
         Tensor candidate_tensor(d_candidate_ids.p, DType::I32,
                                 {kSparseCandidates, kSparseDrafts, kSparseBatch});
@@ -446,7 +463,7 @@ struct SparseAcceptSuite {
         Tensor accepted_tensor(d_accepted.data(), DType::I32, {kSparseBatch});
         const std::size_t workspace_bytes =
             ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                kSparseTokenDomain, envelope, kSparseDrafts, kSparseDrafts, kSparseBatch,
+                token_domain, envelope, kSparseDrafts, kSparseDrafts, kSparseBatch,
                 kSparseBatch);
         GuardedDeviceBuffer scratch(std::max<std::size_t>(workspace_bytes, 1));
         WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
@@ -454,7 +471,7 @@ struct SparseAcceptSuite {
             ops::speculative_accept_sparse_drafts(
                 target_tensor, logits_tensor, drafts_tensor, candidate_tensor, q_tensor,
                 extent_tensor, lengths_tensor, anchors_tensor, licensed_tensor,
-                licensed_counts_tensor, accepted_tensor, kSparseTokenDomain,
+                licensed_counts_tensor, accepted_tensor, token_domain,
                 static_cast<const ops::SamplingConfig*>(d_configs.p), envelope, workspace, stream);
         };
         launch(nullptr);
@@ -590,14 +607,14 @@ struct SparseAcceptSuite {
     int sparse_greedy_direct_case(int pattern = 0, bool general = false) {
         std::vector<std::int32_t> targets(kSparseColumns * kSparseBatch),
             drafts(kSparseDrafts * kSparseBatch);
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(-20.0f));
         std::vector<int> ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
             extents(kSparseBatch), lengths(kSparseBatch), anchors(kSparseBatch, -1);
         std::vector<float> q(ids.size(), 0.0f);
         std::vector<ops::SamplingConfig> configs(kSparseBatch);
-        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 3);
+        std::vector<int> history(token_domain * kSparseBatch, 3);
         for (int row = 0; row < kSparseBatch; ++row) {
             const int kind   = (row + pattern) % 7;
             extents[row]     = kind == 0   ? kSparseDrafts
@@ -615,7 +632,7 @@ struct SparseAcceptSuite {
                 const int target                             = 100000 + row * 128 + col;
                 targets[row * kSparseColumns + col]          = target;
                 logits[sparse_logit_index(row, col, target)] = f32_to_bf16(20.0f);
-                for (int v = kSparseTokenDomain; v < kSparsePhysicalRows; ++v)
+                for (int v = token_domain; v < physical_rows; ++v)
                     logits[sparse_logit_index(row, col, v)] = f32_to_bf16(100.0f);
             }
             for (int col = 0; col < kSparseDrafts; ++col) {
@@ -658,7 +675,7 @@ struct SparseAcceptSuite {
                                         bool poison_matched = false) {
         std::vector<std::int32_t> targets(kSparseColumns * kSparseBatch),
             drafts(kSparseDrafts * kSparseBatch);
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(-20.0f));
         std::vector<int> ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
@@ -666,7 +683,7 @@ struct SparseAcceptSuite {
         std::vector<float> q(ids.size(), 0.0f);
         // temperature 0 everywhere: this is the greedy contract, and the raw route requires it.
         std::vector<ops::SamplingConfig> configs(kSparseBatch);
-        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 3);
+        std::vector<int> history(token_domain * kSparseBatch, 3);
         if (penalized) {
             // Uniform history, so the penalty shifts every candidate equally and the argmax of a
             // clean column is still its target. What changes is the route, not the answer.
@@ -694,7 +711,7 @@ struct SparseAcceptSuite {
                 const int target                             = 100000 + row * 128 + col;
                 targets[row * kSparseColumns + col]          = target;
                 logits[sparse_logit_index(row, col, target)] = f32_to_bf16(20.0f);
-                for (int v = kSparseTokenDomain; v < kSparsePhysicalRows; ++v)
+                for (int v = token_domain; v < physical_rows; ++v)
                     logits[sparse_logit_index(row, col, v)] = f32_to_bf16(100.0f);
             }
             for (int col = 0; col < kSparseDrafts; ++col) {
@@ -714,7 +731,7 @@ struct SparseAcceptSuite {
             if (poisoned) {
                 const int column = poison_matched ? matched_column : reject;
                 if (penalized) {
-                    for (int v = 0; v < kSparseTokenDomain; ++v)
+                    for (int v = 0; v < token_domain; ++v)
                         logits[sparse_logit_index(row, column, v)] = f32_to_bf16(quiet_nan);
                 } else {
                     logits[sparse_logit_index(row, column,
@@ -756,19 +773,19 @@ struct SparseAcceptSuite {
     int generated_general_case() {
         std::vector<int> targets(kSparseColumns * kSparseBatch),
             drafts(kSparseDrafts * kSparseBatch);
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(-20.0f));
         std::vector<int> ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
             extents(kSparseBatch), lengths(kSparseBatch), anchors(kSparseBatch, -1);
         std::vector<float> q(ids.size(), 0.0f);
         std::vector<ops::SamplingConfig> configs(kSparseBatch);
-        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+        std::vector<int> history(token_domain * kSparseBatch, 0);
         for (int row = 0; row < kSparseBatch; ++row) {
             const int kind        = (row + kSparseDrafts) % 4;
             auto& cfg             = configs[row];
             cfg.temperature       = (kind == 1 || kind == 2) ? 0.0f : 0.75f;
-            cfg.top_k             = kind == 3 ? 13 : 20;
+            cfg.top_k             = kind == 3 ? 13 : kind == 0 ? ninfer::kMaximumTopK : 20;
             cfg.top_p             = kind == 3 ? 0.78f : 1.0f;
             cfg.min_p             = kind == 3 ? 0.3f : 0.0f;
             cfg.presence_penalty  = kind == 1 || kind == 3 ? 0.5f : 0.0f;
@@ -791,7 +808,7 @@ struct SparseAcceptSuite {
                     q[base + rank]   = cfg.temperature > 0.0f ? 1.0f / 16.0f
                                        : rank == 0            ? 1.0f
                                                               : 0.0f;
-                    history[row * kSparseTokenDomain + ids[base + rank]] = (col + rank) % 3;
+                    history[row * token_domain + ids[base + rank]] = (col + rank) % 3;
                 }
                 drafts[row * kSparseDrafts + col] = ids[base];
                 if (kind == 0 && col == reject && reject < extent)
@@ -809,12 +826,57 @@ struct SparseAcceptSuite {
                             f32_to_bf16(2.0f - rank * 0.0625f);
                     targets[row * kSparseColumns + col] = base + 1;
                 }
-                for (int v = kSparseTokenDomain; v < kSparsePhysicalRows; ++v)
+                for (int v = token_domain; v < physical_rows; ++v)
                     logits[sparse_logit_index(row, col, v)] = f32_to_bf16(100.0f);
             }
         }
         return execute_sparse_accept_case("sparse general K=" + std::to_string(kSparseDrafts) +
                                               " B=" + std::to_string(kSparseBatch),
+                                          targets, logits, drafts, ids, q, extents, lengths,
+                                          anchors, configs, history, {false});
+    }
+
+    // A support wider than one warp's 32 lanes: top_k 64 over 60 descending logits, with seeds whose
+    // draw lands past entry 32. bonus: extent 0, so the bonus draws from p itself; otherwise the
+    // first draft is outside the support (p = 0), so it is rejected and the correction draws from
+    // the residual, which is p again (q sits on tokens p does not have).
+    int wide_support_case(bool bonus) {
+        constexpr int kSupport = 60;
+        std::vector<int> targets(kSparseColumns * kSparseBatch, 5000),
+            drafts(kSparseDrafts * kSparseBatch, 300),
+            ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
+            extents(kSparseBatch, bonus ? 0 : kSparseDrafts), lengths(kSparseBatch),
+            anchors(kSparseBatch, -1);
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
+                                              kSparseColumns * kSparseBatch,
+                                          f32_to_bf16(-20.0f));
+        std::vector<float> q(ids.size(), 1.0f / 16.0f);
+        std::vector<ops::SamplingConfig> configs(kSparseBatch);
+        std::vector<int> history(token_domain * kSparseBatch, 0);
+        const int purpose =
+            bonus ? ops::kSamplePurposeSpeculativeBonus : ops::kSamplePurposeSpeculativeCorrection;
+        for (int row = 0; row < kSparseBatch; ++row) {
+            auto& cfg       = configs[row];
+            cfg.temperature = 1.0f;
+            cfg.top_k       = ninfer::kMaximumTopK;
+            lengths[row]    = 4000 + 13 * row;
+            // A draw in the support's last quarter: entries 45..59.
+            cfg.seed = find_seed_for_uniform(lengths[row] + 1, purpose, 0.75f, 0.99f);
+            for (int col = 0; col < kSparseDrafts; ++col) {
+                const int base = sparse_candidate_index(row, col, 0);
+                for (int c = 0; c < 16; ++c) ids[base + c] = 300 + c;
+            }
+            for (int col = 0; col < kSparseColumns; ++col) {
+                for (int j = 0; j < kSupport; ++j)
+                    logits[sparse_logit_index(row, col, 5000 + j)] =
+                        f32_to_bf16(2.0f - 0.0078125f * static_cast<float>(j));
+                for (int v = token_domain; v < physical_rows; ++v)
+                    logits[sparse_logit_index(row, col, v)] = f32_to_bf16(100.0f);
+            }
+        }
+        return execute_sparse_accept_case(std::string("sparse wide support ") +
+                                              (bonus ? "bonus" : "correction") +
+                                              " K=" + std::to_string(kSparseDrafts),
                                           targets, logits, drafts, ids, q, extents, lengths,
                                           anchors, configs, history, {false});
     }
@@ -825,14 +887,14 @@ struct SparseAcceptSuite {
             ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
             extents(kSparseBatch, kSparseDrafts), lengths(kSparseBatch, 70),
             anchors(kSparseBatch, 0);
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(12.0f));
         std::vector<float> q(ids.size(), 0.0f);
         std::vector<ops::SamplingConfig> configs(kSparseBatch);
-        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+        std::vector<int> history(token_domain * kSparseBatch, 0);
         masks.assign(kSparseColumns * kSparseBatch * mask_words, 0);
-        const int a = kSparseTokenDomain - 2, b = kSparseTokenDomain - 1, x = 42;
+        const int a = token_domain - 2, b = token_domain - 1, x = 42;
         for (int row = 0; row < kSparseBatch; ++row) {
             configs[row].temperature = row < kSparseBatch / 2 ? 0.0f : 1.0f;
             configs[row].seed        = 8123 + row;
@@ -860,7 +922,7 @@ struct SparseAcceptSuite {
     int repeated_history_case(bool stochastic) {
         std::vector<int> targets(kSparseColumns * kSparseBatch, 100),
             drafts(kSparseDrafts * kSparseBatch, 100);
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(-20.0f));
         std::vector<int> ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
@@ -868,14 +930,14 @@ struct SparseAcceptSuite {
             anchors(kSparseBatch, -1);
         std::vector<float> q(ids.size(), 0.0f);
         std::vector<ops::SamplingConfig> configs(kSparseBatch);
-        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+        std::vector<int> history(token_domain * kSparseBatch, 0);
         for (int row = 0; row < kSparseBatch; ++row) {
             auto& cfg                               = configs[row];
             cfg.temperature                         = stochastic ? 1.0f : 0.0f;
             cfg.top_k                               = 2;
             cfg.frequency_penalty                   = 1.0f;
             cfg.seed                                = 523 + row;
-            history[row * kSparseTokenDomain + 100] = 2;
+            history[row * token_domain + 100] = 2;
             for (int col = 0; col < kSparseDrafts; ++col) {
                 const int base = sparse_candidate_index(row, col, 0);
                 for (int rank = 0; rank < 16; ++rank) ids[base + rank] = 100 + rank;
@@ -902,7 +964,7 @@ struct SparseAcceptSuite {
         constexpr int kTokens[] = {1000, 1001, 1002, 1003};
         constexpr double kLaw[] = {0.5, 0.25, 0.15, 0.10};
         const int copied        = kTokens[0];
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(-1.0e4F));
         for (int row = 0; row < kSparseBatch; ++row)
@@ -910,7 +972,7 @@ struct SparseAcceptSuite {
                 for (int t = 0; t < 4; ++t)
                     logits[sparse_logit_index(row, col, kTokens[t])] =
                         f32_to_bf16(static_cast<float>(std::log(kLaw[t])));
-                for (int v = kSparseTokenDomain; v < kSparsePhysicalRows; ++v)
+                for (int v = token_domain; v < physical_rows; ++v)
                     logits[sparse_logit_index(row, col, v)] = f32_to_bf16(100.0F);
             }
         masks.clear();
@@ -927,7 +989,7 @@ struct SparseAcceptSuite {
         std::vector<std::int32_t> rows(kSparseBatch, 1), extents(kSparseBatch, kSparseDrafts),
             targets(kSparseColumns * kSparseBatch, copied);
         std::vector<std::int32_t> token_counts(
-            static_cast<std::size_t>(kSparseTokenDomain) * kSparseBatch, 0);
+            static_cast<std::size_t>(token_domain) * kSparseBatch, 0);
 
         DeviceBuffer d_logits = to_device(logits), d_targets = to_device(targets);
         DeviceBuffer d_rows = to_device(rows), d_copy = to_device(copy);
@@ -946,7 +1008,7 @@ struct SparseAcceptSuite {
                                 {kSparseCandidates, kSparseDrafts, kSparseBatch});
         Tensor q_tensor(d_q.p, DType::FP32, {kSparseCandidates, kSparseDrafts, kSparseBatch});
         ops::speculative_overlay_copy_proposals(rows_tensor, copy_tensor, drafts_tensor,
-                                                candidate_tensor, q_tensor, kSparseTokenDomain,
+                                                candidate_tensor, q_tensor, token_domain,
                                                 nullptr);
         cuda_synchronize();
         const auto drafts        = from_device<std::int32_t>(d_drafts, copy.size());
@@ -957,7 +1019,7 @@ struct SparseAcceptSuite {
         if (masked) d_masks.emplace(to_device(masks));
         const std::size_t workspace_bytes =
             ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                kSparseTokenDomain, {false}, kSparseDrafts, kSparseDrafts, kSparseBatch,
+                token_domain, {false}, kSparseDrafts, kSparseDrafts, kSparseBatch,
                 kSparseBatch);
         DeviceBuffer scratch(std::max<std::size_t>(workspace_bytes, 1));
         WorkspaceArena workspace(DeviceSpan{scratch.p, scratch.bytes});
@@ -968,7 +1030,7 @@ struct SparseAcceptSuite {
         DeviceBuffer d_accepted(kSparseBatch * sizeof(std::int32_t));
         Tensor targets_tensor(d_targets.p, DType::I32, {kSparseColumns, kSparseBatch});
         Tensor logits_tensor(d_logits.p, DType::BF16,
-                             {kSparsePhysicalRows, kSparseColumns, kSparseBatch});
+                             {physical_rows, kSparseColumns, kSparseBatch});
         Tensor extent_tensor(d_extents.p, DType::I32, {kSparseBatch});
         Tensor lengths_tensor(d_lengths.p, DType::I32, {kSparseBatch});
         Tensor anchors_tensor(d_anchors.p, DType::I32, {kSparseBatch});
@@ -1004,7 +1066,7 @@ struct SparseAcceptSuite {
             ops::speculative_accept_sparse_drafts(
                 targets_tensor, logits_tensor, drafts_tensor, candidate_tensor, q_tensor,
                 extent_tensor, lengths_tensor, anchors_tensor, licensed_tensor, counts_tensor,
-                accepted_tensor, kSparseTokenDomain,
+                accepted_tensor, token_domain,
                 static_cast<const ops::SamplingConfig*>(d_configs.p), {false}, workspace, nullptr);
             cuda_synchronize();
             const auto licensed =
@@ -1050,7 +1112,7 @@ struct SparseAcceptSuite {
 
     int sparse_general_mixed_case() {
         std::vector<std::int32_t> targets(kSparseColumns * kSparseBatch);
-        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) *
                                               kSparseColumns * kSparseBatch,
                                           f32_to_bf16(-20.0f));
         std::vector<std::int32_t> drafts(kSparseDrafts * kSparseBatch);
@@ -1062,7 +1124,7 @@ struct SparseAcceptSuite {
         std::vector<std::int32_t> anchors(kSparseBatch, -1);
         std::vector<ops::SamplingConfig> configs(kSparseBatch);
         std::vector<std::int32_t> token_counts(
-            static_cast<std::size_t>(kSparseTokenDomain) * kSparseBatch, 0);
+            static_cast<std::size_t>(token_domain) * kSparseBatch, 0);
 
         for (int row = 0; row < kSparseBatch; ++row) {
             lengths[static_cast<std::size_t>(row)]             = 4000 + 31 * row;
@@ -1110,8 +1172,8 @@ struct SparseAcceptSuite {
         configs[1].top_k         = 4;
         const int previous_draft = candidate_ids[sparse_candidate_index(1, 0, 0)];
         logits[sparse_logit_index(1, 0, previous_draft)] = f32_to_bf16(-20.0f);
-        candidate_ids[sparse_candidate_index(1, 0, 0)]   = kSparseTokenDomain - 1;
-        drafts[kSparseDrafts]                            = kSparseTokenDomain - 1;
+        candidate_ids[sparse_candidate_index(1, 0, 0)]   = token_domain - 1;
+        drafts[kSparseDrafts]                            = token_domain - 1;
         targets[kSparseColumns] = candidate_ids[sparse_candidate_index(1, 0, 1)];
         for (int candidate = 0; candidate < 4; ++candidate) {
             const int token = candidate_ids[sparse_candidate_index(1, 0, candidate)];
@@ -2344,6 +2406,94 @@ int main(int argc, char** argv) {
                     /*raw_greedy=*/false, poison, /*penalized=*/true);
             }
         }
+    }
+
+    // Muse Glimmer's 202048-row vocabulary: its full domain, where no padding row exists, and a
+    // narrower one (its 200000 text ids), where rows [200000,202048) carry the largest logits and
+    // must never be selected. Greedy raw and general routes, the sampling mix, the grammar mask at
+    // the domain's last two ids, and the non-finite refusals.
+    for (const int domain : {kGlimmerPhysicalRows, 200000}) {
+        for (int k : {1, 7, 15}) {
+            for (int batch : {1, 8}) {
+                SparseAcceptSuite suite(k, batch, domain);
+                failures += suite.sparse_greedy_direct_case();
+                failures += suite.sparse_greedy_direct_case(0, true);
+                failures += suite.generated_general_case();
+                if (batch == 1)
+                    for (int pattern = 1; pattern < 7; ++pattern)
+                        failures += suite.sparse_greedy_direct_case(pattern);
+            }
+            failures += SparseAcceptSuite(k, 8, domain).grammar_mask_case();
+            failures += SparseAcceptSuite(k, 1, domain).repeated_history_case(true);
+            for (bool bonus : {false, true})
+                failures += SparseAcceptSuite(k, 8, domain).wide_support_case(bonus);
+        }
+        for (bool raw : {true, false})
+            failures += SparseAcceptSuite(7, 8, domain).sparse_non_finite_terminal_case(raw, 0);
+        failures += SparseAcceptSuite(7, 8, domain).sparse_non_finite_terminal_case(
+            /*raw_greedy=*/false, 1, /*penalized=*/true);
+    }
+    // Registration: Glimmer domains run from 16 to every one of its rows; Qwen3.5's 248077 still
+    // names its own 248320 rows, so a 202048-row logits view is refused at that domain.
+    for (const int domain : {16, kGlimmerPhysicalRows}) {
+        try {
+            (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(domain, {false}, 1,
+                                                                                 15, 1, 8);
+        } catch (const std::invalid_argument&) {
+            std::cerr << "sparse query refused registered domain " << domain << '\n';
+            ++failures;
+        }
+    }
+    for (const int domain : {15, kGlimmerPhysicalRows + 1, kSparseTokenDomain - 1}) {
+        try {
+            (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(domain, {false}, 1,
+                                                                                 15, 1, 8);
+            std::cerr << "sparse query admitted domain " << domain << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
+    {
+        constexpr int k = 1, columns = 2;
+        DeviceBuffer logits(static_cast<std::size_t>(kSparsePhysicalRows) * columns * 2);
+        DeviceBuffer i32(64 * sizeof(std::int32_t)), q(64 * sizeof(float));
+        logits.fill(0);
+        i32.fill(0);
+        q.fill(0);
+        DeviceBuffer scratch(std::max<std::size_t>(
+            ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(kSparseTokenDomain,
+                                                                           {false}, k, k, 1, 1),
+            1));
+        WorkspaceArena workspace(DeviceSpan{scratch.p, scratch.bytes});
+        const auto config = device_config(ops::SamplingConfig{});
+        auto* base = static_cast<std::int32_t*>(i32.p);
+        Tensor targets(base, DType::I32, {columns, 1});
+        Tensor drafts(base + 2, DType::I32, {k, 1});
+        Tensor candidates(base + 4, DType::I32, {16, k, 1});
+        Tensor extents(base + 20, DType::I32, {1}), lengths(base + 21, DType::I32, {1});
+        Tensor anchors(base + 22, DType::I32, {1}), licensed(base + 24, DType::I32, {columns, 1});
+        Tensor counts(base + 26, DType::I32, {1}), accepted(base + 27, DType::I32, {1});
+        Tensor proposal(q.p, DType::FP32, {16, k, 1});
+        // The same zeroed call is admitted with Qwen3.5's 248320 rows (a greedy bonus-only round),
+        // so the 202048-row view is refused for its shape alone.
+        const auto accept = [&](std::int32_t rows) {
+            Tensor logits_tensor(logits.p, DType::BF16, {rows, columns, 1});
+            ops::speculative_accept_sparse_drafts(
+                targets, logits_tensor, drafts, candidates, proposal, extents, lengths, anchors,
+                licensed, counts, accepted, kSparseTokenDomain,
+                static_cast<const ops::SamplingConfig*>(config.p), {false}, workspace, nullptr);
+        };
+        try {
+            accept(kSparsePhysicalRows);
+        } catch (const std::invalid_argument& error) {
+            std::cerr << "sparse accept control refused: " << error.what() << '\n';
+            ++failures;
+        }
+        try {
+            accept(kGlimmerPhysicalRows);
+            std::cerr << "sparse accept admitted 202048 logit rows at domain 248077\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+        cuda_synchronize();
     }
 
     failures += relaxed_drafting_conformance();

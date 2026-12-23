@@ -2,10 +2,10 @@
 //
 // The pure parts of serving DeepSeek-V4.1-Flash: the options it accepts and refuses, the expert cache
 // and host and device fit arithmetic (runtime/engine/dsv4_plan.h), and the host token selection of its
-// Program (models/dsv4/program/host_sampling.h): greedy, top-k, top-p, min-p, penalties, the grammar
+// Program (models/host_sampling.h): greedy, top-k, top-p, min-p, penalties, the grammar
 // mask and seeded reproducibility.
 
-#include "models/dsv4/program/host_sampling.h"
+#include "models/host_sampling.h"
 #include "runtime/engine/dsv4_plan.h"
 
 #include <array>
@@ -22,8 +22,8 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::runtime;
-using ninfer::models::dsv4::sample_host;
-using ninfer::models::dsv4::TokenCounts;
+using ninfer::models::sample_host;
+using ninfer::models::TokenCounts;
 
 int failures = 0;
 
@@ -66,7 +66,7 @@ void options_defaults() {
     check(plan_dsv4_options(small).prefill_chunk == 100, "a chunk never exceeds the context");
     EngineOptions large = valid();
     large.prefill_chunk = 100000;
-    check(plan_dsv4_options(large).prefill_chunk == kDsv4MaxPrefillChunk, "a chunk is bounded by the forward's widest call");
+    check(plan_dsv4_options(large).prefill_chunk == kSingleLaneMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
 }
 
 void options_refusals() {
@@ -77,6 +77,12 @@ void options_refusals() {
     EngineOptions spec = valid();
     spec.speculative.backend = SpeculativeBackend::Mtp;
     check(names(refusal([&] { (void)plan_dsv4_options(spec); }), "--spec"), "speculation is refused");
+    EngineOptions ngram = valid();
+    ngram.speculative.ngram_draft_tokens = 15;
+    check(names(refusal([&] { (void)plan_dsv4_options(ngram); }), "--ngram-draft-tokens"), "n-gram drafts are refused, not ignored");
+    EngineOptions engram = valid();
+    engram.flash_next.engram_dir = "engram";
+    check(refusal([&] { (void)plan_dsv4_options(engram); }).empty(), "--engram-dir is served");
     EngineOptions vision = valid();
     vision.enable_vision = true;
     check(names(refusal([&] { (void)plan_dsv4_options(vision); }), "--vision"), "vision is refused");
@@ -87,9 +93,6 @@ void options_refusals() {
     fit.fit_context_floor = 1024;
     check(names(refusal([&] { (void)plan_dsv4_options(fit); }), "--fit-context"), "a context fit is refused");
     // Options the route would silently ignore are refused, by the flag.
-    EngineOptions dtype = valid();
-    dtype.kv_cache      = KvCacheStorage::Int8Group64;
-    check(names(refusal([&] { (void)plan_dsv4_options(dtype); }), "--kv-dtype"), "a KV dtype is refused");
     EngineOptions host = valid();
     host.context_cache.host_capacity_bytes = 1ULL << 30;
     check(names(refusal([&] { (void)plan_dsv4_options(host); }), "--host-context-mib"), "a host context cache is refused");
@@ -160,8 +163,8 @@ void expert_vram_sizing() {
 std::vector<float> row() { return {0.0F, 1.0F, 5.0F, 4.0F, -1.0F, 5.0F}; }
 
 void context_limit() {
-    check(refusal([&] { check_dsv4_context(8192, 1048576); }).empty(), "a context inside the artifact's positions is accepted");
-    const std::string over = refusal([&] { check_dsv4_context(2000000, 1048576); });
+    check(refusal([&] { check_context_positions(kDsv4Name, 8192, 1048576); }).empty(), "a context inside the artifact's positions is accepted");
+    const std::string over = refusal([&] { check_context_positions(kDsv4Name, 2000000, 1048576); });
     check(over.find("--max-context") != std::string::npos, "a context beyond the artifact's positions is refused");
 }
 
@@ -175,13 +178,13 @@ void greedy_selection() {
     const std::array<std::uint32_t, 1> mask{(1U << 1) | (1U << 3) | (1U << 4)};
     check(sample_host(logits, greedy, {}, mask, rng) == 3, "the grammar mask excludes unlicensed tokens");
     const std::array<std::uint32_t, 1> none{0};
-    check(sample_host(logits, greedy, {}, none, rng) == ninfer::models::dsv4::kNoLicensedToken, "an empty mask licenses nothing");
+    check(sample_host(logits, greedy, {}, none, rng) == ninfer::models::kNoLicensedToken, "an empty mask licenses nothing");
     // A corrupt licensed logit fails the row; the same value under the mask does not matter.
     auto bad = logits;
     bad[1]   = std::numeric_limits<float>::quiet_NaN();
-    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::dsv4::kNonFiniteLogit, "a NaN logit is a numerical failure");
+    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::kNonFiniteLogit, "a NaN logit is a numerical failure");
     bad[1] = std::numeric_limits<float>::infinity();
-    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::dsv4::kNonFiniteLogit, "a +inf logit is a numerical failure");
+    check(sample_host(bad, greedy, {}, {}, rng) == ninfer::models::kNonFiniteLogit, "a +inf logit is a numerical failure");
     const std::array<std::uint32_t, 1> without_one{~(1U << 1)};
     check(sample_host(bad, greedy, {}, without_one, rng) == 2, "a corrupt logit the grammar excludes is ignored");
     TokenCounts generated{{2, 3}};

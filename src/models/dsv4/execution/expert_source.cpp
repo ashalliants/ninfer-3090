@@ -3,18 +3,12 @@
 #include "models/dsv4/execution/expert_source.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
-#include <functional>
-#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace ninfer::models::dsv4 {
 namespace {
@@ -54,92 +48,6 @@ using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
 } // namespace
-
-// Persistent threads that run the n jobs of one call (the calling thread works too).
-class FileExpertSource::ReadPool {
-public:
-    explicit ReadPool(std::uint32_t threads) {
-        try {
-            for (std::uint32_t t = 1; t < threads; ++t) { workers_.emplace_back([this] { loop(); }); }
-        } catch (...) { // a std::thread destroyed joinable terminates: stop and join the ones already started
-            shutdown();
-            throw;
-        }
-    }
-    ~ReadPool() { shutdown(); }
-    void run(std::size_t n, const std::function<void(std::size_t)>& job) {
-        if (workers_.empty() || n < 2) {
-            for (std::size_t i = 0; i < n; ++i) { job(i); }
-            return;
-        }
-        {
-            std::lock_guard lock(mutex_);
-            job_   = &job;
-            n_     = n;
-            next_  = 0;
-            busy_  = workers_.size();
-            error_ = nullptr;
-            ++generation_;
-        }
-        wake_.notify_all();
-        drain();
-        std::unique_lock lock(mutex_);
-        done_.wait(lock, [this] { return busy_ == 0; });
-        if (error_) { std::rethrow_exception(error_); }
-    }
-
-private:
-    void shutdown() {
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        wake_.notify_all();
-        for (auto& w : workers_) {
-            if (w.joinable()) { w.join(); }
-        }
-    }
-    void drain() {
-        for (;;) {
-            const std::size_t i = next_.fetch_add(1);
-            if (i >= n_) { return; }
-            try {
-                (*job_)(i);
-            } catch (...) {
-                std::lock_guard lock(mutex_);
-                if (!error_) { error_ = std::current_exception(); }
-                next_ = n_;
-            }
-        }
-    }
-    void loop() {
-        std::uint64_t seen = 0;
-        for (;;) {
-            {
-                std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
-                if (stop_) { return; }
-                seen = generation_;
-            }
-            drain();
-            {
-                std::lock_guard lock(mutex_);
-                --busy_;
-            }
-            done_.notify_one();
-        }
-    }
-
-    std::vector<std::thread> workers_;
-    std::mutex mutex_;
-    std::condition_variable wake_, done_;
-    const std::function<void(std::size_t)>* job_ = nullptr;
-    std::size_t n_ = 0, busy_ = 0;
-    std::atomic<std::size_t> next_{0};
-    std::uint64_t generation_ = 0;
-    bool stop_                = false;
-    std::exception_ptr error_;
-};
 
 ResidentExpertSource::ResidentExpertSource(std::span<const ExpertBank> banks, std::uint32_t experts)
     : banks_(banks.begin(), banks.end()), experts_(experts) {
@@ -200,12 +108,7 @@ FileExpertSource::FileExpertSource(const artifact::Reader& reader, std::span<con
         // A non-blocking stream: the caller's stream may be the legacy default stream, which would serialize with it.
         cuda_require(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking), "cudaStreamCreate");
         cuda_require(cudaEventCreateWithFlags(&ids_event_, cudaEventDisableTiming), "cudaEventCreate");
-#ifdef _WIN32
-        // The Windows InputFile read path is not positioned per handle, so concurrent reads would only queue
-        // behind each other; read on the calling thread there. (Linux preads are independent.)
-        options_.read_threads = 1;
-#endif
-        pool_ = std::make_unique<ReadPool>(options_.read_threads);
+        if (const std::uint32_t helpers = options_.read_threads - 1; helpers > 0) { pool_ = std::make_unique<HostWorkerPool>(helpers, helpers); }
         if (options_.trace_path.empty()) {
             if (const char* env = std::getenv("NINFER_DSV4_EXPERT_TRACE")) { options_.trace_path = env; }
         }
@@ -296,8 +199,10 @@ void FileExpertSource::poll_copies() {
     batches_.erase(batches_.begin(), batches_.begin() + static_cast<std::ptrdiff_t>(done));
 }
 
-ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
-                                               cudaStream_t stream) {
+// The host half of a call shared by prepare() and prepare_pointers(): the routed ids, the policy, the file reads, and
+// this call's host tables (frames_host_ and table_host_; nothing is uploaded yet). Returns which experts are routed.
+std::vector<std::uint8_t> FileExpertSource::route(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                                  cudaStream_t stream) {
     const ExpertBank& bank = banks_.at(layer);
     ++stats_.calls;
     policy_.begin_call();
@@ -359,7 +264,7 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
     stats_.hits = stats_.vram_hits + stats_.ram_hits;
     t0          = Clock::now();
     try {
-        pool_->run(reads.size(), [&](std::size_t i) {
+        run_indexed(pool_.get(), reads.size(), [&](std::size_t i) {
             auto* destination = reinterpret_cast<std::byte*>(cache_host_ + static_cast<std::uint64_t>(reads[i].slot) * slot_bytes_);
             reader_.read_into(bank.artifact_offset + static_cast<std::uint64_t>(reads[i].expert) * bank.record_stride,
                               std::span<std::byte>(destination, static_cast<std::size_t>(bank.record_stride)));
@@ -383,10 +288,14 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
         frames_host_[e] = frame;
         table_host_[e]  = where;
     }
-    cuda_require(cudaMemcpyAsync(frames_device_, frames_host_, experts_ * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream), "frames upload");
-    cuda_require(cudaMemcpyAsync(table_device_, table_host_, experts_ * sizeof(void*), cudaMemcpyHostToDevice, stream), "table upload");
+    return routed;
+}
 
-    // Promote hot records to frames (after the tables: this call's Op still reads them from RAM).
+// Copies the hot records of this call into device frames on the copy stream, after the call's tables are uploaded
+// (this call's Op still reads them from RAM; later calls read the frames).
+void FileExpertSource::promote(std::uint32_t layer, const std::vector<std::uint8_t>& routed) {
+    const ExpertBank& bank = banks_.at(layer);
+    const std::size_t base = static_cast<std::size_t>(layer) * experts_;
     if (frames_ > 0) {
         std::uint32_t promoted = 0;
         std::vector<std::uint32_t> admitted;
@@ -428,6 +337,16 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
             throw;
         }
     }
+}
+
+ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                               cudaStream_t stream) {
+    const ExpertBank& bank = banks_.at(layer);
+    const std::vector<std::uint8_t> routed = route(layer, ids_device, count, stream);
+    cuda_require(cudaMemcpyAsync(frames_device_, frames_host_, experts_ * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream), "frames upload");
+    cuda_require(cudaMemcpyAsync(table_device_, table_host_, experts_ * sizeof(void*), cudaMemcpyHostToDevice, stream), "table upload");
+
+    promote(layer, routed);
 
     ops::MoeExpertSource source;
     source.format           = bank.format;
@@ -440,6 +359,18 @@ ops::MoeExpertSource FileExpertSource::prepare(std::uint32_t layer, const std::i
     source.zero_copy_misses = options_.zero_copy_misses;
     ops::set_host_slots(source, table_device_);
     return source;
+}
+
+const std::uint8_t* const* FileExpertSource::prepare_pointers(std::uint32_t layer, const std::int32_t* ids_device, std::int32_t count,
+                                                               cudaStream_t stream) {
+    const std::vector<std::uint8_t> routed = route(layer, ids_device, count, stream);
+    // One address per routed expert: its device frame, else its record in the mapped RAM slot.
+    for (std::uint32_t e = 0; e < experts_; ++e) {
+        if (frames_host_[e] >= 0) { table_host_[e] = static_cast<const std::uint8_t*>(frame_pool_.p) + static_cast<std::uint64_t>(frames_host_[e]) * slot_bytes_; }
+    }
+    cuda_require(cudaMemcpyAsync(table_device_, table_host_, experts_ * sizeof(void*), cudaMemcpyHostToDevice, stream), "table upload");
+    promote(layer, routed);
+    return table_device_;
 }
 
 } // namespace ninfer::models::dsv4

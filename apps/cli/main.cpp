@@ -8,6 +8,7 @@
 #include "product/version/version.h"
 
 #include "ninfer/engine.h"
+#include "ninfer/kv_format.h"
 
 #include <cstdint>
 #include <exception>
@@ -74,26 +75,6 @@ std::string format_finish(ninfer::FinishReason reason) {
         return "stop-string";
     case ninfer::FinishReason::Cancelled:
         return "cancelled";
-    }
-    return "unknown";
-}
-
-std::string format_kv_cache(ninfer::KvCacheStorage storage) {
-    switch (storage) {
-    case ninfer::KvCacheStorage::BFloat16:
-        return "bf16";
-    case ninfer::KvCacheStorage::Int8Group64:
-        return "int8-group64";
-    case ninfer::KvCacheStorage::Fp8E4M3Row256:
-        return "fp8-e4m3-row256";
-    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rotated-k8g64-v4g32";
-    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rotated-lloyd4g64-v4g32";
-    case ninfer::KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
     }
     return "unknown";
 }
@@ -208,7 +189,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("gpu weights used", format_arena_used(memory.weights));
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
     print_metric("kv cache dtype", memory.kv_layers.empty()
-                                       ? format_kv_cache(memory.kv_cache)
+                                       ? std::string(ninfer::kv_format_name(memory.kv_cache))
                                        : "per-layer " + ninfer::format_kv_layer_spec(memory.kv_layers));
     print_metric("kv cache payload", format_bytes(memory.kv_payload_bytes));
     print_metric("gpu workspace peak", format_arena_peak(memory.workspace));
@@ -384,6 +365,10 @@ int ninfer_cli_main(int argc, char** argv) {
         engine.reset_memory_peaks();
 
         ninfer::PreparedPrompt prompt = engine.prepare(std::move(input));
+        if (prompt.summary().thinking_off_unsupported) {
+            logger->warn("this model cannot turn thinking off, so it may still reason before it answers. "
+                         "Raise --max-new if the answer is cut off");
+        }
 
         StreamingSink sink;
         ninfer::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),

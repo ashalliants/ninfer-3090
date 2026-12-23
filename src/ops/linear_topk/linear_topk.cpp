@@ -19,7 +19,18 @@ enum class HeadProfile : std::uint8_t {
     Fp8Full,
     Q4Optimized,
     T2,
+    GgmlFull, // Muse Glimmer's Q4_K head: dense logits through the GGML Linear route, then top 16.
 };
+
+// Dense-logits profiles project through ops::linear into a BF16 tile and reduce it.
+bool dense_logits(HeadProfile profile) {
+    return profile == HeadProfile::T2 || profile == HeadProfile::GgmlFull;
+}
+
+// GGML block formats register only the Q8_1 (A8) Linear profile; T2 takes the A16 route.
+LinearPolicy dense_policy(HeadProfile profile) {
+    return profile == HeadProfile::GgmlFull ? LinearPolicy::AllowA8 : LinearPolicy::A16Only;
+}
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
@@ -37,6 +48,10 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
 }
 
 HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t input_rows) {
+    if (qtype == QType::GGML_Q4_K && head_rows == detail::kLinearTopKGgmlFullRows &&
+        input_rows == detail::kLinearTopKGgmlHidden) {
+        return HeadProfile::GgmlFull;
+    }
     if (input_rows != detail::kLinearTopKHidden) {
         throw std::invalid_argument("linear_topk: unsupported head profile");
     }
@@ -63,8 +78,9 @@ struct Plan {
 };
 
 Plan plan_for(HeadProfile profile, int columns) {
-    // T2 materializes BF16 logits per chunk and the producer reduces them in grouped K-split.
-    if (profile == HeadProfile::T2) { return {detail::kLinearTopKGroupedRows, 0}; }
+    // Dense heads materialize BF16 logits per chunk and the producer reduces them in grouped
+    // K-split.
+    if (dense_logits(profile)) { return {detail::kLinearTopKGroupedRows, 0}; }
     if (profile == HeadProfile::Q4Optimized) {
         if (columns <= 16) return {16, 0};
         if (columns <= 32) return {64, 32};
@@ -92,9 +108,9 @@ void require_matrix(const Tensor& tensor, DType dtype, std::int32_t rows, std::i
     }
 }
 
-void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
+void validate_io(const Tensor& hidden, std::int32_t hidden_rows, const Tensor& candidate_ids,
                  const Tensor& candidate_scores) {
-    if (hidden.dtype != DType::BF16 || hidden.ne[0] != detail::kLinearTopKHidden ||
+    if (hidden.dtype != DType::BF16 || hidden.ne[0] != hidden_rows ||
         hidden.ne[1] <= 0 || hidden.ne[2] != 1 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
         !aligned_to(hidden.data, 16)) {
         throw std::invalid_argument("linear_topk: invalid hidden");
@@ -148,15 +164,27 @@ void require_t2(const Weight& head, std::int32_t rows) {
     if (!common) { throw std::invalid_argument("linear_topk: invalid T2 head"); }
 }
 
+void require_ggml(const Weight& head) {
+    const bool common =
+        head.qtype == QType::GGML_Q4_K && head.ndim == 2 &&
+        head.n == detail::kLinearTopKGgmlFullRows && head.k == detail::kLinearTopKGgmlHidden &&
+        head.shape[0] == head.n && head.shape[1] == head.k && head.qhigh == nullptr &&
+        head.high_plane_bytes == 0 && aligned_to(head.qdata, 16);
+    if (!common) { throw std::invalid_argument("linear_topk: invalid GGML Q4_K full head"); }
+}
+
 void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
                                const Tensor& candidate_ids, const Tensor& candidate_scores,
                                const Tensor* id_map, const detail::LinearTopKWorkspace& scratch) {
+    // A GGML Q4_K super-block holds 256 values in 144 bytes, its scales inline.
     const std::size_t code_bytes =
-        head.qtype == QType::Q4_G64_FP16    ? static_cast<std::size_t>(head.n) * head.k / 2
+        head.qtype == QType::GGML_Q4_K ? static_cast<std::size_t>(head.n) * (head.k / 256) * 144
+        : head.qtype == QType::Q4_G64_FP16 ? static_cast<std::size_t>(head.n) * head.k / 2
         : head.qtype == QType::T2_G128_FP16 ? static_cast<std::size_t>(head.n) * head.k / 4
                                             : static_cast<std::size_t>(head.n) * head.k;
     const std::size_t scale_bytes =
-        head.qtype == QType::Q8_G32_FP16
+        head.qtype == QType::GGML_Q4_K ? 0
+        : head.qtype == QType::Q8_G32_FP16
             ? static_cast<std::size_t>(head.n) * (head.k / 32) * sizeof(std::uint16_t)
         : head.qtype == QType::Q4_G64_FP16
             ? static_cast<std::size_t>(head.n) * (head.k / 64) * sizeof(std::uint16_t)
@@ -202,11 +230,12 @@ Tensor column_slice(const Tensor& tensor, int first, int columns) {
                   tensor.dtype, {tensor.ne[0], columns});
 }
 
-void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Tensor& ids,
-             Tensor& scores, WorkspaceArena& workspace, cudaStream_t stream) {
+void execute(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
+             const Tensor* id_map, Tensor& ids, Tensor& scores, WorkspaceArena& workspace,
+             cudaStream_t stream) {
     const auto profile      = resolve_profile(head.qtype, head.n, head.k);
-    const int chunk_columns = profile == HeadProfile::T2 ? detail::kLinearTopKT2ChunkColumns
-                                                         : detail::kLinearTopKMaxChunkColumns;
+    const int chunk_columns = dense_logits(profile) ? detail::kLinearTopKT2ChunkColumns
+                                                    : detail::kLinearTopKMaxChunkColumns;
     for (int first = 0; first < hidden.ne[1];) {
         const int columns = std::min(chunk_columns, hidden.ne[1] - first);
         auto x            = column_slice(hidden, first, columns);
@@ -215,7 +244,7 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
         const auto plan   = plan_for(profile, columns);
         auto scope        = workspace.scope();
         Tensor logits;
-        if (profile == HeadProfile::T2) {
+        if (dense_logits(profile)) {
             logits = workspace.alloc(DType::BF16, {head.n, columns}, 256);
         }
         const auto scratch = detail::allocate_linear_topk_workspace(
@@ -229,9 +258,12 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
             detail::linear_topk_fp8_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
                                            stream);
         else if (profile == HeadProfile::T2)
-            detail::linear_topk_t2_launch(
+            detail::linear_topk_dense_launch(
                 x, head, id_map != nullptr ? head.n : detail::kLinearTopKFullValidRows, id_map,
-                logits, scratch, stream);
+                logits, dense_policy(profile), workspace, scratch, stream);
+        else if (profile == HeadProfile::GgmlFull)
+            detail::linear_topk_dense_launch(x, head, valid_rows, nullptr, logits,
+                                             dense_policy(profile), workspace, scratch, stream);
         else
             detail::linear_topk_q4_launch(x, head, *id_map, scratch, stream);
         detail::linear_topk_merge_launch(scratch, out_ids, out_scores, stream);
@@ -247,15 +279,20 @@ std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_
     if (min_columns < 1 || max_columns < min_columns)
         throw std::invalid_argument("linear_topk workspace: invalid column interval");
     WorkspaceLayoutBuilder layout;
-    if (profile == HeadProfile::T2) {
+    if (dense_logits(profile)) {
         // Chunks are at most kLinearTopKT2ChunkColumns wide and every allocation grows with the
-        // column count, so the widest reachable chunk is the peak.
+        // column count, so the widest reachable chunk is the peak. The projection's own workspace
+        // follows the reduction scratch.
         const int columns = std::min(detail::kLinearTopKT2ChunkColumns, max_columns);
         const auto plan   = plan_for(profile, columns);
         auto scope        = layout.scope();
         (void)layout.alloc(DType::BF16, {head_rows, columns}, 256);
         (void)detail::allocate_linear_topk_workspace(layout, head_rows, columns, plan.rows,
                                                      plan.tile, plan.block_k);
+        if (dense_policy(profile) != LinearPolicy::A16Only) {
+            (void)layout.alloc_bytes(linear_workspace_capacity_bytes(
+                qtype, head_rows, input_rows, dense_policy(profile), 1, columns));
+        }
         return layout.peak_bytes();
     }
     for (int columns = 1; columns <= detail::kLinearTopKMaxChunkColumns; ++columns) {
@@ -283,8 +320,17 @@ std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_
 void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                  Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
                  cudaStream_t stream) {
-    validate_io(hidden, candidate_ids, candidate_scores);
     const HeadProfile profile = resolve_profile(head.qtype, head.n, head.k);
+    validate_io(hidden, head.k, candidate_ids, candidate_scores);
+    if (profile == HeadProfile::GgmlFull) {
+        require_ggml(head);
+        if (valid_rows < detail::kLinearTopK || valid_rows > head.n) {
+            throw std::invalid_argument("linear_topk: invalid GGML full-head valid_rows");
+        }
+        execute(hidden, head, valid_rows, nullptr, candidate_ids, candidate_scores, workspace,
+                stream);
+        return;
+    }
     if (profile == HeadProfile::Q4Optimized || valid_rows != detail::kLinearTopKFullValidRows ||
         head.n != detail::kLinearTopKFullRows) {
         throw std::invalid_argument("linear_topk: invalid full-head profile or valid_rows");
@@ -297,14 +343,15 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
         (void)detail::validate_fp8_weight(head, "linear_topk FP8 full head");
     }
 
-    execute(hidden, head, nullptr, candidate_ids, candidate_scores, workspace, stream);
+    execute(hidden, head, valid_rows, nullptr, candidate_ids, candidate_scores, workspace,
+            stream);
 }
 
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                  Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
                  cudaStream_t stream) {
-    validate_io(hidden, candidate_ids, candidate_scores);
     const HeadProfile profile = resolve_profile(head.qtype, head.n, head.k);
+    validate_io(hidden, head.k, candidate_ids, candidate_scores);
     if (profile == HeadProfile::Q4Optimized) {
         require_q4(head);
     } else if (profile == HeadProfile::T2) {
@@ -318,7 +365,8 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
         throw std::invalid_argument("linear_topk: id map overlaps input or output");
     }
 
-    execute(hidden, head, &row_to_global_ids, candidate_ids, candidate_scores, workspace, stream);
+    execute(hidden, head, head.n, &row_to_global_ids, candidate_ids, candidate_scores, workspace,
+            stream);
 }
 
 } // namespace ninfer::ops

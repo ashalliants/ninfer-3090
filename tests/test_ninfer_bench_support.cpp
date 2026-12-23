@@ -173,6 +173,10 @@ int test_cli_contract() {
     failures +=
         expect(defaults.size() == 2 && defaults[0].label == "pp512" && defaults[1].label == "tg128",
                "default pp/tg matrix");
+    failures += expect(parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "none"}).speculative.backend ==
+                           ninfer::SpeculativeBackend::None,
+                       "--spec none parses as no speculation");
+    failures += expect(qb::usage_text("ninfer_bench").find("--spec <none|") != std::string::npos, "help lists --spec none");
     failures += expect(qb::usage_text("ninfer_bench").find("artifact.ninfer") != std::string::npos,
                        "help names native artifact");
     failures += expect(parse_for_test({"ninfer_bench", "--help"}).help_requested, "help flag");
@@ -205,6 +209,9 @@ int test_cli_contract() {
     const qb::BenchOptions k8v4 =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += expect(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value, "K8V4 KV");
+    const qb::BenchOptions k8i4 =
+        parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "k8i4"});
+    failures += expect(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value, "K8I4 KV");
     failures += expect(qb::usage_text("ninfer_bench").find("nvfp4|k8v4") != std::string::npos,
                        "benchmark help omits new KV modes");
     const qb::BenchOptions route_defaults =
@@ -236,10 +243,6 @@ int test_cli_contract() {
                 {"ninfer_bench", "--weights", "model.ninfer", "--lookup-ngram", "5"});
         },
         "removed --lookup-ngram");
-    failures += expect_string(qb::kv_cache_name(ninfer::KvCacheStorage::Nvfp4Group16), "nvfp4",
-                              "NVFP4 report name");
-    failures += expect_string(qb::kv_cache_name(ninfer::KvCacheStorage::Fp8KeyNvfp4Value), "k8v4",
-                              "K8V4 report name");
     failures += expect_throws<std::invalid_argument>(
         [] {
             (void)parse_for_test(
@@ -418,7 +421,7 @@ int test_report_contract() {
         expect(report.at("load").at("prefill_signature") == "groupwise-int", "load weights id");
     failures +=
         expect(report.at("load").at("host_to_device_bytes") == 17400000000ULL, "load H2D bytes");
-    failures += expect(report.at("memory").at("kv_cache") == "int8-group64", "memory KV");
+    failures += expect(report.at("memory").at("kv_cache") == "int8", "memory KV");
     failures += expect(report.at("memory").at("kv_capacity") == 8192, "memory KV capacity");
     failures += expect(report.at("memory").at("workspace").at("capacity_bytes") == 100000000ULL,
                        "workspace capacity");

@@ -143,7 +143,7 @@ PlannedNvmeTier plan_nvme_tier(const EngineOptions& options) {
     return {.path = dir / (artifact.filename().string() + ".context-" + std::to_string(process_id()) + ".tier"), .bytes = bytes};
 }
 
-// What this release of the model serves: one request at a time by default, two lanes on request (text, or text and images with
+// What this release of the model serves: one request at a time by default, up to eight on request (text, or text and images with
 // --vision), plain or MTP decode, INT8 KV, prefix reuse from a Host and NVMe context cache that the
 // context store can persist. Every option
 // a user can set otherwise is refused with what to change.
@@ -152,7 +152,7 @@ void validate(const EngineOptions& options) {
     const auto refuse = [&options](const std::string& why) {
         throw std::invalid_argument(std::filesystem::path(options.artifact_path).filename().string() + ": " + why);
     };
-    validate_engine_options(options);
+    validate_engine_options(options, ModelProgram::Qwen4Exp);
     if (options.progress_anchor_tokens != 0) {
         refuse("does not support progress anchors: remove --progress-anchor-tokens");
     }
@@ -162,7 +162,6 @@ void validate(const EngineOptions& options) {
     if (options.max_concurrency < 1 || options.max_concurrency > 8) {
         refuse("serves 1 to 8 requests at once: use --max-concurrency 1..8");
     }
-    if (options.kv_cache != KvCacheStorage::Int8Group64) { refuse("its attention cache is INT8: use --kv-dtype int8"); }
     const auto& spec = options.speculative;
     // --spec dflash2 --draft-model DIR: a DFlash2 drafter beside MTP (models/qwen4_exp/program/dflash2_drafter.h); its
     // rounds verify through MTP's, which drafts whenever DFlash2 does not, so every MTP option applies to it too.
@@ -172,7 +171,7 @@ void validate(const EngineOptions& options) {
         refuse("drafts with its MTP drafter, or a DFlash2 drafter beside it: use --spec mtp or --spec dflash2 --draft-model DIR");
     }
     if (dflash2 && options.max_concurrency != 1) {
-        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for two lanes)");
+        refuse("drafts with DFlash2 for one request at a time: use --max-concurrency 1 (or --spec mtp for several)");
     }
     // Copy rounds need the MTP verification (--spec mtp, or DFlash2 beside it). With several lanes they run as
     // MTP's own drafts do: in the round of a row that decodes alone (Program::try_speculate); rows that decode
@@ -188,7 +187,7 @@ void validate(const EngineOptions& options) {
         refuse("has no adaptive draft window: remove --adaptive-draft-tokens");
     }
     if (mtp_batch_drafts_requested(spec)) {
-        // It takes at most two lanes, and two already cost more than one (docs/tesla-v100.md).
+        // Two lanes already cost more than one (docs/tesla-v100.md).
         refuse("has no per-batch-width MTP drafts: remove --mtp-batch-drafts");
     }
     if (options.draft_context_rows != 0) {
@@ -353,15 +352,6 @@ void validate(const EngineOptions& options) {
 } // namespace
 
 void validate_qwen4_exp_options(const EngineOptions& options) { validate(options); }
-
-bool artifact_is_qwen4_exp(const std::filesystem::path& artifact) noexcept {
-    try {
-        const artifact::Reader reader(artifact);
-        return models::qwen4_exp::is_qwen4_exp(reader);
-    } catch (...) {
-        return false;
-    }
-}
 
 namespace {
 

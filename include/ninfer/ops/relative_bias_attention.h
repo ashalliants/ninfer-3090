@@ -5,6 +5,7 @@
 // per-query profile, and a learned sink logit, over a per-layer-visit KV ring. Columns follow fp32_rows.h.
 
 #include "core/paged_kv_cache.h"
+#include "core/paged_kv_storage.h"
 #include "core/tensor.h"
 #include "ninfer/ops/column_sequences.h"
 
@@ -91,10 +92,13 @@ struct KvAppend {
 /// rk8v4's value plane), kLowbitValues8 INT8 per 64. A row holds every KV head's codes, then every head's scales.
 /// The attention over such rings takes queries rotated the same way (HeadNormJob::rotate).
 inline constexpr int kLowbitKeys4 = 0x11, kLowbitKeys8 = 0x12, kLowbitValues4 = 0x03, kLowbitValues8 = 0x02;
-/// Bytes per position and KV head (FP16: 256 each).
-[[nodiscard]] constexpr std::int64_t lowbit_key_bytes(int bits) { return bits == 4 ? 68 : 132; }
-[[nodiscard]] constexpr std::int64_t lowbit_value_bytes(int bits) { return bits == 4 ? 72 : 132; }
-
+/// Bytes per position and KV head of 128 (FP16: 256 each): codes and scales as a paged cache's planes hold them.
+[[nodiscard]] constexpr std::int64_t lowbit_key_bytes(int bits) {
+    return static_cast<std::int64_t>((bits == 4 ? kv_lloyd4_g64_vector(128) : kv_int8_g64_vector(128)).physical_bytes());
+}
+[[nodiscard]] constexpr std::int64_t lowbit_value_bytes(int bits) {
+    return static_cast<std::int64_t>((bits == 4 ? kv_int4_g32_vector(128) : kv_int8_g64_vector(128)).physical_bytes());
+}
 
 /// One head_l2_clip_fp32 (unit_rms false) or head_unit_rms_fp32 (unit_rms true) of a batch.
 struct HeadNormJob {

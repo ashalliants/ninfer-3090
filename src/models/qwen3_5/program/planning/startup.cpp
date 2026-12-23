@@ -18,6 +18,7 @@
 #include "core/device.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/candidate_selector.h"
+#include "ninfer/ops/draft_tree.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/linear_topk.h"
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -43,6 +45,24 @@ namespace ninfer::models::qwen3_5::detail {
 namespace {
 
 using execution::dimension;
+
+// DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
+// attention route is Muse Glimmer's BF16 cache, and its cache compaction runs on one device.
+bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
+    using Mode       = SpeculativeOptions::DraftTree;
+    const Mode mode  = options.speculative.draft_tree;
+    if (mode == Mode::Off) { return false; }
+    const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                           parameters.model.config().text.glimmer &&
+                           options.devices.size() <= 1 && options.kv_layers.empty() &&
+                           options.kv_cache == KvCacheStorage::BFloat16;
+    if (mode == Mode::On && !supported) {
+        throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
+                                    "KV cache and one device");
+    }
+    return supported;
+}
+
 namespace workspace = execution::workspace;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
@@ -151,7 +171,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     std::vector<std::size_t> attention_layer_rank;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
-        state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
+        // A model without Linear Attention layers (Muse Glimmer) has no shard.
+        if (config.linear_attention_layers != 0) {
+            state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
+        }
     } else {
         std::uint32_t gdn_index = 0;
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
@@ -218,8 +241,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     // Every per-round buffer below holds the widest round family; a round views it at its own
     // width.
     const std::uint32_t verify_drafts = max_verify_drafts(plan.round_shapes);
-    const std::uint32_t record_width  = replay_record_width(
-        plan.speculative_backend, verify_drafts, plan.causal_scoring, plan.scoring_decode_window);
+    // Replay records hold Linear Attention state; a model without such layers (Muse Glimmer)
+    // verifies with nothing to record or fold.
+    const std::uint32_t record_width =
+        config.linear_attention_layers == 0
+            ? 0U
+            : replay_record_width(plan.speculative_backend, verify_drafts, plan.causal_scoring,
+                                  plan.scoring_decode_window);
     if (record_width != 0) {
         // A stage records only the GDN layers it holds, in its own device's memory.
         for (std::size_t shard = 0; shard < state_shards.size(); ++shard) {
@@ -312,7 +340,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .causal_scoring = plan.causal_scoring,
                                          .score_decode_width = plan.scoring_decode_window,
                                          .draft_context_rows = plan.draft_context_rows,
-                                         .mtp_plain_rounds   = mtp_plain_rounds(plan)});
+                                         .mtp_plain_rounds   = mtp_plain_rounds(plan),
+                                         .draft_tree         = plan.draft_tree});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -457,75 +486,88 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // sm_70): size their projections for the policy they run with, or a chunk of 65-128
         // columns would plan no route scratch and every such call would fall back.
         const bool prefill = phase == TextPhase::Prefill;
-        for (const auto& block : layers) {
-            {
-                auto stage = layout.scope();
-                if (const auto* attention =
-                        std::get_if<execution::AttentionParameters>(&block.mixer)) {
-                    (void)workspace::text_attention_projection(layout, config, last);
-                    scratch(layout, execution::attention_projection_workspace_bytes(
-                                        *attention, first, last, prefill));
-                    lora_scratch(layout, 3, config.hidden_size, last);
-                    (void)workspace::text_attention_results(layout, config, last);
-                    // A per-layer cache plans the largest of its text layers' workspaces; the
-                    // MTP layer's attention (base storage) is sized with the MTP rounds below.
-                    const std::vector<KvCacheStorage> text_storages =
-                        plan.kv_layers.empty() ? std::vector<KvCacheStorage>{plan.kv_storage}
-                                               : target_kv_storages(plan.kv_layers);
-                    std::size_t attention_bytes = 0;
-                    for (const KvCacheStorage storage : text_storages) {
-                        attention_bytes = std::max(
-                            attention_bytes,
-                            ops::causal_softmax_attention_workspace_capacity_bytes(
-                                {dimension(config.attention->head_dim),
-                                 dimension(config.attention->num_attention_heads),
-                                 dimension(config.attention->num_key_value_heads)},
-                                storage, envelope, batch_size, min_width, max_width,
-                                device_execution));
-                    }
-                    scratch(layout, attention_bytes);
-                    add_scratch(layout, attention->output, first, last, prefill);
-                    lora_scratch(layout, 1, config.attention->query_width(), last);
-                } else {
-                    const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
-                    (void)workspace::gdn_control(layout, config, last);
-                    scratch(layout, ops::gdn_norm_gating_proj_workspace_capacity_bytes(
-                                        dimension(config.gdn->linear_num_value_heads),
-                                        dimension(config.hidden_size), first, last));
-                    (void)workspace::gdn_projection(layout, config, last);
-                    if (path == GdnWorkspacePath::Snapshot) {
-                        scratch(layout, execution::gdn_snapshot_workspace_bytes(
-                                            gdn, *config.gdn, batch_size, min_width, max_width));
-                    } else if (path == GdnWorkspacePath::ReplayRecord) {
-                        scratch(layout, execution::gdn_record_workspace_bytes(
-                                            gdn, *config.gdn, batch_size, min_width, max_width));
+        {
+            auto loop = layout.scope();
+            (void)workspace::glimmer_layer_hidden(layout, config, last);
+            for (const auto& block : layers) {
+                {
+                    auto stage = layout.scope();
+                    if (const auto* attention =
+                            std::get_if<execution::AttentionParameters>(&block.mixer)) {
+                        (void)workspace::text_attention_projection(layout, config, last);
+                        scratch(layout, execution::attention_projection_workspace_bytes(
+                                            *attention, first, last, prefill));
+                        lora_scratch(layout, 3, config.hidden_size, last);
+                        (void)workspace::text_attention_results(layout, config, last);
+                        // A per-layer cache plans the largest of its text layers' workspaces; the
+                        // MTP layer's attention (base storage) is sized with the MTP rounds below.
+                        const std::vector<KvCacheStorage> text_storages =
+                            plan.kv_layers.empty() ? std::vector<KvCacheStorage>{plan.kv_storage}
+                                                   : target_kv_storages(plan.kv_layers);
+                        std::size_t attention_bytes = 0;
+                        for (const KvCacheStorage storage : text_storages) {
+                            attention_bytes = std::max(
+                                attention_bytes,
+                                ops::causal_softmax_attention_workspace_capacity_bytes(
+                                    {dimension(config.attention->head_dim),
+                                     dimension(config.attention->num_attention_heads),
+                                     dimension(config.attention->num_key_value_heads)},
+                                    storage, envelope, batch_size, min_width, max_width,
+                                    device_execution));
+                        }
+                        scratch(layout, attention_bytes);
+                        add_scratch(layout, attention->output, first, last, prefill);
+                        lora_scratch(layout, 1, config.attention->query_width(), last);
                     } else {
-                        (void)workspace::gdn_prefill_conv(layout, config, last);
-                        scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last,
-                                                                                  prefill));
+                        const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
+                        (void)workspace::gdn_control(layout, config, last);
+                        scratch(layout, ops::gdn_norm_gating_proj_workspace_capacity_bytes(
+                                            dimension(config.gdn->linear_num_value_heads),
+                                            dimension(config.hidden_size), first, last));
+                        (void)workspace::gdn_projection(layout, config, last);
+                        if (path == GdnWorkspacePath::Snapshot) {
+                            scratch(layout, execution::gdn_snapshot_workspace_bytes(
+                                                gdn, *config.gdn, batch_size, min_width, max_width));
+                        } else if (path == GdnWorkspacePath::ReplayRecord) {
+                            scratch(layout, execution::gdn_record_workspace_bytes(
+                                                gdn, *config.gdn, batch_size, min_width, max_width));
+                        } else {
+                            (void)workspace::gdn_prefill_conv(layout, config, last);
+                            scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last,
+                                                                                      prefill));
+                        }
+                        (void)workspace::gdn_recurrent_output(layout, config, last);
+                        if (path == GdnWorkspacePath::Prefill) {
+                            scratch(layout,
+                                    ops::gated_delta_net_workspace_capacity_bytes(
+                                        dimension(config.gdn->linear_num_key_heads),
+                                        dimension(config.gdn->linear_num_value_heads), first, last));
+                        }
+                        (void)workspace::gdn_normalized_output(layout, config, last);
+                        add_scratch(layout, gdn.output, first, last, prefill);
+                        lora_scratch(layout, 1, config.gdn->value_width(), last);
                     }
-                    (void)workspace::gdn_recurrent_output(layout, config, last);
-                    if (path == GdnWorkspacePath::Prefill) {
-                        scratch(layout,
-                                ops::gated_delta_net_workspace_capacity_bytes(
-                                    dimension(config.gdn->linear_num_key_heads),
-                                    dimension(config.gdn->linear_num_value_heads), first, last));
-                    }
-                    (void)workspace::gdn_normalized_output(layout, config, last);
-                    add_scratch(layout, gdn.output, first, last, prefill);
-                    lora_scratch(layout, 1, config.gdn->value_width(), last);
                 }
-            }
-            auto stage = layout.scope();
-            (void)workspace::post_mixer_hidden(layout, config, last);
-            scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                           phase == TextPhase::Verify, prefill));
-            if (lora != nullptr) {
-                if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
-                    scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
-                } else {
-                    scratch(layout, execution::moe_shared_lora_workspace_bytes(
-                                        std::get<ops::SparseMoeWeights>(block.ffn), *lora, first, last));
+                auto stage = layout.scope();
+                (void)workspace::post_mixer_hidden(layout, config, last);
+                (void)workspace::glimmer_ffn_output(layout, config, last);
+                scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
+                                                               phase == TextPhase::Verify, prefill));
+                if (lora != nullptr) {
+                    const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn);
+                    if (dense != nullptr && config.glimmer) {
+                        // glimmer_mlp_tail keeps the fused SwiGLU: the down site's scratch is taken
+                        // beside the activation it reads.
+                        auto adapted            = layout.scope();
+                        const std::int32_t width = dense->gate_up.weight.n / 2;
+                        (void)layout.alloc(DType::BF16, {width, last});
+                        lora_scratch(layout, 1, static_cast<std::uint64_t>(width), last);
+                    } else if (dense != nullptr) {
+                        scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
+                    } else {
+                        scratch(layout, execution::moe_shared_lora_workspace_bytes(
+                                            std::get<ops::SparseMoeWeights>(block.ffn), *lora, first, last));
+                    }
                 }
             }
         }
@@ -799,7 +841,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         (void)workspace::dflash2_branch(layout, config, *draft, width, batch);
                         scratch(layout,
                                 ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                                    width, width, batch, batch));
+                                    width, width, batch, batch, dimension(config.hidden_size)));
                     };
                     {
                         auto attention = layout.scope();
@@ -818,10 +860,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                              dimension(draft->attention.num_key_value_heads)},
                                             dimension(draft->sliding_window.value_or(0)),
                                             {0, plan.capacity}, width, width, batch));
-                        scratch(layout,
-                                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                    dimension(draft->attention.query_width()), width, width, batch,
-                                    batch));
+                        for (const auto& block : parameters.draft->layers) {
+                            scratch(layout,
+                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                        block.output.weight.qtype, block.output.policy,
+                                        dimension(draft->attention.query_width()), width, width,
+                                        batch, batch, dimension(config.hidden_size)));
+                        }
                     }
                     {
                         auto mlp = layout.scope();
@@ -835,10 +880,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                     p.weight.qtype, p.weight.n, p.weight.k,
                                                     p.policy, tokens, tokens)));
                         }
-                        scratch(
-                            layout,
-                            ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                dimension(draft->intermediate_size), width, width, batch, batch));
+                        for (const auto& block : parameters.draft->layers) {
+                            scratch(layout,
+                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                        block.mlp.down.weight.qtype, block.mlp.down.policy,
+                                        dimension(draft->intermediate_size), width, width, batch,
+                                        batch, dimension(config.hidden_size)));
+                        }
                     }
                     const auto mask_columns = drafts * batch;
                     matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
@@ -858,8 +906,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                            mask_columns);
                     linear_scratch(layout, parameters.draft->selector->hidden_projection,
                                    mask_columns, mask_columns);
-                    scratch(layout, ops::candidate_selector_path_workspace_capacity_bytes(
-                                        drafts, drafts, batch, batch));
+                    scratch(layout,
+                            std::max(ops::candidate_selector_path_workspace_capacity_bytes(
+                                         drafts, drafts, batch, batch),
+                                     plan.draft_tree ? ops::candidate_selector_tree_workspace_bytes(
+                                                           drafts, batch)
+                                                     : std::size_t{0}));
                     return finish(layout);
                 }
                 {
@@ -1052,6 +1104,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         // refused here, before any scout scratch is planned.
         if (std::holds_alternative<MoeConfig>(parameters.model.config().text.ffn)) {
             throw std::invalid_argument("lossy prefill supports only the dense Qwen3.5 models");
+        }
+        // Muse Glimmer is dense but not a Qwen3.5 model: its scout would need the per-layer
+        // attention inputs (sliding RoPE, the folded query scale) the select path does not pass.
+        if (parameters.model.config().text.architecture == Architecture::Glimmer) {
+            throw std::invalid_argument("lossy prefill does not support Muse Glimmer");
         }
         if (parameters.text.split_execution()) {
             throw std::invalid_argument("lossy prefill does not support a pipeline-split model");
@@ -1313,6 +1370,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_storage           = inputs.kv_storage;
     impl->kv_layers            = inputs.kv_layers;
     impl->adaptive_draft_tokens = inputs.adaptive_draft_tokens;
+    impl->draft_tree            = inputs.draft_tree;
     impl->mtp_batch_window      = inputs.mtp_batch_window;
     impl->lossy_prefill        = inputs.lossy_prefill;
     impl->round_shapes = speculative_round_shapes(inputs.speculative_backend, inputs.draft_window,
@@ -1346,12 +1404,28 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             .target_storages      = target_kv_storages(impl->kv_layers),
             .multiprocessor_count = impl->multiprocessor_count};
         // LoRA adapters capture every target-running family twice (prepare_graphs: the base
-        // graphs and the adapted ones); the adapted executables are charged like the base ones.
-        // Not measured yet: an adapted graph adds ~5 nodes per adapted site to the same topology.
-        const std::uint64_t lora_variants = impl->parameters->lora != nullptr ? 2 : 1;
+        // graphs and the adapted ones). The base graphs come first and pay for the driver storage
+        // the base allowances cover, so an adapted class costs its own executable. Measured on
+        // sm_86 with every supported module of the 27B adapted, and with Glimmer's o_proj/down_proj
+        // (docs/maintainer/qwen3_5-model.md, LoRA adapters): at most 11 MiB a class. No MoE model
+        // has been measured, so those still charge the adapted graphs like the base ones.
+        const bool lora       = impl->parameters->lora != nullptr;
+        const bool lora_dense =
+            lora && !std::holds_alternative<MoeConfig>(impl->parameters->model.config().text.ffn);
+        const auto with_adapted = [&](std::size_t base, std::size_t classes) {
+            if (!lora) { return base; }
+            const std::size_t adapted =
+                lora_dense ? checked_mul(16ULL * kMiB, classes, "adapted graph allowance") : base;
+            return checked_add(base, adapted, "adapted graph allowance");
+        };
+        const auto topology_classes = [](const std::vector<GraphExecutionProfile>& profiles) {
+            std::set<std::uint32_t> classes;
+            for (const GraphExecutionProfile& profile : profiles) { classes.insert(profile.topology_class); }
+            return classes.size();
+        };
         if (impl->speculative_backend == SpeculativeBackend::None) {
             impl->graph_allowance_bytes =
-                checked_mul(12ULL * kMiB * lora_variants, impl->max_concurrency,
+                checked_mul(with_adapted(12ULL * kMiB, 1), impl->max_concurrency,
                             "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             const auto profiles =
@@ -1376,7 +1450,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 },
                 "MTP graph allowance");
             impl->graph_allowance_bytes =
-                checked_mul(per_batch_allowance * lora_variants, impl->max_concurrency,
+                checked_mul(with_adapted(per_batch_allowance, topology_classes(profiles)),
+                            impl->max_concurrency,
                             "MTP exact-b graph allowance");
         } else {
             const auto class_allowance = [&](const SpeculativeRoundShape& shape,
@@ -1385,7 +1460,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 const auto profiles =
                     dflash_graph_profiles(impl->speculative_backend, impl->capacity,
                                           verify_drafts, batch_size, target_attention);
-                return graph_topology_allowance(
+                const std::size_t base = graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) {
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
@@ -1408,6 +1483,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                         return (final_visible <= 4096 ? 64ULL : 192ULL) * kMiB;
                     },
                     "DFlash graph allowance");
+                return with_adapted(base, topology_classes(profiles));
             };
             // Each round family captures its own executables. Forward retains the draft's
             // topology classes; finish has one small executable per exact B, independently of
@@ -1418,7 +1494,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
                     impl->graph_allowance_bytes =
                         checked_add(impl->graph_allowance_bytes,
-                                    class_allowance(shape, batch_size) * lora_variants + 8ULL * kMiB,
+                                    class_allowance(shape, batch_size) + 8ULL * kMiB,
                                     "DFlash exact-b graph allowance");
                 }
             }
@@ -1506,13 +1582,17 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_draft_tokens   = options.speculative.ngram_draft_tokens,
         .ngram_min_match      = options.speculative.ngram_min_match,
         .adaptive_draft_tokens = options.speculative.adaptive_draft_tokens,
+        .draft_tree           = draft_tree_enabled(options, parameters),
         .mtp_batch_window     = resolved_mtp_batch_window(options, parameters, device),
         .speculative_backend  = options.speculative.backend,
         .relaxed_drafting     = options.relaxed_drafting.has_value(),
         .draft_context_rows   = options.draft_context_rows,
         .kv_storage           = options.kv_cache,
         .kv_layers            = options.kv_layers,
-        .proposal_head        = options.speculative.proposal_head,
+        // The head the load bound: a model without a reduced proposal head (Muse Glimmer) drafts
+        // with the full head whatever the options asked for.
+        .proposal_head        = parameters.proposal ? options.speculative.proposal_head
+                                                    : ProposalHead::Full,
         .features             = models::load_options(options),
         .numeric_tripwire     = options.numeric_tripwire,
         .use_cuda_graph       = options.use_cuda_graph,

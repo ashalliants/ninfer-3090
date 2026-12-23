@@ -108,7 +108,8 @@ bool dense_module(LoraModule module) {
 std::pair<std::uint64_t, std::uint64_t> module_shape(LoraModule module, const TextConfig& text) {
     const std::uint64_t hidden = text.hidden_size;
     switch (module) {
-    case LoraModule::Query: return {2 * text.attention->query_width(), hidden};
+    // Glimmer's output gate is a separate module; the Qwen q_proj holds its rows too.
+    case LoraModule::Query: return {(text.glimmer ? 1 : 2) * text.attention->query_width(), hidden};
     case LoraModule::Key:
     case LoraModule::Value: return {text.attention->key_width(), hidden};
     case LoraModule::Output: return {hidden, text.attention->query_width()};
@@ -180,6 +181,9 @@ LoraAdapter load_lora_adapter(const LoraSource& source, const TextConfig& text) 
         error.require(!dense_module(parsed.module) || !moe,
                       where + "a dense MLP projection; this is a MoE model (only mlp.shared_expert.down_proj "
                               "has a LoRA route there)");
+        error.require(!text.glimmer || (parsed.module != LoraModule::Gate && parsed.module != LoraModule::Up),
+                      where + "the MLP's gate/up projection, which has no LoRA route on Muse Glimmer (it runs "
+                              "inside the fused SwiGLU kernel; q/k/v/o_proj and down_proj are supported)");
         error.require(parsed.module != LoraModule::SharedDown || moe,
                       where + "a shared expert; this is a dense model");
         Halves& halves = found[{parsed.layer, parsed.module}];

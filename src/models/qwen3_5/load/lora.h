@@ -10,7 +10,9 @@
 //   mlp.gate_proj, up_proj, down_proj          the MLP of a dense model
 //   mlp.shared_expert.down_proj                the always-on shared expert of a MoE model
 // q_proj's rows interleave each head's query rows with that head's output-gate rows; the model
-// keeps them as two projections, so its B is split the same way (lora_split_query_gate). The shared
+// keeps them as two projections, so its B is split the same way (lora_split_query_gate). Muse Glimmer
+// takes q/k/v/o_proj and down_proj: its q_proj holds query rows only, its gate is another module, and
+// gate_proj/up_proj are refused (the unfused MLP route would need a second activation plane). The shared
 // expert's update passes through the expert's sigmoid gate, as its own output does. The other GDN
 // projections, the routed experts, the shared expert's gate/up, embedding, head, Vision and MTP
 // targets are refused, as are PEFT variants that change the formula (DoRA, rank/alpha patterns,

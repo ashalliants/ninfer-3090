@@ -1,4 +1,5 @@
 #include "ninfer/ops/kv_cache_append.h"
+#include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
@@ -1029,11 +1030,11 @@ int full_append_case(int kv_heads, KvCacheStorage storage, int tokens = 3) {
     return failures;
 }
 
-std::size_t input_index(int d, int head, int token) {
+std::size_t input_index(int d, int head, int token, int heads = kKVHeads) {
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kHeadDim) *
                (static_cast<std::size_t>(head) +
-                static_cast<std::size_t>(kKVHeads) * static_cast<std::size_t>(token));
+                static_cast<std::size_t>(heads) * static_cast<std::size_t>(token));
 }
 
 std::size_t cyclic_cache_index(int d, int head, int slot, int capacity) {
@@ -1077,13 +1078,14 @@ void append_oracle(std::vector<std::uint16_t>& cache_k, std::vector<std::uint16_
                    const std::vector<std::uint16_t>& input_k,
                    const std::vector<std::uint16_t>& input_v,
                    const std::vector<std::int32_t>& positions, int commit_count, bool cyclic,
-                   const std::vector<std::int32_t>& mapping, int cyclic_capacity = 0) {
+                   const std::vector<std::int32_t>& mapping, int cyclic_capacity = 0,
+                   int heads = kKVHeads) {
     for (int token = 0; token < commit_count; ++token) {
         const int position = positions[static_cast<std::size_t>(token)];
         const int slot     = cyclic ? position % cyclic_capacity : 0;
-        for (int head = 0; head < kKVHeads; ++head) {
+        for (int head = 0; head < heads; ++head) {
             for (int d = 0; d < kHeadDim; ++d) {
-                const auto src = input_index(d, head, token);
+                const auto src = input_index(d, head, token, heads);
                 const auto dst = cyclic ? cyclic_cache_index(d, head, slot, cyclic_capacity)
                                         : paged_cache_index(d, head, position, mapping);
                 cache_k[dst]   = input_k[src];
@@ -1094,13 +1096,13 @@ void append_oracle(std::vector<std::uint16_t>& cache_k, std::vector<std::uint16_
 }
 
 PagedKVBatchLayerView paged_view(GuardedDeviceBuffer& k, GuardedDeviceBuffer& v,
-                                 DeviceBuffer& block_table, int table_rows = 1) {
+                                 DeviceBuffer& block_table, int table_rows = 1, int heads = kKVHeads) {
     return {
-        .k_pages      = Tensor(k.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, kKVHeads}),
-        .v_pages      = Tensor(v.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, kKVHeads}),
+        .k_pages      = Tensor(k.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, heads}),
+        .v_pages      = Tensor(v.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, heads}),
         .block_tables = Tensor(block_table.p, DType::I32, {kLogicalPages, table_rows}),
         .head_dim     = kHeadDim,
-        .num_kv_heads = kKVHeads,
+        .num_kv_heads = heads,
         .storage      = KvCacheStorage::BFloat16,
     };
 }
@@ -1270,12 +1272,12 @@ int cyclic_graph_replay_case(int capacity, int tokens) {
     return failures;
 }
 
-int paged_graph_replay_case() {
-    constexpr int tokens          = 16;
-    constexpr int first_position  = 60;
-    const std::size_t input_count = static_cast<std::size_t>(kHeadDim) * kKVHeads * tokens;
+int paged_graph_replay_case(int heads) {
+    constexpr int tokens          = 19;
+    constexpr int first_position  = 61;
+    const std::size_t input_count = static_cast<std::size_t>(kHeadDim) * heads * tokens;
     const std::size_t cache_count =
-        static_cast<std::size_t>(kHeadDim) * kPage * kKVHeads * kPhysicalPages;
+        static_cast<std::size_t>(kHeadDim) * kPage * heads * kPhysicalPages;
     const auto host_k    = patterned_bits(input_count, 0x12345678u);
     const auto host_v    = finite_patterned_bf16_bits(input_count, 0x87654321u);
     const auto initial_k = patterned_bits(cache_count, 0xabcdef01u);
@@ -1291,12 +1293,12 @@ int paged_graph_replay_case() {
     DeviceBuffer d_table     = to_device<std::int32_t>({0, 1, 2});
     GuardedDeviceBuffer cache_k(cache_count * sizeof(std::uint16_t));
     GuardedDeviceBuffer cache_v(cache_count * sizeof(std::uint16_t));
-    Tensor k(d_k.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
-    Tensor v(d_v.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
+    Tensor k(d_k.p, DType::BF16, {kHeadDim, heads, tokens, 1});
+    Tensor v(d_v.p, DType::BF16, {kHeadDim, heads, tokens, 1});
     Tensor position_tensor(d_positions.p, DType::I32, {tokens, 1});
     Tensor count_tensor(d_count.p, DType::I32, {1});
     Tensor row_tensor(d_row.p, DType::I32, {1});
-    auto cache = paged_view(cache_k, cache_v, d_table);
+    auto cache = paged_view(cache_k, cache_v, d_table, 1, heads);
 
     cudaStream_t stream        = nullptr;
     cudaGraph_t graph          = nullptr;
@@ -1330,9 +1332,9 @@ int paged_graph_replay_case() {
         auto expected_k = initial_k;
         auto expected_v = initial_v;
         append_oracle(expected_k, expected_v, host_k, host_v, positions, commit_count, false,
-                      mapping);
+                      mapping, 0, heads);
         const std::string label =
-            "kv_cache_append_prefix paged graph C=" + std::to_string(commit_count);
+            "kv_cache_append_prefix paged graph H=" + std::to_string(heads) + " C=" + std::to_string(commit_count);
         failures +=
             verify_exact((label + " cache k").c_str(),
                          from_device<std::uint16_t>(cache_k.data(), cache_count), expected_k);
@@ -1351,7 +1353,7 @@ int paged_graph_replay_case() {
     return failures;
 }
 
-int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
+int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow, int heads = kKVHeads) {
     constexpr int tokens = 3;
     constexpr int batch  = 2;
     const std::vector<std::int32_t> counts{1, 3};
@@ -1364,8 +1366,8 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
                                            6,
                                            7}
                : std::vector<std::int32_t>{63, 64, 65, 5, 6, 7};
-    const std::size_t row_input_count  = static_cast<std::size_t>(kHeadDim) * kKVHeads * tokens;
-    const std::size_t lane_cache_count = static_cast<std::size_t>(kHeadDim) * kKVHeads *
+    const std::size_t row_input_count  = static_cast<std::size_t>(kHeadDim) * heads * tokens;
+    const std::size_t lane_cache_count = static_cast<std::size_t>(kHeadDim) * heads *
                                          (cyclic ? cyclic_capacity : kPage * kPhysicalPages);
     const auto host_k    = patterned_bits(row_input_count * batch, 0x31415926u);
     const auto host_v    = finite_patterned_bf16_bits(row_input_count * batch, 0x27182818u);
@@ -1383,10 +1385,10 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
                                  (selectors[static_cast<std::size_t>(b)] + 1) * kLogicalPages));
         for (int token = 0; token < counts[static_cast<std::size_t>(b)]; ++token) {
             const int position = positions[static_cast<std::size_t>(b * tokens + token)];
-            for (int head = 0; head < kKVHeads; ++head) {
+            for (int head = 0; head < heads; ++head) {
                 for (int d = 0; d < kHeadDim; ++d) {
                     const std::size_t src =
-                        static_cast<std::size_t>(b) * row_input_count + input_index(d, head, token);
+                        static_cast<std::size_t>(b) * row_input_count + input_index(d, head, token, heads);
                     const std::size_t dst =
                         cyclic ? static_cast<std::size_t>(selectors[static_cast<std::size_t>(b)]) *
                                          lane_cache_count +
@@ -1411,8 +1413,8 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
     cache_k.copy_from_host(initial_k.data(), cache_k.bytes());
     cache_v.copy_from_host(initial_v.data(), cache_v.bytes());
 
-    Tensor k(d_k.p, DType::BF16, {kHeadDim, kKVHeads, tokens, batch});
-    Tensor v(d_v.p, DType::BF16, {kHeadDim, kKVHeads, tokens, batch});
+    Tensor k(d_k.p, DType::BF16, {kHeadDim, heads, tokens, batch});
+    Tensor v(d_v.p, DType::BF16, {kHeadDim, heads, tokens, batch});
     Tensor position_tensor(d_positions.p, DType::I32, {tokens, batch});
     Tensor count_tensor(d_counts.p, DType::I32, {batch});
     Tensor selector_tensor(d_selectors.p, DType::I32, {batch});
@@ -1422,13 +1424,13 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
                                     cyclic_view(cache_k, cache_v, cyclic_capacity, batch), nullptr);
     } else {
         ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, selector_tensor, envelope,
-                                    paged_view(cache_k, cache_v, d_tables, batch), nullptr);
+                                    paged_view(cache_k, cache_v, d_tables, batch, heads), nullptr);
     }
     cuda_synchronize();
 
     const std::string label =
         std::string("kv_cache_append_prefix B=2 ") +
-        (cyclic ? "cyclic lanes capacity=" + std::to_string(cyclic_capacity) : "paged rows");
+        (cyclic ? "cyclic lanes capacity=" + std::to_string(cyclic_capacity) : "paged rows H=" + std::to_string(heads));
     int failures =
         verify_exact((label + " k").c_str(),
                      from_device<std::uint16_t>(cache_k.data(), expected_k.size()), expected_k);
@@ -1679,6 +1681,206 @@ int cyclic_variable_prefix_tests() {
 }
 
 
+// Regression for the D128/Kv8 (Nanbeige) full-append dispatch: both detail launchers used to
+// fall through to the D256/Kv2 writers for 8-head inputs, striding 256 over 128-wide rows
+// (wrong cache rows written, half the heads never written). The batch launcher is the
+// production width>256 path; the non-batch launcher shares launch_full. Exact-copy oracle
+// over a page-crossing token span with a permuted block table, plus unsupported geometries
+// that must throw instead of reaching a D256 writer.
+int d128_kv8_append_case(bool batch, bool masked) {
+    constexpr int tokens         = 130;
+    constexpr int first_position = 63;
+    const int logical_pages      = (first_position + tokens + kPage - 1) / kPage;
+    const int physical_pages     = 2 * logical_pages + 1;
+    std::vector<std::int32_t> mapping(static_cast<std::size_t>(logical_pages));
+    for (int page = 0; page < logical_pages; ++page) {
+        mapping[static_cast<std::size_t>(page)] = 2 * page + 1;
+    }
+    std::vector<std::int32_t> positions(static_cast<std::size_t>(tokens));
+    for (int token = 0; token < tokens; ++token) {
+        positions[static_cast<std::size_t>(token)] = first_position + token;
+    }
+    const std::size_t input_count = static_cast<std::size_t>(kHeadDim) * kKVHeads * tokens;
+    const auto seed_offset        = static_cast<std::uint32_t>((batch ? 1 : 0) + (masked ? 2 : 0));
+    const auto input_k            = patterned_bits(input_count, 0x128008u + seed_offset);
+    const auto input_v            = patterned_bits(input_count, 0x128108u + seed_offset);
+    const std::size_t cache_count =
+        static_cast<std::size_t>(kHeadDim) * kPage * kKVHeads * physical_pages;
+    const auto initial_k = patterned_bits(cache_count, 0xabcdef01u);
+    const auto initial_v = patterned_bits(cache_count, 0x10fedcbau);
+    auto expected_k      = initial_k;
+    auto expected_v      = initial_v;
+    for (int token = 0; token < tokens; ++token) {
+        const int position = positions[static_cast<std::size_t>(token)];
+        const int page     = mapping[static_cast<std::size_t>(position / kPage)];
+        for (int head = 0; head < kKVHeads; ++head) {
+            for (int d = 0; d < kHeadDim; ++d) {
+                const auto source = static_cast<std::size_t>(d) +
+                                    static_cast<std::size_t>(kHeadDim) *
+                                        (static_cast<std::size_t>(head) +
+                                         static_cast<std::size_t>(kKVHeads) * token);
+                const auto target =
+                    full_cache_index(kHeadDim, d, head, position, page, kKVHeads);
+                expected_k[target] = input_k[source];
+                expected_v[target] = input_v[source];
+            }
+        }
+    }
+
+    DeviceBuffer d_k         = to_device(input_k);
+    DeviceBuffer d_v         = to_device(input_v);
+    DeviceBuffer d_positions = to_device(positions);
+    DeviceBuffer d_mapping   = to_device(mapping);
+    DeviceBuffer d_rows      = to_device(std::vector<std::int32_t>{0});
+    DeviceBuffer d_valid     = to_device(std::vector<std::int32_t>{tokens});
+    GuardedDeviceBuffer cache_k(cache_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer cache_v(cache_count * sizeof(std::uint16_t));
+    cache_k.copy_from_host(initial_k.data(), initial_k.size() * sizeof(std::uint16_t));
+    cache_v.copy_from_host(initial_v.data(), initial_v.size() * sizeof(std::uint16_t));
+
+    Tensor k(d_k.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
+    Tensor v(d_v.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
+    Tensor position_tensor(d_positions.p, DType::I32, {tokens});
+    if (batch) {
+        PagedKVBatchLayerView cache{
+            .k_pages = Tensor(cache_k.data(), DType::BF16,
+                              {kHeadDim, kPage, kKVHeads, physical_pages}),
+            .v_pages = Tensor(cache_v.data(), DType::BF16,
+                              {kHeadDim, kPage, kKVHeads, physical_pages}),
+            .block_tables = Tensor(d_mapping.p, DType::I32, {logical_pages, 1}),
+            .head_dim     = kHeadDim,
+            .num_kv_heads = kKVHeads,
+            .storage      = KvCacheStorage::BFloat16,
+        };
+        Tensor valid_columns = masked ? Tensor(d_valid.p, DType::I32, {1}) : Tensor{};
+        Tensor table_rows(d_rows.p, DType::I32, {1});
+        ops::detail::kv_cache_append_batch_launch(k, v, position_tensor, valid_columns, table_rows,
+                                                 cache, nullptr);
+    } else {
+        PagedKVLayerView cache{
+            .k_pages = Tensor(cache_k.data(), DType::BF16,
+                              {kHeadDim, kPage, kKVHeads, physical_pages}),
+            .v_pages = Tensor(cache_v.data(), DType::BF16,
+                              {kHeadDim, kPage, kKVHeads, physical_pages}),
+            .block_table  = Tensor(d_mapping.p, DType::I32, {logical_pages}),
+            .head_dim     = kHeadDim,
+            .num_kv_heads = kKVHeads,
+            .storage      = KvCacheStorage::BFloat16,
+        };
+        ops::detail::kv_cache_append_launch(k, v, position_tensor, cache, nullptr);
+    }
+    cuda_synchronize();
+
+    const std::string label = std::string("kv_cache_append D128/Kv8 bf16 ") +
+                              (batch ? (masked ? "batch masked" : "batch") : "non-batch");
+    int failures = 0;
+    failures += verify_exact((label + " k").c_str(),
+                             from_device<std::uint16_t>(cache_k.data(), cache_count), expected_k);
+    failures += verify_exact((label + " v").c_str(),
+                             from_device<std::uint16_t>(cache_v.data(), cache_count), expected_v);
+    failures += verify_exact((label + " input k unchanged").c_str(),
+                             from_device<std::uint16_t>(d_k, input_count), input_k);
+    failures += verify_exact((label + " input v unchanged").c_str(),
+                             from_device<std::uint16_t>(d_v, input_count), input_v);
+    failures += cache_k.verify_guards((label + " k guards").c_str());
+    failures += cache_v.verify_guards((label + " v guards").c_str());
+    return failures;
+}
+
+int unsupported_append_geometry_case() {
+    constexpr int tokens = 3;
+    // Buffers sized for the D256 writers these geometries used to fall through to, so a
+    // missing throw is a clean failure here rather than an out-of-bounds write.
+    const std::size_t input_count = static_cast<std::size_t>(kFullHeadDim) * kKVHeads * tokens;
+    const auto input              = patterned_bits(input_count, 0xbad128u);
+    const std::size_t cache_count = static_cast<std::size_t>(kFullHeadDim) * kPage * kKVHeads;
+    const std::size_t scale_count = static_cast<std::size_t>(kPage) * kKVHeads;
+    DeviceBuffer d_k              = to_device(input);
+    DeviceBuffer d_v              = to_device(input);
+    DeviceBuffer d_positions      = to_device(std::vector<std::int32_t>{0, 1, 2});
+    DeviceBuffer d_mapping        = to_device(std::vector<std::int32_t>{0});
+    DeviceBuffer d_rows           = to_device(std::vector<std::int32_t>{0});
+    GuardedDeviceBuffer cache_k(cache_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer cache_v(cache_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer scale_k(scale_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer scale_v(scale_count * sizeof(std::uint16_t));
+    Tensor positions(d_positions.p, DType::I32, {tokens});
+    Tensor table_rows(d_rows.p, DType::I32, {1});
+
+    const auto batch_cache = [&](KvCacheStorage storage) {
+        return PagedKVBatchLayerView{
+            .k_pages = Tensor(cache_k.data(), DType::BF16, {kFullHeadDim, kPage, kKVHeads, 1}),
+            .v_pages = Tensor(cache_v.data(), DType::BF16, {kFullHeadDim, kPage, kKVHeads, 1}),
+            .k_scale_pages = Tensor(scale_k.data(), DType::FP16, {1, kPage, kKVHeads, 1}),
+            .v_scale_pages = Tensor(scale_v.data(), DType::FP16, {1, kPage, kKVHeads, 1}),
+            .block_tables  = Tensor(d_mapping.p, DType::I32, {1, 1}),
+            .head_dim      = kHeadDim,
+            .num_kv_heads  = kKVHeads,
+            .storage       = storage,
+        };
+    };
+    const auto cache = [&](KvCacheStorage storage) {
+        return PagedKVLayerView{
+            .k_pages = Tensor(cache_k.data(), DType::BF16, {kFullHeadDim, kPage, kKVHeads, 1}),
+            .v_pages = Tensor(cache_v.data(), DType::BF16, {kFullHeadDim, kPage, kKVHeads, 1}),
+            .k_scale_pages = Tensor(scale_k.data(), DType::FP16, {1, kPage, kKVHeads, 1}),
+            .v_scale_pages = Tensor(scale_v.data(), DType::FP16, {1, kPage, kKVHeads, 1}),
+            .block_table   = Tensor(d_mapping.p, DType::I32, {1}),
+            .head_dim      = kHeadDim,
+            .num_kv_heads  = kKVHeads,
+            .storage       = storage,
+        };
+    };
+
+    int failures            = 0;
+    const auto expect_throw = [&](const char* label, auto&& call) {
+        try {
+            call();
+            cuda_synchronize();
+            std::cerr << label << ": expected std::invalid_argument, launched instead\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {
+        }
+    };
+    // D128/Kv2 BF16 is Glimmer's supported geometry; D128 with a quantized D256 storage is not.
+    expect_throw("kv_cache_append_batch_launch D128/Kv2 fp8", [&] {
+        Tensor k(d_k.p, DType::BF16, {kHeadDim, 2, tokens, 1});
+        Tensor v(d_v.p, DType::BF16, {kHeadDim, 2, tokens, 1});
+        ops::detail::kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows,
+                                                 batch_cache(KvCacheStorage::Fp8E4M3Row256),
+                                                 nullptr);
+    });
+    expect_throw("kv_cache_append_batch_launch D128/Kv8 fp8", [&] {
+        Tensor k(d_k.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
+        Tensor v(d_v.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
+        ops::detail::kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows,
+                                                 batch_cache(KvCacheStorage::Fp8E4M3Row256),
+                                                 nullptr);
+    });
+    expect_throw("kv_cache_append_launch D256/Kv8 bf16", [&] {
+        Tensor k(d_k.p, DType::BF16, {kFullHeadDim, kKVHeads, tokens, 1});
+        Tensor v(d_v.p, DType::BF16, {kFullHeadDim, kKVHeads, tokens, 1});
+        ops::detail::kv_cache_append_launch(k, v, positions, cache(KvCacheStorage::BFloat16),
+                                           nullptr);
+    });
+    expect_throw("kv_cache_append_launch D128/Kv4 bf16", [&] {
+        Tensor k(d_k.p, DType::BF16, {kHeadDim, 4, tokens, 1});
+        Tensor v(d_v.p, DType::BF16, {kHeadDim, 4, tokens, 1});
+        ops::detail::kv_cache_append_launch(k, v, positions, cache(KvCacheStorage::BFloat16),
+                                           nullptr);
+    });
+    return failures;
+}
+
+int d128_kv8_append_tests() {
+    int failures = 0;
+    failures += d128_kv8_append_case(false, false);
+    failures += d128_kv8_append_case(true, false);
+    failures += d128_kv8_append_case(true, true);
+    failures += unsupported_append_geometry_case();
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1689,8 +1891,10 @@ int main(int argc, char** argv) {
 
     const bool nvfp4_only = argc == 2 && std::string_view(argv[1]) == "--nvfp4-only";
     const bool k8v4_only  = argc == 2 && std::string_view(argv[1]) == "--k8v4-only";
-    if (argc != 1 && !nvfp4_only && !k8v4_only) {
-        std::cerr << "usage: ninfer_kv_cache_append_test [--nvfp4-only|--k8v4-only]\n";
+    const bool d128_only  = argc == 2 && std::string_view(argv[1]) == "--d128-kv8-only";
+    if (argc != 1 && !nvfp4_only && !k8v4_only && !d128_only) {
+        std::cerr << "usage: ninfer_kv_cache_append_test "
+                     "[--nvfp4-only|--k8v4-only|--d128-kv8-only]\n";
         return 2;
     }
 
@@ -1706,6 +1910,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << (nvfp4_only ? "nvfp4" : "k8v4") << " kv_cache_append independent: PASS\n";
+        return 0;
+    }
+
+    failures += d128_kv8_append_tests();
+    if (d128_only) {
+        if (failures != 0) {
+            std::cerr << "d128-kv8 kv_cache_append failures=" << failures << '\n';
+            return 1;
+        }
+        std::cout << "d128-kv8 kv_cache_append: PASS\n";
         return 0;
     }
 
@@ -1747,9 +1961,11 @@ int main(int argc, char** argv) {
                          true, {}, kDFlash2Window, kDFlash2Window);
     failures += cyclic_graph_replay_case(kDFlashWindow, 16);
     failures += cyclic_graph_replay_case(kDFlash2Window, 8);
-    failures += paged_graph_replay_case();
+    failures += paged_graph_replay_case(8);
+    failures += paged_graph_replay_case(2);
     failures += batch_selector_case(true, kDFlashWindow);
     failures += batch_selector_case(false);
+    failures += batch_selector_case(false, 0, 2);
     failures += cyclic_decode_batch_case(kDFlashWindow);
     failures += cyclic_decode_batch_case(kDFlash2Window);
     failures += cyclic_variable_prefix_tests();

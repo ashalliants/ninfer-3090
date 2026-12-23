@@ -79,8 +79,8 @@ ninfer_bench --weights <artifact.ninfer>
           [--grammar-file <path> | --json-schema-file <path> | --json-object | --regex <pattern> | --choice <text> ...]
           [--mixed-constraints]
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
-          [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4>]
-          [--spec <mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft]
+          [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4|k8i4>]
+          [--spec <none|mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
 ninfer_bench --preset community-1 --weights <artifact.ninfer> --submitter <name> [--device <id>]
@@ -97,7 +97,7 @@ Example:
   -p 512,2048 -n 128 -pg '2048,128' -r 5 --warmup 1
 ```
 
-Select a backend with `--spec mtp|dflash|dflash2 --draft-tokens K` (K=1..15 for every backend);
+Select a backend with `--spec mtp|dflash|dflash2 --draft-tokens K` (K=1..15 for every backend); `--spec none`, the default, drafts nothing;
 `--lm-head-draft` selects the optimized proposal head. CUDA Graph decode is
 enabled by default.
 
@@ -760,6 +760,18 @@ Ops, `--execution graph --cache warm --graph-calls 32` captures 32 consecutive c
 submission gaps. Reported times are normalized per Op, and the CSV records `graph_calls`. Repeated
 append calls overwrite the same positions with identical values; this is a warm Op measurement,
 not 32 speculative rounds. Cold measurements require one call per graph.
+
+`--geometry d128-h32-kv2` and `d128-h32-kv2-swa2048` run Muse Glimmer 1.5's [128,32,2] profile
+(scale 3.87/sqrt(128), BF16 KV only, so they require `--kv-dtype bf16`): its global layers and its
+sliding-window layers (window 2048). `all` keeps the two D256 geometries. Under the window the
+modeled bytes, FLOPs and unique KV count only the keys inside each query's window.
+
+```bash
+./build/bench/ninfer_benches ninfer_causal_softmax_attention_bench \
+  --entry append --geometry d128-h32-kv2-swa2048 --kv-dtype bf16 --batch 1 \
+  --tokens 1,4,16 --context 1024,8192,131072 --mapping fragmented \
+  --execution graph --cache cold --warmup 10 --repeat 61
+```
 
 `--envelope-max N` uses a fixed `[1,N]` execution envelope while actual contexts vary; N must
 cover every visible row. The default uses the exact visible length. CSV rows record both bounds,

@@ -18,6 +18,7 @@
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/attention_key_mass.h"
 #include "ninfer/ops/attn_input_proj.h"
@@ -40,6 +41,7 @@
 #include "ninfer/ops/mtp_pack.h"
 #include "ninfer/ops/position.h"
 #include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/glimmer.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sparse_moe.h"
@@ -242,7 +244,7 @@ void DFlashFeatureSink::consume_prefill_chunk(std::int32_t tokens, bool rewrite_
 
 TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weights,
                          WorkspaceArena& work, qwen3_5::PagedKVCacheView kv,
-                         LinearAttentionStatePool& state, qwen3_5::RoundState& io,
+                         LinearAttentionStatePool* state, qwen3_5::RoundState& io,
                          Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                          std::uint32_t text_kv_base, qwen3_5::PagedKVCacheView mtp_kv,
                          const qwen3_5::PagedKVCache* batch_text_kv,
@@ -277,8 +279,8 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
 TextContext::~TextContext() = default;
 
 void TextContext::set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot) {
-    if (source_slot < 0 || source_slot >= state_.slot_count() || destination_slot < 0 ||
-        destination_slot >= state_.slot_count()) {
+    const std::int32_t slots = state_ != nullptr ? state_->slot_count() : std::numeric_limits<std::int32_t>::max();
+    if (source_slot < 0 || source_slot >= slots || destination_slot < 0 || destination_slot >= slots) {
         throw std::invalid_argument("TextContext Linear Attention slots are invalid");
     }
     linear_state_source_slot_      = source_slot;
@@ -724,10 +726,11 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
 
         Tensor x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), batch});
         embed_tokens(ids, *embed_, x, stream);
+        glimmer_embedding_norm(x, stream);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, hidden, stream);
-        project(hidden, *lm_head_, logits, work_, stream);
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, hidden, stream);
+        project_logits(hidden, *lm_head_, config_, logits, work_, stream);
         if (tripwire_ != nullptr) {
             tripwire_->probe(hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
             tripwire_->probe(logits, tripwire_site(TripwireProbe::FinalLogits), stream);
@@ -782,6 +785,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor x        = work_.alloc(DType::BF16, {dimension(config_.hidden_size), columns});
         Tensor flat_ids = ids.view({columns});
         embed_tokens(flat_ids, *embed_, x, stream);
+        glimmer_embedding_norm(x, stream);
         if constexpr (Tap::enabled) { tap.begin(x); }
         run_layers(x, Phase::Verify, tap);
         if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
@@ -790,8 +794,8 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_hidden = hidden.view({dimension(config_.hidden_size), columns});
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, flat_hidden, stream);
-        project(flat_hidden, *lm_head_, flat_logits, work_, stream);
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, flat_hidden, stream);
+        project_logits(flat_hidden, *lm_head_, config_, flat_logits, work_, stream);
         if (tripwire_ != nullptr) {
             tripwire_->probe(flat_hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
             tripwire_->probe(flat_logits, tripwire_site(TripwireProbe::FinalLogits), stream);
@@ -886,16 +890,21 @@ ops::LoraColumns TextContext::lora_columns(std::int32_t columns) const {
 }
 
 TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters& w, Tensor& x,
-                                                          bool prefill) {
+                                                          bool prefill, int layer) {
     const auto& p  = std::get<AttentionParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
 
     const auto projection        = workspace::text_attention_projection(work_, config_, T);
-    Tensor h                     = projection.hidden;
+    if (config_.glimmer && glimmer_hidden_.data == nullptr) {
+        throw std::logic_error("Glimmer attention inputs run inside a layer loop (GlimmerLoop)");
+    }
+    Tensor h                     = config_.glimmer ? glimmer_hidden_.view({x.ne[0], T}) : projection.hidden;
     const Tensor& input_signs    = projection_signs(p.projection);
     const InputBasis input_basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
-    if (input_basis == InputBasis::Rotated) {
+    if (config_.glimmer && glimmer_hidden_normed_) {
+        glimmer_hidden_normed_ = false; // the previous FFN's post-norm wrote this layer's input norm
+    } else if (input_basis == InputBasis::Rotated) {
         ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s);
     } else {
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
@@ -925,25 +934,39 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
                                        dimension(config_.attention->num_attention_heads), T});
     Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
                                              dimension(config_.attention->num_key_value_heads), T});
-    ops::rmsnorm(q, p.query_norm, config_.rms_norm_eps, true, qn, s);
-    ops::rmsnorm(k, p.key_norm, config_.rms_norm_eps, true, kn, s);
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+    if (config_.glimmer) {
+        // Weightless query/key norms; the query's 3.87 is in attention_scale(). Only sliding layers rotate,
+        // the whole head, at the text positions (Glimmer has no Vision, so they are one plane of T).
+        if (layer < 0) { throw std::logic_error("Glimmer attention inputs need their layer"); }
+        const Tensor positions = rope_for_op.view({T});
+        const bool rotate      = config_.glimmer->sliding.at(static_cast<std::size_t>(layer));
+        ops::qk_rms_normalize_rope(q, k, rotate ? &positions : nullptr, config_.glimmer->rope_theta,
+                                   config_.rms_norm_eps, qn, kn, s);
+        return {.gate = gate, .value = v, .query = qn, .key = kn, .attention = results.attention,
+                .output = results.output};
+    }
+    ops::rmsnorm(q, p.query_norm, config_.rms_norm_eps, true, qn, s);
+    ops::rmsnorm(k, p.key_norm, config_.rms_norm_eps, true, kn, s);
     text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
     return {.gate = gate, .value = v, .query = qn, .key = kn, .attention = results.attention};
 }
 
 void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase ph) {
     const int T                  = x.ne[1];
-    const AttentionInputs inputs = attention_inputs(w, x, ph == Phase::Prefill);
+    const AttentionInputs inputs = attention_inputs(w, x, ph == Phase::Prefill, fidx);
     Tensor a = inputs.attention.view({dimension(config_.attention->head_dim),
                                       dimension(config_.attention->num_attention_heads), T});
-    attention_core(fidx, inputs.query, inputs.key, inputs.value, a);
-    attention_output(w, inputs.gate, a, x, ph);
+    const auto& projection = std::get<AttentionParameters>(w.mixer).output;
+    const Tensor* gate = rotated(projection.hadamard_signs) ? nullptr : &inputs.gate;
+    const bool gated = attention_core(fidx, inputs.query, inputs.key, inputs.value, a, gate);
+    attention_output(w, gated ? Tensor{} : inputs.gate, a, x, ph, inputs.output);
 }
 
-void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a) {
+bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                 const Tensor* gate) {
     const int T = qn.ne[2];
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
@@ -952,18 +975,20 @@ void TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     if (parameters_.value_mean_capture != nullptr) {
         parameters_.value_mean_capture->add(layer, v, ctx_.stream);
     }
-    // KV value centring (execution/value_centring.h): the cache stores v - mu, and the output gets
-    // mu back. Every attention route reads the new tokens' values from what it stored, so the
-    // output is the attention of the stored values, plus mu.
+    // KV value centring (execution/value_centring.h): the cache stores H (v - mu), and the
+    // output is mapped back by H and + mu. Every attention route reads the new tokens' values from
+    // what it stored, so its output is the attention of the stored values.
     const ValueCentring* centring = parameters_.value_centring.get();
     const bool centred            = centring != nullptr && centring->centres(layer);
     if (centred) { centre_values(*centring, layer, v, ctx_.stream); }
-    attention_core_cached(fidx, qn, kn, v, a, T);
+    // Centring must be undone before gating.
+    const bool gated = attention_core_cached(fidx, qn, kn, v, a, T, centred ? nullptr : gate);
     if (centred) { restore_output(*centring, layer, a, ctx_.stream); }
+    return gated;
 }
 
-void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
-                                        int T) {
+bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v, Tensor a,
+                                        int T, const Tensor* gate) {
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
     const Tensor& kv_table_rows =
@@ -987,37 +1012,78 @@ void TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const ops::CausalAttentionTree tree{active_tree_masks_ != nullptr ? *active_tree_masks_
+                                                                          : Tensor{}};
+        const auto cache = batch_text_kv_->batch_layer_view(fidx);
+        if (kCardProfile.gated_attention_decode && gate && T == 1 &&
+            active_tree_masks_ == nullptr && attention_window(fidx) == 0 &&
+            q_batch.ne[0] == 128 && q_batch.ne[1] == 32 && k_batch.ne[1] == 2 &&
+            cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            active_causal_attention_envelope_->max_visible_keys <= 8192) {
+            ops::gated_attention_decode(q_batch, k_batch, v_batch, *gate, position_batch, valid,
+                                        kv_table_rows, attention_scale(), cache,
+                                        *active_causal_attention_envelope_, work_, a_batch,
+                                        ctx_.execution_view());
+            return true;
+        }
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
+            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)}, tree,
+            cache, *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
+        if (active_tree_masks_ != nullptr) {
+            throw std::logic_error("tree verification needs a sequence batch binding");
+        }
         ops::causal_softmax_attention(
             qn, kn, v, cache_positions, Tensor{}, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+            attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)},
             batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
             ctx_.execution_view());
     }
+    return false;
 }
 
 void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor a, Tensor& x,
-                                   Phase ph) {
+                                   Phase ph, Tensor output) {
     const auto& p  = std::get<AttentionParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
     Tensor gated   = a.view({dimension(config_.attention->query_width()), T});
+    if (config_.glimmer) {
+        // Gate, project, then the attention-output norm joins the residual (no rotation).
+        if (output.data == nullptr || output.ne[0] != x.ne[0] || output.ne[1] != T) {
+            throw std::logic_error("Glimmer attention output needs its projection root");
+        }
+        if (gate.data) { ops::sigmoid_mul(gate, a, s); }
+        {
+            auto scope = work_.scope();
+            ops::linear(gated, p.output.weight, output,
+                        ph == Phase::Prefill ? ops::prefill_phase_policy(p.output.policy) : p.output.policy,
+                        work_, s);
+        }
+        // An adapter updates the projection, so it goes in before the post-norm.
+        if (const LoraBlock* lora = lora_block()) {
+            std::array<Tensor, 1> projected{output};
+            apply_lora_site(lora->mixer_output, gated, projected, lora_columns(T), work_, s);
+        }
+        // The post-norm joins the residual and writes the FFN's pre-norm in the same pass.
+        Tensor h = glimmer_hidden_.view({x.ne[0], T});
+        ops::rmsnorm_residual_add_rmsnorm(output, w.attention_output_norm, config_.glimmer->post_norm_eps, x,
+                                          w.post_attention_norm, config_.rms_norm_eps, h, s);
+        return;
+    }
     if (rotated(p.output.hadamard_signs)) {
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
         project_add(gated, p.output, x, work_, s, InputBasis::Rotated, ph == Phase::Prefill);
     } else {
-        ops::sigmoid_mul(gate, a, s);
+        if (gate.data) { ops::sigmoid_mul(gate, a, s); }
         project_add(gated, p.output, x, work_, s, InputBasis::Primal, ph == Phase::Prefill);
     }
     if (const LoraBlock* lora = lora_block()) {
@@ -1286,8 +1352,85 @@ ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
                                                  : ops::SparseMoeHints{};
 }
 
+void TextContext::glimmer_embedding_norm(Tensor& x, cudaStream_t stream) const {
+    if (config_.glimmer) { ops::rms_normalize(x, config_.rms_norm_eps, x, stream); }
+}
+
+float TextContext::attention_scale() const {
+    const double scale = 1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim));
+    return static_cast<float>(config_.glimmer ? scale * config_.glimmer->qk_scale_factor : scale);
+}
+
+// `layer` is the compact attention index; every Glimmer layer is an attention layer, so it is the text layer.
+std::uint32_t TextContext::attention_window(int layer) const {
+    return config_.glimmer && config_.glimmer->sliding.at(static_cast<std::size_t>(layer))
+               ? config_.glimmer->sliding_window
+               : 0;
+}
+
+void TextContext::glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
+                                   const Tensor* next_input_norm) {
+    const auto& p        = std::get<DenseParameters>(weights.ffn);
+    cudaStream_t s       = ctx_.stream;
+    const int T          = x.ne[1];
+    // attention_output's post-norm wrote this FFN's pre-norm into the loop's hidden.
+    Tensor h             = glimmer_hidden_.view({x.ne[0], T});
+    Tensor output        = workspace::glimmer_ffn_output(work_, config_, T);
+    const bool prefill   = phase == Phase::Prefill;
+    const auto& gu       = p.gate_up.weight;
+    {
+        auto scope        = work_.scope();
+        Tensor activation = work_.alloc(DType::BF16, {gu.n / 2, T});
+        {
+            auto call = work_.scope();
+            const ops::LinearPolicy gate_up_policy = phase == Phase::Verify ? p.verify_gate_up_policy
+                                                     : prefill ? ops::prefill_phase_policy(p.gate_up.policy)
+                                                               : p.gate_up.policy;
+            ops::linear_swiglu(h, gu, activation, gate_up_policy, work_, s);
+        }
+        {
+            auto call = work_.scope();
+            ops::linear(activation, p.down.weight, output,
+                        prefill ? ops::prefill_phase_policy(p.down.policy) : p.down.policy, work_, s);
+        }
+        // As in attention_output: the adapter's update goes in before the post-norm. Gate/up adapters
+        // are refused at load (load_lora_adapter), so the fused SwiGLU above always runs.
+        if (const LoraBlock* lora = lora_block()) {
+            std::array<Tensor, 1> projected{output};
+            apply_lora_site(lora->ffn_output, activation, projected, lora_columns(T), work_, s);
+        }
+    }
+    if (next_input_norm != nullptr) {
+        ops::rmsnorm_residual_add_rmsnorm(output, weights.ffn_output_norm, config_.glimmer->post_norm_eps, x,
+                                          *next_input_norm, config_.rms_norm_eps, h, s);
+        glimmer_hidden_normed_ = true;
+    } else {
+        ops::rmsnorm_residual_add(output, weights.ffn_output_norm, config_.glimmer->post_norm_eps, x, s);
+    }
+}
+
+TextContext::GlimmerLoop::GlimmerLoop(TextContext& text, WorkspaceArena& work, std::int32_t tokens)
+    : text_(text), scope_(work.scope()) {
+    text_.glimmer_hidden_        = workspace::glimmer_layer_hidden(work, text_.config_, tokens);
+    text_.glimmer_hidden_normed_ = false;
+}
+
+TextContext::GlimmerLoop::~GlimmerLoop() {
+    text_.glimmer_hidden_        = Tensor{};
+    text_.glimmer_hidden_normed_ = false;
+}
+
+const Tensor* TextContext::glimmer_next_input_norm(std::uint32_t layer, std::uint32_t run_end) const {
+    if (!config_.glimmer || layer + 1 >= run_end || parameters_.steering != nullptr) { return nullptr; }
+    return &parameters_.text.layers[layer + 1].input_norm;
+}
+
 void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
-                           const ops::SparseMoeHints& hints) {
+                           const ops::SparseMoeHints& hints, const Tensor* glimmer_next_input_norm) {
+    if (config_.glimmer) {
+        glimmer_mlp_tail(weights, x, phase, glimmer_next_input_norm);
+        return;
+    }
     Tensor h = workspace::post_mixer_hidden(work_, config_, x.ne[1]);
     if (const LoraBlock* lora = lora_block()) {
         const ops::LoraColumns columns = lora_columns(x.ne[1]);
@@ -1335,7 +1478,10 @@ TextContext::GdnShard TextContext::gdn_shard(std::uint32_t layer) const {
 }
 
 TextContext::GdnStateRef TextContext::gdn_state(std::uint32_t layer) const {
-    if (stage_runtime_ == nullptr) { return {&state_, layer}; }
+    if (stage_runtime_ == nullptr) {
+        if (state_ == nullptr) { throw std::logic_error("TextContext has no Linear Attention state"); }
+        return {state_, layer};
+    }
     const GdnShard located = gdn_shard(layer);
     return {stage_runtime_->state[located.shard], located.local};
 }
@@ -1361,6 +1507,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     if (!scout_layers_.empty() && (ph != Phase::Prefill || run_end > scout_layers_.size())) {
         throw std::logic_error("the scout's int4 layer parameters reached a non-scout pass");
     }
+    const GlimmerLoop glimmer_loop(*this, work_, x.ne[1]);
     for (std::uint32_t layer = run_begin; layer < run_end; ++layer) {
         const auto& block  = scout_layers_.empty() ? parameters_.text.layers[layer]
                                                    : scout_layers_[layer];
@@ -1398,7 +1545,8 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 // layer of a stage exactly as it is at the last layer of the model.
                 mlp_tail(block, x, ph,
                          layer + 1 < end ? next_projection_hints(static_cast<int>(layer))
-                                         : ops::SparseMoeHints{});
+                                         : ops::SparseMoeHints{},
+                         glimmer_next_input_norm(layer, run_end));
             }
             // Control vectors act on the post-layer residual stream (the block's attention and
             // MLP writes both added). The scout's int4 ranking pass runs unsteered.
@@ -1807,6 +1955,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             Tensor x = roots.residual;
             if (slice_first) {
                 embed_tokens(ids_device, *embed_, x, s);
+                glimmer_embedding_norm(x, s);
             } else {
                 // The residual stream was parked in prefill_hidden when the last slice ended.
                 Tensor parked = matrix_window(prefill_hidden_, len);
@@ -1894,7 +2043,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             Tensor xf = prefill_hidden_.data != nullptr
                             ? matrix_window(prefill_hidden_, len)
                             : work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
-            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, xf, s);
+            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer, xf, s);
 
             if (is_last) { sample_prompt_end(xf.slice(1, len - 1, 1), base_i + T); }
 
@@ -2026,7 +2175,7 @@ void TextContext::bind_state_split(std::int64_t chunk_begin, std::int32_t length
 void TextContext::sample_prompt_end(const Tensor& last_hidden, std::int32_t position) {
     cudaStream_t s = ctx_.stream;
     Tensor logits  = matrix_window(io_.logits, 1);
-    project(last_hidden, *lm_head_, logits, work_, s);
+    project_logits(last_hidden, *lm_head_, config_, logits, work_, s);
     // Set io_.pos to the bonus token's absolute position (base + T) before picking so the sampler
     // RNG is keyed by it (prefill purpose keeps it distinct from the first decode step, which
     // reuses the same io_.pos).
@@ -2210,6 +2359,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
 
         Tensor x = roots.residual;
         embed_tokens(ids_device, *lead.embed_, x, s);
+        lead.glimmer_embedding_norm(x, s);
 
         for (std::size_t i = 0; i < members.size(); ++i) {
             const PrefillBatchMember& member = members[i];
@@ -2245,6 +2395,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
         const TextParameters& text  = lead.parameters_.text;
         const std::uint32_t first   = text.stage_begin[0];
         const std::uint32_t end     = text.stage_end(0);
+        const GlimmerLoop glimmer_loop(lead, work, x.ne[1]);
         for (std::uint32_t layer = first; layer < end; ++layer) {
             const auto& block  = text.layers[layer];
             const bool full    = lead.config_.layer_types[layer] == MixerKind::FullAttention;
@@ -2271,7 +2422,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
                     {
                         ScopedValue<const Tensor*> rope(lead.active_rope_positions_,
                                                         &batch_rope_positions);
-                        inputs = lead.attention_inputs(block, x, true);
+                        inputs = lead.attention_inputs(block, x, true, static_cast<int>(layer));
                     }
                     Tensor a = inputs.attention.view(
                         {dimension(lead.config_.attention->head_dim),
@@ -2285,7 +2436,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
                                                         inputs.value.slice(2, first, count),
                                                         a.slice(2, first, count));
                     }
-                    lead.attention_output(block, inputs.gate, a, x, Phase::Prefill);
+                    lead.attention_output(block, inputs.gate, a, x, Phase::Prefill, inputs.output);
                 } else {
                     const auto& gdn = std::get<GdnParameters>(block.mixer);
                     const GdnColumns all = lead.gdn_columns(block, x, Phase::Prefill);
@@ -2309,7 +2460,8 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
                 lead.lora_layer_ = layer;
                 lead.mlp_tail(block, x, Phase::Prefill,
                               layer + 1 < end ? lead.next_projection_hints(static_cast<int>(layer))
-                                              : ops::SparseMoeHints{});
+                                              : ops::SparseMoeHints{},
+                              lead.glimmer_next_input_norm(layer, end));
             } catch (const std::exception& error) {
                 throw std::runtime_error("text/layers/" + std::to_string(layer) +
                                          " batched prefill columns=" + std::to_string(columns) +
@@ -2327,7 +2479,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
             // The MTP draft steps offset their positions by io_.rope_delta: this member's own.
             ops::set_i32_scalar(card.io_.rope_delta, card.rope_delta_, s);
             Tensor xf         = matrix_window(card.prefill_hidden_, length);
-            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, true, xf, s);
+            ops::rmsnorm(binding.x, *card.final_norm_, card.config_.rms_norm_eps, !card.config_.glimmer, xf, s);
             if (member.finalize_at_end) { card.sample_prompt_end(xf.slice(1, length - 1, 1), base + length); }
             const bool mtp = card.mtp_enabled() && card.io_.mtp.has_value();
             if (mtp) {
@@ -2545,6 +2697,7 @@ PrefillChunkResult TextContext::scout_chunk(const TextPrefill& prompt, std::uint
 
         Tensor x = roots.residual;
         embed_tokens(ids_device, *embed_, x, s);
+        glimmer_embedding_norm(x, s);
         for (const cudaEvent_t event : layer_ready_) { CUDA_CHECK(cudaStreamWaitEvent(s, event, 0)); }
         layer_ready_ = {};
         NullTap tap;

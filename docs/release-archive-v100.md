@@ -79,7 +79,7 @@ The downloader writes into `models/` beside these files, which is where the laun
 | `run-v100.sh` | the V100 launcher: `run-v100.sh <model> [profile]` |
 | `run.sh` | the general launcher `run-v100.sh` starts; every `NINFER_*` variable applies to both |
 | `download-model.sh` | pinned, resumable artifact downloads with verification |
-| `profiles/` | each profile's fixed flags, as `ninfer-serve --config` files |
+| `profiles/` | the `int8` and `c8` sets, and the list of options the launcher passes on |
 | `LICENSE` | NInfer's licence (Apache-2.0) |
 | `THIRD_PARTY_NOTICES.txt` | the notice for the ported conversation projector (hermes-vcc-engine, Apache-2.0) |
 | `SHA256SUMS.txt` | checksums for every file in this directory and in `profiles/` |
@@ -92,9 +92,9 @@ The downloader writes into `models/` beside these files, which is where the laun
   unlocked host memory; to lift the limit, as root:
   `printf '%s - memlock unlimited\n' "$USER" > /etc/security/limits.d/90-ninfer-memlock.conf`, then log in again.
 - **Overrides.** `NINFER_SERVER`, `NINFER_MODEL_DIR`, `NINFER_MODEL`, `NINFER_HOST`, `NINFER_PORT`, `NINFER_API_KEY`,
-  `NINFER_CONTEXT`, `NINFER_SPEC` and the rest of `run.sh`'s variables win over what `run-v100.sh` picks. The header
-  of `run-v100.sh` lists every default it sets and why, with the measurements behind each.
-- **Limits.** One request at a time has been measured for Flash-Next; Inkling-2-Mini batches up to eight. With
+  `NINFER_CONTEXT`, `NINFER_SPEC` and the rest of `run.sh`'s variables win over what `run-v100.sh` picks. `NINFER_PRINT_SETTINGS=on`
+  prints the settings a model gets; `docs/maintainer/launcher-profiles.md` in the repository ("The V100") has the measurements.
+- **Limits.** Flash-Next and Qwen4-35B-A3B serve one request at a time by default (`NINFER_CONCURRENCY=N`: up to eight; at most two were measured on these builds); Inkling-2-Mini batches up to eight. With
   `NINFER_SM70_TENSOR_CORES=1` (the Flash-Next default) prefill output is close to, not bit for bit, the plain
   server's; set it to `0` for identical output at slower prefill.
 

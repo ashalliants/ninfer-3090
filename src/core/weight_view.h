@@ -54,6 +54,11 @@ struct WeightGeometry {
     std::uint64_t record_stride      = 0;
     std::uint64_t record_up_offset   = 0;
     std::uint64_t record_down_offset = 0;
+    // Mxfp4UpDownRecord only: up codes at 0 (record_up_offset), up scales at
+    // record_up_scale_offset, down codes at record_down_offset, down scales at
+    // record_down_scale_offset; record_bytes and record_stride as above.
+    std::uint64_t record_up_scale_offset   = 0;
+    std::uint64_t record_down_scale_offset = 0;
 };
 
 [[nodiscard]] WeightGeometry weight_geometry(QType format, QuantLayout layout,
@@ -74,6 +79,20 @@ struct GgmlRecordPart {
 };
 [[nodiscard]] GgmlRecordPart ggml_record_part(const WeightGeometry& geometry, std::uint64_t expert,
                                               ExpertPart part);
+
+// The up or down matrix of one expert in an Mxfp4UpDownRecord parent: `rows` rows of `k` values,
+// `code_row_bytes` (k / 2) code bytes per row from `code_offset` and `scale_row_bytes` (k / 32)
+// E8M0 bytes per row from `scale_offset`, both payload offsets. The bank has no gate: Gate throws.
+struct Mxfp4RecordPart {
+    std::uint64_t code_offset     = 0;
+    std::uint64_t scale_offset    = 0;
+    std::uint64_t rows            = 0;
+    std::uint64_t k               = 0;
+    std::uint64_t code_row_bytes  = 0;
+    std::uint64_t scale_row_bytes = 0;
+};
+[[nodiscard]] Mxfp4RecordPart mxfp4_record_part(const WeightGeometry& geometry,
+                                                std::uint64_t expert, ExpertPart part);
 
 // RowSplitPanel is a permutation of RowSplit's bytes, so every byte-counting question about the
 // two has the same answer. Ask this rather than comparing against RowSplit, or the panel layout
@@ -128,7 +147,8 @@ struct WeightRowPlanes {
                                    std::initializer_list<std::int32_t> internal_shape);
 // Existing Weight ABI: complete quantized parents, direct regions, and RowSplit or GgmlBlocks row
 // views (a GgmlBlocks Weight has codes only: its scales live inside each block). A
-// GgmlExpertRecord bank has no native Weight; its consumers address records by ggml_record_part.
+// GgmlExpertRecord bank has no native Weight; its consumers address records by ggml_record_part
+// (an Mxfp4UpDownRecord bank by mxfp4_record_part).
 // Arbitrary FP8/NVFP4 regions use their explicit planes until a native consumer supports them.
 [[nodiscard]] Weight native_weight(const WeightView& view, float input_divisor = 0.0F);
 

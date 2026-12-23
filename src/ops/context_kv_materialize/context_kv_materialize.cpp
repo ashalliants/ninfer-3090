@@ -2,8 +2,8 @@
 #include "ninfer/ops/context_kv_materialize.h"
 
 #include "core/layout.h"
+#include "core/paged_kv_storage.h"
 #include "ops/context_kv_materialize/launch.h"
-#include "ops/kv_cache/d256_profile.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -15,7 +15,6 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kHidden     = 5120;
 constexpr std::int32_t kKVSize     = 1024;
 constexpr std::int32_t kHeadDim    = 128;
 constexpr std::int32_t kKVHeads    = 8;
@@ -35,18 +34,21 @@ void require_tensor(const Tensor& tensor, DType dtype, std::int32_t n0, std::int
     }
 }
 
-void require_weight(const Weight& weight, const char* name) {
-    constexpr std::uint64_t kCodeBytes =
-        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(kHidden);
-    constexpr std::uint64_t kScaleBytes =
-        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(kHidden / 32) * 2U;
+// The context width: 5120 (Qwen3.8-27B's drafter) or 6656 (Muse Glimmer 1.5 30B's).
+bool supported_hidden(std::int32_t hidden) { return hidden == 5120 || hidden == 6656; }
+
+void require_weight(const Weight& weight, std::int32_t hidden, const char* name) {
+    const std::uint64_t code_bytes =
+        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(hidden);
+    const std::uint64_t scale_bytes =
+        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(hidden / 32) * 2U;
     if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.group_size != 32 ||
-        weight.ndim != 2 || weight.n != kKVSize || weight.k != kHidden ||
-        weight.shape[0] != kKVSize || weight.shape[1] != kHidden ||
-        weight.padded_shape[0] != kKVSize || weight.padded_shape[1] != kHidden ||
+        weight.ndim != 2 || weight.n != kKVSize || weight.k != hidden ||
+        weight.shape[0] != kKVSize || weight.shape[1] != hidden ||
+        weight.padded_shape[0] != kKVSize || weight.padded_shape[1] != hidden ||
         weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
-        weight.payload_bytes < kCodeBytes + kScaleBytes || !aligned_to(weight.qdata, 16) ||
+        weight.payload_bytes < code_bytes + scale_bytes || !aligned_to(weight.qdata, 16) ||
         !aligned_to(weight.scales, 4)) {
         throw std::invalid_argument(std::string(kOp) + ": invalid " + name);
     }
@@ -96,16 +98,16 @@ void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded,
         cache.lane_capacity != lane_capacity || padded < kCapacity || lane_capacity <= 0) {
         throw std::invalid_argument("context_kv_materialize: invalid cyclic cache geometry");
     }
-    // Both plane dtypes come from d256_kv_cache_profile rather than being named here. This Op
+    // Both plane dtypes come from paged_kv_storage_layout rather than being named here. This Op
     // arrived from upstream restating them -- BF16 for K, FP16 for V -- which is how the value
     // plane's width got out of step with the rest of the fork and made DFlash2 fail at startup
-    // with "invalid cache V". kv_cache_append has always derived its dtypes from the profile and
-    // has never drifted; this now matches. The head dimension stays local because this cache is
-    // DFlash2's 128-wide cyclic cache, not the D256 paged layout.
-    constexpr auto kProfile = d256_kv_cache_profile(KvCacheStorage::BFloat16);
-    require_tensor(cache.k, kProfile.key_code_dtype, kHeadDim, padded, kKVHeads, lane_capacity, 16,
+    // with "invalid cache V". kv_cache_append has always derived its dtypes from the table and
+    // has never drifted; this now matches. The cache itself is DFlash2's 128-wide cyclic
+    // one, not a paged cache.
+    constexpr auto kLayout = paged_kv_storage_layout(KvCacheStorage::BFloat16, kHeadDim);
+    require_tensor(cache.k, kLayout.key.data_dtype, kHeadDim, padded, kKVHeads, lane_capacity, 16,
                    "cache K");
-    require_tensor(cache.v, kProfile.value_code_dtype, kHeadDim, padded, kKVHeads, lane_capacity,
+    require_tensor(cache.v, kLayout.value.data_dtype, kHeadDim, padded, kKVHeads, lane_capacity,
                    16, "cache V");
 }
 
@@ -131,11 +133,15 @@ void context_kv_materialize(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
     ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace,
-    cudaStream_t stream) {
-    const std::int32_t width = context.ne[1];
-    const std::int32_t batch = context.ne[2];
+    cudaStream_t stream, DraftRopeProfile profile) {
+    const std::int32_t hidden = context.ne[0];
+    const std::int32_t width  = context.ne[1];
+    const std::int32_t batch  = context.ne[2];
+    if (!supported_hidden(hidden)) {
+        throw std::invalid_argument("context_kv_materialize: context H must be 5120 or 6656");
+    }
     require_profile(width, batch);
-    require_tensor(context, DType::BF16, kHidden, width, batch, 1, 16, "context");
+    require_tensor(context, DType::BF16, hidden, width, batch, 1, 16, "context");
     require_tensor(positions, DType::I32, width, batch, 1, 1, alignof(std::int32_t), "positions");
     require_tensor(counts, DType::I32, batch, 1, 1, 1, alignof(std::int32_t), "counts");
     require_tensor(state_slots, DType::I32, batch, 1, 1, 1, alignof(std::int32_t), "state slots");
@@ -153,8 +159,8 @@ void context_kv_materialize(
     const std::int32_t lane_capacity = layers.front().cache.lane_capacity;
     for (std::size_t index = 0; index < layers.size(); ++index) {
         const ContextKVMaterializeLayerView& layer = layers[index];
-        require_weight(layer.key_weight, "key weight");
-        require_weight(layer.value_weight, "value weight");
+        require_weight(layer.key_weight, hidden, "key weight");
+        require_weight(layer.value_weight, hidden, "value weight");
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight");
         validate_cache(layer.cache, padded, lane_capacity);
     }
@@ -167,7 +173,7 @@ void context_kv_materialize(
     if (detail::context_kv_materialize_uses_scratch(route))
         key_scratch = allocate_key_scratch(workspace, columns);
     detail::context_kv_materialize_launch(context, positions, counts, state_slots, layers, envelope,
-                                          route, key_scratch, stream);
+                                          route, key_scratch, profile, stream);
 }
 
 } // namespace ninfer::ops

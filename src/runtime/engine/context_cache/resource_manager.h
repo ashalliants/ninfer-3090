@@ -7,6 +7,7 @@
 #include "runtime/engine/context_cache/prefix_index.h"
 #include "runtime/engine/context_cache/recovery_loss.h"
 #include "runtime/engine/context_cache/types.h"
+#include "ninfer/card_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -609,11 +610,9 @@ public:
                                               std::uint32_t frontier,
                                               bool inherit_private = true) {
         auto demand = demand_priority(base.prefix_shortlist_key(frontier));
-        // extended_demand: Volta builds only (volta-revival port); other cards price a capture by its own
-        // position's demand, as before the port.
-#if defined(NINFER_SM70)
-        if (!demand.reused) { demand = extended_demand(owner, base, frontier); }
-#endif
+        if constexpr (kCardProfile.price_extended_dialogue) {
+            if (!demand.reused) { demand = extended_demand(owner, base, frontier); }
+        }
         // A recurrent continuation's heat can rank its owner, but a new optional point
         // has not itself demonstrated repeat demand. Its added coverage remains bounded.
         auto priority = demand;
@@ -1737,6 +1736,11 @@ private:
         std::vector<std::pair<std::uint32_t, Handle>> deepest_first;
     };
 
+    struct PassedEntry {
+        Handle entry;
+        std::vector<Handle> later; // the input points past it on its lineage
+    };
+
     // These facts live only until this synchronous evaluation mutates resources or yields.
     // The fixed victim cursor may outlive them; newly published points still count as fallback.
     struct Evaluation {
@@ -1757,6 +1761,10 @@ private:
         // The retained set's recovery-loss table (retained_loss).
         PreparedLoss prepared_loss;
         bool prepared_loss_tried = false;
+        // The prompt-end entries a later input point has passed (passed_prompt_ends), found once:
+        // every priced union asks, and looking them up each time cost a scan of every cached input
+        // point per entry in the union, outside what kMaxReclaimPricingWork counts.
+        mutable std::optional<std::vector<PassedEntry>> passed;
         // One Host release plan for every victim search of a reclaim (release_plan): the checkpoints
         // the reclaim excludes, and the plan over its whole cursor once built.
         std::optional<std::vector<Handle>> release_base_excluded;
@@ -1843,37 +1851,48 @@ private:
         return split.closed.empty() ? open_loss : std::max<std::uint64_t>(1, open_loss);
     }
 
-    [[nodiscard]] ClosedSplit split_closed(Program& program,
-                                           std::span<const Handle> removed) const {
+    [[nodiscard]] ClosedSplit split_closed(Program& program, std::span<const Handle> removed,
+                                           const Evaluation& evaluation) const {
+        const auto& passed = passed_prompt_ends(program, evaluation);
         ClosedSplit out;
         for (const auto handle : removed) {
-            (passed_prompt_end(program, handle, removed) ? out.closed : out.open).push_back(handle);
+            // Passed while one of the later input points survives this release.
+            const bool closed = std::any_of(passed.begin(), passed.end(), [&](const auto& entry) {
+                return entry.entry == handle &&
+                       std::any_of(entry.later.begin(), entry.later.end(),
+                                   [&](const auto point) { return !contains(removed, point); });
+            });
+            (closed ? out.closed : out.open).push_back(handle);
         }
         return out;
     }
 
-    // Whether `handle` is an unused prompt-end entry below a surviving later input point.
-    [[nodiscard]] bool passed_prompt_end(Program& program, Handle handle,
-                                         std::span<const Handle> removed) const {
-        const auto shared = std::find_if(shared_.begin(), shared_.end(),
-                                         [&](const auto& entry) { return entry.handle == handle; });
-        if (shared == shared_.end() || !shared->turn_end || shared->pinned ||
-            shared->external_use || shared->priority.reused || !program.valid_checkpoint(handle)) {
-            return false;
-        }
-        const auto frontier = program.checkpoint_metadata(handle).frontier;
-        const auto key      = program.checkpoint_key(handle, frontier);
-        for (const auto& owner : owners_) {
-            for (const auto& point : owner.points) {
-                if (point.role != CheckpointRole::InputReplay || contains(removed, point.handle) ||
-                    !program.valid_checkpoint(point.handle) ||
-                    program.checkpoint_metadata(point.handle).frontier <= frontier) {
-                    continue;
-                }
-                if (program.checkpoint_key(point.handle, frontier) == key) { return true; }
+    // The unused prompt-end entries (Shared::turn_end) below a later input point on their lineage,
+    // each with those points.
+    [[nodiscard]] const std::vector<PassedEntry>& passed_prompt_ends(Program& program,
+                                                                     const Evaluation& evaluation) const {
+        if (evaluation.passed) { return *evaluation.passed; }
+        auto& out = evaluation.passed.emplace();
+        for (const auto& shared : shared_) {
+            if (!shared.turn_end || shared.pinned || shared.external_use || shared.priority.reused ||
+                !program.valid_checkpoint(shared.handle)) {
+                continue;
             }
+            const auto frontier = program.checkpoint_metadata(shared.handle).frontier;
+            const auto key      = program.checkpoint_key(shared.handle, frontier);
+            PassedEntry entry{.entry = shared.handle, .later = {}};
+            for (const auto& owner : owners_) {
+                for (const auto& point : owner.points) {
+                    if (point.role == CheckpointRole::InputReplay && program.valid_checkpoint(point.handle) &&
+                        program.checkpoint_metadata(point.handle).frontier > frontier &&
+                        program.checkpoint_key(point.handle, frontier) == key) {
+                        entry.later.push_back(point.handle);
+                    }
+                }
+            }
+            if (!entry.later.empty()) { out.push_back(std::move(entry)); }
         }
-        return false;
+        return out;
     }
 
     [[nodiscard]] std::uint64_t recovery_loss(Program& program, std::span<const Handle> removed,
@@ -1907,13 +1926,13 @@ private:
             } else if (const auto* prepared = retained_loss(program, evaluation)) {
                 // The survivors here are the retained set less `sources`, which is what the
                 // prepared table answers without rebuilding and sorting the set per candidate.
-                const auto split = split_closed(program, sources);
+                const auto split = split_closed(program, sources, evaluation);
                 facts.loss       = closed_split_loss(
                     split, split.open.empty()
                                      ? 0
                                      : stored_loss(sources, (*prepared)(split.open, split.closed)));
             } else {
-                const auto split = split_closed(program, sources);
+                const auto split = split_closed(program, sources, evaluation);
                 facts.loss       = closed_split_loss(
                     split, stored_loss(sources, recovery_loss(program, split.open,
                                                                     action_survivors(program, sources,
@@ -2156,7 +2175,7 @@ private:
             if (sources.empty()) { sources.push_back(*admission.checkpoint); }
             auto other = std::vector<Handle>(kept.begin(), kept.end());
             std::erase_if(other, [&](auto handle) { return contains(sources, handle); });
-            const auto split = split_closed(program, sources);
+            const auto split = split_closed(program, sources, evaluation);
             return closed_split_loss(split, recovery_loss(program, split.open, other, evaluation));
         }
         return 0;
@@ -2195,7 +2214,7 @@ private:
             if (const auto* prepared = retained_loss(program, evaluation)) {
                 auto sources = admission->sources;
                 if (sources.empty()) { sources.push_back(*admission->checkpoint); }
-                const auto split = split_closed(program, sources);
+                const auto split = split_closed(program, sources, evaluation);
                 auto absent      = split.closed;
                 absent.insert(absent.end(), gone.begin(), gone.end());
                 const auto saved = split.open.empty() ? 0 : (*prepared)(split.open, absent);
@@ -2397,7 +2416,7 @@ private:
     // The loss commit_release books for `handles` when the quote did not carry one.
     [[nodiscard]] std::uint64_t committed_loss(Program& program,
                                                std::span<const Handle> handles) const {
-        const auto split = split_closed(program, handles);
+        const auto split = split_closed(program, handles, Evaluation{});
         return closed_split_loss(
             split, stored_loss(handles, split.open.empty()
                                             ? 0

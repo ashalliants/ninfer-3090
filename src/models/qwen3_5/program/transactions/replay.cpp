@@ -202,7 +202,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
 
         const StateImageSelectors selectors = state_selectors(sequence);
         execution::PrefillContext context{
-            {device, parameters, work, state_images->linear(0),
+            {device, parameters, work, state_images->linear_or_null(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), nullptr, lora_columns(sequence)},
             text_kv_view(sequence),

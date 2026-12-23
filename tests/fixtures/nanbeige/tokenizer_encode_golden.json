@@ -1,0 +1,660 @@
+{
+ "count": 22,
+ "encode_cases": [
+  {
+   "name": "plain_ascii_sentence",
+   "text": "Hello, world! This is a test sentence.",
+   "ids": [
+    23877,
+    152363,
+    1427,
+    152518,
+    675,
+    322,
+    261,
+    1057,
+    10344,
+    152361
+   ],
+   "decoded": "Hello, world! This is a test sentence."
+  },
+  {
+   "name": "ascii_contractions_punct",
+   "text": "Don't stop! ... wait, what's this? (really?)",
+   "ids": [
+    5574,
+    152402,
+    152345,
+    4687,
+    152518,
+    3563,
+    5232,
+    152363,
+    880,
+    152402,
+    152350,
+    448,
+    152470,
+    326,
+    69116,
+    16859
+   ],
+   "decoded": "Don't stop! ... wait, what's this? (really?)"
+  },
+  {
+   "name": "cjk_sentence",
+   "text": "今天天气很好，我们出去走走吧。",
+   "ids": [
+    20662,
+    9623,
+    9659,
+    152372,
+    756,
+    10995,
+    153019,
+    79120,
+    152389
+   ],
+   "decoded": "今天天气很好，我们出去走走吧。"
+  },
+  {
+   "name": "mixed_cjk_ascii_digits",
+   "text": "今天有 3 个新消息，编号是 12345。",
+   "ids": [
+    20662,
+    152421,
+    152343,
+    152385,
+    12798,
+    152504,
+    5094,
+    152372,
+    10026,
+    152414,
+    152343,
+    152367,
+    152375,
+    152385,
+    152395,
+    152394,
+    152389
+   ],
+   "decoded": "今天有 3 个新消息，编号是 12345。"
+  },
+  {
+   "name": "multi_digit_numbers",
+   "text": "The numbers 12345 and 67890123 are in the text.",
+   "ids": [
+    363,
+    3615,
+    152343,
+    152367,
+    152375,
+    152385,
+    152395,
+    152394,
+    297,
+    152343,
+    152408,
+    152413,
+    152411,
+    152398,
+    152368,
+    152367,
+    152375,
+    152385,
+    392,
+    289,
+    269,
+    2070,
+    152361
+   ],
+   "decoded": "The numbers 12345 and 67890123 are in the text."
+  },
+  {
+   "name": "decimal_numbers",
+   "text": "The price is 3.14 dollars and 2.50 euros, total 10.99.",
+   "ids": [
+    363,
+    4221,
+    322,
+    152343,
+    152385,
+    152361,
+    152367,
+    152395,
+    12776,
+    297,
+    152343,
+    152375,
+    152361,
+    152394,
+    152368,
+    58271,
+    152363,
+    2073,
+    152343,
+    152367,
+    152368,
+    152361,
+    152398,
+    152398,
+    152361
+   ],
+   "decoded": "The price is 3.14 dollars and 2.50 euros, total 10.99."
+  },
+  {
+   "name": "leading_space",
+   "text": " leading space",
+   "ids": [
+    4646,
+    2134
+   ],
+   "decoded": "leading space"
+  },
+  {
+   "name": "multiple_internal_spaces",
+   "text": "one   two    three",
+   "ids": [
+    609,
+    259,
+    804,
+    264,
+    22553
+   ],
+   "decoded": "one   two    three"
+  },
+  {
+   "name": "trailing_space",
+   "text": "trailing space ",
+   "ids": [
+    39780,
+    2134,
+    152343
+   ],
+   "decoded": "trailing space "
+  },
+  {
+   "name": "newline",
+   "text": "line one\nline two",
+   "ids": [
+    1326,
+    609,
+    13,
+    1136,
+    804
+   ],
+   "decoded": "line one\nline two"
+  },
+  {
+   "name": "tab",
+   "text": "tab\there",
+   "ids": [
+    10571,
+    12,
+    1528
+   ],
+   "decoded": "tab\there"
+  },
+  {
+   "name": "crlf",
+   "text": "line1\r\nline2",
+   "ids": [
+    1326,
+    152367,
+    152479,
+    13,
+    1136,
+    152375
+   ],
+   "decoded": "line1\r\nline2"
+  },
+  {
+   "name": "whitespace_only",
+   "text": "   \t\n  ",
+   "ids": [
+    683,
+    12,
+    13,
+    259
+   ],
+   "decoded": "  \t\n  "
+  },
+  {
+   "name": "unseen_emoji_and_rare_symbol",
+   "text": "Hello 🙂 and a rare symbol 𝕳 here.",
+   "ids": [
+    23877,
+    40294,
+    297,
+    261,
+    6567,
+    5973,
+    152343,
+    243,
+    160,
+    152,
+    182,
+    1441,
+    152361
+   ],
+   "decoded": "Hello 🙂 and a rare symbol 𝕳 here."
+  },
+  {
+   "name": "long_repeated_word",
+   "text": "the the the the the the the the the the",
+   "ids": [
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269
+   ],
+   "decoded": "the the the the the the the the the the"
+  },
+  {
+   "name": "code_like_braces_underscores",
+   "text": "def foo(bar, baz=1): return {'key': [1, 2, 3]}",
+   "ids": [
+    862,
+    30490,
+    152374,
+    3066,
+    152363,
+    105834,
+    152391,
+    152367,
+    1123,
+    926,
+    18425,
+    2457,
+    3117,
+    551,
+    152367,
+    152363,
+    152343,
+    152375,
+    152363,
+    152343,
+    152385,
+    27202
+   ],
+   "decoded": "def foo(bar, baz=1): return {'key': [1, 2, 3]}"
+  },
+  {
+   "name": "chat_turns",
+   "text": "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHello there, what's up?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "ids": [
+    166100,
+    8481,
+    13,
+    4321,
+    392,
+    8488,
+    152361,
+    166101,
+    13,
+    166100,
+    2714,
+    13,
+    17782,
+    687,
+    152363,
+    880,
+    152402,
+    152350,
+    663,
+    152470,
+    166101,
+    13,
+    166100,
+    66354,
+    13,
+    166103,
+    13
+   ],
+   "decoded": "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHello there, what's up?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "space_after_control_token",
+   "text": "<|im_start|> user",
+   "ids": [
+    166100,
+    2028
+   ],
+   "decoded": "<|im_start|> user"
+  },
+  {
+   "name": "text_before_and_after_control_token",
+   "text": "one<|im_end|>two three",
+   "ids": [
+    609,
+    166101,
+    14506,
+    1358
+   ],
+   "decoded": "one<|im_end|>two three"
+  },
+  {
+   "name": "literal_metaspace_start",
+   "text": "▁hello world",
+   "ids": [
+    32349,
+    1427
+   ],
+   "decoded": "hello world"
+  },
+  {
+   "name": "space_then_literal_metaspace",
+   "text": " ▁hello",
+   "ids": [
+    259,
+    20255
+   ],
+   "decoded": " hello"
+  },
+  {
+   "name": "literal_metaspace_inside",
+   "text": "one▁two",
+   "ids": [
+    609,
+    804
+   ],
+   "decoded": "one two"
+  }
+ ],
+ "decode_cases": [
+  {
+   "name": "plain_ascii_sentence",
+   "ids": [
+    23877,
+    152363,
+    1427,
+    152518,
+    675,
+    322,
+    261,
+    1057,
+    10344,
+    152361
+   ],
+   "decoded": "Hello, world! This is a test sentence."
+  },
+  {
+   "name": "ascii_contractions_punct",
+   "ids": [
+    5574,
+    152402,
+    152345,
+    4687,
+    152518,
+    3563,
+    5232,
+    152363,
+    880,
+    152402,
+    152350,
+    448,
+    152470,
+    326,
+    69116,
+    16859
+   ],
+   "decoded": "Don't stop! ... wait, what's this? (really?)"
+  },
+  {
+   "name": "cjk_sentence",
+   "ids": [
+    20662,
+    9623,
+    9659,
+    152372,
+    756,
+    10995,
+    153019,
+    79120,
+    152389
+   ],
+   "decoded": "今天天气很好，我们出去走走吧。"
+  },
+  {
+   "name": "mixed_cjk_ascii_digits",
+   "ids": [
+    20662,
+    152421,
+    152343,
+    152385,
+    12798,
+    152504,
+    5094,
+    152372,
+    10026,
+    152414,
+    152343,
+    152367,
+    152375,
+    152385,
+    152395,
+    152394,
+    152389
+   ],
+   "decoded": "今天有 3 个新消息，编号是 12345。"
+  },
+  {
+   "name": "multi_digit_numbers",
+   "ids": [
+    363,
+    3615,
+    152343,
+    152367,
+    152375,
+    152385,
+    152395,
+    152394,
+    297,
+    152343,
+    152408,
+    152413,
+    152411,
+    152398,
+    152368,
+    152367,
+    152375,
+    152385,
+    392,
+    289,
+    269,
+    2070,
+    152361
+   ],
+   "decoded": "The numbers 12345 and 67890123 are in the text."
+  },
+  {
+   "name": "decimal_numbers",
+   "ids": [
+    363,
+    4221,
+    322,
+    152343,
+    152385,
+    152361,
+    152367,
+    152395,
+    12776,
+    297,
+    152343,
+    152375,
+    152361,
+    152394,
+    152368,
+    58271,
+    152363,
+    2073,
+    152343,
+    152367,
+    152368,
+    152361,
+    152398,
+    152398,
+    152361
+   ],
+   "decoded": "The price is 3.14 dollars and 2.50 euros, total 10.99."
+  },
+  {
+   "name": "leading_space",
+   "ids": [
+    4646,
+    2134
+   ],
+   "decoded": "leading space"
+  },
+  {
+   "name": "multiple_internal_spaces",
+   "ids": [
+    609,
+    259,
+    804,
+    264,
+    22553
+   ],
+   "decoded": "one   two    three"
+  },
+  {
+   "name": "trailing_space",
+   "ids": [
+    39780,
+    2134,
+    152343
+   ],
+   "decoded": "trailing space "
+  },
+  {
+   "name": "newline",
+   "ids": [
+    1326,
+    609,
+    13,
+    1136,
+    804
+   ],
+   "decoded": "line one\nline two"
+  },
+  {
+   "name": "tab",
+   "ids": [
+    10571,
+    12,
+    1528
+   ],
+   "decoded": "tab\there"
+  },
+  {
+   "name": "crlf",
+   "ids": [
+    1326,
+    152367,
+    152479,
+    13,
+    1136,
+    152375
+   ],
+   "decoded": "line1\r\nline2"
+  },
+  {
+   "name": "whitespace_only",
+   "ids": [
+    683,
+    12,
+    13,
+    259
+   ],
+   "decoded": "  \t\n  "
+  },
+  {
+   "name": "unseen_emoji_and_rare_symbol",
+   "ids": [
+    23877,
+    40294,
+    297,
+    261,
+    6567,
+    5973,
+    152343,
+    243,
+    160,
+    152,
+    182,
+    1441,
+    152361
+   ],
+   "decoded": "Hello 🙂 and a rare symbol 𝕳 here."
+  },
+  {
+   "name": "long_repeated_word",
+   "ids": [
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269,
+    269
+   ],
+   "decoded": "the the the the the the the the the the"
+  },
+  {
+   "name": "code_like_braces_underscores",
+   "ids": [
+    862,
+    30490,
+    152374,
+    3066,
+    152363,
+    105834,
+    152391,
+    152367,
+    1123,
+    926,
+    18425,
+    2457,
+    3117,
+    551,
+    152367,
+    152363,
+    152343,
+    152375,
+    152363,
+    152343,
+    152385,
+    27202
+   ],
+   "decoded": "def foo(bar, baz=1): return {'key': [1, 2, 3]}"
+  },
+  {
+   "name": "decode_only_byte_fallback_alone",
+   "ids": [
+    243,
+    162,
+    155,
+    133
+   ],
+   "decoded": "😂"
+  },
+  {
+   "name": "decode_only_leading_space_strip",
+   "ids": [
+    152343,
+    20255
+   ],
+   "decoded": "hello"
+  }
+ ]
+}

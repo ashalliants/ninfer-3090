@@ -20,6 +20,21 @@ ninfer_add_test(ninfer_dsv4_engine_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_dsv4_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
+# Token selection on the host against the plain version it replaced (header only).
+ninfer_add_test(ninfer_host_sampling_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_host_sampling.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+# Nanbeige's Engine options and the prefill chunk cap (header only). Dense: no expert cache.
+ninfer_add_test(ninfer_nanbeige_engine_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_nanbeige_plan.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+# Which implementation serves an artifact, and the shared option checks that depend on it.
+ninfer_add_test(ninfer_model_program_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_model_program.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_artifact)
+
 # Inkling-2's prefill partition: a resumed prompt runs a cold one's forward calls (header only).
 ninfer_add_test(ninfer_inkling2_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_prefill_plan.cpp"
@@ -28,6 +43,19 @@ ninfer_add_test(ninfer_inkling2_prefill_plan_test
 # Inkling-2's prefix-reuse pool: entries and shared pages under one budget (header only, #666).
 ninfer_add_test(ninfer_inkling2_prefix_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_prefix_pool.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+# The sweep of Inkling-2's expired and cancelled queued requests (header only).
+ninfer_add_test(ninfer_inkling2_queue_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_queue.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+# How an Inkling-2 request ends: its token commits, with a fake decoder.
+# STANDALONE: it compiles reasoning_loop.cpp itself, which ninfer_inkling2_reasoning_loop_test puts in the bundle.
+ninfer_add_test(ninfer_inkling2_request_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_request.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp"
   LIBRARIES ninfer_runtime_support)
 
 ninfer_add_test(ninfer_prefill_yield_test
@@ -55,6 +83,10 @@ ninfer_add_test(ninfer_recovery_loss_test
   LIBRARIES ninfer_runtime_support)
 
 ninfer_add_test(ninfer_context_store_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_context_store.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+ninfer_add_test(ninfer_store_writer_room_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_store_writer_room.cpp"
   LIBRARIES ninfer_runtime_support)
 
 ninfer_add_test(ninfer_context_store_binding_test

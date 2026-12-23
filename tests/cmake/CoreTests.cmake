@@ -33,10 +33,21 @@ ninfer_add_test(ninfer_side_stream_delay_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_side_stream_delay.cpp"
   LIBRARIES ninfer_core)
 
+# Host only: counting a display adapter's outputs from DXGI's status codes (core/display_outputs.h),
+# which must end when every index fails, as in Windows Session 0.
+ninfer_add_test(ninfer_display_outputs_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_display_outputs.cpp"
+  LIBRARIES ninfer_core)
+
 # Host only: the per-device cache behind configure_cuda_device_once and cuda_device_value_once
 # (core/device.h), driven with explicit device ids so it needs no GPU.
 ninfer_add_test(ninfer_cuda_device_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cuda_device_cache.cpp"
+  LIBRARIES ninfer_core)
+
+# Host only: which cards a build's kernels run on (core/cuda_build_target.h), for every pair.
+ninfer_add_test(ninfer_cuda_build_target_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cuda_build_target.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_device_buffer_visibility_test
@@ -106,10 +117,16 @@ ninfer_add_test(ninfer_pinned_upload_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_host_worker_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_worker_pool.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_read_only_file_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_expert_extents_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_extents.cpp"
+ninfer_add_test(ninfer_expert_lfru_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_lfru.cpp"
+  NEEDS_SOURCE_DIR
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
@@ -129,10 +146,6 @@ ninfer_add_test(ninfer_host_arena_model_test
 
 ninfer_add_test(ninfer_chunked_reservation_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_chunked_reservation.cpp"
-  LIBRARIES ninfer_core)
-
-ninfer_add_test(ninfer_expert_tier_plan_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_tier_plan.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_state_store_test

@@ -1,13 +1,13 @@
 // Written for NInfer-3090.
 //
-// Which part of the held sequence a new DSV4 prompt reuses (models/dsv4/program/prefix_reuse.h): host only.
+// Which part of the held sequence a new prompt reuses (models/lane_program/prefix_reuse.h): host only.
 
-#include "models/dsv4/program/prefix_reuse.h"
+#include "models/lane_program/prefix_reuse.h"
 
 #include <cstdio>
 #include <vector>
 
-using namespace ninfer::models::dsv4;
+using namespace ninfer::models::lane_program;
 
 namespace {
 
