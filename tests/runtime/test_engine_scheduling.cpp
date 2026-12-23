@@ -2363,10 +2363,12 @@ struct LimitedMemory {
         memory = std::make_shared<StoreMemory>(static_cast<std::uint64_t>(images * static_cast<double>(size)));
     }
     std::size_t extra = 0; // what the read allocates past the image's size
+    std::atomic<int> reads{0};
     void attach(std::function<void()> release = {}) {
         f.rig.attach_store_with_queue(
             f.store, [this](const Rig::Hooks::VisitQueued& visit) { visit(session_id(15, 30'000), image); },
             [this](const std::string&, std::vector<std::uint8_t>& bytes) {
+                ++reads;
                 bytes.reserve(image.bytes.size() + extra);
                 bytes = image.bytes;
                 return true;
@@ -2418,6 +2420,7 @@ void test_a_read_larger_than_expected_is_charged_or_dropped() {
         auto result = m.f.rig.run(15, kLongPrompt, 1);
         require(finished(result) && m.f.rig.program().imports() == (fits ? 1 : 0),
                 "a buffer past the store's memory limit was kept, or one within it was not\n" + m.f.rig.dump());
+        require(m.reads == 1, "the image was read " + std::to_string(m.reads.load()) + " times");
         require(m.memory->held() == (fits ? m.size + m.extra : 0), "the read's buffer is not charged as it is");
     }
 }

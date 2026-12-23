@@ -5425,7 +5425,13 @@ private:
                                 if (loaded) { reuse.bytes = std::move(*loaded); }
                             }
                             reuse.charge.arrived();
-                            if (!reuse.bytes.empty() && charge_covers(reuse)) { task.bytes = std::exchange(reuse, {}); }
+                            if (!reuse.bytes.empty()) {
+                                if (charge_covers(reuse)) {
+                                    task.bytes = std::exchange(reuse, {});
+                                } else {
+                                    task.no_memory = true; // reading it again would end the same way
+                                }
+                            }
                         }
                         reuse = {};
                     }
