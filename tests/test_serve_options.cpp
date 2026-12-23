@@ -401,10 +401,38 @@ int preferences() {
     const ServeOptions count = alone(nemochonk.entry.string(), "draft-tokens=2");
     failures += check(count.speculative.draft_tokens == 0 && count.max_concurrency == 4 && count.unused_preferences.size() == 1,
                       "prefer: a draft count with nothing to draft with");
+    // Under the default profile too: a preference leaves the tuned settings on.
+    const ServeOptions automatic = parse({"ninfer-serve", path, "--prefer", "draft-tokens=2", "--prefer", "model-suspend"});
+    failures += check(automatic.speculative.draft_tokens == 2 && automatic.suspend.enabled && automatic.prefill_chunk == 4096 &&
+                          automatic.unused_preferences.empty() && automatic.profile_notice.empty(),
+                      "prefer: it turned the tuned settings off");
+    const ServeOptions no_count = parse({"ninfer-serve", path, "--profile", "none", "--prefer", "spec=mtp"});
+    failures += check(no_count.speculative.backend == ninfer::SpeculativeBackend::None && no_count.unused_preferences.size() == 1,
+                      "prefer: a drafter without a draft count");
     failures += check(alone(path, "draft-tokens=2").speculative.draft_tokens == 2, "prefer: a draft count for the tuned drafter was lost");
     failures += check(settings_json(used).find("prefer") == std::string::npos &&
                           settings_json(used).find("\"model-suspend\": true") != std::string::npos,
                       "prefer: the printed settings are not the ones in force");
+    // No mix of them stops a model from starting, whatever it holds and whichever profile is on.
+    const std::vector<std::string> every{"spec=mtp", "spec=dflash2", "spec=none", "draft-tokens=2", "model-suspend", "sleep-idle-seconds=60"};
+    for (const char* type : {"qwen3_5_moe_text", "muse_glimmer_text", "nemochonk_text", "inkling2_text"}) {
+        const TunedArtifact each(type);
+        for (const char* profile : {"auto", "tuned", "none"}) {
+            if (std::string_view(profile) == "tuned" && std::string_view(type) == "inkling2_text") { continue; } // refused by itself
+            for (unsigned mix = 0; mix < 1U << every.size(); ++mix) {
+                std::vector<std::string> words{"ninfer-serve", each.entry.string(), "--profile", profile};
+                for (std::size_t i = 0; i < every.size(); ++i) {
+                    if ((mix >> i & 1U) != 0) { words.insert(words.end(), {"--prefer", every[i]}); }
+                }
+                const std::string refused = refusal(words);
+                if (!refused.empty()) {
+                    std::string what = std::string("prefer: ") + type;
+                    for (std::size_t i = 2; i < words.size(); ++i) { what += " " + words[i]; }
+                    failures += check(false, (what + ": " + refused).c_str());
+                }
+            }
+        }
+    }
     // A router leaves the choice to each model.
     const std::vector<std::string> passed = parse({"ninfer-serve", "--models-dir", "models", "--prefer", "spec=mtp"}).model_arguments;
     failures += check(passed == std::vector<std::string>{"--prefer", "spec=mtp"}, "prefer: a router did not pass it on");

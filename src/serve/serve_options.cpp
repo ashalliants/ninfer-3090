@@ -2032,7 +2032,8 @@ std::vector<Preference> take_preferences(std::vector<std::string>& words, Config
     return out;
 }
 
-// The preferences the model can use and the user has not settled outright, added to `given`. `unused` says why others are left out.
+// The preferences the model can use and the user has not settled outright, added to `given`. `unused` says why others are
+// left out. They leave the tuned settings on under --profile auto: a shared preference is no command line written out in full.
 std::vector<Preference> usable_preferences(const std::filesystem::path& artifact, const std::vector<Preference>& preferences,
                                            GivenWords& given, std::vector<std::string>& unused) {
     std::map<std::string, Preference> wanted; // the last of each
@@ -2069,25 +2070,35 @@ std::vector<Preference> usable_preferences(const std::filesystem::path& artifact
     for (const auto& [option, preference] : wanted) {
         out.push_back(preference);
         given.options.values[option] = preference.value;
-        if (given.shapes_engine.empty() && !keeps_tuned_settings(option)) { given.shapes_engine = "--" + option; }
     }
     return out;
 }
 
-// The tuned settings, once a preferred draft count that nothing would draft with is left out.
+// The tuned settings beside the preferences. A drafting method and its draft count need each other: one preferred without
+// the other, from the user or the tuned settings, is left out.
 std::vector<ProfileSetting> settings_with_preferences(const std::filesystem::path& artifact, GivenWords& given,
                                                       std::vector<Preference>& preferred, std::string& notice,
                                                       std::vector<std::string>& unused) {
     std::vector<ProfileSetting> settings = profile_settings(artifact, given, notice);
-    const auto count = std::ranges::find(preferred, "draft-tokens", &Preference::option);
-    if (count == preferred.end()) { return settings; }
-    const auto tuned       = std::ranges::find(settings, "spec", &ProfileSetting::option);
-    const std::string spec = given.options.value_or("spec", tuned == settings.end() ? "none" : tuned->value);
-    if (spec != "none") { return settings; }
-    unused.push_back("left out draft-tokens=" + count->value + ": no drafting method is on");
-    preferred.erase(count);
-    given.options.values.erase("draft-tokens");
-    if (given.shapes_engine == "--draft-tokens") { given.shapes_engine.clear(); }
+    const auto in_force = [&](const char* option) {
+        const auto tuned = std::ranges::find(settings, option, &ProfileSetting::option);
+        return given.options.value_or(option, tuned == settings.end() ? "" : tuned->value);
+    };
+    const std::string spec = in_force("spec");
+    std::string left_out;
+    std::string why;
+    if (spec.empty() || spec == "none") {
+        left_out = "draft-tokens";
+        why      = "no drafting method is on";
+    } else if (in_force("draft-tokens").empty() && spec != "dspark" && !given.options.has("draft-model")) {
+        left_out = "spec"; // DSpark and a --draft-model have a default count
+        why      = "it needs a draft count too, as in --prefer draft-tokens=3";
+    }
+    const auto it = std::ranges::find(preferred, left_out, &Preference::option);
+    if (it == preferred.end()) { return settings; }
+    unused.push_back("left out " + left_out + "=" + it->value + ": " + why);
+    preferred.erase(it);
+    given.options.values.erase(left_out);
     notice.clear();
     return profile_settings(artifact, given, notice);
 }
