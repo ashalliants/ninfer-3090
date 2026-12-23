@@ -222,7 +222,6 @@ void check_community_architecture(std::string_view architecture);
 std::string format_community_row(const CommunityRow& row);
 
 std::string json_escape(std::string_view value);
-std::string kv_cache_name(KvCacheStorage storage);
 std::string proposal_head_name(ProposalHead head);
 std::uint64_t file_size_or_zero(const std::string& path);
 

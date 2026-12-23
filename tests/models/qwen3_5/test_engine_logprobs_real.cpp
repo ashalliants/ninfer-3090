@@ -18,8 +18,8 @@
 //               solo run
 //
 // Arguments: [kv-dtype (default rk4v4)].
+#include "ninfer/kv_format.h"
 #include "ninfer/engine.h"
-#include "kv_cache_storage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
-        const auto kv = ninfer::test::parse_kv_cache_storage(argc > 1 ? argv[1] : "rk4v4");
+        const auto kv = ninfer::parse_kv_format(argc > 1 ? argv[1] : "rk4v4");
         for (const Mode mode : {Mode::Ordinary, Mode::Mtp, Mode::DFlash2Ngram}) {
             check_mode(artifact, kv, mode);
         }

@@ -25,6 +25,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_card_profile_test
   ninfer_chunked_reservation_test
   ninfer_cli_dispatch_test
+  ninfer_kv_format_test
   ninfer_cli_options_test
   ninfer_context_cost_measure_test
   ninfer_context_cost_test

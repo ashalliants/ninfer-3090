@@ -3304,8 +3304,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--admission-affinity` | when a lane is free, let a waiting request whose prompt resumes a prefix already held on the GPU (a cached checkpoint it may take over, or one its own session left, with no copy from Host memory) start ahead of older waiters (counted by `ninfer_admission_overtakes_total`); each waiter can be passed this way at most four times, separately from the ordinary bypass allowance. Only the eight waiters behind the head are considered. Qwen3.5 and Flash-Next; no effect with `--no-prefix-reuse`. Not run on a GPU yet | off |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` |
 | `--prefill-chunk N` | text-prefill chunk | `1024`; Inkling-2: the widest of 2048, 1024, 512 and 256 that fits beside `--max-context` with 256 MiB to spare (prefix reuse resumes at a multiple of the chunk). At 262,144 with `--spec dspark --vision` that is 2048, the prefix-reuse snapshot being in pinned host memory ([fit](maintainer/inkling2-model.md#context-with-dspark-and-vision)) |
-| `--progress-anchor-tokens N` | during a long prefill, keep a private checkpoint every N tokens (a multiple of `--prefill-chunk`; needs prefix reuse; each request keeps its newest four) so a paused request that loses its snapshot replays from the nearest checkpoint instead of from the start. Each checkpoint costs one State image; Qwen3.5-family models only | `0` (off) |
-| `--progress-anchors-shared` | with `--progress-anchor-tokens`: publish the anchors as shared checkpoints, so a request cancelled part-way (client timeout or disconnect) leaves its work for the retry or for any request with the same prefix. A request keeps its two newest anchors and releases an older one unless something has reused it. Not run on a GPU yet | off |
+| `--progress-anchor-tokens N` | during a long prefill, keep a private checkpoint every N tokens (a multiple of `--prefill-chunk`; needs prefix reuse; each request keeps its newest four) so a paused request that loses its snapshot replays from the nearest checkpoint instead of from the start. Each checkpoint costs one State image; Qwen3.5-family models only. Turning anchors on or changing N can change greedy wording, even with nothing cached ([why](performance.md#prefill-splits-and-greedy-output)) | `0` (off) |
+| `--progress-anchors-shared` | with `--progress-anchor-tokens`: publish the anchors as shared checkpoints, so a request cancelled part-way (client timeout or disconnect) leaves its work for the retry or for any request with the same prefix. A request keeps its two newest anchors and releases an older one unless something has reused it. On an RTX 3090, a long prompt cancelled at 35 s and sent again took 24.5 s instead of 57.8 s ([v0.16.1](release-notes/RELEASE_NOTES_0.16.1.md)) | off |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |
 | `--devices A,B,...` | one pipeline stage per listed CUDA device (2 to 8, Linux; see the [README](../README.md#several-gpus-pipeline-stages---devices-ab)); overrides `--device` | none |
@@ -3858,6 +3858,46 @@ responses. NInfer does not execute tools or enforce tool-argument schemas throug
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.
+
+### Reusing a long message when its end changes
+
+A follow-up that adds a turn, or replaces a last message that has conversation before it, already
+reuses that conversation. One long message sent again with a different ending (a document with a new question
+under it, say) does not: nothing is saved inside the message, so all of it is read again. Shared
+progress anchors save checkpoints inside it. They work for requests that finished as well as for
+cancelled ones:
+
+```bash
+ninfer-serve models/qwen3_8_27b.ninfer --prefill-chunk 2048 \
+  --progress-anchor-tokens 4096 --progress-anchors-shared
+```
+
+An 18,000-token message sent once, then sent again with one word changed:
+
+| Where the word changed | Total time, anchors off | Total time, anchors every 4,096 | Tokens reused with anchors |
+|---|---:|---:|---:|
+| At the end | 7.1 s | **0.8 s** | 16,384 |
+| 5,000 tokens before the end | 7.1 s | **2.5 s** | 12,288 |
+| 10,000 tokens before the end | 7.1 s | 7.1 s | 0 |
+
+(RTX 3090, Qwen3.8-27B, v0.27.0, `--kv-dtype int8 --prefill-cublas --prefill-chunk 2048
+--max-context 32768 --max-concurrency 1 --host-context-mib 4096`, thinking off, a 3-token answer, one run each,
+2026-12-22. The first send took 7.0-7.1 s with anchors and 7.1-7.3 s without.)
+
+- **Only the end of the message is covered.** Each request keeps its two newest anchors, and an older
+  one only if something has reused it. That is why the last row gains nothing.
+- **Choosing N.** Make it a multiple of `--prefill-chunk`, at least as large as the distance from the
+  end at which your edits happen, and smaller than the message: a message of N tokens or fewer gets no
+  anchor. A smaller N reads less again after an edit near the end, but covers less of the message.
+- **Checking that it works.** `usage.prompt_tokens_details.cached_tokens` in the Chat Completions response is the
+  number of tokens reused.
+- **What it costs.** Each anchor holds one State image and competes with other conversations'
+  checkpoints for cache space, so with many conversations it may push some out. That case has not
+  been measured. Anchors are off by default.
+- **Greedy wording can change** when anchors are turned on or N changes, even with nothing cached,
+  because prefill may be cut in different places. Keep the setting the same when comparing outputs.
+
+Anchors work on Qwen3.5-family models only, the Qwen3.8-27B included.
 
 ### Lossy long-prompt prefill (experimental)
 

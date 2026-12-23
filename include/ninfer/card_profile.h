@@ -46,6 +46,8 @@ struct CardProfile {
     bool nvfp4_composes_small_t;
     // The Gated DeltaNet's chunked recurrence serves wide prefill calls; false: the sequential kernel.
     bool gdn_chunked_prefill;
+    // Uniform packed attention (the vision encoder) takes the FP16 flash kernel, not the BF16 mma.sync one.
+    bool packed_attention_fp16_flash;
 
     // --- QSA (Qwen3.8-Flash-Next, Qwen4-35B-A3B) --------------------------------------------------
     std::int32_t qsa_sliced_select_columns;    // widest call of the sliced block selection
@@ -86,6 +88,7 @@ inline constexpr CardProfile kAmpereProfile{
     .projection_prefill_cublas        = false,
     .nvfp4_composes_small_t           = false,
     .gdn_chunked_prefill              = true,
+    .packed_attention_fp16_flash      = false,
     .qsa_sliced_select_columns        = 8,
     .qsa_column_invariant_columns     = 8,
     .qsa_groups_fill_scratch          = false,
@@ -118,6 +121,7 @@ inline constexpr CardProfile kVoltaProfile{
     .projection_prefill_cublas        = true,
     .nvfp4_composes_small_t           = true,
     .gdn_chunked_prefill              = false,
+    .packed_attention_fp16_flash      = true,
     .qsa_sliced_select_columns        = 16,
     .qsa_column_invariant_columns     = 16,
     .qsa_groups_fill_scratch          = true,

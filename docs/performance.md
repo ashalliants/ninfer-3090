@@ -1544,6 +1544,19 @@ is guaranteed is per-configuration determinism, not cross-configuration equality
 *An earlier version of this section claimed DFlash2 and MTP "produce the same output as each other".
 That was inferred from one prompt and is wrong; the hashes above are the measurement.*
 
+<a id="prefill-splits-and-greedy-output"></a>
+**Prefill splits are part of the configuration too.** Where a prompt is cut into prefill calls decides
+how wide each call is, and calls of different widths can use different kernels and sum in a different
+order. A setting that moves a cut can therefore flip a near-tie in greedy output, even on a cold prompt.
+`--prefill-chunk` moves the cuts, and so can `--progress-anchor-tokens`, with or without
+`--progress-anchors-shared`. With the cuBLAS prefill route on (the default on `sm_70`, `--prefill-cublas`
+elsewhere), a step is shortened so that the piece after it is not too narrow for the route (65 tokens on
+`sm_70`, 129 elsewhere). An anchor is a fixed stop, so it overrides that. From the code, an 8,232-token
+prompt at chunk 2048 on `sm_70` has its fourth cut at about 8,150 without anchors and at exactly 8,192
+with them. To compare greedy text between two runs, keep these flags the same in both.
+([#843](https://github.com/ashalliants/ninfer-3090/issues/843) is a report of changed wording on a Volta
+fork; that these cuts are its cause has not been confirmed on a card.)
+
 **Acceptance on realistic text, which the committed corpus cannot measure.** 27B DFlash2, INT8 KV,
 greedy, 256 generated tokens of the model's own prose, medians of three. `bench/fixtures/bench_corpus.ids`
 reports a flat 100% at every draft count because it is a curated bank tiled to length; these are the
