@@ -1520,7 +1520,7 @@ Infernix is Apache-2.0; each adapted file carries the notice the spec's licensin
 | `src/models/qwen4_exp/execution/vision.{h,cpp}` (PR 14) | `program/vision_program.cpp` (`vision_step`), `program/vision_window.h` | Qwen3.5's per-item tower and streamed weights in one lent window; no layer-major pass or stepped placement |
 | `src/models/qwen4_exp/program/rope_positions.{h,cpp}`, `tests/models/qwen4_exp/test_rope_positions.cpp` (PR 14) | `program/rope_positions.{h,cpp}`, `program/vision_window.cpp` (`visual_slice`), their tests | Verbatim but for the namespace; the window placement not ported |
 | `src/models/qwen4_exp/program/program.cpp` (PR 14) | `program/vision_program.cpp` (`plan_vision`, `vision_reserve`, `vision_release`, `stage_vision`, `stage_mtp_vision`) | The whole encode in the first prefill unit; a startup warm-up encode |
-| `tests/models/qwen4_exp/test_{expert_cache,memory_plan}.cpp`, `tests/test_expert_lfru.cpp`, `tests/fixtures/expert_cache/lfru_conformance.txt` | same paths (the LFRU cases in `test_expert_cache.cpp`) | The memory plan's RAM tests rewritten for full mode |
+| `tests/models/qwen4_exp/test_{expert_cache,memory_plan}.cpp`, `tests/test_expert_lfru.cpp`, `tests/fixtures/expert_cache/lfru_conformance.txt` | same paths (the LFRU cases were in `test_expert_cache.cpp`, now `tests/test_expert_lfru.cpp`) | The memory plan's RAM tests rewritten for full mode |
 
 ## Export conventions of this GGUF
 
