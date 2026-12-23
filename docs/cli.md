@@ -496,8 +496,9 @@ storage.
   niche.
 
 `--kv-value-means auto|off|FILE` (default `auto`) centres the values of an `rk8v4` or `rk4v4` cache:
-it stores each value minus a mean calibrated for the model, rotated so that outliers spread out, and
-undoes both on the attention output. The result is exact apart from rounding, and the 4-bit value plane rounds less. On
+it stores each value minus a mean calibrated for the model and adds the mean back to the attention
+output. On the Qwen models what is left is also rotated, so that outliers spread out, and rotated back
+on the output; Inkling-2 stores it unrotated. The result is exact apart from rounding, and the 4-bit value plane rounds less. On
 Qwen3.8-27B it takes `rk4v4` from +0.207% to +0.116% perplexity against INT8, and `rk8v4` from
 +0.148% to +0.060%, at the same size. `auto` uses the means shipped for Qwen3.8-27B,
 Qwen3.6-35B-A3B and Inkling-2-Mini (whose `rk8v4` and `rk4v4` global rings lose 14% and about 2% of

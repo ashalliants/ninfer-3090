@@ -1122,11 +1122,12 @@ Keys keep the rotated INT8 group-64 encoding; values are stored as signed 4-bit 
 over a **group-32** scale. Values use a finer group than keys because four bits resolve a group to
 only 15 levels, so a single outlier would otherwise set the quantization step for 64 neighbours.
 Halving the value group to 32 costs one extra FP16 scale per 64 dimensions and **halves the
-perplexity penalty**, from +0.146% to +0.082%, without costing any context at the automatic-sizing
+perplexity penalty**, from +0.146% to +0.082% (both without value centring), without costing any context at the automatic-sizing
 boundary — but recovers only about 15% of the acceptance loss, because acceptance turns on exact
-token agreement rather than mean error. **Values are not rotated**: upstream's `kv_cache_append`
-contract stores values from the represented BF16 source directly, and measurement showed that is
-sufficient, so there is no inverse-rotation pass over the attention output.
+token agreement rather than mean error. The cache append stores the values it is given. On Qwen3.8-27B and
+Qwen3.6-35B-A3B, [KV value centring](docs/maintainer/kv-value-centring.md) (on by default) first
+subtracts a calibrated mean and rotates what is left, and undoes both on the attention output. With
+centring off, or on a model without means, values are stored as they are and nothing is undone.
 
 ### Lloyd-Max 4-bit keys (`rk4v4`)
 

@@ -13,7 +13,7 @@ one, so the result is exact in real arithmetic:
 sum_j p_j (v_j - mu) + mu = sum_j p_j v_j
 ```
 
-The residual is stored rotated, as `H (v - mu)` with `H` the normalised order-256 Hadamard transform,
+On the Qwen models the residual is stored rotated (Inkling-2 stores it as it is), as `H (v - mu)` with `H` the normalised order-256 Hadamard transform,
 and the output is mapped back by `H` before `mu` is added. `H` is linear and its own inverse, so this
 is exact too. It spreads each row's outliers over its int4 groups, whose scale is their largest value.
 
