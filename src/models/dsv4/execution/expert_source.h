@@ -24,6 +24,7 @@
 
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/host_worker_pool.h"
 #include "models/dsv4/execution/expert_tiers.h"
 #include "models/dsv4/model.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
@@ -151,7 +152,6 @@ public:
     [[nodiscard]] std::uint64_t slot_bytes() const noexcept { return slot_bytes_; }
 
 private:
-    class ReadPool;
     void release() noexcept; // frees the pinned and device allocations (also on a failed construction)
     void issue_ids_copy(const std::int32_t* ids_device, std::int32_t count, cudaStream_t stream);
     void poll_copies();
@@ -184,7 +184,7 @@ private:
     std::vector<cudaEvent_t> free_events_;
     std::uint64_t batch_id_ = 0, waited_batch_ = 0;
     bool ids_pending_       = false;
-    std::unique_ptr<ReadPool> pool_;
+    std::unique_ptr<HostWorkerPool> pool_; // the read threads beside the calling one; null for one thread
     const std::uint8_t** table_device_ = nullptr; // device [E]: the call's record addresses
     const std::uint8_t** table_host_   = nullptr; // pinned [E]
     std::int32_t* ids_host_            = nullptr; // pinned [max_entries]

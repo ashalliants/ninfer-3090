@@ -82,6 +82,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_host_arena_replay_test
   ninfer_host_cache_test
   ninfer_host_timing_test
+  ninfer_host_worker_pool_test
   ninfer_http_error_handler_test
   ninfer_http_residency_routes_test
   ninfer_http_security_test

@@ -52,6 +52,7 @@
 
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/host_worker_pool.h"
 #include "core/tensor.h"
 #include "models/dsv4/model.h"
 #include "models/nemochonk/execution/expert_placement.h"
@@ -298,6 +299,7 @@ private:
     ops::NemochonkExpertFaultMailbox* mailbox_device_ = nullptr;
     DeviceBuffer sequence_;                                       // the kernel's request counter
     std::uint32_t served_ = 0;                                    // the last request answered
+    std::unique_ptr<HostWorkerPool> read_pool_; // the read threads beside the server; null for one thread
     std::thread server_;
     std::atomic<bool> stop_{false};
     std::mutex wake_mutex_;
