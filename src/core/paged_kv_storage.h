@@ -89,6 +89,16 @@ struct PagedKVStorageLayout {
                     {DType::U8, head_dim / 2, DType::FP16, 8}};
         }
         break;
+    case KvCacheStorage::Int8KeyInt4Value:
+        // k8i4 (D128 only): the Int8Group64 key plane paired with rk8v4's packed signed int4
+        // group-32 value plane, both unrotated. Kernel support is the [128,32,2] profile.
+        if (head_dim == 128) {
+            return {storage,
+                    head_dim,
+                    {DType::I8, head_dim, DType::FP16, head_dim / 64},
+                    {DType::U8, head_dim / 2, DType::FP16, head_dim / 32}};
+        }
+        break;
     case KvCacheStorage::Fp8E4M3Row256:
         if (head_dim == kD256KVCacheHeadDim) {
             return symmetric({DType::FP8_E4M3FN, 256, DType::FP16, 1});

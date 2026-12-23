@@ -17,8 +17,8 @@ Host code reads every choice that differs between the cards from `include/ninfer
 column limits and which route comes first, one table for the V100 and one for the RTX 3090. Both tables, and
 both branches of code that reads them, compile in every build, and `ninfer_card_profile_test` checks both in
 the host-only CI job. To change a V100 choice, edit `kVoltaProfile`; a choice only one card needs is a new field with a
-value for each. Two places still choose with `#if defined(NINFER_SM70)`: device code whose instructions one
-card lacks, and the causal and packed attention wrappers.
+value for each. Only device code whose instructions one card lacks, and the launchers of kernels only one
+card builds, still choose with `#if defined(NINFER_SM70)`.
 
 | Piece | Where | What it does on sm_70 |
 |---|---|---|
@@ -1402,3 +1402,18 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    408-435 at 8): `sparse_moe`'s small-T route (2-46 tokens) costs about the same per token from eight tokens
    up on this card. Next: a V100 small-T MoE route that shares expert reads across tokens (the grouped prefill
    route's floor is 20 tokens, tuned on an RTX 5090).
+
+### D128 attention and rotary embedding
+
+The uniform `--kv-dtype k8i4` cache for the [128,32,2] attention profile uses
+unrotated INT8 keys and packed signed INT4 values. At batch one, global attention
+with up to eight query columns and at most 8192 reserved visible keys consumes
+the packed pages directly. The single-column gated operation rounds attention
+to BF16 before applying the sigmoid gate. The specialized rotary path distributes
+the 34 heads across thread blocks for short full-dimension rotations.
+
+Set `NINFER_SM70_FLASH_D128=1` before startup to opt in to the FP16 tensor-core
+prompt path. This changes intermediate rounding. It requires batch one and global
+attention with at least 17 columns for k8i4 or 65 columns for BF16. The BF16 route
+through 64 columns retains tree verification masks. Sliding windows retain the
+standard attention path.

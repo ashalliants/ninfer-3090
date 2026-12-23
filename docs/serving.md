@@ -2825,7 +2825,8 @@ are bit-for-bit those of a server with no vector. With no `--graft`, nothing cha
 ## LoRA adapters
 
 `--lora NAME=PATH` loads a [PEFT](https://github.com/huggingface/peft) LoRA adapter for the dense
-Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Qwen3.6-35B-A3B
+Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Muse Glimmer 1.5
+([its targets](#lora-on-muse-glimmer-15)), for Qwen3.6-35B-A3B
 ([its targets](#lora-on-qwen36-35b-a3b)) and for Qwen3.8-Flash-Next and the Qwen4 models such as
 Qwen4-35B-A3B ([their own targets](#lora-on-qwen38-flash-next-and-qwen4), the output head
 included). `PATH` is the adapter
@@ -2883,7 +2884,8 @@ adapted request replays the ordinary graphs and is bit-for-bit that of a server 
 An adapted round's output is bit-for-bit the same with `--no-cuda-graph`. The second set costs
 startup time and device memory: on a V100 (27B, MTP3, two lanes, 32K or 128K context) graph
 preparation takes 0.74 s instead of 0.51 s and the graphs hold 28 MiB instead of 12 MiB; the
-memory plan charges the second set like the first (about 0.17 GiB more reserved). In a round
+memory plan charges 16 MiB for each graph class of the second set on a dense model, and as much as the
+first set on Qwen3.6-35B-A3B, where it has not been measured. In a round
 that mixes adapted and base requests, the base requests take the adapted FFN route (the update
 itself skips them), as they did before; their tokens matched the base model's in the tests but are
 not guaranteed bit-for-bit. Prefill always runs eagerly.
@@ -2913,6 +2915,36 @@ template is byte-identical to the official Qwen3.8-27B one (NInfer's template is
 and its tokenizer has the same vocabulary, merges and added tokens. That adapter was trained with
 thinking off, so serve it with `--no-thinking` or send
 `"chat_template_kwargs": {"enable_thinking": false}`.
+
+### LoRA on Muse Glimmer 1.5
+
+The supported targets are `q_proj`, `k_proj`, `v_proj`, `o_proj` and `mlp.down_proj`. The update joins the
+projection's output before Glimmer's post-norm. `gate_proj` and `up_proj` are refused at startup: they run
+inside the fused SwiGLU kernel. The published uncensoring adapters edit only `o_proj` and `down_proj`.
+
+`run glimmer15-uncensored` (after `download-model glimmer15-uncensored`) loads
+[grumd0's rank-1 adapter](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) as
+`uncensored` and applies it to every request that names no LoRA. `"lora": ""` gets the original model. The
+same by hand:
+
+```bash
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --lora uncensored=/models/glimmer15-uncensored-lora \
+    --default-lora uncensored
+```
+
+Measured on an RTX 3090 (2026-12-23, Windows, 315 W limit, the launcher's profile, one request, greedy):
+
+- **Original model:** with the adapter loaded, `"lora": ""` gave the same text as a server without it on
+  three of three prompts (DFlash2, up to 768 tokens).
+- **Refusals:** a small check, not a benchmark. The original refused two of three prompts with DFlash2 and
+  all three with `NINFER_SPEC=none`; with the adapter it answered all three both times. The adapter's
+  author reports 6 refusals in 100 AdvBench prompts, from 100, on the NVFP4 checkpoint it was made for.
+- **Speed:** without speculation, 47.1 to 47.5 tok/s with the adapter against 48.7 to 48.9 without
+  (768 tokens of code, three runs each, whole request). With DFlash2, 184.7 to 192.6 tok/s with it, 190.1 to
+  217.4 for `"lora": ""` on the same server, and 217.5 to 217.9 on a server without the adapter.
+- **Context:** the same as without the adapter: 65,536 tokens with DFlash2 (1.63 GiB left free).
+- **Prefix cache:** the adapter and the original model never share cached context, and each reuses its own
+  (584 prompt tokens on the next turn of a test conversation).
 
 ### LoRA on Qwen3.6-35B-A3B
 
@@ -3291,7 +3323,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--request-log-lossy-detail` | add `kept_runs` (the kept offsets) to `request_done.lossy_prefill`; experimental, for the lossy sweep | off |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--kv-dtype bf16\|int8\|fp8\|rk8v4\|rk4v4\|nvfp4\|k8v4\|fp16\|fp32` | KV-cache storage. `rk8v4` is opt-in RotorQuant and `rk4v4` opt-in Lloyd-Max 4-bit keys; all seven are accepted on this fork's sm_86/sm_89 targets. A **per-layer spec** (opt-in, lossy; Qwen3.5-family models) such as `rk4v4x12,int8x4` gives each full-attention layer its own INT8-family format, runs of `FORMATxCOUNT` (`int8`, `rk8v4`, `rk4v4`) in model order that must cover every full-attention layer, the MTP layer staying `int8`; on Qwen3.8-27B `rk4v4x12,int8x4` halves `rk4v4`'s perplexity penalty for 22% more KV and `rk4v4x4,int8x12` matches `int8` in 12% less (see [the README](../README.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in)). Inkling-2 keeps its own KV rings and takes only `fp16` (the default: **lossy**, at the noise floor of an FP32 reordering, half the bytes of FP32 so 256K context fits on a 32 GB card at a prefill chunk of 1024 without `--spec dspark` and `--vision`; with both it fits at a chunk of 256, the drafter windowed to 16384 positions and reading the target's head, see [the Inkling-2 notes](maintainer/inkling2-model.md#context-with-dspark-and-vision)) or `fp32` (the exact FP32 program, for reproduction; about half the context: it also selects `--prefill-math fp32` unless `--prefill-math tc` is given, which is not exact); see [the Inkling-2 notes](maintainer/inkling2-model.md#fp16-kv-rings). Inkling-2 also takes `int8`, `rk8v4` and `rk4v4` as **lossy, opt-in** low-bit global rings (the sliding rings stay FP16; one request at a time): they free 3968, 4928 and 5952 MiB at 262,144, enough for DSpark's Q8 head and whole-context window beside `--vision`, and decode 11% faster at 100K and 17-18% at 200K, at a KLD from FP16 of 1.06x (`int8`), 2.0x and 2.8x (`rk4v4`) the FP32 noise floor; prefill past 100K is 5-8% slower. See [the Inkling-2 notes](maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in). `fp16` and `fp32` are Inkling-2 only | `bf16` (Inkling-2: `fp16`) |
+| `--kv-dtype bf16\|int8\|fp8\|rk8v4\|rk4v4\|nvfp4\|k8v4\|k8i4\|fp16\|fp32` | KV-cache storage. `rk8v4` is opt-in RotorQuant and `rk4v4` opt-in Lloyd-Max 4-bit keys; the lossy option `k8i4` requires the [128,32,2] attention profile and stores unrotated INT8 keys with FP16 scales per 64 elements and packed INT4 values with FP16 scales per 32. It cannot be mixed in a per-layer spec. A **per-layer spec** (opt-in, lossy; Qwen3.5-family models) such as `rk4v4x12,int8x4` gives each full-attention layer its own INT8-family format, runs of `FORMATxCOUNT` (`int8`, `rk8v4`, `rk4v4`) in model order that must cover every full-attention layer, the MTP layer staying `int8`; on Qwen3.8-27B `rk4v4x12,int8x4` halves `rk4v4`'s perplexity penalty for 22% more KV and `rk4v4x4,int8x12` matches `int8` in 12% less (see [the README](../README.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in)). Inkling-2 keeps its own KV rings and takes only `fp16` (the default: **lossy**, at the noise floor of an FP32 reordering, half the bytes of FP32 so 256K context fits on a 32 GB card at a prefill chunk of 1024 without `--spec dspark` and `--vision`; with both it fits at a chunk of 256, the drafter windowed to 16384 positions and reading the target's head, see [the Inkling-2 notes](maintainer/inkling2-model.md#context-with-dspark-and-vision)) or `fp32` (the exact FP32 program, for reproduction; about half the context: it also selects `--prefill-math fp32` unless `--prefill-math tc` is given, which is not exact); see [the Inkling-2 notes](maintainer/inkling2-model.md#fp16-kv-rings). Inkling-2 also takes `int8`, `rk8v4` and `rk4v4` as **lossy, opt-in** low-bit global rings (the sliding rings stay FP16; one request at a time): they free 3968, 4928 and 5952 MiB at 262,144, enough for DSpark's Q8 head and whole-context window beside `--vision`, and decode 11% faster at 100K and 17-18% at 200K, at a KLD from FP16 of 1.06x (`int8`), 2.0x and 2.8x (`rk4v4`) the FP32 noise floor; prefill past 100K is 5-8% slower. See [the Inkling-2 notes](maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in). `fp16` and `fp32` are Inkling-2 only | `bf16` (Inkling-2: `fp16`) |
 | `--dense-q8 head\|all` | Inkling-2 only. **Lossy**, opt-in: the output can differ from the default's, token for token. Re-encodes the BF16 LM head (`head`) or the head and every attention projection (`all`) to 8 bits at load (the artifact is unchanged). The default keeps the BF16 weights, exact; see [the Inkling-2 notes](maintainer/inkling2-model.md#dense-8-bit-re-encoding) for the measured KLD and speed | off (BF16) |
 | `--mxfp8-experts auto\|on\|off` | Inkling-2 only. **Exact**: the output is the same, bit for bit. The artifact keeps layers 20-23's experts in BF16 (7.6 GiB); they are the checkpoint's MXFP8 values, so `on` re-encodes them at load to MXFP8 (3.9 GiB), read from the file and never uploaded as BF16. `auto` does so when the BF16 weights would leave less than 4 GiB of the GPU free: on an RTX 3090 that is what lets DSpark, vision and long context fit. A Tesla V100 (`sm_70`) always re-encodes under `auto`: its MXFP8 kernels are faster (12 chats +1.5% plain, +1.8% DSpark at 262,144) and free 3.6 GiB. Startup refuses if a value is not exactly MXFP8. See [the Inkling-2 notes](maintainer/inkling2-model.md#mxfp8-experts) | `auto` |
 | `--no-split-attention` | Inkling-2 only. Decode and DSpark verification split each attention column's keys into blocks of 256 by default (FP32, but the softmax sums run in another order, so the last bits differ past 256 visible keys; 1.4x decode at 1K context, 2.4x at 16K). This flag keeps the single-block kernel and reproduces earlier builds bit for bit; see [the Inkling-2 notes](maintainer/inkling2-model.md#split-decode-attention) | off (split) |

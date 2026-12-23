@@ -32,6 +32,7 @@ inline constexpr std::array kKvFormats{
     KvFormat{KvCacheStorage::RotatedLloyd4KeyInt4Value, "rk4v4", true},
     KvFormat{KvCacheStorage::Nvfp4Group16, "nvfp4"},
     KvFormat{KvCacheStorage::Fp8KeyNvfp4Value, "k8v4"},
+    KvFormat{KvCacheStorage::Int8KeyInt4Value, "k8i4"},
 };
 
 [[nodiscard]] constexpr const char* kv_format_name(KvCacheStorage storage) noexcept {

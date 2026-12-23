@@ -159,27 +159,7 @@
 # (--max-concurrency, --kv-capacity, --gdn-state-fp16, ...) has its own variable above or none.
 # A variable here is appended after the profile's own arguments, so it wins over a value the profile
 # sets (the c8 profile's --device-state-slots).
-#   value:  DEVICE_STATE_SLOTS API_KEY MODEL_ID LOG_LEVEL LOG_STATS_INTERVAL_MS REQUEST_LOG_JSONL DEVICE
-#           DEFAULT_MAX_TOKENS DEFAULT_THINKING_BUDGET REASONING_EFFORT
-#           TEMPERATURE TOP_P TOP_K FREQUENCY_PENALTY SEED NGRAM_MIN_MATCH
-#           MAX_REQUEST_MIB MEDIA_CACHE_MIB MEDIA_LIVE_MIB MEDIA_PREPROCESS_THREADS VISION_MAX_MERGED
-#           RESPONSE_STORE_MAX_RECORDS RESPONSE_STORE_MAX_MIB CONTEXT_COST_PRESETS
-#           PREFILL_STALL_BUDGET_MS YIELD_LONG_PREFILL_MS PREFILL_DECODE_SHARE PREFILL_LAYER_SLICES
-#           PROGRESS_ANCHOR_TOKENS SLEEP_IDLE_SECONDS SUSPEND_SNAPSHOT SUSPEND_WEIGHTS
-#           CONTEXT_STORE_TTL_HOURS CONTEXT_STORE_IDLE_SECONDS CONTEXT_STORE_RESTORE_SECONDS
-#           CONTEXT_STORE_FLUSH_SECONDS CONTEXT_STORE_PEER_POLL_MS CONTEXT_STORE_S3_ENDPOINT
-#           CONTEXT_STORE_S3_BUCKET CONTEXT_STORE_S3_PREFIX CONTEXT_STORE_S3_REGION
-#           CONTEXT_STORE_S3_UPLOAD_DELAY_SECONDS PREFILL_ORDER HOST_PAUSE_RESERVE_MIB
-#           LOSSY_PREFILL_MIN_TOKENS (experimental; the model does not see part of a long cold
-#           prompt) and its tuning: LOSSY_PREFILL_KEEP _FILTER_LAYER _BLOCK _RECENT _HEAD
-#           _QUERY_ROWS _POOL_WINDOW _SKIP _STRATEGY _SUMMARY_MAX_TOKENS
-#           and for Qwen3.8-Flash-Next: DEVICES STAGE_LAYERS EXPERT_STATE VRAM_HEADROOM_MIB
-#           RAM_HEADROOM_MIB EXPERT_CACHE_MIB CONTEXT_NVME_DIR
-#   on|off: CORS GREEDY NO_THINKING PRESERVE_THINKING TOLERANT_TOOL_CALLS NO_CUDA_GRAPH
-#           NO_PREFIX_REUSE NO_PREFILL_A8 NO_PREFILL_CUBLAS NO_PREFILL_CUBLAS_PROJECTIONS CONTEXT_STORE_COMPRESS
-#           NO_EXIT_ON_ENGINE_FAILURE ADMISSION_FIT_CHECK PROGRESS_ANCHORS_SHARED MODEL_SUSPEND
-#           NO_AUTO_RESUME LM_HEAD_Q4 LM_HEAD_Q6 EMBEDDING_Q4 EMBEDDING_Q6 NO_EXPERT_STATE
-#           LOSSY_PREFILL_SCOUT_A4 REQUEST_LOG_LOSSY_DETAIL MTP_STAGED_DRAFTS NO_MTP_CONSTRAINED
+# The full list, shared with run.bat, is profiles/launcher-flags.txt.
 # NINFER_GRAFT (NAME=PATH;NAME=PATH, each --graft: prompt grafts and GGUF control vectors) and
 # NINFER_DEFAULT_GRAFT (--default-graft, NAME or NAME+NAME).
 # NINFER_LORA (NAME=PATH;NAME=PATH, each --lora) and NINFER_DEFAULT_LORA (--default-lora).
@@ -202,6 +182,7 @@ usage() {
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
   printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
   printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)\n'
+  printf '  glimmer15-uncensored tuned (default)   (the same model with an adapter that removes most refusals)\n'
   printf '  nemochonk        tuned (default)      (Mistral 5 NemoChonk-Nano-95B-A7B, preview: four requests at once, text only)\n'
 }
 
@@ -216,6 +197,7 @@ case "$model_key" in
   qwen38-flash-next-iq3) artifact='qwen4exp-ud-iq3xxs-mtp-vision.ninfer'; title='Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)' ;;
   qwen4-35b-a3b)      artifact='qwen4_35b_a3b_q8_0_vision.ninfer'; title='Qwen4-35B-A3B (Q8_0)' ;;
   glimmer15)          artifact='glimmer15.ninfer';       title='Muse Glimmer 1.5 30B' ;;
+  glimmer15-uncensored) artifact='glimmer15.ninfer';     title='Muse Glimmer 1.5 30B, uncensored' ;;
   nemochonk)          artifact='nemochonk-mxfp4.ninfer'; title='NemoChonk-Nano-95B-A7B (Mistral 5 Nano)' ;;
   '') usage >&2; exit 2 ;;
   *) printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2 ;;
@@ -665,7 +647,7 @@ case "$model_key/$profile" in
     # retry at the bottom. Renamed so both skip it cleanly, same trick as run.bat's PROFILE rename.
     profile='flash-next' ;;
 
-  glimmer15/tuned)
+  glimmer15/tuned|glimmer15-uncensored/tuned)
     # Muse Glimmer 1.5 (docs/maintainer/glimmer-model.md): BF16 KV (its D128 attention reads no other
     # KV format), text only. One request by default; NINFER_CONCURRENCY=N serves N at once, sharing
     # one KV pool (the context below) and batching their prefill and decode. DFlash2 with 15 drafts
@@ -1088,47 +1070,28 @@ if [[ "$profile" == 'tuned' ]]; then
   fi
 fi
 
-# Flags with no launcher variable of their own: NINFER_<FLAG> is passed straight through when set
-# (see "EVERY OTHER ninfer-serve FLAG" above). A name the server does not know fails there, loudly.
-passthrough_value_flags=(
-  device-state-slots api-key model-id log-level log-stats-interval-ms request-log-jsonl device
-  default-max-tokens default-thinking-budget reasoning-effort
-  temperature top-p top-k frequency-penalty seed ngram-min-match
-  max-request-mib media-cache-mib media-live-mib media-preprocess-threads vision-max-merged
-  response-store-max-records response-store-max-mib context-cost-presets
-  prefill-stall-budget-ms yield-long-prefill-ms prefill-decode-share prefill-layer-slices hot-embedding-rows
-  cpu-verify-workers
-  progress-anchor-tokens sleep-idle-seconds suspend-snapshot suspend-weights
-  context-store-ttl-hours context-store-idle-seconds context-store-restore-seconds
-  context-store-flush-seconds context-store-peer-poll-ms context-store-s3-endpoint
-  context-store-s3-bucket context-store-s3-prefix context-store-s3-region
-  context-store-s3-upload-delay-seconds prefill-order host-pause-reserve-mib
-  lossy-prefill-min-tokens lossy-prefill-keep lossy-prefill-filter-layer lossy-prefill-block
-  lossy-prefill-recent lossy-prefill-head lossy-prefill-query-rows lossy-prefill-pool-window
-  lossy-prefill-skip lossy-prefill-strategy lossy-prefill-summary-max-tokens
-  devices stage-layers expert-state vram-headroom-mib ram-headroom-mib expert-cache-mib
-  context-nvme-dir prefill-cpu-all-columns prefill-cpu-max-columns prefill-cpu-share ngram-ram-mib
-)
-passthrough_switch_flags=(
-  cors greedy no-thinking preserve-thinking tolerant-tool-calls no-cuda-graph no-prefix-reuse
-  no-prefill-a8 no-prefill-cublas no-prefill-cublas-projections context-store-compress no-exit-on-engine-failure
-  admission-fit-check progress-anchors-shared model-suspend no-auto-resume
-  lm-head-q4 lm-head-q6 embedding-q4 embedding-q6 lossy-prefill-scout-a4 request-log-lossy-detail
-  no-expert-state mtp-staged-drafts no-mtp-constrained
-)
-env_name_for_flag() { printf 'NINFER_%s' "$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"; }
-for flag in "${passthrough_value_flags[@]}"; do
-  var="$(env_name_for_flag "$flag")"
-  [[ -z "${!var:-}" ]] || profile_args+=("--$flag" "${!var}")
-done
-for flag in "${passthrough_switch_flags[@]}"; do
-  var="$(env_name_for_flag "$flag")"
-  case "${!var:-off}" in
+# Flags with no launcher variable of their own: NINFER_<FLAG> is passed straight through when set, for every
+# flag in profiles/launcher-flags.txt. A name the server does not know fails there, loudly.
+launcher_flags="$profiles_dir/launcher-flags.txt"
+if [[ ! -f "$launcher_flags" ]]; then
+  printf 'Missing launcher flag list: %s\n' "$launcher_flags" >&2
+  exit 1
+fi
+while read -r kind flag; do
+  case "$kind" in value|switch) ;; *) continue ;; esac
+  var="NINFER_$(printf '%s' "$flag" | tr 'a-z-' 'A-Z_')"
+  value="${!var:-}"
+  [[ -n "$value" ]] || continue
+  if [[ "$kind" == value ]]; then
+    profile_args+=("--$flag" "$value")
+    continue
+  fi
+  case "$value" in
     on) profile_args+=("--$flag") ;;
     off) ;;
-    *) printf '%s must be on or off, got %s\n' "$var" "${!var}" >&2; exit 2 ;;
+    *) printf '%s must be on or off, got %s\n' "$var" "$value" >&2; exit 2 ;;
   esac
-done
+done < "$launcher_flags"
 # The qwen38-27b profiles keep only the token embedding's first 8,192 rows in VRAM (hot-embedding-rows in
 # the profile file; NINFER_HOT_EMBEDDING_ROWS=0 keeps the whole table there). The server refuses it
 # with a load-time embedding transcode or more than one device, so those turn it off unless the
@@ -1163,13 +1126,21 @@ if [[ -n "${NINFER_DEFAULT_GRAFT:-}" ]]; then
 fi
 # LoRA adapters: NINFER_LORA is one or more NAME=PATH entries separated by ';' (PATH a PEFT adapter
 # directory), each passed as --lora; NINFER_DEFAULT_LORA names the one requests get when they state
-# none (--default-lora). Dense Qwen3.5 / 3.6 / 3.8 only (docs/serving.md, "LoRA adapters");
+# none (--default-lora). docs/serving.md, "LoRA adapters", says which models take which targets;
 # ninfer-serve checks each entry.
 if [[ -n "${NINFER_LORA:-}" ]]; then
   IFS=';' read -r -a lora_entries <<< "$NINFER_LORA"
   for lora_entry in ${lora_entries[@]+"${lora_entries[@]}"}; do
     [[ -z "$lora_entry" ]] || profile_args+=(--lora "$lora_entry")
   done
+fi
+# glimmer15-uncensored: the adapter download-model.sh puts beside the model, as "uncensored", for every
+# request that names no LoRA ("lora": "" gets the original model). NINFER_DEFAULT_LORA still wins.
+uncensored_lora=''
+if [[ "$model_key" == 'glimmer15-uncensored' ]]; then
+  uncensored_lora="$(dirname -- "$MODEL")/glimmer15-uncensored-lora"
+  profile_args+=(--lora "uncensored=$uncensored_lora")
+  [[ -n "${NINFER_DEFAULT_LORA:-}" ]] || profile_args+=(--default-lora uncensored)
 fi
 if [[ -n "${NINFER_DEFAULT_LORA:-}" ]]; then
   profile_args+=(--default-lora "$NINFER_DEFAULT_LORA")
@@ -1194,6 +1165,12 @@ if [[ ! -f "$MODEL" ]]; then
   printf 'Download it first:  ./download-model.sh %s\n' "$model_key" >&2
   exit 1
 fi
+if [[ -n "$uncensored_lora" && ! ( -f "$uncensored_lora/adapter_config.json" &&
+      -f "$uncensored_lora/adapter_model.safetensors" ) ]]; then
+  printf 'Missing the uncensoring adapter: %s\n' "$uncensored_lora" >&2
+  printf 'Download it first:  ./download-model.sh glimmer15-uncensored   (8 MB; the model itself is kept)\n' >&2
+  exit 1
+fi
 
 printf '%s  |  %s\n' "$title" "$label"
 [[ -z "${prefill_note:-}" ]] || printf '%s\n' "$prefill_note"
@@ -1206,6 +1183,8 @@ fi
 [[ -z "$fn_sampling_note" ]] || printf '%s\n' "$fn_sampling_note"
 [[ -z "$loop_note" ]] || printf '%s\n' "$loop_note"
 [[ -z "${NINFER_CHAT_TEMPLATE:-}" ]] || printf 'Chat template: %s\n' "$NINFER_CHAT_TEMPLATE"
+[[ -z "$uncensored_lora" ]] ||
+  printf 'Uncensored: requests use the "uncensored" adapter unless they ask for another; "lora": "" gets the original model\n'
 (( ${#allowed_hosts[@]} == 0 )) || printf 'Allowed host names: %s\n' "$NINFER_ALLOWED_HOST"
 [[ -z "${hint:-}" ]] || printf '%s\n' "$hint"
 # The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).

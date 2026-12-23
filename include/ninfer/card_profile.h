@@ -11,8 +11,7 @@
 // their own names (kQsaColumnInvariantTokens, ...) and take their value from this table.
 //
 // A route table with one row per column band lives beside its Op's measurements instead
-// (q4_q5_gdn_input_routes.h, q4_q5_attn_input_routes.h). Causal attention still chooses with `#if`
-// (causal_softmax_attention.cpp).
+// (q4_q5_gdn_input_routes.h, q4_q5_attn_input_routes.h).
 
 #include <cstdint>
 
@@ -48,6 +47,24 @@ struct CardProfile {
     bool gdn_chunked_prefill;
     // Uniform packed attention (the vision encoder) takes the FP16 flash kernel, not the BF16 mma.sync one.
     bool packed_attention_fp16_flash;
+
+    // --- Causal attention -------------------------------------------------------------------------
+    // Prompt-width calls of one sequence take the FP16 flash kernel, not the mma.sync ones.
+    bool causal_attention_fp16_flash;
+    // INT8-family verify calls run as chunks of this many tokens; 0: the widths swept on the 3090.
+    std::int32_t int8_verify_chunk_tokens;
+    // Verify calls of the 16-head geometry over few keys may take the prompt kernel.
+    bool h16_verify_prompt_attention;
+    // INT8-G64 verify calls of the 24-head geometry take the FP16 tensor-core kernel (small_t_i8_hmma.cuh).
+    bool int8_verify_fp16_tensor_cores;
+    // The small-T kernels' keys per split are divided by this (small_t.cuh).
+    std::int32_t small_t_split_divisor;
+    // Several lanes' small-T split count fills the card's waves past 8198 keys.
+    bool small_t_batch_fills_waves;
+    // K8I4 decode of the [128,32,2] profile applies the output gate in its merge (gated_attention_decode).
+    bool gated_attention_decode;
+    // Rope of up to this many tokens gives each four heads of the [128,32,2] profile a block; 0: one block a token.
+    std::int32_t rope_head_split_tokens;
 
     // --- QSA (Qwen3.8-Flash-Next, Qwen4-35B-A3B) --------------------------------------------------
     std::int32_t qsa_sliced_select_columns;    // widest call of the sliced block selection
@@ -89,6 +106,14 @@ inline constexpr CardProfile kAmpereProfile{
     .nvfp4_composes_small_t           = false,
     .gdn_chunked_prefill              = true,
     .packed_attention_fp16_flash      = false,
+    .causal_attention_fp16_flash      = false,
+    .int8_verify_chunk_tokens         = 0,
+    .h16_verify_prompt_attention      = true,
+    .int8_verify_fp16_tensor_cores    = false,
+    .small_t_split_divisor            = 1,
+    .small_t_batch_fills_waves        = true,
+    .gated_attention_decode           = false,
+    .rope_head_split_tokens           = 0,
     .qsa_sliced_select_columns        = 8,
     .qsa_column_invariant_columns     = 8,
     .qsa_groups_fill_scratch          = false,
@@ -122,6 +147,14 @@ inline constexpr CardProfile kVoltaProfile{
     .nvfp4_composes_small_t           = true,
     .gdn_chunked_prefill              = false,
     .packed_attention_fp16_flash      = true,
+    .causal_attention_fp16_flash      = true,
+    .int8_verify_chunk_tokens         = 2,
+    .h16_verify_prompt_attention      = false,
+    .int8_verify_fp16_tensor_cores    = true,
+    .small_t_split_divisor            = 2,
+    .small_t_batch_fills_waves        = false,
+    .gated_attention_decode           = true,
+    .rope_head_split_tokens           = 4,
     .qsa_sliced_select_columns        = 16,
     .qsa_column_invariant_columns     = 16,
     .qsa_groups_fill_scratch          = true,

@@ -23,9 +23,9 @@ int main() {
         // 'x' marks a per-layer spec, so a name with one could never be given alone.
         check(!ninfer::is_kv_layer_spec(name), name + " reads as a per-layer spec");
     }
-    // The enum is dense, so a value added without a row shows up as a missing name. RotatedLloyd4KeyInt4Value is
+    // The enum is dense, so a value added without a row shows up as a missing name. Int8KeyInt4Value is
     // the last one; move this when adding a format.
-    for (int i = 0; i <= static_cast<int>(KvCacheStorage::RotatedLloyd4KeyInt4Value); ++i) {
+    for (int i = 0; i <= static_cast<int>(KvCacheStorage::Int8KeyInt4Value); ++i) {
         check(std::string(ninfer::kv_format_name(static_cast<KvCacheStorage>(i))) != "unknown",
               "KvCacheStorage " + std::to_string(i) + " has no row");
     }

@@ -77,6 +77,10 @@ enum class KvCacheStorage : std::uint8_t {
     // group-64 FP16 scale, paired with rk8v4's packed signed int4 group-32 value plane. Opt-in
     // through --kv-dtype rk4v4.
     RotatedLloyd4KeyInt4Value,
+    // k8i4: plain (unrotated) INT8 keys over group-64 FP16 scales with a packed signed int4
+    // value plane over group-32 scales; D128 profiles only ([128,32,2] Muse Glimmer 1.5).
+    // Opt-in through --kv-dtype k8i4.
+    Int8KeyInt4Value,
 };
 
 enum class EnginePurpose : std::uint8_t {

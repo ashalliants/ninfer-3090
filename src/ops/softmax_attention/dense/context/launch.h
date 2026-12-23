@@ -15,10 +15,13 @@ struct ContextAttentionPlan {
     std::int32_t warps          = 0;
     std::int32_t key_block      = 0;
     std::int32_t split_capacity = 0;
+    std::int32_t kv_heads       = 8;
 };
 
 [[nodiscard]] ContextAttentionPlan
 context_attention_resolve_plan(std::int32_t tokens, ContextAttentionExecutionEnvelope envelope);
+[[nodiscard]] ContextAttentionPlan context_attention_resolve_plan(
+    std::int32_t tokens, ContextAttentionExecutionEnvelope envelope, std::int32_t kv_heads);
 
 void context_attention_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                               const Tensor& context_lengths, const Tensor& valid_columns,

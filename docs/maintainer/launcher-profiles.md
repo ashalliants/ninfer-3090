@@ -11,6 +11,7 @@ run.sh <model> [profile]
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, up to 262,144 tokens | DFlash2, one lane, up to 188,416 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
 | `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), up to 65,536 tokens, text only | the same |
+| `glimmer15-uncensored` | `tuned` | `glimmer15` plus `--lora uncensored=<model folder>/glimmer15-uncensored-lora --default-lora uncensored` | the same |
 | `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, text only; no speculation, except with one lane, where the server drafts up to 2 tokens a round with MTP when memory allows (`NINFER_SPEC=mtp` or `none` chooses, `NINFER_DRAFT_TOKENS` 1 to 4); routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them (`profiles/nemochonk-tuned.json`: 2,048-token prefill chunks). No `--fit-context`: the route refuses it | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and
@@ -139,10 +140,11 @@ set `NINFER_<FLAG>` (the flag upper-cased, dashes to underscores: `--prefill-sta
 `NINFER_PREFILL_STALL_BUDGET_MS`) and `run.sh` / `run.bat` append `--flag value`. Switches such as `--cors`,
 `--tolerant-tool-calls` or `--no-cuda-graph` take `on` or `off` (`NINFER_CORS=on`); any other value stops the
 launcher with exit 2. Unset variables pass nothing, so the profiles stay as measured. A set variable is appended after the profile's
-own arguments, so it wins over a value the profile fixes (e.g. `NINFER_DEVICE_STATE_SLOTS` over the `c8` profile's). The full list is under
-"EVERY OTHER ninfer-serve FLAG" at the top of each script. Left out on purpose: flags a profile sets itself,
-the repeatable `--graft` and `--context-store-peer`, router mode (`--models-*`), and, in `run.sh`, the
-Flash-Next-only flags (the S3 store reads its credentials from `NINFER_S3_*` in the environment).
+own arguments, so it wins over a value the profile fixes (e.g. `NINFER_DEVICE_STATE_SLOTS` over the `c8` profile's). The full list is
+`scripts/profiles/launcher-flags.txt`, one flag per line, which both scripts read: to pass a new server flag
+through, add its line there. Left out on purpose: flags a profile sets itself, the repeatable `--graft` and
+`--context-store-peer`, and router mode (`--models-*`). The S3 store reads its credentials from `NINFER_S3_*` in
+the environment.
 
 `NINFER_REASONING_LOOP` maps to `--reasoning-loop`; any other value stops the launcher with exit 2,
 and a set value is echoed in the banner. Its default stays `off` (nothing passed, the server's own
@@ -192,7 +194,8 @@ To change a profile, edit its file; both launchers pick it up. Keep to what the 
 `bash scripts/check-linux-scripts.sh` checks the layout and pins every option in force for each
 profile and variant, so a moved or changed value fails there; `ninfer_serve_options_test`
 (`shipped_profiles_parse`) runs every file through the server's option parser, so a key that is no
-serve option fails there. `run.bat` reads the same files but is not covered by either.
+serve option fails there. `run.bat` reads the same files; `tests/tools/test-run-bat.ps1` checks the settings it
+passes straight through, but not its profiles.
 
 A file also works without a launcher: `ninfer-serve model.ninfer --config
 scripts/profiles/qwen38-27b-int8.json` serves the `int8` profile. The `tuned` files leave the

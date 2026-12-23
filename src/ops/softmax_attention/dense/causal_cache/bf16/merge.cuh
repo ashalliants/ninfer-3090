@@ -35,12 +35,12 @@ bf16_kv_merge_statistics(const float* partial_m, const float* partial_l, int q_h
     return total;
 }
 
-template <typename Geometry, class Schedule, bool MultiBatch, bool Masked>
+template <typename Geometry, class Schedule, bool MultiBatch, bool Masked, class Partition>
 __launch_bounds__(Schedule::kThreads) __global__
     void bf16_kv_merge_kernel(const float* partial_acc, const float* partial_m,
                               const float* partial_l, const std::int32_t* positions,
                               const std::int32_t* valid_columns, std::int32_t tokens,
-                              std::int32_t batch_size, Bf16KvPartition partition,
+                              std::int32_t batch_size, Partition partition,
                               __nv_bfloat16* out) {
     const int split_count = partition.capacity;
     constexpr int DChunk  = Schedule::kDChunk;
@@ -89,9 +89,14 @@ __launch_bounds__(Schedule::kThreads) __global__
     }
 
     // The producer's partition of this row (a sliding window moves its start, not its rule).
-    const int active_split_count =
-        partition.live(partition.row_range(positions[0], positions[live_columns - 1]).length)
-            .splits;
+    const int active_split_count = [&] {
+        if constexpr (requires { partition.query_splits(positions[token]); }) {
+            return partition.query_splits(positions[token]);
+        } else {
+            return partition.live(partition.row_range(positions[0], positions[live_columns - 1]).length)
+                .splits;
+        }
+    }();
 
     __shared__ float weights[Schedule::kThreads], warp_sums[Schedule::kWarps], scalars[2];
     const float head_l = bf16_kv_merge_statistics<Geometry, Schedule>(
@@ -108,7 +113,13 @@ __launch_bounds__(Schedule::kThreads) __global__
     }
 
     const float value = (head_l > 0.0f) ? numerator / head_l : 0.0f;
-    out[causal_q_index<Geometry>(q_head, d, output_column)] = __float2bfloat16(value);
+    const auto index = causal_q_index<Geometry>(q_head, d, output_column);
+    const auto rounded = __float2bfloat16(value);
+    if constexpr (requires { partition.apply_gate(rounded, index); }) {
+        out[index] = partition.apply_gate(rounded, index);
+    } else {
+        out[index] = rounded;
+    }
 }
 
 

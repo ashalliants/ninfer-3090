@@ -467,6 +467,24 @@ expect_flags '27B chat template override' \
   "--chat-template $tmp/custom.jinja"
 refuse_flag '27B no chat template override' "$(record no_chat_template -- qwen38-27b)" '--chat-template'
 
+# Every flag of profiles/launcher-flags.txt reaches the server when its variable is set (the list is shared with
+# run.bat, whose copy of this check is tests/tools/test-run-bat.ps1), and a switch takes on or off only.
+flag_env=() flag_units=()
+while read -r kind flag; do
+  [[ "$kind" == value || "$kind" == switch ]] || continue
+  name="NINFER_$(printf '%s' "$flag" | tr 'a-z-' 'A-Z_')"
+  # 0 is the one row count a load-time embedding transcode (also switched on here) allows.
+  if [[ "$kind" == switch ]]; then flag_env+=("$name=on"); flag_units+=("--$flag")
+  elif [[ "$flag" == hot-embedding-rows ]]; then flag_env+=("$name=0"); flag_units+=("--$flag 0")
+  else flag_env+=("$name=x-$flag"); flag_units+=("--$flag x-$flag"); fi
+done < "$root/profiles/launcher-flags.txt"
+(( ${#flag_units[@]} >= 50 )) || { printf 'only %s launcher flags read\n' "${#flag_units[@]}" >&2; exit 1; }
+if grep -vE '^(#.*|(value|switch) [a-z0-9-]+)?$' "$root/profiles/launcher-flags.txt" >&2; then
+  printf 'profiles/launcher-flags.txt: the lines above are neither "value FLAG" nor "switch FLAG"\n' >&2; exit 1
+fi
+expect_flags '27B every launcher flag' "$(record launcher_flags "${flag_env[@]}" -- qwen38-27b int8)" "${flag_units[@]}"
+expect_exit 2 'a switch that is neither on nor off' clear_env NINFER_CORS=yes "$root/run.sh" qwen38-27b int8
+
 # The reasoning-loop guard is opt-in: unset or off passes nothing (the server default is off), stop
 # and conclude pass through on both models, the reference profiles stay minimal, and the banner
 # says which mode is in force.
@@ -719,6 +737,15 @@ expect_options 'Glimmer eight requests, own chunk' "$recorded" --host 127.0.0.1 
   --max-pending-requests 16 --pending-timeout-ms 600000 --fit-context 16384 --prefill-chunk 2048 \
   --max-concurrency 8 --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 7 \
   --adaptive-draft-tokens 0
+# glimmer15-uncensored: glimmer15 plus the adapter beside the model, applied unless a request says otherwise.
+expect_exit 1 'Glimmer uncensored without its adapter' clear_env "${serve_env[@]}" "$root/run.sh" glimmer15-uncensored
+mkdir -- "$tmp/glimmer15-uncensored-lora"
+touch "$tmp/glimmer15-uncensored-lora/adapter_config.json" "$tmp/glimmer15-uncensored-lora/adapter_model.safetensors"
+recorded="$(record glimmer_uncensored -- glimmer15-uncensored)"
+expect_config 'Glimmer uncensored' "$recorded" glimmer15-tuned-dflash2
+expect_options 'Glimmer uncensored' "$recorded" "${glimmer_common[@]}" --max-context 65536 --kv-capacity 65536 \
+  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 \
+  --lora "uncensored=$tmp/glimmer15-uncensored-lora" --default-lora uncensored
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=two' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=two "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" glimmer15
@@ -1095,7 +1122,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs nemochonk; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs glimmer15-uncensored nemochonk; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1
