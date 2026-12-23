@@ -719,6 +719,15 @@ expect_options 'Glimmer eight requests, own chunk' "$recorded" --host 127.0.0.1 
   --max-pending-requests 16 --pending-timeout-ms 600000 --fit-context 16384 --prefill-chunk 2048 \
   --max-concurrency 8 --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 7 \
   --adaptive-draft-tokens 0
+# glimmer15-uncensored: glimmer15 plus the adapter beside the model, applied unless a request says otherwise.
+expect_exit 1 'Glimmer uncensored without its adapter' clear_env "${serve_env[@]}" "$root/run.sh" glimmer15-uncensored
+mkdir -- "$tmp/glimmer15-uncensored-lora"
+touch "$tmp/glimmer15-uncensored-lora/adapter_config.json" "$tmp/glimmer15-uncensored-lora/adapter_model.safetensors"
+recorded="$(record glimmer_uncensored -- glimmer15-uncensored)"
+expect_config 'Glimmer uncensored' "$recorded" glimmer15-tuned-dflash2
+expect_options 'Glimmer uncensored' "$recorded" "${glimmer_common[@]}" --max-context 65536 --kv-capacity 65536 \
+  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 \
+  --lora "uncensored=$tmp/glimmer15-uncensored-lora" --default-lora uncensored
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=two' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=two "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" glimmer15
@@ -1084,7 +1093,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs nemochonk; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs glimmer15-uncensored nemochonk; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1

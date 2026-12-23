@@ -300,6 +300,22 @@ for N requests, and at three or more lanes `--draft-tokens 7 --adaptive-draft-to
 [WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090)
 (`download-model glimmer15`), converted by the second command under Speculative decoding.
 
+## LoRA adapters
+
+`--lora` works as for the Qwen3.5 dense models ([mapping](qwen3_5-model.md#lora-adapters)), with these
+differences:
+
+- `o_proj` and `down_proj` update the projection's own output, before the sandwich post-norm; the Qwen
+  models have no post-norm and update the residual.
+- `q_proj` holds the query rows alone (Glimmer's gate is another module), so its `B` is not split.
+- `gate_proj` and `up_proj` are refused. `linear_swiglu` never materializes the pre-activation, and the
+  unfused route's plane would take 327 MB more at 4,096-token chunks.
+
+The launchers' `glimmer15-uncensored` serves `glimmer15` with
+[grumd0's rank-1 adapter](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA)
+(`o_proj` and `down_proj` of all 52 layers), which `download-model glimmer15-uncensored` fetches, pinned,
+from its own repository into `glimmer15-uncensored-lora/` beside the model.
+
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.

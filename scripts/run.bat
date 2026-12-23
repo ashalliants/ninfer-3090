@@ -12,6 +12,7 @@ rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
 rem   glimmer15         tuned (default)      <- Meta's Muse Glimmer 1.5 30B (INT4 QAT): text only, one request (NINFER_CONCURRENCY=1-8: that many)
+rem   glimmer15-uncensored tuned (default)   <- the same model and settings with an uncensoring LoRA applied to every request
 rem   nemochonk         tuned (default)      <- Mistral 5 NemoChonk-Nano-95B-A7B, official MXFP4 (preview): four requests at once, text only
 rem
 rem Qwen4-35B-A3B (qwen4-35b-a3b, download-model.bat can fetch it) is not served here: it has been
@@ -237,6 +238,11 @@ if /i "%MODEL_KEY%"=="glimmer15" (
   set "TITLE=Muse Glimmer 1.5 30B"
   goto :model_known
 )
+if /i "%MODEL_KEY%"=="glimmer15-uncensored" (
+  set "ARTIFACT=glimmer15.ninfer"
+  set "TITLE=Muse Glimmer 1.5 30B, uncensored"
+  goto :model_known
+)
 if /i "%MODEL_KEY%"=="nemochonk" (
   set "ARTIFACT=nemochonk-mxfp4.ninfer"
   set "TITLE=NemoChonk-Nano-95B-A7B (Mistral 5 Nano)"
@@ -264,9 +270,12 @@ echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality,
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
 echo   6  Muse Glimmer 1.5 30B  (Meta's dense 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
 echo   7  Mistral 5 NemoChonk-Nano-95B-A7B  (preview: four requests at once, text only; keep the model on NVMe)
-choice /c 1234567 /n /m "Choose 1-7: "
+echo   8  Muse Glimmer 1.5 30B, uncensored  (the same model with an adapter that removes most refusals)
+choice /c 12345678 /n /m "Choose 1-8: "
 if errorlevel 255 exit /b 2
-if errorlevel 7 (
+if errorlevel 8 (
+  set "MODEL_KEY=glimmer15-uncensored"
+) else if errorlevel 7 (
   set "MODEL_KEY=nemochonk"
 ) else if errorlevel 6 (
   set "MODEL_KEY=glimmer15"
@@ -360,6 +369,7 @@ if /i "%MODEL_KEY%/%PROFILE%"=="qwen36-35b-a3b/tuned" goto :profile_35b_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next/tuned" goto :profile_flash_next
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next-iq3/tuned" goto :profile_flash_next
 if /i "%MODEL_KEY%/%PROFILE%"=="glimmer15/tuned" goto :profile_glimmer
+if /i "%MODEL_KEY%/%PROFILE%"=="glimmer15-uncensored/tuned" goto :profile_glimmer
 if /i "%MODEL_KEY%/%PROFILE%"=="nemochonk/tuned" goto :profile_nemochonk
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/int8" goto :profile_27b_int8
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/c8" goto :profile_27b_c8
@@ -1124,6 +1134,14 @@ rem LoRA adapter: one NAME=PATH (PATH a PEFT adapter directory), quoted the same
 rem CHAT_TEMPLATE_ARGS. NINFER_DEFAULT_LORA names the adapter a request gets when it states none.
 set "LORA_ARGS="
 if not "%NINFER_LORA%"=="" set LORA_ARGS=--lora "%NINFER_LORA%"
+rem glimmer15-uncensored: the adapter download-model.bat puts beside the model, as "uncensored", for every
+rem request that names no LoRA ("lora": "" gets the original model). NINFER_DEFAULT_LORA still wins.
+set "UNCENSORED_LORA="
+if /i not "%MODEL_KEY%"=="glimmer15-uncensored" goto :uncensored_done
+for %%I in ("%MODEL%") do set "UNCENSORED_LORA=%%~dpIglimmer15-uncensored-lora"
+set LORA_ARGS=%LORA_ARGS% --lora "uncensored=%UNCENSORED_LORA%"
+if "%NINFER_DEFAULT_LORA%"=="" set LORA_ARGS=%LORA_ARGS% --default-lora uncensored
+:uncensored_done
 if not "%NINFER_DEFAULT_LORA%"=="" set LORA_ARGS=%LORA_ARGS% --default-lora "%NINFER_DEFAULT_LORA%"
 rem NINFER_GRAFT: one more graft as NAME=PATH (a GGUF control vector, or a phantom-kv graft), quoted
 rem the same way as CHAT_TEMPLATE_ARGS. NINFER_DEFAULT_GRAFT other than "on" is the selection
@@ -1146,6 +1164,12 @@ if not exist "%MODEL%" (
   echo Download it first:  download-model.bat %MODEL_KEY%
   exit /b 1
 )
+if not defined UNCENSORED_LORA goto :uncensored_found
+if exist "%UNCENSORED_LORA%\adapter_config.json" if exist "%UNCENSORED_LORA%\adapter_model.safetensors" goto :uncensored_found
+echo Missing the uncensoring adapter: "%UNCENSORED_LORA%"
+echo Download it first:  download-model.bat glimmer15-uncensored   ^(8 MB; the model itself is kept^)
+exit /b 1
+:uncensored_found
 
 echo %TITLE%  ^|  %LABEL%
 if not "%PREFILL_NOTE%"=="" echo %PREFILL_NOTE%
@@ -1160,7 +1184,8 @@ rem that: it tests the variable directly, with no substitution.
 if defined GRAFT_ARGS echo Graft: godmode = %GRAFT_FILE%
 if defined CHAT_TEMPLATE_ARGS echo Chat template: "%NINFER_CHAT_TEMPLATE%"
 if defined USER_GRAFT_ARGS echo Graft: %USER_GRAFT_ARGS%
-if defined LORA_ARGS echo LoRA: "%NINFER_LORA%"
+if not "%NINFER_LORA%"=="" echo LoRA: "%NINFER_LORA%"
+if defined UNCENSORED_LORA echo Uncensored: requests use the "uncensored" adapter unless they ask for another; "lora": "" gets the original model
 if defined ALLOWED_HOST_ARGS echo Allowed host names: %NINFER_ALLOWED_HOST%
 if not "%HINT%"=="" echo %HINT%
 rem The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).
@@ -1318,6 +1343,7 @@ echo   qwen36-35b-a3b   tuned (default)
 echo   qwen38-flash-next tuned (default)   (preview)
 echo   qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)
 echo   glimmer15        tuned (default)   (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)
+echo   glimmer15-uncensored tuned (default)   (the same model with an adapter that removes most refusals)
 echo   nemochonk        tuned (default)   (Mistral 5 NemoChonk-Nano-95B-A7B, preview: one request, text only)
 exit /b 0
 

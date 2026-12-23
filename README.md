@@ -250,6 +250,7 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 | `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
 | `run glimmer15` | Meta's Muse Glimmer 1.5 30B: DFlash2 15/7 with n-gram copies, 64K context, text only; `NINFER_CONCURRENCY=N` serves N requests at once (`NINFER_SPEC=none`: up to 134,144 tokens, slower decode) |
+| `run glimmer15-uncensored` | The same model and settings with an [uncensoring LoRA](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) on every request; `"lora": ""` in a request gets the original model |
 | `run nemochonk` | **Preview.** Mistral 5 NemoChonk-Nano-95B-A7B from the official MXFP4 weights: four requests at once, 32K context each, text only, routed experts resident in VRAM and pinned RAM (keep the model on NVMe). See [NemoChonk](#nemochonk-nano-95b-a7b-mistral-5-nano-preview-rtx-3090) |
 | `run qwen38-27b int8` | Reference profile: one user, INT8 KV (the quality default), 64K context |
 | `run qwen38-27b c8` | Reference profile: eight lanes at 8K, highest aggregate throughput |
@@ -590,7 +591,7 @@ On Bazzite and other distributions the Dockerfile is the shortest path:
   A4000 hardware.
 - Per-request prompt grafts: named phantom-KV prefixes injected by token replay or direct KV
   injection, including under MTP and DFlash2 speculation.
-- Per-request LoRA adapters on the dense models, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: PEFT adapters
+- Per-request LoRA adapters on the dense models, Muse Glimmer 1.5, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: PEFT adapters
   loaded with `--lora NAME=PATH` and selected with `"lora": "NAME"`, served beside the base model
   ([LoRA adapters](docs/serving.md#lora-adapters)). On Qwen3.8-Flash-Next and Qwen4-35B-A3B that includes output-head
   (`lm_head`) adapters such as the Qwen4-35B-A3B Multilingual-Fix LoRA.
@@ -774,6 +775,11 @@ prefill and decode batched together: 446 tok/s in all with DFlash2 (140 each), 4
 2.78k tok/s of prefill across four prompts arriving together. From three lanes the launcher drafts 7
 tokens a round, and from five it prefills in 1,024-token chunks so DFlash2 fits beside the extra lanes
 on a 24 GB card ([measurements](docs/performance.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)).
+
+`glimmer15-uncensored` in place of `glimmer15`, in both scripts, serves the same model with an 8 MB LoRA
+adapter that removes most of its refusals
+([grumd0's](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA), Apache-2.0,
+downloaded from their repository). A request that sends `"lora": ""` gets the original model.
 
 The target verifies every token. Its verify linears read each weight once for all 16 columns on the
 int8 tensor cores, which halves a verify layer's time (up to 64 columns, so several requests verify in one batch); the drafter's wide projections run on the same

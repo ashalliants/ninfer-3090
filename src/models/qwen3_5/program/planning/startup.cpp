@@ -553,7 +553,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
                                                                phase == TextPhase::Verify, prefill));
                 if (lora != nullptr) {
-                    if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
+                    const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn);
+                    if (dense != nullptr && config.glimmer) {
+                        // glimmer_mlp_tail keeps the fused SwiGLU: the down site's scratch is taken
+                        // beside the activation it reads.
+                        auto adapted            = layout.scope();
+                        const std::int32_t width = dense->gate_up.weight.n / 2;
+                        (void)layout.alloc(DType::BF16, {width, last});
+                        lora_scratch(layout, 1, static_cast<std::uint64_t>(width), last);
+                    } else if (dense != nullptr) {
                         scratch(layout, execution::lora_ffn_workspace_bytes(*dense, *lora, first, last, prefill));
                     } else {
                         scratch(layout, execution::moe_shared_lora_workspace_bytes(
