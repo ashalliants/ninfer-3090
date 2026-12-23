@@ -61,6 +61,15 @@ public:
             state_->arriving -= bytes_;
             arriving_ = false;
         }
+        // Takes `bytes` (at most what this one holds) out as a charge of their own.
+        [[nodiscard]] Charge split(std::uint64_t bytes) noexcept {
+            Charge part;
+            part.state_    = state_;
+            part.bytes_    = bytes;
+            part.arriving_ = arriving_;
+            bytes_ -= bytes;
+            return part;
+        }
 
     private:
         friend class StoreMemory;
@@ -121,6 +130,16 @@ struct ChargedBytes {
     }
 
     [[nodiscard]] std::size_t capacity() const noexcept { return bytes.capacity(); }
+};
+
+struct ChargeHolder {
+    StoreMemory::Charge charge;
+};
+// An image with the charge for it. The charge is the first base, so it is given back last: as a
+// member it would go before the image is freed, and a read could be let in on top of both.
+template <class Image>
+struct ChargedImage : ChargeHolder, Image {
+    explicit ChargedImage(Image&& image) : Image(std::move(image)) {}
 };
 
 // The writer's side of the memory: the buffer of the last image written, kept for the next one, and

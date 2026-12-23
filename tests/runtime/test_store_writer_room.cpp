@@ -7,7 +7,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -190,6 +192,29 @@ void test_a_buffer_let_go_is_freed() {
     require(memory.held() == 0 && exports.spare_bytes() == 0, "a freed buffer is still counted");
 }
 
+// A read waiting for memory may be let in the moment an image's charge is given back.
+void test_a_queued_image_is_freed_before_its_charge() {
+    StoreMemory memory(MiB);
+    std::uint64_t held_when_freed = 0;
+    struct Image {
+        std::unique_ptr<int, std::function<void(int*)>> payload;
+    };
+    {
+        auto queued = std::make_shared<ChargedImage<Image>>(Image{{new int, [&](int* bytes) {
+                                                                       held_when_freed = memory.held();
+                                                                       delete bytes;
+                                                                   }}});
+        queued->charge = std::move(*memory.charge(MiB));
+    }
+    require(held_when_freed == MiB, "a queued image's memory was given back before it was freed");
+    require(memory.held() == 0, "a freed image is still counted");
+
+    auto whole = memory.charge(MiB);
+    auto part  = whole->split(MiB / 4);
+    whole.reset();
+    require(memory.held() == MiB / 4 && part.bytes() == MiB / 4, "a split charge does not add up");
+}
+
 // Whatever order approvals, copies, writes and releases come in, each buffer has its charge.
 void test_every_export_buffer_is_paid_for() {
     StoreMemory memory(64 * MiB);
@@ -270,6 +295,7 @@ int main() {
     run("the store never holds more than its limit", test_the_store_never_holds_more_than_its_limit);
     run("every copy leaves the machine its reserve", test_every_copy_leaves_the_machine_its_reserve);
     run("a buffer let go is freed", test_a_buffer_let_go_is_freed);
+    run("a queued image is freed before its charge", test_a_queued_image_is_freed_before_its_charge);
     run("every export buffer is paid for", test_every_export_buffer_is_paid_for);
     return failures == 0 ? 0 : 1;
 }

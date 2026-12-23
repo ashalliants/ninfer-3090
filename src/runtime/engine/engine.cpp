@@ -638,10 +638,7 @@ public:
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
     // An image on its way to the disk, with the charge for its memory.
-    struct QueuedImage : CheckpointImage {
-        explicit QueuedImage(CheckpointImage&& image) : CheckpointImage(std::move(image)) {}
-        runtime::StoreMemory::Charge charge;
-    };
+    using QueuedImage = runtime::ChargedImage<CheckpointImage>;
     struct PendingWrite {
         // Shared with a request reading the image back before it is on disk (read_queued_image).
         std::shared_ptr<QueuedImage> image;

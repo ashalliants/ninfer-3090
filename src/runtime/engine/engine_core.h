@@ -5103,6 +5103,7 @@ private:
         std::uint64_t image_bytes = 0;
         Clock::time_point memory_deadline{};
         bool no_memory = false;
+        std::uint64_t fetch_bytes = 0; // of the image, to be downloaded first
         // Wall time of the store read, for the cost model's read rate.
         std::uint64_t read_ns = 0;
         // What the read downloaded from the bucket first, and how long the download alone took.
@@ -5313,6 +5314,7 @@ private:
             task.id       = std::move(best_id);
             task.deadline = request->hydration_deadline;
             task.image_bytes     = best_bytes;
+            task.fetch_bytes     = best_fetch;
             task.memory_deadline = now + std::chrono::nanoseconds(static_cast<std::int64_t>(
                                              std::min<std::uint64_t>(full_prefill, wait_ns)));
             hydration_queue_.push_back(std::move(task));
@@ -5416,7 +5418,8 @@ private:
                             std::lock_guard lock(hydration_mutex_);
                             reuse = std::exchange(hydration_spare_, {});
                         }
-                        if (charge_read(task, reuse)) {
+                        StoreMemory::Charge scratch; // what a download holds besides the image
+                        if (charge_read(task, reuse, scratch)) {
                             reuse.bytes.reserve(static_cast<std::size_t>(task.image_bytes)); // no more than was charged
                             if (!store_.read_queued || !store_.read_queued(task.id, reuse.bytes)) {
                                 auto loaded = store_.store->load(task.id, false, &task.fetch, task.deadline,
@@ -5424,6 +5427,7 @@ private:
                                 reuse.bytes = {};
                                 if (loaded) { reuse.bytes = std::move(*loaded); }
                             }
+                            scratch = {};
                             reuse.charge.arrived();
                             if (!reuse.bytes.empty()) {
                                 if (charge_covers(reuse)) {
@@ -5464,16 +5468,22 @@ private:
     }
 
     // Has `buffer` hold the memory the task's image needs: the spare it was handed when that is
-    // large enough, or else a charge for a new one, waited for while others hold it (the writer
-    // gives its own back within seconds). On the reader's thread.
-    [[nodiscard]] bool charge_read(HydrationTask& task, ChargedBytes& buffer) {
-        if (!store_.memory || (buffer.charge.bytes() >= task.image_bytes && buffer.capacity() >= task.image_bytes)) {
-            return true;
-        }
-        buffer = {};
-        for (bool asked = false; store_.memory->admits(task.image_bytes);) {
-            if (auto charge = store_.memory->charge(task.image_bytes)) {
-                buffer.charge = std::move(*charge);
+    // large enough, or else a charge for a new one. `scratch`: the charge for what a download takes
+    // besides. Both are waited for while others hold the memory (the writer gives its own back
+    // within seconds). On the reader's thread.
+    [[nodiscard]] bool charge_read(HydrationTask& task, ChargedBytes& buffer, StoreMemory::Charge& scratch) {
+        if (!store_.memory) { return true; }
+        const std::uint64_t download = store_.store->fetch_scratch_bytes(task.fetch_bytes);
+        const auto holds_image       = [&](const ChargedBytes& held) {
+            return held.capacity() >= task.image_bytes && held.charge.bytes() >= task.image_bytes;
+        };
+        if (!holds_image(buffer)) { buffer = {}; }
+        for (bool asked = false; store_.memory->admits(task.image_bytes + download);) {
+            const bool ready = holds_image(buffer);
+            if (ready && download == 0) { return true; }
+            if (auto charge = store_.memory->charge(download + (ready ? 0 : task.image_bytes))) {
+                if (!ready) { buffer.charge = charge->split(task.image_bytes); }
+                scratch = std::move(*charge);
                 return true;
             }
             if (!std::exchange(asked, true) && store_.release_export_buffer) {
@@ -5483,10 +5493,9 @@ private:
             std::unique_lock lock(hydration_mutex_);
             // A buffer the worker handed back meanwhile serves this read, or is in its way.
             if (hydration_spare_.capacity() != 0) {
-                buffer = std::exchange(hydration_spare_, {});
+                ChargedBytes spare = std::exchange(hydration_spare_, {});
                 lock.unlock();
-                if (buffer.charge.bytes() >= task.image_bytes && buffer.capacity() >= task.image_bytes) { return true; }
-                buffer = {};
+                if (!ready && holds_image(spare)) { buffer = std::move(spare); }
                 continue;
             }
             if (Clock::now() >= std::min(task.deadline, task.memory_deadline) ||
@@ -5494,6 +5503,7 @@ private:
                 break;
             }
         }
+        buffer         = {};
         task.no_memory = true;
         return false;
     }

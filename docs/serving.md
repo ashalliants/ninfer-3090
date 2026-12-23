@@ -851,7 +851,7 @@ store never needs it whole in RAM:
   kept for the next of either. Each copy is charged before it is made, and on models without a RAM plan
   (all but Qwen3.8-Flash-Next and Qwen4) must also leave the machine 1 GiB. An evicted session that does
   not fit is recomputed if it comes back; a read waits for memory at most as long as the prefill it
-  saves. A 150K-token session of the 27B is about 3 GB and a 240K one about 4.5 GB. In a rented
+  saves. A download from a bucket counts the chunks in flight too, up to 768 MiB. A 150K-token session of the 27B is about 3 GB and a 240K one about 4.5 GB. In a rented
   container that shows more memory than its share of the machine, set it so that this and
   `--host-cache-max-mib` together stay inside the share. Restoring at start-up and the last writes at
   shutdown hold one session at a time besides.

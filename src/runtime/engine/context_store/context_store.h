@@ -299,6 +299,9 @@ public:
          std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
          std::vector<std::uint8_t> reuse = {});
 
+    // The most RAM load() takes besides the image while it downloads `fetch_bytes` of it.
+    [[nodiscard]] std::uint64_t fetch_scratch_bytes(std::uint64_t fetch_bytes) const noexcept;
+
     [[nodiscard]] std::vector<Info> list() const;
     [[nodiscard]] std::optional<Info> find(const std::string& id) const;
     // For lookups that run often against a large index (one per request): calls `visit` for every

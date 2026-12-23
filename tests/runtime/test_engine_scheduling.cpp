@@ -183,9 +183,11 @@ public:
 
     // Gives the Engine a context store backed by a bucket. The store must outlive the Rig. Each
     // failed hydration is recorded in hydration_events().
-    void attach_store(ContextStore& store, std::chrono::milliseconds hydration_budget) {
+    void attach_store(ContextStore& store, std::chrono::milliseconds hydration_budget,
+                      std::shared_ptr<StoreMemory> memory = nullptr) {
         core_->set_context_store({.store              = &store,
                                   .binding            = "fake-binding",
+                                  .memory             = std::move(memory),
                                   .hydration_budget   = hydration_budget,
                                   .remote             = true,
                                   .hydration_listener = [this](const ContextStoreHydrationEvent& event) {
@@ -1333,6 +1335,28 @@ void store_session_elsewhere(const std::shared_ptr<MemoryBucket>& bucket, std::u
 // 10 ms + 0.1 ms per token: a 40,000-token prompt faces 4 s of prefill, past the 2 s a request
 // needs ahead of it before it waits for a listing.
 constexpr std::uint32_t kLongPrompt = 40'000;
+
+// A download holds chunks as they arrive besides the image: both have to fit the memory limit.
+void test_a_download_is_charged_to_the_stores_memory() {
+    constexpr std::uint64_t kImage = 64 + 64 * 1024;
+    for (const bool fits : {true, false}) {
+        auto bucket = std::make_shared<MemoryBucket>();
+        StoreDirectory directory;
+        ContextStore store(bucket_store_options(directory.path(), bucket));
+        require(store_drained(store), "the start-up refresh did not finish");
+        store_session_elsewhere(bucket, 7, 30'000, 64 * 1024);
+        const std::uint64_t scratch = store.fetch_scratch_bytes(64 * 1024);
+        require(scratch >= 8 * 2 * 4096 && store.fetch_scratch_bytes(0) == 0, "the download's memory is not counted");
+        auto memory = std::make_shared<StoreMemory>(kImage + scratch - (fits ? 0 : 1));
+        Rig rig({.chunk = 1024, .lanes = 1});
+        rig.attach_store(store, std::chrono::seconds(2), memory);
+        auto result = rig.run(7, kLongPrompt, 1);
+        require(finished(result), "the request did not finish\n" + rig.dump());
+        require(store.stats().remote_download_bytes == (fits ? 64 * 1024 : 0),
+                "a download went past the store's memory limit, or one within it was not made");
+        require(memory->held() == (fits ? kImage : 0), "a finished download is still charged");
+    }
+}
 
 void test_a_request_that_finds_nothing_lists_the_bucket_once_and_fetches() {
     auto bucket = std::make_shared<MemoryBucket>();
@@ -4126,6 +4150,7 @@ int main(int argc, char** argv) {
     run("a read-back source lost while waiting is read back again",
         test_a_read_back_source_lost_while_waiting_is_read_back_again);
     run("a source lost at every admission is given up", test_a_source_lost_at_every_admission_is_given_up);
+    run("a download is charged to the store's memory", test_a_download_is_charged_to_the_stores_memory);
     run("a read larger than expected is charged or dropped", test_a_read_larger_than_expected_is_charged_or_dropped);
     run("the wait for Host room outlasts a source that is lost",
         test_the_wait_for_host_room_outlasts_a_source_that_is_lost);
