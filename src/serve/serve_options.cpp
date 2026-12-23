@@ -249,7 +249,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--no-exit-on-engine-failure] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype " + kv_format_names() + "|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--speed exact|fast (Inkling-2; fast is lossy)] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] "
-           "[--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] [--draft-tree auto|on|off] "
+           "[--spec none | --spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] [--draft-tree auto|on|off] "
            "[--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|N] [--mtp-batch-drafts auto|off|N,N,...] "
            "[--relaxed-drafting [P]] [--draft-context-rows N] "
            "[--default-max-tokens N] [--max-output-tokens N] [--default-thinking-budget N] "
@@ -503,6 +503,9 @@ std::string serve_usage_text(const char* argv0) {
            "same verify width, so more drafts survive each round. auto (the default) uses it "
            "where it is supported (the bf16 KV cache, one device); on refuses to start elsewhere; "
            "off keeps the chain\n"
+           "       --spec none loads no drafter. Leaving --spec out does the same, except for NemoChonk with\n"
+           "       --max-concurrency 1, which then drafts up to 2 tokens a round with its MTP layer where the\n"
+           "       experts still fit in RAM beside it; the output is the same either way\n"
            "       --mtp-batch-drafts auto|off|N,N,... With --spec mtp, how many drafts a round makes when several requests decode together: entry i is for i + 1 requests, the last repeats, and 0 decodes without drafting while keeping the MTP head current. Drafting pays when one request decodes, but a batch of several verifies every draft of every request, and on the 35B-A3B their experts then cover most of the bank. auto (the default) uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100), else --draft-tokens at every width; off always uses --draft-tokens. Output is the same either way\n"
            "       --speed exact|fast (Inkling-2; exact by default). fast trades a little accuracy for speed "
            "(CHANGES THE OUTPUT): it drafts with DSpark up to 7 tokens a round, lets a greedy round keep a draft "
@@ -1135,6 +1138,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         } else if (arg == "--no-split-attention") {
             options.split_attention = false;
         } else if (arg == "--spec") {
+            given.backend      = true;
+            options.spec_given = true;
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
         } else if (arg == "--draft-tokens") {
@@ -1762,7 +1767,7 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         // --speed fast (Inkling-2, lossy; docs/maintainer/inkling2-model.md, "Speed fast"): what the command line did
         // not set explicitly takes the preset's value.
         auto& spec = options.speculative;
-        if (spec.backend == SpeculativeBackend::None) { spec.backend = SpeculativeBackend::DSpark; }
+        if (spec.backend == SpeculativeBackend::None && !given.backend) { spec.backend = SpeculativeBackend::DSpark; }
         if (!is_block_drafter(spec)) {
             throw std::invalid_argument("--speed fast is for Inkling-2 and drafts with its block drafter (--spec dspark, or --spec dflash2 --draft-model)");
         }

@@ -58,6 +58,9 @@ struct ConstructedNemochonk {
     LoadSummary load;
 };
 
+// True when a NemoChonk artifact has the MTP layer to draft with; false for one it cannot read.
+[[nodiscard]] bool nemochonk_artifact_has_mtp(const std::filesystem::path& artifact) noexcept;
+
 // Checks the options this model supports, plans host and device memory before anything is pinned or read, loads
 // the dense weights and builds the expert cache, forward and Program. `options` is the Engine's, normalized.
 [[nodiscard]] ConstructedNemochonk construct_nemochonk(const EngineOptions& options, DeviceContext& device);

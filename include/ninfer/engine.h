@@ -176,4 +176,9 @@ private:
 // artifact it cannot read.
 [[nodiscard]] std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept;
 
+// The MTP drafts a round a server should ask for when its user names no speculation (SpeculativeOptions with
+// backend_by_default), read from the artifact without loading it: 2 for NemoChonk serving one request at a time, when the
+// artifact has its MTP layer; 0 (none) otherwise, for every other model, and for an artifact it cannot read.
+[[nodiscard]] std::uint32_t artifact_default_mtp_drafts(const std::filesystem::path& artifact, std::uint32_t max_concurrency) noexcept;
+
 } // namespace ninfer

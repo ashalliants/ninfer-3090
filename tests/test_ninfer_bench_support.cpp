@@ -173,6 +173,10 @@ int test_cli_contract() {
     failures +=
         expect(defaults.size() == 2 && defaults[0].label == "pp512" && defaults[1].label == "tg128",
                "default pp/tg matrix");
+    failures += expect(parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "none"}).speculative.backend ==
+                           ninfer::SpeculativeBackend::None,
+                       "--spec none parses as no speculation");
+    failures += expect(qb::usage_text("ninfer_bench").find("--spec <none|") != std::string::npos, "help lists --spec none");
     failures += expect(qb::usage_text("ninfer_bench").find("artifact.ninfer") != std::string::npos,
                        "help names native artifact");
     failures += expect(parse_for_test({"ninfer_bench", "--help"}).help_requested, "help flag");

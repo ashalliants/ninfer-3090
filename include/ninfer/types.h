@@ -222,6 +222,10 @@ struct SpeculativeOptions {
     // model.safetensors, incoai/Inkling-2-Mini-DFlash2), drafting in DSpark's place with the same round options
     // (--draft-tokens 1..7, --draft-min-p, --dspark-adaptive, --speed fast). Empty: no such drafter.
     std::string draft_model;
+    // The front end chose `backend` for a user who named none (artifact_default_mtp_drafts): startup drops it, instead of
+    // refusing or slowing down, where the drafter would not fit beside what the model needs. Kept last, so that
+    // {backend, draft_tokens} initializers keep their meaning.
+    bool backend_by_default = false;
 };
 
 // Any --mtp-batch-drafts setting (auto, off or a list), whether from the command line or set directly.
