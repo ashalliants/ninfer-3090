@@ -467,6 +467,24 @@ expect_flags '27B chat template override' \
   "--chat-template $tmp/custom.jinja"
 refuse_flag '27B no chat template override' "$(record no_chat_template -- qwen38-27b)" '--chat-template'
 
+# Every flag of profiles/launcher-flags.txt reaches the server when its variable is set (the list is shared with
+# run.bat, whose copy of this check is tests/tools/test-run-bat.ps1), and a switch takes on or off only.
+flag_env=() flag_units=()
+while read -r kind flag; do
+  [[ "$kind" == value || "$kind" == switch ]] || continue
+  name="NINFER_$(printf '%s' "$flag" | tr 'a-z-' 'A-Z_')"
+  # 0 is the one row count a load-time embedding transcode (also switched on here) allows.
+  if [[ "$kind" == switch ]]; then flag_env+=("$name=on"); flag_units+=("--$flag")
+  elif [[ "$flag" == hot-embedding-rows ]]; then flag_env+=("$name=0"); flag_units+=("--$flag 0")
+  else flag_env+=("$name=x-$flag"); flag_units+=("--$flag x-$flag"); fi
+done < "$root/profiles/launcher-flags.txt"
+(( ${#flag_units[@]} >= 50 )) || { printf 'only %s launcher flags read\n' "${#flag_units[@]}" >&2; exit 1; }
+if grep -vE '^(#.*|(value|switch) [a-z0-9-]+)?$' "$root/profiles/launcher-flags.txt" >&2; then
+  printf 'profiles/launcher-flags.txt: the lines above are neither "value FLAG" nor "switch FLAG"\n' >&2; exit 1
+fi
+expect_flags '27B every launcher flag' "$(record launcher_flags "${flag_env[@]}" -- qwen38-27b int8)" "${flag_units[@]}"
+expect_exit 2 'a switch that is neither on nor off' clear_env NINFER_CORS=yes "$root/run.sh" qwen38-27b int8
+
 # The reasoning-loop guard is opt-in: unset or off passes nothing (the server default is off), stop
 # and conclude pass through on both models, the reference profiles stay minimal, and the banner
 # says which mode is in force.

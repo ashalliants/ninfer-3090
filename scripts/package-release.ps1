@@ -114,12 +114,14 @@ foreach ($script in @('run.bat', 'download-model.bat')) {
     if (-not (Test-Path -LiteralPath $source)) { throw "Missing release script: $source" }
     Copy-Item -LiteralPath $source -Destination $ProductRoot
 }
-# run.bat serves each profile from its --config file, which it looks for in profiles\ beside itself.
+# run.bat serves each profile from its --config file, and reads the settings it hands straight to the server
+# from launcher-flags.txt. It looks for both in profiles\ beside itself.
 $ProfilesRoot = Join-Path $ProductRoot 'profiles'
 New-Item -ItemType Directory -Path $ProfilesRoot | Out-Null
 $launcherProfiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts\profiles') -Filter '*.json' -File)
 if ($launcherProfiles.Count -eq 0) { throw "No launcher profiles in $(Join-Path $RepoRoot 'scripts\profiles')" }
 foreach ($launcherProfile in $launcherProfiles) { Copy-Item -LiteralPath $launcherProfile.FullName -Destination $ProfilesRoot }
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'scripts\profiles\launcher-flags.txt') -Destination $ProfilesRoot -ErrorAction Stop
 
 # A missing DLL only shows up on a machine that lacks it, and this one has the CUDA Toolkit and the
 # vcpkg tree on its PATH -- which is how the executables nearly shipped needing cublas64_12.dll, so
