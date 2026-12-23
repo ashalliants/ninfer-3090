@@ -366,8 +366,16 @@ struct ContextStoreOptions {
     // Host RAM the background writer may hold: images queued for it, the one being written and the
     // buffer kept for the next export. An image that does not fit is not copied out (an idle one is
     // streamed once the Engine has nothing to run, which needs no such RAM). Unset: chosen by the
-    // model (Qwen3.8-Flash-Next and Qwen4: what the RAM ledger spares, at most 2 GiB; others 2 GiB).
+    // model (Qwen3.8-Flash-Next and Qwen4: what the RAM ledger spares, at most 2 GiB). The other
+    // models cannot stream an image, so for them unset means no such bound, only the queue's own
+    // limits: a session deeper than a bound could never be stored.
     std::optional<std::uint64_t> buffer_bytes;
+    // The most RAM the store holds while the Engine serves, on top of the Host tier: images on
+    // their way to the disk (within buffer_bytes), stored sessions being read back, and the
+    // buffers kept for the next of either. A session that does not fit is not written, or waits
+    // to be read. Unset: 16 GiB. Models without a RAM plan also leave the machine 1 GiB.
+    // Restoring at start-up and the last writes at shutdown hold one image at a time besides.
+    std::optional<std::uint64_t> memory_bytes;
     // Upper bound on the time spent restoring sessions into the cache at start-up, and on how long
     // a request waits for its stored session to be read back.
     std::chrono::seconds restore_budget{120};

@@ -252,6 +252,12 @@ struct RequestRecord {
     // Context store hydration: the store is consulted once per request. While `hydrating`, a host
     // worker reads the stored image and the request is not offered for admission.
     bool store_probed                   = false;
+    // The deepest reuse the cache offered, or the store brought back, when the store was last
+    // consulted. A request that waits can lose it to an older one: it then consults the store again.
+    std::uint32_t store_covered         = 0;
+    // What the request has waited for reads so far: its budget covers all of them together.
+    Clock::duration store_waited{};
+    std::uint32_t store_rereads         = 0; // consulted again: a source or a chosen image was gone
     // With a bucket: the store found nothing, so its listing is being refreshed (once per request)
     // in case another engine stored this session since; the store is then consulted again.
     bool store_lookup                   = false;

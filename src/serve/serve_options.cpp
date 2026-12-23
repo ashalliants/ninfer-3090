@@ -243,7 +243,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--request-log-jsonl FILE] [--request-log-lossy-detail] "
            "[--context-store DIR [--context-store-max-gib N] [--context-store-ttl-hours N] "
            "[--context-store-idle-seconds N] [--context-store-quiet-seconds N] "
-           "[--context-store-buffer-mib N] [--context-store-restore-seconds N] "
+           "[--context-store-buffer-mib N] [--context-store-memory-mib N] "
+           "[--context-store-restore-seconds N] "
            "[--context-store-flush-seconds N] [--context-store-compress] "
            "[--context-store-peer DIR]... [--context-store-peer-poll-ms N] "
            "[--context-store-s3-endpoint URL --context-store-s3-bucket NAME "
@@ -545,10 +546,13 @@ std::string serve_usage_text(const char* argv0) {
            "had no request for N s (then streamed from the cache a chunk at a time; no write-on-evict; "
            "shutdown and unload still write; default 0, off), for a box where disk writes and RAM "
            "must not compete with serving; "
+           "--context-store-memory-mib N is the most RAM the store may hold while serving, on top of "
+           "the host cache: sessions on their way to the disk and being read back (default 16384); "
            "--context-store-buffer-mib N bounds the RAM images waiting for the background writer may "
            "take (default: Qwen3.8-Flash-Next and Qwen4 plan up to 2048 in the RAM ledger, others "
-           "2048; an image that does not fit is streamed once the server is idle, or for an eviction "
-           "recomputed); "
+           "no bound; an image that does not fit is streamed once the server is idle, or for an "
+           "eviction recomputed; the other models cannot stream, so a session larger than the bound "
+           "is never stored); "
            "--context-store-restore-seconds N bounds start-up restoring (of sessions on disk; a "
            "bucket's are downloaded when a request asks for one) and a request's wait for its "
            "stored session, a download included (default 120); "
@@ -832,6 +836,13 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
                 }
                 options.context_store_buffer_mib = mib;
                 context_store_tuning = true;
+            } else if (arg == "--context-store-memory-mib") {
+                const auto mib = parse_u64(require_value("--context-store-memory-mib"), "context-store-memory-mib");
+                if (mib == 0 || mib > (std::uint64_t{1} << 24U)) {
+                    throw std::invalid_argument("--context-store-memory-mib is out of range");
+                }
+                options.context_store_memory_mib = mib;
+                context_store_tuning             = true;
             } else if (arg == "--context-store-restore-seconds") {
                 options.context_store_restore_seconds = static_cast<std::uint32_t>(
                     parse_nonnegative_int(require_value("--context-store-restore-seconds"),

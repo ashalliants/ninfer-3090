@@ -402,6 +402,9 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     if (options.context_store_buffer_mib) {
         engine_options.context_store.buffer_bytes = *options.context_store_buffer_mib << 20U;
     }
+    if (options.context_store_memory_mib) {
+        engine_options.context_store.memory_bytes = *options.context_store_memory_mib << 20U;
+    }
     engine_options.context_store.restore_budget =
         std::chrono::seconds(options.context_store_restore_seconds);
     engine_options.context_store.flush_budget =
