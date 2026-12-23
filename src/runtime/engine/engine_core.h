@@ -5195,10 +5195,7 @@ private:
                 request->store_waited >= store_.hydration_budget) {
                 return false;
             }
-            ++request->store_rereads;
-            if (std::exchange(request->hydrated, false)) {
-                count_hydration_failure(*request, ContextStoreHydrationFailure::UnusedAtAdmission);
-            }
+            consult_store_again(*request);
         }
         request->store_probed  = true;
         request->store_covered = resident;
@@ -5324,14 +5321,23 @@ private:
         return true;
     }
 
+    // One of the request's kMaximumStoreRereads: the store is consulted as if for the first time.
+    void consult_store_again(Request& request) {
+        ++request.store_rereads;
+        request.store_probed = false;
+        if (std::exchange(request.hydrated, false)) {
+            count_hydration_failure(request, ContextStoreHydrationFailure::UnusedAtAdmission);
+        }
+    }
+
     // The source a request was being admitted from is gone. Rather than fall back to a shallower one
-    // it is offered again, when start_hydration finds the loss and consults the store.
+    // it is offered again, and start_hydration consults the store afresh.
     [[nodiscard]] bool look_again_for_source(const std::shared_ptr<Request>& request) {
         if (store_.store == nullptr || !request->store_probed ||
-            request->store_rereads >= kMaximumStoreRereads) {
+            request->store_rereads >= kMaximumStoreRereads || request->store_waited >= store_.hydration_budget) {
             return false;
         }
-        ++request->store_rereads;
+        consult_store_again(*request);
         request->admission_generation = 0;
         request_admission_check();
         return true;
@@ -5411,6 +5417,7 @@ private:
                             reuse = std::exchange(hydration_spare_, {});
                         }
                         if (charge_read(task, reuse)) {
+                            reuse.bytes.reserve(static_cast<std::size_t>(task.image_bytes)); // no more than was charged
                             if (!store_.read_queued || !store_.read_queued(task.id, reuse.bytes)) {
                                 auto loaded = store_.store->load(task.id, false, &task.fetch, task.deadline,
                                                                  std::move(reuse.bytes));
@@ -5418,7 +5425,7 @@ private:
                                 if (loaded) { reuse.bytes = std::move(*loaded); }
                             }
                             reuse.charge.arrived();
-                            if (!reuse.bytes.empty()) { task.bytes = std::exchange(reuse, {}); }
+                            if (!reuse.bytes.empty() && charge_covers(reuse)) { task.bytes = std::exchange(reuse, {}); }
                         }
                         reuse = {};
                     }
@@ -5436,6 +5443,18 @@ private:
             }
             queue_cv_.notify_all();
         }
+    }
+
+    // Whether what was read is charged for: an image larger than its description said, or an
+    // allocation larger than asked, is charged again as it is, or not kept.
+    [[nodiscard]] bool charge_covers(ChargedBytes& buffer) {
+        if (!store_.memory || buffer.capacity() <= buffer.charge.bytes()) { return true; }
+        buffer.charge = {};
+        auto charge   = store_.memory->charge(buffer.capacity());
+        if (!charge) { return false; }
+        buffer.charge = std::move(*charge);
+        buffer.charge.arrived();
+        return true;
     }
 
     // Has `buffer` hold the memory the task's image needs: the spare it was handed when that is
@@ -5718,8 +5737,7 @@ private:
             // The image was there when the request chose it. Most likely the conversation's newer
             // one replaced it since, so look again rather than prefill what is still stored.
             if (failure == Failure::LoadMiss && request->store_rereads < kMaximumStoreRereads) {
-                ++request->store_rereads;
-                request->store_probed = false;
+                consult_store_again(*request);
             }
         }
         retry_parked_hydration();

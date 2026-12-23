@@ -2362,10 +2362,12 @@ struct LimitedMemory {
         size               = image.bytes.size();
         memory = std::make_shared<StoreMemory>(static_cast<std::uint64_t>(images * static_cast<double>(size)));
     }
+    std::size_t extra = 0; // what the read allocates past the image's size
     void attach(std::function<void()> release = {}) {
         f.rig.attach_store_with_queue(
             f.store, [this](const Rig::Hooks::VisitQueued& visit) { visit(session_id(15, 30'000), image); },
             [this](const std::string&, std::vector<std::uint8_t>& bytes) {
+                bytes.reserve(image.bytes.size() + extra);
                 bytes = image.bytes;
                 return true;
             },
@@ -2405,6 +2407,19 @@ void test_a_conversation_over_the_memory_limit_is_not_waited_for() {
             "a request waited for memory it can never have\n" + m.f.rig.dump());
     require(finished(result) && m.f.rig.program().imports() == 0 && m.memory->held() == 0,
             "a conversation over the limit was read, or left memory charged\n" + m.f.rig.dump());
+}
+
+// What a read allocated is what counts, not what it was expected to.
+void test_a_read_larger_than_expected_is_charged_or_dropped() {
+    for (const bool fits : {true, false}) {
+        LimitedMemory m(1.5);
+        m.extra = fits ? m.size / 4 : m.size;
+        m.attach();
+        auto result = m.f.rig.run(15, kLongPrompt, 1);
+        require(finished(result) && m.f.rig.program().imports() == (fits ? 1 : 0),
+                "a buffer past the store's memory limit was kept, or one within it was not\n" + m.f.rig.dump());
+        require(m.memory->held() == (fits ? m.size + m.extra : 0), "the read's buffer is not charged as it is");
+    }
 }
 
 // The writer keeps the memory: the wait ends with the prefill it would have saved.
@@ -2473,6 +2488,19 @@ void test_a_read_back_source_lost_while_waiting_is_read_back_again() {
     f.cancel->store(true, std::memory_order_release);
     f.resumes(15, waiting);
     require(f.reads == 2, "the lost prefix was read back " + std::to_string(f.reads.load()) + " times");
+}
+
+// A source that is lost each time the request is admitted from it is read back as often as an image
+// that keeps disappearing, and then the request prefills.
+void test_a_source_lost_at_every_admission_is_given_up() {
+    WaitingOnStore f(30'000);
+    auto waiting = f.ask(15);
+    f.read(1);
+    f.rig.program().lose_at_bind = true;
+    f.cancel->store(true, std::memory_order_release);
+    require(finished(waiting), "the request did not finish\n" + f.rig.dump());
+    require(f.reads == 9, "the lost prefix was read back " + std::to_string(f.reads.load()) + " times");
+    require(f.rig.events_of(15, Event::Kind::Bind).front().position == 0, "the request did not prefill");
 }
 
 // How long to wait for Host room is weighed against the prefill as things are, not as they were: a
@@ -4094,6 +4122,8 @@ int main(int argc, char** argv) {
     run("repeated slow store reads share one budget", test_repeated_slow_reads_share_one_budget);
     run("a read-back source lost while waiting is read back again",
         test_a_read_back_source_lost_while_waiting_is_read_back_again);
+    run("a source lost at every admission is given up", test_a_source_lost_at_every_admission_is_given_up);
+    run("a read larger than expected is charged or dropped", test_a_read_larger_than_expected_is_charged_or_dropped);
     run("the wait for Host room outlasts a source that is lost",
         test_the_wait_for_host_room_outlasts_a_source_that_is_lost);
     run("a refused session does not hold back the others", test_a_refused_session_does_not_hold_back_the_others);

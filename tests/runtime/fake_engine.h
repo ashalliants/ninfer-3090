@@ -945,6 +945,11 @@ public:
         if (state_slots_ != 0 && state_slots_used() >= state_slots_) {
             return {.reserved = false, .shortage = {.state_slots = 1}};
         }
+        if (lose_at_bind.load(std::memory_order_acquire) && source.checkpoint && source.checkpoint->index >= kSharedBase &&
+            source.checkpoint->index - kSharedBase < shared_.size()) {
+            lost_shared.store(source.checkpoint->index - kSharedBase + 1, std::memory_order_release);
+            return {.reserved = false, .source_valid = false};
+        }
         Transaction tx;
         tx.kind = ContextOperationKind::Bind;
         tx.lane = lane.value;
@@ -1521,6 +1526,8 @@ public:
     // Set by a test: the first this many shared prefixes are gone, as when another request took
     // their room.
     std::atomic<std::uint32_t> lost_shared{0};
+    // Set by a test: a shared prefix is lost the moment a request binds to it.
+    std::atomic<bool> lose_at_bind{false};
     // The frontier of the continuation imported last.
     std::atomic<std::uint32_t> imported_frontier{0};
     // Set by a test: import_checkpoints throws, as a failure the Engine did not foresee would.
