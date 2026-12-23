@@ -318,7 +318,8 @@ different from the Qwen3.5 models:
   volume on the fastest drive, even when the model cannot go there: `--ngram-volume FILE` (in the
   launcher, `NINFER_NGRAM_VOLUME`) reads a copy anywhere, and the server refuses a volume that does
   not belong to the model. A volume of the model's table in another row format, such as Qwen4-35B-A3B's
-  BF16 volume ([weight conversion](weight-conversion.md)), is served in its own format. The plain and `-mtp` artifacts converted with `--ngram-reuse` share one
+  BF16 volume ([weight conversion](weight-conversion.md)), is served in its own format. To use another quant's
+  volume, such as the Q8_0 table with Q4 weights, [give a copy your model's volume id](weight-conversion.md#another-quants-n-gram-volume). The plain and `-mtp` artifacts converted with `--ngram-reuse` share one
   volume, so one copy serves both. Measured 2026-10-12 on this RTX 3090 with the plain artifact
   (no speculation) on a SATA SSD, moving only the volume to an NVMe drive (warm requests,
   n = 12 / 12 / 6 per drive; prefill medians and the mean of the per-prompt ratios; prefill with
