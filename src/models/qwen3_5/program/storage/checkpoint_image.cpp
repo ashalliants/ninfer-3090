@@ -568,13 +568,18 @@ CheckpointImage ProgramImpl::export_or_size(std::span<const CheckpointHandle> ha
         writer.pod(point.key.digests[1]);
         writer.pod(point.key.identity_tag);
     }
+    const std::uint64_t total =
+        image.bytes.size() + text_table.handles.size() * static_cast<std::uint64_t>(config.text_page_stride) +
+        backend_table.handles.size() * static_cast<std::uint64_t>(config.backend_page_stride) +
+        states.size() * static_cast<std::uint64_t>(state_layout.image_bytes) + sizeof(std::uint64_t);
     if (size_only) {
-        *size_only = image.bytes.size() +
-                     text_table.handles.size() * static_cast<std::uint64_t>(config.text_page_stride) +
-                     backend_table.handles.size() * static_cast<std::uint64_t>(config.backend_page_stride) +
-                     states.size() * static_cast<std::uint64_t>(state_layout.image_bytes) + sizeof(std::uint64_t);
+        *size_only = total;
         return {};
     }
+    // The payload is sized in several steps below. Without this each step may grow the buffer to
+    // twice what it holds: a 1.5 GiB image then occupied 2.7 GiB, and the store's writer, which
+    // counts capacity, refused it after the whole copy (v0.26.0, v0.27.0).
+    image.bytes.reserve(static_cast<std::size_t>(total));
     const auto text_offset =
         writer.reserve(text_table.handles.size() * static_cast<std::size_t>(config.text_page_stride));
     const auto backend_offset = writer.reserve(

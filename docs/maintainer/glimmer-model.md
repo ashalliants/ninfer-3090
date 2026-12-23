@@ -330,8 +330,8 @@ ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context
 The first is the fastest for one request; the second has the longest context. Add `--max-concurrency N`
 for N requests, and at three or more lanes `--draft-tokens 7 --adaptive-draft-tokens 0` without
 `--ngram-draft-tokens` (the launchers do). `scripts/run.sh glimmer15` and
-`run.bat glimmer15` serve them (`NINFER_SPEC=none` for the second), from
-`scripts/profiles/glimmer15-tuned-{dflash2,none}.json` plus the context fit. The published artifact is
+`run.bat glimmer15` serve them (`NINFER_SPEC=none` for the second), with the
+context fit ([settings](launcher-profiles.md#muse-glimmer-15-tuned)). The published artifact is
 [WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090)
 (`download-model glimmer15`), converted by the second command under Speculative decoding.
 

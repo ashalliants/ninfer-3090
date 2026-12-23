@@ -257,6 +257,11 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 | `run.bat qwen38-flash-next` | **Preview, Windows.** Qwen3.8-Flash-Next from the IQ2_XS GGUF: one user, 32K, MTP speculation with the drafter artifact, images with the vision artifact; needs ~38 GiB of free host RAM (~40 with images). See [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) |
 | `run.bat qwen38-flash-next-iq3` | **Preview, Windows.** The same model from Unsloth's UD-IQ3_XXS GGUF: better text quality, about half the speed, text only; needs ~42 GiB of available host RAM and runs with `--partial-ram-residency`. See [which build](#which-flash-next-build) |
 
+The defaults are the server's own: `ninfer-serve models/qwen3_8_27b.ninfer` alone uses the same settings, which it picks
+for the model and the card. `--print-settings` shows them, and once you give an option that shapes the engine (lanes,
+context, KV, speculation) it does as you say; add `--profile tuned` to keep the rest. The launchers find the files, turn
+your `NINFER_` variables into options, and explain a failed start ([serving](docs/serving.md#tuned-settings)).
+
 Every default profile but Flash-Next's and Glimmer's serves images (vision in overlay residency, which costs about 10 MiB of
 device reservation), uses `rk4v4` KV, and backs the context cache with 8 GiB of pinned host RAM
 (`--host-context-mib 8192`): one budget that retained conversation state, KV pages and the snapshots
@@ -268,7 +273,7 @@ now pins all of it too (earlier releases clamped it there to about 4.6 GiB).
 `gpubox.lan`; see [Host and Origin checks](docs/serving.md#host-and-origin-checks)) for every profile, plus `NINFER_CONTEXT`, `NINFER_CONCURRENCY`,
 `NINFER_KV_CAPACITY`, `NINFER_KV_DTYPE`, `NINFER_SPEC`, `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`,
 `NINFER_VISION`, `NINFER_HOST_CONTEXT_MIB` (8192), `NINFER_MIN_P` (0.03) and `NINFER_PRESENCE_PENALTY` (0.5) for the
-default ones; the last two are the loop guard, and `default` leaves the registered sampling preset in force. On Qwen3.8-Flash-Next those two are passed only when set, so its registered presets stay in force by default, and `NINFER_REASONING_LOOP` applies there too. Other serving flags are opt-in overrides too: `NINFER_AUTO_HOST_CACHE=on`, `NINFER_MAX_OUTPUT_TOKENS`, `NINFER_MLP_A8_DECODE=on`, `NINFER_CONTEXT_STORE` and `NINFER_REASONING_LOOP=stop|conclude` (listed with their caps at the top of `run.sh` / `run.bat`). Any other `ninfer-serve` flag works the same way as `NINFER_<FLAG>` (`--cors` is `NINFER_CORS=on`, `--prefill-stall-budget-ms 40` is `NINFER_PREFILL_STALL_BUDGET_MS=40`). The reasoning-loop guard stays off unless set: it has not yet fired on a real Qwen3.8 run, and its thresholds were measured on other models ([serving](docs/serving.md#openai-chat-completions), under `--reasoning-loop`). The launchers bind `127.0.0.1`;
+default ones; the last two are the loop guard, and `default` leaves the registered sampling preset in force. On Qwen3.8-Flash-Next those two are passed only when set, so its registered presets stay in force by default, and `NINFER_REASONING_LOOP` applies there too. Other serving flags are opt-in overrides too: `NINFER_AUTO_HOST_CACHE=on`, `NINFER_MAX_OUTPUT_TOKENS`, `NINFER_MLP_A8_DECODE=on`, `NINFER_CONTEXT_STORE` and `NINFER_REASONING_LOOP=stop|conclude`. Any other `ninfer-serve` flag works the same way as `NINFER_<FLAG>` (`--cors` is `NINFER_CORS=on`, `--prefill-stall-budget-ms 40` is `NINFER_PREFILL_STALL_BUDGET_MS=40`). The reasoning-loop guard stays off unless set: it has not yet fired on a real Qwen3.8 run, and its thresholds were measured on other models ([serving](docs/serving.md#openai-chat-completions), under `--reasoning-loop`). The launchers bind `127.0.0.1`;
 `NINFER_HOST=0.0.0.0` exposes the server to the LAN, **unauthenticated**. On Windows,
 `set NINFER_SPEC=mtp && run.bat qwen38-27b`; on Linux, `NINFER_SPEC=mtp ./run.sh qwen38-27b`.
 
@@ -511,7 +516,7 @@ with the unquantized model. How its files are made, including the one place the 
 A later session measured a batch of opt-in speed options from #383 ("Basalt learnings") against
 off, each on an RTX 3090, ABBA A/B, 12 repetitions: `--prefill-cpu-share 0.4` is the clear win on
 prefill (+15.47% median, every repetition faster); `--moe-gate-up-registers` the best decode-side
-gain (+2.49%). The launchers' tuned configuration (`scripts/profiles/qwen38-flash-next-tuned.json`, plus `--mtp-joint-acceptance` and `--gdn-async-commit`, which they add with `--spec mtp`) turns on every option that
+gain (+2.49%). The tuned settings (`--profile tuned`, which the launchers use) turns on every option that
 measured as a confirmed win or wash; the full per-option table, including the regressions left off
 (`--ngram-prefetch`, `--cpu-verify-misses`, `--hc-int8`, `--ggml-decode-mma`), is in
 [docs/performance.md](docs/performance.md#basalt-learnings-options-measured-relative-to-off-rtx-3090-2026-11-11)
@@ -943,7 +948,7 @@ forked as 1+2+4, each branch could be continued again and reused its whole share
 A batch of opt-in options from #383 ("Basalt learnings") were measured on an RTX 3090 (2026-11-11,
 each against the same option off, ABBA, 12 reps): **+15.47% prefill** with `--prefill-cpu-share 0.4`
 (the clear win, every repetition faster), **+2.49% decode** with `--moe-gate-up-registers` (the best
-decode-side gain). The launchers' tuned configuration (`scripts/profiles/qwen38-flash-next-tuned.json`, plus `--mtp-joint-acceptance` and `--gdn-async-commit`, which they add with `--spec mtp`) turns on every option that
+decode-side gain). The tuned settings (`--profile tuned`, which the launchers use) turns on every option that
 measured as a win or a wash; two options measured as clear regressions and stayed off
 (`--ngram-prefetch`, `--cpu-verify-misses`). [Details](docs/performance.md#basalt-learnings-options-measured-relative-to-off-rtx-3090-2026-11-11).
 

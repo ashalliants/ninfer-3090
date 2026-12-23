@@ -1,6 +1,15 @@
 # Launcher profiles
 
-`scripts/run.sh` and `scripts/run.bat` serve a model on one RTX 3090:
+The settings each model is served with, and the measurements behind them.
+
+They live in the server: `ninfer-serve model.ninfer --profile tuned` reads which model the file holds and which card
+the build is for, and applies that model's settings (`src/serve/serving_profile.cpp`, one function per model). A
+setting you give yourself wins. `--print-settings` prints the result as a `--config` file and exits without loading
+the model. Without `--profile` the server uses the tuned settings only when no option you gave shapes the engine
+(lanes, context, KV, speculation, vision, caches), so a hand-written command line keeps meaning what it says;
+[serving](../serving.md#tuned-settings) has the rule.
+
+`scripts/run.sh` and `scripts/run.bat` find the server and the model file and pass on what you set:
 
 ```
 run.sh <model> [profile]
@@ -12,7 +21,7 @@ run.sh <model> [profile]
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
 | `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), up to 65,536 tokens, text only | the same |
 | `glimmer15-uncensored` | `tuned` | `glimmer15` plus `--lora uncensored=<model folder>/glimmer15-uncensored-lora --default-lora uncensored` | the same |
-| `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, text only; no speculation, except with one lane, where the server drafts up to 2 tokens a round with MTP when memory allows (`NINFER_SPEC=mtp` or `none` chooses, `NINFER_DRAFT_TOKENS` 1 to 4); routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them (`profiles/nemochonk-tuned.json`: 2,048-token prefill chunks). No `--fit-context`: the route refuses it | the same |
+| `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, text only; no speculation, except with one lane, where the server drafts up to 2 tokens a round with MTP when memory allows (`NINFER_SPEC=mtp` or `none` chooses, `NINFER_DRAFT_TOKENS` 1 to 4); routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them; 2,048-token prefill chunks. No `--fit-context`: the route refuses it | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and
 the `tuned` profiles set both to the same value. Any one request can use the whole context, but the
@@ -28,8 +37,7 @@ vision-only launchers are gone: `tuned` serves vision in overlay residency, whic
 10 MiB, and `NINFER_VISION=off` turns it off.
 
 The Qwen3.8-27B `tuned` profile has three speculative variants, selected with `NINFER_SPEC`. Each
-carries the context, lane count and prefill chunk that fit it. The flags below are its profile file
-plus what the launcher adds (`--ngram-draft-tokens 15` and vision):
+carries the context, lane count and prefill chunk that fit it:
 
 | `NINFER_SPEC` | flags | context (Linux / Windows) | lanes (Linux / Windows) |
 |---|---|---|---|
@@ -37,13 +45,12 @@ plus what the launcher adds (`--ngram-draft-tokens 15` and vision):
 | `mtp` | `--spec mtp --draft-tokens 3 --lm-head-draft --prefill-cublas --prefill-chunk 2048 --kv-dtype rk4v4 --gdn-state-fp16 --vision --vision-residency overlay` | 262,144 / 262,144 | 2 / 2 |
 | `none` | the `mtp` set without speculation | 262,144 / 262,144 | 2 / 2 |
 
-Every variant but `none`, and `int8` and `c8`, also passes (the `qwen38-27b-qad` profile does not: its token embedding is Q8) `--hot-embedding-rows 8192` (in the
-profile file): the token embedding moves to pinned RAM and only its first 8,192 rows stay in VRAM,
+Every variant but `none`, and `int8` and `c8`, also passes (the `qwen38-27b-qad` profile does not: its token embedding is Q8) `--hot-embedding-rows 8192`: the token embedding moves to pinned RAM and only its first 8,192 rows stay in VRAM,
 622 MiB more for the KV cache with the same output. `none` leaves it off because its overlay Vision
 window borrows from the output head and the embedding alone, and without the embedding that tail
 (960 MiB) is smaller than one window (1,056 MiB). `NINFER_HOT_EMBEDDING_ROWS=0` turns it off;
 `NINFER_EMBEDDING_Q4/Q6` and several `NINFER_DEVICES` turn it off too, since the server refuses the
-pair. With `mtp` at three or more lanes the launcher caps each request at 131,072 tokens and sizes
+pair. With `mtp` at three or more lanes the server caps each request at 131,072 tokens and sizes
 the shared pool to the card (`--kv-capacity auto --device-state-slots 0`, no `--fit-context`); one
 and two lanes keep the pool of one context. Measured 2026-11-26 in
 [performance](../performance.md#qwen38-27b-hot-embedding-rows-and-a-shared-kv-pool-for-long-agent-sessions-2026-11-26).
@@ -116,95 +123,45 @@ The sections below record the measurements behind the earlier `rk8v4` defaults. 
 `qwen3_8_27b.ninfer` that `download-model` fetches is the DFlash2 bundle and carries the MTP weights
 too, so one file serves all three.
 
-Overrides, from the environment, so a launcher never needs editing: `NINFER_MODEL` (artifact path),
-`NINFER_MODEL_DIR`, `NINFER_SERVER`, `NINFER_HOST`, `NINFER_PORT`, `NINFER_ALLOWED_HOST` (names
-for the [Host check](../serving.md#host-and-origin-checks), comma- or space-separated, one
-`--allowed-host` each) for every profile; `tuned` also
-reads `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_CAPACITY` (Linux), `NINFER_KV_DTYPE`,
-`NINFER_SPEC`, `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_VISION`,
-`NINFER_VISION_RESIDENCY`, `NINFER_HOST_CONTEXT_MIB` (default 8192), `NINFER_FALLBACK`, `NINFER_MIN_P` (default 0.03) and
-`NINFER_PRESENCE_PENALTY` (default 0.5). The last two are the loop guard: they are process-level sampling
-overrides for the `tuned` profile only, replacing the registered presets in thinking and non-thinking mode, and
-`default` omits the flag so the registered preset stays in force. Loopback is the default host: `0.0.0.0` publishes an unauthenticated
-endpoint to every network the machine is on, so it is opt-in per run.
+**Overrides** come from the environment, so a launcher never needs editing. Every option is `NINFER_<OPTION>`, upper-cased
+with underscores (`--prefill-stall-budget-ms` is `NINFER_PREFILL_STALL_BUDGET_MS`), in every profile; an unset variable
+passes nothing. `scripts/profiles/launcher-flags.txt` lists them for both launchers, one per line, by kind:
 
-The `tuned` profile also exposes further serving flags, each appended only when its variable is set so the
-defaults stay as measured: `NINFER_MAX_OUTPUT_TOKENS`, `NINFER_MLP_A8_DECODE=on`, `NINFER_NUMERIC_TRIPWIRE=on` (debugging),
-`NINFER_CONTEXT_STORE` (+ `NINFER_CONTEXT_STORE_MAX_GIB`), `NINFER_REASONING_LOOP=off|stop|conclude` and
-`NINFER_AUTO_HOST_CACHE=on` (+ `NINFER_HOST_CACHE_PERCENT`, `_RESERVE_MIB`, `_MAX_MIB`). `--auto-host-cache` sizes the Host context budget
-itself and refuses `--host-context-mib`, so with it on the launcher drops that flag and
-`NINFER_HOST_CONTEXT_MIB` (and the host retry's halving of it) is ignored.
+| kind | variable | passes |
+|---|---|---|
+| `value` | `X` | `--option X` |
+| `preset` | `X`, or `default` | `--option X`, or `--no-option`: the model's registered sampling instead of the tuned value |
+| `switch` | `on`; `off` passes nothing | `--option` |
+| `setting` | `on` or `off` | `--option` or `--no-option`: the tuned settings turn it on for some models |
 
-Every other `ninfer-serve` flag that needs no launcher logic of its own is a pass-through, in every profile:
-set `NINFER_<FLAG>` (the flag upper-cased, dashes to underscores: `--prefill-stall-budget-ms` is
-`NINFER_PREFILL_STALL_BUDGET_MS`) and `run.sh` / `run.bat` append `--flag value`. Switches such as `--cors`,
-`--tolerant-tool-calls` or `--no-cuda-graph` take `on` or `off` (`NINFER_CORS=on`); any other value stops the
-launcher with exit 2. Unset variables pass nothing, so the profiles stay as measured. A set variable is appended after the profile's
-own arguments, so it wins over a value the profile fixes (e.g. `NINFER_DEVICE_STATE_SLOTS` over the `c8` profile's). The full list is
-`scripts/profiles/launcher-flags.txt`, one flag per line, which both scripts read: to pass a new server flag
-through, add its line there. Left out on purpose: flags a profile sets itself, the repeatable `--graft` and
-`--context-store-peer`, and router mode (`--models-*`). The S3 store reads its credentials from `NINFER_S3_*` in
-the environment.
+To pass a new server option through, add its line there. The launchers themselves handle `NINFER_MODEL`, `NINFER_MODEL_DIR`,
+`NINFER_SERVER`, `NINFER_HOST` (loopback by default: `0.0.0.0` publishes an unauthenticated endpoint to every network
+the machine is on), `NINFER_PORT`, `NINFER_ALLOWED_HOST` (names for the [Host check](../serving.md#host-and-origin-checks)),
+`NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_NGRAM`, `NINFER_PREFIX_CACHE`, `NINFER_FALLBACK`, grafts and LoRAs, and
+`NINFER_PRINT_SETTINGS=on`, which prints the settings and stops. Not covered: `--context-store-peer` and router mode
+(`--models-*`). The S3 store reads its credentials from `NINFER_S3_*`.
 
-`NINFER_REASONING_LOOP` maps to `--reasoning-loop`; any other value stops the launcher with exit 2,
-and a set value is echoed in the banner. Its default stays `off` (nothing passed, the server's own
-default) on the evidence in #217: across 21 thinking requests on the 27B, including one written to
+The sampling pair (`--min-p 0.03`, `--presence-penalty 0.5`) is the 27B's and 35B's loop guard: process-level overrides
+that replace the registered presets in thinking and non-thinking mode.
+
+`NINFER_REASONING_LOOP` maps to `--reasoning-loop`. Its default stays `off` on every model but Qwen4-35B-A3B on the evidence in #217: across 21 thinking requests on the 27B, including one written to
 provoke a loop, the guard never reached its 25% repeated-passage threshold, so on-by-default would
 buy no observed benefit, while the thresholds (Strata's, from other models) leave the false-positive
 rate on legitimately repetitive thinking unmeasured here. Its cost when on was within run-to-run
 noise (0.1-0.5% decode, C=1 and C=4).
 
-**Profile files.** Each profile's fixed flags are a `--config` file
-([serving](../serving.md#options-from-a-file)) in `scripts/profiles/`, or `profiles/` at the root of
-a release archive. `run.sh` and `run.bat` pass the same file, so Linux and Windows serve the same
-flag set:
+**Changing a setting.** Edit the model's function in `src/serve/serving_profile.cpp`; Linux, Windows and the V100 all follow,
+except where the function says they differ. `ninfer_serving_profile_test` pins every model's settings whole, on each
+card, so a moved or changed value fails there. `scripts/check-linux-scripts.sh` and `tests/tools/test-run-bat.ps1` pin
+what the launchers pass. To serve a new model well by default, add it to `describe_artifact` and give it a function.
 
-| file | profile |
-|---|---|
-| `qwen38-27b-tuned-dflash2.json`, `qwen38-27b-tuned-mtp.json`, `qwen38-27b-tuned-none.json` | Qwen3.8-27B `tuned`, one per `NINFER_SPEC` |
-| `qwen36-35b-a3b-tuned-mtp.json`, `qwen36-35b-a3b-tuned-none.json` | Qwen3.6-35B-A3B `tuned`, one per `NINFER_SPEC` |
-| `qwen38-27b-int8.json`, `qwen38-27b-c8.json` | the reference profiles: every flag |
-| `qwen38-flash-next-tuned.json` | Qwen3.8-Flash-Next: INT8 KV, the prefill chunk, the request queue and the tuned speed options. Not `--mtp-joint-acceptance` and `--gdn-async-commit`: the server refuses those without `--spec mtp`, so the launchers add them with it |
-| `qwen4-35b-a3b-tuned.json` | Qwen4-35B-A3B (Tesla V100, `run.sh` and `run-v100.sh`): INT8 KV, the prefill chunk, the request queue and the speed options the router measured (`--shared-expert-stream`, `--gdn-head-map`, `--moe-precast-input`). None of Flash-Next's H = 2560-only options. The drafting (`--spec mtp --draft-tokens 3`, or `--spec dflash2` with 7 when the DFlash2 drafter is downloaded), `--cpu-verify-misses`, `--vision`, 1M context and the n-gram volume come from the launchers |
-
-The launchers keep what differs between the platforms or is decided at start, and pass it after
-`--config`, where the command line wins over the file: the context, KV pool and lanes of the
-`tuned` profiles (the Linux defaults are the headless extrapolation, the Windows ones fit beside a
-desktop), n-gram copies (on by lane count), vision, the Host context budget (the host retry halves
-it), the sampling guard (`default` leaves its flag out), `--fit-context`, and an environment override such
-as `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK` or `NINFER_KV_DTYPE`, which replaces the file's
-value.
-
-To change a profile, edit its file; both launchers pick it up. Keep to what the launchers rely on:
-
-- One `"key": value` pair per line, laid out as `json.dumps(..., indent=2)` writes it, with string
-  values that are not empty and hold no spaces, commas, colons or quotes. The launchers read
-  `draft-tokens`, `prefill-chunk` and `kv-dtype` back for their banner with a line reader, not a
-  JSON parser: it splits each line at the colon, commas and spaces and strips the quotes, so a
-  value breaking these rules shows wrong or blank in the banner while the server still reads the
-  file correctly. A `false` value is refused too: leave the key out.
-- Whole numbers as integers (decimal fractions such as `0.4` are fine). The server reads `1024.0` as `1024`, but the banner would show `1024.0`,
-  and the layout check refuses it.
-- No paths. A relative path in a file is read against the working directory, not the file's own;
-  model, store and template paths stay in the launchers.
-- Nothing a launcher may have to leave out. The command line cannot undo a switch the file sets
-  unless the switch has a `no-` flag, nor unset a value, so `--vision` (`NINFER_VISION=off`) and
-  the sampling guard (`NINFER_MIN_P=default`) stay in the launchers.
-
-`bash scripts/check-linux-scripts.sh` checks the layout and pins every option in force for each
-profile and variant, so a moved or changed value fails there; `ninfer_serve_options_test`
-(`shipped_profiles_parse`) runs every file through the server's option parser, so a key that is no
-serve option fails there. `run.bat` reads the same files; `tests/tools/test-run-bat.ps1` checks the settings it
-passes straight through, but not its profiles.
-
-A file also works without a launcher: `ninfer-serve model.ninfer --config
-scripts/profiles/qwen38-27b-int8.json` serves the `int8` profile. The `tuned` files leave the
-context, KV pool, lanes and vision to the command line.
+`int8` and `c8` are files, `scripts/profiles/qwen38-27b-int8.json` and `qwen38-27b-c8.json` (`profiles/` in a release
+archive), passed as `--profile none --config FILE`; `ninfer_serve_options_test` runs them through the server's option parser.
 
 **When the card is busy.** A desktop or another job holding VRAM can leave too little for the default
 context, and a machine short of RAM can fail to pin the Host context budget.
 
-For VRAM, the `tuned` profiles pass `--fit-context 32768`, which makes `--max-context` a ceiling the
+For VRAM, the `tuned` settings include `--fit-context 32768`, which makes `--max-context` a ceiling the
 server fits itself: after the weights load it plans candidate contexts with the same sequence
 planner as the real plan and starts at the largest multiple of 1,024 tokens whose reservation fits
 the free memory less 256 MiB (`kFitContextHeadroomBytes`), `--kv-capacity` following. It logs one
@@ -525,25 +482,20 @@ rung: 114688 / 98304 / 90112 / 81920.
 ## Muse Glimmer 1.5, `tuned`
 
 One request by default (`NINFER_CONCURRENCY=N` for N), BF16 KV (its D128 attention also reads `k8i4`, through `NINFER_KV_DTYPE`), text only, and
-Meta's sampling presets: the `tuned` block's vision, host context cache and sampling guard are not
-applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` and
-`NINFER_PRESENCE_PENALTY` still pass through when set. `NINFER_CONCURRENCY` that is not a whole number
-of at least 1, `NINFER_VISION=on` and `NINFER_SPEC` other than `dflash2` or `none` are refused.
+Meta's sampling presets: no vision, host cache size or sampling pair is set.
 
-| `NINFER_SPEC` | profile file | flags the launcher adds | context |
-|---|---|---|---|
-| `dflash2` (default) | `--kv-dtype bf16 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7` | `--ngram-draft-tokens 15` (`NINFER_NGRAM=off` drops it) | 65,536 |
-| `none` | `--kv-dtype bf16 --prefill-chunk 4096 --vram-headroom-mib 1024` | | 262,144 |
+| `NINFER_SPEC` | flags | context |
+|---|---|---|
+| `dflash2` (default) | `--kv-dtype bf16 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15` | 65,536 |
+| `none` | `--kv-dtype bf16 --prefill-chunk 4096 --vram-headroom-mib 1024` | 262,144 |
 
-Both also pass `--max-pending-requests 16 --pending-timeout-ms 600000` from the file, and the launcher
-adds `--max-concurrency` (`NINFER_CONCURRENCY`, default 1), `--kv-capacity` equal to the context (one
-pool every lane shares), and `--fit-context 32768` unless the caller sets the context. With DFlash2 the
-lanes change the speculation:
+Both also set `--fit-context 32768`, unless you set the context, and one KV pool of the context's size that every lane
+shares. With DFlash2 the lanes change the speculation:
 
 | lanes | DFlash2 flags | n-gram copies | prefill chunk, fit floor |
 |---:|---|---|---|
-| 1 | the file's 15/7 adaptive | on | 4,096, 32,768 |
-| 2 | the file's 15/7 adaptive | off | 4,096, 32,768 |
+| 1 | 15/7 adaptive | on | 4,096, 32,768 |
+| 2 | 15/7 adaptive | off | 4,096, 32,768 |
 | 3-4 | `--draft-tokens 7 --adaptive-draft-tokens 0` | off | 4,096, 32,768 |
 | 5+ | `--draft-tokens 7 --adaptive-draft-tokens 0` | off | `--prefill-chunk 1024`, `--fit-context 16384` |
 
@@ -573,3 +525,27 @@ chunks, reported free VRAM fell by a fixed ~0.5 GiB, and a further 512 MiB `cuda
 succeeded. The clamp was removed, so a Windows machine running the launchers now really holds 8 GiB
 of RAM pinned for the context cache. Lower `NINFER_HOST_CONTEXT_MIB` on a box short of RAM; `0`
 keeps the cache on the card.
+
+## The V100
+
+An sm_70 build tunes for the Tesla V100-PCIE-32GB. `run-v100.sh` adds only what is the host's: the address, the on-disk
+context store, the memory-lock limit and the FP16 tensor-core route (`NINFER_SM70_TENSOR_CORES`). What differs from the
+RTX 3090 above, each measured on the card (`volta-port.md`, `../tesla-v100.md`):
+
+| model | setting | why |
+|---|---|---|
+| Qwen3.8-27B | `--spec mtp --draft-tokens 3`, two lanes | MTP3 decodes code at 76 tok/s against DFlash2's 66 |
+| Qwen3.8-27B, both builds | `--kv-dtype int8` | the KV format validated on the card |
+| Qwen3.6-35B-A3B | `--vision-residency resident`, two lanes | the overlay needs 2,256 MiB of evict-ranked weights and this model has 1,552, so the server refuses it |
+| Flash-Next | `--max-context 262144` | the KV pool is backed as it fills, borrowing expert frames only then: 496 MiB at startup, 3.6 GiB at 256K tokens. The UD-IQ3_XXS build keeps 32,768: `--partial-ram-residency` refuses the elastic pool |
+| Flash-Next | `--prefill-cpu-all-columns 1024` | a short call's missed experts see a few tokens each, and the CPU computes them faster than this link copies them: time to first token of a short prompt about 300 to 250 ms |
+| Flash-Next | `--prefill-cpu-max-columns 64 --prefill-cpu-share 0.5` | longer calls: a 2K-token prompt 3.78 to 3.36 s, 3.6K 5.17 to 4.85 s |
+| Flash-Next | `--ngram-ram-mib auto` | about half the 29 GB table in spare RAM: 4-8% faster prefill |
+| Flash-Next | `--hot-embedding-rows 8192` | 216 more expert frames; a prompt's first pass 1-1.5% faster |
+| Flash-Next (IQ2_XS) | `--draft-tokens 7 --mtp-staged-drafts` | drafts one step at a time and stops when no further draft could be verified: 2-4% faster decode |
+| Flash-Next, Qwen4-35B-A3B | `--cpu-verify-misses` | a prompt's first pass, 48-63 to 68-80 tok/s; within 2% either way once the cache is warm |
+| Flash-Next | `--cpu-verify-workers`: the CPU threads less 6, from 6 to 10 | 10 or 12 of 16 threads measured 1-3% over 6, and 14 lost to oversubscription |
+
+None of these but the tensor-core route changes the output. The rest of Flash-Next's set was checked by leaving one
+option out at a time (2026-11-17): each was neutral or slower without (joint MTP acceptance -4 tok/s, the shared-expert
+stream -1.7, a CPU prefill share of 0 took prefill from 293 to 226 tok/s).
