@@ -105,11 +105,16 @@ private:
     void sweep_queue();
     struct Active; // one request in its slot
     void run(const std::shared_ptr<Job>& held); // max_concurrency 1: one request, whole
-    // max_concurrency > 1: the scheduler (worker_batched) and one request's steps in its slot.
-    void worker_batched();
+    void worker_batched(); // max_concurrency > 1: the scheduler over every slot
+    // One request's steps, for run() and worker_batched() alike.
     bool start(Active& a);                       // admission to the first prefill chunk; false when already finished
+    void find_prefix(Active& a);                 // the reused prefix place() then loads; nothing else touches the pool between
     void place(Active& a);                       // the slot's state for the prompt: a reused prefix loaded, or reset
+    void select_slot(const Active& a);
     bool prefill_step(Active& a);                // one chunk; false when finished (cancelled)
+    void cancel_prefill(Active& a);              // counts it and marks the result cancelled
+    void begin_decode(Active& a);                // the prompt is in: what choosing and committing tokens needs
+    bool join_batch(Active& a);                  // worker_batched: the first token, or a preempted request's next; false when finished
     // A token chosen after `position` forwarded ones; false when the request is finished.
     bool commit(Active& a, TokenId next, bool injected, std::int64_t position);
     void finish(Active& a);                      // the result and the job's end, after its last token
