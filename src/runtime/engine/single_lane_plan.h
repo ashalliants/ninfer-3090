@@ -47,7 +47,7 @@ inline SingleLanePlan plan_single_lane_options(const EngineOptions& options, con
     if (options.enable_vision) { refuse("is text only: remove --vision"); }
     if (!options.grafts.empty()) { refuse("has no prompt grafts: remove --graft"); }
     if (!options.loras.empty()) { refuse("has no LoRA adapters: remove --lora"); }
-    if (options.suspend.enabled) { refuse("does not support model suspend: remove --suspend"); }
+    if (options.suspend.enabled) { refuse("does not support model suspend: remove --model-suspend"); }
     if (options.context_store.enabled()) { refuse("has no context store (no checkpoints exist): remove the context-store options"); }
     if (options.lossy_prefill.enabled()) { refuse("has no lossy prefill: remove --lossy-prefill"); }
     if (options.fit_context_floor != 0) { refuse("does not fit the context to free memory: remove --fit-context and set --max-context"); }

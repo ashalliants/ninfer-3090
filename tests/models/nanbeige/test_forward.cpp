@@ -84,7 +84,7 @@ void compare(const Rows& got, const Rows& reference, std::size_t first, const st
 
 } // namespace
 
-int main() {
+int run_checks() {
     const char* dir = std::getenv("NINFER_NANBEIGE_FIXTURE");
     if (dir == nullptr || dir[0] == '\0') {
         std::printf("SKIP: NINFER_NANBEIGE_FIXTURE is not set\n");
@@ -142,4 +142,14 @@ int main() {
     }
     std::printf("nanbeige forward: all checks passed\n");
     return 0;
+}
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try {
+        return run_checks();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "nanbeige forward: %s\n", error.what());
+        return 1;
+    }
 }
