@@ -115,11 +115,13 @@ recommended default. On the development RTX 3090, `rk8v4` raises the measured au
 boundary from 171,648 to 226,560 tokens at 1 GiB headroom, for 5.51 GiB of KV against INT8's
 5.40 GiB.
 
-That context gain has a measured quality cost of **+0.148% perplexity** on the Qwen3.8-27B
-`download-model` fetches (`ninfer-perplexity`, `ninfer-ppl-1m-v1` quick, 261,167 scored tokens:
-4.302505 on INT8 against 4.308870 on rk8v4, measured 2026-10-24 under Linux; perplexity does not
-depend on the OS). Values are not rotated, so there is no
-inverse-rotation pass over the attention output. Values do use a finer group than keys, 32 against
+That context gain has a measured quality cost of **+0.060% perplexity** with the default
+[KV value centring](maintainer/kv-value-centring.md) (measured 2026-12-23) and +0.148% without it, on
+the Qwen3.8-27B `download-model` fetches (`ninfer-perplexity`, `ninfer-ppl-1m-v1` quick, 261,167 scored tokens:
+4.302505 on INT8 against 4.308870 on uncentred rk8v4, measured 2026-10-24 under Linux; perplexity does not
+depend on the OS; the two scores are the uncentred pair, and rk8v4 scores 4.305080 centred). Centring
+stores each value minus a calibrated mean, rotated, and undoes both on the attention output; without
+it values are stored as they are. Values use a finer group than keys, 32 against
 64, which halved the penalty when it was introduced (+0.146% to +0.082% on upstream's weights) at
 no cost in context.
 

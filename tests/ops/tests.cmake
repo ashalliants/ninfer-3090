@@ -1,5 +1,6 @@
 set(ninfer_op_tests
   add_bias
+  value_rotation
   gelu
   hadamard_transform
   hadamard_overlap

@@ -1,7 +1,7 @@
 #include "models/qwen3_5/execution/value_centring.h"
 
 #include "core/device.h"
-#include "ninfer/ops/add_bias.h"
+#include "ninfer/ops/value_rotation.h"
 
 #include <cuda_bf16.h>
 
@@ -234,14 +234,12 @@ make_value_centring(const ValueMeans& means, std::uint32_t layers, std::uint32_t
 
 void centre_values(const ValueCentring& centring, std::uint32_t layer, Tensor values,
                    cudaStream_t stream) {
-    Tensor flat = values.view({values.ne[0] * values.ne[1], values.ne[2]});
-    ops::add_bias(centring.subtract.at(layer), flat, stream);
+    ops::rotate_values(centring.subtract.at(layer), values, stream);
 }
 
 void restore_output(const ValueCentring& centring, std::uint32_t layer, Tensor output,
                     cudaStream_t stream) {
-    Tensor flat = output.view({output.ne[0] * output.ne[1], output.ne[2]});
-    ops::add_bias(centring.restore.at(layer), flat, stream);
+    ops::unrotate_output(centring.restore.at(layer), output, stream);
 }
 
 ValueCentringSetup setup_value_centring(const ValueCentringRequest& request,

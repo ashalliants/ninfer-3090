@@ -2498,7 +2498,8 @@ struct LoadSummary {
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
     // KV value centring in effect (EngineOptions::kv_value_means): the means' digest as 16 hex
-    // digits, empty when off. Part of the context-store binding.
+    // digits, then "-h256" where the cache stores the centred values Hadamard-rotated (Qwen; Inkling-2
+    // stores them as they are). Empty when off. An opaque identity: part of the context-store binding.
     std::string kv_value_means_digest;
     // Conditions of this load the operator should know about (a model running with reduced quality,
     // say). The application's startup renderer logs each one as a warning once the engine is ready.

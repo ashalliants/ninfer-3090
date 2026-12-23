@@ -81,8 +81,9 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * The indices are chosen against the group RMS and the scale is the least-squares fit of the
  * chosen codes, so the decoded key is an ordinary INT8-G64 key and the INT8 QK path consumes it.
  *
- * V uses represented BF16 source values directly as x under every profile, including rk8v4: values
- * are never rotated, so no inverse preparation is applied to the attention output. For every
+ * V uses represented BF16 source values directly as x under rk8v4 and rk4v4: this Op does not rotate
+ * them (a caller may pass prepared values, as KV value centring does, and undo that on the attention
+ * output). k8i4, k8v4 and nvfp4 rotate V here, and their attention rotates its output back. For every
  * quantized profile, K is a paired physical representation for causal Attention: its
  * implementation-owned fixed orthogonal preparation selects x, and the causal consumer applies the
  * matching private Q preparation. The transform and raw K code/scale bytes are not standalone
