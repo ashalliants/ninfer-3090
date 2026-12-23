@@ -43,7 +43,9 @@ HTTP alias override and does not select or alter model execution.
 Vision is disabled by default: its weights and Vision-specific unified-workspace extent are not
 allocated, and media requests and token-count requests fail with HTTP 400 `vision_disabled`. Add
 `--vision` when the server must accept image or video input. Speculative residency is likewise
-frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; omitting `--spec` loads no speculative backend.
+frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; `--spec none`, or omitting `--spec`, loads no speculative backend.
+The one exception is NemoChonk at `--max-concurrency 1`: without `--spec` it drafts up to two tokens a round with its MTP
+layer, which is faster and gives the same output, unless memory is too short for it (the startup log says which); `--spec none` turns that off.
 Any `--spec` also loads the optimized proposal head (`--lm-head-draft` is implied). DFlash on 35B-A3B and DFlash2 on Qwen3.8-27B can be combined
 with `--vision`; each accelerates generated-text decode after multimodal prefill, while Vision encode
 and prefill remain outside speculative acceleration. A later request cannot enable a capability

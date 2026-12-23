@@ -99,6 +99,23 @@ void options() {
         check(has(refusal([&] { (void)plan_nemochonk_options(batch); }), "--mtp-batch-drafts"), "--mtp-batch-drafts is refused, not ignored");
     }
     check(plan_nemochonk_options(valid()).drafts == 0, "no --spec: no drafts");
+    // What a server asks for without --spec: drafts for one request at a time only, marked as nobody's request.
+    check(nemochonk_default_drafts(1) == 2 && nemochonk_default_drafts(2) == 0 && nemochonk_default_drafts(4) == 0, "only one lane drafts by default");
+    check(!plan_nemochonk_options(spec4).drafts_by_default, "--spec mtp is not a default");
+    EngineOptions implied                  = valid();
+    implied.speculative.backend            = SpeculativeBackend::Mtp;
+    implied.speculative.backend_by_default = true;
+    implied.speculative.draft_tokens       = nemochonk_default_drafts(1);
+    check(plan_nemochonk_options(implied).drafts == 2 && plan_nemochonk_options(implied).drafts_by_default, "default drafts are marked");
+    {
+        const NemochonkDeviceNeed need{.dense = 6ULL << 30};
+        const NemochonkExpertChoice inclusive{.resident = true, .inclusive = true};
+        check(nemochonk_keep_default_drafts(inclusive, need, need.total()) && nemochonk_keep_default_drafts(inclusive, need, 0),
+              "default drafts stay when everything fits");
+        check(!nemochonk_keep_default_drafts(inclusive, need, need.total() - 1), "default drafts go when the VRAM does not hold the layer");
+        check(!nemochonk_keep_default_drafts({.resident = true}, need, need.total()), "default drafts go when records lose their home in RAM");
+        check(!nemochonk_keep_default_drafts({}, need, need.total()), "default drafts go with file-backed experts");
+    }
     EngineOptions spec            = valid();
     spec.speculative.backend      = SpeculativeBackend::Mtp;
     spec.speculative.draft_tokens = 3;

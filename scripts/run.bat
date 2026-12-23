@@ -804,28 +804,52 @@ goto :launch
 :profile_nemochonk
 rem Mistral 5 NemoChonk-Nano-95B-A7B (docs\maintainer\nemochonk-model.md), the official MXFP4 experts
 rem unchanged. Its route decodes up to eight requests together (four here; NINFER_CONCURRENCY sets 1 to 8),
-rem text only, FP8 attention stores and no speculation, and refuses every option it would ignore
-rem (--fit-context among them), so the launcher passes only the lanes, the context, the KV pool equal to it
-rem and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense weights live on the
-rem card. The 44.6 GiB of routed experts are resident when the RAM can pin them: the hottest in VRAM, the
+rem text only, FP8 attention stores, MTP drafting for one lane (NINFER_SPEC=mtp or none chooses), and refuses
+rem every option it would ignore (--fit-context among them), so the launcher passes only the lanes, the
+rem context, the KV pool equal to it, the speculation asked for and the prompt chunk (2,048, the route's
+rem largest; the file). About 10 GB of dense weights live on the card. The 44.6 GiB of routed experts are resident when the RAM can pin them: the hottest in VRAM, the
 rem rest in pinned RAM (about 35 GiB), or as much as fits with the coldest read from the model file when
 rem routed; otherwise they are read through a pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB
 rem sizes it). Each lane's 32,768 tokens of context cost about 0.17 GB; NINFER_CONTEXT changes it.
 rem Mistral's sampling presets stay unless NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
 rem PROFILE is renamed so the tuned block's vision, host cache and sampling guard are not applied.
 set "PROFILE=nemochonk"
-set "SPEC=none"
-if "%NINFER_SPEC%"=="" goto :nemochonk_spec_done
-if /i "%NINFER_SPEC%"=="none" goto :nemochonk_spec_done
-echo this launcher serves nemochonk without speculative decoding: clear NINFER_SPEC ^(got %NINFER_SPEC%^), or run ninfer-serve with --spec mtp --draft-tokens 2 1>&2
-exit /b 2
-:nemochonk_spec_done
 set "LANES=4"
 if "%NINFER_CONCURRENCY%"=="" goto :nemochonk_lanes_done
 for %%L in (1 2 3 4 5 6 7 8) do if "%NINFER_CONCURRENCY%"=="%%L" (set "LANES=%%L" & goto :nemochonk_lanes_done)
 echo nemochonk serves 1 to 8 requests at once: NINFER_CONCURRENCY must be 1 to 8, got %NINFER_CONCURRENCY% 1>&2
 exit /b 2
 :nemochonk_lanes_done
+rem Unset, the server decides: MTP drafting for one request at a time when the memory allows it, none for more.
+rem A draft count asks for drafting, except where several lanes would lose by it.
+set "SPEC=%NINFER_SPEC%"
+if "%SPEC%"=="" if "%LANES%"=="1" if not "%NINFER_DRAFT_TOKENS%"=="" set "SPEC=mtp"
+set "NEMOCHONK_SPEC="
+set "SPEC_LABEL=no speculation"
+if /i "%SPEC%"=="mtp" goto :nemochonk_mtp
+if /i "%SPEC%"=="none" (
+  set "NEMOCHONK_SPEC= --spec none"
+  goto :nemochonk_spec_done
+)
+if "%SPEC%"=="" (
+  set "SPEC=none"
+  if "%LANES%"=="1" set "SPEC_LABEL=MTP drafting when it fits"
+  goto :nemochonk_spec_done
+)
+echo NINFER_SPEC must be mtp or none for nemochonk, got %SPEC% 1>&2
+exit /b 2
+:nemochonk_mtp
+set "DRAFT_TOKENS=2"
+if "%NINFER_DRAFT_TOKENS%"=="" goto :nemochonk_drafts_done
+for %%D in (1 2 3 4) do if "%NINFER_DRAFT_TOKENS%"=="%%D" (set "DRAFT_TOKENS=%%D" & goto :nemochonk_drafts_done)
+echo nemochonk drafts 1 to 4 tokens a round: NINFER_DRAFT_TOKENS must be 1 to 4, got %NINFER_DRAFT_TOKENS% 1>&2
+exit /b 2
+:nemochonk_drafts_done
+rem A count from the environment is passed by :tuned_overrides.
+set "NEMOCHONK_SPEC= --spec mtp"
+if "%NINFER_DRAFT_TOKENS%"=="" set "NEMOCHONK_SPEC= --spec mtp --draft-tokens 2"
+set "SPEC_LABEL=MTP, up to %DRAFT_TOKENS% drafts for a lone request"
+:nemochonk_spec_done
 if "%NINFER_VISION%"=="" goto :nemochonk_vision_done
 if /i "%NINFER_VISION%"=="off" goto :nemochonk_vision_done
 if /i "%NINFER_VISION%"=="on" (
@@ -856,9 +880,11 @@ echo nemochonk keeps one context a lane: NINFER_KV_CAPACITY must equal the conte
 exit /b 2
 :nemochonk_kv_done
 call :tuned_overrides
-set "PROFILE_ARGS=--max-concurrency %LANES% --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%"
+set "PROFILE_ARGS=--max-concurrency %LANES% --max-context %CONTEXT% --kv-capacity %CONTEXT%%NEMOCHONK_SPEC%%OVERRIDE_ARGS%"
 if not "%NINFER_MAX_OUTPUT_TOKENS%"=="" set "PROFILE_ARGS=%PROFILE_ARGS% --max-output-tokens %NINFER_MAX_OUTPUT_TOKENS%"
-set "LABEL=%LANES% requests at once  ^|  context %CONTEXT% each  ^|  FP8 attention  ^|  no speculation  ^|  text only"
+set "LANES_LABEL=%LANES% requests at once"
+if "%LANES%"=="1" set "LANES_LABEL=one request at a time"
+set "LABEL=%LANES_LABEL%  ^|  context %CONTEXT% each  ^|  FP8 attention  ^|  %SPEC_LABEL%  ^|  text only"
 set "PREFILL_NOTE=Routed experts (44.6 GiB) are pinned in VRAM and RAM as far as the RAM allows (the startup log says how many); the rest are read from the model file when routed: keep the model on NVMe"
 call :reasoning_loop_guard || exit /b 2
 if defined REASONING_LOOP set "PROFILE_ARGS=%PROFILE_ARGS% --reasoning-loop %REASONING_LOOP%"

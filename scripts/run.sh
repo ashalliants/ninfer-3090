@@ -759,24 +759,39 @@ case "$model_key/$profile" in
   nemochonk/tuned)
     # Mistral 5 NemoChonk-Nano-95B-A7B (docs/maintainer/nemochonk-model.md), the official MXFP4 experts
     # unchanged. Its route decodes up to eight requests together (four here; NINFER_CONCURRENCY sets 1 to 8),
-    # text only, FP8 attention stores and no speculation, and refuses every option it would ignore
-    # (--fit-context among them), so the launcher passes only the lanes, the context, the KV pool equal to
-    # it and the prompt chunk (2,048, the route's largest; the file). About 10 GB of dense weights live on
-    # the card. The 44.6 GiB of routed experts are resident when the RAM can pin them: the hottest in VRAM,
+    # text only, FP8 attention stores, MTP drafting for one lane (NINFER_SPEC=mtp or none chooses), and refuses
+    # every option it would ignore (--fit-context among them), so the launcher passes only the lanes, the
+    # context, the KV pool equal to it, the speculation asked for and the prompt chunk (2,048, the route's
+    # largest; the file). About 10 GB of dense weights live on the card. The 44.6 GiB of routed experts are resident when the RAM can pin them: the hottest in VRAM,
     # the rest in pinned RAM (about 35 GiB), or as much as fits with the coldest read from the model file when
     # routed; otherwise they are read through a pinned RAM cache (8 GiB by default; NINFER_EXPERT_CACHE_MIB
     # sizes it). Each lane's 32,768 tokens of context cost about 0.17 GB (5,280 bytes a token), which the
     # experts' VRAM would otherwise use; NINFER_CONTEXT changes it. Mistral's sampling presets stay unless
     # NINFER_MIN_P or NINFER_PRESENCE_PENALTY is set.
-    case "${NINFER_SPEC:-none}" in
-      none) SPEC=none ;;
-      *) printf 'this launcher serves nemochonk without speculative decoding: clear NINFER_SPEC (got %s), or run ninfer-serve with --spec mtp --draft-tokens 2\n' "$NINFER_SPEC" >&2; exit 2 ;;
-    esac
     case "${NINFER_CONCURRENCY:-4}" in
       [1-8]) LANES="${NINFER_CONCURRENCY:-4}" ;;
       *) printf 'nemochonk serves 1 to 8 requests at once: NINFER_CONCURRENCY must be 1 to 8, got %s\n' \
            "$NINFER_CONCURRENCY" >&2
          exit 2 ;;
+    esac
+    # Unset, the server decides: MTP drafting for one request at a time when the memory allows it, none for more.
+    # A draft count asks for drafting, except where several lanes would lose by it.
+    SPEC="${NINFER_SPEC:-}"
+    [[ -n "$SPEC" || "$LANES" != 1 || -z "${NINFER_DRAFT_TOKENS:-}" ]] || SPEC=mtp
+    nemochonk_spec=()
+    case "$SPEC" in
+      '') SPEC=none
+          if [[ "$LANES" == 1 ]]; then spec_label='MTP drafting when it fits'; else spec_label='no speculation'; fi ;;
+      none) nemochonk_spec=(--spec none); spec_label='no speculation' ;;
+      mtp)
+        case "${NINFER_DRAFT_TOKENS:-2}" in
+          [1-4]) ;;
+          *) printf 'nemochonk drafts 1 to 4 tokens a round: NINFER_DRAFT_TOKENS must be 1 to 4, got %s\n' "$NINFER_DRAFT_TOKENS" >&2; exit 2 ;;
+        esac
+        nemochonk_spec=(--spec mtp)
+        [[ -n "${NINFER_DRAFT_TOKENS:-}" ]] || nemochonk_spec+=(--draft-tokens 2) # else tuned_overrides passes it
+        spec_label="MTP, up to ${NINFER_DRAFT_TOKENS:-2} drafts for a lone request" ;;
+      *) printf 'NINFER_SPEC must be mtp or none for nemochonk, got %s\n' "$SPEC" >&2; exit 2 ;;
     esac
     case "${NINFER_VISION:-off}" in
       off) ;;
@@ -805,9 +820,11 @@ case "$model_key/$profile" in
       exit 2
     fi
     profile_args=(--max-concurrency "$LANES" --max-context "$CONTEXT" --kv-capacity "$CONTEXT")
+    (( ${#nemochonk_spec[@]} == 0 )) || profile_args+=("${nemochonk_spec[@]}")
     tuned_overrides
     [[ -z "${NINFER_MAX_OUTPUT_TOKENS:-}" ]] || profile_args+=(--max-output-tokens "$NINFER_MAX_OUTPUT_TOKENS")
-    label="$LANES requests at once  |  context $CONTEXT each  |  FP8 attention  |  no speculation  |  text only"
+    if [[ "$LANES" == 1 ]]; then lanes_label='one request at a time'; else lanes_label="$LANES requests at once"; fi
+    label="$lanes_label  |  context $CONTEXT each  |  FP8 attention  |  $spec_label  |  text only"
     reasoning_loop_guard
     fn_sampling=()
     [[ -z "${NINFER_MIN_P:-}" || "$NINFER_MIN_P" == 'default' ]] || fn_sampling+=(--min-p "$NINFER_MIN_P")

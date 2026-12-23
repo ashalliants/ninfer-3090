@@ -41,7 +41,7 @@ distribution or GGUF file, and it needs NInfer's executables with NemoChonk supp
 the artifact at startup.
 
 **Preview.** NemoChonk support is new: up to eight requests at once (four by default), text only.
-Speculative decoding with its MTP layer is optional and off by default (see [Limits](#limits)).
+Serving one request at a time, it drafts with its own MTP layer by default, which is faster with the same output.
 
 ## Performance
 
@@ -53,6 +53,7 @@ sessions with matching results, no thermal throttling:
 |---|---:|
 | one stream | **62.2** (61.7-62.2; 65.1-65.6 decode on the 400-token answer) |
 | four different questions at once, total | **105.7** (105.3-105.7; 26.3-26.4 each) |
+| set to one request at a time (`NINFER_CONCURRENCY=1`), average of eight answers | **71.0** (70.3-71.0; 65 to 86 by the text; 64.1-64.2 without drafting) |
 
 TTFT is 0.2-0.6 s for a short prompt. Every routed expert was pinned in RAM, with 4,469 of them cached in VRAM: an
 expert that is routed and not there is copied once, into the place of the one least worth keeping, while the block's mixer still runs.
@@ -101,7 +102,7 @@ encoder (this artifact is text only).
 | Total size | 59,800,478,464 bytes (55.69 GiB) |
 | Container version | 3 |
 | Architecture | `NemoChonkForCausalLM` (text) |
-| Components | text, MTP (one layer; used with `--spec mtp`) |
+| Components | text, MTP (one layer; drafts by default when serving one request at a time) |
 | Stored objects | 1,114 (1,110 tensors and 4 resources) |
 
 Keep both files in the same folder: the engine reads the `.part-0001` continuation as part of the model.
@@ -149,12 +150,13 @@ onto the model's low, high and max.
 ## Limits
 
 - Up to eight requests at once; more wait in the queue. On an RTX 3090 four at once give about 105 tok/s in total, one
-  alone 62.
+  alone 62, and 71 on average when the server is set to one request at a time.
 - Text only: the vision encoder is not converted.
-- Speculative decoding with the MTP layer is off by default (`--spec mtp --draft-tokens 2` turns it on): on an RTX 3090
-  it gives one stream 63.6-64.6 tok/s instead of 61.0-61.3 on our test prompt (more or less by the text), and four at once 98 in total instead
-  of 102, with the same output. It drafts for one request at a time and needs the experts resident; when
-  they are read from the model file it stays off.
+- Speculative decoding with the MTP layer is on by default only when serving one request at a time (`--max-concurrency 1`), and only
+  with RAM for the MTP layer's experts too: with about 50 GB free it usually is, but Windows sometimes pins less, and the server then
+  runs without it at the plain speed (the startup log says so; starting it again can bring it back). `--spec none` turns it off. With four lanes it is
+  off, as only a lone request drafts: `--spec mtp --draft-tokens 2` there gives one stream 63.6-64.6 tok/s instead of 61.0-61.3 on our test prompt (more or less by the text), and four at once 98 in total instead
+  of 102, with the same output. It needs the experts resident; when they are read from the model file it stays off.
 - No constrained output (JSON schemas, grammars, a required or named `tool_choice`); such requests are refused
   with a message naming Mistral 5.
 

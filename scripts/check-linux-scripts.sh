@@ -727,9 +727,10 @@ expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISI
 expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
 expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \
   "$root/run.sh" glimmer15
-# NemoChonk-Nano-95B-A7B: its route decodes 1 to 8 requests together (four by default), FP8 attention, no
-# speculation, text only, and refuses every option it would ignore, --fit-context among them. So the launcher
-# passes the lanes, the context, a KV pool equal to it and the 2,048-token chunk, and nothing else unless asked.
+# NemoChonk-Nano-95B-A7B: its route decodes 1 to 8 requests together (four by default), FP8 attention, text
+# only, and it refuses every option it would ignore, --fit-context among them. So the launcher passes the lanes,
+# the context, a KV pool equal to it and the 2,048-token chunk, and nothing else unless asked: without NINFER_SPEC
+# the server decides (MTP drafting for one lane).
 nemochonk_common=(--host 127.0.0.1 --port 8080 --prefill-chunk 2048 --max-pending-requests 16
   --pending-timeout-ms 600000)
 recorded="$(record nemochonk_default -- nemochonk)"
@@ -739,8 +740,18 @@ expect_options 'NemoChonk default' "$recorded" "${nemochonk_common[@]}" --max-co
 recorded="$(record nemochonk_own NINFER_CONTEXT=65536 NINFER_KV_CAPACITY=65536 NINFER_EXPERT_CACHE_MIB=12288 \
   NINFER_MIN_P=0.05 NINFER_SPEC=none NINFER_CONCURRENCY=1 NINFER_VISION=off -- nemochonk)"
 expect_options 'NemoChonk own lanes, context, cache and min-p' "$recorded" "${nemochonk_common[@]}" \
-  --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --expert-cache-mib 12288 --min-p 0.05
-expect_exit 2 'NemoChonk NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" nemochonk
+  --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --spec none --expert-cache-mib 12288 --min-p 0.05
+recorded="$(record nemochonk_one NINFER_CONCURRENCY=1 -- nemochonk)"
+expect_options 'NemoChonk one lane leaves speculation to the server' "$recorded" "${nemochonk_common[@]}" \
+  --max-concurrency 1 --max-context 32768 --kv-capacity 32768
+recorded="$(record nemochonk_mtp NINFER_SPEC=mtp -- nemochonk)"
+expect_options 'NemoChonk NINFER_SPEC=mtp' "$recorded" "${nemochonk_common[@]}" \
+  --max-concurrency 4 --max-context 32768 --kv-capacity 32768 --spec mtp --draft-tokens 2
+recorded="$(record nemochonk_drafts NINFER_CONCURRENCY=1 NINFER_DRAFT_TOKENS=3 -- nemochonk)"
+expect_options 'NemoChonk one lane with a draft count' "$recorded" "${nemochonk_common[@]}" \
+  --max-concurrency 1 --max-context 32768 --kv-capacity 32768 --spec mtp --draft-tokens 3
+expect_exit 2 'NemoChonk NINFER_SPEC=dflash2' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" nemochonk
+expect_exit 2 'NemoChonk NINFER_DRAFT_TOKENS=5' clear_env "${serve_env[@]}" NINFER_SPEC=mtp NINFER_DRAFT_TOKENS=5 "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" nemochonk
 expect_exit 2 'NemoChonk NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" nemochonk

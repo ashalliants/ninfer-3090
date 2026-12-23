@@ -17,6 +17,7 @@
 #include "runtime/engine/validate_options.h"
 #include "runtime/engine/dsv4_instance.h"
 #include "runtime/engine/nemochonk_instance.h"
+#include "runtime/engine/nemochonk_plan.h"
 #include "runtime/engine/nanbeige_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
 
@@ -1793,6 +1794,13 @@ bool artifact_takes_video(const std::filesystem::path& artifact) noexcept {
 
 std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept {
     return runtime::model_traits(runtime::identify_model_program(artifact)).default_concurrency;
+}
+
+std::uint32_t artifact_default_mtp_drafts(const std::filesystem::path& artifact, std::uint32_t max_concurrency) noexcept {
+    const std::uint32_t drafts = runtime::nemochonk_default_drafts(max_concurrency);
+    const bool supported       = drafts != 0 && runtime::identify_model_program(artifact) == runtime::ModelProgram::NemoChonk &&
+                                 runtime::nemochonk_artifact_has_mtp(artifact);
+    return supported ? drafts : 0U;
 }
 
 } // namespace ninfer

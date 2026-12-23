@@ -154,6 +154,9 @@ enum class SpeculativeBackend : std::uint8_t {
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
+    // The front end chose `backend` for a user who named none (artifact_default_mtp_drafts): startup drops it, instead of
+    // refusing or slowing down, where the drafter would not fit beside what the model needs.
+    bool backend_by_default = false;
     // Startup-fixed K: 1..15 for MTP, DFlash and DFlash2 (query width K+1).
     std::uint32_t draft_tokens = 0;
     // DSpark (--dspark-window auto|N): the drafter's global layer attends over only the last N context positions, kept

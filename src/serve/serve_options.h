@@ -47,6 +47,8 @@ struct ServeOptions {
     std::uint32_t max_concurrency      = 1;
     // Whether --max-concurrency was given; without it a model may serve its own default (NemoChonk: 4 lanes).
     bool max_concurrency_given         = false;
+    // --spec was given, `none` included: the model's own default (NemoChonk's MTP drafts) does not apply.
+    bool spec_given                    = false;
     std::uint32_t max_pending_requests = 16;
     // Admission waits behind the active set, so the deadline has to cover the generation
     // time of the requests ahead in the FIFO. One 1K-token response already runs past 15 s
