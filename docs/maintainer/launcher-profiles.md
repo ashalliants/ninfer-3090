@@ -11,7 +11,7 @@ run.sh <model> [profile]
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, up to 262,144 tokens | DFlash2, one lane, up to 188,416 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
 | `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), up to 65,536 tokens, text only | the same |
-| `glimmer15-uncensored` | `tuned` | `glimmer15` plus `--lora uncensored=<model folder>/glimmer15-uncensored-lora --default-lora uncensored` | the same |
+| `glimmer15-uncensored` | `tuned` | `glimmer15` plus `--lora uncensored=<model folder>/glimmer15-uncensored-lora --default-lora uncensored`; the context is 38,912 tokens with DFlash2 on a 24 GB card | the same |
 | `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, no speculation, text only; routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them (`profiles/nemochonk-tuned.json`: 2,048-token prefill chunks). No `--fit-context`: the route refuses it | the same |
 
 Lanes share one KV pool: `--kv-capacity` is the pool and `--max-context` the per-request cap, and

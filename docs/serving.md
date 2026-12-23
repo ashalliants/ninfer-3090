@@ -2929,6 +2929,19 @@ ninfer-serve glimmer15.ninfer --kv-dtype bf16 --lora uncensored=/models/glimmer1
     --default-lora uncensored
 ```
 
+Measured on an RTX 3090 (2026-12-23, Windows, 315 W limit, the launcher's profile, one request, greedy):
+
+- **Original model:** with the adapter loaded, `"lora": ""` gave the same text as a server without it on
+  three of three prompts (DFlash2, up to 768 tokens).
+- **Refusals:** a small check, not a benchmark. The original refused two of three prompts with DFlash2 and
+  all three with `NINFER_SPEC=none`; with the adapter it answered all three both times. The adapter's
+  author reports 6 refusals in 100 AdvBench prompts, from 100, on the NVFP4 checkpoint it was made for.
+- **Speed:** without speculation, 47.1 to 47.5 tok/s with the adapter against 48.7 to 48.9 without
+  (768 tokens of code, three runs each, whole request). With DFlash2, 184.7 to 192.6 tok/s with it, 190.1 to
+  217.4 for `"lora": ""` on the same server, and 217.5 to 217.9 on a server without the adapter.
+- **Context:** with DFlash2 the server starts at 38,912 tokens instead of 65,536, because loading any LoRA
+  doubles the memory reserved for CUDA graphs. With `NINFER_SPEC=none` it is 134,144 tokens.
+
 ### LoRA on Qwen3.6-35B-A3B
 
 The MoE model adapts its residual writers outside the routed experts: the attention `o_proj` (and

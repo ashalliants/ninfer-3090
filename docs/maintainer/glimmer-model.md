@@ -314,7 +314,11 @@ differences:
 The launchers' `glimmer15-uncensored` serves `glimmer15` with
 [grumd0's rank-1 adapter](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA)
 (`o_proj` and `down_proj` of all 52 layers), which `download-model glimmer15-uncensored` fetches, pinned,
-from its own repository into `glimmer15-uncensored-lora/` beside the model.
+from its own repository into `glimmer15-uncensored-lora/` beside the model. [Measurements](../serving.md#lora-on-muse-glimmer-15).
+
+With DFlash2 the adapter lowers the 24 GB context from 65,536 to 38,912 tokens. The cost is
+`graph_allowance_bytes`, which `lora_variants` doubles in `startup.cpp` for every model with a LoRA. That
+factor is unmeasured, and the server still had 2.95 GiB free after startup, so it looks too high.
 
 ## Not supported yet
 

@@ -250,7 +250,7 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 | `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
 | `run glimmer15` | Meta's Muse Glimmer 1.5 30B: DFlash2 15/7 with n-gram copies, 64K context, text only; `NINFER_CONCURRENCY=N` serves N requests at once (`NINFER_SPEC=none`: up to 134,144 tokens, slower decode) |
-| `run glimmer15-uncensored` | The same model and settings with an [uncensoring LoRA](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) on every request; `"lora": ""` in a request gets the original model |
+| `run glimmer15-uncensored` | The same model and profile, about 38K context with DFlash2, with an [uncensoring LoRA](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) on every request; `"lora": ""` in a request gets the original model |
 | `run nemochonk` | **Preview.** Mistral 5 NemoChonk-Nano-95B-A7B from the official MXFP4 weights: four requests at once, 32K context each, text only, routed experts resident in VRAM and pinned RAM (keep the model on NVMe). See [NemoChonk](#nemochonk-nano-95b-a7b-mistral-5-nano-preview-rtx-3090) |
 | `run qwen38-27b int8` | Reference profile: one user, INT8 KV (the quality default), 64K context |
 | `run qwen38-27b c8` | Reference profile: eight lanes at 8K, highest aggregate throughput |
@@ -777,9 +777,11 @@ tokens a round, and from five it prefills in 1,024-token chunks so DFlash2 fits 
 on a 24 GB card ([measurements](docs/performance.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)).
 
 `glimmer15-uncensored` in place of `glimmer15`, in both scripts, serves the same model with an 8 MB LoRA
-adapter that removes most of its refusals
+adapter made to remove its refusals
 ([grumd0's](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA), Apache-2.0,
-downloaded from their repository). A request that sends `"lora": ""` gets the original model.
+downloaded from their repository). A request that sends `"lora": ""` gets the original model. With DFlash2
+the context is 38,912 tokens rather than 65,536 on a 24 GB card
+([measurements](docs/serving.md#lora-on-muse-glimmer-15)).
 
 The target verifies every token. Its verify linears read each weight once for all 16 columns on the
 int8 tensor cores, which halves a verify layer's time (up to 64 columns, so several requests verify in one batch); the drafter's wide projections run on the same
