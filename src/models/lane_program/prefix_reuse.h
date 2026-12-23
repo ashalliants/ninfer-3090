@@ -8,7 +8,7 @@
 // first p tokens of the held sequence, and either p is where the live state stands or a checkpoint exists there.
 // The prompt's last token is never reused: its logits start the answer, so the forward has to run it.
 //
-// The shapes this serves, for a chat template that drops a turn's reasoning (tests/models/nanbeige/):
+// The shapes this serves, for a chat template that drops a turn's reasoning (tests/models/dsv4/test_frontend_real.cpp):
 //   * a follow-up turn without thinking: the prompt is the previous prompt, the reply (still the tokens the model
 //     sampled) and the new message: it starts with the whole live sequence;
 //   * a follow-up turn with thinking: the previous prompt ended in `<think>` and the reply's reasoning is gone, so
@@ -23,7 +23,7 @@
 #include <optional>
 #include <span>
 
-namespace ninfer::models::nanbeige {
+namespace ninfer::models::lane_program {
 
 struct PrefixReuse {
     std::uint32_t tokens = 0;           // positions skipped (0: run the whole prompt)
@@ -53,4 +53,4 @@ struct PrefixReuse {
     return out;
 }
 
-} // namespace ninfer::models::nanbeige
+} // namespace ninfer::models::lane_program

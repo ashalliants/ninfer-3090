@@ -1,9 +1,9 @@
 // Written for NInfer-3090. See program.h.
 //
-// The Program's device side for a single-sequence forward (DeepSeek-V4.1-Flash): a one-slot BatchedForward over a
+// The Program's device side for a single-sequence forward (DeepSeek-V4.1-Flash, Nanbeige): a one-slot BatchedForward over a
 // SequenceForward, which runs on the DeviceContext's stream. program.cpp itself has no CUDA.
 
-#include "models/dsv4/program/program.h"
+#include "models/lane_program/program.h"
 
 #include "core/device.h"
 
@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 namespace {
 
 void cuda_ok(cudaError_t error, const char* what) {
@@ -27,16 +27,34 @@ public:
     [[nodiscard]] std::int32_t slots() const noexcept override { return 1; }
 
     const Tensor& run(std::span<const ForwardRow> rows) override {
-        if (rows.size() != 1 || rows[0].slot != 0) { throw std::invalid_argument("program: a single-sequence forward runs one row of slot 0"); }
+        require_one_row(rows);
         logits_ = &forward_.run(rows[0].tokens, rows[0].start);
         return *logits_;
     }
 
+    [[nodiscard]] std::uint32_t max_drafts() const noexcept override { return forward_.max_drafts(); }
+
+    const Tensor& verify(std::span<const ForwardRow> rows) override {
+        require_one_row(rows);
+        logits_ = &forward_.verify(rows[0].tokens, rows[0].start);
+        return *logits_;
+    }
+
+    void keep(std::int32_t slot, std::int32_t kept) override {
+        if (slot != 0) { throw std::invalid_argument("program: a single-sequence forward has slot 0 only"); }
+        forward_.keep(kept);
+    }
+
     void read_logits(std::size_t columns, std::uint32_t domain, float* host) override {
-        // The forward's logits are the last call's (run() returns the same device tensor every time).
         if (logits_ == nullptr) { throw std::logic_error("program: sampling before any forward call"); }
-        if (columns != 1) { throw std::invalid_argument("program: a single-sequence forward has one logit column"); }
-        cuda_ok(cudaMemcpyAsync(host, logits_->data, std::size_t{domain} * sizeof(float), cudaMemcpyDeviceToHost, stream_), "logits download");
+        if (columns < 1 || columns > static_cast<std::size_t>(logits_->ne[1])) { throw std::invalid_argument("program: more logit columns than the last call made"); }
+        const std::size_t bytes = std::size_t{domain} * sizeof(float);
+        if (columns == 1) {
+            cuda_ok(cudaMemcpyAsync(host, logits_->data, bytes, cudaMemcpyDeviceToHost, stream_), "logits download");
+        } else { // a device column holds the padded vocabulary, a host one the public tokens only
+            cuda_ok(cudaMemcpy2DAsync(host, bytes, logits_->data, static_cast<std::size_t>(logits_->nb[1]), bytes, columns, cudaMemcpyDeviceToHost, stream_),
+                    "logits download");
+        }
         cuda_ok(cudaStreamSynchronize(stream_), "logits sync");
     }
 
@@ -57,6 +75,10 @@ public:
     [[nodiscard]] std::size_t device_bytes() const noexcept override { return forward_.device_bytes(); }
 
 private:
+    static void require_one_row(std::span<const ForwardRow> rows) {
+        if (rows.size() != 1 || rows[0].slot != 0) { throw std::invalid_argument("program: a single-sequence forward runs one row of slot 0"); }
+    }
+
     SequenceForward& forward_;
     cudaStream_t stream_;
     const Tensor* logits_ = nullptr;
@@ -76,4 +98,4 @@ ProgramOptions on_device(ProgramOptions options, const DeviceContext& device) {
 Program::Program(SequenceForward& forward, DeviceContext& device, ProgramOptions options)
     : Program(single_sequence(forward, device), nullptr, on_device(std::move(options), device)) {}
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

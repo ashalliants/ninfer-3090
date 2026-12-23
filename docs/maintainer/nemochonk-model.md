@@ -147,9 +147,9 @@ serves it with one to eight lanes (`--max-concurrency`, 4 when not given) and no
 lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [performance](../performance.md).
 
 - **Code.** `src/models/nemochonk/` (config, parameter binding, `execution/forward.{h,cpp}`) and
-  `src/runtime/engine/nemochonk_{plan.h,instance.{h,cpp}}`, dispatched from `engine.cpp` beside DeepSeek-V4. It
-  reuses DeepSeek-V4's `Program` (`src/models/dsv4/program/program.{h,cpp}`: host sampling, prefix reuse by
-  checkpoint), which drives a `dsv4::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
+  `src/runtime/engine/nemochonk_{plan.h,instance.cpp}` (declared in `lane_instance.h`), dispatched from `engine.cpp` beside DeepSeek-V4. It
+  reuses the shared `Program` (`src/models/lane_program/program.{h,cpp}`: host sampling, prefix reuse by
+  checkpoint), which drives a `lane_program::BatchedForward` (`sequence_forward.h`); NemoChonk's forward is one with one slot
   per lane, DeepSeek-V4's single-sequence forward is served as a one-slot one (`program_device.cpp`), so DeepSeek-V4
   keeps one lane and its messages. The routed experts are resident (`execution/resident_experts.{h,cpp}`,
   `execution/expert_placement.{h,cpp}`) or come from DeepSeek-V4's file-backed `dsv4::FileExpertSource`, reached
@@ -456,7 +456,7 @@ lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [per
   in order with the request's own sampling and accepts a draft only when the sample equals it, so the output is the
   one plain decoding gives, sampled or greedy. Rows under a grammar and rows with one token of budget left do not
   draft. By default only a lone lane drafts (`ProgramOptions::drafting_rows`), its drafts end where their joint
-  probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/dsv4/program/draft_policy.h`)
+  probability falls below 0.4 (`draft_min_joint`), and `DraftPolicy` (`src/models/lane_program/draft_policy.h`)
   compares bursts of drafting and plain rounds and runs the kind that gives more tokens per millisecond. These decide
   speed only. `--draft-tokens` is required; `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused, since nothing
   here implements them. A draft call runs one depth for all its rows, no deeper than the context leaves each. Verify and

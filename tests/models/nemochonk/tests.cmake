@@ -7,14 +7,14 @@ ninfer_add_test(ninfer_nemochonk_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_plan.cpp"
   LIBRARIES ninfer_runtime_support)
 
-# The Program's lane logic (models/dsv4/program, shared with DeepSeek-V4) over a fake batched forward: batched decode
+# The Program's lane logic (models/lane_program, shared with DeepSeek-V4) over a fake batched forward: batched decode
 # rounds, admission's slot and reuse choice, cancellation and faults, prefill steps between decode rounds, the
 # single-lane messages. STANDALONE with the Program and frontend sources, so it builds and runs without the kernels.
 set(_ninfer_nc_frontend "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend")
 ninfer_add_test(ninfer_nemochonk_program_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_program.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/dsv4/program/program.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/lane_program/program.cpp"
           "${_ninfer_nc_frontend}/frontend.cpp" "${_ninfer_nc_frontend}/output_session.cpp"
           "${_ninfer_nc_frontend}/reasoning_loop.cpp" "${_ninfer_nc_frontend}/chat_template.cpp"
           "${_ninfer_nc_frontend}/preparation_control.cpp" "${_ninfer_nc_frontend}/bundled_templates.cpp"

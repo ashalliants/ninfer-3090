@@ -19,7 +19,7 @@
 
 #include "ninfer/types.h"
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 
 class DraftPolicy {
 public:
@@ -88,4 +88,4 @@ private:
     std::array<Pair, kMaximumConcurrency + 1> pairs_{};
 };
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

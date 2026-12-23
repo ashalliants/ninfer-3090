@@ -17,6 +17,7 @@ target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core PRIVATE ninfer::
 add_library(ninfer_engine STATIC
   engine/model_instance.cpp
   engine/model_program.cpp
+  engine/instance_report.cpp
   engine/dsv4_instance.cpp
   engine/nemochonk_instance.cpp
   engine/nanbeige_instance.cpp
