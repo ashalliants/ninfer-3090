@@ -88,6 +88,31 @@ void check_volta_small_calls() {
     }
 }
 
+// Which card takes which causal attention route. A build reads only its own card's row, so a value swapped
+// between the rows would show up only on the other card.
+void check_causal_attention() {
+    const CardProfile& ampere = ninfer::kAmpereProfile;
+    const CardProfile& volta  = ninfer::kVoltaProfile;
+    // mma.sync runs on the RTX 3090 and is emulated on the V100, whose own kernels avoid it.
+    expect(!ampere.causal_attention_fp16_flash && volta.causal_attention_fp16_flash,
+           "only the V100 takes the FP16 flash prompt kernel");
+    expect(ampere.h16_verify_prompt_attention && !volta.h16_verify_prompt_attention,
+           "only the RTX 3090 verifies the 16-head geometry on the prompt kernel");
+    expect(!ampere.int8_verify_fp16_tensor_cores && volta.int8_verify_fp16_tensor_cores,
+           "only the V100 verifies INT8-G64 on its FP16 tensor-core kernel");
+    // Two tokens are one row tile, the count the V100's CUDA-core path serves.
+    expect(ampere.int8_verify_chunk_tokens == 0 && volta.int8_verify_chunk_tokens == 2,
+           "the RTX 3090 keeps its swept chunk widths and the V100 chunks by two tokens");
+    expect(ampere.small_t_split_divisor == 1 && volta.small_t_split_divisor == 2,
+           "only the V100 halves the small-T splits");
+    expect(ampere.small_t_batch_fills_waves && !volta.small_t_batch_fills_waves,
+           "only the RTX 3090 fills its waves");
+    // Kernels built for sm_70 alone: the other card's build does not define them.
+    expect(!ampere.gated_attention_decode && volta.gated_attention_decode, "only the V100 has the gated decode");
+    expect(ampere.rope_head_split_tokens == 0 && volta.rope_head_split_tokens == 4,
+           "only the V100 splits short rope windows by heads");
+}
+
 } // namespace
 
 int main() {
@@ -95,6 +120,7 @@ int main() {
     check_profile(ninfer::kVoltaProfile, "V100");
     check_column_routes();
     check_volta_small_calls();
+    check_causal_attention();
     if (failures != 0) { return 1; }
     std::cout << "card profile: OK\n";
     return 0;
