@@ -45,6 +45,14 @@ ninfer_add_test(ninfer_inkling2_prefix_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_prefix_pool.cpp"
   LIBRARIES ninfer_runtime_support)
 
+# How an Inkling-2 request ends: its token commits, with a fake decoder.
+# STANDALONE: it compiles reasoning_loop.cpp itself, which ninfer_inkling2_reasoning_loop_test puts in the bundle.
+ninfer_add_test(ninfer_inkling2_request_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_request.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_prefill_yield_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefill_yield.cpp"
   LIBRARIES ninfer_runtime_support)

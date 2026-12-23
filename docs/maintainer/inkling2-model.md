@@ -677,6 +677,10 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   prompt that repeats a checklist in its reasoning: 2,560 thinking tokens, 66.5% repeated, V100) under conclude, stop,
   an exact-fit limit and one token less, solo and at 4 slots, with the same tokens and loop report either way.
 
+- What a chosen token does to its request (stop tokens and strings, one tool call at a time, the thinking budget's and
+  the loop guard's close, the output and context limits) is one function for both decode paths, in
+  `runtime/engine/inkling2_request.h`. `ninfer_inkling2_request_test` runs it on the CPU with a fake decoder.
+
 **Execution** (`Inkling2Core`).
 - One worker thread takes requests in submission order. Each request:
   - resets the `TextProgram`;

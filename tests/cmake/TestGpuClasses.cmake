@@ -57,6 +57,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_model_program_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test
+  ninfer_inkling2_request_test
   ninfer_inkling2_reasoning_loop_test
   ninfer_dsv4_frontend_real_test
   ninfer_dsv4_perf_model_test

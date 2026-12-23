@@ -96,14 +96,15 @@ public:
 private:
     void worker();
     void fail_queued_locked(const char* why); // with mutex_ held
-    void run(Job& job);
+    struct Active; // one request in its slot
+    void run(const std::shared_ptr<Job>& held); // max_concurrency 1: one request, whole
     // max_concurrency > 1: the scheduler (worker_batched) and one request's steps in its slot.
-    struct Active;
     void worker_batched();
     bool start(Active& a);                       // admission to the first prefill chunk; false when already finished
     void place(Active& a);                       // the slot's state for the prompt: a reused prefix loaded, or reset
     bool prefill_step(Active& a);                // one chunk; false when finished (cancelled)
-    bool commit(Active& a, TokenId next, bool injected); // a chosen token; false when the request is finished
+    // A token chosen after `position` forwarded ones; false when the request is finished.
+    bool commit(Active& a, TokenId next, bool injected, std::int64_t position);
     void finish(Active& a);                      // the result and the job's end, after its last token
     void end_job(Job& job, std::exception_ptr error, std::uint32_t lane); // marks it done; reports a fault
     void release_stream() noexcept; // the programs, then the stream they run on
