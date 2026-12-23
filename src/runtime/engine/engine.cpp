@@ -909,6 +909,8 @@ private:
     void construct_nemochonk() {
         auto constructed    = runtime::construct_nemochonk(options, device);
         nemochonk           = std::move(constructed.instance);
+        // options() carries what runs: default drafts that startup dropped are not reported by the metrics and logs.
+        if (options.speculative.backend_by_default && nemochonk->forward->max_drafts() == 0) { options.speculative = {}; }
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
         sampling_defaults   = nemochonk->frontend.sampling_defaults();

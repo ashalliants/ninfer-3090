@@ -172,9 +172,24 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, ram_after_weights(planned.load), kNemochonkName);
     }
     if (free_before != 0) { check_nemochonk_device_fit(need, free_before); }
-    auto model = models::nemochonk::materialize_model(std::move(planned.load), device, &options.startup_observer, [&](std::uint64_t fallback) {
-        if (free_before != 0) { check_nemochonk_fallback_fit(need, fallback, free_before); }
-    });
+    // Drafts nobody asked for never fail a start: whatever goes wrong with the MTP layer loaded, startup runs once more
+    // without it, in the same expert mode, and reports what fails then.
+    const bool default_drafts = wanted.drafts_by_default && limits.drafts != 0;
+    const auto without_drafts = [&] {
+        device.synchronize();
+        NemochonkPlan plain = wanted;
+        plain.drafts        = 0;
+        return construct(options, device, plain, nullptr, start);
+    };
+    std::unique_ptr<models::nemochonk::Model> model;
+    try {
+        model = models::nemochonk::materialize_model(std::move(planned.load), device, &options.startup_observer, [&](std::uint64_t fallback) {
+            if (free_before != 0) { check_nemochonk_fallback_fit(need, fallback, free_before); }
+        });
+    } catch (const std::exception&) {
+        if (!default_drafts) { throw; }
+    }
+    if (model == nullptr) { return without_drafts(); }
     device.synchronize();
     const std::uint64_t after_weights = device_free();
 
@@ -222,7 +237,14 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
             instance->forward = std::make_unique<models::nemochonk::Forward>(*instance->model, *instance->resident_experts, limits, device.stream);
         } catch (const std::invalid_argument&) {
             throw;
-        } catch (const std::exception& error) { throw forward_refusal(error); }
+        } catch (const std::exception& error) {
+            if (!default_drafts) { throw forward_refusal(error); }
+        }
+        if (instance->forward == nullptr) {
+            program.complete();
+            instance.reset();
+            return without_drafts();
+        }
         make_program();
         program.complete();
         device.synchronize();
@@ -232,8 +254,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         const NemochonkResidentFit fit = nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical,
                                                                 wanted.ram_headroom_bytes, min_partial, config.moe.experts);
         std::string fallback;
-        const bool default_drafts = wanted.drafts_by_default && limits.drafts != 0;
-        bool drop_drafts          = false; // the real numbers do not hold the MTP bank nobody asked for
+        bool drop_drafts = false; // the real numbers do not hold the MTP bank nobody asked for
         try {
             choice      = choose_nemochonk_expert_mode(mode, fit); // the real numbers, now the forward exists
             drop_drafts = default_drafts && !choice.inclusive;
@@ -254,12 +275,10 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
             fallback = error.what();
             choice.resident = false;
         }
-        if (drop_drafts) { // start again without the MTP layer, in the same expert mode
+        if (drop_drafts) {
             device.synchronize();
             instance.reset();
-            NemochonkPlan plain = wanted;
-            plain.drafts        = 0;
-            return construct(options, device, plain, nullptr, start);
+            return without_drafts();
         }
         if (choice.resident) {
             log("routed experts: " + choice.reason);
