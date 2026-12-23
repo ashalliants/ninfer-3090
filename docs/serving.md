@@ -833,14 +833,26 @@ store never needs it whole in RAM:
 - **Copied out while requests run.** An idle session written while other requests run, a write-on-evict
   and a shared prefix written mid-traffic are copied into RAM for the background writer, as before.
   What the writer holds (queued images, the one it is writing and the buffer it keeps for the next) is
-  capped by `--context-store-buffer-mib`. Every image is sized before it is copied, and one that would go past it is not copied out: an idle
+  capped by `--context-store-buffer-mib` (no cap by default on models other than Qwen3.8-Flash-Next and Qwen4, which
+  cannot stream a session that is over it; v0.26.0 and v0.27.0 capped them at 2 GiB). Every image is sized before it is copied, and one that would go past it is not copied out: an idle
   session waits and is streamed once the server is idle, an evicted one is recomputed if it comes back
-  (`ninfer_context_store_buffer_refusals_total`). Qwen3.8-Flash-Next and Qwen4 plan the budget in their RAM
+  (`ninfer_context_store_buffer_refusals_total`), and shorter sessions behind it are still written. The copy
+  runs on the engine's worker while every lane waits, so while requests run, idle and shared-prefix copies take at
+  most a fifth of its time. Qwen3.8-Flash-Next and Qwen4 plan the budget in their RAM
   ledger before the n-gram table takes what is left (`context store: ... GiB of RAM for images waiting
   for the disk` at start-up), so it is never taken from memory the server counted on. Before the cap, the
   writer could hold several such images at once (its queue, the one being written and a spare buffer):
   on a 60 GB V100 box serving one 300-370K-token agent conversation, the server's heap grew by about
   17 GB beyond its plan and the kernel killed it.
+- **`--context-store-memory-mib N`** (default 16384) is the most RAM the store holds while serving, on
+  top of the host cache: sessions on their way to the disk, sessions being read back, and the buffers
+  kept for the next of either. Each copy is charged before it is made, and on models without a RAM plan
+  (all but Qwen3.8-Flash-Next and Qwen4) must also leave the machine 1 GiB. An evicted session that does
+  not fit is recomputed if it comes back; a read waits for memory at most as long as the prefill it
+  saves. A 150K-token session of the 27B is about 3 GB and a 240K one about 4.5 GB. In a rented
+  container that shows more memory than its share of the machine, set it so that this and
+  `--host-cache-max-mib` together stay inside the share. Restoring at start-up and the last writes at
+  shutdown hold one session at a time besides.
 - **`--context-store-quiet-seconds N`**: nothing is written in the background until the server has run
   no request for N seconds; then sessions and shared prefixes are streamed. Write-on-evict is off, and
   nothing is ever copied out for the writer while requests run, so no RAM is held for it (the ledger
@@ -883,7 +895,14 @@ reader runs out of the admission order but without holding up other requests, fo
 `--context-store-restore-seconds` or the request's queue deadline. The image is then rebuilt in the
 Host tier, giving up the cache's lowest-ranked Host contents if it needs the room (never another
 waiting request's chosen source), and the request resumes from it instead of prefilling the
-difference. A stored conversation that cannot be read, does not fit or misses its deadline is a miss,
+difference. When other requests hold the room, the request goes on waiting while they run, instead of
+prefilling a conversation that has already been read: until they give it back, and at most as long as
+the prefill would take, from what the cache has by then, within the same limits. It does not wait for room that cannot come (an image
+larger than the Host tier, or no other request to give room back). A conversation still waiting to be
+written is read from the writer's memory, and one replaced by its newer image before it was read is
+looked up again. A waiting request whose source is evicted before its turn consults the store again
+too, rather than prefilling what it lost. The limit covers
+all of a request's reads together. A stored conversation that cannot be read, does not fit or misses its deadline is a miss,
 and the request is prefilled as without the store. A read counts as a hydration only if the
 admission actually resumes from it. On the 27B on an RTX 3090, a 7.8k-token conversation (an
 856 MB image) read back from a warm file cache in about 1.5 s gave a first token after 1.6 s, against
@@ -951,8 +970,8 @@ were written under another model, configuration or store format` says so. The `n
 [Metrics](#metrics)) report size, writes, bytes reused, what was restored at start-up and how long it
 took. A background write is skipped while any request is waiting, binding, prefilling or replaying,
 and the background queue holds at most two images, so a slow disk does not hold up requests; an
-evicted conversation is queued while less than 4 GiB waits (always into an empty queue), in ordinary
-memory, so its bytes outlive the Host copy the eviction releases until the writer has stored them.
+evicted conversation is queued while less than 4 GiB waits (always into an empty queue), or up to 16 GiB
+while the machine keeps 8 GiB of RAM free, in ordinary memory, so its bytes outlive the Host copy the eviction releases until the writer has stored them.
 Taking the image itself (copying a conversation out of the GPU or the Host tier) is a single step of
 the Engine worker, so a request that arrives during it waits for that copy: at eviction it adds to
 the admission that needed the room (`ninfer_context_store_eviction_export_seconds_total` counts
@@ -1477,7 +1496,7 @@ server restarts.
 | `ninfer_context_store_corrupt_by_reason_total{reason}` | `_corrupt_total` by what was found: `startup` (a chunk missing when the store opened, with no bucket to fetch it from), `manifest` (a manifest that does not describe its session), `chunk` (a chunk whose bytes do not match, with no bucket to repair it), `remote` (the bucket's copy missing or damaged too) |
 | `ninfer_context_store_restored_sessions`, `_restored_bytes`, `_restore_seconds` | gauges: what start-up restored into the cache, and how long it took |
 | `ninfer_context_store_hydrations_total`, `_hydrated_tokens_total`, `_hydration_failures_total`, `_hydration_seconds_total` | stored sessions read back for a request, the prompt tokens that saved, failures (the request was prefilled, or its admission did not use what was read) and the time requests waited for the reads, failed ones included |
-| `ninfer_context_store_hydration_failures_by_reason_total{reason}` | `_hydration_failures_total` by reason: `load_miss` (the store could not read the session back: gone, damaged, or the bucket failed), `deadline` (the read, or the download before it, did not finish in the request's wait), `host_capacity` (the Host tier could not make room), `host_geometry` (room was made but the session's states found no contiguous Host extents), `adopt` and `not_candidate` (imported, but the cache could not take it or did not offer it to the request), `unused_at_admission` (the request was admitted from something shallower), `invalid_image` (written under another model or configuration), `exception` (anything else that failed during the import). Each failure is also logged as a warning: `context store hydration failed \| <id> \| <reason> \| <size> \| resume at <tokens> \| waited <ms>` |
+| `ninfer_context_store_hydration_failures_by_reason_total{reason}` | `_hydration_failures_total` by reason: `load_miss` (the store could not read the session back: gone, damaged, or the bucket failed; the request then looks for another image), `deadline` (the read, or the download before it, did not finish in the request's wait), `host_capacity` (the Host tier could not make room, within the wait when room could still come), `host_geometry` (room was made but the session's states found no contiguous Host extents), `adopt` and `not_candidate` (imported, but the cache could not take it or did not offer it to the request), `unused_at_admission` (the request was admitted from something shallower), `invalid_image` (written under another model or configuration), `exception` (anything else that failed during the import). Each failure is also logged as a warning: `context store hydration failed \| <id> \| <reason> \| <size> \| resume at <tokens> \| waited <ms>` |
 | `ninfer_context_store_shared_writes_total`, `_shared_export_seconds_total` | public shared prefixes written to the store, and the Engine worker time spent copying them out |
 | `ninfer_context_store_idle_writes_total`, `_idle_export_seconds_total` | conversations written in the background once idle (`--context-store-idle-seconds`), and the Engine worker time spent copying them out |
 | `ninfer_context_store_eviction_writes_total`, `_eviction_export_seconds_total` | conversations queued for the store as the cache evicted them, and the Engine worker time spent copying them out |
@@ -3396,7 +3415,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--context-store-ttl-hours N` | remove sessions unused this long; `0` keeps them until space is needed | `168` |
 | `--context-store-idle-seconds N` | write a session unused this long, and changed since it was last written, in the background; `0` writes only at shutdown | `30` |
 | `--context-store-quiet-seconds N` | write nothing in the background until the server has had no request for N seconds, then stream the sessions from the cache; no write-on-evict. Shutdown and router unloads still write; see [When the store writes, and the RAM it takes](#when-the-store-writes-and-the-ram-it-takes) | `0` (off) |
-| `--context-store-buffer-mib N` | the most RAM images waiting for the background writer may take (queued, being written, and the buffer kept for the next one); an image that does not fit is streamed once the server is idle, or (an eviction) recomputed if it comes back | Qwen3.8-Flash-Next and Qwen4: up to `2048`, as the RAM ledger spares; others `2048` |
+| `--context-store-buffer-mib N` | the most RAM images waiting for the background writer may take (queued, being written, and the buffer kept for the next one); an image that does not fit is streamed once the server is idle, or (an eviction) recomputed if it comes back. Models other than Qwen3.8-Flash-Next and Qwen4 cannot stream, so with a bound set a session larger than it is never stored | Qwen3.8-Flash-Next and Qwen4: up to `2048`, as the RAM ledger spares; others: no bound |
+| `--context-store-memory-mib N` | the most RAM the store holds while serving: sessions waiting to be written, stored sessions being read back, and spare buffers. What does not fit is not saved, or is prefilled again; see [Context store](#context-store). Set it from the RAM the server really has where a container shows a higher limit than its share. Requires `--context-store` | `16384` |
 | `--context-store-restore-seconds N` | time budget for restoring sessions at start-up (only those the directory holds; a bucket's are downloaded on request), and the longest a request waits for its stored session to be read back, a download included | `120` |
 | `--context-store-flush-seconds N` | time budget for writing sessions that are not yet stored at shutdown; a router unload writes them first within the smaller of this and 20 s | `60` |
 | `--context-store-peer DIR` | import the sessions another engine on this box keeps in its store directory, by hard link (repeatable; same volume; each engine needs its own `--context-store`); see [Two engines on one box](#two-engines-on-one-box). Requires `--context-store` | none |

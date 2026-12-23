@@ -614,6 +614,8 @@ public:
     }
     // Set by a test: export_checkpoints throws, as a Program that cannot copy a point out would.
     std::atomic<bool> export_throws{false};
+    // Set by a test: how long export_checkpoints holds the worker, as copying a deep session does.
+    std::atomic<int> export_delay_ms{0};
     // Lossy prefill: the kept share of U a selection reports (1: keeps everything, so skipped),
     // whether enable_lossy takes anything at all, and the scout's cost share.
     void set_lossy_keep(double keep) noexcept { lossy_keep_ = keep; }
@@ -794,7 +796,8 @@ public:
     [[nodiscard]] std::size_t host_occupied() const noexcept {
         std::size_t bytes = redundant_host_bytes_.load(std::memory_order_acquire) +
                             reserved_host_bytes_.load(std::memory_order_acquire) +
-                            endpoint_reserved_bytes_.load(std::memory_order_acquire);
+                            endpoint_reserved_bytes_.load(std::memory_order_acquire) +
+                            held_host_bytes.load(std::memory_order_acquire);
         for (const auto& shared : shared_) {
             if (!shared.released) { bytes += shared.host_bytes; }
         }
@@ -1374,6 +1377,9 @@ public:
                                                      std::string_view,
                                                      std::vector<std::uint8_t> buffer = {}) const {
         exports_.fetch_add(1, std::memory_order_relaxed);
+        if (const auto delay = export_delay_ms.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
         if (export_throws.load(std::memory_order_acquire)) {
             throw std::runtime_error("the fake export failed");
         }
@@ -1478,8 +1484,15 @@ public:
     }
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t>,
                                                           std::string_view) const {
-        return 0;
+        images_measured.fetch_add(1, std::memory_order_acq_rel);
+        return image_host_bytes.load(std::memory_order_acquire);
     }
+    // Set by a test: what importing an image takes of the Host tier, and what other requests hold
+    // of it that no reclaim may take.
+    std::atomic<std::size_t> image_host_bytes{0};
+    std::atomic<std::size_t> held_host_bytes{0};
+    mutable std::atomic<int> images_measured{0}; // checkpoint_image_host_bytes calls
+    [[nodiscard]] int imports() const noexcept { return imports_.load(std::memory_order_acquire); }
     // Rebuilds an image_of() image as one restored continuation point.
     [[nodiscard]] std::optional<ImportedCheckpoints>
     import_checkpoints(std::span<const std::uint8_t> image, std::string_view) {
@@ -1501,8 +1514,15 @@ public:
         std::memcpy(&point.frontier, image.data() + 16, sizeof point.frontier);
         const CheckpointHandle handle{kRestoredBase + static_cast<std::uint32_t>(restored_.size()), 1};
         restored_.push_back(point);
+        imported_frontier = point.frontier;
+        imports_.fetch_add(1, std::memory_order_acq_rel);
         return ImportedCheckpoints{.points = {handle}, .session = std::nullopt};
     }
+    // Set by a test: the first this many shared prefixes are gone, as when another request took
+    // their room.
+    std::atomic<std::uint32_t> lost_shared{0};
+    // The frontier of the continuation imported last.
+    std::atomic<std::uint32_t> imported_frontier{0};
     // Set by a test: import_checkpoints throws, as a failure the Engine did not foresee would.
     std::atomic<bool> import_throws{false};
     // What binding a checkpoint at a frontier imported from a stored image would copy, as a test
@@ -1588,6 +1608,7 @@ private:
     [[nodiscard]] const SharedPrefix* shared_prefix(CheckpointHandle handle) const noexcept {
         if (handle.generation != 1 || handle.index < kSharedBase ||
             handle.index - kSharedBase >= shared_.size() ||
+            handle.index - kSharedBase < lost_shared.load(std::memory_order_acquire) ||
             shared_[handle.index - kSharedBase].released) {
             return nullptr;
         }
@@ -1687,6 +1708,7 @@ private:
     std::set<std::uint32_t> snapshots_;
     // A deque, like restored_: a capture or an import adds a point while others are being read.
     std::deque<SharedPrefix> shared_;
+    std::atomic<int> imports_{0};
     std::atomic<std::size_t> capture_host_bytes_{0};
     std::atomic<std::size_t> host_capacity_{std::size_t{1} << 40};
     std::atomic<std::size_t> redundant_host_bytes_{0};

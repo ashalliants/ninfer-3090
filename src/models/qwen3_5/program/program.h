@@ -536,6 +536,10 @@ public:
     [[nodiscard]] CheckpointImage take(std::vector<std::uint8_t> buffer) {
         CheckpointImage image;
         image.bytes = std::move(buffer);
+        // Exactly the image, or the buffer handed in: growing a used buffer by resize alone can
+        // take twice its size, and the writer's RAM budget counts capacity.
+        image.bytes.clear();
+        image.bytes.reserve(static_cast<std::size_t>(size()));
         image.bytes.resize(static_cast<std::size_t>(size()));
         read(image.bytes);
         image.regions        = std::move(regions);

@@ -135,6 +135,7 @@ struct Program {
     // Calls into the operations whose cost grows with the number of checkpoints. The real Program
     // pays O(checkpoints) for each, so a drop in these counts is a drop in Engine-thread time.
     mutable std::uint64_t host_bytes_released_calls = 0;
+    mutable std::uint64_t checkpoint_key_calls      = 0;
     mutable std::uint64_t host_release_plans        = 0; // plan_releases calls for a Host shortage
     mutable std::uint64_t recovery_loss_calls       = 0;
     // Survivors handed to those calls: the real Program sorts and scans each list.
@@ -286,6 +287,7 @@ struct Program {
     }
 
     [[nodiscard]] Key checkpoint_key(Handle handle, std::uint32_t frontier) const {
+        ++checkpoint_key_calls;
         const auto& content = contents.at(handle.index);
         require(content.alive && frontier <= content.tokens.size(), "invalid prefix identity read");
         return {content.tokens.begin(), content.tokens.begin() + frontier};
@@ -3052,6 +3054,60 @@ void test_saturated_host_reclaim_work_stays_bounded() {
     }
 }
 
+// The same saturated tier holding whole dialogues, as a hosted server's does: each published its
+// input point and the public entry at the end of its prompt (#769). Every priced union asks which of
+// those entries a later input point has passed. Working that out per union read 52,875 checkpoint
+// keys in one step at 96 dialogues (v0.26.0; 304 before it), four times as many for twice the
+// dialogues, none of it counted by the pricing cap.
+std::uint64_t saturated_dialogue_key_reads(std::size_t dialogues) {
+    Fixture f(std::size_t{1} << 30U);
+    auto& program          = f.program;
+    program.run_unit       = 250;
+    program.state_capacity = 4096;
+    std::uint32_t next_token = 1;
+    std::size_t placed       = 0;
+    const auto on_host = [&](Key key, std::size_t block, Role role) {
+        const auto handle = program.add(std::move(key), {block}, role);
+        program.contents[handle.index].device_state = false;
+        program.contents[handle.index].main_pages   = 0;
+        return handle;
+    };
+    const auto block = [&] { return program.host_block_at(100 * placed++ + 25, 50); };
+    for (std::size_t d = 0; d < dialogues; ++d) {
+        const auto prompt = tokens(6 + static_cast<std::uint32_t>((d * 7) % 11), next_token);
+        const auto turn   = concat(prompt, tokens(1, next_token + 30));
+        next_token += 40;
+        const Base base{.tokens = turn, .advice = {.session_key = d + 1}};
+        const auto owner = f.begin(base);
+        const auto state = block();
+        f.cache.publish(program, owner, on_host(prompt, state, Role::InputReplay));
+        f.cache.publish(program, owner, on_host(prompt, state, Role::SharedPrefix));
+        f.cache.publish(program, owner, on_host(turn, block(), Role::Continuation));
+        f.cache.finish(program, owner, base, f.next_order);
+    }
+    for (std::uint32_t j = 0; j < 16; ++j) {
+        const auto handle = program.add(tokens(6 + j % 5, next_token));
+        next_token += 40;
+        program.contents[handle.index].demotion_bytes = 250;
+        f.publish(handle);
+    }
+    program.host_capacity        = 100 * placed + 100;
+    program.checkpoint_key_calls = 0;
+    require(f.cache.reclaim(program, {.state_slots = 1}) != ninfer::runtime::ReclaimProgress::Blocked,
+            "a reclaim over a tier of dialogues made no progress");
+    return program.checkpoint_key_calls;
+}
+
+void test_prompt_entries_are_looked_up_once_a_step() {
+    for (const std::size_t dialogues : {24, 48, 96}) {
+        const auto reads = saturated_dialogue_key_reads(dialogues);
+        std::cout << "saturated dialogues " << dialogues << ": checkpoint keys read=" << reads << std::endl;
+        // One pass over the entries and input points (half of the pairs can match), and the rest of
+        // the step's own reads.
+        require(reads <= dialogues * dialogues, "a reclaim step looked its prompt entries up for every priced union");
+    }
+}
+
 // A Host tier full of `residents` tiny, nearly worthless entries (one or two tokens of history
 // each, ten bytes) and `demotable` long device checkpoints (about 2,000 tokens) that need `bytes`
 // of Host each: preserving one is worth evicting bytes / 10 of the tiny entries. The greedy victim
@@ -3924,6 +3980,7 @@ int main() {
         test_held_progress_anchor_is_retired_when_the_hold_ends();
         test_candidate_memo_cuts_victim_selection_work();
         test_saturated_host_reclaim_work_stays_bounded();
+        test_prompt_entries_are_looked_up_once_a_step();
         test_one_shot_capture_into_a_full_host_tier();
         test_unproven_one_off_history_ages_out();
         test_fresh_unproven_history_is_not_churned();

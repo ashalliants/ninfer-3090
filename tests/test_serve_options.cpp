@@ -1813,6 +1813,13 @@ int main() {
         failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", "cache",
                                     "--context-store-buffer-mib", "99999999"}),
                           "an out-of-range --context-store-buffer-mib was accepted");
+        failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer", "--context-store", "store",
+                                                     "--context-store-memory-mib", "8192"}))
+                                  .context_store.memory_bytes == std::uint64_t{8} << 30U,
+                          "--context-store-memory-mib does not reach the Engine");
+        failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", "store",
+                                    "--context-store-memory-mib", "0"}),
+                          "--context-store-memory-mib 0 was accepted");
     }
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--context-store", ""}),
                       "an empty --context-store was accepted");

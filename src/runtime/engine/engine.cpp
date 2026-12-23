@@ -9,8 +9,11 @@
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/compaction/summary_strategy.h"
+#include "runtime/engine/context_store/store_memory.h"
+#include "runtime/engine/context_store/store_writer_room.h"
 #include "runtime/engine/context_store_binding.h"
 #include "runtime/engine/engine_core.h"
+#include "runtime/engine/host_cache.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/model_program.h"
@@ -111,21 +114,14 @@ std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_
 // "Alternative strategy").
 constexpr std::chrono::milliseconds kSummaryProbeWait{250};
 
-// Images queued for the writer thread. Each holds a whole continuation, several GB for a deep one;
-// beyond the bound an idle continuation is simply written later.
-constexpr std::size_t kMaximumPendingStoreWrites = 2;
-// A conversation the cache is evicting has no later chance: its image is queued while the queue
-// holds less than this many bytes (always when it is empty), on top of the idle bound: it queues
-// behind idle writes rather than being dropped, because a dropped eviction is a recompute. Host
-// RAM, not pinned memory; it drains at the store's write rate.
-constexpr std::size_t kMaximumPendingEvictionBytes = std::size_t{4} << 30U;
+// What the writer thread may hold (the queue's own limits and the RAM budget) is one rule, shared
+// by the question asked before an export and the queue itself: context_store/store_writer_room.h.
+using runtime::StoreWrite;
 // The writer keeps the buffer of the last image it wrote for the next export: a fresh one of a
 // session's size is several hundred ms of page faults on the Engine worker (690 ms for 1.6 GB on a
 // Linux RTX 3090 box, against 90 ms to copy into one already mapped). One buffer, at most this
 // large, released once the writer has been idle this long.
 constexpr std::size_t kMaximumSpareExportBytes = std::size_t{8} << 30U;
-// The writer's RAM budget when the model sets none (ContextStoreOptions::buffer_bytes).
-constexpr std::uint64_t kDefaultStoreBufferBytes = std::uint64_t{2} << 30U;
 constexpr auto kSpareExportBufferIdle          = std::chrono::seconds(30);
 
 // The store keeps up to this share of the volume's free space when no limit is configured.
@@ -640,15 +636,21 @@ public:
     std::atomic<std::uint64_t> store_write_failures{0};
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
-    enum class StoreWrite : std::uint8_t { Idle, Eviction, SharedPrefix };
+    // An image on its way to the disk, with the charge for its memory.
+    struct QueuedImage : CheckpointImage {
+        explicit QueuedImage(CheckpointImage&& image) : CheckpointImage(std::move(image)) {}
+        runtime::StoreMemory::Charge charge;
+    };
     struct PendingWrite {
-        CheckpointImage image;
+        // Shared with a request reading the image back before it is on disk (read_queued_image).
+        std::shared_ptr<QueuedImage> image;
         bool shared = false;
         std::string id; // the store id the image is written under
     };
     std::deque<PendingWrite> pending_writes;
     bool writer_active = false;
     std::string active_write_id; // the write in progress, while writer_active
+    std::shared_ptr<const CheckpointImage> active_write_image;
     std::mutex store_flush_mutex; // one Engine::flush_context_store at a time
     // Set by a flush for the moment between its final check and its count of unsaved sessions:
     // an idle or shared-prefix write offered then is refused, so its session counts as unsaved;
@@ -740,7 +742,13 @@ public:
     }
 
     std::vector<std::uint8_t> spare_export_buffer; // see kMaximumSpareExportBytes
-    // The capacity of the image the writer is writing, under writer_mutex (writer_held_bytes_locked).
+    // The limit on all RAM the store holds while serving (store_memory.h), set by
+    // open_context_store; under writer_mutex, the charges of the spare buffer and of the image
+    // being copied out.
+    std::shared_ptr<runtime::StoreMemory> store_memory;
+    runtime::StoreMemory::Charge spare_export_charge;
+    runtime::StoreMemory::Charge export_charge;
+    // The capacity of the image the writer is writing, under writer_mutex (writer_load_locked).
     std::uint64_t active_write_bytes = 0;
     // Set by store_put_streamed when its source stopped (worker only).
     bool store_stream_abandoned = false;
@@ -969,6 +977,11 @@ private:
             },
             .ready   =[this] { return store_queue_idle(); },
             .queued  = [this](const std::string& id) { return store_write_queued(id); },
+            .for_each_queued =
+                [this](const typename Hooks::VisitQueued& visit) { for_each_queued_image(visit); },
+            .read_queued = [this](const std::string& id, std::vector<std::uint8_t>& bytes) {
+                return read_queued_image(id, bytes);
+            },
             .failures = [this] { return store_write_failures.load(std::memory_order_relaxed); },
             .failed_writes =
                 [this] {
@@ -987,7 +1000,10 @@ private:
                        : store_stream_abandoned                         ? Result::Abandoned
                                                                         : Result::Failed;
             },
-            .may_buffer = [this](std::uint64_t bytes) { return may_buffer_export(bytes); },
+            .may_buffer = [this](std::uint64_t bytes, StoreWrite kind) { return may_buffer_export(bytes, kind); },
+            .export_dropped = [this] { drop_export_charge(); },
+            .memory = store_memory,
+            .release_export_buffer = [this] { release_export_buffer(); },
             .quiet = std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.quiet),
             .hydration_budget =
                 std::chrono::duration_cast<std::chrono::milliseconds>(options.context_store.restore_budget),
@@ -1014,6 +1030,13 @@ private:
 
     void open_context_store() {
         const ContextStoreOptions& config = options.context_store;
+        // A model that planned the writer's RAM at start-up left the rest to its other tables: the
+        // machine has little available then, by design, and only the limit applies.
+        const bool planned = qwen4 != nullptr;
+        store_memory       = std::make_shared<runtime::StoreMemory>(
+            config.memory_bytes.value_or(runtime::kDefaultStoreMemoryBytes),
+            planned ? std::function<std::optional<std::uint64_t>()>{}
+                          : [] { return runtime::available_host_memory_bytes(); });
         std::error_code error;
         std::filesystem::create_directories(config.directory, error);
         if (!std::filesystem::is_directory(config.directory)) {
@@ -1218,6 +1241,30 @@ private:
                            [&](const PendingWrite& pending) { return pending.id == id; });
     }
 
+    // The images the writer still holds: a conversation is offered from here until the store has it.
+    void for_each_queued_image(
+        const std::function<void(const std::string&, const CheckpointImage&)>& visit) {
+        std::scoped_lock lock(writer_mutex);
+        if (active_write_image) { visit(active_write_id, *active_write_image); }
+        for (const auto& pending : pending_writes) { visit(pending.id, *pending.image); }
+    }
+
+    // Copies the image `id` into `bytes` if the writer still holds it; the copy, seconds for the
+    // deepest, is made without the lock.
+    [[nodiscard]] bool read_queued_image(const std::string& id, std::vector<std::uint8_t>& bytes) {
+        std::shared_ptr<const CheckpointImage> image;
+        {
+            std::scoped_lock lock(writer_mutex);
+            if (active_write_image && active_write_id == id) { image = active_write_image; }
+            for (const auto& pending : pending_writes) {
+                if (pending.id == id) { image = pending.image; }
+            }
+        }
+        if (!image) { return false; }
+        bytes.assign(image->bytes.begin(), image->bytes.end());
+        return true;
+    }
+
     // The ids of writes that failed since the last call. Under writer_mutex.
     void record_failed_write_locked(std::string id) {
         if (failed_write_ids.size() >= kMaximumFailedWriteIds) {
@@ -1227,44 +1274,79 @@ private:
         failed_write_ids.push_back(std::move(id));
     }
 
-    // The writer's RAM budget (ContextStoreOptions::buffer_bytes, as the model resolved it).
-    [[nodiscard]] std::uint64_t store_buffer_budget() const noexcept {
-        return options.context_store.buffer_bytes.value_or(kDefaultStoreBufferBytes);
+    // The writer's RAM budget: what was configured, or what a model with a RAM ledger planned for
+    // it. Unset for the other models, whose images are copied out whole and cannot be streamed: a
+    // budget nobody asked for would leave every session deeper than it out of the store for good.
+    [[nodiscard]] std::optional<std::uint64_t> store_buffer_budget() const noexcept {
+        return options.context_store.buffer_bytes;
     }
 
     // What the writer holds: queued images, the one being written and the spare buffer. Under
     // writer_mutex.
-    [[nodiscard]] std::uint64_t writer_held_bytes_locked() const noexcept {
-        std::uint64_t held = active_write_bytes + spare_export_buffer.capacity();
-        for (const auto& pending : pending_writes) { held += pending.image.bytes.capacity(); }
-        return held;
+    [[nodiscard]] runtime::StoreWriterLoad writer_load_locked() const noexcept {
+        runtime::StoreWriterLoad load{.queued_images = pending_writes.size(),
+                                      .active_bytes  = active_write_bytes,
+                                      .spare_bytes   = spare_export_buffer.capacity()};
+        for (const auto& pending : pending_writes) { load.queued_bytes += pending.image->bytes.capacity(); }
+        return load;
     }
 
-    // Whether an image of `bytes` may be copied out for the writer: it goes into the spare buffer
-    // when there is one (take_export_buffer), so that much is not counted twice.
-    [[nodiscard]] bool may_buffer_export(std::uint64_t bytes) {
+    // Whether an image of `bytes` may be copied out for the writer. A yes is one enqueue_store_write
+    // honours: both ask store_writer_room.h.
+    // The image's memory is charged here and handed to it when it is queued.
+    [[nodiscard]] bool may_buffer_export(std::uint64_t bytes, StoreWrite kind) {
+        std::vector<std::uint8_t> released; // freed outside the lock
         std::scoped_lock lock(writer_mutex);
-        const std::uint64_t spare = spare_export_buffer.capacity();
-        return writer_held_bytes_locked() - spare + std::max<std::uint64_t>(bytes, spare) <=
-               store_buffer_budget();
+        export_charge   = {};
+        const bool room = runtime::store_writer_has_room(writer_load_locked(), kind, bytes, store_buffer_budget(),
+                                              kind == StoreWrite::Eviction
+                                                  ? runtime::available_host_memory_bytes().value_or(0)
+                                                  : 0);
+        if (!room) { return false; }
+        if (spare_export_buffer.capacity() != 0 && spare_export_buffer.capacity() >= bytes) {
+            export_charge = std::move(spare_export_charge); // the export takes that buffer next
+            return true;
+        }
+        released            = std::exchange(spare_export_buffer, {});
+        spare_export_charge = {};
+        auto charge         = store_memory->charge(bytes);
+        if (!charge) { return false; }
+        export_charge = std::move(*charge);
+        return true;
+    }
+
+    void drop_export_charge() {
+        std::scoped_lock lock(writer_mutex);
+        export_charge = {};
+    }
+
+    void release_export_buffer() {
+        std::vector<std::uint8_t> released; // freed outside the lock
+        std::scoped_lock lock(writer_mutex);
+        released            = std::exchange(spare_export_buffer, {});
+        spare_export_charge = {};
     }
 
     // The spare buffer for the next export, if the writer holds one.
     [[nodiscard]] std::vector<std::uint8_t> take_export_buffer() {
         std::scoped_lock lock(writer_mutex);
+        if (spare_export_charge.bytes() > export_charge.bytes()) { export_charge = std::move(spare_export_charge); }
+        spare_export_charge = {};
         return std::exchange(spare_export_buffer, {});
     }
 
     // Keeps a written image's buffer for the next export when it is the larger of the two and not
     // too large. Under writer_mutex; whatever it does not keep is freed by the caller's `bytes`.
-    void keep_export_buffer_locked(std::vector<std::uint8_t>& bytes) noexcept {
-        if (bytes.capacity() <= spare_export_buffer.capacity() ||
-            bytes.capacity() > kMaximumSpareExportBytes ||
-            writer_held_bytes_locked() - spare_export_buffer.capacity() + bytes.capacity() >
-                store_buffer_budget()) {
+    void keep_export_buffer_locked(QueuedImage& image) noexcept {
+        auto& bytes       = image.bytes;
+        const auto load   = writer_load_locked();
+        const auto budget = store_buffer_budget();
+        if (bytes.capacity() <= load.spare_bytes || bytes.capacity() > kMaximumSpareExportBytes ||
+            (budget && load.held() - load.spare_bytes + bytes.capacity() > *budget)) {
             return;
         }
         std::swap(spare_export_buffer, bytes);
+        std::swap(spare_export_charge, image.charge);
     }
 
     // Hands over the failed writes not yet taken, and whether some were lost.
@@ -1280,6 +1362,7 @@ private:
     // store as it would be without write-on-evict.
     bool enqueue_store_write(CheckpointImage&& image, StoreWrite kind) {
         std::unique_lock lock(writer_mutex);
+        auto charge = std::exchange(export_charge, {});
         if (writer_stop) { return false; } // shutting down: the final flush writes it instead
         // A flush is counting what is unsaved: this session counts, and is written after it. An
         // evicted session has no later chance, so it is queued, and the flush told it missed one.
@@ -1287,24 +1370,27 @@ private:
             if (kind != StoreWrite::Eviction) { return false; }
             store_write_during_close = true;
         }
-        // The memory the queue holds: a reused export buffer can be larger than its image.
-        std::size_t queued_bytes = 0;
-        for (const auto& pending : pending_writes) { queued_bytes += pending.image.bytes.capacity(); }
-        const bool full =
-            kind == StoreWrite::Eviction
-                ? !pending_writes.empty() &&
-                      queued_bytes + image.bytes.capacity() > kMaximumPendingEvictionBytes
-                : pending_writes.size() >= kMaximumPendingStoreWrites;
-        // Whatever the kind, the writer never holds more than its RAM budget: the image is dropped
-        // (an idle one is written later, streamed once the Engine is idle).
-        if (full || writer_held_bytes_locked() + image.bytes.capacity() > store_buffer_budget()) {
+        // The memory it takes: a reused export buffer can be larger than its image. The worker asked
+        // may_buffer_export before copying the image out, so a refusal here is not expected.
+        bool taken = runtime::store_writer_takes(writer_load_locked(), kind, image.bytes.capacity(),
+                                                 store_buffer_budget());
+        if (taken && charge.bytes() < image.bytes.capacity()) {
+            charge   = {};
+            auto now = store_memory->charge(image.bytes.capacity());
+            taken    = now.has_value();
+            if (now) { charge = std::move(*now); }
+        }
+        if (!taken) {
             store_dropped.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         if (!writer.joinable()) { writer = std::thread([this] { writer_loop(); }); }
         const bool shared = kind == StoreWrite::SharedPrefix;
         std::string id    = image_id(image, shared);
-        pending_writes.push_back({std::move(image), shared, std::move(id)});
+        charge.arrived();
+        auto queued    = std::make_shared<QueuedImage>(std::move(image));
+        queued->charge = std::move(charge);
+        pending_writes.push_back({std::move(queued), shared, std::move(id)});
         lock.unlock();
         writer_cv.notify_one();
         return true;
@@ -1321,7 +1407,8 @@ private:
                 // so an Engine that stopped writing does not keep a session's worth of memory.
                 while (!woken() && !spare_export_buffer.empty()) {
                     if (!writer_cv.wait_for(lock, kSpareExportBufferIdle, woken)) {
-                        released = std::exchange(spare_export_buffer, {});
+                        released            = std::exchange(spare_export_buffer, {});
+                        spare_export_charge = {};
                     }
                 }
                 if (!woken()) {
@@ -1337,17 +1424,18 @@ private:
                 }
                 write = std::move(pending_writes.front());
                 pending_writes.pop_front();
-                active_write_bytes = write.image.bytes.capacity();
-                writer_active   = true;
-                active_write_id = write.id;
+                active_write_bytes = write.image->bytes.capacity();
+                active_write_image = write.image;
+                writer_active      = true;
+                active_write_id    = write.id;
             }
             ContextStoreWriteEvent event;
             event.id           = write.id;
-            event.tokens       = write.image.tokens;
-            event.bytes        = write.image.bytes.size();
+            event.tokens       = write.image->tokens;
+            event.bytes        = write.image->bytes.size();
             const auto started = std::chrono::steady_clock::now();
             try {
-                store_put(write.image, write.shared);
+                store_put(*write.image, write.shared);
             } catch (const std::exception& error) {
                 event.error = error.what();
             } catch (...) { event.error = "unknown context store write failure"; }
@@ -1356,6 +1444,7 @@ private:
                 writer_active      = false;
                 active_write_bytes = 0;
                 active_write_id.clear();
+                active_write_image.reset();
                 // The continuation was counted as stored when it was queued; have it written
                 // again. The id goes with the failure, so the core retries exactly this image
                 // whatever it concluded about it meanwhile.
@@ -1363,7 +1452,11 @@ private:
                     record_failed_write_locked(write.id);
                     store_write_failures.fetch_add(1, std::memory_order_relaxed);
                 }
-                keep_export_buffer_locked(write.image.bytes);
+                // Nobody new can come to share it now; a request still copying it keeps it.
+                if (write.image.use_count() == 1) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    keep_export_buffer_locked(*write.image);
+                }
             }
             event.seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
