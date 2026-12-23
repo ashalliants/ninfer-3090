@@ -1030,11 +1030,11 @@ int full_append_case(int kv_heads, KvCacheStorage storage, int tokens = 3) {
     return failures;
 }
 
-std::size_t input_index(int d, int head, int token) {
+std::size_t input_index(int d, int head, int token, int heads = kKVHeads) {
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kHeadDim) *
                (static_cast<std::size_t>(head) +
-                static_cast<std::size_t>(kKVHeads) * static_cast<std::size_t>(token));
+                static_cast<std::size_t>(heads) * static_cast<std::size_t>(token));
 }
 
 std::size_t cyclic_cache_index(int d, int head, int slot, int capacity) {
@@ -1078,13 +1078,14 @@ void append_oracle(std::vector<std::uint16_t>& cache_k, std::vector<std::uint16_
                    const std::vector<std::uint16_t>& input_k,
                    const std::vector<std::uint16_t>& input_v,
                    const std::vector<std::int32_t>& positions, int commit_count, bool cyclic,
-                   const std::vector<std::int32_t>& mapping, int cyclic_capacity = 0) {
+                   const std::vector<std::int32_t>& mapping, int cyclic_capacity = 0,
+                   int heads = kKVHeads) {
     for (int token = 0; token < commit_count; ++token) {
         const int position = positions[static_cast<std::size_t>(token)];
         const int slot     = cyclic ? position % cyclic_capacity : 0;
-        for (int head = 0; head < kKVHeads; ++head) {
+        for (int head = 0; head < heads; ++head) {
             for (int d = 0; d < kHeadDim; ++d) {
-                const auto src = input_index(d, head, token);
+                const auto src = input_index(d, head, token, heads);
                 const auto dst = cyclic ? cyclic_cache_index(d, head, slot, cyclic_capacity)
                                         : paged_cache_index(d, head, position, mapping);
                 cache_k[dst]   = input_k[src];
@@ -1095,13 +1096,13 @@ void append_oracle(std::vector<std::uint16_t>& cache_k, std::vector<std::uint16_
 }
 
 PagedKVBatchLayerView paged_view(GuardedDeviceBuffer& k, GuardedDeviceBuffer& v,
-                                 DeviceBuffer& block_table, int table_rows = 1) {
+                                 DeviceBuffer& block_table, int table_rows = 1, int heads = kKVHeads) {
     return {
-        .k_pages      = Tensor(k.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, kKVHeads}),
-        .v_pages      = Tensor(v.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, kKVHeads}),
+        .k_pages      = Tensor(k.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, heads}),
+        .v_pages      = Tensor(v.data(), DType::BF16, {kHeadDim, kPage, kPhysicalPages, heads}),
         .block_tables = Tensor(block_table.p, DType::I32, {kLogicalPages, table_rows}),
         .head_dim     = kHeadDim,
-        .num_kv_heads = kKVHeads,
+        .num_kv_heads = heads,
         .storage      = KvCacheStorage::BFloat16,
     };
 }
@@ -1271,12 +1272,12 @@ int cyclic_graph_replay_case(int capacity, int tokens) {
     return failures;
 }
 
-int paged_graph_replay_case() {
-    constexpr int tokens          = 16;
-    constexpr int first_position  = 60;
-    const std::size_t input_count = static_cast<std::size_t>(kHeadDim) * kKVHeads * tokens;
+int paged_graph_replay_case(int heads) {
+    constexpr int tokens          = 19;
+    constexpr int first_position  = 61;
+    const std::size_t input_count = static_cast<std::size_t>(kHeadDim) * heads * tokens;
     const std::size_t cache_count =
-        static_cast<std::size_t>(kHeadDim) * kPage * kKVHeads * kPhysicalPages;
+        static_cast<std::size_t>(kHeadDim) * kPage * heads * kPhysicalPages;
     const auto host_k    = patterned_bits(input_count, 0x12345678u);
     const auto host_v    = finite_patterned_bf16_bits(input_count, 0x87654321u);
     const auto initial_k = patterned_bits(cache_count, 0xabcdef01u);
@@ -1292,12 +1293,12 @@ int paged_graph_replay_case() {
     DeviceBuffer d_table     = to_device<std::int32_t>({0, 1, 2});
     GuardedDeviceBuffer cache_k(cache_count * sizeof(std::uint16_t));
     GuardedDeviceBuffer cache_v(cache_count * sizeof(std::uint16_t));
-    Tensor k(d_k.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
-    Tensor v(d_v.p, DType::BF16, {kHeadDim, kKVHeads, tokens, 1});
+    Tensor k(d_k.p, DType::BF16, {kHeadDim, heads, tokens, 1});
+    Tensor v(d_v.p, DType::BF16, {kHeadDim, heads, tokens, 1});
     Tensor position_tensor(d_positions.p, DType::I32, {tokens, 1});
     Tensor count_tensor(d_count.p, DType::I32, {1});
     Tensor row_tensor(d_row.p, DType::I32, {1});
-    auto cache = paged_view(cache_k, cache_v, d_table);
+    auto cache = paged_view(cache_k, cache_v, d_table, 1, heads);
 
     cudaStream_t stream        = nullptr;
     cudaGraph_t graph          = nullptr;
@@ -1331,9 +1332,9 @@ int paged_graph_replay_case() {
         auto expected_k = initial_k;
         auto expected_v = initial_v;
         append_oracle(expected_k, expected_v, host_k, host_v, positions, commit_count, false,
-                      mapping);
+                      mapping, 0, heads);
         const std::string label =
-            "kv_cache_append_prefix paged graph C=" + std::to_string(commit_count);
+            "kv_cache_append_prefix paged graph H=" + std::to_string(heads) + " C=" + std::to_string(commit_count);
         failures +=
             verify_exact((label + " cache k").c_str(),
                          from_device<std::uint16_t>(cache_k.data(), cache_count), expected_k);
@@ -1352,7 +1353,7 @@ int paged_graph_replay_case() {
     return failures;
 }
 
-int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
+int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow, int heads = kKVHeads) {
     constexpr int tokens = 3;
     constexpr int batch  = 2;
     const std::vector<std::int32_t> counts{1, 3};
@@ -1365,8 +1366,8 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
                                            6,
                                            7}
                : std::vector<std::int32_t>{63, 64, 65, 5, 6, 7};
-    const std::size_t row_input_count  = static_cast<std::size_t>(kHeadDim) * kKVHeads * tokens;
-    const std::size_t lane_cache_count = static_cast<std::size_t>(kHeadDim) * kKVHeads *
+    const std::size_t row_input_count  = static_cast<std::size_t>(kHeadDim) * heads * tokens;
+    const std::size_t lane_cache_count = static_cast<std::size_t>(kHeadDim) * heads *
                                          (cyclic ? cyclic_capacity : kPage * kPhysicalPages);
     const auto host_k    = patterned_bits(row_input_count * batch, 0x31415926u);
     const auto host_v    = finite_patterned_bf16_bits(row_input_count * batch, 0x27182818u);
@@ -1384,10 +1385,10 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
                                  (selectors[static_cast<std::size_t>(b)] + 1) * kLogicalPages));
         for (int token = 0; token < counts[static_cast<std::size_t>(b)]; ++token) {
             const int position = positions[static_cast<std::size_t>(b * tokens + token)];
-            for (int head = 0; head < kKVHeads; ++head) {
+            for (int head = 0; head < heads; ++head) {
                 for (int d = 0; d < kHeadDim; ++d) {
                     const std::size_t src =
-                        static_cast<std::size_t>(b) * row_input_count + input_index(d, head, token);
+                        static_cast<std::size_t>(b) * row_input_count + input_index(d, head, token, heads);
                     const std::size_t dst =
                         cyclic ? static_cast<std::size_t>(selectors[static_cast<std::size_t>(b)]) *
                                          lane_cache_count +
@@ -1412,8 +1413,8 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
     cache_k.copy_from_host(initial_k.data(), cache_k.bytes());
     cache_v.copy_from_host(initial_v.data(), cache_v.bytes());
 
-    Tensor k(d_k.p, DType::BF16, {kHeadDim, kKVHeads, tokens, batch});
-    Tensor v(d_v.p, DType::BF16, {kHeadDim, kKVHeads, tokens, batch});
+    Tensor k(d_k.p, DType::BF16, {kHeadDim, heads, tokens, batch});
+    Tensor v(d_v.p, DType::BF16, {kHeadDim, heads, tokens, batch});
     Tensor position_tensor(d_positions.p, DType::I32, {tokens, batch});
     Tensor count_tensor(d_counts.p, DType::I32, {batch});
     Tensor selector_tensor(d_selectors.p, DType::I32, {batch});
@@ -1423,13 +1424,13 @@ int batch_selector_case(bool cyclic, int cyclic_capacity = kDFlashWindow) {
                                     cyclic_view(cache_k, cache_v, cyclic_capacity, batch), nullptr);
     } else {
         ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, selector_tensor, envelope,
-                                    paged_view(cache_k, cache_v, d_tables, batch), nullptr);
+                                    paged_view(cache_k, cache_v, d_tables, batch, heads), nullptr);
     }
     cuda_synchronize();
 
     const std::string label =
         std::string("kv_cache_append_prefix B=2 ") +
-        (cyclic ? "cyclic lanes capacity=" + std::to_string(cyclic_capacity) : "paged rows");
+        (cyclic ? "cyclic lanes capacity=" + std::to_string(cyclic_capacity) : "paged rows H=" + std::to_string(heads));
     int failures =
         verify_exact((label + " k").c_str(),
                      from_device<std::uint16_t>(cache_k.data(), expected_k.size()), expected_k);
@@ -1960,9 +1961,11 @@ int main(int argc, char** argv) {
                          true, {}, kDFlash2Window, kDFlash2Window);
     failures += cyclic_graph_replay_case(kDFlashWindow, 16);
     failures += cyclic_graph_replay_case(kDFlash2Window, 8);
-    failures += paged_graph_replay_case();
+    failures += paged_graph_replay_case(8);
+    failures += paged_graph_replay_case(2);
     failures += batch_selector_case(true, kDFlashWindow);
     failures += batch_selector_case(false);
+    failures += batch_selector_case(false, 0, 2);
     failures += cyclic_decode_batch_case(kDFlashWindow);
     failures += cyclic_decode_batch_case(kDFlash2Window);
     failures += cyclic_variable_prefix_tests();

@@ -1,5 +1,6 @@
 set(ninfer_op_tests
   add_bias
+  value_rotation
   gelu
   hadamard_transform
   hadamard_overlap
@@ -334,6 +335,13 @@ set_tests_properties(
 ninfer_add_op_test(ninfer_softmax_attention_glimmer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/glimmer_causal.cpp"
   LIBRARIES ninfer_ops)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  # k8i4 on the opt-in FP16 tensor-core prompt route. The variable is read once per process.
+  ninfer_add_test_variant(ninfer_softmax_attention_glimmer_flash_test
+    ninfer_softmax_attention_glimmer_test --k8i4-flash)
+  set_tests_properties(ninfer_softmax_attention_glimmer_flash_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_FLASH_D128=1" SKIP_RETURN_CODE 77)
+endif()
 
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"

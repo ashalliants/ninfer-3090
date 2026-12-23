@@ -143,7 +143,7 @@ int run(const Options& options) {
     engine.speculative.proposal_head = options.proposal;
     engine.use_cuda_graph            = options.use_cuda_graph;
 
-    engine = ninfer::runtime::normalize_engine_options(std::move(engine));
+    engine = ninfer::runtime::normalize_engine_options(std::move(engine), ninfer::runtime::ModelProgram::Qwen3_5);
     ninfer::DeviceContext device(options.device);
     auto constructed = ninfer::runtime::construct_model(engine, device);
     auto& frontend   = constructed.instance->frontend;

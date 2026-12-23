@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,9 +20,10 @@ namespace ninfer {
 struct KvFormat {
     KvCacheStorage storage;
     const char* name;
-    // May mix with others in one per-layer cache. Only the INT8 family can: its formats share one plane set and
-    // one kernel family.
-    bool per_layer = false;
+    // Served by the INT8-family kernels: keys reach the QK product as rotated INT8 codes with one FP16 scale per 64
+    // dimensions (stored so, or expanded from 4-bit indices on load), values are INT8 or packed int4. These formats
+    // share one plane set, so they, and only they, may mix in one per-layer cache.
+    bool int8_family = false;
 };
 
 inline constexpr std::array kKvFormats{
@@ -32,6 +34,7 @@ inline constexpr std::array kKvFormats{
     KvFormat{KvCacheStorage::RotatedLloyd4KeyInt4Value, "rk4v4", true},
     KvFormat{KvCacheStorage::Nvfp4Group16, "nvfp4"},
     KvFormat{KvCacheStorage::Fp8KeyNvfp4Value, "k8v4"},
+    KvFormat{KvCacheStorage::Int8KeyInt4Value, "k8i4"},
 };
 
 [[nodiscard]] constexpr const char* kv_format_name(KvCacheStorage storage) noexcept {
@@ -42,12 +45,21 @@ inline constexpr std::array kKvFormats{
 }
 
 // "bf16|int8|...": the names a usage text or an error message lists.
-[[nodiscard]] inline std::string kv_format_names(std::string_view separator = "|", bool per_layer_only = false) {
+[[nodiscard]] inline std::string kv_format_names(std::string_view separator = "|", bool int8_family_only = false) {
     std::string out;
     for (const KvFormat& format : kKvFormats) {
-        if (per_layer_only && !format.per_layer) { continue; }
+        if (int8_family_only && !format.int8_family) { continue; }
         if (!out.empty()) { out += separator; }
         out += format.name;
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string kv_format_names(std::span<const KvCacheStorage> formats, std::string_view separator = "|") {
+    std::string out;
+    for (const KvCacheStorage storage : formats) {
+        if (!out.empty()) { out += separator; }
+        out += kv_format_name(storage);
     }
     return out;
 }
@@ -71,9 +83,9 @@ inline constexpr std::array kKvFormats{
 // Opt-in and lossy like its members; see docs/serving.md.
 inline constexpr std::size_t kMaximumKvLayerSpecLayers = 1024;
 
-[[nodiscard]] constexpr bool is_per_layer_kv_format(KvCacheStorage storage) noexcept {
+[[nodiscard]] constexpr bool is_int8_family_kv_format(KvCacheStorage storage) noexcept {
     for (const KvFormat& format : kKvFormats) {
-        if (format.storage == storage) { return format.per_layer; }
+        if (format.storage == storage) { return format.int8_family; }
     }
     return false;
 }
@@ -100,7 +112,7 @@ inline constexpr std::size_t kMaximumKvLayerSpecLayers = 1024;
         if (x == std::string_view::npos || x == 0 || x + 1 == run.size()) { throw bad("a run is not FORMATxCOUNT"); }
         const std::string_view name = run.substr(0, x), count_text = run.substr(x + 1);
         const std::optional<KvCacheStorage> storage = find_kv_format(name);
-        if (!storage || !is_per_layer_kv_format(*storage)) { throw bad("a run's format does not mix"); }
+        if (!storage || !is_int8_family_kv_format(*storage)) { throw bad("a run's format does not mix"); }
         std::size_t count = 0;
         for (const char c : count_text) {
             if (c < '0' || c > '9') { throw bad("a count is not a number"); }

@@ -3,12 +3,16 @@
 
 #include "serve/http_security.h"
 #include "serve/serve_config_file.h"
+#include "serve/serving_profile.h"
 
 #include <algorithm>
 #include "models/qwen3_5/lossy_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/speculative_options.h"
 #include "ninfer/card_profile.h"
+#include "ninfer/engine.h"
+
+#include <nlohmann/json.hpp>
 
 #include <cctype>
 #include <cerrno>
@@ -220,7 +224,7 @@ std::string serve_usage_text(const char* argv0) {
            "[options passed to every model]    (router mode: several models, no artifact path)\n"
            "   or: " +
            argv0 +
-           " <model.ninfer> [--config FILE] [--host H] [--port N] [--api-key KEY] "
+           " <model.ninfer> [--profile auto|tuned|none] [--print-settings] [--config FILE] [--prefer OPTION[=VALUE]]... [--host H] [--port N] [--api-key KEY] "
            "[--allowed-host NAME]... "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--fit-context MIN] "
            "[--max-concurrency N] "
@@ -240,7 +244,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--request-log-jsonl FILE] [--request-log-lossy-detail] "
            "[--context-store DIR [--context-store-max-gib N] [--context-store-ttl-hours N] "
            "[--context-store-idle-seconds N] [--context-store-quiet-seconds N] "
-           "[--context-store-buffer-mib N] [--context-store-restore-seconds N] "
+           "[--context-store-buffer-mib N] [--context-store-memory-mib N] "
+           "[--context-store-restore-seconds N] "
            "[--context-store-flush-seconds N] [--context-store-compress] "
            "[--context-store-peer DIR]... [--context-store-peer-poll-ms N] "
            "[--context-store-s3-endpoint URL --context-store-s3-bucket NAME "
@@ -249,7 +254,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--no-exit-on-engine-failure] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype " + kv_format_names() + "|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--speed exact|fast (Inkling-2; fast is lossy)] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] "
-           "[--spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] [--draft-tree auto|on|off] "
+           "[--spec none | --spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] [--draft-tree auto|on|off] "
            "[--ngram-draft-tokens 0|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|N] [--mtp-batch-drafts auto|off|N,N,...] "
            "[--relaxed-drafting [P]] [--draft-context-rows N] "
            "[--default-max-tokens N] [--max-output-tokens N] [--default-thinking-budget N] "
@@ -280,10 +285,18 @@ std::string serve_usage_text(const char* argv0) {
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "       serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints\n"
+           "       --profile tuned serves the model with the settings measured for it on this card (lanes, "
+           "context, KV format, speculation, vision, host cache, sampling); every option given wins over them, "
+           "and --no-<option> drops one (--no-vision). auto, the default, does so unless an option given shapes "
+           "the engine; none never does. --print-settings prints the settings in force as a --config file, "
+           "without loading the model\n"
+           "       --prefer OPTION[=VALUE] sets --spec, --draft-tokens, --model-suspend or --sleep-idle-seconds "
+           "where the model can use it (--prefer spec=mtp --prefer model-suspend) and leaves it out, with a line in "
+           "the log, where it cannot: for settings shared by several models. The option given outright wins\n"
            "       --config FILE reads options from a JSON object of flag names without dashes "
            "(\"max-context\": 65536, \"vision\": true; an array repeats a repeatable flag); the "
            "command line wins over the file, except that a repeatable flag (--graft, --lora, "
-           "--allowed-host, --context-store-peer) keeps the file's entries and adds the command line's. Not "
+           "--allowed-host, --context-store-peer, --prefer) keeps the file's entries and adds the command line's. Not "
            "--api-key\n"
            "       --default-max-tokens fixes the output budget of requests that omit a limit; "
            "unset, such a request may run to the end of its context\n"
@@ -503,6 +516,9 @@ std::string serve_usage_text(const char* argv0) {
            "same verify width, so more drafts survive each round. auto (the default) uses it "
            "where it is supported (the bf16 KV cache, one device); on refuses to start elsewhere; "
            "off keeps the chain\n"
+           "       --spec none loads no drafter. Leaving --spec out does the same, except for NemoChonk with\n"
+           "       --max-concurrency 1, which then drafts up to 2 tokens a round with its MTP layer where the\n"
+           "       experts still fit in RAM beside it; the output is the same either way\n"
            "       --mtp-batch-drafts auto|off|N,N,... With --spec mtp, how many drafts a round makes when several requests decode together: entry i is for i + 1 requests, the last repeats, and 0 decodes without drafting while keeping the MTP head current. Drafting pays when one request decodes, but a batch of several verifies every draft of every request, and on the 35B-A3B their experts then cover most of the bank. auto (the default) uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100), else --draft-tokens at every width; off always uses --draft-tokens. Output is the same either way\n"
            "       --speed exact|fast (Inkling-2; exact by default). fast trades a little accuracy for speed "
            "(CHANGES THE OUTPUT): it drafts with DSpark up to 7 tokens a round, lets a greedy round keep a draft "
@@ -534,10 +550,13 @@ std::string serve_usage_text(const char* argv0) {
            "had no request for N s (then streamed from the cache a chunk at a time; no write-on-evict; "
            "shutdown and unload still write; default 0, off), for a box where disk writes and RAM "
            "must not compete with serving; "
+           "--context-store-memory-mib N is the most RAM the store may hold while serving, on top of "
+           "the host cache: sessions on their way to the disk and being read back (default 16384); "
            "--context-store-buffer-mib N bounds the RAM images waiting for the background writer may "
            "take (default: Qwen3.8-Flash-Next and Qwen4 plan up to 2048 in the RAM ledger, others "
-           "2048; an image that does not fit is streamed once the server is idle, or for an eviction "
-           "recomputed); "
+           "no bound; an image that does not fit is streamed once the server is idle, or for an "
+           "eviction recomputed; the other models cannot stream, so a session larger than the bound "
+           "is never stored); "
            "--context-store-restore-seconds N bounds start-up restoring (of sessions on disk; a "
            "bucket's are downloaded when a request asks for one) and a request's wait for its "
            "stored session, a download included (default 120); "
@@ -681,10 +700,13 @@ namespace {
 
 // Where an argument word came from: the command line, or a --config file's key.
 struct WordOrigin {
-    std::string file;   // the --config path as given; empty for the command line
+    std::string file;   // the --config path as given, or kTunedOrigin; empty for the command line
     std::string key;    // the file's key (file words only)
     bool value = false; // a file word that is its key's value, not the flag
 };
+
+// The source the tuned settings are named by (serving_profile.h).
+constexpr const char* kTunedOrigin = kTunedSettingsSource;
 
 // A word no flag matches; --config tells its own unknown keys apart from it.
 struct UnknownArgument : std::invalid_argument {
@@ -704,6 +726,34 @@ std::vector<std::string> redacted(const std::vector<std::string>& words) {
     out.reserve(words.size());
     for (const std::string& word : words) {
         out.push_back(!out.empty() && out.back() == "--api-key" ? "<redacted>" : word);
+    }
+    return out;
+}
+
+ProfileMode parse_profile_mode(std::string_view text) {
+    if (text == "auto") { return ProfileMode::Auto; }
+    if (text == "tuned") { return ProfileMode::Tuned; }
+    if (text == "none") { return ProfileMode::None; }
+    throw std::invalid_argument("--profile takes auto, tuned or none");
+}
+
+// --prefer OPTION[=VALUE]
+struct Preference {
+    std::string option;
+    std::string value; // empty for a switch
+    bool from_file = false;
+};
+
+Preference parse_preference(std::string_view text) {
+    const std::size_t equals = text.find('=');
+    Preference out{.option = std::string(text.substr(0, equals))};
+    if (equals != std::string_view::npos) { out.value = text.substr(equals + 1); }
+    const bool takes_value = out.option == "spec" || out.option == "draft-tokens" || out.option == "sleep-idle-seconds";
+    if (!takes_value && out.option != "model-suspend") {
+        throw std::invalid_argument("--prefer takes spec=METHOD, draft-tokens=N, model-suspend or sleep-idle-seconds=N");
+    }
+    if (takes_value == out.value.empty() || (!takes_value && equals != std::string_view::npos)) {
+        throw std::invalid_argument("--prefer " + out.option + (takes_value ? " needs a value: --prefer " + out.option + "=VALUE" : " takes no value"));
     }
     return out;
 }
@@ -811,6 +861,13 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
                 }
                 options.context_store_buffer_mib = mib;
                 context_store_tuning = true;
+            } else if (arg == "--context-store-memory-mib") {
+                const auto mib = parse_u64(require_value("--context-store-memory-mib"), "context-store-memory-mib");
+                if (mib == 0 || mib > (std::uint64_t{1} << 24U)) {
+                    throw std::invalid_argument("--context-store-memory-mib is out of range");
+                }
+                options.context_store_memory_mib = mib;
+                context_store_tuning             = true;
             } else if (arg == "--context-store-restore-seconds") {
                 options.context_store_restore_seconds = static_cast<std::uint32_t>(
                     parse_nonnegative_int(require_value("--context-store-restore-seconds"),
@@ -1135,6 +1192,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         } else if (arg == "--no-split-attention") {
             options.split_attention = false;
         } else if (arg == "--spec") {
+            given.backend      = true;
+            options.spec_given = true;
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
         } else if (arg == "--draft-tokens") {
@@ -1522,6 +1581,14 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {
             options.greedy = true;
+        } else if (arg == "--profile") {
+            (void)parse_profile_mode(require_value("--profile")); // applied before this loop: apply_profile
+        } else if (arg == "--prefer") {
+            (void)parse_preference(require_value("--prefer")); // applied before this loop; a router passes it on
+        } else if (arg == "--print-settings") {
+            options.print_settings = true;
+        } else if (arg.rfind("--no-", 0) == 0 && droppable_setting(std::string_view(arg).substr(5))) {
+            // Applied before this loop too.
         } else if (arg == "--log-level") {
             options.log_level = product::parse_log_level(require_value("--log-level"));
         } else if (!origin.file.empty()) {
@@ -1762,7 +1829,7 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         // --speed fast (Inkling-2, lossy; docs/maintainer/inkling2-model.md, "Speed fast"): what the command line did
         // not set explicitly takes the preset's value.
         auto& spec = options.speculative;
-        if (spec.backend == SpeculativeBackend::None) { spec.backend = SpeculativeBackend::DSpark; }
+        if (spec.backend == SpeculativeBackend::None && !given.backend) { spec.backend = SpeculativeBackend::DSpark; }
         if (!is_block_drafter(spec)) {
             throw std::invalid_argument("--speed fast is for Inkling-2 and drafts with its block drafter (--spec dspark, or --spec dflash2 --draft-model)");
         }
@@ -1842,13 +1909,207 @@ FlagKind flag_kind(const std::string& flag) {
     return FlagKind::Switch;
 }
 
+// Whether words[i], a flag of this kind, takes the word after it.
+bool takes_next(FlagKind kind, const std::vector<std::string>& words, std::size_t i) {
+    if (i + 1 >= words.size()) { return false; }
+    // The one flag whose value is optional: a number after it is its own.
+    return kind == FlagKind::Value || (words[i] == "--relaxed-drafting" && looks_like_number(words[i + 1].c_str()));
+}
+
+struct GivenWords {
+    GivenOptions options;
+    ProfileMode mode = ProfileMode::Auto;
+    std::string shapes_engine; // the first option given that does; empty: none
+};
+
+// What the words after the artifact path ask for. A word the parser refuses ends the walk: it says why.
+GivenWords read_given(const std::vector<std::string>& words) {
+    GivenWords out;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        const std::string& flag = words[i];
+        const FlagKind kind     = flag_kind(flag);
+        if (kind == FlagKind::Unknown || flag.rfind("--", 0) != 0) { break; }
+        if (kind == FlagKind::Value && i + 1 >= words.size()) { break; }
+        const std::string option = flag.substr(2);
+        const std::string value  = takes_next(kind, words, i) ? words[++i] : std::string();
+        if (option == "profile") {
+            out.mode = parse_profile_mode(value);
+        } else if (option == "prefill-cublas" || option == "no-prefill-cublas") {
+            // Both are options of their own, and the later one wins.
+            out.options.values.erase("prefill-cublas");
+            out.options.dropped.erase("prefill-cublas");
+            if (option == "prefill-cublas") {
+                out.options.values["prefill-cublas"] = value;
+                if (out.shapes_engine.empty()) { out.shapes_engine = flag; }
+            } else {
+                out.options.dropped.insert("prefill-cublas");
+            }
+        } else if (option.rfind("no-", 0) == 0 && droppable_setting(std::string_view(option).substr(3))) {
+            if (out.options.has(std::string_view(option).substr(3))) {
+                throw std::invalid_argument(flag + " and --" + option.substr(3) + " cannot be combined");
+            }
+            out.options.dropped.insert(option.substr(3));
+        } else if (option != "print-settings") {
+            if (out.options.dropped.contains(option)) {
+                throw std::invalid_argument("--no-" + option + " and " + flag + " cannot be combined");
+            }
+            out.options.values[option] = value;
+            if (out.shapes_engine.empty() && !keeps_tuned_settings(option)) { out.shapes_engine = flag; }
+        }
+    }
+    return out;
+}
+
+// A --config file's options with the command line's over them.
+GivenWords combined(GivenWords file, const GivenWords& command_line) {
+    for (const std::string& option : command_line.options.dropped) { file.options.values.erase(option); }
+    file.options.dropped.insert(command_line.options.dropped.begin(), command_line.options.dropped.end());
+    for (const auto& [option, value] : command_line.options.values) {
+        file.options.dropped.erase(option);
+        file.options.values[option] = value;
+    }
+    file.shapes_engine.clear();
+    for (const auto& [option, value] : file.options.values) {
+        if (!keeps_tuned_settings(option)) {
+            file.shapes_engine = "--" + option;
+            break;
+        }
+    }
+    return file;
+}
+
+// The tuned settings `given` calls for on this artifact. `notice`: why there are none although the model has some.
+std::vector<ProfileSetting> profile_settings(const std::filesystem::path& artifact, const GivenWords& given,
+                                             std::string& notice) {
+    if (given.mode == ProfileMode::None) { return {}; }
+    std::optional<ArtifactFacts> facts;
+    try {
+        facts = describe_artifact(artifact);
+    } catch (const std::exception&) {
+        return {}; // loading the file says what is wrong with it
+    }
+    if (given.mode == ProfileMode::Auto && (!facts || !given.shapes_engine.empty())) {
+        if (facts) {
+            notice = "the settings measured for this model are off because " + given.shapes_engine +
+                     " was given; add --profile tuned to use them beside your own options";
+        }
+        return {};
+    }
+    if (given.mode == ProfileMode::Auto && !measured_on(*facts, this_host())) {
+        notice = "the settings for this model were not measured with this build of it on this card, so they are off; "
+                 "--profile tuned uses them anyway";
+        return {};
+    }
+    if (!facts) {
+        throw std::invalid_argument("--profile tuned: " + artifact.filename().string() +
+                                    " holds a model without measured settings; use --profile none");
+    }
+    return tuned_settings(*facts, this_host(), given.options);
+}
+
+// Takes every --prefer out of `words` (and the matching entries of a file's parallel lists).
+std::vector<Preference> take_preferences(std::vector<std::string>& words, ConfigWords* file = nullptr) {
+    std::vector<Preference> out;
+    for (std::size_t i = 0; i < words.size();) {
+        const bool value_of_another = i > 0 && takes_next(flag_kind(words[i - 1]), words, i - 1);
+        if (words[i] != "--prefer" || value_of_another) {
+            ++i;
+            continue;
+        }
+        if (i + 1 >= words.size()) { throw std::invalid_argument("--prefer needs a value"); }
+        out.push_back(parse_preference(words[i + 1]));
+        out.back().from_file = file != nullptr;
+        const auto cut = [&](auto& list) {
+            const auto at = list.begin() + static_cast<std::ptrdiff_t>(i);
+            list.erase(at, at + 2);
+        };
+        cut(words);
+        if (file != nullptr) {
+            cut(file->keys);
+            cut(file->values);
+        }
+    }
+    return out;
+}
+
+// The preferences the model can use and the user has not settled outright, added to `given`. `unused` says why others are
+// left out. They leave the tuned settings on under --profile auto: a shared preference is no command line written out in full.
+std::vector<Preference> usable_preferences(const std::filesystem::path& artifact, const std::vector<Preference>& preferences,
+                                           GivenWords& given, std::vector<std::string>& unused) {
+    std::map<std::string, Preference> wanted; // the last of each
+    for (const Preference& preference : preferences) { wanted[preference.option] = preference; }
+    const auto settled = [&](const std::string& option) { return given.options.has(option) || given.options.dropped.contains(option); };
+    if (wanted.contains("spec") && settled("spec")) { wanted.erase("draft-tokens"); } // it was meant for the preferred method
+    std::erase_if(wanted, [&](const auto& entry) { return settled(entry.first); });
+    const auto leave_out = [&](const std::string& option, const std::string& why) {
+        const auto it = wanted.find(option);
+        if (it == wanted.end()) { return; }
+        unused.push_back("left out " + option + (it->second.value.empty() ? "" : "=" + it->second.value) + ": " + why);
+        wanted.erase(it);
+    };
+    if (const auto spec = wanted.find("spec"); spec != wanted.end()) {
+        const std::string method = spec->second.value;
+        bool drafter             = method == "dflash2" && given.options.has("draft-model");
+        try {
+            drafter = drafter || has_drafter(artifact, method);
+        } catch (const std::exception&) {
+            drafter = true; // loading the file says what is wrong with it
+        }
+        if (!drafter) {
+            leave_out("spec", "this model file has no " + method + " drafter");
+            leave_out("draft-tokens", "it was meant for " + method);
+        }
+    }
+    if (wanted.contains("model-suspend") && !artifact_supports_suspend(artifact)) {
+        leave_out("model-suspend", "this model cannot be suspended");
+    }
+    if (!wanted.contains("model-suspend") && !given.options.has("model-suspend")) {
+        leave_out("sleep-idle-seconds", "it needs model-suspend, which is off");
+    }
+    std::vector<Preference> out;
+    for (const auto& [option, preference] : wanted) {
+        out.push_back(preference);
+        given.options.values[option] = preference.value;
+    }
+    return out;
+}
+
+// The tuned settings beside the preferences. A drafting method and its draft count need each other: one preferred without
+// the other, from the user or the tuned settings, is left out.
+std::vector<ProfileSetting> settings_with_preferences(const std::filesystem::path& artifact, GivenWords& given,
+                                                      std::vector<Preference>& preferred, std::string& notice,
+                                                      std::vector<std::string>& unused) {
+    std::vector<ProfileSetting> settings = profile_settings(artifact, given, notice);
+    const auto in_force = [&](const char* option) {
+        const auto tuned = std::ranges::find(settings, option, &ProfileSetting::option);
+        return given.options.value_or(option, tuned == settings.end() ? "" : tuned->value);
+    };
+    const std::string spec = in_force("spec");
+    std::string left_out;
+    std::string why;
+    if (spec.empty() || spec == "none") {
+        left_out = "draft-tokens";
+        why      = "no drafting method is on";
+    } else if (in_force("draft-tokens").empty() && spec != "dspark" && !given.options.has("draft-model")) {
+        left_out = "spec"; // DSpark and a --draft-model have a default count
+        why      = "it needs a draft count too, as in --prefer draft-tokens=3";
+    }
+    const auto it = std::ranges::find(preferred, left_out, &Preference::option);
+    if (it == preferred.end()) { return settings; }
+    unused.push_back("left out " + left_out + "=" + it->value + ": " + why);
+    preferred.erase(it);
+    given.options.values.erase(left_out);
+    notice.clear();
+    return profile_settings(artifact, given, notice);
+}
+
 } // namespace
 
 ServeOptions parse_serve_options(int argc, char** argv) {
     std::vector<std::string> raw;
     for (int i = 0; i < argc; ++i) { raw.emplace_back(argv[i] == nullptr ? "" : argv[i]); }
-    // --config FILE: the file's words go first, after the artifact path, and the command line's
-    // after them, so the command line's win wherever --config stands (the flag loop keeps the last
+    // The tuned settings go first, after the artifact path, then the words of --config FILE, then the
+    // command line's, so the later source wins wherever --config stands (the flag loop keeps the last
     // value). --help reads no file.
     std::vector<std::string> words;
     std::vector<WordOrigin> origins;
@@ -1858,20 +2119,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     };
     const bool help        = raw.size() >= 2 && (raw[1] == "--help" || raw[1] == "-h");
     const std::size_t rest = raw.size() >= 2 && raw[1].rfind("--", 0) != 0 ? 2 : 1;
-    for (std::size_t i = 0; i < std::min(rest, raw.size()); ++i) { add(raw[i], {}); }
     std::optional<std::string> config;
-    for (std::size_t i = rest; i < raw.size() && !help; ++i) {
-        if (raw[i] != "--config") { continue; }
+    std::vector<std::string> command_line;
+    for (std::size_t i = rest; i < raw.size(); ++i) {
+        if (help || raw[i] != "--config") {
+            command_line.push_back(raw[i]);
+            continue;
+        }
         if (config) { throw std::invalid_argument("--config may be given once"); }
         if (i + 1 >= raw.size()) { throw std::invalid_argument("--config needs a value"); }
-        config = raw[i + 1];
+        config = raw[++i];
     }
     ConfigWords file;
     if (config) {
         file = read_serve_config(*config);
-        for (std::size_t i = 0; i < file.words.size(); ++i) {
-            add(file.words[i], {.file = *config, .key = file.keys[i], .value = file.values[i]});
-        }
         for (const std::string& key : file.false_keys) {
             const FlagKind kind = flag_kind("--" + key);
             if (kind == FlagKind::Unknown) {
@@ -1883,13 +2144,56 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
         }
     }
-    for (std::size_t i = rest; i < raw.size(); ++i) {
-        if (config && raw[i] == "--config") {
-            ++i;
-            continue;
+
+    for (std::size_t i = 0; i < std::min(rest, raw.size()); ++i) { add(raw[i], {}); }
+    std::string notice;
+    std::string tuned;
+    std::vector<Preference> preferred;
+    std::vector<std::string> unused;
+    GivenWords given;
+    if (!help) {
+        // A router passes them on: each model answers for itself.
+        std::vector<Preference> asked;
+        if (rest == 2) {
+            asked                                = take_preferences(file.words, &file);
+            const std::vector<Preference> typed = take_preferences(command_line);
+            asked.insert(asked.end(), typed.begin(), typed.end());
         }
-        add(raw[i], {});
+        given = read_given(command_line);
+        if (config) {
+            GivenWords from_file = read_given(file.words);
+            for (const std::string& key : file.false_keys) {
+                if (droppable_setting(key)) { from_file.options.dropped.insert(key); }
+            }
+            const bool named = std::find(command_line.begin(), command_line.end(), "--profile") != command_line.end();
+            const ProfileMode mode = named ? given.mode : from_file.mode;
+            given                  = combined(std::move(from_file), given);
+            given.mode             = mode;
+        }
+        if (rest == 2) {
+            preferred = usable_preferences(raw[1], asked, given, unused);
+            for (const ProfileSetting& setting : settings_with_preferences(raw[1], given, preferred, notice, unused)) {
+                add("--" + setting.option, {.file = kTunedOrigin, .key = setting.option});
+                tuned += (tuned.empty() ? "--" : " --") + setting.option;
+                if (!setting.value.empty()) { tuned += " " + setting.value; }
+                if (!setting.value.empty()) {
+                    add(setting.value, {.file = kTunedOrigin, .key = setting.option, .value = true});
+                }
+            }
+        }
     }
+    for (std::size_t i = 0; i < file.words.size(); ++i) {
+        if (given.options.dropped.contains(file.keys[i])) { continue; }
+        add(file.words[i], {.file = *config, .key = file.keys[i], .value = file.values[i]});
+    }
+    for (const Preference& preference : preferred) {
+        WordOrigin origin;
+        if (preference.from_file) { origin = {.file = *config, .key = "prefer"}; }
+        add("--" + preference.option, origin);
+        origin.value = preference.from_file;
+        if (!preference.value.empty()) { add(preference.value, origin); }
+    }
+    for (const std::string& word : command_line) { add(word, {}); }
 
     std::vector<char*> pointers;
     for (std::string& word : words) { pointers.push_back(word.data()); }
@@ -1909,6 +2213,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw;
     }
     // Secret-bearing values are redacted: these are provenance only.
+    options.profile_notice = std::move(notice);
+    options.tuned_settings = std::move(tuned);
+    options.unused_preferences = std::move(unused);
     options.startup_argv   = redacted(raw);
     options.effective_argv = redacted(words);
     if (config) {
@@ -1919,6 +2226,35 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
     }
     return options;
+}
+
+std::string settings_json(const ServeOptions& options) {
+    // Nothing is left for the tuned settings to fill in when this is read back.
+    nlohmann::ordered_json out{{"profile", "none"}};
+    const std::vector<std::string>& words = options.effective_argv;
+    for (std::size_t i = 1; i < words.size(); ++i) {
+        const std::string& flag = words[i];
+        if (flag.rfind("--", 0) != 0) { continue; } // the artifact
+        const std::string option     = flag.substr(2);
+        nlohmann::ordered_json value = true;
+        if (takes_next(flag_kind(flag), words, i)) {
+            value = words[++i];
+            // Numbers as numbers, where that writes the same word.
+            const auto number = nlohmann::ordered_json::parse(words[i], nullptr, false);
+            if (number.is_number() && number.dump() == words[i]) { value = number; }
+        }
+        const bool drops_setting = option.rfind("no-", 0) == 0 &&
+                                   droppable_setting(std::string_view(option).substr(3)) &&
+                                   option != "no-prefill-cublas"; // an option of its own
+        if (option == "api-key" || option == "profile" || option == "print-settings" || drops_setting) { continue; }
+        if (repeatable_serve_option(option)) {
+            out[option].push_back(value);
+            continue;
+        }
+        out.erase(option); // the last value, at its place: --no-prefill-cublas after --prefill-cublas
+        out[option] = value;
+    }
+    return out.dump(2) + "\n";
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

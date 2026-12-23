@@ -139,6 +139,11 @@ int main() {
                           dflash_vision.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
                           dflash_vision.speculative.draft_tokens == 7,
                       "CLI did not preserve the combined DFlash and Vision startup features");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "none"}).speculative.backend ==
+                          ninfer::SpeculativeBackend::None,
+                      "CLI --spec none did not parse as no speculation");
+    failures += check(ninfer::cli::usage_text("ninfer-cli").find("--spec none") != std::string::npos,
+                      "CLI help does not list --spec none");
     for (const char* backend : {"mtp", "dflash", "dflash2"}) {
         const auto implied = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
                                     backend, "--draft-tokens", "3"});
@@ -253,6 +258,10 @@ int main() {
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    const ninfer::cli::Options k8i4 =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k8i4"});
+    failures += check(k8i4.kv_cache == ninfer::KvCacheStorage::Int8KeyInt4Value,
+                      "--kv-dtype k8i4 did not select asymmetric K8I4 KV");
     const std::string help = ninfer::cli::usage_text("ninfer-cli");
     failures +=
         check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos,

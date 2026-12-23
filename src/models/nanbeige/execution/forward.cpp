@@ -322,6 +322,7 @@ struct Forward::Impl {
     cudaStream_t stream;
     DeviceExecutionView execution;
     std::int32_t position = 0;
+    std::int32_t verify_columns = 0; // the last call's, until keep(); 0 when it was no verify call
 
     struct VisitCache {
         DeviceBuffer k, v, block_table;
@@ -337,7 +338,7 @@ struct Forward::Impl {
     DeviceBuffer kv_table_rows_buffer; // [1] I32, value 0
     DeviceBuffer logits;               // [vocab, 1] FP32
     Tensor logits_view;                // persistent [vocab, 1] view of `logits`
-    DeviceBuffer logits_multi;         // [vocab, kMaxMultiLogitsColumns] FP32, lazily allocated
+    DeviceBuffer logits_multi;         // [vocab, kMaxVerifyColumns] FP32, lazily allocated
     Tensor logits_multi_view;          // view of the last all-positions run
     WorkspaceArena workspace;
 
@@ -507,8 +508,9 @@ Forward::~Forward() = default;
 const Tensor& Forward::run_impl(std::span<const std::int32_t> tokens, std::int32_t start, bool all_logits) {
     Impl& impl = *impl_;
     const TextConfig& c = impl.model.config();
+    impl.verify_columns = 0;
     if (all_logits && impl.logits_multi.bytes == 0) {
-        impl.logits_multi = DeviceBuffer(static_cast<std::size_t>(c.vocab_size) * kMaxMultiLogitsColumns * 4);
+        impl.logits_multi = DeviceBuffer(static_cast<std::size_t>(c.vocab_size) * kMaxVerifyColumns * 4);
     }
     const std::int32_t T = static_cast<std::int32_t>(tokens.size());
     if (T < 1 || T > static_cast<std::int32_t>(impl.limits.max_chunk)) {
@@ -741,78 +743,92 @@ const Tensor& Forward::run(std::span<const std::int32_t> tokens, std::int32_t st
     return run_impl(tokens, start, false);
 }
 
-const Tensor& Forward::run_all_logits(std::span<const std::int32_t> tokens, std::int32_t start) {
-    if (static_cast<std::int32_t>(tokens.size()) > kMaxMultiLogitsColumns) {
-        throw std::invalid_argument("nanbeige forward: all-positions run wider than the multi-logits buffer");
-    }
-    return run_impl(tokens, start, true);
+std::uint32_t Forward::max_drafts() const noexcept {
+    return std::min<std::uint32_t>(kMaxVerifyColumns, impl_->limits.max_chunk) - 1U;
 }
 
-void Forward::rewind_to(std::int32_t position) {
-    Impl& impl = *impl_;
-    if (position < 0 || position > impl.position) {
-        throw std::invalid_argument("nanbeige forward: rewind target outside the run sequence");
+const Tensor& Forward::verify(std::span<const std::int32_t> tokens, std::int32_t start) {
+    if (static_cast<std::int32_t>(tokens.size()) > kMaxVerifyColumns) {
+        throw std::invalid_argument("nanbeige forward: verify call wider than its logits buffer");
     }
-    // Rows at or after `position` are dead: the next run appends before it attends and its
-    // valid-columns bound (start + T) never reads them. Captured checkpoints at later positions
-    // are the caller's responsibility to drop (Program does).
-    impl.position = position;
+    const Tensor& logits  = run_impl(tokens, start, true);
+    impl_->verify_columns = static_cast<std::int32_t>(tokens.size());
+    return logits;
+}
+
+void Forward::keep(std::int32_t kept) {
+    Impl& impl = *impl_;
+    if (kept < 1 || kept > impl.verify_columns) {
+        throw std::invalid_argument("nanbeige forward: keep outside the last verify call");
+    }
+    // The rows after the new position are dead: the next run appends before it attends, and its
+    // valid-columns bound (start + T) never reads them.
+    impl.position -= impl.verify_columns - kept;
+    impl.verify_columns = 0;
 }
 
 std::int32_t Forward::position() const noexcept { return impl_->position; }
 
-struct ForwardCheckpoint::Impl {
-    DeviceBuffer state; // concatenation of every visit's k + v plane
-    std::int32_t position = 0;
-    const Forward* owner = nullptr;
+namespace {
+
+// What a Nanbeige checkpoint holds: every visit's k and v plane, one after another.
+struct NanbeigeCheckpoint final : lane_program::ForwardCheckpoint::State {
+    DeviceBuffer state;
+    [[nodiscard]] std::size_t device_bytes() const noexcept override { return state.bytes; }
 };
 
-void Forward::capture(ForwardCheckpoint& into) {
+} // namespace
+
+void Forward::capture(lane_program::ForwardCheckpoint& into) {
     Impl& impl = *impl_;
-    if (into.impl_ == nullptr) {
-        into.impl_ = std::make_unique<ForwardCheckpoint::Impl>();
+    auto* checkpoint = into.state_as<NanbeigeCheckpoint>();
+    if (checkpoint == nullptr) {
+        auto fresh = std::make_unique<NanbeigeCheckpoint>();
+        checkpoint = fresh.get();
+        into.reset(std::move(fresh));
     }
     // Total device bytes: every visit's k + v plane (the block tables are the identity table, fixed, and
     // need not be copied).
     std::size_t total = 0;
     for (const auto& vc : impl.visits) { total += vc.k.bytes + vc.v.bytes; }
-    if (into.impl_->state.bytes != total) {
-        into.impl_->state = DeviceBuffer(total);
+    if (checkpoint->state.bytes != total) {
+        checkpoint->state = DeviceBuffer(total);
     }
     // Copy each visit's k and v planes into the buffer, in order.
     std::size_t offset = 0;
     for (const auto& vc : impl.visits) {
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(into.impl_->state.p) + offset, vc.k.p,
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(checkpoint->state.p) + offset, vc.k.p,
                                   vc.k.bytes, cudaMemcpyDeviceToDevice, impl.stream));
         offset += vc.k.bytes;
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(into.impl_->state.p) + offset, vc.v.p,
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(checkpoint->state.p) + offset, vc.v.p,
                                   vc.v.bytes, cudaMemcpyDeviceToDevice, impl.stream));
         offset += vc.v.bytes;
     }
-    into.impl_->position = impl.position;
-    into.impl_->owner = this;
+    checkpoint->position = impl.position;
+    checkpoint->owner = this;
 }
 
-void Forward::restore(const ForwardCheckpoint& from) {
+void Forward::restore(const lane_program::ForwardCheckpoint& from) {
     Impl& impl = *impl_;
     // The checkpoint's byte count must match this forward's total cache bytes (the block tables are the
     // identity table, fixed, and are not part of the copied state).
     std::size_t total = 0;
     for (const auto& vc : impl.visits) { total += vc.k.bytes + vc.v.bytes; }
-    if (from.impl_ == nullptr || from.impl_->state.bytes != total || from.impl_->position < 1 ||
-        from.impl_->owner != this) {
+    const auto* checkpoint = from.state_as<NanbeigeCheckpoint>();
+    if (checkpoint == nullptr || checkpoint->state.bytes != total || checkpoint->position < 1 ||
+        checkpoint->owner != this) {
         throw std::invalid_argument("nanbeige forward: invalid checkpoint");
     }
     std::size_t offset = 0;
     for (auto& vc : impl.visits) {
-        CUDA_CHECK(cudaMemcpyAsync(vc.k.p, static_cast<const std::uint8_t*>(from.impl_->state.p) + offset,
+        CUDA_CHECK(cudaMemcpyAsync(vc.k.p, static_cast<const std::uint8_t*>(checkpoint->state.p) + offset,
                                   vc.k.bytes, cudaMemcpyDeviceToDevice, impl.stream));
         offset += vc.k.bytes;
-        CUDA_CHECK(cudaMemcpyAsync(vc.v.p, static_cast<const std::uint8_t*>(from.impl_->state.p) + offset,
+        CUDA_CHECK(cudaMemcpyAsync(vc.v.p, static_cast<const std::uint8_t*>(checkpoint->state.p) + offset,
                                   vc.v.bytes, cudaMemcpyDeviceToDevice, impl.stream));
         offset += vc.v.bytes;
     }
-    impl.position = from.impl_->position;
+    impl.position = checkpoint->position;
 }
 
 const Tensor& Forward::logits() const noexcept {
@@ -830,23 +846,6 @@ std::size_t Forward::device_bytes() const noexcept {
                         impl_->q8_.bytes() + impl_->workspace.capacity() + graph_allowance;
     for (const auto& vc : impl_->visits) { total += vc.k.bytes + vc.v.bytes + vc.block_table.bytes; }
     return total;
-}
-
-// ---------------------------------------------------------------------------
-
-// The Impl is defined above (before capture), so the implicitly-declared constructor, destructor and
-// move operations are used here.
-ForwardCheckpoint::ForwardCheckpoint() noexcept : impl_(nullptr) {}
-ForwardCheckpoint::~ForwardCheckpoint() = default;
-ForwardCheckpoint::ForwardCheckpoint(ForwardCheckpoint&&) noexcept = default;
-ForwardCheckpoint& ForwardCheckpoint::operator=(ForwardCheckpoint&&) noexcept = default;
-
-std::int32_t ForwardCheckpoint::position() const noexcept {
-    return impl_ == nullptr ? 0 : impl_->position;
-}
-
-std::size_t ForwardCheckpoint::device_bytes() const noexcept {
-    return impl_ == nullptr ? 0 : impl_->state.bytes;
 }
 
 } // namespace ninfer::models::nanbeige

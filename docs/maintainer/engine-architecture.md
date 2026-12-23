@@ -138,7 +138,7 @@ Reader、binder、原生参数准备、容量查询、warmup 和执行各自检�
 以及 `EngineCore<Qwen4ExpInstance>`。同一个 `EngineCore`、Scheduler 与 ResourceManager 模板驱动
 `models/qwen4_exp/program/program.h` 的 Program；它实现与 Qwen3.5 Program 相同的执行合同（同名
 方法与类型，checkpoint 等被动数据类型直接复用），未修改 EngineCore、Scheduler 或 ResourceManager。
-artifact 的 text 架构在启动时决定使用哪个实例（`runtime::artifact_is_qwen4_exp`）。
+artifact 的 text 架构在启动时决定使用哪个实例（`runtime::identify_model_program`）。
 
 约束与所有权：
 

@@ -94,781 +94,180 @@ while IFS= read -r name; do
 done < <(env | sed -n 's/^\(NINFER_[A-Za-z0-9_]*\)=.*/\1/p')
 clear_env() { env ${ninfer_clear[@]+"${ninfer_clear[@]}"} "$@"; }
 
-# The launcher passes each profile's fixed flags as a `--config` file (scripts/profiles/) and the
-# rest on the command line, so what ninfer-serve acts on is the two together. expand.py works that
-# out by the rules of src/serve/serve_config_file.h -- the file's words first, then the command
-# line's; the last value of an option wins, except for the options that collect -- with Python's own
-# JSON parser rather than the launcher's reader. It prints the model, then one option per line
-# ("--flag value" or "--flag"), sorted.
-cat > "$tmp/expand.py" <<'EXPAND'
-import json, sys
-model, words = sys.argv[1], sys.argv[2:]
-if '--config' in words:
-    at = words.index('--config')
-    with open(words[at + 1], encoding='utf-8') as file:
-        profile = json.load(file)
-    del words[at:at + 2]
-    expanded = []
-    for key, value in profile.items():
-        for item in value if isinstance(value, list) else [value]:
-            if item is True:
-                expanded.append('--' + key)
-            elif item is not False:
-                expanded += ['--' + key, str(item)]
-    words = expanded + words
-options = {}
-at = 0
-while at < len(words):
-    flag = words[at]
-    if not flag.startswith('--'):
-        sys.exit('expand.py: not an option: ' + flag)
-    unit = flag
-    if at + 1 < len(words) and not words[at + 1].startswith('--'):
-        unit += ' ' + words[at + 1]
-        at += 1
-    at += 1
-    if flag in ('--graft', '--lora', '--allowed-host', '--context-store-peer'):
-        options.setdefault(flag, []).append(unit)
-    else:
-        options[flag] = [unit]
-print(model)
-for flag in sorted(options):
-    print('\n'.join(options[flag]))
-EXPAND
-expand() { python3 -I "$tmp/expand.py" "$@"; }
-
-# Every profile file keeps the layout both launchers read their banner values from: one
-# "key": value pair per line, exactly as json.dumps(..., indent=2) writes it, with scalar values
-# that are not empty and hold no space, comma, colon or quote. Decimal fractions (0.4) are fine;
-# whole numbers stay integers: the server reads 1024.0 as 1024, but the banner would show "1024.0".
-for profile in "$root"/profiles/*.json; do
-  python3 -I - "$profile" <<'LAYOUT' || exit 1
-import json, math, sys
-path = sys.argv[1]
-text = open(path, encoding='utf-8').read()
-profile = json.loads(text)
-problems = []
-if text != json.dumps(profile, indent=2) + '\n':
-    problems.append('not laid out as json.dumps(..., indent=2) writes it, one pair per line')
-for key, value in profile.items():
-    if isinstance(value, float) and (not math.isfinite(value) or value == int(value)):
-        # A decimal fraction (prefill-cpu-share 0.4) is fine; 1024.0 or NaN is not.
-        problems.append(f'"{key}" is a float that is not a finite fraction: write whole numbers as integers')
-    elif isinstance(value, float):
-        pass
-    elif isinstance(value, (list, dict)) or value is None:
-        problems.append(f'"{key}" is not a string, a number or true')
-    elif value is False:
-        problems.append(f'"{key}" is false: leave the key out instead')
-    elif isinstance(value, str) and any(c in value for c in ' ,:"'):
-        problems.append(f'"{key}" holds a space, comma, colon or quote')
-    elif value == '':
-        # The banner's line readers would show an empty value as a blank.
-        problems.append(f'"{key}" is empty: leave the key out instead')
-for problem in problems:
-    print(f'{path}: {problem}', file=sys.stderr)
-sys.exit(1 if problems else 0)
-LAYOUT
-done
-
-# scripts/run.sh serves every shipped profile, chosen by `run.sh <model> [profile]`. The README and
-# the launcher's own header tell users which flag set to reach for, so pin each set as a whole: a
-# flag dropped from one -- or a load-time transcode the 27B artifact no longer needs (it stores the
-# embedding as Q4 and the head as Q6) -- fails here instead of at a user's first start.
-record() { # record <label> [NAME=value ...] -- <run.sh arguments>; prints the file of options in force
-  local label="$1"; shift
-  local recorded="$tmp/run.$label.args" assignments=() raw
-  while [[ "$1" != '--' ]]; do assignments+=("$1"); shift; done
-  shift
-  clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$recorded.raw" NINFER_MODEL_DIR="$tmp" \
-    ${assignments[@]+"${assignments[@]}"} "$root/run.sh" "$@" >/dev/null
-  mapfile -t raw < "$recorded.raw"
-  expand "${raw[@]}" > "$recorded"
-  printf '%s' "$recorded"
-}
-units() { # units <words...>: one option per line, each flag with its value
-  local word unit=''
-  for word in "$@"; do
-    if [[ "$word" == --* && -n "$unit" ]]; then printf '%s\n' "$unit"; unit="$word"
-    elif [[ -n "$unit" ]]; then unit+=" $word"
-    else unit="$word"; fi
-  done
-  [[ -z "$unit" ]] || printf '%s\n' "$unit"
-}
-expect_flags() { # expect_flags <label> <recorded> <flag sequence>...: every option in each is in force
-  local label="$1" recorded="$2" sequence unit words; shift 2
-  for sequence in "$@"; do
-    read -ra words <<< "$sequence"
-    while IFS= read -r unit; do
-      grep -Fxq -- "$unit" "$recorded" && continue
-      printf 'run.sh (%s) is missing "%s"\noptions in force:\n%s\n' "$label" "$unit" "$(cat -- "$recorded")" >&2
-      exit 1
-    done < <(units "${words[@]}")
-  done
-}
-expect_options() { # expect_options <label> <recorded> <words...>: exactly these options are in force
-  local label="$1" recorded="$2" want got; shift 2
-  want="$(units "$@" | LC_ALL=C sort)"
-  got="$(tail -n +2 -- "$recorded" | LC_ALL=C sort)"
-  [[ "$want" == "$got" ]] && return 0
-  printf 'run.sh (%s): the options in force differ from the profile (< expected, > got):\n%s\n' "$label" \
-    "$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got"))" >&2
-  exit 1
-}
-expect_config() { # expect_config <label> <recorded> <profile>: run.sh passed --config profiles/<profile>.json
-  local label="$1" recorded="$2" want="$root/profiles/$3.json"
-  if [[ "$(grep -A1 -Fx -- '--config' "$recorded.raw" | tail -n 1)" != "$want" ]]; then
-    printf 'run.sh (%s) did not pass --config %s\nargs: %s\n' "$label" "$want" "$(tr '\n' ' ' < "$recorded.raw")" >&2
-    exit 1
-  fi
-}
-refuse_flag() { # refuse_flag <label> <recorded> <flag>
-  if awk -v flag="$3" '$1 == flag { found = 1 } END { exit !found }' "$2"; then
-    printf 'run.sh (%s) must not pass %s\n' "$1" "$3" >&2
-    exit 1
-  fi
-}
-expect_exit() { # expect_exit <status> <label> <command...>: the command exits with exactly <status>
-  local want="$1" label="$2" got=0; shift 2
-  "$@" >/dev/null 2>&1 || got=$?
-  [[ "$got" == "$want" ]] && return 0
-  printf 'run.sh (%s) exited %s, expected %s\n' "$label" "$got" "$want" >&2
-  exit 1
-}
-
-# Every profile and variant, whole: the file it is served from and every option in force, as
-# measured (docs/maintainer/launcher-profiles.md). Moving a flag between a profile file and the
-# launcher must leave these exactly as they are.
-common_tuned=(--host 127.0.0.1 --port 8080 --kv-dtype rk4v4 --gdn-state-fp16 --prefill-cublas
-  --max-pending-requests 16 --pending-timeout-ms 600000 --vision --vision-residency overlay
-  --host-context-mib 8192 --min-p 0.03 --presence-penalty 0.5)
-recorded="$(record whole_dflash2 -- qwen38-27b)"
-expect_config '27B default' "$recorded" qwen38-27b-tuned-dflash2
-expect_options '27B default' "$recorded" "${common_tuned[@]}" --fit-context 32768 --hot-embedding-rows 8192 \
-  --max-concurrency 1 --max-context 262144 --kv-capacity 262144 \
-  --spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --prefill-chunk 4096
-recorded="$(record whole_mtp NINFER_SPEC=mtp -- qwen38-27b)"
-expect_config '27B NINFER_SPEC=mtp' "$recorded" qwen38-27b-tuned-mtp
-expect_options '27B NINFER_SPEC=mtp' "$recorded" "${common_tuned[@]}" --fit-context 32768 --hot-embedding-rows 8192 \
-  --max-concurrency 2 --max-context 262144 --kv-capacity 262144 \
-  --spec mtp --draft-tokens 3 --lm-head-draft --prefill-chunk 2048
-recorded="$(record whole_none NINFER_SPEC=none -- qwen38-27b)"
-expect_config '27B NINFER_SPEC=none' "$recorded" qwen38-27b-tuned-none
-expect_options '27B NINFER_SPEC=none' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
-  --max-concurrency 2 --max-context 262144 --kv-capacity 262144 --prefill-chunk 2048
-recorded="$(record whole_qad -- qwen38-27b-qad)"
-expect_config '27B QAD default' "$recorded" qwen38-27b-qad-tuned-mtp
-expect_options '27B QAD default' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
-  --max-concurrency 2 --max-context 262144 --kv-capacity 262144 \
-  --spec mtp --draft-tokens 3 --lm-head-draft --prefill-chunk 2048
-recorded="$(record whole_qad_dflash2 NINFER_SPEC=dflash2 -- qwen38-27b-qad)"
-expect_config '27B QAD NINFER_SPEC=dflash2' "$recorded" qwen38-27b-qad-tuned-dflash2
-expect_options '27B QAD NINFER_SPEC=dflash2' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
-  --max-concurrency 2 --max-context 262144 --kv-capacity 262144 --ngram-draft-tokens 15 \
-  --spec dflash2 --draft-tokens 7 --lm-head-draft --prefill-chunk 2048
-refuse_flag '27B QAD MTP has no n-gram copies' "$(record whole_qad_mtp_ngram -- qwen38-27b-qad)" \
-  '--ngram-draft-tokens'
-expect_exit 2 '27B QAD NINFER_NGRAM=on with MTP' \
-  clear_env NINFER_NGRAM=on NINFER_MODEL_DIR="$tmp" "$root/run.sh" qwen38-27b-qad
-recorded="$(record whole_35b -- qwen36-35b-a3b)"
-expect_config '35B default' "$recorded" qwen36-35b-a3b-tuned-mtp
-expect_options '35B default' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
-  --max-concurrency 3 --max-context 262144 --kv-capacity 262144 \
-  --spec mtp --draft-tokens 3 --lm-head-draft --mtp-experts-q4 --prefill-chunk 4096
-recorded="$(record whole_35b_none NINFER_SPEC=none -- qwen36-35b-a3b)"
-expect_config '35B NINFER_SPEC=none' "$recorded" qwen36-35b-a3b-tuned-none
-expect_options '35B NINFER_SPEC=none' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
-  --max-concurrency 3 --max-context 262144 --kv-capacity 262144 --prefill-chunk 4096
-recorded="$(record whole_int8 -- qwen38-27b int8)"
-expect_config '27B int8' "$recorded" qwen38-27b-int8
-expect_options '27B int8' "$recorded" --host 127.0.0.1 --port 8080 \
-  --max-context 65536 --kv-capacity 65536 --max-concurrency 1 --max-pending-requests 16 \
-  --pending-timeout-ms 600000 --prefill-chunk 1024 --kv-dtype int8 --spec mtp --draft-tokens 3 --lm-head-draft \
-  --hot-embedding-rows 8192
-recorded="$(record whole_c8 -- qwen38-27b c8)"
-expect_config '27B c8' "$recorded" qwen38-27b-c8
-expect_options '27B c8' "$recorded" --host 127.0.0.1 --port 8080 \
-  --max-context 8192 --kv-capacity 16384 --max-concurrency 8 --max-pending-requests 32 \
-  --pending-timeout-ms 600000 --prefill-chunk 512 --kv-dtype int8 --spec mtp --draft-tokens 3 --lm-head-draft \
-  --device-state-slots 8 --host-context-mib 8192 --hot-embedding-rows 8192
-# The environment's overrides go after --config and win over the file's values; the banner reports
-# the values in force, the file's where nothing overrides them.
-recorded="$(record whole_overrides NINFER_SPEC=mtp NINFER_DRAFT_TOKENS=11 NINFER_CONTEXT=131072 \
-  NINFER_KV_DTYPE=rk8v4 NINFER_PREFILL_CHUNK=1024 -- qwen38-27b)"
-expect_options '27B overrides over the file' "$recorded" --host 127.0.0.1 --port 8080 --gdn-state-fp16 \
-  --prefill-cublas --max-pending-requests 16 --pending-timeout-ms 600000 --vision --vision-residency overlay \
-  --host-context-mib 8192 --min-p 0.03 --presence-penalty 0.5 \
-  --max-concurrency 2 --max-context 131072 --kv-capacity 131072 \
-  --kv-dtype rk8v4 --spec mtp --draft-tokens 11 --lm-head-draft --prefill-chunk 1024 --hot-embedding-rows 8192
-refuse_flag '27B NINFER_SPEC=none NINFER_DRAFT_TOKENS=11' \
-  "$(record none_draft NINFER_SPEC=none NINFER_DRAFT_TOKENS=11 -- qwen38-27b)" '--draft-tokens'
-# MTP at three or more lanes shares a pool sized to the card: each request capped at 131,072, the
-# pool automatic, no extra device state slots, and no context fit (the server refuses it with auto).
-recorded="$(record whole_mtp_c4 NINFER_SPEC=mtp NINFER_CONCURRENCY=4 -- qwen38-27b)"
-expect_options '27B NINFER_SPEC=mtp at four lanes' "$recorded" "${common_tuned[@]}" --hot-embedding-rows 8192 \
-  --max-concurrency 4 --max-context 131072 --kv-capacity auto --device-state-slots 0 \
-  --spec mtp --draft-tokens 3 --lm-head-draft --prefill-chunk 2048
-expect_flags '27B mtp three lanes' "$(record mtp_c3 NINFER_SPEC=mtp NINFER_CONCURRENCY=3 -- qwen38-27b)" \
-  '--max-context 131072' '--kv-capacity auto' '--device-state-slots 0'
-expect_flags '27B mtp four lanes, own cap and slots' \
-  "$(record mtp_c4_own NINFER_SPEC=mtp NINFER_CONCURRENCY=4 NINFER_CONTEXT=65536 NINFER_DEVICE_STATE_SLOTS=2 -- qwen38-27b)" \
-  '--max-context 65536' '--kv-capacity auto' '--device-state-slots 2'
-refuse_flag '27B DFlash2 four lanes keeps one pool' \
-  "$(record dflash2_c4 NINFER_CONCURRENCY=4 -- qwen38-27b)" '--device-state-slots'
-expect_flags '27B DFlash2 four lanes keeps one pool' \
-  "$(record dflash2_c4_pool NINFER_CONCURRENCY=4 -- qwen38-27b)" '--kv-capacity 262144' '--fit-context 32768'
-# The hot embedding rows are on for every 27B profile, NINFER_HOT_EMBEDDING_ROWS=0 turns them off, and
-# a load-time embedding transcode or several devices turn them off (the server refuses the pair).
-expect_flags '27B NINFER_HOT_EMBEDDING_ROWS=0' \
-  "$(record hot_off NINFER_HOT_EMBEDDING_ROWS=0 -- qwen38-27b)" '--hot-embedding-rows 0'
-expect_flags '27B NINFER_EMBEDDING_Q4=on' \
-  "$(record hot_q4 NINFER_EMBEDDING_Q4=on -- qwen38-27b)" '--embedding-q4' '--hot-embedding-rows 0'
-expect_flags '27B c8 NINFER_EMBEDDING_Q6=on' \
-  "$(record hot_q6 NINFER_EMBEDDING_Q6=on -- qwen38-27b c8)" '--embedding-q6' '--hot-embedding-rows 0'
-expect_flags '27B several NINFER_DEVICES' \
-  "$(record hot_devices NINFER_DEVICES=0,1 -- qwen38-27b)" '--hot-embedding-rows 0'
-banner_of() { # banner_of [NAME=value ...] -- <run.sh arguments>
+# What run.sh hands to ninfer-serve. The settings behind `--profile tuned` are the server's, pinned whole for every
+# model by tests/test_serving_profile.cpp; tests/tools/test-run-bat.ps1 makes these checks of run.bat.
+run_args="$tmp/run.args"
+run_sh() { # run_sh [NAME=value ...] -- <run.sh arguments>
   local assignments=()
   while [[ "$1" != '--' ]]; do assignments+=("$1"); shift; done
   shift
-  clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" NINFER_MODEL_DIR="$tmp" \
+  rm -f -- "$run_args"
+  clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$run_args" NINFER_MODEL_DIR="$tmp" \
     ${assignments[@]+"${assignments[@]}"} "$root/run.sh" "$@"
 }
-for entry in \
-  '#qwen38-27b#rk4v4  |  DFlash2 K=7 + draft head + n-gram copies#chunk 4096' \
-  'NINFER_SPEC=mtp#qwen38-27b#rk4v4  |  MTP3 + draft head, two lanes#chunk 2048' \
-  'NINFER_DRAFT_TOKENS=11#qwen38-27b#DFlash2 K=11 + draft head#chunk 4096' \
-  'NINFER_PREFILL_CHUNK=1024#qwen38-27b#rk4v4  |  DFlash2 K=7#chunk 1024' \
-  'NINFER_KV_DTYPE=rk8v4#qwen36-35b-a3b#rk8v4  |  MTP3 + draft head  |  vision#' \
-  '#qwen36-35b-a3b#rk4v4  |  MTP3 + draft head  |  vision#'; do
-  IFS='#' read -r assignment model want_label want_prefill <<< "$entry"
-  banner="$(banner_of ${assignment:+"$assignment"} -- "$model")"
-  [[ "$banner" == *"$want_label"* && ( -z "$want_prefill" || "$banner" == *"$want_prefill"* ) ]] || {
-    printf 'run.sh banner (%s %s) does not show "%s" and "%s":\n%s\n' "$assignment" "$model" \
-      "$want_label" "$want_prefill" "$banner" >&2
-    exit 1
-  }
+expect_args() { # expect_args <label> <word>...: exactly these reached the server
+  local label="$1"; shift
+  [[ "$(cat -- "$run_args")" == "$(printf '%s\n' "$@")" ]] && return 0
+  printf 'run.sh (%s): wrong arguments (< expected, > got):\n%s\n' "$label" \
+    "$(diff <(printf '%s\n' "$@") "$run_args")" >&2
+  exit 1
+}
+adds() { # adds <word>... [: NAME=value ...]: qwen38-27b with these variables passes the tuned settings and these words
+  local words=()
+  while [[ $# -gt 0 && "$1" != ':' ]]; do words+=("$1"); shift; done
+  shift
+  run_sh "$@" -- qwen38-27b > /dev/null
+  expect_args "$*" "$tmp/qwen3_8_27b.ninfer" "${tuned[@]}" ${words[@]+"${words[@]}"}
+}
+expect_exit() { # expect_exit <status> <message> [NAME=value ...] -- <run.sh arguments>: refused before a server starts
+  local want="$1" message="$2" got=0 out; shift 2
+  out="$(run_sh "$@" 2>&1)" || got=$?
+  [[ "$got" == "$want" && "$out" == *"$message"* && ! -e "$run_args" ]] && return 0
+  printf 'run.sh (%s) exited %s, expected %s with "%s":\n%s\n' "$*" "$got" "$want" "$message" "$out" >&2
+  exit 1
+}
+tuned=(--host 127.0.0.1 --port 8080 --profile tuned)
+
+# Every model finds its file and adds nothing of its own.
+touch "$tmp/qwen4exp-ud-iq3xxs-mtp-vision.ninfer"
+for entry in qwen38-27b:qwen3_8_27b qwen38-27b-qad:qwen3_8_27b_nvfp4_qad qwen36-35b-a3b:qwen3_6_35b_a3b \
+             qwen38-flash-next:qwen4exp-iq2xs qwen38-flash-next-iq3:qwen4exp-ud-iq3xxs-mtp-vision \
+             qwen4-35b-a3b:qwen4_35b_a3b_q8_0_vision glimmer15:glimmer15 nemochonk:nemochonk-mxfp4; do
+  run_sh -- "${entry%%:*}" > /dev/null
+  expect_args "${entry%%:*}" "$tmp/${entry#*:}.ninfer" "${tuned[@]}"
 done
-
-# Qwen3.8-27B `tuned`: the two measured flag sets and the speculation-free variant.
-recorded="$(record dflash2 -- qwen38-27b)"
-expect_flags '27B default' "$recorded" \
-  '--spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15' \
-  '--prefill-cublas --prefill-chunk 4096' \
-  '--kv-dtype rk4v4' '--gdn-state-fp16' \
-  '--vision --vision-residency overlay' '--max-context 262144' '--max-concurrency 1'
-refuse_flag '27B default' "$recorded" '--lm-head-q6'
-refuse_flag '27B default' "$recorded" '--embedding-q4'
-
-# N-gram copies: on with DFlash2 at one and two lanes, off at three unless asked for, never without
-# DFlash2.
-refuse_flag '27B NINFER_NGRAM=off' "$(record ngram_off NINFER_NGRAM=off -- qwen38-27b)" '--ngram-draft-tokens'
-expect_flags '27B DFlash2 two lanes' \
-  "$(record ngram_c2 NINFER_CONCURRENCY=2 -- qwen38-27b)" '--ngram-draft-tokens 15'
-refuse_flag '27B DFlash2 two lanes, NINFER_NGRAM=off' \
-  "$(record ngram_c2_off NINFER_CONCURRENCY=2 NINFER_NGRAM=off -- qwen38-27b)" '--ngram-draft-tokens'
-refuse_flag '27B DFlash2 three lanes' "$(record ngram_c3 NINFER_CONCURRENCY=3 -- qwen38-27b)" '--ngram-draft-tokens'
-expect_flags '27B DFlash2 three lanes, NINFER_NGRAM=on' \
-  "$(record ngram_c3_on NINFER_CONCURRENCY=3 NINFER_NGRAM=on -- qwen38-27b)" '--ngram-draft-tokens 15'
-refuse_flag '27B NINFER_SPEC=mtp' "$(record ngram_mtp NINFER_SPEC=mtp -- qwen38-27b)" '--ngram-draft-tokens'
-
-recorded="$(record mtp NINFER_SPEC=mtp -- qwen38-27b tuned)"
-expect_flags '27B NINFER_SPEC=mtp' "$recorded" \
-  '--spec mtp --draft-tokens 3 --lm-head-draft' \
-  '--prefill-cublas --prefill-chunk 2048' \
-  '--kv-dtype rk4v4' '--gdn-state-fp16' \
-  '--vision --vision-residency overlay' '--max-context 262144' '--max-concurrency 2'
-refuse_flag '27B NINFER_SPEC=mtp' "$recorded" '--lm-head-q6'
-refuse_flag '27B NINFER_SPEC=mtp' "$recorded" '--embedding-q4'
-
-recorded="$(record none NINFER_SPEC=none -- qwen38-27b)"
-expect_flags '27B NINFER_SPEC=none' "$recorded" '--prefill-cublas --prefill-chunk 2048'
-refuse_flag '27B NINFER_SPEC=none' "$recorded" '--embedding-q4'
-refuse_flag '27B NINFER_SPEC=none' "$recorded" '--spec'
-# Without speculation the overlay Vision window borrows from the output head and the embedding alone,
-# so the none profile keeps the whole embedding in VRAM (with hot rows the window does not fit).
-refuse_flag '27B NINFER_SPEC=none' "$recorded" '--hot-embedding-rows'
-refuse_flag '27B NINFER_SPEC=none' "$recorded" '--lm-head-q6'
-
-# NINFER_ALLOWED_HOST: each comma- or space-separated name becomes one --allowed-host, in every
-# profile, and the banner shows them; unset, there is none.
-expect_flags '27B NINFER_ALLOWED_HOST' \
-  "$(record allowed NINFER_ALLOWED_HOST='gpubox.lan, ninfer.example,,box2' -- qwen38-27b)" \
-  '--allowed-host gpubox.lan' '--allowed-host ninfer.example' '--allowed-host box2'
-expect_flags '27B int8 NINFER_ALLOWED_HOST' \
-  "$(record allowed_int8 NINFER_ALLOWED_HOST=gpubox.lan -- qwen38-27b int8)" '--allowed-host gpubox.lan'
-refuse_flag '27B default' "$(record allowed_none -- qwen38-27b)" '--allowed-host'
-banner="$(banner_of NINFER_ALLOWED_HOST=gpubox.lan -- qwen38-27b)"
-[[ "$banner" == *'Allowed host names: gpubox.lan'* ]] || {
-  printf 'run.sh banner does not show NINFER_ALLOWED_HOST:\n%s\n' "$banner" >&2
-  exit 1
-}
-
-# NINFER_NO_PREFILL_CUBLAS=on turns the cuBLAS prefill route off (on by default in sm_70 builds,
-# and set by the 27B MTP profile). It must follow --config: ninfer-serve reads the file's words
-# first and the command line's after, so the later --no-prefill-cublas wins.
-recorded="$(record no_cublas NINFER_SPEC=mtp NINFER_NO_PREFILL_CUBLAS=on -- qwen38-27b)"
-expect_flags '27B NINFER_NO_PREFILL_CUBLAS=on' "$recorded" '--no-prefill-cublas'
-mapfile -t raw_words < "$recorded.raw"
-config_at=-1 no_cublas_at=-1
-for i in "${!raw_words[@]}"; do
-  [[ "${raw_words[$i]}" == --config ]] && config_at=$i
-  [[ "${raw_words[$i]}" == --no-prefill-cublas ]] && no_cublas_at=$i
+for set in int8 c8; do
+  run_sh -- qwen38-27b "$set" > /dev/null
+  expect_args "27B $set" "$tmp/qwen3_8_27b.ninfer" --host 127.0.0.1 --port 8080 --profile none \
+    --config "$root/profiles/qwen38-27b-$set.json"
 done
-(( config_at >= 0 && no_cublas_at > config_at )) || {
-  printf 'run.sh must pass --no-prefill-cublas after --config (got --config at %s, it at %s)\n' \
-    "$config_at" "$no_cublas_at" >&2
-  exit 1
-}
-refuse_flag '27B default' "$(record cublas_default -- qwen38-27b)" '--no-prefill-cublas'
-
-# NINFER_GRAFT: each ';'-separated NAME=PATH (a path may hold spaces or commas) becomes one --graft;
-# NINFER_DEFAULT_GRAFT passes --default-graft; unset, there is neither.
-recorded="$(record graft NINFER_GRAFT='uncensored=/v/a b,c.gguf;;other=/v/o.gguf' \
-  NINFER_DEFAULT_GRAFT=uncensored -- qwen38-27b)"
-expect_flags '27B NINFER_GRAFT' "$recorded" '--default-graft uncensored'
-grep -Fxq -- '--graft uncensored=/v/a b,c.gguf' "$recorded" && grep -Fxq -- '--graft other=/v/o.gguf' "$recorded" &&
-  [[ "$(grep -c -- '^--graft ' "$recorded")" == 2 ]] || {
-  printf 'run.sh did not pass NINFER_GRAFT as two --graft entries:\n%s\n' "$(cat -- "$recorded")" >&2
-  exit 1
-}
-recorded="$(record graft_none -- qwen38-27b)"
-refuse_flag '27B default' "$recorded" '--graft'
-refuse_flag '27B default' "$recorded" '--default-graft'
-
-# NINFER_LORA: each ';'-separated NAME=PATH (a path may hold spaces or commas) becomes one --lora;
-# NINFER_DEFAULT_LORA passes --default-lora; unset, there is neither.
-recorded="$(record lora NINFER_LORA='pi=/m/loras/pi adapted,1;;other=/m/o' \
-  NINFER_DEFAULT_LORA=pi -- qwen38-27b)"
-expect_flags '27B NINFER_LORA' "$recorded" '--default-lora pi'
-grep -Fxq -- '--lora pi=/m/loras/pi adapted,1' "$recorded" && grep -Fxq -- '--lora other=/m/o' "$recorded" &&
-  [[ "$(grep -c -- '^--lora ' "$recorded")" == 2 ]] || {
-  printf 'run.sh did not pass NINFER_LORA as two --lora entries:\n%s\n' "$(cat -- "$recorded")" >&2
-  exit 1
-}
-recorded="$(record lora_none -- qwen38-27b)"
-refuse_flag '27B default' "$recorded" '--lora'
-refuse_flag '27B default' "$recorded" '--default-lora'
-
-# An explicit override beats the profile's default; vision can be turned off.
-recorded="$(record override NINFER_CONTEXT=65536 NINFER_PREFILL_CHUNK=1024 NINFER_CONCURRENCY=2 \
-  NINFER_VISION=off -- qwen38-27b)"
-expect_flags '27B overrides' "$recorded" '--max-context 65536' '--prefill-chunk 1024' '--max-concurrency 2'
-refuse_flag '27B overrides' "$recorded" '--vision'
-
-# The Host context budget is the pinned-RAM override a box short on memory needs, and its default
-# must not move.
-expect_flags '27B default host context' "$(record host8192 -- qwen38-27b)" '--host-context-mib 8192'
-expect_flags '27B host context override' "$(record host1024 NINFER_HOST_CONTEXT_MIB=1024 -- qwen38-27b)" '--host-context-mib 1024'
-
-# NINFER_CHAT_TEMPLATE forwards straight to --chat-template, and is absent when unset.
-expect_flags '27B chat template override' \
-  "$(record chat_template NINFER_CHAT_TEMPLATE="$tmp/custom.jinja" -- qwen38-27b)" \
-  "--chat-template $tmp/custom.jinja"
-refuse_flag '27B no chat template override' "$(record no_chat_template -- qwen38-27b)" '--chat-template'
-
-# The reasoning-loop guard is opt-in: unset or off passes nothing (the server default is off), stop
-# and conclude pass through on both models, the reference profiles stay minimal, and the banner
-# says which mode is in force.
-refuse_flag '27B reasoning loop unset' "$(record loop_unset -- qwen38-27b)" '--reasoning-loop'
-refuse_flag '27B NINFER_REASONING_LOOP=off' "$(record loop_off NINFER_REASONING_LOOP=off -- qwen38-27b)" '--reasoning-loop'
-expect_flags '27B NINFER_REASONING_LOOP=stop' \
-  "$(record loop_stop NINFER_REASONING_LOOP=stop -- qwen38-27b)" '--reasoning-loop stop'
-expect_flags '35B NINFER_REASONING_LOOP=conclude' \
-  "$(record loop_conclude35 NINFER_REASONING_LOOP=conclude -- qwen36-35b-a3b)" '--reasoning-loop conclude'
-refuse_flag '27B int8 NINFER_REASONING_LOOP=stop' \
-  "$(record loop_int8 NINFER_REASONING_LOOP=stop -- qwen38-27b int8)" '--reasoning-loop'
-# Flash-Next takes the guard too, and the sampling guard's two overrides only when they are set:
-# its registered presets stay in force by default, unlike the 27B's small-quant defaults.
-# Constrained requests (tools, JSON) speculate by default; NINFER_NO_MTP_CONSTRAINED=on opts out.
-expect_flags 'Flash-Next four lanes' "$(record fn_c4 NINFER_CONCURRENCY=4 -- qwen38-flash-next)" '--max-concurrency 4'
-refuse_flag 'Flash-Next constrained MTP default' "$(record fn_constrained_default -- qwen38-flash-next)" '--no-mtp-constrained'
-expect_flags 'Flash-Next NINFER_NO_MTP_CONSTRAINED=on' \
-  "$(record fn_no_constrained NINFER_NO_MTP_CONSTRAINED=on -- qwen38-flash-next)" '--no-mtp-constrained'
-refuse_flag 'Flash-Next reasoning loop unset' "$(record fn_loop_unset -- qwen38-flash-next)" '--reasoning-loop'
-expect_flags 'Flash-Next NINFER_REASONING_LOOP=conclude' \
-  "$(record fn_loop_conclude NINFER_REASONING_LOOP=conclude -- qwen38-flash-next)" '--reasoning-loop conclude'
-refuse_flag 'Flash-Next default presence penalty' "$(record fn_sampling_unset -- qwen38-flash-next)" '--presence-penalty'
-refuse_flag 'Flash-Next default min-p' "$(record fn_min_p_unset -- qwen38-flash-next)" '--min-p'
-expect_flags 'Flash-Next NINFER_PRESENCE_PENALTY and NINFER_MIN_P' \
-  "$(record fn_sampling NINFER_PRESENCE_PENALTY=1.0 NINFER_MIN_P=0.05 -- qwen38-flash-next)" \
-  '--presence-penalty 1.0' '--min-p 0.05'
-refuse_flag 'Flash-Next NINFER_PRESENCE_PENALTY=default' \
-  "$(record fn_sampling_default NINFER_PRESENCE_PENALTY=default -- qwen38-flash-next)" '--presence-penalty'
-
-# The Unsloth UD-IQ3_XXS build (qwen38-flash-next-iq3) runs with --partial-ram-residency, which refuses
-# --vision: images are off then and asking for them is an error, a mistyped NINFER_VISION fails in
-# either mode (as in run.bat), and NINFER_PARTIAL_RAM_RESIDENCY=off brings the file's vision tower back.
-touch "$tmp/qwen4exp-ud-iq3xxs-mtp-vision.ninfer" "$tmp/qwen4exp-ud-iq3xxs.ninfer"
-iq3_env=(NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/iq3.args" NINFER_MODEL_DIR="$tmp")
-expect_flags 'IQ3 build default' "$(record iq3_default -- qwen38-flash-next-iq3)" '--partial-ram-residency' '--spec mtp'
-refuse_flag 'IQ3 build default' "$(record iq3_default_vision -- qwen38-flash-next-iq3)" '--vision'
-expect_exit 2 'IQ3 build NINFER_VISION=on with partial residency' \
-  clear_env "${iq3_env[@]}" NINFER_VISION=on "$root/run.sh" qwen38-flash-next-iq3
-expect_exit 2 'IQ3 build mistyped NINFER_VISION with partial residency' \
-  clear_env "${iq3_env[@]}" NINFER_VISION=typo "$root/run.sh" qwen38-flash-next-iq3
-expect_exit 2 'IQ3 build mistyped NINFER_VISION without partial residency' \
-  clear_env "${iq3_env[@]}" NINFER_PARTIAL_RAM_RESIDENCY=off NINFER_VISION=typo "$root/run.sh" qwen38-flash-next-iq3
-expect_exit 2 'IQ3 build mistyped NINFER_PARTIAL_RAM_RESIDENCY' \
-  clear_env "${iq3_env[@]}" NINFER_PARTIAL_RAM_RESIDENCY=maybe "$root/run.sh" qwen38-flash-next-iq3
-expect_exit 0 'IQ3 build NINFER_VISION=off with partial residency' \
-  clear_env "${iq3_env[@]}" NINFER_VISION=off "$root/run.sh" qwen38-flash-next-iq3
-expect_flags 'IQ3 build without partial residency' \
-  "$(record iq3_full NINFER_PARTIAL_RAM_RESIDENCY=off -- qwen38-flash-next-iq3)" '--vision' '--spec mtp'
-refuse_flag 'IQ3 build without partial residency' \
-  "$(record iq3_full_partial NINFER_PARTIAL_RAM_RESIDENCY=off -- qwen38-flash-next-iq3)" '--partial-ram-residency'
-# Its hints name its own files, not the first build's.
-banner="$(clear_env "${iq3_env[@]}" NINFER_MODEL="$tmp/qwen4exp-ud-iq3xxs.ninfer" NINFER_PARTIAL_RAM_RESIDENCY=off \
-  "$root/run.sh" qwen38-flash-next-iq3)"
-[[ "$banner" == *'qwen4exp-ud-iq3xxs-mtp.ninfer'* && "$banner" != *'qwen4exp-iq2xs'* ]] || {
-  printf 'run.sh (IQ3 build) hints do not name the IQ3 files: %s\n' "$banner" >&2
-  exit 1
-}
-# The two options ninfer-serve refuses without --spec mtp ride with it instead of sitting in the profile
-# file: a plain artifact and NINFER_SPEC=none must not pass them (the server would not start), and MTP does.
-refuse_flag 'Flash-Next without MTP' "$(record fn_plain_a -- qwen38-flash-next)" '--mtp-joint-acceptance'
-refuse_flag 'Flash-Next without MTP' "$(record fn_plain_b -- qwen38-flash-next)" '--gdn-async-commit'
-refuse_flag 'Flash-Next NINFER_SPEC=none' "$(record fn_none NINFER_SPEC=none -- qwen38-flash-next)" '--mtp-joint-acceptance'
-expect_flags 'Flash-Next NINFER_SPEC=mtp' "$(record fn_mtp NINFER_SPEC=mtp -- qwen38-flash-next)" \
-  '--spec mtp' '--mtp-joint-acceptance' '--gdn-async-commit'
-banner="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" NINFER_MODEL_DIR="$tmp" \
-  NINFER_REASONING_LOOP=stop NINFER_PRESENCE_PENALTY=1.0 "$root/run.sh" qwen38-flash-next)"
-[[ "$banner" == *'Reasoning-loop guard: stop'* && "$banner" == *'Sampling: --presence-penalty 1.0'* ]] || {
-  printf 'run.sh banner does not report the Flash-Next loop guard and sampling: %s\n' "$banner" >&2
-  exit 1
-}
-banner="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" \
-  NINFER_MODEL_DIR="$tmp" NINFER_REASONING_LOOP=conclude "$root/run.sh" qwen38-27b)"
-[[ "$banner" == *'Reasoning-loop guard: conclude'* ]] || {
-  printf 'run.sh banner does not report NINFER_REASONING_LOOP: %s\n' "$banner" >&2
-  exit 1
-}
-banner="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" \
-  NINFER_MODEL_DIR="$tmp" "$root/run.sh" qwen38-27b)"
-[[ "$banner" != *'Reasoning-loop guard'* ]] || {
-  printf 'run.sh banner reports a reasoning-loop guard nobody asked for: %s\n' "$banner" >&2
-  exit 1
-}
-
-# The banner reports what is being served: an explicit vision residency shows up in it, not the
-# default. (The stub server prints nothing, so stdout here is the launcher's own.)
-banner="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" \
-  NINFER_MODEL_DIR="$tmp" NINFER_VISION_RESIDENCY=resident "$root/run.sh" qwen38-27b)"
-[[ "$banner" == *'vision (resident)'* && "$banner" != *'vision (overlay)'* ]] || {
-  printf 'run.sh banner ignored NINFER_VISION_RESIDENCY: %s\n' "$banner" >&2
-  exit 1
-}
-
-# The reference profiles are fixed and minimal: no vision, and only c8 sizes its context cache,
-# per lane (two retained conversations and two host states per lane, one device state per lane).
-recorded="$(record int8 -- qwen38-27b int8)"
-expect_flags '27B int8' "$recorded" '--max-context 65536' '--max-concurrency 1' '--kv-dtype int8' \
-  '--spec mtp --draft-tokens 3 --lm-head-draft'
-refuse_flag '27B int8' "$recorded" '--vision'
-recorded="$(record c8 -- qwen38-27b c8)"
-expect_flags '27B c8' "$recorded" '--max-concurrency 8' '--max-context 8192' '--kv-capacity 16384' \
-  '--kv-dtype int8' '--spec mtp --draft-tokens 3 --lm-head-draft' \
-  '--device-state-slots 8' '--host-context-mib 8192'
-refuse_flag '27B c8' "$recorded" '--vision'
-
-# Qwen3.6-35B-A3B `tuned`: the cuBLAS prefill route at chunk 4096 (it engages on the 35B's dense
-# projections from chunk 2048), no Q4 embedding, and its own draft head flags.
-recorded="$(record 35b -- qwen36-35b-a3b)"
-expect_flags '35B default' "$recorded" \
-  '--spec mtp --draft-tokens 3 --lm-head-draft --mtp-experts-q4' \
-  '--kv-dtype rk4v4' '--gdn-state-fp16' '--prefill-cublas --prefill-chunk 4096' \
-  '--vision --vision-residency overlay' '--max-context 262144' '--max-concurrency 3' '--host-context-mib 8192'
-refuse_flag '35B default' "$recorded" '--embedding-q4'
-recorded="$(record 35bnone NINFER_SPEC=none -- qwen36-35b-a3b)"
-refuse_flag '35B NINFER_SPEC=none' "$recorded" '--spec'
-
-# Qwen4-35B-A3B: the V100 router's flag set, whole (profiles/qwen4-35b-a3b-tuned.json plus the launcher's
-# part). Its volume is not <model>.ngram, so it is always named. Flash-Next's expert-path switches
-# (--hc-int8, --hc-fused-read, --moe-gate-up-registers) must never reach it, and nothing of the shared
-# tuned block (overlay vision, sampling guard, context fit) applies.
-recorded="$(record q4_default -- qwen4-35b-a3b)"
-expect_config 'Qwen4-35B-A3B default' "$recorded" qwen4-35b-a3b-tuned
-expect_options 'Qwen4-35B-A3B default' "$recorded" --host 127.0.0.1 --port 8080 \
-  --kv-dtype int8 --prefill-chunk 1024 --max-pending-requests 16 --pending-timeout-ms 600000 \
-  --shared-expert-stream --gdn-head-map --moe-precast-input \
-  --max-concurrency 1 --max-context 1048576 --kv-capacity 1048576 \
-  --spec mtp --draft-tokens 3 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses \
-  --vision --ngram-volume "$tmp/qwen4_35b_a3b_q8_0.ngram" --reasoning-loop conclude \
-  --default-thinking-budget 4096 --temperature 1.0 --top-p 0.95 --top-k 20
-for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --vision-residency --fit-context --min-p; do
-  refuse_flag 'Qwen4-35B-A3B default' "$recorded" "$flag"
+# Flash-Next prefers the build with the drafter, then the one with vision too.
+mkdir -- "$tmp/fn"
+for build in qwen4exp-iq2xs qwen4exp-iq2xs-mtp qwen4exp-iq2xs-mtp-vision; do
+  touch "$tmp/fn/$build.ninfer"
+  run_sh NINFER_MODEL_DIR="$tmp/fn" -- qwen38-flash-next > /dev/null
+  expect_args "Flash-Next $build" "$tmp/fn/$build.ninfer" "${tuned[@]}"
 done
-# With RadixArk's DFlash2 drafter downloaded (qwen4-35b-a3b-dflash2/ beside the model, or NINFER_DFLASH2_DIR),
-# DFlash2 drafts beside MTP: the same MTP options, 7 drafts. Without it (above) the launcher drafts with MTP alone, 3 drafts.
-mkdir -p -- "$tmp/q4-df2" && touch "$tmp/q4-df2/model.safetensors"
-recorded="$(record q4_dflash2 NINFER_DFLASH2_DIR="$tmp/q4-df2" -- qwen4-35b-a3b)"
-expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter' "$recorded" \
-  "--spec dflash2 --draft-model $tmp/q4-df2 --draft-tokens 7 --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses"
-expect_flags 'Qwen4-35B-A3B with its DFlash2 drafter copies n-grams' "$recorded" '--ngram-draft-tokens 15'
-# DFlash2 drafts for one request at a time, so several lanes take MTP although the drafter is there.
-recorded="$(record q4_c4 NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_CONCURRENCY=4 -- qwen4-35b-a3b)"
-expect_flags 'Qwen4-35B-A3B four lanes' "$recorded" '--max-concurrency 4' '--spec mtp --draft-tokens 3'
-refuse_flag 'Qwen4-35B-A3B four lanes' "$recorded" --ngram-draft-tokens
-refuse_flag 'Qwen4-35B-A3B NINFER_NGRAM=off' \
-  "$(record q4_ngram_off NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_NGRAM=off -- qwen4-35b-a3b)" --ngram-draft-tokens
-refuse_flag 'Qwen4-35B-A3B MTP alone' "$(record q4_mtp_ngram NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" \
-  --ngram-draft-tokens
-expect_flags 'Qwen4-35B-A3B NINFER_SPEC=mtp beside the drafter' \
-  "$(record q4_mtp_over NINFER_DFLASH2_DIR="$tmp/q4-df2" NINFER_SPEC=mtp -- qwen4-35b-a3b)" '--spec mtp --draft-tokens 3'
-expect_flags 'Qwen4-35B-A3B NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on' \
-  "$(record q4_unlocked NINFER_ALLOW_UNLOCKED_HOST_MEMORY=on -- qwen4-35b-a3b)" '--allow-unlocked-host-memory'
-recorded="$(record q4_none NINFER_SPEC=none NINFER_MTP_STAGED_DRAFTS=on -- qwen4-35b-a3b)"
-for flag in --spec --draft-tokens --mtp-joint-acceptance --gdn-async-commit --mtp-staged-drafts --cpu-verify-misses; do
-  refuse_flag 'Qwen4-35B-A3B NINFER_SPEC=none' "$recorded" "$flag"
-done
-touch "$tmp/volume.ngram"
-recorded="$(record q4_overrides NINFER_VISION=off NINFER_DRAFT_TOKENS=2 NINFER_CPU_VERIFY_MISSES=off \
-  NINFER_MTP_STAGED_DRAFTS=off NINFER_REASONING_LOOP=off NINFER_TEMPERATURE=0.7 NINFER_TOP_K=40 \
-  NINFER_CONTEXT=262144 NINFER_NGRAM_VOLUME="$tmp/volume.ngram" -- qwen4-35b-a3b)"
-expect_flags 'Qwen4-35B-A3B overrides' "$recorded" '--draft-tokens 2' '--temperature 0.7' '--top-k 40' \
-  '--max-context 262144 --kv-capacity 262144' "--ngram-volume $tmp/volume.ngram"
-for flag in --vision --cpu-verify-misses --mtp-staged-drafts --reasoning-loop; do
-  refuse_flag 'Qwen4-35B-A3B overrides' "$recorded" "$flag"
-done
+# glimmer15-uncensored: the adapter beside the model, applied unless a request says otherwise.
+expect_exit 1 'Missing the uncensoring adapter' -- glimmer15-uncensored
+mkdir -- "$tmp/glimmer15-uncensored-lora"
+touch "$tmp/glimmer15-uncensored-lora/adapter_config.json" "$tmp/glimmer15-uncensored-lora/adapter_model.safetensors"
+run_sh -- glimmer15-uncensored > /dev/null
+expect_args 'Glimmer uncensored' "$tmp/glimmer15.ninfer" "${tuned[@]}" \
+  --lora "uncensored=$tmp/glimmer15-uncensored-lora" --default-lora uncensored
 
-# Bad input is refused rather than falling through to a profile: no model, an unknown model, a
-# profile the model does not have, an unknown speculation setting -- and --help succeeds.
-serve_env=(NINFER_SERVER="$tmp/ninfer-serve" NINFER_MODEL_DIR="$tmp" NINFER_TEST_ARGS="$tmp/unused.args")
-expect_exit 2 'no model' clear_env "${serve_env[@]}" "$root/run.sh"
-expect_exit 2 'unknown model' clear_env "${serve_env[@]}" "$root/run.sh" gpt
-expect_exit 2 'profile the model lacks' clear_env "${serve_env[@]}" "$root/run.sh" qwen36-35b-a3b c8
-expect_exit 2 'unknown profile' clear_env "${serve_env[@]}" "$root/run.sh" qwen38-27b fastest
-expect_exit 2 'unknown NINFER_SPEC' clear_env "${serve_env[@]}" NINFER_SPEC=bogus "$root/run.sh" qwen38-27b
-expect_exit 2 'unknown NINFER_NGRAM' clear_env "${serve_env[@]}" NINFER_NGRAM=yes "$root/run.sh" qwen38-27b
-expect_exit 2 'NINFER_HOT_EMBEDDING_ROWS with NINFER_EMBEDDING_Q4' clear_env "${serve_env[@]}" \
-  NINFER_HOT_EMBEDDING_ROWS=8192 NINFER_EMBEDDING_Q4=on "$root/run.sh" qwen38-27b
-expect_exit 2 'NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=mtp NINFER_NGRAM=on \
-  "$root/run.sh" qwen38-27b
-expect_exit 2 'NINFER_NGRAM=on on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM=on "$root/run.sh" qwen36-35b-a3b
-expect_exit 2 'unknown NINFER_NGRAM on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM=yes "$root/run.sh" qwen36-35b-a3b
-expect_exit 2 'unknown NINFER_REASONING_LOOP' clear_env "${serve_env[@]}" NINFER_REASONING_LOOP=on \
-  "$root/run.sh" qwen38-27b
-expect_exit 2 'unknown NINFER_REASONING_LOOP on Flash-Next' clear_env "${serve_env[@]}" NINFER_REASONING_LOOP=on \
-  "$root/run.sh" qwen38-flash-next
-# The Flash-Next n-gram volume override belongs to run.bat; these models have no volume to point at.
-touch "$tmp/volume.ngram"
-expect_exit 2 'NINFER_NGRAM_VOLUME on the 27B' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp/volume.ngram" \
-  "$root/run.sh" qwen38-27b
-expect_exit 2 'NINFER_NGRAM_VOLUME on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp/volume.ngram" \
-  "$root/run.sh" qwen36-35b-a3b
-refuse_flag '27B default' "$(record no_volume -- qwen38-27b)" '--ngram-volume'
-for lanes in 0 9 two; do
-  expect_exit 2 "Qwen4-35B-A3B NINFER_CONCURRENCY=$lanes" clear_env "${serve_env[@]}" NINFER_CONCURRENCY="$lanes" "$root/run.sh" qwen4-35b-a3b
-  expect_exit 2 "Flash-Next NINFER_CONCURRENCY=$lanes" clear_env "${serve_env[@]}" NINFER_CONCURRENCY="$lanes" "$root/run.sh" qwen38-flash-next
-done
-expect_exit 2 'Qwen4-35B-A3B DFlash2 with four lanes' clear_env "${serve_env[@]}" NINFER_DFLASH2_DIR="$tmp/q4-df2" \
-  NINFER_CONCURRENCY=4 NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
-expect_exit 2 'Qwen4-35B-A3B NINFER_SPEC=dflash2 without the drafter' clear_env "${serve_env[@]}" NINFER_SPEC=dflash2 "$root/run.sh" qwen4-35b-a3b
-expect_exit 2 'Qwen4-35B-A3B NINFER_VISION=typo' clear_env "${serve_env[@]}" NINFER_VISION=typo "$root/run.sh" qwen4-35b-a3b
-expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME missing' clear_env "${serve_env[@]}" \
-  NINFER_NGRAM_VOLUME="$tmp/no-such.ngram" "$root/run.sh" qwen4-35b-a3b
-expect_exit 2 'Qwen4-35B-A3B NINFER_NGRAM_VOLUME folder' clear_env "${serve_env[@]}" NINFER_NGRAM_VOLUME="$tmp" \
-  "$root/run.sh" qwen4-35b-a3b
-mkdir -- "$tmp/q4-no-volume"
-touch "$tmp/q4-no-volume/qwen4_35b_a3b_q8_0_vision.ninfer"
-q4_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" \
-  NINFER_MODEL_DIR="$tmp/q4-no-volume" "$root/run.sh" qwen4-35b-a3b 2>&1)" && {
-  printf 'run.sh served Qwen4-35B-A3B without its n-gram volume\n' >&2; exit 1; }
-[[ "$q4_out" == *'download-model.sh qwen4-35b-a3b'* ]] || {
-  printf 'run.sh did not say how to get the missing Qwen4-35B-A3B volume: %s\n' "$q4_out" >&2; exit 1; }
-# Muse Glimmer 1.5: one request by default, BF16 KV, text only, Meta's sampling presets, 4,096-token
-# prefill chunks. DFlash2 15/7 with n-gram copies at 65,536 tokens by default; NINFER_SPEC=none at
-# 262,144 with 1 GiB of headroom. NINFER_CONCURRENCY=N serves N requests from the same pool: two keep
-# 15/7 without copies, three or more draft 7.
-glimmer_base=(--host 127.0.0.1 --port 8080 --kv-dtype bf16 --max-pending-requests 16
-  --pending-timeout-ms 600000 --fit-context 32768 --prefill-chunk 4096)
-glimmer_common=("${glimmer_base[@]}" --max-concurrency 1)
-recorded="$(record glimmer_default -- glimmer15)"
-expect_config 'Glimmer default' "$recorded" glimmer15-tuned-dflash2
-expect_options 'Glimmer default' "$recorded" "${glimmer_common[@]}" --max-context 65536 --kv-capacity 65536 \
-  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
-recorded="$(record glimmer_none NINFER_SPEC=none -- glimmer15)"
-expect_config 'Glimmer NINFER_SPEC=none' "$recorded" glimmer15-tuned-none
-expect_options 'Glimmer NINFER_SPEC=none' "$recorded" "${glimmer_common[@]}" --max-context 262144 \
-  --kv-capacity 262144 --vram-headroom-mib 1024
-recorded="$(record glimmer_own NINFER_CONTEXT=32768 NINFER_NGRAM=off NINFER_MIN_P=0.05 -- glimmer15)"
-expect_options 'Glimmer own context, no copies, min-p' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
-  --max-pending-requests 16 --pending-timeout-ms 600000 --max-concurrency 1 --max-context 32768 \
-  --kv-capacity 32768 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --min-p 0.05
-recorded="$(record glimmer_c2 NINFER_CONCURRENCY=2 -- glimmer15)"
-expect_config 'Glimmer two requests' "$recorded" glimmer15-tuned-dflash2
-expect_options 'Glimmer two requests' "$recorded" "${glimmer_base[@]}" --max-concurrency 2 --max-context 65536 \
-  --kv-capacity 65536 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7
-recorded="$(record glimmer_c4 NINFER_CONCURRENCY=4 -- glimmer15)"
-expect_config 'Glimmer four requests' "$recorded" glimmer15-tuned-dflash2
-expect_options 'Glimmer four requests' "$recorded" "${glimmer_base[@]}" --max-concurrency 4 --max-context 65536 \
-  --kv-capacity 65536 --spec dflash2 --draft-tokens 7 --adaptive-draft-tokens 0
-recorded="$(record glimmer_c4_drafts NINFER_CONCURRENCY=4 NINFER_DRAFT_TOKENS=15 -- glimmer15)"
-expect_options 'Glimmer four requests, own draft count' "$recorded" "${glimmer_base[@]}" --max-concurrency 4 \
-  --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 0
-recorded="$(record glimmer_c4_none NINFER_CONCURRENCY=4 NINFER_SPEC=none -- glimmer15)"
-expect_options 'Glimmer four requests, NINFER_SPEC=none' "$recorded" "${glimmer_base[@]}" --max-concurrency 4 \
-  --max-context 262144 --kv-capacity 262144 --vram-headroom-mib 1024
-recorded="$(record glimmer_c8 NINFER_CONCURRENCY=8 -- glimmer15)"
-expect_options 'Glimmer eight requests' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
-  --max-pending-requests 16 --pending-timeout-ms 600000 --fit-context 16384 --prefill-chunk 1024 \
-  --max-concurrency 8 --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 7 \
-  --adaptive-draft-tokens 0
-recorded="$(record glimmer_c8_chunk NINFER_CONCURRENCY=8 NINFER_PREFILL_CHUNK=2048 -- glimmer15)"
-expect_options 'Glimmer eight requests, own chunk' "$recorded" --host 127.0.0.1 --port 8080 --kv-dtype bf16 \
-  --max-pending-requests 16 --pending-timeout-ms 600000 --fit-context 16384 --prefill-chunk 2048 \
-  --max-concurrency 8 --max-context 65536 --kv-capacity 65536 --spec dflash2 --draft-tokens 7 \
-  --adaptive-draft-tokens 0
-expect_exit 2 'Glimmer NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" glimmer15
-expect_exit 2 'Glimmer NINFER_CONCURRENCY=two' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=two "$root/run.sh" glimmer15
-expect_exit 2 'Glimmer NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" glimmer15
-expect_exit 2 'Glimmer NINFER_CONCURRENCY=08' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=08 "$root/run.sh" glimmer15
-expect_exit 2 'Glimmer NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" glimmer15
-expect_exit 2 'Glimmer NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" glimmer15
-expect_exit 2 'Glimmer NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=none NINFER_NGRAM=on \
-  "$root/run.sh" glimmer15
-# NemoChonk-Nano-95B-A7B: its route decodes 1 to 8 requests together (four by default), FP8 attention, no
-# speculation, text only, and refuses every option it would ignore, --fit-context among them. So the launcher
-# passes the lanes, the context, a KV pool equal to it and the 2,048-token chunk, and nothing else unless asked.
-nemochonk_common=(--host 127.0.0.1 --port 8080 --prefill-chunk 2048 --max-pending-requests 16
-  --pending-timeout-ms 600000)
-recorded="$(record nemochonk_default -- nemochonk)"
-expect_config 'NemoChonk default' "$recorded" nemochonk-tuned
-expect_options 'NemoChonk default' "$recorded" "${nemochonk_common[@]}" --max-concurrency 4 --max-context 32768 \
-  --kv-capacity 32768
-recorded="$(record nemochonk_own NINFER_CONTEXT=65536 NINFER_KV_CAPACITY=65536 NINFER_EXPERT_CACHE_MIB=12288 \
-  NINFER_MIN_P=0.05 NINFER_SPEC=none NINFER_CONCURRENCY=1 NINFER_VISION=off -- nemochonk)"
-expect_options 'NemoChonk own lanes, context, cache and min-p' "$recorded" "${nemochonk_common[@]}" \
-  --max-concurrency 1 --max-context 65536 --kv-capacity 65536 --expert-cache-mib 12288 --min-p 0.05
-expect_exit 2 'NemoChonk NINFER_SPEC=mtp' clear_env "${serve_env[@]}" NINFER_SPEC=mtp "$root/run.sh" nemochonk
-expect_exit 2 'NemoChonk NINFER_CONCURRENCY=9' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=9 "$root/run.sh" nemochonk
-expect_exit 2 'NemoChonk NINFER_CONCURRENCY=0' clear_env "${serve_env[@]}" NINFER_CONCURRENCY=0 "$root/run.sh" nemochonk
-expect_exit 2 'NemoChonk NINFER_VISION=on' clear_env "${serve_env[@]}" NINFER_VISION=on "$root/run.sh" nemochonk
-expect_exit 2 'NemoChonk NINFER_KV_CAPACITY not the context' clear_env "${serve_env[@]}" NINFER_KV_CAPACITY=1024 \
-  "$root/run.sh" nemochonk
-# The shared tuned block's variables would otherwise be dropped without a word: each is refused, the
-# off-switches pass, and NINFER_MAX_OUTPUT_TOKENS (a server-level cap the route honours) is passed on.
-for unsupported in NINFER_CONTEXT_STORE=/tmp/store NINFER_CONTEXT_STORE_MAX_GIB=4 NINFER_HOST_CONTEXT_MIB=4096 \
-    NINFER_HOST_CACHE_PERCENT=50 NINFER_HOST_CACHE_RESERVE_MIB=1024 NINFER_HOST_CACHE_MAX_MIB=4096 \
-    NINFER_CONTEXT_NVME_MIB=4096 NINFER_AUTO_HOST_CACHE=on NINFER_MLP_A8_DECODE=on NINFER_NUMERIC_TRIPWIRE=on; do
-  expect_exit 2 "NemoChonk $unsupported" clear_env "${serve_env[@]}" "$unsupported" "$root/run.sh" nemochonk
-done
-recorded="$(record nemochonk_knobs NINFER_AUTO_HOST_CACHE=off NINFER_MLP_A8_DECODE=off NINFER_NUMERIC_TRIPWIRE=off \
-  NINFER_MAX_OUTPUT_TOKENS=4096 -- nemochonk)"
-expect_options 'NemoChonk off-switches and output cap' "$recorded" "${nemochonk_common[@]}" --max-concurrency 4 \
-  --max-context 32768 --kv-capacity 32768 --max-output-tokens 4096
-expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
+# Every option of profiles/launcher-flags.txt reaches the server when its variable is set.
+if grep -vE '^(#.*|(value|preset|switch|setting|prefer|prefer-switch) [a-z0-9-]+)?$' "$root/profiles/launcher-flags.txt" >&2; then
+  printf 'profiles/launcher-flags.txt: the lines above are not "value|preset|switch|setting|prefer|prefer-switch OPTION"\n' >&2; exit 1
+fi
+flag_env=() flag_words=()
+while read -r kind flag; do
+  name="NINFER_${flag^^}"; name="${name//-/_}"
+  case "$kind" in
+    switch|setting) flag_env+=("$name=on"); flag_words+=("--$flag") ;;
+    prefer) flag_env+=("$name=x-$flag"); flag_words+=(--prefer "$flag=x-$flag") ;;
+    prefer-switch) flag_env+=("$name=on"); flag_words+=(--prefer "$flag") ;;
+    value|preset)
+      value="x-$flag"
+      [[ "$flag" != ngram-volume ]] || value="$tmp/qwen4_35b_a3b_q8_0.ngram"
+      flag_env+=("$name=$value"); flag_words+=("--$flag" "$value") ;;
+  esac
+done < "$root/profiles/launcher-flags.txt"
+(( ${#flag_env[@]} >= 50 )) || { printf 'only %s launcher options read\n' "${#flag_env[@]}" >&2; exit 1; }
+adds "${flag_words[@]}" : "${flag_env[@]}"
 
-# A desktop holding VRAM can leave too little for the default context, and the tuned profile is
-# meant to start anyway: its context is a ceiling the server fits to the free memory
-# (--fit-context, with the floor below which it refuses). A context the caller chose is theirs, and
-# NINFER_FALLBACK=off turns the fit off. The reference profiles are fixed shapes.
-expect_flags '27B default fits its context' "$(record fit -- qwen38-27b)" \
-  '--max-context 262144 --kv-capacity 262144' '--fit-context 32768'
-expect_flags '35B default fits its context' "$(record fit35 -- qwen36-35b-a3b)" '--fit-context 32768'
-refuse_flag '27B NINFER_CONTEXT' "$(record fit_context NINFER_CONTEXT=131072 -- qwen38-27b)" '--fit-context'
-refuse_flag '27B NINFER_KV_CAPACITY' "$(record fit_kv NINFER_KV_CAPACITY=300000 -- qwen38-27b)" '--fit-context'
-refuse_flag '27B NINFER_FALLBACK=off' "$(record fit_off NINFER_FALLBACK=off -- qwen38-27b)" '--fit-context'
-refuse_flag '27B int8' "$(record fit_int8 -- qwen38-27b int8)" '--fit-context'
-refuse_flag '27B c8' "$(record fit_c8 -- qwen38-27b c8)" '--fit-context'
-banner="$(clear_env NINFER_SERVER="$tmp/ninfer-serve" NINFER_TEST_ARGS="$tmp/unused.args" \
-  NINFER_MODEL_DIR="$tmp" "$root/run.sh" qwen38-27b)"
-[[ "$banner" == *'context up to 262144'* ]] || {
-  printf 'run.sh banner does not say the context is a ceiling: %s\n' "$banner" >&2
-  exit 1
+# Options with launcher logic of their own, and the kinds that can turn a tuned setting off.
+adds --max-context 65536 --max-concurrency 4 : NINFER_CONTEXT=65536 NINFER_CONCURRENCY=4
+adds --ngram-draft-tokens 15 : NINFER_NGRAM=on
+adds --no-ngram-draft-tokens : NINFER_NGRAM=off
+adds --no-fit-context : NINFER_FALLBACK=off
+adds : NINFER_FALLBACK=on
+adds --host-context-mib 0 : NINFER_PREFIX_CACHE=off NINFER_CONTEXT_STORE=/s NINFER_CONTEXT_STORE_MAX_GIB=4
+adds --prefer spec=none : NINFER_SPEC=none NINFER_DRAFT_TOKENS=5
+adds : NINFER_MODEL_SUSPEND=off
+adds --no-vision : NINFER_VISION=off
+adds --vision : NINFER_VISION=on
+adds --no-min-p --no-presence-penalty : NINFER_MIN_P=default NINFER_PRESENCE_PENALTY=default
+adds : NINFER_CORS=off
+adds --chat-template '/t/a b;$(x)&"q".jinja' : NINFER_CHAT_TEMPLATE='/t/a b;$(x)&"q".jinja'
+adds --graft 'v=/v/a b,c.gguf' --graft other=/v/o.gguf --default-graft v : \
+  NINFER_GRAFT='v=/v/a b,c.gguf;;other=/v/o.gguf' NINFER_DEFAULT_GRAFT=v
+adds --lora 'pi=/m/pi adapted,1' --lora other=/m/o --default-lora pi : \
+  NINFER_LORA='pi=/m/pi adapted,1;;other=/m/o' NINFER_DEFAULT_LORA=pi
+adds --allowed-host gpubox.lan --allowed-host ninfer.example --allowed-host box2 : \
+  NINFER_ALLOWED_HOST='gpubox.lan, ninfer.example,,box2'
+mkdir -- "$tmp/drafter"; touch "$tmp/drafter/model.safetensors"
+run_sh NINFER_DFLASH2_DIR="$tmp/drafter" -- qwen4-35b-a3b > /dev/null
+expect_args 'Qwen4-35B drafter' "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "${tuned[@]}" --draft-model "$tmp/drafter"
+# It drafts for one request at a time.
+run_sh NINFER_DFLASH2_DIR="$tmp/drafter" NINFER_CONCURRENCY=2 -- qwen4-35b-a3b > /dev/null
+expect_args 'Qwen4-35B drafter, two lanes' "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "${tuned[@]}" --max-concurrency 2
+
+# The settings come out alone, so they can be saved to a file.
+[[ -z "$(run_sh NINFER_PRINT_SETTINGS=on -- qwen38-27b)" ]] || { printf 'run.sh printed more than the settings\n' >&2; exit 1; }
+expect_args 'print settings' "$tmp/qwen3_8_27b.ninfer" "${tuned[@]}" --print-settings
+
+# Bad input is refused, with a reason, rather than served some other way.
+expect_exit 2 'usage: run.sh' --
+expect_exit 2 'Unknown model: qwen3_8' -- qwen3_8
+expect_exit 2 'has no profile int8' -- glimmer15 int8
+expect_exit 0 'usage: run.sh' -- --help
+expect_exit 2 'NINFER_CORS must be on or off' NINFER_CORS=yes -- qwen38-27b
+expect_exit 2 'NINFER_NGRAM must be on or off' NINFER_NGRAM=yes -- qwen38-27b
+expect_exit 2 'must name an .ngram file' NINFER_NGRAM_VOLUME="$tmp/nope.ngram" -- qwen38-flash-next
+expect_exit 2 'holds no DFlash2 drafter' NINFER_DFLASH2_DIR="$tmp" -- qwen4-35b-a3b
+mkdir -- "$tmp/q4-alone"; touch "$tmp/q4-alone/qwen4_35b_a3b_q8_0_vision.ninfer"
+expect_exit 2 'Missing n-gram volume' NINFER_MODEL_DIR="$tmp/q4-alone" -- qwen4-35b-a3b
+banner="$(run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b)"
+[[ "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard#key=a%20b%2Fc'* && "$banner" == *'--profile tuned'* ]] || {
+  printf 'run.sh banner lacks the dashboard link or the command:\n%s\n' "$banner" >&2; exit 1
 }
 
-# Host retry. A machine short of RAM can fail to pin the Host context budget; the tuned profile then
-# retries with half of it, down to none. The stub refuses (with the engine's own message) until the
-# requested budget fits, and logs every attempt it is given.
-# It reads the options in force (expand.py), so a budget from the profile file counts as well.
+# Host retry. A machine short of RAM can fail to pin the tuned 8 GiB host cache; run.sh then halves it, down to none.
+# The stub refuses with the engine's own message until the size fits, and logs the size of every attempt.
 cat > "$tmp/ninfer-serve-tight" <<'TIGHT'
 #!/usr/bin/env bash
-read -ra options <<< "$(python3 -I "$NINFER_TEST_EXPAND" "$@" | tr '\n' ' ')"
-host=''; previous=''
-for argument in ${options[@]+"${options[@]}"}; do [[ "$previous" == '--host-context-mib' ]] && host="$argument"; previous="$argument"; done
-printf '%s\n' "${options[*]}" >> "$NINFER_TEST_LOG"
-if (( ${host:-0} > ${NINFER_TEST_FITS:-0} )); then
-  echo "${NINFER_TEST_FAILURE:-FATAL server failed during startup | cudaMallocHost failed to pin 8589934592 bytes}"
+host=8192; template=''
+while [[ $# -gt 0 ]]; do
+  case "$1" in --host-context-mib) host="$2" ;; --chat-template) template="+$2" ;; esac
+  shift
+done
+printf '%s ' "$host$template" >> "$NINFER_TEST_LOG"
+if [[ -n "${NINFER_TEST_FAILURE:-}" ]] || (( host > NINFER_TEST_FITS )); then
+  echo "FATAL server failed during startup | ${NINFER_TEST_FAILURE:-cudaMallocHost failed to pin 8589934592 bytes}"
   exit 1
 fi
 TIGHT
 chmod +x "$tmp/ninfer-serve-tight"
-attempts() { # attempts <fits> [NAME=value ...] -> log of every attempt; sets $ladder_status, $ladder_out
-  local fits="$1"; shift
-  ladder_log="$tmp/ladder.$RANDOM.log"; : > "$ladder_log"
-  ladder_status=0
-  ladder_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve-tight" NINFER_MODEL_DIR="$tmp" \
-    NINFER_TEST_EXPAND="$tmp/expand.py" NINFER_TEST_LOG="$ladder_log" NINFER_TEST_FITS="$fits" ${@+"$@"} "$root/run.sh" qwen38-27b 2>&1)" ||
-    ladder_status=$?
-}
-field() { # field <flag>: that flag's value on each logged attempt, space separated
-  awk -v flag="$1" '{ for (i = 1; i < NF; i++) if ($i == flag) printf "%s ", $(i + 1) } END { print "" }' "$ladder_log"
-}
-expect_eq() { # expect_eq <label> <got> <want>
-  [[ "$2" == "$3" ]] && return 0
-  printf 'run.sh retry (%s): got "%s", expected "%s"\n' "$1" "$2" "$3" >&2
+attempts() { # attempts <fits> <expected sizes> <expected status> [NAME=value ...]; leaves the output in $retry_out
+  local fits="$1" want="$2" want_status="$3" status=0 log="$tmp/retry.log"; shift 3
+  : > "$log"
+  retry_out="$(clear_env NINFER_SERVER="$tmp/ninfer-serve-tight" NINFER_MODEL_DIR="$tmp" NINFER_TEST_LOG="$log" \
+    NINFER_TEST_FITS="$fits" "$@" "$root/run.sh" qwen38-27b "${retry_profile:-tuned}" 2>&1)" || status=$?
+  [[ "$(cat -- "$log")" == "$want " && "$status" == "$want_status" ]] && return 0
+  printf 'run.sh retry (%s): got "%s" and exit %s, expected "%s" and %s\n' "$*" "$(cat -- "$log")" "$status" \
+    "$want" "$want_status" >&2
   exit 1
 }
-
-attempts 2048
-expect_eq 'host budget halves until it pins' "$(field --host-context-mib)" '8192 4096 2048 '
-expect_eq 'the context is left to the fit' "$(field --max-context)" '262144 262144 262144 '
-expect_eq 'every retry still fits its context' "$(field --fit-context)" '32768 32768 32768 '
-expect_eq 'it started, so it exits 0' "$ladder_status" '0'
-
-attempts -1
-expect_eq 'never pins: down to none, then stops' "$(field --host-context-mib)" '8192 4096 2048 0 '
-expect_eq 'never pins: reports the failure' "$ladder_status" '1'
-
-# Values the caller chose are theirs, and a switch turns the retry off: one attempt, loud failure.
-attempts 0 NINFER_HOST_CONTEXT_MIB=8192
-expect_eq 'explicit host context is not second-guessed' "$(field --host-context-mib)" '8192 '
-attempts 0 NINFER_FALLBACK=off
-expect_eq 'NINFER_FALLBACK=off' "$(field --host-context-mib)" '8192 '
-attempts -1 NINFER_AUTO_HOST_CACHE=on
-expect_eq 'auto host cache is not retried' "$(wc -l < "$ladder_log" | tr -d ' ')" '1'
-
-# Any other startup failure is not something a smaller budget fixes.
-attempts 0 NINFER_TEST_FAILURE='FATAL server failed during startup | artifact is corrupt'
-expect_eq 'other failures do not retry' "$(field --host-context-mib)" '8192 '
-
-# When not even the fit's floor fits the GPU, the server refuses and the launcher says, in plain
-# words, what to do -- once, without retrying anything.
-attempts 0 NINFER_TEST_FAILURE='FATAL server failed during startup | not enough free GPU memory to start: ...'
-expect_eq 'a GPU memory refusal does not retry' "$(field --host-context-mib)" '8192 '
-expect_eq 'a GPU memory refusal fails' "$ladder_status" '1'
-[[ "$ladder_out" == *'Close other programs that use the GPU'* ]] || {
-  printf 'run.sh gave no advice on a GPU memory refusal:\n%s\n' "$ladder_out" >&2
-  exit 1
+advises() { # advises <text>
+  [[ "$retry_out" == *"$1"* ]] || { printf 'run.sh did not advise "%s":\n%s\n' "$1" "$retry_out" >&2; exit 1; }
 }
-
-# A context the caller chose that does not fit says what to change. The automatic path's
-# "minimum ... reservation" failure uses similar words but is not the caller's choice, so it must not
-# get that advice.
-attempts 0 NINFER_TEST_FAILURE='FATAL server failed during startup | requested Engine runtime reservation requires 2443684608 bytes, but only 2004676608 bytes are available for runtime capacity'
-[[ "$ladder_out" == *'does not fit the free GPU memory'* && "$ladder_out" == *'unset NINFER_CONTEXT'* &&
-   "$ladder_out" == *'NINFER_KV_CAPACITY'* && "$ladder_out" == *'NINFER_FALLBACK'* ]] || {
-  printf 'run.sh gave no advice on a requested-context refusal:\n%s\n' "$ladder_out" >&2
-  exit 1
-}
-attempts 0 NINFER_TEST_FAILURE='FATAL server failed during startup | minimum Engine runtime reservation requires 2443684608 bytes in addition to 1073741824 bytes of automatic headroom, but only 2004676608 bytes are available'
-[[ "$ladder_out" != *'unset NINFER_CONTEXT'* ]] || {
-  printf 'run.sh blamed NINFER_CONTEXT for an automatic-sizing failure:\n%s\n' "$ladder_out" >&2
-  exit 1
-}
-
-# NINFER_CHAT_TEMPLATE plays no part in the retry, but it must still ride along on every attempt --
-# a value set once should not silently drop off a later one.
-attempts 2048 NINFER_CHAT_TEMPLATE="$tmp/custom.jinja"
-expect_eq 'chat template rides every retry' "$(field --chat-template)" \
-  "$tmp/custom.jinja $tmp/custom.jinja $tmp/custom.jinja "
-
-# The reference profiles are fixed shapes and never retry.
-ladder_log="$tmp/ladder.fixed.log"; : > "$ladder_log"
-clear_env NINFER_SERVER="$tmp/ninfer-serve-tight" NINFER_MODEL_DIR="$tmp" NINFER_TEST_LOG="$ladder_log" \
-  NINFER_TEST_EXPAND="$tmp/expand.py" NINFER_TEST_FITS=-1 "$root/run.sh" qwen38-27b c8 >/dev/null 2>&1 || true
-expect_eq 'c8 profile has no retry' "$(field --host-context-mib)" '8192 '
+attempts 2048 '8192 4096 2048' 0
+attempts -1 '8192 4096 2048 0' 1
+attempts 4096 '8192+/t.jinja 4096+/t.jinja' 0 NINFER_CHAT_TEMPLATE=/t.jinja
+# A size the caller chose is theirs, NINFER_FALLBACK=off turns the retry off, and other failures are not a size's fault.
+attempts 0 8192 1 NINFER_HOST_CONTEXT_MIB=8192
+attempts 0 8192 1 NINFER_FALLBACK=off
+attempts 0 8192 1 NINFER_AUTO_HOST_CACHE=on
+attempts 0 8192 1 NINFER_TEST_FAILURE='artifact is corrupt'
+retry_profile=c8 attempts 0 8192 1
+# A card without room gets advice in plain words, once; a context the caller chose gets different advice.
+attempts 0 8192 1 NINFER_TEST_FAILURE='not enough free GPU memory to start: ...'
+advises 'Close other programs that use the GPU'
+attempts 0 8192 1 NINFER_TEST_FAILURE='minimum Engine runtime reservation requires 2443684608 bytes'
+advises 'Close other programs that use the GPU'
+attempts 0 8192 1 NINFER_TEST_FAILURE='requested Engine runtime reservation requires 2443684608 bytes'
+advises 'does not fit the free GPU memory'
 
 # run.sh ships *inside* the release archive as well as living here, and README calls it the Linux
 # entry point. It once resolved both the server and the artifact from `dirname(script)/..` -- the
@@ -942,14 +341,13 @@ if ! grep -Fx -- "$checkout/models/qwen3_8_27b.ninfer" "$args" >/dev/null; then
 fi
 # Both layouts read the profile files beside the launcher: scripts/profiles/ here, profiles/ at the
 # archive root (package-release.sh ships them there).
-if ! grep -Fx -- "$checkout/scripts/profiles/qwen38-27b-tuned-dflash2.json" "$args" >/dev/null; then
-  printf 'run.sh did not read the checkout profile: %s\n' "$(tr '\n' ' ' < "$args")" >&2
-  exit 1
-fi
-if ! grep -Fx -- "$archive/profiles/qwen38-27b-tuned-dflash2.json" "$tmp/run.qwen38-27b.archive.args" >/dev/null; then
-  printf 'run.sh did not read the archive profile: %s\n' "$(tr '\n' ' ' < "$tmp/run.qwen38-27b.archive.args")" >&2
-  exit 1
-fi
+for home in "$checkout/scripts" "$archive"; do
+  ( cd -- "$home" && clear_env NINFER_TEST_ARGS="$args" ./run.sh qwen38-27b int8 >/dev/null )
+  if ! grep -Fx -- "$home/profiles/qwen38-27b-int8.json" "$args" >/dev/null; then
+    printf 'run.sh did not read the profile beside it: %s\n' "$(tr '\n' ' ' < "$args")" >&2
+    exit 1
+  fi
+done
 # A launcher without its profiles refuses to start, naming the file, rather than serving defaults.
 rm -r -- "$checkout/scripts/profiles"
 err="$tmp/no-profiles.err"
@@ -1084,7 +482,7 @@ for bad in '' 'qwen38-27' 'qwen3_8_27b'; do
     printf 'download-model.sh %s exited %s, expected 2\n' "${bad:-<no model>}" "$status" >&2
     exit 1
   fi
-  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs nemochonk; do
+  for key in "${models[@]}" qwen38-flash-next qwen4-35b-a3b qwen4-35b-a3b-q4-k-xl qwen4-35b-a3b-iq4-xs glimmer15-uncensored nemochonk; do
     if [[ "$usage_output" != *"$key"* ]]; then
       printf 'download-model.sh usage for %s omits %s\n' "${bad:-<no model>}" "$key" >&2
       exit 1
@@ -1465,29 +863,7 @@ run_v100_fn NINFER_PREFIX_CACHE=off || v100_fail 'NINFER_PREFIX_CACHE=off did no
 ! grep -q -- '--context-store' "$tmp/v100.args" || v100_fail 'NINFER_PREFIX_CACHE=off still passed a store'
 [[ ! -e "$v100_home/.cache/ninfer/context-store" ]] || v100_fail 'NINFER_PREFIX_CACHE=off still created the store'
 
-# run-v100.sh serves Qwen3.6-35B-A3B at two lanes with the Vision tower resident (overlay refuses at
-# startup on this model), refuses NINFER_VISION_RESIDENCY=overlay before starting, and leaves
-# NINFER_VISION=off and NINFER_CONCURRENCY to the caller.
-run_v100_35b() {
-  clear_env HOME="$v100_home" NINFER_TEST_WHO="$tmp/v100.who" NINFER_TEST_ARGS="$tmp/v100.args" \
-    NINFER_MODEL_DIR="$tmp" BUILD_DIR="$v100_tree" "$@" "$root/run-v100.sh" qwen36-35b-a3b
-}
-v100_has() { tr '\n' ' ' < "$tmp/v100.args" | grep -qF -- "$1 "; }
-run_v100_35b >/dev/null 2>&1 || v100_fail '35B-A3B did not start'
-grep -qF -- 'qwen36-35b-a3b-tuned-mtp.json' "$tmp/v100.args" || v100_fail '35B-A3B did not use the tuned MTP profile'
-v100_has '--vision --vision-residency resident' || v100_fail '35B-A3B did not keep the Vision tower resident'
-v100_has '--max-concurrency 2' || v100_fail '35B-A3B did not default to two lanes'
-v100_has '--fit-context 32768' || v100_fail '35B-A3B lost the automatic context fit'
-run_v100_35b NINFER_CONCURRENCY=3 >/dev/null 2>&1 || v100_fail '35B-A3B with NINFER_CONCURRENCY=3 did not start'
-v100_has '--max-concurrency 3' || v100_fail '35B-A3B ignored NINFER_CONCURRENCY'
-rm -f -- "$tmp/v100.args"
-if out="$(run_v100_35b NINFER_VISION_RESIDENCY=overlay 2>&1)"; then v100_fail '35B-A3B accepted overlay residency'; fi
-[[ "$out" == *'NINFER_VISION_RESIDENCY=overlay does not work'* && ! -e "$tmp/v100.args" ]] ||
-  v100_fail "35B-A3B overlay was not refused before starting: $out"
-run_v100_35b NINFER_VISION=off NINFER_VISION_RESIDENCY=overlay >/dev/null 2>&1 || v100_fail '35B-A3B text only did not start'
-! grep -q -- '--vision' "$tmp/v100.args" || v100_fail '35B-A3B NINFER_VISION=off still passed --vision'
-
-# run-v100.sh serves Qwen4-35B-A3B with run.sh's profile for it, the FP16 tensor-core route in the server's
+# run-v100.sh serves Qwen4-35B-A3B with the FP16 tensor-core route in the server's
 # environment, and Flash-Next's context store under ~/.cache/ninfer; the stub records that variable too.
 mkdir -p -- "$tmp/q4-v100"
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$NINFER_TEST_ARGS"\nprintf "%%s\\n" "${NINFER_SM70_TENSOR_CORES:-unset}" > "$NINFER_TEST_WHO"\n' \
@@ -1499,17 +875,9 @@ run_v100_q4() {
 }
 run_v100_q4 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B did not start'
 [[ "$(cat -- "$tmp/v100.who")" == 1 ]] || v100_fail 'Qwen4-35B-A3B did not turn on NINFER_SM70_TENSOR_CORES'
-grep -qF -- 'qwen4-35b-a3b-tuned.json' "$tmp/v100.args" || v100_fail 'Qwen4-35B-A3B did not use its profile'
-for want in '--spec mtp --draft-tokens 3' '--cpu-verify-misses' '--mtp-staged-drafts' '--vision' \
-            "--ngram-volume $tmp/qwen4_35b_a3b_q8_0.ngram" '--max-context 1048576' '--max-concurrency 1' \
-            "--context-store $v100_home/.cache/ninfer/context-store/qwen4-35b-a3b"; do
-  v100_has "$want" || v100_fail "Qwen4-35B-A3B did not pass $want"
-done
-for flag in --hc-int8 --hc-fused-read --moe-gate-up-registers --prefill-cpu-share --hot-embedding-rows; do
-  ! grep -qxF -- "$flag" "$tmp/v100.args" || v100_fail "Qwen4-35B-A3B was given Flash-Next's $flag"
-done
-grep -qE '"(hc-int8|hc-fused-read|moe-gate-up-registers)"' "$root/profiles/qwen4-35b-a3b-tuned.json" &&
-  v100_fail "the Qwen4-35B-A3B profile carries one of Flash-Next's expert-path switches"
+[[ "$(v100_arg_pair --context-store)" == "$v100_home/.cache/ninfer/context-store/qwen4-35b-a3b" ]] ||
+  v100_fail 'Qwen4-35B-A3B did not pass the default --context-store'
+[[ -z "$(run_v100_q4 NINFER_PRINT_SETTINGS=on 2>/dev/null)" ]] || v100_fail 'printed more than the settings'
 run_v100_q4 NINFER_SM70_TENSOR_CORES=0 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B with the tensor cores off did not start'
 [[ "$(cat -- "$tmp/v100.who")" == 0 ]] || v100_fail 'Qwen4-35B-A3B overrode NINFER_SM70_TENSOR_CORES=0'
 

@@ -104,11 +104,10 @@ ninfer_add_test(ninfer_qwen4_exp_vision_engine_real_test
   LIBRARIES ninfer_engine ninfer_model_loading ninfer_core)
 set_tests_properties(ninfer_qwen4_exp_vision_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
-# Host only: the expert cache (LFRU against the replay tool's decisions, frames, the controller and
-# the warm-start state file) and the startup memory plans (RAM ledger, VRAM sizing, control law).
+# Host only: the expert cache (frames, the controller and the warm-start state file) and the startup
+# memory plans (RAM ledger, VRAM sizing, control law).
 ninfer_add_test(ninfer_qwen4_exp_expert_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
-  NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
 # Host only: partial RAM residency's bookkeeping (--partial-ram-residency): a layer's RAM slots, the

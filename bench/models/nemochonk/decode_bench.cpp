@@ -360,7 +360,7 @@ int main(int argc, char** argv) try {
     std::fill(accepted.begin(), accepted.end(), 0);
     const nc::ResidentExperts::Stats before = resident ? resident->stats() : nc::ResidentExperts::Stats{};
     // --verify: the tokens the timed rounds run, from a checkpoint before them.
-    dsv4::ForwardCheckpoint start;
+    ninfer::models::lane_program::ForwardCheckpoint start;
     std::vector<std::int32_t> replay;
     if (args.verify != 0) {
         forward->capture(0, start);

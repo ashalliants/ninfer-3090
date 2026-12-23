@@ -86,15 +86,8 @@ void ExpertPlacement::observe(std::span<const std::int32_t> ids, std::size_t str
     std::size_t budget = options_.admissions_per_call;
     for (std::uint32_t b = 0; b < banks_; ++b) {
         if (static_cast<std::size_t>(b) * stride + count > ids.size()) { throw std::invalid_argument("nemochonk expert placement: route log too short"); }
-        group_.clear();
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::int32_t e = ids[static_cast<std::size_t>(b) * stride + i];
-            if (e < 0 || static_cast<std::uint32_t>(e) >= experts_ || seen_[static_cast<std::size_t>(e)] != 0) { continue; }
-            seen_[static_cast<std::size_t>(e)] = 1;
-            group_.push_back(b * experts_ + static_cast<std::uint32_t>(e));
-        }
+        distinct_expert_keys(ids.subspan(static_cast<std::size_t>(b) * stride, count), b, experts_, seen_, group_);
         for (const std::uint32_t key : group_) {
-            seen_[key - b * experts_] = 0;
             ++stats_.routed;
             if (in_frame(key)) { ++stats_.hits; }
             if (in_slot(key)) { referenced_[static_cast<std::size_t>(slot_of_[key])] = 1; }

@@ -136,12 +136,11 @@ scripts/download-model.sh qwen36-35b-a3b   # 21.2 GiB, resumable
 scripts/run-v100.sh qwen36-35b-a3b
 ```
 
-This serves `run.sh`'s `tuned` profile for the 35B (`scripts/profiles/qwen36-35b-a3b-tuned-mtp.json`:
-`rk4v4` KV, MTP3 with the draft head and Q4 MTP experts, FP16 GDN state, cuBLAS prefill at chunk
+This serves the tuned settings for the 35B (`rk4v4` KV, MTP3 with the draft head and Q4 MTP experts, FP16 GDN state, cuBLAS prefill at chunk
 4096) with two V100 changes: two lanes, and the Vision tower **resident** in VRAM. Overlay
-residency (`run.sh`'s default) fails at startup on this model, because an encode window needs 2,256
-MiB of evict-ranked weights and the 35B has only 1,552 MiB, so the launcher refuses
-`NINFER_VISION_RESIDENCY=overlay` before starting. Resident fits beside the full context.
+residency (the RTX 3090's setting) fails at startup on this model, because an encode window needs 2,256
+MiB of evict-ranked weights and the 35B has only 1,552 MiB, so the server refuses
+`NINFER_VISION_RESIDENCY=overlay` as it loads. Resident fits beside the full context.
 
 Checked through the launcher on master `d309f3d8e` (2026-11-25, 200 W): startup took 23 s and fitted
 the full 262,144-token context (`KV 262,144 tokens, rk4v4`, 7.2 GiB still free). A code prompt decoded at 280-290 tok/s
@@ -164,7 +163,7 @@ These are the model defaults it sets:
 | `NINFER_SPEC=mtp`, `NINFER_KV_DTYPE=int8` | 27B | MTP3 with INT8 KV: on this card it beats DFlash2 (`--draft-tokens 7`) on story, Chinese and French (71.9 / 73.5 / 78.9 tok/s against 61.5 / 41.4 / 69.0); DFlash2 with `--ngram-draft-tokens 15` wins on code (147.0 against 110.2 tok/s), thinking (116.5 against 97.0) and long structured output (190.0 against 126.1). Master `d309f3d8`, 2026-11-25, 200 W; see [Methodology and sources](#methodology-and-sources) |
 | `NINFER_MTP_COPY_OFF=1` | 27B, `--spec mtp --ngram-draft-tokens 15` | Never takes an n-gram copy round, so the flag behaves as if absent (same-binary A/B) |
 | `NINFER_MTP_COPY_MIN=n` | 27B, `--spec mtp --ngram-draft-tokens 15` | Fewest proposed tokens that make a copy round (default 4) |
-| `NINFER_VISION_RESIDENCY=resident` | 35B-A3B | Keeps the Vision tower in VRAM. `run.sh`'s overlay residency does not work for this model on the V100: the server refuses to start ("needs 2256 MiB of evict-ranked weights ... provide 1552 MiB"), so the launcher refuses `NINFER_VISION_RESIDENCY=overlay` before starting. `NINFER_VISION=off` serves text only |
+| `NINFER_VISION_RESIDENCY=resident` | 35B-A3B | Keeps the Vision tower in VRAM. Overlay residency does not work for this model on the V100: the server refuses to start ("needs 2256 MiB of evict-ranked weights ... provide 1552 MiB"). `NINFER_VISION=off` serves text only |
 | `NINFER_CONCURRENCY=2` | 35B-A3B | Two lanes sharing one 262,144-token `rk4v4` KV pool (`run.sh` gives the 3090 three) |
 | `NINFER_GGML_STAGED=0` | Flash-Next | Returns the GGML dense linears' verify GEMVs (2-8 columns) to the kernel that casts the input in every CTA, instead of the default staged route that casts it once per call: the same output, about 2% slower decode on code |
 | `NINFER_DRAFT_A8=0` | 27B, DFlash2 | Runs the DFlash2 drafter's linears on its A16 kernels instead of the default int8-activation `dp4a` route: about 9 ms slower per K = 7 round, the same acceptance on most measured prompts |
@@ -296,6 +295,10 @@ INT8 KV, greedy unless stated):
 NINFER_GRAFT="uncensored=$HOME/models/vectors/Qwen3.8-27B-refusal-cvec-GLP-49-L10-58-a1.gguf" \
 NINFER_DEFAULT_THINKING_BUDGET=2048 scripts/run-v100.sh qwen38-27b
 ```
+
+### MiniCPM5 D128 KV cache
+
+On the combined MiniCPM5 series, [`--kv-dtype k8i4`](performance.md#minicpm5-d128-kv-cache) raised decode from 103.7 to 166.5–167.0 tok/s at 6,144 input tokens on an 80-SM V100, measured before its values were stored rotated. Shorter inputs gave mixed results.
 
 ## Performance
 

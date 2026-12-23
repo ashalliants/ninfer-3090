@@ -84,7 +84,7 @@ void compare(const Rows& got, const Rows& reference, std::size_t first, const st
 
 } // namespace
 
-int main() {
+int run_checks() {
     const char* dir = std::getenv("NINFER_NANBEIGE_FIXTURE");
     if (dir == nullptr || dir[0] == '\0') {
         std::printf("SKIP: NINFER_NANBEIGE_FIXTURE is not set\n");
@@ -120,11 +120,18 @@ int main() {
     }
     check(forward.position() == static_cast<std::int32_t>(all.size()), "the position counts every token");
 
-    // Back to position 5: the rows after it are dead and the next chunk replaces them.
-    forward.rewind_to(5);
-    compare(download(forward.run(tokens.subspan(5, n - 5), 5), stream), want, n - 1, "Forward, rewound and rerun");
-    compare(download(forward.run_all_logits(tokens.subspan(n), forward.position()), stream), want, n,
-            "Forward, every position's logits");
+    // A verify call has every position's logits; the rows it does not keep are dead and the next run replaces them.
+    (void)forward.run(tokens.first(n), 0);
+    ninfer::models::lane_program::ForwardCheckpoint after_prompt;
+    forward.capture(after_prompt);
+    std::vector<std::int32_t> wrong(all.begin() + static_cast<std::ptrdiff_t>(n), all.end());
+    wrong.back() = 7;
+    (void)forward.verify(wrong, forward.position());
+    forward.keep(static_cast<std::int32_t>(wrong.size()) - 1);
+    check(forward.position() == static_cast<std::int32_t>(all.size()) - 1, "keep moves the position back to the kept tokens");
+    compare(download(forward.run(tokens.last(1), forward.position()), stream), want, all.size() - 1, "Forward, cut back and rerun");
+    forward.restore(after_prompt);
+    compare(download(forward.verify(tokens.subspan(n), forward.position()), stream), want, n, "Forward, restored, every position's logits");
 
     (void)forward.run(tokens.first(5), 0);
     compare(download(forward.run(tokens.subspan(5, n - 5), 5), stream), want, n - 1, "Forward, prompt in two chunks");
@@ -135,4 +142,14 @@ int main() {
     }
     std::printf("nanbeige forward: all checks passed\n");
     return 0;
+}
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try {
+        return run_checks();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "nanbeige forward: %s\n", error.what());
+        return 1;
+    }
 }

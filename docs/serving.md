@@ -43,12 +43,48 @@ HTTP alias override and does not select or alter model execution.
 Vision is disabled by default: its weights and Vision-specific unified-workspace extent are not
 allocated, and media requests and token-count requests fail with HTTP 400 `vision_disabled`. Add
 `--vision` when the server must accept image or video input. Speculative residency is likewise
-frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; omitting `--spec` loads no speculative backend.
+frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; `--spec none`, or omitting `--spec`, loads no speculative backend.
+The one exception is NemoChonk at `--max-concurrency 1`: without `--spec` it drafts up to two tokens a round with its MTP
+layer, which is faster and gives the same output, unless memory is too short for it (the startup log says which); `--spec none` turns that off.
 Any `--spec` also loads the optimized proposal head (`--lm-head-draft` is implied). DFlash on 35B-A3B and DFlash2 on Qwen3.8-27B can be combined
 with `--vision`; each accelerates generated-text decode after multimodal prefill, while Vision encode
 and prefill remain outside speculative acceleration. A later request cannot enable a capability
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
+
+### Tuned settings
+
+For the models this fork has measured, the server knows good settings: lanes, context, KV format, speculation, vision,
+host cache and sampling, for the card the build is for. With only a model file they are on:
+
+```bash
+./build/apps/ninfer-serve models/qwen3_8_27b.ninfer
+```
+
+- `--print-settings` prints what would be used, as a `--config` file, and exits without loading the model.
+- An option you give wins over a tuned one, and `--no-<option>` leaves a tuned one out (`--no-vision`, `--no-min-p`,
+  `--no-ngram-draft-tokens`): the server's plain default applies.
+- `--profile auto`, the default, uses them only when none of your options shapes the engine, such as `--max-concurrency`,
+  `--max-context`, `--kv-dtype`, `--spec` or `--vision`: a command line written out in full keeps meaning what it
+  says. Addresses, keys, templates, grafts, LoRAs, sampling and the context store leave them on. When they are off for
+  this reason, the startup log names the option that did it. They are also off for a model on a card its settings were
+  not measured on, and the log says so.
+- `--profile tuned` keeps them beside your options: `--profile tuned --max-concurrency 4` picks the rest to suit four
+  lanes. The launchers pass it. It also uses them on a card they were not measured on. A model without measured
+  settings is refused.
+- `--profile none` turns them off.
+- `--prefer OPTION[=VALUE]` is for settings shared by several models: `--prefer spec=mtp`, `--prefer draft-tokens=2`,
+  `--prefer model-suspend`, `--prefer sleep-idle-seconds=600`. A model that can use one gets it; any other starts without
+  it, on its own settings, and the log says what was left out and why. The option given outright wins, and is still
+  refused where the model cannot use it. It does not turn the tuned settings off. The launchers pass these four variables this way.
+- A [router](#several-models-router) that may hold several models at once starts each without them, since the settings
+  give one model the whole card. Set `profile` in a model's preset to choose.
+
+The models are Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and NemoChonk;
+[launcher profiles](maintainer/launcher-profiles.md) has the values and the measurements. Measured on one card only:
+Glimmer, NemoChonk (RTX 3090), the 27B's NVFP4 QAD build and Qwen4-35B-A3B's Q8_0 build (Tesla V100). Qwen4-35B-A3B's
+4-bit builds get their model cards' commands on the RTX 3090, with DFlash2 when its drafter is in
+`qwen4-35b-a3b-dflash2/` beside the model.
 
 ### Options from a file
 
@@ -87,12 +123,11 @@ leading dashes, so a setup can be kept in a file and started the same way each t
 - `api-key` is refused in the file: a secret belongs on the command line or in the launcher's
   environment, not in a file that is copied and shared. A file cannot name another (`config`), and
   one `--config` is accepted per command line.
-- The launchers' profiles are such files: `scripts/profiles/` (`profiles/` in a release archive);
-  [launcher profiles](maintainer/launcher-profiles.md) says what each holds.
+- The launchers' `int8` and `c8` sets are such files, in `scripts/profiles/` (`profiles/` in a release archive).
 - A switch the file turns on can be turned off from the command line only where its `no-` flag
-  exists (`--no-models-autoload` against `"models-autoload": true`). Where none exists, the attempt
-  fails rather than leaving the switch on: `--no-vision` against `"vision": true` stops startup with
-  `FILE: "vision" is set and has no command-line override`. Edit the file, or use another one.
+  exists (`--no-models-autoload` against `"models-autoload": true`, `--no-vision` against `"vision": true`). Where none
+  exists, the attempt fails rather than leaving the switch on: `--no-cors` against `"cors": true` stops startup with
+  `FILE: "cors" is set and has no command-line override`. Edit the file, or use another one.
 - In router mode the file's options are part of the command line passed on to every model, so they
   win over a preset's sections as the command line does, and the router's own options
   (`models-dir`, `models-max`, ...) may be given in it too.
@@ -833,14 +868,26 @@ store never needs it whole in RAM:
 - **Copied out while requests run.** An idle session written while other requests run, a write-on-evict
   and a shared prefix written mid-traffic are copied into RAM for the background writer, as before.
   What the writer holds (queued images, the one it is writing and the buffer it keeps for the next) is
-  capped by `--context-store-buffer-mib`. Every image is sized before it is copied, and one that would go past it is not copied out: an idle
+  capped by `--context-store-buffer-mib` (no cap by default on models other than Qwen3.8-Flash-Next and Qwen4, which
+  cannot stream a session that is over it; v0.26.0 and v0.27.0 capped them at 2 GiB). Every image is sized before it is copied, and one that would go past it is not copied out: an idle
   session waits and is streamed once the server is idle, an evicted one is recomputed if it comes back
-  (`ninfer_context_store_buffer_refusals_total`). Qwen3.8-Flash-Next and Qwen4 plan the budget in their RAM
+  (`ninfer_context_store_buffer_refusals_total`), and shorter sessions behind it are still written. The copy
+  runs on the engine's worker while every lane waits, so while requests run, idle and shared-prefix copies take at
+  most a fifth of its time. Qwen3.8-Flash-Next and Qwen4 plan the budget in their RAM
   ledger before the n-gram table takes what is left (`context store: ... GiB of RAM for images waiting
   for the disk` at start-up), so it is never taken from memory the server counted on. Before the cap, the
   writer could hold several such images at once (its queue, the one being written and a spare buffer):
   on a 60 GB V100 box serving one 300-370K-token agent conversation, the server's heap grew by about
   17 GB beyond its plan and the kernel killed it.
+- **`--context-store-memory-mib N`** (default 16384) is the most RAM the store holds while serving, on
+  top of the host cache: sessions on their way to the disk, sessions being read back, and the buffers
+  kept for the next of either. Each copy is charged before it is made and must also leave the machine 1 GiB
+  (except the writer's copies on Qwen3.8-Flash-Next and Qwen4, whose RAM ledger keeps that memory). An evicted session that does
+  not fit is recomputed if it comes back; a read waits for memory at most as long as the prefill it
+  saves. With a bucket a read counts the chunks it may download too, up to 768 MiB. A 150K-token session of the 27B is about 3 GB and a 240K one about 4.5 GB. In a rented
+  container that shows more memory than its share of the machine, set it so that this and
+  `--host-cache-max-mib` together stay inside the share. Restoring at start-up and the last writes at
+  shutdown hold one session at a time besides.
 - **`--context-store-quiet-seconds N`**: nothing is written in the background until the server has run
   no request for N seconds; then sessions and shared prefixes are streamed. Write-on-evict is off, and
   nothing is ever copied out for the writer while requests run, so no RAM is held for it (the ledger
@@ -883,7 +930,14 @@ reader runs out of the admission order but without holding up other requests, fo
 `--context-store-restore-seconds` or the request's queue deadline. The image is then rebuilt in the
 Host tier, giving up the cache's lowest-ranked Host contents if it needs the room (never another
 waiting request's chosen source), and the request resumes from it instead of prefilling the
-difference. A stored conversation that cannot be read, does not fit or misses its deadline is a miss,
+difference. When other requests hold the room, the request goes on waiting while they run, instead of
+prefilling a conversation that has already been read: until they give it back, and at most as long as
+the prefill would take, from what the cache has by then, within the same limits. It does not wait for room that cannot come (an image
+larger than the Host tier, or no other request to give room back). A conversation still waiting to be
+written is read from the writer's memory, and one replaced by its newer image before it was read is
+looked up again. A waiting request whose source is evicted before its turn consults the store again
+too, rather than prefilling what it lost. The limit covers
+all of a request's reads together. A stored conversation that cannot be read, does not fit or misses its deadline is a miss,
 and the request is prefilled as without the store. A read counts as a hydration only if the
 admission actually resumes from it. On the 27B on an RTX 3090, a 7.8k-token conversation (an
 856 MB image) read back from a warm file cache in about 1.5 s gave a first token after 1.6 s, against
@@ -951,8 +1005,8 @@ were written under another model, configuration or store format` says so. The `n
 [Metrics](#metrics)) report size, writes, bytes reused, what was restored at start-up and how long it
 took. A background write is skipped while any request is waiting, binding, prefilling or replaying,
 and the background queue holds at most two images, so a slow disk does not hold up requests; an
-evicted conversation is queued while less than 4 GiB waits (always into an empty queue), in ordinary
-memory, so its bytes outlive the Host copy the eviction releases until the writer has stored them.
+evicted conversation is queued while less than 4 GiB waits (always into an empty queue), or up to 16 GiB
+while the machine keeps 8 GiB of RAM free, in ordinary memory, so its bytes outlive the Host copy the eviction releases until the writer has stored them.
 Taking the image itself (copying a conversation out of the GPU or the Host tier) is a single step of
 the Engine worker, so a request that arrives during it waits for that copy: at eviction it adds to
 the admission that needed the room (`ninfer_context_store_eviction_export_seconds_total` counts
@@ -1477,7 +1531,7 @@ server restarts.
 | `ninfer_context_store_corrupt_by_reason_total{reason}` | `_corrupt_total` by what was found: `startup` (a chunk missing when the store opened, with no bucket to fetch it from), `manifest` (a manifest that does not describe its session), `chunk` (a chunk whose bytes do not match, with no bucket to repair it), `remote` (the bucket's copy missing or damaged too) |
 | `ninfer_context_store_restored_sessions`, `_restored_bytes`, `_restore_seconds` | gauges: what start-up restored into the cache, and how long it took |
 | `ninfer_context_store_hydrations_total`, `_hydrated_tokens_total`, `_hydration_failures_total`, `_hydration_seconds_total` | stored sessions read back for a request, the prompt tokens that saved, failures (the request was prefilled, or its admission did not use what was read) and the time requests waited for the reads, failed ones included |
-| `ninfer_context_store_hydration_failures_by_reason_total{reason}` | `_hydration_failures_total` by reason: `load_miss` (the store could not read the session back: gone, damaged, or the bucket failed), `deadline` (the read, or the download before it, did not finish in the request's wait), `host_capacity` (the Host tier could not make room), `host_geometry` (room was made but the session's states found no contiguous Host extents), `adopt` and `not_candidate` (imported, but the cache could not take it or did not offer it to the request), `unused_at_admission` (the request was admitted from something shallower), `invalid_image` (written under another model or configuration), `exception` (anything else that failed during the import). Each failure is also logged as a warning: `context store hydration failed \| <id> \| <reason> \| <size> \| resume at <tokens> \| waited <ms>` |
+| `ninfer_context_store_hydration_failures_by_reason_total{reason}` | `_hydration_failures_total` by reason: `load_miss` (the store could not read the session back: gone, damaged, or the bucket failed; the request then looks for another image), `deadline` (the read, or the download before it, did not finish in the request's wait), `host_capacity` (the Host tier could not make room, within the wait when room could still come), `host_geometry` (room was made but the session's states found no contiguous Host extents), `adopt` and `not_candidate` (imported, but the cache could not take it or did not offer it to the request), `unused_at_admission` (the request was admitted from something shallower), `invalid_image` (written under another model or configuration), `exception` (anything else that failed during the import). Each failure is also logged as a warning: `context store hydration failed \| <id> \| <reason> \| <size> \| resume at <tokens> \| waited <ms>` |
 | `ninfer_context_store_shared_writes_total`, `_shared_export_seconds_total` | public shared prefixes written to the store, and the Engine worker time spent copying them out |
 | `ninfer_context_store_idle_writes_total`, `_idle_export_seconds_total` | conversations written in the background once idle (`--context-store-idle-seconds`), and the Engine worker time spent copying them out |
 | `ninfer_context_store_eviction_writes_total`, `_eviction_export_seconds_total` | conversations queued for the store as the cache evicted them, and the Engine worker time spent copying them out |
@@ -2823,7 +2877,8 @@ are bit-for-bit those of a server with no vector. With no `--graft`, nothing cha
 ## LoRA adapters
 
 `--lora NAME=PATH` loads a [PEFT](https://github.com/huggingface/peft) LoRA adapter for the dense
-Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Qwen3.6-35B-A3B
+Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Muse Glimmer 1.5
+([its targets](#lora-on-muse-glimmer-15)), for Qwen3.6-35B-A3B
 ([its targets](#lora-on-qwen36-35b-a3b)) and for Qwen3.8-Flash-Next and the Qwen4 models such as
 Qwen4-35B-A3B ([their own targets](#lora-on-qwen38-flash-next-and-qwen4), the output head
 included). `PATH` is the adapter
@@ -2881,7 +2936,8 @@ adapted request replays the ordinary graphs and is bit-for-bit that of a server 
 An adapted round's output is bit-for-bit the same with `--no-cuda-graph`. The second set costs
 startup time and device memory: on a V100 (27B, MTP3, two lanes, 32K or 128K context) graph
 preparation takes 0.74 s instead of 0.51 s and the graphs hold 28 MiB instead of 12 MiB; the
-memory plan charges the second set like the first (about 0.17 GiB more reserved). In a round
+memory plan charges 16 MiB for each graph class of the second set on a dense model, and as much as the
+first set on Qwen3.6-35B-A3B, where it has not been measured. In a round
 that mixes adapted and base requests, the base requests take the adapted FFN route (the update
 itself skips them), as they did before; their tokens matched the base model's in the tests but are
 not guaranteed bit-for-bit. Prefill always runs eagerly.
@@ -2911,6 +2967,36 @@ template is byte-identical to the official Qwen3.8-27B one (NInfer's template is
 and its tokenizer has the same vocabulary, merges and added tokens. That adapter was trained with
 thinking off, so serve it with `--no-thinking` or send
 `"chat_template_kwargs": {"enable_thinking": false}`.
+
+### LoRA on Muse Glimmer 1.5
+
+The supported targets are `q_proj`, `k_proj`, `v_proj`, `o_proj` and `mlp.down_proj`. The update joins the
+projection's output before Glimmer's post-norm. `gate_proj` and `up_proj` are refused at startup: they run
+inside the fused SwiGLU kernel. The published uncensoring adapters edit only `o_proj` and `down_proj`.
+
+`run glimmer15-uncensored` (after `download-model glimmer15-uncensored`) loads
+[grumd0's rank-1 adapter](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) as
+`uncensored` and applies it to every request that names no LoRA. `"lora": ""` gets the original model. The
+same by hand:
+
+```bash
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --lora uncensored=/models/glimmer15-uncensored-lora \
+    --default-lora uncensored
+```
+
+Measured on an RTX 3090 (2026-12-23, Windows, 315 W limit, the launcher's profile, one request, greedy):
+
+- **Original model:** with the adapter loaded, `"lora": ""` gave the same text as a server without it on
+  three of three prompts (DFlash2, up to 768 tokens).
+- **Refusals:** a small check, not a benchmark. The original refused two of three prompts with DFlash2 and
+  all three with `NINFER_SPEC=none`; with the adapter it answered all three both times. The adapter's
+  author reports 6 refusals in 100 AdvBench prompts, from 100, on the NVFP4 checkpoint it was made for.
+- **Speed:** without speculation, 47.1 to 47.5 tok/s with the adapter against 48.7 to 48.9 without
+  (768 tokens of code, three runs each, whole request). With DFlash2, 184.7 to 192.6 tok/s with it, 190.1 to
+  217.4 for `"lora": ""` on the same server, and 217.5 to 217.9 on a server without the adapter.
+- **Context:** the same as without the adapter: 65,536 tokens with DFlash2 (1.63 GiB left free).
+- **Prefix cache:** the adapter and the original model never share cached context, and each reuses its own
+  (584 prompt tokens on the next turn of a test conversation).
 
 ### LoRA on Qwen3.6-35B-A3B
 
@@ -3265,7 +3351,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--allowed-host NAME` | one more name the [Host check](#host-and-origin-checks) of a server without `--api-key` accepts; a host name or address without a scheme, port or wildcard; repeatable | none |
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name`, or architecture name |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
-| `--kv-value-means auto\|off\|FILE` | centre the values of an `rk8v4`/`rk4v4` cache on a calibrated per-channel mean, which the attention output adds back: exact apart from rounding, and it takes Qwen3.8-27B's `rk4v4` from +0.207% to +0.134% perplexity against `int8` (`rk8v4` +0.148% to +0.076%; Qwen3.6-35B-A3B `rk4v4` +0.366% to +0.236%; Inkling-2-Mini's `rk8v4` / `rk4v4` global rings lose 14% / about 2% of their KLD against FP16 rings) at the same size. `auto` uses the means shipped for those three models and leaves every other model, format, and multi-GPU run uncentred; `off` stores values as they are; a path loads a file from `ninfer-perplexity --write-kv-value-means`. Context-store images record the means, so images from another setting are misses. See [KV value centring](maintainer/kv-value-centring.md) | `auto` |
+| `--kv-value-means auto\|off\|FILE` | centre the values of an `rk8v4`/`rk4v4` cache on a calibrated per-channel mean, which the attention output adds back; the Qwen models also rotate what is left and rotate the output back, Inkling-2 does not: exact apart from rounding, and it takes Qwen3.8-27B's `rk4v4` from +0.207% to +0.116% perplexity against `int8` (`rk8v4` +0.148% to +0.060%; Qwen3.6-35B-A3B `rk4v4` +0.366% to +0.236%, measured before the rotation; Inkling-2-Mini's `rk8v4` / `rk4v4` global rings lose 14% / about 2% of their KLD against FP16 rings) at the same size. `auto` uses the means shipped for those three models and leaves every other model, format, and multi-GPU run uncentred; `off` stores values as they are; a path loads a file from `ninfer-perplexity --write-kv-value-means`. Context-store images record the means, so images from another setting are misses. See [KV value centring](maintainer/kv-value-centring.md) | `auto` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context`. Inkling-2 with `--max-concurrency` above 1: above `--max-context` (or `auto`) its lanes share one KV page pool instead of a ring each | `8192` |
 | `--fit-context MIN` | treat `--max-context` as a ceiling: start at the largest context (multiple of 1,024, KV pool equal to it) that fits free GPU memory less 256 MiB (`--vram-headroom-mib N` changes the 256), never below `MIN`; requires `--kv-capacity` unset or equal to `--max-context` | off |
 | `--max-concurrency N` | resident execution lanes; valid range `1..8`, up to `16` on Inkling-2 and on Qwen3.6-35B-A3B with a quantised KV cache and no drafting above eight requests | `1` |
@@ -3289,14 +3375,14 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--request-log-lossy-detail` | add `kept_runs` (the kept offsets) to `request_done.lossy_prefill`; experimental, for the lossy sweep | off |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--kv-dtype bf16\|int8\|fp8\|rk8v4\|rk4v4\|nvfp4\|k8v4\|fp16\|fp32` | KV-cache storage. `rk8v4` is opt-in RotorQuant and `rk4v4` opt-in Lloyd-Max 4-bit keys; all seven are accepted on this fork's sm_86/sm_89 targets. A **per-layer spec** (opt-in, lossy; Qwen3.5-family models) such as `rk4v4x12,int8x4` gives each full-attention layer its own INT8-family format, runs of `FORMATxCOUNT` (`int8`, `rk8v4`, `rk4v4`) in model order that must cover every full-attention layer, the MTP layer staying `int8`; on Qwen3.8-27B `rk4v4x12,int8x4` halves `rk4v4`'s perplexity penalty for 22% more KV and `rk4v4x4,int8x12` matches `int8` in 12% less (see [the README](../README.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in)). Inkling-2 keeps its own KV rings and takes only `fp16` (the default: **lossy**, at the noise floor of an FP32 reordering, half the bytes of FP32 so 256K context fits on a 32 GB card at a prefill chunk of 1024 without `--spec dspark` and `--vision`; with both it fits at a chunk of 256, the drafter windowed to 16384 positions and reading the target's head, see [the Inkling-2 notes](maintainer/inkling2-model.md#context-with-dspark-and-vision)) or `fp32` (the exact FP32 program, for reproduction; about half the context: it also selects `--prefill-math fp32` unless `--prefill-math tc` is given, which is not exact); see [the Inkling-2 notes](maintainer/inkling2-model.md#fp16-kv-rings). Inkling-2 also takes `int8`, `rk8v4` and `rk4v4` as **lossy, opt-in** low-bit global rings (the sliding rings stay FP16; one request at a time): they free 3968, 4928 and 5952 MiB at 262,144, enough for DSpark's Q8 head and whole-context window beside `--vision`, and decode 11% faster at 100K and 17-18% at 200K, at a KLD from FP16 of 1.06x (`int8`), 2.0x and 2.8x (`rk4v4`) the FP32 noise floor; prefill past 100K is 5-8% slower. See [the Inkling-2 notes](maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in). `fp16` and `fp32` are Inkling-2 only | `bf16` (Inkling-2: `fp16`) |
+| `--kv-dtype bf16\|int8\|fp8\|rk8v4\|rk4v4\|nvfp4\|k8v4\|k8i4\|fp16\|fp32` | KV-cache storage. `rk8v4` is opt-in RotorQuant and `rk4v4` opt-in Lloyd-Max 4-bit keys; the lossy option `k8i4` requires the [128,32,2] attention profile and stores unrotated INT8 keys with FP16 scales per 64 elements and packed INT4 Hadamard-rotated values with FP16 scales per 32. It cannot be mixed in a per-layer spec. A **per-layer spec** (opt-in, lossy; Qwen3.5-family models) such as `rk4v4x12,int8x4` gives each full-attention layer its own INT8-family format, runs of `FORMATxCOUNT` (`int8`, `rk8v4`, `rk4v4`) in model order that must cover every full-attention layer, the MTP layer staying `int8`; on Qwen3.8-27B `rk4v4x12,int8x4` halves `rk4v4`'s perplexity penalty for 22% more KV and `rk4v4x4,int8x12` matches `int8` in 12% less (see [the README](../README.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in)). Inkling-2 keeps its own KV rings and takes only `fp16` (the default: **lossy**, at the noise floor of an FP32 reordering, half the bytes of FP32 so 256K context fits on a 32 GB card at a prefill chunk of 1024 without `--spec dspark` and `--vision`; with both it fits at a chunk of 256, the drafter windowed to 16384 positions and reading the target's head, see [the Inkling-2 notes](maintainer/inkling2-model.md#context-with-dspark-and-vision)) or `fp32` (the exact FP32 program, for reproduction; about half the context: it also selects `--prefill-math fp32` unless `--prefill-math tc` is given, which is not exact); see [the Inkling-2 notes](maintainer/inkling2-model.md#fp16-kv-rings). Inkling-2 also takes `int8`, `rk8v4` and `rk4v4` as **lossy, opt-in** low-bit global rings (the sliding rings stay FP16; one request at a time): they free 3968, 4928 and 5952 MiB at 262,144, enough for DSpark's Q8 head and whole-context window beside `--vision`, and decode 11% faster at 100K and 17-18% at 200K, at a KLD from FP16 of 1.06x (`int8`), 2.0x and 2.8x (`rk4v4`) the FP32 noise floor; prefill past 100K is 5-8% slower. See [the Inkling-2 notes](maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in). `fp16` and `fp32` are Inkling-2 only | `bf16` (Inkling-2: `fp16`) |
 | `--dense-q8 head\|all` | Inkling-2 only. **Lossy**, opt-in: the output can differ from the default's, token for token. Re-encodes the BF16 LM head (`head`) or the head and every attention projection (`all`) to 8 bits at load (the artifact is unchanged). The default keeps the BF16 weights, exact; see [the Inkling-2 notes](maintainer/inkling2-model.md#dense-8-bit-re-encoding) for the measured KLD and speed | off (BF16) |
 | `--mxfp8-experts auto\|on\|off` | Inkling-2 only. **Exact**: the output is the same, bit for bit. The artifact keeps layers 20-23's experts in BF16 (7.6 GiB); they are the checkpoint's MXFP8 values, so `on` re-encodes them at load to MXFP8 (3.9 GiB), read from the file and never uploaded as BF16. `auto` does so when the BF16 weights would leave less than 4 GiB of the GPU free: on an RTX 3090 that is what lets DSpark, vision and long context fit. A Tesla V100 (`sm_70`) always re-encodes under `auto`: its MXFP8 kernels are faster (12 chats +1.5% plain, +1.8% DSpark at 262,144) and free 3.6 GiB. Startup refuses if a value is not exactly MXFP8. See [the Inkling-2 notes](maintainer/inkling2-model.md#mxfp8-experts) | `auto` |
 | `--no-split-attention` | Inkling-2 only. Decode and DSpark verification split each attention column's keys into blocks of 256 by default (FP32, but the softmax sums run in another order, so the last bits differ past 256 visible keys; 1.4x decode at 1K context, 2.4x at 16K). This flag keeps the single-block kernel and reproduces earlier builds bit for bit; see [the Inkling-2 notes](maintainer/inkling2-model.md#split-decode-attention) | off (split) |
 | `--prefill-math tc\|fp32` | Inkling-2 only. Prefill forwards of 64 or more columns run on the FP16 tensor cores with FP32 accumulation by default (`tc`: about five times the FP32 prefill's speed; **lossy**, at the noise floor of an FP32 reordering of the sums). `fp32` keeps the exact FP32 prefill. With `--kv-dtype fp32` the default is `fp32`; an explicit `tc` there runs the tensor cores over FP32 rings (not exact). Decode is FP32 either way; see [the Inkling-2 notes](maintainer/inkling2-model.md#tensor-core-prefill) | `tc` (with `--kv-dtype fp32`: `fp32`) |
 | `--vram-headroom-mib N` | GPU memory kept free for the desktop and other programs: the Qwen3.8-Flash-Next expert cache leaves it, and on Qwen3.8 dense models it is what `--fit-context` keeps spare (a dense model refuses the flag without `--fit-context`) | Flash-Next: 512 with a display, 256 without; `--fit-context`: 256 |
 | `--ngram-volume`, `--expert-state`, `--no-expert-state`, `--default-expert-state`, `--ram-headroom-mib`, `--expert-cache-mib`, `--shared-expert-stream`, `--mtp-constrained`, `--no-mtp-constrained`, `--mtp-joint-acceptance`, `--mtp-rows-verify`, `--ngram-prefetch`, `--gdn-head-map`, `--moe-precast-input`, `--moe-gate-up-registers`, `--moe-fused-route`, `--cpu-verify-misses`, `--prefill-cpu-share`, `--cpu-verify-workers`, `--gdn-async-commit`, `--hc-int8`, `--hc-fused-read`, `--no-hc-int8`, `--ngram-flag-wait`, `--partial-ram-residency`, `--ggml-decode-mma` | the `qwen4exp` architecture: Qwen3.8-Flash-Next and Qwen4-35B-A3B. See [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) | see there |
-| `--spec mtp\|dflash\|dflash2` | speculative backend | off |
+| `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend, or `none` | off; NemoChonk with `--max-concurrency 1`: `mtp` with 2 drafts, when memory allows |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
 | `--ngram-draft-tokens 0\|15` | Copy up to 15 tokens from earlier request text. Qwen3.5-family MTP copies only in single-request rounds. DFlash2 can copy with one or two requests. Qwen4 has separate limits for each backend. See [n-gram copy drafting](cli.md#n-gram-copy-drafting). | `0` (off) |
@@ -3364,7 +3450,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--context-store-ttl-hours N` | remove sessions unused this long; `0` keeps them until space is needed | `168` |
 | `--context-store-idle-seconds N` | write a session unused this long, and changed since it was last written, in the background; `0` writes only at shutdown | `30` |
 | `--context-store-quiet-seconds N` | write nothing in the background until the server has had no request for N seconds, then stream the sessions from the cache; no write-on-evict. Shutdown and router unloads still write; see [When the store writes, and the RAM it takes](#when-the-store-writes-and-the-ram-it-takes) | `0` (off) |
-| `--context-store-buffer-mib N` | the most RAM images waiting for the background writer may take (queued, being written, and the buffer kept for the next one); an image that does not fit is streamed once the server is idle, or (an eviction) recomputed if it comes back | Qwen3.8-Flash-Next and Qwen4: up to `2048`, as the RAM ledger spares; others `2048` |
+| `--context-store-buffer-mib N` | the most RAM images waiting for the background writer may take (queued, being written, and the buffer kept for the next one); an image that does not fit is streamed once the server is idle, or (an eviction) recomputed if it comes back. Models other than Qwen3.8-Flash-Next and Qwen4 cannot stream, so with a bound set a session larger than it is never stored | Qwen3.8-Flash-Next and Qwen4: up to `2048`, as the RAM ledger spares; others: no bound |
+| `--context-store-memory-mib N` | the most RAM the store holds while serving: sessions waiting to be written, stored sessions being read back, and spare buffers. What does not fit is not saved, or is prefilled again; see [Context store](#context-store). Set it from the RAM the server really has where a container shows a higher limit than its share. Requires `--context-store` | `16384` |
 | `--context-store-restore-seconds N` | time budget for restoring sessions at start-up (only those the directory holds; a bucket's are downloaded on request), and the longest a request waits for its stored session to be read back, a download included | `120` |
 | `--context-store-flush-seconds N` | time budget for writing sessions that are not yet stored at shutdown; a router unload writes them first within the smaller of this and 20 s | `60` |
 | `--context-store-peer DIR` | import the sessions another engine on this box keeps in its store directory, by hard link (repeatable; same volume; each engine needs its own `--context-store`); see [Two engines on one box](#two-engines-on-one-box). Requires `--context-store` | none |

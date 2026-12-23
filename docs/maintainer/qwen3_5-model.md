@@ -313,9 +313,14 @@ carries.
   the base graphs (no LoRA work; base rounds replay them unchanged) and the adapted graphs
   (`ordinary_lora_graphs`, `SpeculativeRoundFamily::lora_forward`) at the same profiles. One
   adapted graph serves any selection of its batch size. Finish runs no target layer, so both
-  Forward variants pair with the one Finish family. The graph allowance charges the adapted
-  executables like the base ones (V100, 27B MTP3, two lanes: 16 MiB measured for the adapted set,
-  12 MiB for the base set, against 172 MiB charged for each; capture 0.74 s against 0.51 s). An eager adapted round (`--no-cuda-graph`) issues the same
+  Forward variants pair with the one Finish family. On a dense model the graph
+  allowance charges 16 MiB for each adapted topology class, beside the base allowance, which already
+  covers the shared driver storage. Measured on the RTX 3090 (2026-12-23), device memory taken by the adapted
+  executables per class: DFlash2 at most 10.7 MiB on the 27B with every supported module adapted (64K
+  context, K 7 and copies) and 10.5 MiB on Glimmer (4K to 32K, one and two lanes); MTP3 9 to 10 MiB and ordinary 9 MiB
+  a lane. Base, adapter and base traffic after startup took no further memory for them. V100, 27B
+  MTP3, two lanes: 16 MiB for the whole adapted set, 12 MiB for the base set; capture 0.74 s against
+  0.51 s. MoE models still charge the adapted graphs like the base ones: none has been measured. An eager adapted round (`--no-cuda-graph`) issues the same
   launches as the graph and is bit-for-bit equal to it.
 - The request's prefix identity tag is `prefix_identity_tag(lora)`: the base tag mixed with the
   adapter digest (`LoraAdapter::digest`, FNV-1a over names, shapes, raw bytes and the scale).

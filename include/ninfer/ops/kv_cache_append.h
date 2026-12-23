@@ -81,8 +81,9 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * The indices are chosen against the group RMS and the scale is the least-squares fit of the
  * chosen codes, so the decoded key is an ordinary INT8-G64 key and the INT8 QK path consumes it.
  *
- * V uses represented BF16 source values directly as x under every profile, including rk8v4: values
- * are never rotated, so no inverse preparation is applied to the attention output. For every
+ * V uses represented BF16 source values directly as x under rk8v4 and rk4v4: this Op does not rotate
+ * them (a caller may pass prepared values, as KV value centring does, and undo that on the attention
+ * output). k8i4, k8v4 and nvfp4 rotate V here, and their attention rotates its output back. For every
  * quantized profile, K is a paired physical representation for causal Attention: its
  * implementation-owned fixed orthogonal preparation selects x, and the causal consumer applies the
  * matching private Q preparation. The transform and raw K code/scale bytes are not standalone
@@ -94,8 +95,8 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  *
  * NVFP4-G16 and K8V4 KV-cache profiles are also ported on this fork: both planes use the e2m1
  * codec (Nvfp4Group16) or an FP8 key paired with an e2m1 value plane (Fp8KeyNvfp4Value), each with
- * a raw E4M3-byte group-16 scale on their e2m1 plane(s). See d256_kv_cache_profile's KvCacheStorage
- * overload for the exact per-plane encoding.
+ * a raw E4M3-byte group-16 scale on their e2m1 plane(s). See core/paged_kv_storage.h for the exact
+ * per-plane encoding.
  */
 void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, cudaStream_t stream);
@@ -103,10 +104,10 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 /**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
- * k/v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and counts and
+ * k/v are contiguous BF16 [128,H,T,B] with H=2 or 8, positions is contiguous device I32 [T,B], and counts and
  * table_rows are contiguous device I32 [B]. For row b and i in [0,counts[b]), k/v[:, :, i, b]
  * store K and V bit-for-bit, both BF16, at logical position positions[i,b] through
- * table row table_rows[b]. The paged planes use head-major order [128,64,Nphysical,8]. No byte
+ * table row table_rows[b]. The paged planes use head-major order [128,64,Nphysical,H]. No byte
  * belonging only to the rejected physical tail [counts[b],T) is written. Inputs are unchanged,
  * and the Op neither decides nor publishes a committed frontier.
  *

@@ -326,7 +326,7 @@ int main() {
 
         // Capture at k, overwrite what follows with a different continuation, restore, finish the sequence.
         run_range(seq, 0, k);
-        ninfer::models::dsv4::ForwardCheckpoint checkpoint;
+        ninfer::models::lane_program::ForwardCheckpoint checkpoint;
         forward.capture(checkpoint);
         std::vector<std::int32_t> diverged(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(k));
         diverged.insert(diverged.end(), other.begin(), other.end());

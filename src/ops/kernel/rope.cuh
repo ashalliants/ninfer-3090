@@ -193,8 +193,9 @@ static __global__ void rope_generic_kernel(const std::int32_t* positions, std::i
     const int lane        = static_cast<int>(threadIdx.x) & 31;
     const int warp        = static_cast<int>(threadIdx.x) >> 5;
     const int block_warps = static_cast<int>(blockDim.x) >> 5;
-    for (int combined_head = warp; combined_head < q_heads + k_heads;
-         combined_head += block_warps) {
+    const int first_head = static_cast<int>(blockIdx.y) * block_warps + warp;
+    for (int combined_head = first_head; combined_head < q_heads + k_heads;
+         combined_head += static_cast<int>(gridDim.y) * block_warps) {
         const bool is_q             = combined_head < q_heads;
         const int head              = is_q ? combined_head : combined_head - q_heads;
         __nv_bfloat16* data         = is_q ? q : k;
