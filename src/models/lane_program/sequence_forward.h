@@ -21,7 +21,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 
 // The state of a sequence at one position. It belongs to the forward that captured it and is valid for as long as
 // the sequence's tokens before its position are unchanged and no call has run from an earlier position (the
@@ -146,4 +146,4 @@ public:
     [[nodiscard]] virtual std::size_t device_bytes() const noexcept = 0;
 };
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

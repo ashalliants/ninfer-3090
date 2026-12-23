@@ -12,7 +12,7 @@
 //               xf = read_ffn(streams);  streams = write_ffn(streams, dense(xf) or moe(xf, xs))   (blocks with an FFN)
 //   logits = head(read(streams[each row's last column]; readout, final_norm))  FP32 [vocab, B]
 //
-// Batched calls (dsv4::BatchedForward): a call runs T columns in B rows; row r is a contiguous run of tokens of
+// Batched calls (lane_program::BatchedForward): a call runs T columns in B rows; row r is a contiguous run of tokens of
 // the sequence in slot rows[r].slot from its next position (a decode round: B rows of one token, one per decoding
 // lane; a prefill step: one row of up to max_chunk tokens; mixed calls are allowed). Every per-token part (the
 // linears, the residual, the FFNs and experts) runs over all T columns at once; the mixers take the call's column
@@ -66,7 +66,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "models/dsv4/execution/expert_source.h"
-#include "models/dsv4/program/sequence_forward.h"
+#include "models/lane_program/sequence_forward.h"
 #include "models/nemochonk/execution/resident_experts.h"
 #include "models/nemochonk/model.h"
 
@@ -142,9 +142,9 @@ struct ForwardBytes {
 // for 16 heads of 256 and an indexer of 4 x 128; the MXFP8 codings need multiples of 32; ...).
 void check_kernel_support(const TextConfig& config);
 
-using dsv4::ForwardRow;
+using lane_program::ForwardRow;
 
-class Forward final : public dsv4::BatchedForward {
+class Forward final : public lane_program::BatchedForward {
 public:
     // `model` and `experts` must outlive the Forward. `experts` serves the model's banks in MoE-block order
     // (Model::expert_banks()) and takes top_k * limits.columns() entries a call. Allocates the state and workspace
@@ -165,8 +165,8 @@ public:
     void read_logits(std::size_t columns, std::uint32_t domain, float* host) override;
     void synchronize() override;
     [[nodiscard]] std::int32_t position(std::int32_t slot) const noexcept override;
-    void capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) override;
-    void restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) override;
+    void capture(std::int32_t slot, lane_program::ForwardCheckpoint& into) override;
+    void restore(std::int32_t slot, const lane_program::ForwardCheckpoint& from) override;
     [[nodiscard]] std::size_t device_bytes() const noexcept override;
     [[nodiscard]] std::size_t checkpoint_bytes() const noexcept override;
     // The shape of the last call (a captured decode graph is keyed by its rows).

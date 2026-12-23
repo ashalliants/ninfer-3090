@@ -10,7 +10,7 @@
 #include "models/dsv4/execution/expert_source.h"
 #include "models/dsv4/execution/forward.h"
 #include "models/dsv4/model.h"
-#include "models/dsv4/program/program.h"
+#include "models/lane_program/program.h"
 #include "ninfer/types.h"
 #include "runtime/contract/resources.h"
 
@@ -25,21 +25,21 @@ struct DeviceContext;
 namespace ninfer::runtime {
 
 struct Dsv4Instance {
-    using ModelContract = models::dsv4::RuntimeTypes;
+    using ModelContract = models::lane_program::RuntimeTypes;
     using Device        = DeviceContext;
 
     // Members are destroyed bottom to top: the Program, forward and expert source go before the
     // weights and the open artifact they read.
     std::unique_ptr<artifact::Reader> reader;
     std::unique_ptr<models::dsv4::Model> model;
-    models::dsv4::Frontend frontend;
+    models::lane_program::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
     std::unique_ptr<models::dsv4::FileExpertSource> experts;
     std::unique_ptr<models::dsv4::Forward> forward;
-    std::unique_ptr<models::dsv4::Program> program;
+    std::unique_ptr<models::lane_program::Program> program;
     // No prompt grafts: the Engine installs none for this model.
-    std::vector<models::dsv4::CheckpointHandle> external_checkpoints;
+    std::vector<models::lane_program::CheckpointHandle> external_checkpoints;
     void install_external_checkpoints() noexcept {}
 
     Dsv4Instance(std::unique_ptr<artifact::Reader> reader, std::unique_ptr<models::dsv4::Model> model, const EngineOptions& options);

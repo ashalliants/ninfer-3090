@@ -95,11 +95,11 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
                                  std::to_string(wanted.max_context) + " and --prefill-chunk " + std::to_string(wanted.prefill_chunk) +
                                  " do not fit in device memory (" + error.what() + "): lower --max-context or --prefill-chunk");
     }
-    models::dsv4::ProgramOptions program_options;
+    models::lane_program::ProgramOptions program_options;
     program_options.max_context   = wanted.max_context;
     program_options.prefill_chunk = wanted.prefill_chunk;
     program_options.token_domain  = instance->model->resources().public_token_count;
-    instance->program = std::make_unique<models::dsv4::Program>(*instance->forward, device, program_options);
+    instance->program = std::make_unique<models::lane_program::Program>(*instance->forward, device, program_options);
     program.complete();
     device.synchronize();
 

@@ -3,7 +3,7 @@
 // The Program's device side for a single-sequence forward (DeepSeek-V4.1-Flash): a one-slot BatchedForward over a
 // SequenceForward, which runs on the DeviceContext's stream. program.cpp itself has no CUDA.
 
-#include "models/dsv4/program/program.h"
+#include "models/lane_program/program.h"
 
 #include "core/device.h"
 
@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 namespace {
 
 void cuda_ok(cudaError_t error, const char* what) {
@@ -76,4 +76,4 @@ ProgramOptions on_device(ProgramOptions options, const DeviceContext& device) {
 Program::Program(SequenceForward& forward, DeviceContext& device, ProgramOptions options)
     : Program(single_sequence(forward, device), nullptr, on_device(std::move(options), device)) {}
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

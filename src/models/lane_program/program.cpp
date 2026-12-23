@@ -4,13 +4,13 @@
 // (run, read_logits, synchronize). The one-slot adapter over a SequenceForward and the constructor that takes a
 // DeviceContext are in program_device.cpp, so the lane logic builds and is tested without a GPU.
 
-#include "models/dsv4/program/program.h"
+#include "models/lane_program/program.h"
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 
 namespace {
 
@@ -894,4 +894,4 @@ std::optional<ImportedCheckpoints> Program::import_checkpoints(std::span<const s
     throw std::invalid_argument(options_.model_name + " has no context store");
 }
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

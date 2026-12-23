@@ -1,6 +1,6 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk concurrency).
 //
-// The lane logic of the Program NemoChonk and DeepSeek-V4 share (models/dsv4/program/program.h), over a fake
+// The lane logic of the Program NemoChonk and DeepSeek-V4 share (models/lane_program/program.h), over a fake
 // BatchedForward on the host: no GPU, no artifact. The fake's "model" picks each sequence's next token from the
 // tokens that sequence has run (a pure function per slot), so a lane decoded beside others must produce exactly the
 // tokens it produces alone. Checks:
@@ -20,7 +20,7 @@
 //     after them, the forward keeps what the Engine commits (less than licensed included), the budget bounds the
 //     drafts, a cancelled or discarded speculative row leaves the slot consistent, and the statistics count it.
 
-#include "models/dsv4/program/program.h"
+#include "models/lane_program/program.h"
 
 #include <algorithm>
 #include <atomic>
@@ -50,8 +50,8 @@ public:
 namespace {
 
 using namespace ninfer;
-namespace dsv4 = ninfer::models::dsv4;
-using dsv4::Program;
+namespace lp = ninfer::models::lane_program;
+using lp::Program;
 
 int failures = 0;
 
@@ -81,16 +81,16 @@ TokenId next_token(const std::vector<TokenId>& sequence) {
     return static_cast<TokenId>(h % kDomain);
 }
 
-struct FakeState final : dsv4::ForwardCheckpoint::State {
+struct FakeState final : lp::ForwardCheckpoint::State {
     std::vector<TokenId> sequence;
     std::int32_t slot = 0;
     [[nodiscard]] std::size_t device_bytes() const noexcept override { return 1000; }
 };
 
-class FakeForward final : public dsv4::BatchedForward {
+class FakeForward final : public lp::BatchedForward {
 public:
     struct Call {
-        std::vector<dsv4::ForwardRow> rows;
+        std::vector<lp::ForwardRow> rows;
         std::vector<std::vector<TokenId>> tokens;
         bool verify = false;
     };
@@ -100,7 +100,7 @@ public:
 
     [[nodiscard]] std::int32_t slots() const noexcept override { return static_cast<std::int32_t>(sequences_.size()); }
 
-    const Tensor& run(std::span<const dsv4::ForwardRow> rows) override {
+    const Tensor& run(std::span<const lp::ForwardRow> rows) override {
         if (rows.empty() || rows.size() > sequences_.size()) { throw std::invalid_argument("fake: row count"); }
         Call call;
         for (const auto& row : rows) {
@@ -140,7 +140,7 @@ public:
         return valid_[std::size_t(slot)] ? static_cast<std::int32_t>(sequences_[std::size_t(slot)].size()) : -1;
     }
 
-    void capture(std::int32_t slot, dsv4::ForwardCheckpoint& into) override {
+    void capture(std::int32_t slot, lp::ForwardCheckpoint& into) override {
         auto state      = std::make_unique<FakeState>();
         state->sequence = sequences_.at(std::size_t(slot));
         state->slot     = slot;
@@ -150,7 +150,7 @@ public:
         ++captures;
     }
 
-    void restore(std::int32_t slot, const dsv4::ForwardCheckpoint& from) override {
+    void restore(std::int32_t slot, const lp::ForwardCheckpoint& from) override {
         const auto* state = from.state_as<FakeState>();
         if (state == nullptr || state->slot != slot) { throw std::invalid_argument("fake: restore of another slot's checkpoint"); }
         sequences_.at(std::size_t(slot)) = state->sequence;
@@ -181,7 +181,7 @@ public:
         }
     }
 
-    const Tensor& verify(std::span<const dsv4::ForwardRow> rows) override {
+    const Tensor& verify(std::span<const lp::ForwardRow> rows) override {
         Call call;
         std::size_t columns = 0;
         for (const auto& row : rows) {
@@ -235,8 +235,8 @@ private:
     Tensor tensor_;
 };
 
-dsv4::ProgramOptions options(std::uint32_t chunk = 4, std::string name = "NemoChonk", std::uint32_t drafts = 0) {
-    dsv4::ProgramOptions out;
+lp::ProgramOptions options(std::uint32_t chunk = 4, std::string name = "NemoChonk", std::uint32_t drafts = 0) {
+    lp::ProgramOptions out;
     out.draft_tokens         = drafts;
     out.adaptive_drafting    = false; // speculation(): every round drafts; draft_policy() covers the choice
     out.max_context          = 256;
@@ -261,7 +261,7 @@ struct Driver {
     FakeForward& forward;
 
     struct Admitted {
-        dsv4::SequenceHandle sequence;
+        lp::SequenceHandle sequence;
         std::uint32_t reused = 0;
         std::vector<TokenId> history; // the prompt, then every committed token
     };
@@ -294,7 +294,7 @@ struct Driver {
 
     // One decode round over `lanes`; `decisions` default to one accepted, non-terminal token each.
     std::vector<TokenId> round(std::vector<Admitted*> lanes, std::vector<runtime::CommitDecision> decisions = {}) {
-        std::vector<dsv4::SequenceHandle> sequences;
+        std::vector<lp::SequenceHandle> sequences;
         std::vector<runtime::RoundBudget> budgets;
         for (auto* a : lanes) {
             sequences.push_back(a->sequence);
@@ -312,7 +312,7 @@ struct Driver {
 
     // The last token committed, then finished.
     void finish(Admitted& a) {
-        std::vector<dsv4::SequenceHandle> sequences{a.sequence};
+        std::vector<lp::SequenceHandle> sequences{a.sequence};
         std::vector<runtime::RoundBudget> budgets{{.generated_tokens_remaining = 1}};
         auto pending = program.decode(sequences, budgets);
         a.history.push_back(pending.tokens()[0]);
@@ -373,7 +373,7 @@ void batched_decode() {
     check(usage.capacity.state_slots == 4 && usage.occupied.state_slots == 3, "usage counts every lane and the occupied ones");
     check(program.memory_summary().kv_capacity == 4 * 256, "the memory summary counts every lane's context");
     check(has(refusal([&] {
-              std::vector<dsv4::SequenceHandle> twice{a.sequence, a.sequence};
+              std::vector<lp::SequenceHandle> twice{a.sequence, a.sequence};
               std::vector<runtime::RoundBudget> budgets(2, {.generated_tokens_remaining = 1});
               (void)program.decode(twice, budgets);
           }),
@@ -495,7 +495,7 @@ void cancellation_and_failure() {
 
     // A forward fault in a round releases every row's lane and forgets what they held.
     forward.fail_next = true;
-    std::vector<dsv4::SequenceHandle> rows{a2.sequence, c.sequence};
+    std::vector<lp::SequenceHandle> rows{a2.sequence, c.sequence};
     std::vector<runtime::RoundBudget> budgets(2, {.generated_tokens_remaining = 4});
     check(has(refusal([&] { (void)program.decode(rows, budgets); }), "device fault"), "the fault reaches the Engine");
     check(program.physical_usage().occupied.state_slots == 0, "every row's lane is released");
@@ -551,7 +551,7 @@ void single_lane_messages() {
               "DeepSeek-V4.1-Flash: binding on a busy lane (it serves one request at a time)",
           "the single-lane binding message is unchanged");
     d.prefill(a);
-    std::vector<dsv4::SequenceHandle> two{a.sequence, a.sequence};
+    std::vector<lp::SequenceHandle> two{a.sequence, a.sequence};
     std::vector<runtime::RoundBudget> budgets(2, {.generated_tokens_remaining = 1});
     check(refusal([&] { (void)program.decode(two, budgets); }) == "DeepSeek-V4.1-Flash: a decode round has one row (one lane)",
           "the single-lane decode message is unchanged");
@@ -571,7 +571,7 @@ void single_lane_messages() {
 // One speculative round over `lanes`, each committing all its licensed tokens unless `accept` says fewer.
 std::vector<std::vector<TokenId>> spec_round(Driver& d, std::vector<Driver::Admitted*> lanes, std::vector<std::uint32_t> accept = {},
                                              std::uint32_t budget = 100) {
-    std::vector<dsv4::SequenceHandle> sequences;
+    std::vector<lp::SequenceHandle> sequences;
     std::vector<runtime::RoundBudget> budgets;
     for (auto* a : lanes) {
         sequences.push_back(a->sequence);
@@ -653,7 +653,7 @@ void speculation() {
     forward.draft_probability = [](std::int32_t) { return 1.0F; };
 
     // A cancelled speculative row keeps its first column, so its held sequence is reused by a follow-up.
-    std::vector<dsv4::SequenceHandle> one{b.sequence};
+    std::vector<lp::SequenceHandle> one{b.sequence};
     std::vector<runtime::RoundBudget> budget{{.generated_tokens_remaining = 100}};
     auto pending = program.decode(one, budget);
     const runtime::CommitDecision cancel{.terminal = true, .cancelled = true};
@@ -666,7 +666,7 @@ void speculation() {
     check(f.history.back() == alone(follow, 1).front(), "and the reused state is right");
 
     // A discarded speculative round (abort_pending) forgets the slot's sequence: its state ran past it.
-    auto discarded = program.decode(std::vector<dsv4::SequenceHandle>{f.sequence}, budget);
+    auto discarded = program.decode(std::vector<lp::SequenceHandle>{f.sequence}, budget);
     check(program.abort_pending(std::move(discarded)).status == runtime::ConsumeStatus::Consumed, "a pending speculative round discards");
     follow = f.history;
     follow.push_back(6);
@@ -676,7 +676,7 @@ void speculation() {
     // The statistics: finish reports the request's rounds, drafts and acceptances.
     d.prefill(g);
     (void)spec_round(d, {&g});
-    std::vector<dsv4::SequenceHandle> last{g.sequence};
+    std::vector<lp::SequenceHandle> last{g.sequence};
     auto final_round = program.decode(last, budget);
     const runtime::CommitDecision terminal{.accepted_tokens = 1, .terminal = true};
     const auto committed = program.commit(std::move(final_round), std::span(&terminal, 1));
@@ -741,7 +741,7 @@ void drafting_rows() {
 // The adaptive choice over synthetic timings: the kind that measures faster runs, but for a burst of the other now and
 // then, rarer while it keeps losing; a change of content flips the choice; a burst's first rounds are not counted.
 void draft_policy() {
-    dsv4::DraftPolicy policy;
+    lp::DraftPolicy policy;
     const auto run = [&](int rounds, double spec_ms, double spec_tokens, double plain_ms, double cold_ms = 0) {
         int drafted = 0, in_a_row = 0;
         for (int i = 0; i < rounds; ++i) {

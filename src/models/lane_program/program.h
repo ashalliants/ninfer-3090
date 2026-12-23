@@ -41,9 +41,9 @@
 // context cache and the context store (a stored or shared prefix), pausing, vision, prompt grafts,
 // log-probabilities. docs/maintainer/dsv4-flash-plan.md, docs/maintainer/nemochonk-model.md ("Runtime").
 
-#include "models/dsv4/program/draft_policy.h"
-#include "models/dsv4/program/sequence_forward.h"
-#include "models/dsv4/program/prefix_reuse.h"
+#include "models/lane_program/draft_policy.h"
+#include "models/lane_program/sequence_forward.h"
+#include "models/lane_program/prefix_reuse.h"
 #include "models/host_sampling.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/graft.h"
@@ -73,7 +73,7 @@ namespace ninfer {
 struct DeviceContext;
 }
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 
 using PreparedPrompt      = qwen3_5::PreparedPrompt;
 using Frontend            = qwen3_5::Frontend;
@@ -556,29 +556,29 @@ private:
 
 // The common EngineCore is instantiated once for this model.
 struct RuntimeTypes {
-    using Frontend          = dsv4::Frontend;
-    using PreparedPrompt    = dsv4::PreparedPrompt;
-    using OutputSession     = dsv4::OutputSession;
-    using PublishedOutput   = dsv4::PublishedOutput;
-    using RequestBasePlan   = dsv4::RequestBasePlan;
-    using SequenceHandle    = dsv4::SequenceHandle;
-    using CheckpointHandle  = dsv4::CheckpointHandle;
-    using CheckpointSummary = dsv4::CheckpointSummary;
-    using SourceCandidate   = dsv4::SourceCandidate;
-    using ResumeState       = dsv4::ResumeState;
-    using ExecutionUnit     = dsv4::ExecutionUnit;
-    using ExecutionUnitKind = dsv4::ExecutionUnitKind;
-    using ContextProgress   = dsv4::ContextProgress;
-    using PendingBatch      = dsv4::PendingBatch;
-    using PrefillProgress   = dsv4::PrefillProgress;
-    using ReplayProgress    = dsv4::ReplayProgress;
-    using CommitResult      = dsv4::CommitResult;
-    using DiscardResult     = dsv4::DiscardResult;
-    using FinishResult      = dsv4::FinishResult;
-    using AbortResult       = dsv4::AbortResult;
-    using Program           = dsv4::Program;
-    using CacheSessionKey   = dsv4::PreparedSessionKey;
-    using CheckpointImage   = dsv4::CheckpointImage;
+    using Frontend          = lane_program::Frontend;
+    using PreparedPrompt    = lane_program::PreparedPrompt;
+    using OutputSession     = lane_program::OutputSession;
+    using PublishedOutput   = lane_program::PublishedOutput;
+    using RequestBasePlan   = lane_program::RequestBasePlan;
+    using SequenceHandle    = lane_program::SequenceHandle;
+    using CheckpointHandle  = lane_program::CheckpointHandle;
+    using CheckpointSummary = lane_program::CheckpointSummary;
+    using SourceCandidate   = lane_program::SourceCandidate;
+    using ResumeState       = lane_program::ResumeState;
+    using ExecutionUnit     = lane_program::ExecutionUnit;
+    using ExecutionUnitKind = lane_program::ExecutionUnitKind;
+    using ContextProgress   = lane_program::ContextProgress;
+    using PendingBatch      = lane_program::PendingBatch;
+    using PrefillProgress   = lane_program::PrefillProgress;
+    using ReplayProgress    = lane_program::ReplayProgress;
+    using CommitResult      = lane_program::CommitResult;
+    using DiscardResult     = lane_program::DiscardResult;
+    using FinishResult      = lane_program::FinishResult;
+    using AbortResult       = lane_program::AbortResult;
+    using Program           = lane_program::Program;
+    using CacheSessionKey   = lane_program::PreparedSessionKey;
+    using CheckpointImage   = lane_program::CheckpointImage;
 };
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

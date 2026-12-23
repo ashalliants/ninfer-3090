@@ -23,7 +23,7 @@
 #include <optional>
 #include <span>
 
-namespace ninfer::models::dsv4 {
+namespace ninfer::models::lane_program {
 
 struct PrefixReuse {
     std::uint32_t tokens = 0;           // positions skipped (0: run the whole prompt)
@@ -53,4 +53,4 @@ struct PrefixReuse {
     return out;
 }
 
-} // namespace ninfer::models::dsv4
+} // namespace ninfer::models::lane_program

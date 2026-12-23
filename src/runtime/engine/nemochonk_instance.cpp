@@ -117,7 +117,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
             out.slot_bytes = std::max(out.slot_bytes, bank.record_stride);
         }
         out.keys = static_cast<std::uint32_t>(banks.size()) * config.moe.experts;
-        // Only a lone request drafts (dsv4::ProgramOptions::drafting_rows): a draft graph and a verify graph per depth.
+        // Only a lone request drafts (lane_program::ProgramOptions::drafting_rows): a draft graph and a verify graph per depth.
         out.limits = {.max_context = wanted.max_context, .max_chunk = wanted.prefill_chunk, .slots = wanted.lanes, .drafts = drafts,
                       .speculation_graphs = 2 * drafts};
         const models::nemochonk::ForwardBytes forward_bytes = models::nemochonk::forward_bytes(config, out.limits);
@@ -185,7 +185,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
                                   "): lower --max-context, --max-concurrency or --prefill-chunk");
     };
     const auto make_program = [&] {
-        models::dsv4::ProgramOptions program_options;
+        models::lane_program::ProgramOptions program_options;
         program_options.max_context          = wanted.max_context;
         program_options.prefill_chunk        = wanted.prefill_chunk;
         program_options.token_domain         = instance->model->resources().public_token_count;
@@ -193,7 +193,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         program_options.checkpoints_per_lane = kNemochonkCheckpointsPerLane;
         program_options.device               = device.device;
         program_options.draft_tokens         = instance->forward->max_drafts();
-        instance->program = std::make_unique<models::dsv4::Program>(static_cast<models::dsv4::BatchedForward&>(*instance->forward), program_options);
+        instance->program = std::make_unique<models::lane_program::Program>(static_cast<models::lane_program::BatchedForward&>(*instance->forward), program_options);
     };
     // Where the routed experts live, and why: LoadSummary::notes, which the startup renderer logs once the engine is
     // ready (the product logger, docs/maintainer/logging.md).

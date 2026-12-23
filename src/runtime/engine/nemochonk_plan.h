@@ -29,7 +29,7 @@ inline constexpr std::uint32_t kNemochonkMaxLanes = 8;
 // The lanes ninfer-serve gives NemoChonk when --max-concurrency is not given: several agent sessions at once (each
 // lane's state is about 0.1 GB at the default 8,192-token context; the memory plan names the flag when they do not fit).
 inline constexpr std::uint32_t kNemochonkDefaultLanes = 4;
-// The prefix-reuse checkpoints each lane keeps (dsv4::ProgramOptions::checkpoints_per_lane). Each is one lane's GDP
+// The prefix-reuse checkpoints each lane keeps (lane_program::ProgramOptions::checkpoints_per_lane). Each is one lane's GDP
 // states (about 28 MB): the one at the last prompt's end less its last token serves a follow-up turn whose template
 // drops the reply's reasoning, the older one a retry or an edit of the turn before.
 inline constexpr std::uint32_t kNemochonkCheckpointsPerLane = 2;

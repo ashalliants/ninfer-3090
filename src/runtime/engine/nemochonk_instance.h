@@ -5,11 +5,11 @@
 // The NemoChonk model instance behind the public Engine: the artifact (kept open: the routed experts are read from
 // it), the dense weights on the device, the Qwen3.5 frontend (Tekken tokenizer, Mistral 5 chat template), the routed
 // experts (resident: every record in a VRAM frame or pinned RAM, decode rounds as CUDA graphs; or file-backed: a
-// pinned cache read on demand), the forward (one slot per lane) and DeepSeek-V4's Program over it.
+// pinned cache read on demand), the forward (one slot per lane) and the shared Program over it.
 
 #include "artifact/reader.h"
 #include "models/dsv4/execution/expert_source.h"
-#include "models/dsv4/program/program.h"
+#include "models/lane_program/program.h"
 #include "models/nemochonk/execution/forward.h"
 #include "models/nemochonk/execution/resident_experts.h"
 #include "models/nemochonk/model.h"
@@ -27,23 +27,23 @@ struct DeviceContext;
 namespace ninfer::runtime {
 
 struct NemochonkInstance {
-    // The Program, and so every type the Engine core sees, is DeepSeek-V4's (here with one lane per forward slot).
-    using ModelContract = models::dsv4::RuntimeTypes;
+    // The Program, and so every type the Engine core sees, is the shared one (models/lane_program, here with one lane per forward slot).
+    using ModelContract = models::lane_program::RuntimeTypes;
     using Device        = DeviceContext;
 
     // Members are destroyed bottom to top: the Program, forward and expert source go before the weights and the
     // open artifact they read.
     std::unique_ptr<artifact::Reader> reader;
     std::unique_ptr<models::nemochonk::Model> model;
-    models::dsv4::Frontend frontend;
+    models::lane_program::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
     std::unique_ptr<models::dsv4::FileExpertSource> experts;              // file-backed mode
     std::unique_ptr<models::nemochonk::ResidentExperts> resident_experts; // resident mode
     std::unique_ptr<models::nemochonk::Forward> forward;
-    std::unique_ptr<models::dsv4::Program> program;
+    std::unique_ptr<models::lane_program::Program> program;
     // No prompt grafts: the Engine installs none for this model.
-    std::vector<models::dsv4::CheckpointHandle> external_checkpoints;
+    std::vector<models::lane_program::CheckpointHandle> external_checkpoints;
     void install_external_checkpoints() noexcept {}
 
     NemochonkInstance(std::unique_ptr<artifact::Reader> reader, std::unique_ptr<models::nemochonk::Model> model,
