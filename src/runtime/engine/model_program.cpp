@@ -38,6 +38,7 @@ constexpr ModelTraits kQwen3_5{
     .draft_model         = false,
     .kv_value_means      = true,
     .graft_checkpoints   = true,
+    .suspends            = true,
     .kv_formats          = kEveryKvFormat,
 };
 // Its plan caps the lanes at eight. A graft is a refusal-steering vector: no KV to install.
@@ -48,6 +49,7 @@ constexpr ModelTraits kQwen4Exp{
     .draft_model         = true,
     .kv_value_means      = false,
     .graft_checkpoints   = false,
+    .suspends            = false,
     .kv_formats          = kInt8Kv,
 };
 // A graft is a per-visit ablation (models/inkling2/program/adapters.h): no KV to install.
@@ -58,6 +60,7 @@ constexpr ModelTraits kInkling2{
     .draft_model         = true,
     .kv_value_means      = true,
     .graft_checkpoints   = false,
+    .suspends            = false,
     .kv_formats          = kInkling2Kv,
 };
 constexpr ModelTraits kDsv4{
@@ -67,6 +70,7 @@ constexpr ModelTraits kDsv4{
     .draft_model         = false,
     .kv_value_means      = false,
     .graft_checkpoints   = true,
+    .suspends            = false,
     .kv_formats          = kBf16Kv,
 };
 constexpr ModelTraits kNemoChonk{
@@ -76,6 +80,7 @@ constexpr ModelTraits kNemoChonk{
     .draft_model         = false,
     .kv_value_means      = false,
     .graft_checkpoints   = true,
+    .suspends            = false,
     .kv_formats          = kBf16Kv,
 };
 // Its plan refuses more than one lane.
@@ -86,6 +91,7 @@ constexpr ModelTraits kNanbeige{
     .draft_model         = false,
     .kv_value_means      = false,
     .graft_checkpoints   = true,
+    .suspends            = false,
     .kv_formats          = kBf16Kv,
 };
 

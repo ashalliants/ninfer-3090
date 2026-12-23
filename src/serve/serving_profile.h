@@ -57,6 +57,10 @@ struct ArtifactFacts {
 // The same with what lies beside the file. Throws for a file that cannot be read.
 [[nodiscard]] std::optional<ArtifactFacts> describe_artifact(const std::filesystem::path& path);
 
+// Whether the model file, or the DFlash2 release beside it, holds the drafter --spec `method` needs. True for a method
+// that needs none, or that the option parser refuses. Throws for a file that cannot be read.
+[[nodiscard]] bool has_drafter(const std::filesystem::path& path, std::string_view method);
+
 struct ServingHost {
     bool volta           = false; // the sm_70 build
     bool windows         = false; // the desktop holds VRAM

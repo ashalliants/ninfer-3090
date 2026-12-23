@@ -10,6 +10,7 @@
 #include "product/reasoning_loop_options.h"
 #include "product/speculative_options.h"
 #include "ninfer/card_profile.h"
+#include "ninfer/engine.h"
 
 #include <nlohmann/json.hpp>
 
@@ -223,7 +224,7 @@ std::string serve_usage_text(const char* argv0) {
            "[options passed to every model]    (router mode: several models, no artifact path)\n"
            "   or: " +
            argv0 +
-           " <model.ninfer> [--profile auto|tuned|none] [--print-settings] [--config FILE] [--host H] [--port N] [--api-key KEY] "
+           " <model.ninfer> [--profile auto|tuned|none] [--print-settings] [--config FILE] [--prefer OPTION[=VALUE]]... [--host H] [--port N] [--api-key KEY] "
            "[--allowed-host NAME]... "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--fit-context MIN] "
            "[--max-concurrency N] "
@@ -289,10 +290,13 @@ std::string serve_usage_text(const char* argv0) {
            "and --no-<option> drops one (--no-vision). auto, the default, does so unless an option given shapes "
            "the engine; none never does. --print-settings prints the settings in force as a --config file, "
            "without loading the model\n"
+           "       --prefer OPTION[=VALUE] sets --spec, --draft-tokens, --model-suspend or --sleep-idle-seconds "
+           "where the model can use it (--prefer spec=mtp --prefer model-suspend) and leaves it out, with a line in "
+           "the log, where it cannot: for settings shared by several models. The option given outright wins\n"
            "       --config FILE reads options from a JSON object of flag names without dashes "
            "(\"max-context\": 65536, \"vision\": true; an array repeats a repeatable flag); the "
            "command line wins over the file, except that a repeatable flag (--graft, --lora, "
-           "--allowed-host, --context-store-peer) keeps the file's entries and adds the command line's. Not "
+           "--allowed-host, --context-store-peer, --prefer) keeps the file's entries and adds the command line's. Not "
            "--api-key\n"
            "       --default-max-tokens fixes the output budget of requests that omit a limit; "
            "unset, such a request may run to the end of its context\n"
@@ -731,6 +735,26 @@ ProfileMode parse_profile_mode(std::string_view text) {
     if (text == "tuned") { return ProfileMode::Tuned; }
     if (text == "none") { return ProfileMode::None; }
     throw std::invalid_argument("--profile takes auto, tuned or none");
+}
+
+// --prefer OPTION[=VALUE]
+struct Preference {
+    std::string option;
+    std::string value; // empty for a switch
+};
+
+Preference parse_preference(std::string_view text) {
+    const std::size_t equals = text.find('=');
+    Preference out{.option = std::string(text.substr(0, equals))};
+    if (equals != std::string_view::npos) { out.value = text.substr(equals + 1); }
+    const bool takes_value = out.option == "spec" || out.option == "draft-tokens" || out.option == "sleep-idle-seconds";
+    if (!takes_value && out.option != "model-suspend") {
+        throw std::invalid_argument("--prefer takes spec=METHOD, draft-tokens=N, model-suspend or sleep-idle-seconds=N");
+    }
+    if (takes_value == out.value.empty() || (!takes_value && equals != std::string_view::npos)) {
+        throw std::invalid_argument("--prefer " + out.option + (takes_value ? " needs a value: --prefer " + out.option + "=VALUE" : " takes no value"));
+    }
+    return out;
 }
 
 // The flag loop and the cross-checks, over the words --config expanded. `current` is the word the
@@ -1558,6 +1582,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.greedy = true;
         } else if (arg == "--profile") {
             (void)parse_profile_mode(require_value("--profile")); // applied before this loop: apply_profile
+        } else if (arg == "--prefer") {
+            (void)parse_preference(require_value("--prefer")); // applied before this loop; a router passes it on
         } else if (arg == "--print-settings") {
             options.print_settings = true;
         } else if (arg.rfind("--no-", 0) == 0 && droppable_setting(std::string_view(arg).substr(5))) {
@@ -1980,6 +2006,70 @@ std::vector<ProfileSetting> profile_settings(const std::filesystem::path& artifa
     return tuned_settings(*facts, this_host(), given.options);
 }
 
+// Takes every --prefer out of `words` (and the matching entries of a file's parallel lists).
+std::vector<Preference> take_preferences(std::vector<std::string>& words, ConfigWords* file = nullptr) {
+    std::vector<Preference> out;
+    for (std::size_t i = 0; i < words.size();) {
+        const bool value_of_another = i > 0 && takes_next(flag_kind(words[i - 1]), words, i - 1);
+        if (words[i] != "--prefer" || value_of_another) {
+            ++i;
+            continue;
+        }
+        if (i + 1 >= words.size()) { throw std::invalid_argument("--prefer needs a value"); }
+        out.push_back(parse_preference(words[i + 1]));
+        const auto cut = [&](auto& list) {
+            const auto at = list.begin() + static_cast<std::ptrdiff_t>(i);
+            list.erase(at, at + 2);
+        };
+        cut(words);
+        if (file != nullptr) {
+            cut(file->keys);
+            cut(file->values);
+        }
+    }
+    return out;
+}
+
+// The preferences the model can use and the user has not settled outright, added to `given`. `unused` says why others are left out.
+std::vector<Preference> usable_preferences(const std::filesystem::path& artifact, const std::vector<Preference>& preferences,
+                                           GivenWords& given, std::vector<std::string>& unused) {
+    std::map<std::string, std::string> wanted; // the last value of each
+    for (const Preference& preference : preferences) { wanted[preference.option] = preference.value; }
+    const auto settled = [&](const std::string& option) { return given.options.has(option) || given.options.dropped.contains(option); };
+    if (wanted.contains("spec") && settled("spec")) { wanted.erase("draft-tokens"); } // it was meant for the preferred method
+    std::erase_if(wanted, [&](const auto& entry) { return settled(entry.first); });
+    const auto leave_out = [&](const std::string& option, const std::string& why) {
+        const auto it = wanted.find(option);
+        if (it == wanted.end()) { return; }
+        unused.push_back("left out " + option + (it->second.empty() ? "" : "=" + it->second) + ": " + why);
+        wanted.erase(it);
+    };
+    if (const auto spec = wanted.find("spec"); spec != wanted.end()) {
+        const std::string method = spec->second;
+        bool drafter             = method == "dflash2" && given.options.has("draft-model");
+        try {
+            drafter = drafter || has_drafter(artifact, method);
+        } catch (const std::exception&) {
+            drafter = true; // loading the file says what is wrong with it
+        }
+        if (!drafter) {
+            leave_out("spec", "this model file has no " + method + " drafter");
+            leave_out("draft-tokens", "it was meant for " + method);
+        }
+    }
+    if (wanted.contains("model-suspend") && !artifact_supports_suspend(artifact)) {
+        leave_out("model-suspend", "this model cannot be suspended");
+        leave_out("sleep-idle-seconds", "this model cannot be suspended");
+    }
+    std::vector<Preference> out;
+    for (const auto& [option, value] : wanted) {
+        out.push_back({option, value});
+        given.options.values[option] = value;
+        if (given.shapes_engine.empty() && !keeps_tuned_settings(option)) { given.shapes_engine = "--" + option; }
+    }
+    return out;
+}
+
 } // namespace
 
 ServeOptions parse_serve_options(int argc, char** argv) {
@@ -2025,8 +2115,17 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     for (std::size_t i = 0; i < std::min(rest, raw.size()); ++i) { add(raw[i], {}); }
     std::string notice;
     std::string tuned;
+    std::vector<Preference> preferred;
+    std::vector<std::string> unused;
     GivenWords given;
     if (!help) {
+        // A router passes them on: each model answers for itself.
+        std::vector<Preference> asked;
+        if (rest == 2) {
+            asked                                = take_preferences(file.words, &file);
+            const std::vector<Preference> typed = take_preferences(command_line);
+            asked.insert(asked.end(), typed.begin(), typed.end());
+        }
         given = read_given(command_line);
         if (config) {
             GivenWords from_file = read_given(file.words);
@@ -2039,6 +2138,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             given.mode             = mode;
         }
         if (rest == 2) {
+            preferred = usable_preferences(raw[1], asked, given, unused);
             for (const ProfileSetting& setting : profile_settings(raw[1], given, notice)) {
                 add("--" + setting.option, {.file = kTunedOrigin, .key = setting.option});
                 tuned += (tuned.empty() ? "--" : " --") + setting.option;
@@ -2052,6 +2152,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     for (std::size_t i = 0; i < file.words.size(); ++i) {
         if (given.options.dropped.contains(file.keys[i])) { continue; }
         add(file.words[i], {.file = *config, .key = file.keys[i], .value = file.values[i]});
+    }
+    for (const Preference& preference : preferred) {
+        add("--" + preference.option, {});
+        if (!preference.value.empty()) { add(preference.value, {}); }
     }
     for (const std::string& word : command_line) { add(word, {}); }
 
@@ -2075,6 +2179,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     // Secret-bearing values are redacted: these are provenance only.
     options.profile_notice = std::move(notice);
     options.tuned_settings = std::move(tuned);
+    options.unused_preferences = std::move(unused);
     options.startup_argv   = redacted(raw);
     options.effective_argv = redacted(words);
     if (config) {

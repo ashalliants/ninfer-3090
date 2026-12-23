@@ -221,6 +221,8 @@ struct ServeOptions {
     std::string tuned_settings;
     // Why --profile auto left the model's tuned settings off; empty when it did not.
     std::string profile_notice;
+    // One line for each --prefer option the model cannot use, saying why.
+    std::vector<std::string> unused_preferences;
     // Where each option given came from, by flag ("--max-context"): "cli", the --config path as
     // given, "tuned settings" (--profile), or "default" for a key the file set to false. An option missing here was not given.
     std::map<std::string, std::string> setting_sources;

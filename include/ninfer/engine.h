@@ -171,6 +171,10 @@ private:
 // the artifact without loading it, for discovery that answers before a load. False for Inkling-2.
 [[nodiscard]] bool artifact_takes_video(const std::filesystem::path& artifact) noexcept;
 
+// Whether the model in `artifact` can be suspended (EngineOptions::suspend), read from the artifact without loading it.
+// True for an artifact it cannot read: loading it says what is wrong.
+[[nodiscard]] bool artifact_supports_suspend(const std::filesystem::path& artifact) noexcept;
+
 // The lanes (EngineOptions::max_concurrency) a front end should ask for when its user names none, read from the artifact
 // without loading it: 4 for NemoChonk, which batches decode across lanes; 1 for every other model, and for an
 // artifact it cannot read.

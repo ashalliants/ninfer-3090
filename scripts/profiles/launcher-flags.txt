@@ -4,6 +4,8 @@
 # "preset FLAG"   the same, and NINFER_<FLAG>=default passes --no-FLAG: not the tuned value, the model's own
 # "switch FLAG"   NINFER_<FLAG>=on passes --FLAG; off or unset passes nothing
 # "setting FLAG"  NINFER_<FLAG>=on passes --FLAG, off passes --no-FLAG: the tuned settings turn it on for some models
+# "prefer FLAG"         NINFER_<FLAG>=X passes --prefer FLAG=X: a model that cannot use it starts without it
+# "prefer-switch FLAG"  NINFER_<FLAG>=on passes --prefer FLAG; off or unset passes nothing
 #
 # <FLAG> is the flag in capitals with dashes as underscores: --log-level is NINFER_LOG_LEVEL. An unset
 # variable passes nothing, and a set one wins over the profile. `ninfer-serve --help` explains each flag.
@@ -12,8 +14,8 @@
 # What the tuned settings choose for each model
 value kv-capacity
 value kv-dtype
-value spec
-value draft-tokens
+prefer spec
+prefer draft-tokens
 value prefill-chunk
 value host-context-mib
 value vision-residency
@@ -38,7 +40,7 @@ value response-store-max-records
 value response-store-max-mib
 value context-cost-presets
 value chat-template
-value sleep-idle-seconds
+prefer sleep-idle-seconds
 value suspend-snapshot
 value suspend-weights
 
@@ -140,7 +142,7 @@ switch context-store-compress
 switch no-exit-on-engine-failure
 switch admission-fit-check
 switch progress-anchors-shared
-switch model-suspend
+prefer-switch model-suspend
 switch no-auto-resume
 switch lm-head-q4
 switch lm-head-q6

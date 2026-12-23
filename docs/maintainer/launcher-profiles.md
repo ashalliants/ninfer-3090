@@ -133,6 +133,8 @@ passes nothing. `scripts/profiles/launcher-flags.txt` lists them for both launch
 | `preset` | `X`, or `default` | `--option X`, or `--no-option`: the model's registered sampling instead of the tuned value |
 | `switch` | `on`; `off` passes nothing | `--option` |
 | `setting` | `on` or `off` | `--option` or `--no-option`: the tuned settings turn it on for some models |
+| `prefer` | `X` | `--prefer option=X`: a model that cannot use it starts without it, so one environment suits every model |
+| `prefer-switch` | `on`; `off` passes nothing | `--prefer option`, likewise |
 
 To pass a new server option through, add its line there. The launchers themselves handle `NINFER_MODEL`, `NINFER_MODEL_DIR`,
 `NINFER_SERVER`, `NINFER_HOST` (loopback by default: `0.0.0.0` publishes an unauthenticated endpoint to every network

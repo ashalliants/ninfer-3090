@@ -356,6 +356,52 @@ int tuned_profile() {
     return failures;
 }
 
+// --prefer: a setting shared by several models applies where the model can use it.
+int preferences() {
+    int failures = 0;
+    const std::vector<std::string> shared{"--profile", "tuned", "--prefer", "spec=mtp", "--prefer", "draft-tokens=2",
+                                          "--prefer", "model-suspend", "--prefer", "sleep-idle-seconds=60"};
+    const auto serve = [&](const std::string& file, std::vector<std::string> more = {}) {
+        std::vector<std::string> words{"ninfer-serve", file};
+        words.insert(words.end(), shared.begin(), shared.end());
+        words.insert(words.end(), more.begin(), more.end());
+        return parse(words);
+    };
+    const TunedArtifact moe("qwen3_5_moe_text");
+    const std::string path  = moe.entry.string();
+    const ServeOptions used = serve(path);
+    failures += check(used.speculative.backend == ninfer::SpeculativeBackend::Mtp && used.speculative.draft_tokens == 2 &&
+                          used.suspend.enabled && used.sleep_idle_seconds == 60 && used.unused_preferences.empty(),
+                      "prefer: a setting the model can use was not applied");
+    // This Glimmer file has no MTP drafter; a preference for one leaves the model's own settings.
+    TunedArtifact glimmer("muse_glimmer_text");
+    glimmer.root["components"].erase("mtp");
+    glimmer.root["components"]["dflash2"] = {{"config", {{"model_type", "unused"}}}, {"target", "text"}};
+    glimmer.write(true);
+    const ServeOptions other = serve(glimmer.entry.string());
+    failures += check(other.speculative.backend == ninfer::SpeculativeBackend::DFlash2 && other.speculative.draft_tokens == 15 &&
+                          other.unused_preferences.size() == 2 &&
+                          other.unused_preferences[0] == "left out spec=mtp: this model file has no mtp drafter",
+                      "prefer: a missing drafter did not leave the tuned one");
+    // An option given outright wins, in a file too, and a file can hold preferences.
+    failures += check(serve(path, {"--spec", "none"}).speculative.backend == ninfer::SpeculativeBackend::None,
+                      "prefer: it beat an option given outright");
+    const std::string file = config_file("prefer.json", R"({"prefer": ["draft-tokens=1", "model-suspend"], "spec": "mtp"})");
+    const ServeOptions from_file = parse({"ninfer-serve", path, "--config", file});
+    failures += check(from_file.suspend.enabled && from_file.speculative.draft_tokens == 1, "prefer: a file's preferences were lost");
+    failures += check(settings_json(used).find("prefer") == std::string::npos &&
+                          settings_json(used).find("\"model-suspend\": true") != std::string::npos,
+                      "prefer: the printed settings are not the ones in force");
+    // A router leaves the choice to each model.
+    const std::vector<std::string> passed = parse({"ninfer-serve", "--models-dir", "models", "--prefer", "spec=mtp"}).model_arguments;
+    failures += check(passed == std::vector<std::string>{"--prefer", "spec=mtp"}, "prefer: a router did not pass it on");
+    for (const char* wrong : {"vision", "spec", "spec=", "model-suspend=on"}) {
+        failures += check(refusal({"ninfer-serve", path, "--prefer", wrong}).find("--prefer") != std::string::npos,
+                          "prefer: a malformed preference was accepted");
+    }
+    return failures;
+}
+
 // The launchers' fixed profiles (scripts/profiles/, shipped in both release archives): every file there but launcher-flags.txt
 // is a JSON profile with at least one option, and every key in it is a serve option this parser
 // takes, so a typo or a renamed flag fails here instead of at a user's first start.
@@ -2624,6 +2670,7 @@ int main() {
     failures += sources_recorded();
     failures += dropped_settings();
     failures += tuned_profile();
+    failures += preferences();
     failures += config_relative_paths_follow_cwd();
     failures += config_router_model_arguments();
     failures += shipped_profiles_parse();

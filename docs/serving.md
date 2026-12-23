@@ -73,6 +73,10 @@ host cache and sampling, for the card the build is for. With only a model file t
   lanes. The launchers pass it. It also uses them on a card they were not measured on. A model without measured
   settings is refused.
 - `--profile none` turns them off.
+- `--prefer OPTION[=VALUE]` is for settings shared by several models: `--prefer spec=mtp`, `--prefer draft-tokens=2`,
+  `--prefer model-suspend`, `--prefer sleep-idle-seconds=600`. A model that can use one gets it; any other starts without
+  it, on its own settings, and the log says what was left out and why. The option given outright wins, and is still
+  refused where the model cannot use it. The launchers pass these four variables this way.
 - A [router](#several-models-router) that may hold several models at once starts each without them, since the settings
   give one model the whole card. Set `profile` in a model's preset to choose.
 
