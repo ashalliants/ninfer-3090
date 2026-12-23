@@ -1279,7 +1279,7 @@ table.
 | `--hc-int8 --hc-fused-read` | Qwen4-35B-A3B UD-IQ4_XS, every expert in VRAM (2026-12-06, A B B A, two passes, five-prompt means) | **+10.3%** plain, **+10.6%** MTP2, **+5.2%** DFlash2 + MTP | 2/2 each | win; on by default on sm_80+ where the expert cache keeps 95% of the experts beside the copies; changes output (weight-level relative RMS 2.2e-3) |
 | `--hc-int8 --hc-fused-read` | Qwen4-35B-A3B UD-Q4_K_XL, about 73% of the experts in VRAM (same method) | +2.3% plain, +0.5% MTP2, -4.0% DFlash2 + MTP | mixed | wash: the copies cost 165 expert frames; the default leaves them off here |
 
-The launchers' tuned configuration (`scripts/profiles/qwen38-flash-next-tuned.json`, plus `--mtp-joint-acceptance` and `--gdn-async-commit`, which they add with `--spec mtp`) enables every confirmed win and wash above except
+The tuned settings (`--profile tuned`, which the launchers use) enables every confirmed win and wash above except
 `--hot-embedding-rows` (a deliberate VRAM/RAM sizing tradeoff, not a speed call) and
 `--moe-fused-route` (slight negative, excluded conservatively).
 

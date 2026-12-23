@@ -52,6 +52,31 @@ and prefill remain outside speculative acceleration. A later request cannot enab
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
 
+### Tuned settings
+
+For the models this fork has measured, the server knows good settings: lanes, context, KV format, speculation, vision,
+host cache and sampling, for the card the build is for. With only a model file they are on:
+
+```bash
+./build/apps/ninfer-serve models/qwen3_8_27b.ninfer
+```
+
+- `--print-settings` prints what would be used, as a `--config` file, and exits without loading the model.
+- An option you give wins over a tuned one, and `--no-<option>` leaves a tuned one out (`--no-vision`, `--no-min-p`,
+  `--no-ngram-draft-tokens`): the server's plain default applies.
+- `--profile auto`, the default, uses them only when none of your options shapes the engine, such as `--max-concurrency`,
+  `--max-context`, `--kv-dtype`, `--spec` or `--vision`: a command line written out in full keeps meaning what it
+  says. Addresses, keys, templates, grafts, LoRAs, sampling and the context store leave them on. When they are off for
+  this reason, the startup log names the option that did it.
+- `--profile tuned` keeps them beside your options: `--profile tuned --max-concurrency 4` picks the rest to suit four
+  lanes. The launchers pass it. A model without measured settings is refused.
+- `--profile none` turns them off.
+- A [router](#several-models-router) that may hold several models at once starts each without them, since the settings
+  give one model the whole card. Set `profile` in a model's preset to choose.
+
+The models are Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and NemoChonk;
+[launcher profiles](maintainer/launcher-profiles.md) has the values and the measurements.
+
 ### Options from a file
 
 `--config FILE` reads serve options from a JSON object whose keys are the flag names without their
@@ -89,12 +114,11 @@ leading dashes, so a setup can be kept in a file and started the same way each t
 - `api-key` is refused in the file: a secret belongs on the command line or in the launcher's
   environment, not in a file that is copied and shared. A file cannot name another (`config`), and
   one `--config` is accepted per command line.
-- The launchers' profiles are such files: `scripts/profiles/` (`profiles/` in a release archive);
-  [launcher profiles](maintainer/launcher-profiles.md) says what each holds.
+- The launchers' `int8` and `c8` sets are such files, in `scripts/profiles/` (`profiles/` in a release archive).
 - A switch the file turns on can be turned off from the command line only where its `no-` flag
-  exists (`--no-models-autoload` against `"models-autoload": true`). Where none exists, the attempt
-  fails rather than leaving the switch on: `--no-vision` against `"vision": true` stops startup with
-  `FILE: "vision" is set and has no command-line override`. Edit the file, or use another one.
+  exists (`--no-models-autoload` against `"models-autoload": true`, `--no-vision` against `"vision": true`). Where none
+  exists, the attempt fails rather than leaving the switch on: `--no-cors` against `"cors": true` stops startup with
+  `FILE: "cors" is set and has no command-line override`. Edit the file, or use another one.
 - In router mode the file's options are part of the command line passed on to every model, so they
   win over a preset's sections as the command line does, and the router's own options
   (`models-dir`, `models-max`, ...) may be given in it too.
