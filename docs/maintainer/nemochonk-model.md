@@ -364,7 +364,7 @@ lanes unless `--spec mtp --draft-tokens 1-4` asks for it. Published speeds: [per
   `ninfer-cli` keeps speculation off: it answers once, and loading the bank costs more than drafting saves.
 - **Refused options** (`plan_nemochonk_options`): more than eight lanes, pausing a prefill for the queue
   (`--prefill-yield-remaining-ms`), and the rules of the single-lane route shared with DeepSeek-V4 (except
-  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec` other than `mtp`, `--draft-tokens` without it,
+  `--ram-headroom-mib`, resident mode's RAM headroom): `--spec` other than `mtp` or `none`, `--draft-tokens` without `mtp`,
   `--spec mtp` with file-backed experts (served without speculation, with a log line),
   vision, a host context cache, `--kv-dtype`, `--engram-dir`, layer slices and the other options this route would
   ignore.
