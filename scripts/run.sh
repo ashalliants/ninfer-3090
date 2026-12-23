@@ -159,27 +159,7 @@
 # (--max-concurrency, --kv-capacity, --gdn-state-fp16, ...) has its own variable above or none.
 # A variable here is appended after the profile's own arguments, so it wins over a value the profile
 # sets (the c8 profile's --device-state-slots).
-#   value:  DEVICE_STATE_SLOTS API_KEY MODEL_ID LOG_LEVEL LOG_STATS_INTERVAL_MS REQUEST_LOG_JSONL DEVICE
-#           DEFAULT_MAX_TOKENS DEFAULT_THINKING_BUDGET REASONING_EFFORT
-#           TEMPERATURE TOP_P TOP_K FREQUENCY_PENALTY SEED NGRAM_MIN_MATCH
-#           MAX_REQUEST_MIB MEDIA_CACHE_MIB MEDIA_LIVE_MIB MEDIA_PREPROCESS_THREADS VISION_MAX_MERGED
-#           RESPONSE_STORE_MAX_RECORDS RESPONSE_STORE_MAX_MIB CONTEXT_COST_PRESETS
-#           PREFILL_STALL_BUDGET_MS YIELD_LONG_PREFILL_MS PREFILL_DECODE_SHARE PREFILL_LAYER_SLICES
-#           PROGRESS_ANCHOR_TOKENS SLEEP_IDLE_SECONDS SUSPEND_SNAPSHOT SUSPEND_WEIGHTS
-#           CONTEXT_STORE_TTL_HOURS CONTEXT_STORE_IDLE_SECONDS CONTEXT_STORE_RESTORE_SECONDS
-#           CONTEXT_STORE_FLUSH_SECONDS CONTEXT_STORE_PEER_POLL_MS CONTEXT_STORE_S3_ENDPOINT
-#           CONTEXT_STORE_S3_BUCKET CONTEXT_STORE_S3_PREFIX CONTEXT_STORE_S3_REGION
-#           CONTEXT_STORE_S3_UPLOAD_DELAY_SECONDS PREFILL_ORDER HOST_PAUSE_RESERVE_MIB
-#           LOSSY_PREFILL_MIN_TOKENS (experimental; the model does not see part of a long cold
-#           prompt) and its tuning: LOSSY_PREFILL_KEEP _FILTER_LAYER _BLOCK _RECENT _HEAD
-#           _QUERY_ROWS _POOL_WINDOW _SKIP _STRATEGY _SUMMARY_MAX_TOKENS
-#           and for Qwen3.8-Flash-Next: DEVICES STAGE_LAYERS EXPERT_STATE VRAM_HEADROOM_MIB
-#           RAM_HEADROOM_MIB EXPERT_CACHE_MIB CONTEXT_NVME_DIR
-#   on|off: CORS GREEDY NO_THINKING PRESERVE_THINKING TOLERANT_TOOL_CALLS NO_CUDA_GRAPH
-#           NO_PREFIX_REUSE NO_PREFILL_A8 NO_PREFILL_CUBLAS NO_PREFILL_CUBLAS_PROJECTIONS CONTEXT_STORE_COMPRESS
-#           NO_EXIT_ON_ENGINE_FAILURE ADMISSION_FIT_CHECK PROGRESS_ANCHORS_SHARED MODEL_SUSPEND
-#           NO_AUTO_RESUME LM_HEAD_Q4 LM_HEAD_Q6 EMBEDDING_Q4 EMBEDDING_Q6 NO_EXPERT_STATE
-#           LOSSY_PREFILL_SCOUT_A4 REQUEST_LOG_LOSSY_DETAIL MTP_STAGED_DRAFTS NO_MTP_CONSTRAINED
+# The full list, shared with run.bat, is profiles/launcher-flags.txt.
 # NINFER_GRAFT (NAME=PATH;NAME=PATH, each --graft: prompt grafts and GGUF control vectors) and
 # NINFER_DEFAULT_GRAFT (--default-graft, NAME or NAME+NAME).
 # NINFER_LORA (NAME=PATH;NAME=PATH, each --lora) and NINFER_DEFAULT_LORA (--default-lora).
@@ -1071,47 +1051,28 @@ if [[ "$profile" == 'tuned' ]]; then
   fi
 fi
 
-# Flags with no launcher variable of their own: NINFER_<FLAG> is passed straight through when set
-# (see "EVERY OTHER ninfer-serve FLAG" above). A name the server does not know fails there, loudly.
-passthrough_value_flags=(
-  device-state-slots api-key model-id log-level log-stats-interval-ms request-log-jsonl device
-  default-max-tokens default-thinking-budget reasoning-effort
-  temperature top-p top-k frequency-penalty seed ngram-min-match
-  max-request-mib media-cache-mib media-live-mib media-preprocess-threads vision-max-merged
-  response-store-max-records response-store-max-mib context-cost-presets
-  prefill-stall-budget-ms yield-long-prefill-ms prefill-decode-share prefill-layer-slices hot-embedding-rows
-  cpu-verify-workers
-  progress-anchor-tokens sleep-idle-seconds suspend-snapshot suspend-weights
-  context-store-ttl-hours context-store-idle-seconds context-store-restore-seconds
-  context-store-flush-seconds context-store-peer-poll-ms context-store-s3-endpoint
-  context-store-s3-bucket context-store-s3-prefix context-store-s3-region
-  context-store-s3-upload-delay-seconds prefill-order host-pause-reserve-mib
-  lossy-prefill-min-tokens lossy-prefill-keep lossy-prefill-filter-layer lossy-prefill-block
-  lossy-prefill-recent lossy-prefill-head lossy-prefill-query-rows lossy-prefill-pool-window
-  lossy-prefill-skip lossy-prefill-strategy lossy-prefill-summary-max-tokens
-  devices stage-layers expert-state vram-headroom-mib ram-headroom-mib expert-cache-mib
-  context-nvme-dir prefill-cpu-all-columns prefill-cpu-max-columns prefill-cpu-share ngram-ram-mib
-)
-passthrough_switch_flags=(
-  cors greedy no-thinking preserve-thinking tolerant-tool-calls no-cuda-graph no-prefix-reuse
-  no-prefill-a8 no-prefill-cublas no-prefill-cublas-projections context-store-compress no-exit-on-engine-failure
-  admission-fit-check progress-anchors-shared model-suspend no-auto-resume
-  lm-head-q4 lm-head-q6 embedding-q4 embedding-q6 lossy-prefill-scout-a4 request-log-lossy-detail
-  no-expert-state mtp-staged-drafts no-mtp-constrained
-)
-env_name_for_flag() { printf 'NINFER_%s' "$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"; }
-for flag in "${passthrough_value_flags[@]}"; do
-  var="$(env_name_for_flag "$flag")"
-  [[ -z "${!var:-}" ]] || profile_args+=("--$flag" "${!var}")
-done
-for flag in "${passthrough_switch_flags[@]}"; do
-  var="$(env_name_for_flag "$flag")"
-  case "${!var:-off}" in
+# Flags with no launcher variable of their own: NINFER_<FLAG> is passed straight through when set, for every
+# flag in profiles/launcher-flags.txt. A name the server does not know fails there, loudly.
+launcher_flags="$profiles_dir/launcher-flags.txt"
+if [[ ! -f "$launcher_flags" ]]; then
+  printf 'Missing launcher flag list: %s\n' "$launcher_flags" >&2
+  exit 1
+fi
+while read -r kind flag; do
+  case "$kind" in value|switch) ;; *) continue ;; esac
+  var="NINFER_$(printf '%s' "$flag" | tr 'a-z-' 'A-Z_')"
+  value="${!var:-}"
+  [[ -n "$value" ]] || continue
+  if [[ "$kind" == value ]]; then
+    profile_args+=("--$flag" "$value")
+    continue
+  fi
+  case "$value" in
     on) profile_args+=("--$flag") ;;
     off) ;;
-    *) printf '%s must be on or off, got %s\n' "$var" "${!var}" >&2; exit 2 ;;
+    *) printf '%s must be on or off, got %s\n' "$var" "$value" >&2; exit 2 ;;
   esac
-done
+done < "$launcher_flags"
 # The qwen38-27b profiles keep only the token embedding's first 8,192 rows in VRAM (hot-embedding-rows in
 # the profile file; NINFER_HOT_EMBEDDING_ROWS=0 keeps the whole table there). The server refuses it
 # with a load-time embedding transcode or more than one device, so those turn it off unless the

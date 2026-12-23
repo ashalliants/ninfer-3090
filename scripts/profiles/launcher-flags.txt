@@ -1,0 +1,121 @@
+# Settings both launchers (run.sh, run.bat) hand straight to ninfer-serve.
+#
+# "value FLAG"   NINFER_<FLAG>=X passes --FLAG X
+# "switch FLAG"  NINFER_<FLAG>=on passes --FLAG; off or unset passes nothing
+#
+# <FLAG> is the flag in capitals with dashes as underscores: --log-level is NINFER_LOG_LEVEL. An unset
+# variable passes nothing, and a set one wins over the profile. `ninfer-serve --help` explains each flag.
+# A flag that needs launcher logic of its own does not belong here. One entry per line, no trailing comments.
+
+# Server
+value device-state-slots
+value api-key
+value model-id
+value log-level
+value log-stats-interval-ms
+value request-log-jsonl
+value device
+value max-request-mib
+value response-store-max-records
+value response-store-max-mib
+value context-cost-presets
+value sleep-idle-seconds
+value suspend-snapshot
+value suspend-weights
+
+# Request defaults
+value default-max-tokens
+value default-thinking-budget
+value reasoning-effort
+value temperature
+value top-p
+value top-k
+value frequency-penalty
+value seed
+
+# Images and video
+value media-cache-mib
+value media-live-mib
+value media-preprocess-threads
+value vision-max-merged
+
+# Prefill, drafting and scheduling
+value ngram-min-match
+value prefill-stall-budget-ms
+value yield-long-prefill-ms
+value prefill-decode-share
+value prefill-layer-slices
+value prefill-order
+value progress-anchor-tokens
+
+# The qwen38-27b profiles keep 8192 of the token embedding's rows in VRAM; 0: all of them
+value hot-embedding-rows
+
+# Context cache on the host and on disk
+value host-pause-reserve-mib
+value context-store-ttl-hours
+value context-store-idle-seconds
+value context-store-restore-seconds
+value context-store-flush-seconds
+value context-store-peer-poll-ms
+value context-store-s3-endpoint
+value context-store-s3-bucket
+value context-store-s3-prefix
+value context-store-s3-region
+value context-store-s3-upload-delay-seconds
+value context-nvme-dir
+
+# Lossy prefill (experimental: the model does not see part of a long cold prompt)
+value lossy-prefill-min-tokens
+value lossy-prefill-keep
+value lossy-prefill-filter-layer
+value lossy-prefill-block
+value lossy-prefill-recent
+value lossy-prefill-head
+value lossy-prefill-query-rows
+value lossy-prefill-pool-window
+value lossy-prefill-skip
+value lossy-prefill-strategy
+value lossy-prefill-summary-max-tokens
+
+# Several GPUs
+value devices
+value stage-layers
+
+# Models with experts in host RAM (Qwen3.8-Flash-Next, Qwen4-35B-A3B)
+value expert-state
+value vram-headroom-mib
+value ram-headroom-mib
+value expert-cache-mib
+value cpu-verify-workers
+value prefill-cpu-all-columns
+value prefill-cpu-max-columns
+value prefill-cpu-share
+value ngram-ram-mib
+
+# On or off
+switch cors
+switch greedy
+switch no-thinking
+switch preserve-thinking
+switch tolerant-tool-calls
+switch no-cuda-graph
+switch no-prefix-reuse
+switch no-prefill-a8
+switch no-prefill-cublas
+switch no-prefill-cublas-projections
+switch context-store-compress
+switch no-exit-on-engine-failure
+switch admission-fit-check
+switch progress-anchors-shared
+switch model-suspend
+switch no-auto-resume
+switch lm-head-q4
+switch lm-head-q6
+switch embedding-q4
+switch embedding-q6
+switch lossy-prefill-scout-a4
+switch request-log-lossy-detail
+switch no-expert-state
+switch mtp-staged-drafts
+switch no-mtp-constrained
