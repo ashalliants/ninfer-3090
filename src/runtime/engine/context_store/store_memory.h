@@ -105,12 +105,56 @@ private:
     std::shared_ptr<State> state_; // shared: a buffer may outlive the Engine's store
 };
 
-// A buffer with the charge for it.
+// A buffer with the charge for it. Assigning to one frees what it held, and only then gives the
+// charge back: `bytes = {}` on a bare vector empties it and keeps its memory.
 struct ChargedBytes {
     StoreMemory::Charge charge;
     std::vector<std::uint8_t> bytes;
 
+    ChargedBytes()                        = default;
+    ChargedBytes(ChargedBytes&&) noexcept = default;
+    ChargedBytes& operator=(ChargedBytes&& other) noexcept {
+        ChargedBytes taken(std::move(other));
+        std::swap(charge, taken.charge);
+        bytes.swap(taken.bytes);
+        return *this;
+    }
+
     [[nodiscard]] std::size_t capacity() const noexcept { return bytes.capacity(); }
+};
+
+// The writer's side of the memory: the buffer of the last image written, kept for the next one, and
+// what the image being copied out was approved with. The caller serialises access, and frees what is
+// handed back outside its lock (an image is gigabytes).
+class ExportMemory {
+public:
+    // Approves an image of `bytes` into the spare buffer, if that is large enough.
+    [[nodiscard]] bool approve_reuse(std::uint64_t bytes) noexcept {
+        if (spare_.capacity() == 0 || spare_.capacity() < bytes) { return false; }
+        approved_ = std::exchange(spare_, {});
+        return true;
+    }
+    // Approves an image into memory of its own.
+    void approve(StoreMemory::Charge charge) noexcept { approved_.charge = std::move(charge); }
+    // Takes back an approval that came to nothing.
+    [[nodiscard]] ChargedBytes withdraw() noexcept { return std::exchange(approved_, {}); }
+    // The buffer to copy the approved image into: empty for a new one.
+    [[nodiscard]] std::vector<std::uint8_t> take_buffer() noexcept { return std::exchange(approved_.bytes, {}); }
+    // The charge of the copied image, which holds it from here.
+    [[nodiscard]] StoreMemory::Charge take_charge() noexcept { return std::exchange(approved_.charge, {}); }
+    [[nodiscard]] std::uint64_t approved_bytes() const noexcept { return approved_.charge.bytes(); }
+
+    // Keeps a written image's buffer in place of the spare, which the caller gets for it.
+    void keep(std::vector<std::uint8_t>& bytes, StoreMemory::Charge& charge) noexcept {
+        spare_.bytes.swap(bytes);
+        std::swap(spare_.charge, charge);
+    }
+    [[nodiscard]] ChargedBytes release_spare() noexcept { return std::exchange(spare_, {}); }
+    [[nodiscard]] std::size_t spare_bytes() const noexcept { return spare_.capacity(); }
+
+private:
+    ChargedBytes spare_;
+    ChargedBytes approved_;
 };
 
 } // namespace ninfer::runtime

@@ -742,13 +742,11 @@ public:
         return report;
     }
 
-    std::vector<std::uint8_t> spare_export_buffer; // see kMaximumSpareExportBytes
+    // The spare buffer (see kMaximumSpareExportBytes) and the approved image, under writer_mutex.
+    runtime::ExportMemory export_memory;
     // The limit on all RAM the store holds while serving (store_memory.h), set by
-    // open_context_store; under writer_mutex, the charges of the spare buffer and of the image
-    // being copied out.
+    // open_context_store.
     std::shared_ptr<runtime::StoreMemory> store_memory;
-    runtime::StoreMemory::Charge spare_export_charge;
-    runtime::StoreMemory::Charge export_charge;
     // The capacity of the image the writer is writing, under writer_mutex (writer_load_locked).
     std::uint64_t active_write_bytes = 0;
     // Set by store_put_streamed when its source stopped (worker only).
@@ -1289,7 +1287,7 @@ private:
     [[nodiscard]] runtime::StoreWriterLoad writer_load_locked() const noexcept {
         runtime::StoreWriterLoad load{.queued_images = pending_writes.size(),
                                       .active_bytes  = active_write_bytes,
-                                      .spare_bytes   = spare_export_buffer.capacity()};
+                                      .spare_bytes   = export_memory.spare_bytes()};
         for (const auto& pending : pending_writes) { load.queued_bytes += pending.image->bytes.capacity(); }
         return load;
     }
@@ -1298,44 +1296,43 @@ private:
     // honours: both ask store_writer_room.h.
     // The image's memory is charged here and handed to it when it is queued.
     [[nodiscard]] bool may_buffer_export(std::uint64_t bytes, StoreWrite kind) {
-        std::vector<std::uint8_t> released; // freed outside the lock
-        std::scoped_lock lock(writer_mutex);
-        export_charge   = {};
+        runtime::ChargedBytes withdrawn; // freed outside the lock
+        runtime::ChargedBytes released;
+        std::unique_lock lock(writer_mutex);
+        withdrawn       = export_memory.withdraw();
         const bool room = runtime::store_writer_has_room(writer_load_locked(), kind, bytes, store_buffer_budget(),
                                               kind == StoreWrite::Eviction
                                                   ? runtime::available_host_memory_bytes().value_or(0)
                                                   : 0);
         if (!room) { return false; }
-        if (spare_export_buffer.capacity() != 0 && spare_export_buffer.capacity() >= bytes) {
-            export_charge = std::move(spare_export_charge); // the export takes that buffer next
-            return true;
-        }
-        released            = std::exchange(spare_export_buffer, {});
-        spare_export_charge = {};
-        auto charge         = store_memory->charge(bytes);
+        if (export_memory.approve_reuse(bytes)) { return true; }
+        released = export_memory.release_spare();
+        lock.unlock();
+        withdrawn   = {};
+        released    = {};
+        auto charge = store_memory->charge(bytes);
         if (!charge) { return false; }
-        export_charge = std::move(*charge);
+        lock.lock();
+        export_memory.approve(std::move(*charge));
         return true;
     }
 
     void drop_export_charge() {
+        runtime::ChargedBytes withdrawn; // freed outside the lock
         std::scoped_lock lock(writer_mutex);
-        export_charge = {};
+        withdrawn = export_memory.withdraw();
     }
 
     void release_export_buffer() {
-        std::vector<std::uint8_t> released; // freed outside the lock
+        runtime::ChargedBytes released; // freed outside the lock
         std::scoped_lock lock(writer_mutex);
-        released            = std::exchange(spare_export_buffer, {});
-        spare_export_charge = {};
+        released = export_memory.release_spare();
     }
 
-    // The spare buffer for the next export, if the writer holds one.
+    // The buffer the approved image is copied into (empty: a new one).
     [[nodiscard]] std::vector<std::uint8_t> take_export_buffer() {
         std::scoped_lock lock(writer_mutex);
-        if (spare_export_charge.bytes() > export_charge.bytes()) { export_charge = std::move(spare_export_charge); }
-        spare_export_charge = {};
-        return std::exchange(spare_export_buffer, {});
+        return export_memory.take_buffer();
     }
 
     // Keeps a written image's buffer for the next export when it is the larger of the two and not
@@ -1345,11 +1342,10 @@ private:
         const auto load   = writer_load_locked();
         const auto budget = store_buffer_budget();
         if (bytes.capacity() <= load.spare_bytes || bytes.capacity() > kMaximumSpareExportBytes ||
-            (budget && load.held() - load.spare_bytes + bytes.capacity() > *budget)) {
+            (budget && load.held() - load.spare_bytes + export_memory.approved_bytes() + bytes.capacity() > *budget)) {
             return;
         }
-        std::swap(spare_export_buffer, bytes);
-        std::swap(spare_export_charge, image.charge);
+        export_memory.keep(bytes, image.charge);
     }
 
     // Hands over the failed writes not yet taken, and whether some were lost.
@@ -1365,7 +1361,7 @@ private:
     // store as it would be without write-on-evict.
     bool enqueue_store_write(CheckpointImage&& image, StoreWrite kind) {
         std::unique_lock lock(writer_mutex);
-        auto charge = std::exchange(export_charge, {});
+        auto charge = export_memory.take_charge();
         if (writer_stop) { return false; } // shutting down: the final flush writes it instead
         // A flush is counting what is unsaved: this session counts, and is written after it. An
         // evicted session has no later chance, so it is queued, and the flush told it missed one.
@@ -1402,16 +1398,15 @@ private:
     void writer_loop() noexcept {
         for (;;) {
             PendingWrite write;
-            std::vector<std::uint8_t> released; // freed outside the lock
+            runtime::ChargedBytes released; // freed outside the lock
             {
                 std::unique_lock lock(writer_mutex);
                 const auto woken = [&] { return writer_stop || !pending_writes.empty(); };
                 // Idle with a spare export buffer: let it go once nothing was written for a while,
                 // so an Engine that stopped writing does not keep a session's worth of memory.
-                while (!woken() && !spare_export_buffer.empty()) {
+                while (!woken() && export_memory.spare_bytes() != 0) {
                     if (!writer_cv.wait_for(lock, kSpareExportBufferIdle, woken)) {
-                        released            = std::exchange(spare_export_buffer, {});
-                        spare_export_charge = {};
+                        released = export_memory.release_spare();
                     }
                 }
                 if (!woken()) {

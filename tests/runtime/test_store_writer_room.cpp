@@ -168,6 +168,87 @@ void test_every_copy_leaves_the_machine_its_reserve() {
     require(memory.charge(3 * GiB).has_value(), "an unknown amount of memory stopped the store");
 }
 
+// The writer's idle release once emptied the spare buffer without freeing it, with its charge
+// already given back: a server held a session's worth of RAM nobody counted until its next write.
+void test_a_buffer_let_go_is_freed() {
+    StoreMemory memory(8 * MiB);
+    ExportMemory exports;
+    exports.approve(std::move(*memory.charge(MiB)));
+    ChargedBytes image;
+    image.bytes = exports.take_buffer();
+    require(image.capacity() == 0, "a new image was handed a buffer nobody approved");
+    image.bytes.resize(MiB);
+    image.charge = exports.take_charge();
+    exports.keep(image.bytes, image.charge);
+    require(exports.spare_bytes() >= MiB && image.capacity() == 0, "the written buffer was not kept");
+
+    ChargedBytes released;
+    released = exports.release_spare();
+    require(memory.held() == MiB, "memory was given back before it was freed");
+    released = {};
+    require(released.capacity() == 0, "a released buffer kept its memory");
+    require(memory.held() == 0 && exports.spare_bytes() == 0, "a freed buffer is still counted");
+}
+
+// Whatever order approvals, copies, writes and releases come in, each buffer has its charge.
+void test_every_export_buffer_is_paid_for() {
+    StoreMemory memory(64 * MiB);
+    ExportMemory exports;
+    std::vector<ChargedBytes> images;
+    std::uint64_t random = 7;
+    std::size_t reused   = 0;
+    for (int step = 0; step < 20'000; ++step) {
+        random           = random * 6364136223846793005ULL + 1442695040888963407ULL;
+        const auto bytes = (1 + (random >> 40U) % 32) * (MiB / 4);
+        switch ((random >> 33U) % 4) {
+        case 0:   // approve and copy; a spare may come back in between, and a copy may fail
+        case 1: {
+            (void)exports.withdraw();
+            const bool reuse = exports.approve_reuse(bytes);
+            reused += reuse ? 1 : 0;
+            if (!reuse) {
+                (void)exports.release_spare();
+                auto charge = memory.charge(bytes);
+                if (!charge) { break; }
+                exports.approve(std::move(*charge));
+            }
+            if ((random >> 36U) % 8 == 0) { break; }
+            if (!images.empty() && images.front().capacity() > exports.spare_bytes()) {
+                exports.keep(images.front().bytes, images.front().charge);
+                images.erase(images.begin());
+            }
+            ChargedBytes image;
+            image.bytes = exports.take_buffer();
+            image.bytes.clear();
+            image.bytes.reserve(bytes);
+            image.charge = exports.take_charge();
+            images.push_back(std::move(image));
+            break;
+        }
+        case 2:
+            if (!images.empty()) {
+                if (images.back().capacity() > exports.spare_bytes()) {
+                    exports.keep(images.back().bytes, images.back().charge);
+                }
+                images.pop_back();
+            }
+            break;
+        default: (void)exports.release_spare(); break;
+        }
+        std::uint64_t allocated = exports.spare_bytes();
+        for (const auto& image : images) {
+            require(image.charge.bytes() >= image.capacity(), "an image is larger than its charge");
+            allocated += image.capacity();
+        }
+        require(allocated <= memory.held() && memory.held() <= 64 * MiB, "a buffer is not counted");
+    }
+    require(reused > 100, "the spare buffer was hardly ever used");
+    images.clear();
+    (void)exports.release_spare();
+    (void)exports.withdraw();
+    require(memory.held() == 0, "memory given back is still counted");
+}
+
 } // namespace
 
 int main() {
@@ -188,5 +269,7 @@ int main() {
     run("an idle refusal does not cost an eviction", test_an_idle_refusal_does_not_cost_an_eviction);
     run("the store never holds more than its limit", test_the_store_never_holds_more_than_its_limit);
     run("every copy leaves the machine its reserve", test_every_copy_leaves_the_machine_its_reserve);
+    run("a buffer let go is freed", test_a_buffer_let_go_is_freed);
+    run("every export buffer is paid for", test_every_export_buffer_is_paid_for);
     return failures == 0 ? 0 : 1;
 }
