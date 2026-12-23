@@ -2882,7 +2882,8 @@ adapted request replays the ordinary graphs and is bit-for-bit that of a server 
 An adapted round's output is bit-for-bit the same with `--no-cuda-graph`. The second set costs
 startup time and device memory: on a V100 (27B, MTP3, two lanes, 32K or 128K context) graph
 preparation takes 0.74 s instead of 0.51 s and the graphs hold 28 MiB instead of 12 MiB; the
-memory plan charges the second set like the first (about 0.17 GiB more reserved). In a round
+memory plan charges 16 MiB for each graph class of the second set on a dense model, and as much as the
+first set on Qwen3.6-35B-A3B, where it has not been measured. In a round
 that mixes adapted and base requests, the base requests take the adapted FFN route (the update
 itself skips them), as they did before; their tokens matched the base model's in the tests but are
 not guaranteed bit-for-bit. Prefill always runs eagerly.
