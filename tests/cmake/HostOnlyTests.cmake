@@ -30,6 +30,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_context_cost_measure_test
   ninfer_context_cost_test
   ninfer_context_store_test
+  ninfer_store_writer_room_test
   ninfer_cooperative_kernels_env_test
   ninfer_cuda_build_target_test
   ninfer_cuda_device_cache_test
@@ -120,6 +121,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_shared_prefix_scan_test
   ninfer_serve_config_file_test
   ninfer_serve_soak_test
+  ninfer_serving_profile_test
   ninfer_side_stream_delay_test
   ninfer_stderr_logging_check_test
   ninfer_stderr_logging_ratchet_test

@@ -114,8 +114,7 @@ foreach ($script in @('run.bat', 'download-model.bat')) {
     if (-not (Test-Path -LiteralPath $source)) { throw "Missing release script: $source" }
     Copy-Item -LiteralPath $source -Destination $ProductRoot
 }
-# run.bat serves each profile from its --config file, and reads the settings it hands straight to the server
-# from launcher-flags.txt. It looks for both in profiles\ beside itself.
+# run.bat reads the int8 and c8 sets, and the list of options it hands to the server, from profiles\ beside itself.
 $ProfilesRoot = Join-Path $ProductRoot 'profiles'
 New-Item -ItemType Directory -Path $ProfilesRoot | Out-Null
 $launcherProfiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts\profiles') -Filter '*.json' -File)

@@ -1239,7 +1239,7 @@ None has been measured on the RTX 3090 yet.
     part of the gap; none of it was profiled.
   - Found on the way: the shipped `qwen38-flash-next-tuned.json` carries `mtp-joint-acceptance` and
     `gdn-async-commit`, which the server refuses without `--spec mtp`, so the launcher's
-    `NINFER_SPEC=none` and a non-MTP artifact do not start with it. Not changed here.
+    `NINFER_SPEC=none` and a non-MTP artifact do not start with it. Fixed since.
 - **Partial RAM residency** (`--partial-ram-residency`, F8 part 3; Basalt's resident RAM mode,
   `expert_source.hpp`). Host RAM holds only the routed experts the VRAM cache does not, plus
   spares, instead of every bank pinned whole.
@@ -1419,7 +1419,7 @@ Follow-up found by the run, since fixed: `combined_choice()` in `tools/bench/bas
 winner from its own narrow A/B without comparing against the true off baseline, so `combined:identity`
 and `combined:all` came out at -4.80% and -8.35% (it kept `--cpu-verify-workers`, which drags in the
 losing `--cpu-verify-misses`). A variant whose A side carries other options now counts only while those
-options are also in the row. The hand-built `scripts/profiles/qwen38-flash-next-tuned.json` was built
+options are also in the row. The tuned settings (now `src/serve/serving_profile.cpp`) were built
 from the full off-versus-on matrix and never had the problem.
 
 ## Artifact decisions
