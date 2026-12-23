@@ -1479,7 +1479,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     },
                     "MTP copy graph allowance");
                 impl->graph_allowance_bytes =
-                    checked_add(impl->graph_allowance_bytes, copy_allowance * lora_variants,
+                    checked_add(impl->graph_allowance_bytes,
+                                with_adapted(copy_allowance, topology_classes(copy_profiles)),
                                 "MTP copy graph allowance");
             }
         } else {
