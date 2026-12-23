@@ -78,6 +78,7 @@ value context-store
 value context-store-max-gib
 value context-store-ttl-hours
 value context-store-idle-seconds
+value context-store-memory-mib
 value context-store-restore-seconds
 value context-store-flush-seconds
 value context-store-peer-poll-ms
