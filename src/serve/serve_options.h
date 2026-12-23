@@ -215,8 +215,14 @@ struct ServeOptions {
     // The words the options were parsed from: a --config file's, then the command line's without
     // --config FILE. Redacted like startup_argv; provenance only.
     std::vector<std::string> effective_argv;
+    // --print-settings: print settings_json and exit instead of serving.
+    bool print_settings = false;
+    // The tuned settings applied (--profile), as the options they are; empty for none.
+    std::string tuned_settings;
+    // Why --profile auto left the model's tuned settings off; empty when it did not.
+    std::string profile_notice;
     // Where each option given came from, by flag ("--max-context"): "cli", the --config path as
-    // given, or "default" for a key the file set to false. An option missing here was not given.
+    // given, "tuned settings" (--profile), or "default" for a key the file set to false. An option missing here was not given.
     std::map<std::string, std::string> setting_sources;
 };
 
@@ -239,6 +245,9 @@ bounded_output_budget(std::uint32_t requested, const std::optional<int>& max_out
 }
 
 ServeOptions parse_serve_options(int argc, char** argv);
+// The options in force as the JSON object --config reads: the last value of each, every value of a repeatable one.
+// Without the API key, --profile and --print-settings.
+[[nodiscard]] std::string settings_json(const ServeOptions& options);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);

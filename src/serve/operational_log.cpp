@@ -1,4 +1,5 @@
 #include "serve/operational_log.h"
+#include "serve/serving_profile.h"
 #include "ninfer/kv_format.h"
 
 #include "product/logging/pretty_format.h"
@@ -693,7 +694,8 @@ render_setting_sources(const std::map<std::string, std::string>& sources) {
     };
     (void)group("cli");
     for (const auto& [flag, source] : sources) {
-        if (source != "default") { group(source).push_back(flag); }
+        // The tuned settings get a line of their own, with their values.
+        if (source != "default" && source != kTunedSettingsSource) { group(source).push_back(flag); }
     }
     std::ostringstream out;
     out << "settings";
