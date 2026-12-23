@@ -5103,7 +5103,6 @@ private:
         std::uint64_t image_bytes = 0;
         Clock::time_point memory_deadline{};
         bool no_memory = false;
-        std::uint64_t fetch_bytes = 0; // of the image, to be downloaded first
         // Wall time of the store read, for the cost model's read rate.
         std::uint64_t read_ns = 0;
         // What the read downloaded from the bucket first, and how long the download alone took.
@@ -5314,7 +5313,6 @@ private:
             task.id       = std::move(best_id);
             task.deadline = request->hydration_deadline;
             task.image_bytes     = best_bytes;
-            task.fetch_bytes     = best_fetch;
             task.memory_deadline = now + std::chrono::nanoseconds(static_cast<std::int64_t>(
                                              std::min<std::uint64_t>(full_prefill, wait_ns)));
             hydration_queue_.push_back(std::move(task));
@@ -5473,7 +5471,7 @@ private:
     // within seconds). On the reader's thread.
     [[nodiscard]] bool charge_read(HydrationTask& task, ChargedBytes& buffer, StoreMemory::Charge& scratch) {
         if (!store_.memory) { return true; }
-        const std::uint64_t download = store_.store->fetch_scratch_bytes(task.fetch_bytes);
+        const std::uint64_t download = store_.store->load_scratch_bytes(task.image_bytes);
         const auto holds_image       = [&](const ChargedBytes& held) {
             return held.capacity() >= task.image_bytes && held.charge.bytes() >= task.image_bytes;
         };

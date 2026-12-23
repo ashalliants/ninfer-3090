@@ -1028,13 +1028,9 @@ private:
 
     void open_context_store() {
         const ContextStoreOptions& config = options.context_store;
-        // A model that planned the writer's RAM at start-up left the rest to its other tables: the
-        // machine has little available then, by design, and only the limit applies.
-        const bool planned = qwen4 != nullptr;
-        store_memory       = std::make_shared<runtime::StoreMemory>(
+        store_memory = std::make_shared<runtime::StoreMemory>(
             config.memory_bytes.value_or(runtime::kDefaultStoreMemoryBytes),
-            planned ? std::function<std::optional<std::uint64_t>()>{}
-                          : [] { return runtime::available_host_memory_bytes(); });
+            [] { return runtime::available_host_memory_bytes(); });
         std::error_code error;
         std::filesystem::create_directories(config.directory, error);
         if (!std::filesystem::is_directory(config.directory)) {
@@ -1279,6 +1275,10 @@ private:
         return options.context_store.buffer_bytes;
     }
 
+    // Whether the model's start-up RAM plan keeps that budget for the writer. It gives the rest of the
+    // machine to its other tables, so little may be available by design. Reads are in no plan.
+    [[nodiscard]] bool writer_memory_planned() const noexcept { return qwen4 != nullptr; }
+
     // What the writer holds: queued images, the one being written and the spare buffer. Under
     // writer_mutex.
     [[nodiscard]] runtime::StoreWriterLoad writer_load_locked() const noexcept {
@@ -1307,7 +1307,7 @@ private:
         lock.unlock();
         withdrawn   = {};
         released    = {};
-        auto charge = store_memory->charge(bytes);
+        auto charge = store_memory->charge(bytes, writer_memory_planned());
         if (!charge) { return false; }
         lock.lock();
         export_memory.approve(std::move(*charge));
@@ -1372,7 +1372,7 @@ private:
                                                  store_buffer_budget());
         if (taken && charge.bytes() < image.bytes.capacity()) {
             charge   = {};
-            auto now = store_memory->charge(image.bytes.capacity());
+            auto now = store_memory->charge(image.bytes.capacity(), writer_memory_planned());
             taken    = now.has_value();
             if (now) { charge = std::move(*now); }
         }

@@ -81,7 +81,7 @@ public:
     };
 
     // `available`: what the machine can still give (nullopt when unknown). Unset, only the limit
-    // applies, as for a model whose RAM was planned at start-up down to its last bytes.
+    // applies.
     explicit StoreMemory(std::uint64_t limit, std::function<std::optional<std::uint64_t>()> available = {})
         : state_(std::make_shared<State>()) {
         state_->limit     = limit;
@@ -91,10 +91,12 @@ public:
     // Whether that many bytes could ever be charged.
     [[nodiscard]] bool admits(std::uint64_t bytes) const noexcept { return bytes <= state_->limit; }
 
-    [[nodiscard]] std::optional<Charge> charge(std::uint64_t bytes) {
+    // `planned`: the start-up RAM plan already keeps this memory for the store, so it is taken
+    // whatever the machine shows as available; the limit still applies.
+    [[nodiscard]] std::optional<Charge> charge(std::uint64_t bytes, bool planned = false) {
         std::scoped_lock lock(state_->mutex);
         if (bytes > state_->limit || state_->held > state_->limit - bytes) { return std::nullopt; }
-        if (state_->available) {
+        if (state_->available && !planned) {
             const auto available = state_->available();
             if (available && (*available < bytes || *available - bytes < kStoreMemoryReserve + state_->arriving)) {
                 return std::nullopt;

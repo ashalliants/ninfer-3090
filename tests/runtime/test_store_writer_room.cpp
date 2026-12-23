@@ -166,6 +166,8 @@ void test_every_copy_leaves_the_machine_its_reserve() {
     require(memory.charge(GiB).has_value(), "a written buffer was counted twice");
     available = 0;
     require(!memory.charge(MiB), "a machine with nothing left was asked for more");
+    require(memory.charge(MiB, true).has_value(), "memory the start-up plan keeps was refused");
+    require(!memory.charge(16 * GiB, true), "planned memory went past the limit");
     available.reset();
     require(memory.charge(3 * GiB).has_value(), "an unknown amount of memory stopped the store");
 }

@@ -848,10 +848,10 @@ store never needs it whole in RAM:
   17 GB beyond its plan and the kernel killed it.
 - **`--context-store-memory-mib N`** (default 16384) is the most RAM the store holds while serving, on
   top of the host cache: sessions on their way to the disk, sessions being read back, and the buffers
-  kept for the next of either. Each copy is charged before it is made, and on models without a RAM plan
-  (all but Qwen3.8-Flash-Next and Qwen4) must also leave the machine 1 GiB. An evicted session that does
+  kept for the next of either. Each copy is charged before it is made and must also leave the machine 1 GiB
+  (except the writer's copies on Qwen3.8-Flash-Next and Qwen4, whose RAM ledger keeps that memory). An evicted session that does
   not fit is recomputed if it comes back; a read waits for memory at most as long as the prefill it
-  saves. A download from a bucket counts the chunks in flight too, up to 768 MiB. A 150K-token session of the 27B is about 3 GB and a 240K one about 4.5 GB. In a rented
+  saves. With a bucket a read counts the chunks it may download too, up to 768 MiB. A 150K-token session of the 27B is about 3 GB and a 240K one about 4.5 GB. In a rented
   container that shows more memory than its share of the machine, set it so that this and
   `--host-cache-max-mib` together stay inside the share. Restoring at start-up and the last writes at
   shutdown hold one session at a time besides.

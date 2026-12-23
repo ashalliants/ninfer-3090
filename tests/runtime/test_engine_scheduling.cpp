@@ -1345,8 +1345,11 @@ void test_a_download_is_charged_to_the_stores_memory() {
         ContextStore store(bucket_store_options(directory.path(), bucket));
         require(store_drained(store), "the start-up refresh did not finish");
         store_session_elsewhere(bucket, 7, 30'000, 64 * 1024);
-        const std::uint64_t scratch = store.fetch_scratch_bytes(64 * 1024);
-        require(scratch >= 8 * 2 * 4096 && store.fetch_scratch_bytes(0) == 0, "the download's memory is not counted");
+        StoreDirectory local_directory;
+        ContextStore local({.directory = local_directory.path(), .chunk_bytes = 4096});
+        const std::uint64_t scratch = store.load_scratch_bytes(kImage);
+        require(scratch >= 8 * 2 * 4096 && local.load_scratch_bytes(kImage) == 0,
+                "the download's memory is not counted, or is without a bucket");
         auto memory = std::make_shared<StoreMemory>(kImage + scratch - (fits ? 0 : 1));
         Rig rig({.chunk = 1024, .lanes = 1});
         rig.attach_store(store, std::chrono::seconds(2), memory);
