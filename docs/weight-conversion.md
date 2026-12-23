@@ -459,6 +459,34 @@ The same command takes Unsloth's other quants in that repository, by swapping th
 `UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and
 served end to end so far; for the others only the converter's header checks and the kernels' tests have run.
 
+### Another quant's n-gram volume
+
+A model can read the n-gram volume of another quant of the same model, for example `UD-Q4_K_XL` weights
+with the Q8_0 table. The server takes the row format from the volume's header, but each conversion writes a
+random volume id into the artifact and its volume, so the other quant's volume is refused with
+`n-gram volume does not hold this artifact's table (row count or volume id differ)`. Give a copy of it the id
+of the volume that belongs to your model:
+
+```bash
+# A copy, so the Q8_0 model keeps working with its own volume (21.8 GB)
+cp --reflink=auto out/qwen4_35b_a3b_q8_0.ngram out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram
+# Copy the 16-byte volume id from the Q4 model's own volume. conv=notrunc is required:
+# without it dd cuts the file to 60 bytes
+dd if=out/qwen4_35b_a3b_q4_k_xl.ninfer.ngram of=out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram \
+  bs=1 skip=44 seek=44 count=16 conv=notrunc
+ninfer-serve out/qwen4_35b_a3b_q4_k_xl.ninfer --ngram-volume out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram ...
+```
+
+At startup the server reports `n-gram table: the volume holds the artifact's rows as ggml_q8_0 (the
+artifact's are ggml_iq4_nl)`.
+
+**Only do this between quants of the same model.** The id is what stops a server from reading the wrong table,
+and after this change nothing else checks it beyond the row count and row size. For Unsloth's `UD-Q4_K_XL` and `Q8_0` GGUFs of
+Qwen4-35B-A3B, 20,480 rows sampled across the table on 2026-12-23 were the same rows in the same order,
+quantized differently. The id change was tested on small volumes; the full pairing has not been run on a GPU,
+and its effect on quality and speed has not been measured. The Q8_0 volume takes 21.8 GB of disk against
+11.7 GB for the IQ4_NL one, and `--ngram-ram-mib` holds about half as many rows per MiB.
+
 ### A BF16 n-gram volume for the Q8_0 artifact
 
 The Q8_0 artifact's n-gram volume holds the GGUF's Q8_0 rows, but the PLE table is BF16 in the
