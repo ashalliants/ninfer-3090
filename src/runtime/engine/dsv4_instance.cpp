@@ -96,6 +96,7 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
                                  " do not fit in device memory (" + error.what() + "): lower --max-context or --prefill-chunk");
     }
     models::lane_program::ProgramOptions program_options;
+    program_options.model_name    = kDsv4Name;
     program_options.max_context   = wanted.max_context;
     program_options.prefill_chunk = wanted.prefill_chunk;
     program_options.token_domain  = instance->model->resources().public_token_count;

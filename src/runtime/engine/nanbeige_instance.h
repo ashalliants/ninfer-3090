@@ -4,13 +4,12 @@
 //
 // The Nanbeige model instance behind the public Engine: the dense weights resident on the device
 // (no expert banks), the Qwen3.5 frontend it shares the tokenizer and chat template with, the
-// forward and the Program. One lane, no context cache, no speculation.
+// forward and the shared Program (models/lane_program). One lane, no context cache; n-gram copy drafts are optional.
 
 #include "artifact/reader.h"
+#include "models/lane_program/program.h"
 #include "models/nanbeige/execution/forward.h"
 #include "models/nanbeige/model.h"
-#include "models/nanbeige/program/program.h"
-#include "models/nanbeige/program/runtime_types.h"
 #include "ninfer/types.h"
 #include "runtime/contract/resources.h"
 
@@ -25,19 +24,19 @@ struct DeviceContext;
 namespace ninfer::runtime {
 
 struct NanbeigeInstance {
-    using ModelContract = models::nanbeige::RuntimeTypes;
+    using ModelContract = models::lane_program::RuntimeTypes;
     using Device        = DeviceContext;
 
     // Members are destroyed bottom to top: the Program and forward go before the weights.
     std::unique_ptr<artifact::Reader> reader;
     std::unique_ptr<models::nanbeige::Model> model;
-    models::nanbeige::Frontend frontend;
+    models::lane_program::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
     std::unique_ptr<models::nanbeige::Forward> forward;
-    std::unique_ptr<models::nanbeige::Program> program;
+    std::unique_ptr<models::lane_program::Program> program;
     // No prompt grafts: the Engine installs none for this model.
-    std::vector<models::nanbeige::CheckpointHandle> external_checkpoints;
+    std::vector<models::lane_program::CheckpointHandle> external_checkpoints;
     void install_external_checkpoints() noexcept {}
 
     NanbeigeInstance(std::unique_ptr<artifact::Reader> reader, std::unique_ptr<models::nanbeige::Model> model, const EngineOptions& options);

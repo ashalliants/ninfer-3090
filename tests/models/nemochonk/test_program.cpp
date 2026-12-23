@@ -1,6 +1,6 @@
 // Written for NInfer-3090 (Mistral 5 NemoChonk concurrency).
 //
-// The lane logic of the Program NemoChonk and DeepSeek-V4 share (models/lane_program/program.h), over a fake
+// The lane logic of the Program NemoChonk, DeepSeek-V4 and Nanbeige share (models/lane_program/program.h), over a fake
 // BatchedForward on the host: no GPU, no artifact. The fake's "model" picks each sequence's next token from the
 // tokens that sequence has run (a pure function per slot), so a lane decoded beside others must produce exactly the
 // tokens it produces alone. Checks:
@@ -18,7 +18,9 @@
 //   * speculation (a fake draft layer that is wrong every third draft): each lane decodes exactly the tokens it
 //     decodes alone, a round is one draft and one verify call, a row licenses its accepted drafts and the sample
 //     after them, the forward keeps what the Engine commits (less than licensed included), the budget bounds the
-//     drafts, a cancelled or discarded speculative row leaves the slot consistent, and the statistics count it.
+//     drafts, a cancelled or discarded speculative row leaves the slot consistent, and the statistics count it;
+//   * n-gram copies (Nanbeige): a round whose last tokens occurred before is one verify call of the copy, any other
+//     round a plain run() call, with the same guarantees, and the counters are running totals.
 
 #include "models/lane_program/program.h"
 
@@ -123,7 +125,7 @@ public:
             if (rows[r].start == 0) { sequence.clear(); }
             sequence.insert(sequence.end(), rows[r].tokens.begin(), rows[r].tokens.end());
             valid_[std::size_t(rows[r].slot)] = true;
-            logits_[r * kDomain + std::size_t(next_token(sequence))] = 1.0F;
+            logits_[r * kDomain + std::size_t(rule(sequence))] = 1.0F;
         }
         tensor_ = Tensor(logits_.data(), DType::FP32, {static_cast<std::int32_t>(kDomain), static_cast<std::int32_t>(rows.size())});
         return tensor_;
@@ -199,7 +201,7 @@ public:
             verified_[row.slot] = static_cast<std::int32_t>(row.tokens.size());
             for (const TokenId token : row.tokens) {
                 sequence.push_back(token);
-                logits_[column++ * kDomain + std::size_t(next_token(sequence))] = 1.0F;
+                logits_[column++ * kDomain + std::size_t(rule(sequence))] = 1.0F;
             }
         }
         tensor_ = Tensor(logits_.data(), DType::FP32, {static_cast<std::int32_t>(kDomain), static_cast<std::int32_t>(columns)});
@@ -221,6 +223,7 @@ public:
     std::int32_t max_context = 1 << 30;
     std::function<float(std::int32_t)> draft_probability = [](std::int32_t) { return 1.0F; }; // of draft k
     std::uint64_t drafted = 0;
+    std::function<TokenId(const std::vector<TokenId>&)> rule = next_token; // the text run() and verify() continue with
     std::vector<std::int32_t> kept_columns;
     bool fail_next   = false;
     int captures     = 0;
@@ -266,8 +269,10 @@ struct Driver {
         std::vector<TokenId> history; // the prompt, then every committed token
     };
 
-    std::optional<Admitted> admit(const std::vector<TokenId>& prompt, std::uint32_t lane, bool reuse = true) {
-        auto base   = program.plan_request(models::qwen3_5::FrontendTestAccess::make(prompt, true), execution(32, reuse));
+    std::optional<Admitted> admit(const std::vector<TokenId>& prompt, std::uint32_t lane, bool reuse = true, const ResolvedSamplingParameters* sampling = nullptr) {
+        auto wanted = execution(32, reuse);
+        if (sampling != nullptr) { wanted.sampling = *sampling; }
+        auto base   = program.plan_request(models::qwen3_5::FrontendTestAccess::make(prompt, true), wanted);
         auto source = program.inspect_source(base, std::nullopt);
         if (!source) { return std::nullopt; }
         auto bound = program.start_binding(base, runtime::LaneId{lane}, *source);
@@ -738,6 +743,134 @@ void drafting_rows() {
     check(forward.draft_calls == 1, "one row does");
 }
 
+// Text of period 20 but for one odd token at position 65: copies of an earlier period are right everywhere else.
+TokenId periodic(std::size_t position) { return position == 65 ? 63 : static_cast<TokenId>(1 + position % 20); }
+
+std::vector<TokenId> periodic_text(std::size_t n) {
+    std::vector<TokenId> out;
+    for (std::size_t p = 0; p < n; ++p) { out.push_back(periodic(p)); }
+    return out;
+}
+
+// N-gram copies on one lane: a hit is one verify call, a miss one run() call (the forward's CUDA graph), the forward keeps
+// what is committed, and the counters are the request's running totals (the Engine subtracts what it saw before).
+void ngram_copies() {
+    auto copying               = options(32, "Nanbeige");
+    copying.ngram_draft_tokens = 15;
+    copying.max_context        = 128;
+    FakeForward forward(1, 63);
+    forward.rule = [](const std::vector<TokenId>& sequence) { return periodic(sequence.size()); };
+    Program program(forward, copying);
+    Driver d{program, forward};
+    lp::CommitRowResult row;
+    std::uint64_t copies = 0, drafted = 0, accepted = 0; // what the verify calls so far amount to
+    // One round: its licensed tokens, of which `take` are committed.
+    const auto round = [&](Driver::Admitted& a, std::uint32_t take = 100, std::uint32_t budget = 100) {
+        const std::vector<lp::SequenceHandle> one{a.sequence};
+        const std::vector<runtime::RoundBudget> budgets{{.generated_tokens_remaining = budget}};
+        auto pending     = program.decode(one, budgets);
+        const auto count = pending.row_counts().empty() ? 1 : pending.row_counts()[0];
+        const std::vector<TokenId> licensed(pending.tokens().begin(), pending.tokens().begin() + count);
+        if (forward.calls.back().verify) {
+            ++copies;
+            drafted += forward.calls.back().tokens[0].size() - 1;
+            accepted += licensed.size() - 1;
+        }
+        take = std::min(take, static_cast<std::uint32_t>(count));
+        const runtime::CommitDecision decision{.accepted_tokens = take};
+        row = program.commit(std::move(pending), std::span(&decision, 1)).rows[0];
+        a.history.insert(a.history.end(), licensed.begin(), licensed.begin() + take);
+        return licensed;
+    };
+    const auto last_width = [&] { return forward.calls.back().tokens[0].size(); };
+
+    auto a = *d.admit(periodic_text(60), 0);
+    d.prefill(a);
+    // The copy's fifth draft is wrong: four are accepted, and the target's own token ends the row.
+    check(round(a) == std::vector<TokenId>{2, 3, 4, 5, 63} && forward.calls.back().verify && last_width() == 16, "a repeated text verifies a copy of 15 drafts");
+    check(forward.kept_columns == std::vector<std::int32_t>{5}, "and keeps the accepted drafts' columns");
+    check(row.speculative_counters.ngram_rounds == 1 && row.speculative_counters.ngram_drafted_tokens == 15 && row.speculative_counters.ngram_accepted_tokens == 4,
+          "the copy round is counted");
+    int plain = 0;
+    while (a.history.size() < 100) { // the twelve tokens after the odd one, then the first match
+        const auto licensed = round(a);
+        if (forward.calls.back().verify) { break; }
+        check(licensed.size() == 1 && last_width() == 1, "a round without a match is a plain one-token run");
+        ++plain;
+    }
+    check(plain == 12 && forward.calls.back().verify, "copies wait for twelve matching tokens");
+    const auto totals = row.speculative_counters;
+    check(copies == 2 && totals.rounds == 2 && totals.drafted_tokens == drafted && totals.accepted_tokens == accepted && totals.ngram_rounds == 2 &&
+              totals.ngram_drafted_tokens == drafted && totals.ngram_accepted_tokens == accepted,
+          "the counters are running totals over the request");
+
+    // The Engine commits three of the licensed tokens.
+    forward.kept_columns.clear();
+    check(round(a, 3).size() == 16 && forward.kept_columns == std::vector<std::int32_t>{3}, "a partial commit keeps its columns only");
+    (void)round(a, 100, 3);
+    check(last_width() == 3, "a copy drafts at most the budget less one");
+    (void)round(a, 100, 1);
+    check(!forward.calls.back().verify, "one token of budget: a plain round");
+    check(a.history == periodic_text(a.history.size()), "the text is the one plain decoding gives");
+
+    // A cancelled copy round leaves the slot at the committed tokens, so a follow-up reuses them.
+    auto pending = program.decode(std::vector<lp::SequenceHandle>{a.sequence}, std::vector<runtime::RoundBudget>{{.generated_tokens_remaining = 100}});
+    check(forward.calls.back().verify, "the cancelled round is a copy");
+    const runtime::CommitDecision cancel{.terminal = true, .cancelled = true};
+    const auto cancelled = program.commit(std::move(pending), std::span(&cancel, 1));
+    check(cancelled.rows[0].speculative.ngram_rounds == 5, "its statistics are the request's");
+    std::vector<TokenId> follow = periodic_text(a.history.size() + 1);
+    auto b                      = *d.admit(follow, 0);
+    check(b.reused == a.history.size(), "a follow-up reuses everything committed");
+    d.prefill(b);
+
+    // Up to the last position of the context.
+    while (b.history.size() <= 128) { (void)round(b); }
+    for (const auto& call : forward.calls) { check(call.rows[0].start + call.tokens[0].size() <= 128, "no call passes the context's end"); }
+    check(b.history == periodic_text(129), "a lane decodes to its last position");
+    check(program.abort(b.sequence).speculative.ngram_draft_tokens == 15, "the statistics name the window");
+    check(forward.draft_calls == 0, "copies need no draft layer");
+
+    // Sampled and penalised requests decode one token at a time.
+    ResolvedSamplingParameters sampled = execution().sampling, penalised = execution().sampling;
+    sampled.temperature                = 0.7F;
+    sampled.seed                       = 1;
+    penalised.presence_penalty         = 0.5F;
+    for (const auto& sampling : {sampled, penalised}) {
+        auto e = *d.admit(periodic_text(60), 0, false, &sampling);
+        d.prefill(e);
+        (void)round(e);
+        check(!forward.calls.back().verify, "only greedy requests without penalties copy");
+        (void)program.abort(e.sequence);
+    }
+
+    // The statistics finish() returns.
+    auto f = *d.admit(periodic_text(60), 0, false);
+    d.prefill(f);
+    (void)round(f);
+    auto last = program.decode(std::vector<lp::SequenceHandle>{f.sequence}, std::vector<runtime::RoundBudget>{{.generated_tokens_remaining = 1}});
+    const runtime::CommitDecision terminal{.accepted_tokens = 1, .terminal = true};
+    (void)program.commit(std::move(last), std::span(&terminal, 1));
+    const auto stats = program.finish(f.sequence).speculative;
+    check(stats.enabled && stats.backend == SpeculativeBackend::None && stats.rounds == 1 && stats.ngram_rounds == 1 && stats.ngram_drafted_tokens == 15 &&
+              stats.ngram_accepted_tokens == 4 && stats.accepted_per_position.empty(),
+          "finish reports the request's copies");
+}
+
+void ngram_refusals() {
+    const auto refused = [](std::int32_t slots, std::uint32_t forward_drafts, std::uint32_t copies, std::uint32_t drafts) {
+        FakeForward forward(slots, forward_drafts);
+        auto wanted               = options(8, "Nanbeige", drafts);
+        wanted.ngram_draft_tokens = copies;
+        return has(refusal([&] { Program program(forward, wanted); }), "n-gram copies need");
+    };
+    check(!refused(1, 63, 15, 0), "fifteen copies on one lane are served");
+    check(refused(2, 63, 15, 0), "not on two lanes");
+    check(refused(1, 0, 15, 0), "nor over a forward that does not verify");
+    check(refused(1, 63, 16, 0), "nor sixteen");
+    check(refused(1, 63, 15, 2), "nor beside a draft layer");
+}
+
 // The adaptive choice over synthetic timings: the kind that measures faster runs, but for a burst of the other now and
 // then, rarer while it keeps losing; a change of content flips the choice; a burst's first rounds are not counted.
 void draft_policy() {
@@ -784,6 +917,8 @@ int main() {
     drafts_at_the_context_limit();
     drafting_rows();
     draft_policy();
+    ngram_copies();
+    ngram_refusals();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

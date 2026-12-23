@@ -61,6 +61,9 @@ void ngram_drafts() {
     ngram.speculative.ngram_min_match    = 8;
     const NanbeigePlan plan = plan_nanbeige_options(ngram);
     check(plan.ngram_draft_tokens == 15 && plan.ngram_min_match == 8, "n-gram drafts need no speculative backend");
+    ngram.speculative.ngram_draft_tokens = 16;
+    check(refusal([&] { (void)plan_nanbeige_options(ngram); }).find("at most 15") != std::string::npos, "more than 15 are refused");
+    ngram.speculative.ngram_draft_tokens = 15;
     ngram.speculative.ngram_min_match = 3;
     check(refusal([&] { (void)plan_nanbeige_options(ngram); }).find("--ngram-min-match") != std::string::npos, "a match length below 4 is refused");
 }

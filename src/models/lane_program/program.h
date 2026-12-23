@@ -2,10 +2,10 @@
 
 // Written for NInfer-3090.
 //
-// The DeepSeek-V4.1-Flash and NemoChonk Program: the smallest implementation of the execution contract EngineCore
-// drives (the surface of models/qwen4_exp/program/program.h) over a BatchedForward (sequence_forward.h). NemoChonk's
-// models/nemochonk/execution/forward.h is one, with one slot per lane; DeepSeek-V4's execution/forward.h is a
-// SequenceForward, served as a one-slot BatchedForward (one lane: a second request waits in the Engine's queue).
+// The Program DeepSeek-V4.1-Flash, NemoChonk and Nanbeige share: the smallest implementation of the execution contract
+// EngineCore drives (the surface of models/qwen4_exp/program/program.h) over a BatchedForward (sequence_forward.h).
+// NemoChonk's models/nemochonk/execution/forward.h is one, with one slot per lane; DeepSeek-V4's and Nanbeige's are
+// SequenceForwards, served as a one-slot BatchedForward (one lane: a second request waits in the Engine's queue).
 // Each model passes its own ProgramOptions::model_name for every message. The whole request's extent is reserved at
 // admission, the forward runs synchronously, sampling is on the host over the FP32 logits.
 //
@@ -37,6 +37,10 @@
 // default) only a round of at most drafting_rows rows drafts, and only while drafting measures faster
 // (draft_policy.h); otherwise every round drafts. Drafts unlikely to be accepted are not verified (draft_min_joint).
 //
+// N-gram copies (ProgramOptions::ngram_draft_tokens, one lane, a forward that verifies: Nanbeige). A greedy round with no
+// grammar whose last tokens occurred earlier in the request drafts what followed them there and verifies it the same
+// way; a round with no such match is a plain one.
+//
 // Not here, each refused or reported as absent the way qwen4_exp's Program does for what it lacks: the
 // context cache and the context store (a stored or shared prefix), pausing, vision, prompt grafts,
 // log-probabilities. docs/maintainer/dsv4-flash-plan.md, docs/maintainer/nemochonk-model.md ("Runtime").
@@ -50,6 +54,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/program.h"
+#include "models/qwen3_5/program/speculative/ngram_proposer.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/request.h"
@@ -179,8 +184,8 @@ struct ExecutionUnit {
 
 // The tokens one model unit sampled (one per row: a decode round's lanes, or the lane whose prefill finished),
 // awaiting the Engine's commit decision.
-// The most tokens a row carries: a verify row's last token and its drafts (draft_tokens + 1).
-inline constexpr std::uint32_t kMaxRowTokens = 8;
+// The most tokens a row carries: a verify row's last token and its drafts (draft_tokens or ngram_draft_tokens, + 1).
+inline constexpr std::uint32_t kMaxRowTokens = 16;
 
 class PendingBatch {
 public:
@@ -319,7 +324,7 @@ struct ProgramOptions {
     // The public vocabulary: sampled tokens and grammar masks cover [0, token_domain).
     std::uint32_t token_domain = 0;
     // The model's name in every message the Program throws.
-    std::string model_name = "DeepSeek-V4.1-Flash";
+    std::string model_name;
     // The checkpoints each lane keeps of its held sequence (each one forward checkpoint_bytes() on the device).
     std::uint32_t checkpoints_per_lane = 4;
     // The device memory_summary() reports (the SequenceForward constructor takes it from the DeviceContext).
@@ -337,6 +342,10 @@ struct ProgramOptions {
     // probabilities so far, is below this (0: every draft is verified). Only speed changes, never the output. A wasted
     // column costs about half a plain round on the RTX 3090, a wasted later one less.
     float draft_min_joint = 0.4F;
+    // N-gram copies: the most drafts of a copy round (0: off; below kMaxRowTokens, and a round takes no more than the
+    // forward's max_drafts()), and the tokens a copy's source must match before it. One lane, without draft_tokens.
+    std::uint32_t ngram_draft_tokens = 0;
+    std::uint32_t ngram_min_match    = 12;
 };
 
 class Program {
@@ -460,7 +469,12 @@ private:
         std::uint64_t spec_rounds   = 0;
         std::uint64_t spec_drafted  = 0;
         std::uint64_t spec_accepted = 0;
-        std::vector<std::uint64_t> accepted_per_position;
+        std::vector<std::uint64_t> accepted_per_position; // the draft layer's rounds only
+        // The part of the three counts above that n-gram copies made.
+        std::uint64_t ngram_rounds   = 0;
+        std::uint64_t ngram_drafted  = 0;
+        std::uint64_t ngram_accepted = 0;
+        std::optional<qwen3_5::detail::NgramRequestIndex> ngram_index;
         std::mt19937_64 rng;
         runtime::BeginSummary begin;
         Clock::time_point admitted;
@@ -523,9 +537,17 @@ private:
     // Engine row `row`, logit column `column` (of the last read_logits), under `generated` as the penalties' counts.
     TokenId sample_row(std::uint32_t slot, std::size_t row, std::size_t column, const TokenCounts& generated,
                        runtime::TokenMaskProvider* masks, bool& constraint_failed, bool& numerical_failure);
-    // A speculative decode round (draft_tokens_ > 0): drafts, one verify call, the columns sampled in order.
+    // Each lane's verify row: its last committed token, then its drafts.
+    using VerifyRows = std::array<std::vector<std::int32_t>, kMaximumConcurrency>;
+    enum class DraftSource : std::uint8_t { DraftLayer, NgramCopy };
+    // A speculative decode round of the draft layer (draft_tokens_ > 0).
     [[nodiscard]] PendingBatch decode_speculative(std::span<const std::uint32_t> slots, std::span<const runtime::RoundBudget> budgets,
                                                   runtime::TokenMaskProvider* masks, Clock::time_point start);
+    // The lone lane's copy of what followed its last tokens before (none: nothing matches, or the round may not copy).
+    [[nodiscard]] std::vector<TokenId> ngram_drafts(std::uint32_t slot, const runtime::RoundBudget& budget, runtime::TokenMaskProvider* masks);
+    // One verify call of the rows, each row's columns sampled in order. `wait`: when the round's device work began.
+    [[nodiscard]] PendingBatch verify_rows(std::span<const std::uint32_t> slots, const VerifyRows& row_tokens, DraftSource source,
+                                           runtime::TokenMaskProvider* masks, Clock::time_point start, Clock::time_point wait);
     // Slot `slot`'s verify row keeps its first `kept` columns: the forward cuts back, the held sequence follows.
     void keep_verified(std::uint32_t slot, std::uint32_t kept);
     [[nodiscard]] SpeculativeStats speculative(std::uint32_t slot) const;
@@ -550,7 +572,8 @@ private:
     std::optional<std::uint32_t> binding_; // the slot whose binding the next poll_context completes
     std::uint32_t draft_tokens_ = 0;
     DraftPolicy draft_policy_;
-    std::vector<float> host_logits_; // token_domain per column: (draft_tokens + 1) per lane
+    std::uint32_t row_stride_ = 1;   // a verify row's most tokens
+    std::vector<float> host_logits_; // token_domain per column: row_stride_ per lane
     std::vector<std::uint32_t> mask_words_;
 };
 

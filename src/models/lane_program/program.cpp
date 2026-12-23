@@ -73,7 +73,14 @@ Program::Program(std::unique_ptr<BatchedForward> owned, BatchedForward* forward,
         throw std::invalid_argument(options_.model_name + " program: " + std::to_string(draft_tokens_) + " drafts a round, but the forward takes " +
                                     std::to_string(std::min(forward_->max_drafts(), kMaxRowTokens - 1)));
     }
-    host_logits_.resize(static_cast<std::size_t>(options_.token_domain) * slots_.size() * (draft_tokens_ + 1));
+    if (const std::uint32_t copies = options_.ngram_draft_tokens; copies != 0) {
+        if (!single() || draft_tokens_ != 0 || forward_->max_drafts() == 0 || copies + 1 > kMaxRowTokens) {
+            throw std::invalid_argument(options_.model_name + " program: n-gram copies need one lane, a forward that verifies drafts, no draft layer in use, and at most " +
+                                        std::to_string(kMaxRowTokens - 1) + " drafts a round");
+        }
+    }
+    row_stride_ = std::max(draft_tokens_, options_.ngram_draft_tokens) + 1;
+    host_logits_.resize(static_cast<std::size_t>(options_.token_domain) * slots_.size() * row_stride_);
     mask_words_.resize((options_.token_domain + 31U) / 32U);
 }
 
@@ -266,6 +273,11 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation
         }
         s.held.resize(l.reuse.tokens);
     }
+    if (options_.ngram_draft_tokens != 0) {
+        // No boundary tokens: every draft is verified, so a copy across a special token costs time only.
+        l.ngram_index.emplace(qwen3_5::detail::ngram_index_capacity(options_.max_context), std::vector<TokenId>{});
+        l.ngram_index->index_prompt(l.history, 0, {});
+    }
     l.rng.seed(base.sampling.seed != 0 ? base.sampling.seed : entropy_seed());
     l.begin = {.prompt_tokens        = l.prompt_tokens,
                .reused_prompt_tokens = l.reuse.tokens,
@@ -422,9 +434,8 @@ PendingBatch Program::open_pending(std::span<const std::uint32_t> slots, std::sp
 
 PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, std::span<const runtime::RoundBudget> budgets,
                                          runtime::TokenMaskProvider* masks, Clock::time_point start) {
-    const std::uint32_t K      = draft_tokens_;
-    const std::uint32_t stride = K + 1;
-    const std::size_t B        = slots.size();
+    const std::uint32_t K = draft_tokens_;
+    const std::size_t B   = slots.size();
     // Each row's drafts: none under a grammar (its masks would have to follow the drafts) or when the budget or the
     // context leaves room for one token only.
     std::array<std::uint32_t, kMaximumConcurrency> depth{};
@@ -451,31 +462,54 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
     std::array<std::int32_t, kMaximumConcurrency * kMaxRowTokens> drafts{};
     std::array<float, kMaximumConcurrency * kMaxRowTokens> probability{};
     const std::uint64_t warmups = forward_->warmup_calls();
-    runtime::ExecutionTiming timing;
-    const auto wait = Clock::now();
+    const auto wait             = Clock::now();
     if (drafting != 0) {
         named(options_.model_name, [&] {
             forward_->draft(std::span<const std::int32_t>(draft_slots.data(), drafting), std::span<const std::int32_t>(draft_next.data(), drafting),
                             static_cast<std::int32_t>(steps), drafts.data(), probability.data());
         });
     }
-    // The verify rows: each lane's last committed token, then its drafts.
-    std::array<std::vector<std::int32_t>, kMaximumConcurrency> row_tokens;
+    VerifyRows row_tokens;
+    for (std::size_t r = 0, d = 0; r < B; ++r) {
+        row_tokens[r].assign(1, slots_[slots[r]].lane.history.back());
+        if (depth[r] == 0) { continue; }
+        float joint        = 1.0F;
+        std::uint32_t kept = 0;
+        while (kept < depth[r] && (joint *= probability[d * steps + kept]) >= options_.draft_min_joint) { ++kept; }
+        row_tokens[r].insert(row_tokens[r].end(), drafts.begin() + static_cast<std::ptrdiff_t>(d * steps),
+                             drafts.begin() + static_cast<std::ptrdiff_t>(d * steps + kept));
+        ++d;
+    }
+    PendingBatch batch = verify_rows(slots, row_tokens, DraftSource::DraftLayer, masks, start, wait);
+    if (drafting != 0 && forward_->warmup_calls() == warmups) {
+        double licensed = 0;
+        for (const std::int32_t count : batch.row_counts()) { licensed += count; }
+        draft_policy_.observe(B, true, seconds_between(start, Clock::now()) * 1e3, licensed);
+    }
+    return batch;
+}
+
+std::vector<TokenId> Program::ngram_drafts(std::uint32_t slot, const runtime::RoundBudget& budget, runtime::TokenMaskProvider* masks) {
+    Lane& l              = slots_[slot].lane;
+    const auto& sampling = l.base->sampling;
+    const bool greedy    = sampling.temperature <= 0.0F && sampling.presence_penalty == 0.0F && sampling.frequency_penalty == 0.0F;
+    if (!l.ngram_index || !greedy || (masks != nullptr && masks->constrained(0))) { return {}; }
+    const auto room          = static_cast<std::uint32_t>(options_.max_context - std::min<std::size_t>(options_.max_context, l.state_tokens + 1ULL));
+    const std::uint32_t most = std::min({options_.ngram_draft_tokens, forward_->max_drafts(), budget.generated_tokens_remaining - 1, room});
+    if (most == 0) { return {}; }
+    return l.ngram_index->propose_for_round(l.history, most, 0, options_.ngram_min_match).tokens;
+}
+
+PendingBatch Program::verify_rows(std::span<const std::uint32_t> slots, const VerifyRows& row_tokens, DraftSource source,
+                                  runtime::TokenMaskProvider* masks, Clock::time_point start, Clock::time_point wait) {
+    const std::uint32_t stride = row_stride_;
+    const std::size_t B        = slots.size();
+    runtime::ExecutionTiming timing;
     std::array<ForwardRow, kMaximumConcurrency> rows{};
     std::size_t columns = 0;
-    for (std::size_t r = 0, d = 0; r < B; ++r) {
+    for (std::size_t r = 0; r < B; ++r) {
         Slot& s = slots_[slots[r]];
         Lane& l = s.lane;
-        row_tokens[r].assign(1, l.history.back());
-        if (depth[r] != 0) {
-            float joint        = 1.0F;
-            std::uint32_t kept = 0;
-            while (kept < depth[r] && (joint *= probability[d * steps + kept]) >= options_.draft_min_joint) { ++kept; }
-            depth[r] = kept;
-            row_tokens[r].insert(row_tokens[r].end(), drafts.begin() + static_cast<std::ptrdiff_t>(d * steps),
-                                 drafts.begin() + static_cast<std::ptrdiff_t>(d * steps + depth[r]));
-            ++d;
-        }
         // As run_forward: running from the frontier rewrites the state after it.
         std::erase_if(s.checkpoints, [&](const HeldCheckpoint& checkpoint) { return checkpoint.position > l.state_tokens; });
         s.held.resize(std::min<std::size_t>(s.held.size(), l.state_tokens));
@@ -494,34 +528,35 @@ PendingBatch Program::decode_speculative(std::span<const std::uint32_t> slots, s
     std::array<bool, kMaximumConcurrency> failed{}, numerical{};
     for (std::size_t r = 0, column = 0; r < B; ++r) {
         Lane& l              = slots_[slots[r]].lane;
-        TokenCounts counted  = depth[r] != 0 ? l.generated : TokenCounts{};
-        const TokenCounts& g = depth[r] != 0 ? counted : l.generated;
+        const auto depth     = static_cast<std::uint32_t>(row_tokens[r].size() - 1);
+        TokenCounts counted  = depth != 0 ? l.generated : TokenCounts{};
+        const TokenCounts& g = depth != 0 ? counted : l.generated;
         std::uint32_t taken  = 0;
-        for (std::uint32_t c = 0; c <= depth[r]; ++c) {
+        for (std::uint32_t c = 0; c <= depth; ++c) {
             const TokenId token = sample_row(slots[r], r, column + c, g, masks, failed[r], numerical[r]);
             tokens[r * stride + c] = token;
             ++taken;
-            if (failed[r] || numerical[r] || c == depth[r] || token != row_tokens[r][c + 1]) { break; }
+            if (failed[r] || numerical[r] || c == depth || token != row_tokens[r][c + 1]) { break; }
             ++counted[token];
         }
         counts[r] = static_cast<std::int32_t>(taken);
         column += row_tokens[r].size();
-        if (depth[r] != 0) {
-            ++l.spec_rounds;
-            l.spec_drafted += depth[r];
-            l.spec_accepted += taken - 1;
-            if (l.accepted_per_position.size() < K) { l.accepted_per_position.resize(K); }
+        if (depth == 0) { continue; }
+        ++l.spec_rounds;
+        l.spec_drafted += depth;
+        l.spec_accepted += taken - 1;
+        if (source == DraftSource::NgramCopy) {
+            ++l.ngram_rounds;
+            l.ngram_drafted += depth;
+            l.ngram_accepted += taken - 1;
+        } else {
+            if (l.accepted_per_position.size() < draft_tokens_) { l.accepted_per_position.resize(draft_tokens_); }
             for (std::uint32_t k = 0; k + 1 < taken; ++k) { ++l.accepted_per_position[k]; }
         }
     }
     timing.submit_host_ns = elapsed_ns(start) - std::min(elapsed_ns(start), timing.device_wait_ns);
     const double seconds  = seconds_between(start, Clock::now());
     for (const std::uint32_t slot : slots) { slots_[slot].lane.decode_seconds += seconds; }
-    if (drafting != 0 && forward_->warmup_calls() == warmups) {
-        double licensed = 0;
-        for (std::size_t r = 0; r < B; ++r) { licensed += counts[r]; }
-        draft_policy_.observe(B, true, seconds * 1e3, licensed);
-    }
     return open_pending(slots, std::span<const TokenId>(tokens.data(), B * stride), std::span<const bool>(failed.data(), B),
                         std::span<const bool>(numerical.data(), B), timing, stride, std::span<const std::int32_t>(counts.data(), B));
 }
@@ -546,14 +581,18 @@ void Program::keep_verified(std::uint32_t slot, std::uint32_t kept) {
 SpeculativeStats Program::speculative(std::uint32_t slot) const {
     const Lane& l = slots_[slot].lane;
     SpeculativeStats out;
-    if (draft_tokens_ == 0) { return out; }
-    out.backend               = SpeculativeBackend::Mtp;
+    if (row_stride_ == 1) { return out; }
+    out.backend               = draft_tokens_ != 0 ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
     out.enabled               = true;
     out.draft_window          = draft_tokens_;
     out.rounds                = l.spec_rounds;
     out.drafted_tokens        = l.spec_drafted;
     out.accepted_tokens       = l.spec_accepted;
     out.accepted_per_position = l.accepted_per_position;
+    out.ngram_draft_tokens    = options_.ngram_draft_tokens;
+    out.ngram_rounds          = l.ngram_rounds;
+    out.ngram_drafted_tokens  = l.ngram_drafted;
+    out.ngram_accepted_tokens = l.ngram_accepted;
     return out;
 }
 
@@ -642,6 +681,14 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
     try {
         if (draft_tokens_ != 0 && (!options_.adaptive_drafting || (slots.size() <= options_.drafting_rows && draft_policy_.draft(slots.size())))) {
             return decode_speculative(slots, budgets, masks, start);
+        }
+        if (options_.ngram_draft_tokens != 0) {
+            if (const std::vector<TokenId> copy = ngram_drafts(slots[0], budgets[0], masks); !copy.empty()) {
+                VerifyRows row;
+                row[0].assign(1, slots_[slots[0]].lane.history.back());
+                row[0].insert(row[0].end(), copy.begin(), copy.end());
+                return verify_rows(slots, row, DraftSource::NgramCopy, masks, start, Clock::now());
+            }
         }
         runtime::ExecutionTiming timing;
         const auto wait             = Clock::now();
@@ -771,6 +818,9 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         out.rows[r].speculative_counters.rounds          = l.spec_rounds;
         out.rows[r].speculative_counters.drafted_tokens  = l.spec_drafted;
         out.rows[r].speculative_counters.accepted_tokens = l.spec_accepted;
+        out.rows[r].speculative_counters.ngram_rounds          = l.ngram_rounds;
+        out.rows[r].speculative_counters.ngram_drafted_tokens  = l.ngram_drafted;
+        out.rows[r].speculative_counters.ngram_accepted_tokens = l.ngram_accepted;
         if (d.cancelled || d.failed) {
             // The verify row's state keeps only its first column (the committed token it ran), so the slot's held
             // sequence stays usable; a device fault there drops it instead.

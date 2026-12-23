@@ -1,7 +1,7 @@
 // Written for NInfer-3090. The pattern follows dsv4_instance.cpp.
 //
 // Nanbeige, version one: the dense weights (BF16, ~8.3 GB) resident on the device, one lane, no
-// context cache, no speculation. The forward runs the looped 22x2-layer model with per-visit KV
+// context cache. The forward runs the looped 22x2-layer model with per-visit KV
 // caches; the Program drives it chunk by chunk.
 
 #include "runtime/engine/nanbeige_instance.h"
@@ -20,6 +20,8 @@
 #include <string>
 
 namespace ninfer::runtime {
+
+static_assert(kNanbeigeMaxNgramDrafts < models::lane_program::kMaxRowTokens);
 
 NanbeigeInstance::NanbeigeInstance(std::unique_ptr<artifact::Reader> source_reader,
                                    std::unique_ptr<models::nanbeige::Model> source,
@@ -77,13 +79,14 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
                                  " do not fit in device memory (" + error.what() +
                                  "): lower --max-context or --prefill-chunk");
     }
-    models::nanbeige::ProgramOptions program_options;
+    models::lane_program::ProgramOptions program_options;
+    program_options.model_name    = kNanbeigeName;
     program_options.max_context   = wanted.max_context;
     program_options.prefill_chunk = wanted.prefill_chunk;
     program_options.token_domain  = instance->model->config().unpadded_vocab_size;
     program_options.ngram_draft_tokens = wanted.ngram_draft_tokens;
     program_options.ngram_min_match    = wanted.ngram_min_match;
-    instance->program             = std::make_unique<models::nanbeige::Program>(*instance->forward, device, program_options);
+    instance->program             = std::make_unique<models::lane_program::Program>(*instance->forward, device, program_options);
     program.complete();
     device.synchronize();
 

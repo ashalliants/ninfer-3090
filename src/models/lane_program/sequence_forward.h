@@ -8,9 +8,9 @@
 // saves and restores a slot's state at a position so a later prompt that shares a prefix skips it. NemoChonk's
 // models/nemochonk/execution/forward.h implements it with one slot per lane.
 //
-// SequenceForward is the single-sequence form (DeepSeek-V4.1-Flash's execution/forward.h); the Program serves it
-// as a one-slot BatchedForward (SingleSequenceForward, program_device.cpp). Each keeps its own state in a
-// checkpoint.
+// SequenceForward is the single-sequence form (the execution/forward.h of DeepSeek-V4.1-Flash and of Nanbeige); the
+// Program serves it as a one-slot BatchedForward (SingleSequenceForward, program_device.cpp). Each keeps its own
+// state in a checkpoint.
 
 #include "core/tensor.h"
 
@@ -100,10 +100,11 @@ public:
     // Device memory one capture() allocates (what the memory plan reserves per checkpoint).
     [[nodiscard]] virtual std::size_t checkpoint_bytes() const noexcept { return 0; }
 
-    // Speculative decoding with the model's own draft layer (NemoChonk's MTP). A forward without one keeps the
-    // defaults: max_drafts() 0, and the rest refused.
+    // Speculative decoding. Drafts come from the model's own draft layer (draft(): NemoChonk's MTP) or from the
+    // Program's n-gram copies, which need only verify() and keep(). A forward without them keeps the defaults:
+    // max_drafts() 0, and the rest refused.
     //
-    // The most drafts a verify row carries after its first token (0: no drafting).
+    // The most drafts a verify row carries after its first token (0: no verify calls).
     [[nodiscard]] virtual std::uint32_t max_drafts() const noexcept { return 0; }
     // For each slot in `slots`, `depth` (1 .. max_drafts()) drafts of the tokens after `next[i]`, the token its next
     // row starts with: out[i * depth + k], and the draft layer's probability of each when `probability` is given (the
@@ -123,7 +124,7 @@ public:
     [[nodiscard]] virtual std::uint64_t warmup_calls() const noexcept { return 0; }
 
 private:
-    [[noreturn]] static void refuse_drafts() { throw std::logic_error("this forward has no draft layer"); }
+    [[noreturn]] static void refuse_drafts() { throw std::logic_error("this forward does not draft or verify"); }
 };
 
 class SequenceForward {
@@ -144,6 +145,15 @@ public:
     virtual void restore(const ForwardCheckpoint& from) = 0;
     // Device memory the forward holds (its state and workspace).
     [[nodiscard]] virtual std::size_t device_bytes() const noexcept = 0;
+
+    // Optional, as in BatchedForward: the most drafts a verify call carries after its first token, the call itself
+    // (every position's logits [vocab, size], run() otherwise), and the cut back to its first `kept` tokens.
+    [[nodiscard]] virtual std::uint32_t max_drafts() const noexcept { return 0; }
+    virtual const Tensor& verify(std::span<const std::int32_t>, std::int32_t /*start*/) { refuse_verify(); }
+    virtual void keep(std::int32_t /*kept*/) { refuse_verify(); }
+
+private:
+    [[noreturn]] static void refuse_verify() { throw std::logic_error("this forward does not verify drafts"); }
 };
 
 } // namespace ninfer::models::lane_program
