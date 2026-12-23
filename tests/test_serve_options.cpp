@@ -6,6 +6,7 @@
 #include "serve/props.h"
 #include "serve/serve_config_file.h"
 #include "serve/serve_options.h"
+#include "serve/serving_profile.h"
 #include "serve/translate.h"
 
 #include <nlohmann/json.hpp>

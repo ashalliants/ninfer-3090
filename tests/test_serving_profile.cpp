@@ -349,18 +349,16 @@ void identification() {
         const auto found = describe_artifact(d);
         return found ? static_cast<int>(found->model) : -1;
     };
-    const Json dense{{"architectures", {"Qwen3_5ForCausalLM"}},
-                     {"model_type", "qwen3_5_text"},
-                     {"hidden_size", 5120},
-                     {"num_hidden_layers", 64}};
-    const Json flash{
-        {"architectures", {"Qwen4ExpForCausalLM"}}, {"num_experts", 512}, {"hidden_size", 2560}};
+    const Json dense = Json::parse(R"({"architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text", "hidden_size": 5120, "num_hidden_layers": 64})");
+    const Json flash = Json::parse(
+        R"({"architectures": ["Qwen4ExpForCausalLM"], "num_experts": 512, "hidden_size": 2560})");
     check(model_of(directory(dense, "q4_g64_fp16", 1)) == static_cast<int>(ServedModel::Qwen27B),
           "27B");
     check(model_of(directory(dense, "nvfp4", 1)) == static_cast<int>(ServedModel::Qwen27BNvfp4),
           "27B NVFP4");
     Json small           = dense;
-    small["hidden_size"] = 1024;
+    small["hidden_size"] = 1024U;
     check(model_of(directory(small, "bf16", 1)) == -1, "a small Qwen3.5 has no measured settings");
     check(model_of(directory({{"model_type", "qwen3_5_moe_text"}}, "bf16", 1)) ==
               static_cast<int>(ServedModel::Qwen35BMoe),
@@ -368,10 +366,10 @@ void identification() {
     check(model_of(directory(flash, "bf16", 1)) == static_cast<int>(ServedModel::FlashNext),
           "Flash-Next");
     Json qwen4           = flash;
-    qwen4["hidden_size"] = 2048;
+    qwen4["hidden_size"] = 2048U;
     check(model_of(directory(qwen4, "bf16", 1)) == static_cast<int>(ServedModel::Qwen4_35B),
           "Qwen4-35B");
-    qwen4["num_experts"] = 0;
+    qwen4["num_experts"] = 0U;
     check(model_of(directory(qwen4, "bf16", 1)) == -1,
           "the dense Qwen4-27B has no measured settings");
     check(model_of(directory({{"model_type", "muse_glimmer_text"}}, "bf16", 1)) ==
