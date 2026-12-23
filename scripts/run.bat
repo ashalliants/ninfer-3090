@@ -40,7 +40,7 @@ rem Every other ninfer-serve option is NINFER_^<OPTION^>, upper-cased with under
 rem NINFER_PREFILL_CHUNK. profiles\launcher-flags.txt lists them, `ninfer-serve --help` explains them, and
 rem a few have more to say:
 rem
-rem   NINFER_NGRAM=on^|off               copy text the request already holds as drafts (with DFlash2)
+rem   NINFER_NGRAM=on^|off               copy text the request already holds as drafts (with DFlash2 or MTP)
 rem   NINFER_PREFIX_CACHE=off           keep no conversations in host RAM (NINFER_HOST_CONTEXT_MIB=0)
 rem   NINFER_FALLBACK=off               fail instead of fitting the context or the host cache to a busy machine
 rem   NINFER_MIN_P, NINFER_PRESENCE_PENALTY   "default" leaves the model's own

@@ -36,7 +36,7 @@
 # NINFER_PREFILL_CHUNK. profiles/launcher-flags.txt lists them, `ninfer-serve --help` explains them, and a few have
 # more to say:
 #
-#   NINFER_NGRAM=on|off                copy text the request already holds as drafts (with DFlash2)
+#   NINFER_NGRAM=on|off                copy text the request already holds as drafts (with DFlash2 or MTP)
 #   NINFER_PREFIX_CACHE=off            keep no conversations in host RAM (NINFER_HOST_CONTEXT_MIB=0)
 #   NINFER_FALLBACK=off                fail instead of fitting the context or the host cache to a busy machine
 #   NINFER_MIN_P, NINFER_PRESENCE_PENALTY, NINFER_REASONING_LOOP   "default" (or off) leaves the model's own
