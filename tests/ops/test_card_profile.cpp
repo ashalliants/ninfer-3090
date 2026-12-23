@@ -40,6 +40,13 @@ void check_profile(const CardProfile& card, const std::string& name) {
     expect(card.cpu_split_columns >= 8 && card.cpu_split_columns % 8 == 0, name + ": CPU jobs are whole 8-column slots");
     expect(card.moe_route_dispatch_columns >= 1 && card.moe_route_dispatch_columns <= 16,
            name + ": the one-launch dispatch has at most 16 columns");
+    // One small-T launch serves at most 6 tokens of the 16-head geometry.
+    expect(card.int8_verify_chunk_tokens >= 0 && card.int8_verify_chunk_tokens <= 6,
+           name + ": a verify chunk fits one small-T launch of either geometry");
+    expect(card.small_t_split_divisor == 1 || card.small_t_split_divisor == 2,
+           name + ": the shortest small-T split keeps at least 32 keys");
+    // rope_generic_kernel's grid gives a token one block, or one per four heads.
+    expect(card.rope_head_split_tokens >= 0, name + ": the rope head split has a width");
     expect(card.qsa_sliced_select_columns <= 16, name + ": a sliced selection call is one 16-column score tile");
     // Slices must be whole 64-token chunks to give the bits of one launch.
     expect(card.gdn_slice_columns >= 0 && card.gdn_slice_columns % 64 == 0, name + ": GDN slices are whole chunks");

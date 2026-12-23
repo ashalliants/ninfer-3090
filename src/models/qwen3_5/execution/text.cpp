@@ -18,6 +18,7 @@
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/attention_key_mass.h"
 #include "ninfer/ops/attn_input_proj.h"
@@ -1014,8 +1015,8 @@ bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
         const ops::CausalAttentionTree tree{active_tree_masks_ != nullptr ? *active_tree_masks_
                                                                           : Tensor{}};
         const auto cache = batch_text_kv_->batch_layer_view(fidx);
-#if defined(NINFER_SM70)
-        if (gate && T == 1 && active_tree_masks_ == nullptr && attention_window(fidx) == 0 &&
+        if (kCardProfile.gated_attention_decode && gate && T == 1 &&
+            active_tree_masks_ == nullptr && attention_window(fidx) == 0 &&
             q_batch.ne[0] == 128 && q_batch.ne[1] == 32 && k_batch.ne[1] == 2 &&
             cache.storage == KvCacheStorage::Int8KeyInt4Value &&
             active_causal_attention_envelope_->max_visible_keys <= 8192) {
@@ -1025,9 +1026,6 @@ bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
                                         ctx_.execution_view());
             return true;
         }
-#else
-        (void)gate;
-#endif
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
             {dimension(config_.attention->head_dim),

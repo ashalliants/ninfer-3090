@@ -3,6 +3,7 @@
 
 #include "core/layout.h"
 #include "core/paged_kv_storage.h"
+#include "ninfer/card_profile.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
 #if defined(NINFER_SM8X_COMPAT)
@@ -365,28 +366,27 @@ constexpr std::array<std::uint32_t, 11> kH16PromptKeysRk4v4{0,   288, 288, 352, 
 constexpr std::array<std::uint32_t, 11> kH16PromptKeysInt8{128, 512,  512,  512,  512, 640,
                                                            704, 1056, 1056, 1056, 1056};
 
-// sm_70: the FA2 prompt kernel runs Ampere mma.sync, which Volta emulates. For the 16-head
-// geometry (Qwen3.6-35B-A3B) a verify-width launch therefore keeps the small-T routes below at
+// Whether a verify-width launch may take the FA2 prompt kernel at the key counts above. On Volta that kernel's
+// mma.sync is emulated, so the 16-head geometry (Qwen3.6-35B-A3B) keeps the small-T routes below at
 // every key count (the limits above are the 3090's): DFlash K7 (W = 8) at ~340 keys spent 3.67 ms
 // a round in the prompt kernel, and the rounds of W = 7-8 got 8-10% shorter without it. The 24-head
 // geometry (Qwen3.8-27B) measured neutral either way and keeps its limits.
-// NINFER_SM70_VERIFY_PROMPT_ATTN=1 restores the prompt route.
-bool sm70_verify_prompt_attention(std::int32_t q_heads) {
-#if defined(NINFER_SM70)
-    static const bool restored = [] {
-        const char* value = std::getenv("NINFER_SM70_VERIFY_PROMPT_ATTN");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    return q_heads != 16 || restored;
-#else
-    (void)q_heads;
-    return true;
-#endif
+// NINFER_SM70_VERIFY_PROMPT_ATTN=1 restores the prompt route there.
+bool verify_prompt_attention(std::int32_t q_heads) {
+    if constexpr (kCardProfile.h16_verify_prompt_attention) {
+        return true;
+    } else {
+        static const bool restored = [] {
+            const char* value = std::getenv("NINFER_SM70_VERIFY_PROMPT_ATTN");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        return q_heads != 16 || restored;
+    }
 }
 
 std::uint32_t int8_family_prompt_keys(std::int32_t q_heads, std::int32_t width,
                                       KvCacheStorage storage) {
-    if (width < 6 || width > kMaximumVerifyTokens || !sm70_verify_prompt_attention(q_heads)) {
+    if (width < 6 || width > kMaximumVerifyTokens || !verify_prompt_attention(q_heads)) {
         return 0;
     }
     const bool rk4v4 = storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
@@ -440,20 +440,16 @@ constexpr std::array<std::array<std::int8_t, 10>, 6> kH16ChunkTokens{{
     {6, 6, 6, 6, 6, 6, 6, 6, 6, 6}, // > 8198
 }};
 
-#if defined(NINFER_SM70)
-constexpr std::int32_t kVoltaVerifyChunkTokens = 2;
-#endif
-
 std::int32_t causal_attention_chunk_tokens(std::int32_t q_heads, std::int32_t width,
                                            std::int32_t batch_size, KvCacheStorage storage,
                                            CausalAttentionExecutionEnvelope envelope) {
-#if defined(NINFER_SM70)
-    // Two tokens keep a chunk on one row tile (12 rows on the 27B, 16 on the 35B), the row-tile
-    // count the partial kernel's dp4a / CUDA-core path serves (small_t_i8.cuh, SimtDecode); wider
-    // chunks run its QK and PV on the shuffle emulation of mma (resolve_route below). Batched
-    // verify rows (several lanes) chunk the same way.
-    if (int8_family_storage(storage)) { return kVoltaVerifyChunkTokens; }
-#endif
+    if constexpr (kCardProfile.int8_verify_chunk_tokens != 0) {
+        // Volta: two tokens keep a chunk on one row tile (12 rows on the 27B, 16 on the 35B), the row-tile
+        // count the partial kernel's dp4a / CUDA-core path serves (small_t_i8.cuh, SimtDecode); wider
+        // chunks run its QK and PV on the shuffle emulation of mma (resolve_route below). Batched
+        // verify rows (several lanes) chunk the same way.
+        if (int8_family_storage(storage)) { return kCardProfile.int8_verify_chunk_tokens; }
+    }
     if (batch_size != 1 || !int8_family_storage(storage)) { return q_heads == 16 ? 6 : 8; }
     const std::uint32_t tier = int8_family_chunk_tier(q_heads, envelope.max_visible_keys);
     if (q_heads == 16) { return kH16ChunkTokens[tier][static_cast<std::size_t>(width - 7)]; }
@@ -469,8 +465,7 @@ struct SmallTWorkspace {
     Tensor l;
 };
 
-#if defined(NINFER_SM70)
-// The prompt route on sm_70 (launch.h, kVoltaFlash*): FP16 tensor-core flash attention where the
+// The prompt route on Volta (launch.h, kVoltaFlash*): FP16 tensor-core flash attention where the
 // INT8-family prompt kernel would run emulated mma. One sequence, the two shipped geometries, INT8
 // G64, rk8v4 or rk4v4 KV, every width past the verify widths (graph profiles, which count kernel
 // nodes per route, never reach it). The packed codings (rk8v4, rk4v4) take it unless
@@ -500,13 +495,15 @@ constexpr std::int32_t d128_flash_minimum_width(KvCacheStorage storage) {
     return storage == KvCacheStorage::BFloat16 ? 65 : detail::kVoltaFlashMinimumWidth;
 }
 
-bool volta_flash_route_possible(std::int32_t q_heads, std::int32_t width, std::int32_t batch_size,
-                                KvCacheStorage cache_storage) {
+// Whether a call takes the flash kernel (card_profile.h, causal_attention_fp16_flash). It is ahead of every
+// other route: the INT8 family's own route at these widths is always Prompt, whose kernel this replaces, and the
+// D128 profile's is the BF16 one.
+bool takes_volta_flash(std::int32_t q_heads, CausalAttentionWindow window, std::int32_t width,
+                       std::int32_t batch_size, KvCacheStorage cache_storage) {
+    if (!kCardProfile.causal_attention_fp16_flash || window.keys != 0) { return false; }
     // The geometries the launcher instantiates (causal_geometry.h: CausalD256H24Kv4,
     // CausalD256H16Kv2, CausalD128H32Kv2), by query heads. The public entry points have
-    // already validated the geometry, so 32 heads is the D128 profile. The D128 arm
-    // additionally requires no sliding window, which this predicate cannot see; its
-    // callers check window.keys == 0.
+    // already validated the geometry, so 32 heads is the D128 profile.
     const bool d256_geometry = q_heads == 24 || q_heads == 16;
     const bool d128_geometry = q_heads == 32;
     const bool packed = cache_storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
@@ -554,7 +551,47 @@ VoltaFlashWorkspace allocate_volta_flash_workspace(Allocator& workspace, std::in
                          1, 1}),
     };
 }
-#endif
+
+std::size_t volta_flash_workspace_bytes(AttentionHeadGeometry geometry, std::int32_t width,
+                                        CausalAttentionExecutionEnvelope envelope) {
+    if constexpr (kCardProfile.causal_attention_fp16_flash) {
+        WorkspaceLayoutBuilder layout;
+        (void)allocate_volta_flash_workspace(layout, geometry.query_heads, geometry.kv_heads,
+                                             geometry.head_dim, width, envelope);
+        return layout.peak_bytes(1);
+    } else {
+        throw std::logic_error("causal attention: this card has no FP16 flash route");
+    }
+}
+
+std::uint32_t volta_flash_kernel_nodes(AttentionHeadGeometry geometry, std::int32_t width,
+                                       CausalAttentionExecutionEnvelope envelope) {
+    if constexpr (kCardProfile.causal_attention_fp16_flash) {
+        return detail::causal_attention_volta_flash_kernel_nodes(
+            geometry.query_heads, true, width, static_cast<std::int32_t>(envelope.max_visible_keys));
+    } else {
+        throw std::logic_error("causal attention: this card has no FP16 flash route");
+    }
+}
+
+// Only for a call takes_volta_flash accepts. The cached form passes null k, v, valid_columns and table_rows.
+void launch_volta_flash(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
+                        const Tensor& valid_columns, const Tensor& table_rows,
+                        AttentionHeadGeometry geometry, float scale, PagedKVBatchLayerView cache,
+                        CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
+                        Tensor& out, cudaStream_t stream) {
+    if constexpr (kCardProfile.causal_attention_fp16_flash) {
+        auto scope                  = workspace.scope();
+        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
+            workspace, geometry.query_heads, geometry.kv_heads, geometry.head_dim, q.ne[2], envelope);
+        detail::causal_attention_volta_flash_launch(
+            q, k, v, positions, valid_columns, table_rows, scale, cache, envelope,
+            detail::kVoltaFlashQBlockTokens, staging.k_gathered, staging.v_gathered, staging.mask,
+            staging.q_f32, staging.out_f32, staging.dst_meta, out, stream);
+    } else {
+        throw std::logic_error("causal attention: this card has no FP16 flash route");
+    }
+}
 
 template <class Allocator>
 SmallTWorkspace allocate_small_t_workspace(Allocator& workspace, std::int32_t q_heads,
@@ -640,22 +677,22 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
         envelope.max_visible_keys <= int8_family_prompt_keys(q_heads, width, storage)) {
         return CausalAttentionRoute::Prompt;
     }
-#if defined(NINFER_SM70)
-    // sm_70: a single-sequence INT8-family verify of three or more columns runs as two-token
-    // chunks on the CUDA-core small-T path rather than one launch on emulated mma. Qwen3.8-27B,
-    // ~2.1K keys, an MTP5 verify (T=6): 328 us -> three chunks of 54 us (nsys; see
-    // causal_attention_chunk_tokens). A batch of verify rows (two lanes of MTP3: B=2, T=4) does
-    // the same per row.
-    //
-    // Unless the FP16 tensor-core verify kernel takes the width (small_t_i8_hmma.cuh): then it is
-    // one small-T launch that reads the cache once.
-    if (int8_family && width > kVoltaVerifyChunkTokens && width <= kMaximumVerifyTokens) {
-        if (causal_sm70_verify_hmma(q_heads, width, storage, envelope.max_visible_keys)) {
-            return CausalAttentionRoute::SmallT;
+    if constexpr (kCardProfile.int8_verify_chunk_tokens != 0) {
+        // Volta: a single-sequence INT8-family verify of three or more columns runs as two-token
+        // chunks on the CUDA-core small-T path rather than one launch on emulated mma. Qwen3.8-27B,
+        // ~2.1K keys, an MTP5 verify (T=6): 328 us -> three chunks of 54 us (nsys; see
+        // causal_attention_chunk_tokens). A batch of verify rows (two lanes of MTP3: B=2, T=4) does
+        // the same per row.
+        //
+        // Unless the FP16 tensor-core verify kernel takes the width (small_t_i8_hmma.cuh): then it is
+        // one small-T launch that reads the cache once.
+        if (int8_family && width > kCardProfile.int8_verify_chunk_tokens && width <= kMaximumVerifyTokens) {
+            if (causal_sm70_verify_hmma(q_heads, width, storage, envelope.max_visible_keys)) {
+                return CausalAttentionRoute::SmallT;
+            }
+            return CausalAttentionRoute::ChunkedSmallT;
         }
-        return CausalAttentionRoute::ChunkedSmallT;
     }
-#endif
     if (q_heads == 24 && width <= kMaximumVerifyTokens) {
         if (batch_size == 1 && !int8_family) {
             std::uint32_t prompt_limit = 0;
@@ -736,24 +773,17 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
             "causal_softmax_attention workspace: invalid profile or interval");
     }
 
-#if defined(NINFER_SM70)
-    const auto flash_min = d128_flash_minimum_width(cache_storage);
-    if (d128_profile(geometry) && batch_size == 1 && window.keys == 0 &&
-        volta_flash_route_possible(q_heads, flash_min, batch_size,
-                                   cache_storage)) {
+#if defined(NINFER_SM8X_COMPAT)
+    const std::int32_t flash_min = d128_flash_minimum_width(cache_storage);
+    if (d128_profile(geometry) && takes_volta_flash(q_heads, window, flash_min, batch_size, cache_storage)) {
         std::size_t bytes = 0;
         if (min_width < flash_min) {
-            bytes = std::max(bytes,
-                             detail::bf16_kv_workspace_bytes(
-                                 q_heads, batch_size, min_width,
-                                 std::min(max_width, flash_min - 1),
-                                 envelope, execution.multiprocessor_count, 0));
+            bytes = detail::bf16_kv_workspace_bytes(q_heads, batch_size, min_width,
+                                                    std::min(max_width, flash_min - 1), envelope,
+                                                    execution.multiprocessor_count, 0);
         }
         if (max_width >= flash_min) {
-            WorkspaceLayoutBuilder layout;
-            (void)allocate_volta_flash_workspace(layout, q_heads, geometry.kv_heads,
-                                                 geometry.head_dim, max_width, envelope);
-            bytes = std::max(bytes, layout.peak_bytes(1));
+            bytes = std::max(bytes, volta_flash_workspace_bytes(geometry, max_width, envelope));
         }
         return bytes;
     }
@@ -771,16 +801,11 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     // (prompt_i8_fa2_plan.h).
     const bool int8_family     = int8_family_storage(cache_storage);
     const auto prompt_capacity = [&](std::int32_t width) {
-#if defined(NINFER_SM70)
         // The flash route replaces the INT8 prompt kernel wherever it applies (the dispatch in
         // causal_softmax_attention), so it is that call's whole workspace.
-        if (volta_flash_route_possible(q_heads, width, batch_size, cache_storage)) {
-            WorkspaceLayoutBuilder layout;
-            (void)allocate_volta_flash_workspace(layout, q_heads, geometry.kv_heads,
-                                                 geometry.head_dim, width, envelope);
-            return layout.peak_bytes(1);
+        if (takes_volta_flash(q_heads, window, width, batch_size, cache_storage)) {
+            return volta_flash_workspace_bytes(geometry, width, envelope);
         }
-#endif
         if (!int8_family) { return std::size_t{0}; }
         const detail::CausalPromptFa2Plan plan = detail::causal_prompt_fa2_plan(
             q_heads, width, envelope.max_visible_keys, execution.multiprocessor_count,
@@ -820,16 +845,12 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
         }
     }
     // Wider calls are single-row prompt launches; only an INT8-family split needs scratch, and a
-    // split needs at least two runs of kCausalPromptFa2MinPagesPerSplit pages. On sm_70 the flash
+    // split needs at least two runs of kCausalPromptFa2MinPagesPerSplit pages. The flash
     // route's staging needs scratch at every key count.
-#if defined(NINFER_SM70)
-    constexpr bool kPromptScratchAtAnyKeys = true;
-#else
-    constexpr bool kPromptScratchAtAnyKeys = false;
-#endif
     if (max_width > kMaximumVerifyTokens && int8_family &&
-        (kPromptScratchAtAnyKeys || detail::causal_prompt_fa2_pages(envelope.max_visible_keys) >=
-                                        2 * detail::kCausalPromptFa2MinPagesPerSplit)) {
+        (kCardProfile.causal_attention_fp16_flash ||
+         detail::causal_prompt_fa2_pages(envelope.max_visible_keys) >=
+             2 * detail::kCausalPromptFa2MinPagesPerSplit)) {
         for (std::int32_t width = std::max(min_width, kMaximumVerifyTokens + 1);
              width <= max_width; ++width) {
             maximum = std::max(maximum, prompt_capacity(width));
@@ -882,23 +903,16 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
         throw std::invalid_argument("causal_softmax_attention launch shape: invalid profile");
     }
-#if defined(NINFER_SM70)
-    // [128,32,2] BF16/k8i4 at flash-eligible widths (single row, no sliding
-    // window) runs the volta-flash route: the BF16 route value with the flash bit set
-    // (bit 18, as on the D256 prompt route) plus, for k8i4, the quantized bit (bit 21).
-    if (d128_profile(geometry) && batch_size == 1 && window.keys == 0 &&
-        volta_flash_route_possible(geometry.query_heads, tokens, batch_size, cache_storage)) {
 #if defined(NINFER_SM8X_COMPAT)
-        constexpr std::uint32_t bf16_route = static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
-#else
-        constexpr std::uint32_t bf16_route = 3U;
-#endif
-        std::uint32_t route = bf16_route | (1U << 18U);
-        if (cache_storage == KvCacheStorage::Int8KeyInt4Value) { route |= (1U << 21U); }
-        return {.route = route,
-                .kernel_nodes = detail::causal_attention_volta_flash_kernel_nodes(
-                    geometry.query_heads, true, tokens,
-                    static_cast<std::int32_t>(envelope.max_visible_keys))};
+    // The flash route: the route it replaces with the flash bit set (bit 18) plus, for k8i4, the
+    // quantized bit (bit 21).
+    if (takes_volta_flash(geometry.query_heads, window, tokens, batch_size, cache_storage)) {
+        std::uint32_t route = static_cast<std::uint32_t>(d128_profile(geometry)
+                                                             ? detail::CausalAttentionRoute::Bf16
+                                                             : detail::CausalAttentionRoute::Prompt) |
+                              (1U << 18U);
+        if (cache_storage == KvCacheStorage::Int8KeyInt4Value) { route |= 1U << 21U; }
+        return {.route = route, .kernel_nodes = volta_flash_kernel_nodes(geometry, tokens, envelope)};
     }
 #endif
     // k8i4 on [128,32,2] runs the BF16 routes' kernels (append + tiled = 2 nodes; append +
@@ -923,20 +937,11 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
     // An INT8-family prompt launch's CTA shape and split choice are distinct kernel instantiations
     // and part of the route, and a launch that splits its keys adds the merge kernel.
     CausalAttentionLaunchShape shape{.route = static_cast<std::uint32_t>(route), .kernel_nodes = 2U};
-#if defined(NINFER_SM70)
     if (route == detail::CausalAttentionRoute::SmallT &&
         detail::causal_sm70_verify_hmma(geometry.query_heads, tokens, cache_storage,
                                         envelope.max_visible_keys)) {
         shape.route |= 1U << 19U; // the tensor-core verify kernel (its own split capacity)
     }
-    if (route == detail::CausalAttentionRoute::Prompt &&
-        volta_flash_route_possible(geometry.query_heads, tokens, batch_size, cache_storage)) {
-        shape.route |= 1U << 18U;
-        shape.kernel_nodes = detail::causal_attention_volta_flash_kernel_nodes(
-            geometry.query_heads, true, tokens, static_cast<std::int32_t>(envelope.max_visible_keys));
-        return shape;
-    }
-#endif
     if (route == detail::CausalAttentionRoute::Prompt && int8_family_storage(cache_storage)) {
         const detail::CausalPromptFa2Plan plan = detail::causal_prompt_fa2_plan(
             geometry.query_heads, tokens, envelope.max_visible_keys,
@@ -1002,7 +1007,6 @@ static void validate_append(const Tensor& q, const Tensor& k, const Tensor& v,
     require_contiguous_nonnull(v, op, "v");
 }
 
-#if defined(NINFER_SM70)
 void gated_attention_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
                             const Tensor& positions, const Tensor& valid_columns,
                             const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
@@ -1022,10 +1026,13 @@ void gated_attention_decode(const Tensor& q, const Tensor& k, const Tensor& v, c
     if ((g > o ? g - o : o - g) < gate.bytes()) {
         throw std::invalid_argument("gated_attention_decode: gate overlaps output");
     }
-    detail::bf16_kv_gated_decode(q, k, v, gate, positions, valid_columns, kv_table_rows, scale,
-                                 cache, envelope, workspace, out, execution);
+    if constexpr (kCardProfile.gated_attention_decode) {
+        detail::bf16_kv_gated_decode(q, k, v, gate, positions, valid_columns, kv_table_rows, scale,
+                                     cache, envelope, workspace, out, execution);
+    } else {
+        throw std::logic_error("gated_attention_decode: this card has no kernel for it");
+    }
 }
-#endif
 
 void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               const Tensor& positions, const Tensor& valid_columns,
@@ -1059,19 +1066,10 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                 "causal_softmax_attention: tree masks need the BF16 [128,32,2] route, I64 [W,B], W <= 64");
         }
     }
-#if defined(NINFER_SM70)
-    // [128,32,2] BF16/k8i4 wider than the verify widths (single row, no sliding
-    // window) runs the FP16 tensor-core flash route instead of the BF16-route
-    // kernels, whose mma is a shuffle+FMA emulation on sm_70.
-    if (d128_profile(geometry) && batch == 1 && window.keys == 0 &&
-        volta_flash_route_possible(q.ne[1], width, batch, cache.storage)) {
-        auto scope                = workspace.scope();
-        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
-            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, width, envelope);
-        detail::causal_attention_volta_flash_launch(
-            q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope,
-            detail::kVoltaFlashQBlockTokens, staging.k_gathered, staging.v_gathered, staging.mask,
-            staging.q_f32, staging.out_f32, staging.dst_meta, out, execution.stream);
+#if defined(NINFER_SM8X_COMPAT)
+    if (takes_volta_flash(q.ne[1], window, width, batch, cache.storage)) {
+        launch_volta_flash(q, k, v, positions, valid_columns, kv_table_rows, geometry, scale, cache, envelope,
+                           workspace, out, execution.stream);
         return;
     }
 #endif
@@ -1088,18 +1086,6 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     auto scope                = workspace.scope();
     const detail::CausalAttentionRoute route =
         detail::causal_attention_resolve_route(q.ne[1], width, batch, cache.storage, envelope);
-#if defined(NINFER_SM70)
-    if (route == detail::CausalAttentionRoute::Prompt &&
-        volta_flash_route_possible(q.ne[1], width, batch, cache.storage)) {
-        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
-            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, width, envelope);
-        detail::causal_attention_volta_flash_launch(
-            q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope,
-            detail::kVoltaFlashQBlockTokens, staging.k_gathered, staging.v_gathered, staging.mask,
-            staging.q_f32, staging.out_f32, staging.dst_meta, out, stream);
-        return;
-    }
-#endif
     if (route == detail::CausalAttentionRoute::ChunkedSmallT) {
         launch_chunked_small_t(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
                                envelope, workspace, out, execution);
@@ -1169,19 +1155,10 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     }
     validate_attention_tensors(q, positions, out, geometry, cache, envelope, scale, window, op);
 
-#if defined(NINFER_SM70)
-    // The cached form of the [128,32,2] flash arm above (single row, no window).
-    if (d128_profile(geometry) && window.keys == 0 &&
-        volta_flash_route_possible(q.ne[1], q.ne[2], 1, cache.storage)) {
-        auto scope                = workspace.scope();
-        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
-            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, q.ne[2], envelope);
-        Tensor table_rows; // null: the view's single table row
-        detail::causal_attention_volta_flash_launch(
-            q, Tensor{}, Tensor{}, positions, Tensor{}, table_rows, scale,
-            single_row_paged_kv_batch_view(cache), envelope, detail::kVoltaFlashQBlockTokens,
-            staging.k_gathered, staging.v_gathered, staging.mask, staging.q_f32, staging.out_f32,
-            staging.dst_meta, out, execution.stream);
+#if defined(NINFER_SM8X_COMPAT)
+    if (takes_volta_flash(q.ne[1], window, q.ne[2], 1, cache.storage)) {
+        launch_volta_flash(q, Tensor{}, Tensor{}, positions, Tensor{}, Tensor{}, geometry, scale,
+                           single_row_paged_kv_batch_view(cache), envelope, workspace, out, execution.stream);
         return;
     }
 #endif
@@ -1197,20 +1174,6 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     auto scope                = workspace.scope();
     const detail::CausalAttentionRoute route =
         detail::causal_attention_resolve_route(q.ne[1], q.ne[2], 1, cache.storage, envelope);
-#if defined(NINFER_SM70)
-    if (route == detail::CausalAttentionRoute::Prompt &&
-        volta_flash_route_possible(q.ne[1], q.ne[2], 1, cache.storage)) {
-        VoltaFlashWorkspace staging = allocate_volta_flash_workspace(
-            workspace, q.ne[1], geometry.kv_heads, geometry.head_dim, q.ne[2], envelope);
-        Tensor table_rows; // null: the view's single table row
-        detail::causal_attention_volta_flash_launch(
-            q, Tensor{}, Tensor{}, positions, Tensor{}, table_rows, scale,
-            single_row_paged_kv_batch_view(cache), envelope, detail::kVoltaFlashQBlockTokens,
-            staging.k_gathered, staging.v_gathered, staging.mask, staging.q_f32, staging.out_f32,
-            staging.dst_meta, out, stream);
-        return;
-    }
-#endif
     if (route == detail::CausalAttentionRoute::ChunkedSmallT) {
         launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out, stream);
         return;
