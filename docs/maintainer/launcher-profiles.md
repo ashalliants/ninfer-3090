@@ -524,7 +524,7 @@ rung: 114688 / 98304 / 90112 / 81920.
 
 ## Muse Glimmer 1.5, `tuned`
 
-One request by default (`NINFER_CONCURRENCY=N` for N), BF16 KV (Glimmer's D128 attention reads no other KV format), text only, and
+One request by default (`NINFER_CONCURRENCY=N` for N), BF16 KV (its D128 attention also reads `k8i4`, through `NINFER_KV_DTYPE`), text only, and
 Meta's sampling presets: the `tuned` block's vision, host context cache and sampling guard are not
 applied (the launchers rename the profile, as for Flash-Next). `NINFER_MIN_P` and
 `NINFER_PRESENCE_PENALTY` still pass through when set. `NINFER_CONCURRENCY` that is not a whole number

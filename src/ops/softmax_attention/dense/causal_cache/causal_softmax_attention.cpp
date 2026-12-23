@@ -915,18 +915,15 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         return {.route = route, .kernel_nodes = volta_flash_kernel_nodes(geometry, tokens, envelope)};
     }
 #endif
-    // k8i4 on [128,32,2] runs the BF16 routes' kernels (append + tiled = 2 nodes; append +
-    // grouped + merge = 3), so its shape is the BF16 route with the quantized bit set.
+    // k8i4 on [128,32,2] runs the BF16 routes' kernels: append + tiled + the values' rotation back,
+    // or append + grouped + merge. Its shape is the BF16 route with the quantized bit set.
     if (d128_profile(geometry) && cache_storage == KvCacheStorage::Int8KeyInt4Value) {
-        const auto plan = detail::make_bf16_kv_causal_plan(
-            geometry.query_heads, tokens, batch_size, envelope, execution.multiprocessor_count,
-            static_cast<int>(window.keys));
 #if defined(NINFER_SM8X_COMPAT)
         constexpr std::uint32_t bf16_route = static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
 #else
         constexpr std::uint32_t bf16_route = 3U; // CausalAttentionRoute::Bf16 (launch.h is SM8X-only)
 #endif
-        return {.route = bf16_route | (1U << 21U), .kernel_nodes = plan.grouped() ? 3U : 2U};
+        return {.route = bf16_route | (1U << 21U), .kernel_nodes = 3U};
     }
 #if defined(NINFER_SM8X_COMPAT)
     const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(

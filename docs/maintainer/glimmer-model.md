@@ -70,6 +70,27 @@ python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5
 The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
 Tree verification requires BF16. The published Glimmer figures below use BF16.
 
+`k8i4` stores plain INT8 keys and int4 values rotated by the normalised order-128 Hadamard transform,
+which spreads a row's outliers over its groups of 32. The attention output is rotated back once: in
+the merge of the split routes, and in one extra pass after the tiled prompt route. On this model
+(RTX 3090, 2026-12-23, 18,423 tokens of four texts, decode window 8, KL divergence from the BF16
+cache):
+
+| `k8i4` values | KLD mean | median | p99 | same top-1 |
+|---|---|---|---|---|
+| plain (before) | 0.01314 | 0.00256 | 0.150 | 96.80% |
+| rotated | 0.00945 | 0.00167 | 0.104 | 97.43% |
+
+What else was tried, by rounding a BF16 cache in place (KLD mean against plain values, 95% block
+bootstrap range), and why it is not built:
+
+| variant | KLD against plain | |
+|---|---|---|
+| rotated values (shipped) | 0.66 (0.59-0.74) | |
+| and rotated keys | 0.57 (0.52-0.64) | every reader would rotate its queries, for about 10% |
+| and centred values | 0.60 (0.50-0.70) | needs calibrated means per model, and gating apart from the merge on a V100 |
+| 4-bit keys, best variant (centred, rotated, Lloyd-Max values) | 1.30 (1.17-1.47) | worse than `k8i4` was |
+
 ## Numerics
 
 `tools/glimmer/reference.py` is an FP32 NumPy forward over the same INT4 weights. It reads the

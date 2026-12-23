@@ -2503,6 +2503,8 @@ K8I4 decoded at 166.5 and 167.0 tok/s in the initial and repeated runs. With K8I
 time fell from 7.80 to 5.47 seconds. BF16 took 9.18 seconds. At 512 and 2,048 tokens
 the initial K8I4 runs lost 36% and 35% against BF16 while repeats gained 15% and 8%.
 Different cache modes changed greedy continuations. These timings do not measure quality.
+They predate K8I4's rotated values, which add a rotation to the append and to the merge; the rotated
+format has not been timed on a V100 yet.
 
 ## Published coverage
 

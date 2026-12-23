@@ -3,6 +3,7 @@
 #include "ops/softmax_attention/dense/causal_cache/bf16/tile_io.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/split_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/softmax.cuh"
+#include "ops/kv_cache/hadamard_d128.cuh"
 
 namespace ninfer::ops::detail {
 
@@ -35,7 +36,10 @@ bf16_kv_merge_statistics(const float* partial_m, const float* partial_l, int q_h
     return total;
 }
 
-template <typename Geometry, class Schedule, bool MultiBatch, bool Masked, class Partition>
+// RotatedValues: the splits accumulated values stored in the normalized-Hadamard basis (k8i4), so
+// the merged row is rotated back, in FP32, before it is rounded and gated.
+template <typename Geometry, class Schedule, bool MultiBatch, bool Masked, bool RotatedValues,
+          class Partition>
 __launch_bounds__(Schedule::kThreads) __global__
     void bf16_kv_merge_kernel(const float* partial_acc, const float* partial_m,
                               const float* partial_l, const std::int32_t* positions,
@@ -103,16 +107,23 @@ __launch_bounds__(Schedule::kThreads) __global__
         partial_m, partial_l, q_head, token, tokens, active_split_count, weights, warp_sums,
         scalars);
     const int d = d_start + tid;
-    if (tid >= DChunk || d >= Geometry::kHeadDim) return;
+    const bool writes = tid < DChunk && d < Geometry::kHeadDim;
+    // Rotating back synchronizes the block, so then the idle threads stay for it.
+    if (!RotatedValues && !writes) return;
     float numerator = 0.0f;
-    for (int split = 0; split < active_split_count; ++split) {
+    for (int split = 0; split < (writes ? active_split_count : 0); ++split) {
         if (weights[split] != 0.0f)
             numerator +=
                 partial_acc[causal_partial_index<Geometry>(q_head, d, token, split, tokens)] *
                 weights[split];
     }
 
-    const float value = (head_l > 0.0f) ? numerator / head_l : 0.0f;
+    float value = (head_l > 0.0f) ? numerator / head_l : 0.0f;
+    if constexpr (RotatedValues) {
+        static_assert(Geometry::kHeadDim == 128 && DChunk == 128);
+        value = normalized_hadamard_d128_threads(value, weights);
+        if (!writes) return;
+    }
     const auto index = causal_q_index<Geometry>(q_head, d, output_column);
     const auto rounded = __float2bfloat16(value);
     if constexpr (requires { partition.apply_gate(rounded, index); }) {
