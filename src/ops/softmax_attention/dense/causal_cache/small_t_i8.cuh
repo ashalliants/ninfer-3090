@@ -285,49 +285,9 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
             kv_cache_i8_family_store_key_group<Geometry, PackedKeys>(
                 cache_k_i8, cache_k_scale, physical_page, kv_head, grp, page_offset, lane, kv0,
                 kv1);
-            // The vv0 lanes span dimensions [64g, 64g+32) and the vv1 lanes the next 32, so the
-            // packed coding's two G32 groups fall out of the lane assignment directly.
-            const float vamax_lo = warp_max(fabsf(vv0), FullMask);
-            const float vamax_hi = warp_max(fabsf(vv1), FullMask);
-            const auto v_quant   = PackedValues
-                                       ? kv_cache_int4_quant_params(vamax_lo)
-                                       : kv_cache_int8_quant_params(fmaxf(vamax_lo, vamax_hi));
-            const auto v_quant_hi =
-                PackedValues ? kv_cache_int4_quant_params(vamax_hi) : v_quant;
-            if constexpr (PackedValues) {
-                // A packed byte holds the adjacent dimension pair, which spans lanes l and l^1.
-                const std::int8_t c0 = kv_cache_int4_quant_code(vv0, v_quant.inverse_scale);
-                const std::int8_t c1 = kv_cache_int4_quant_code(vv1, v_quant_hi.inverse_scale);
-                const int partner0   = __shfl_xor_sync(FullMask, static_cast<int>(c0), 1);
-                const int partner1   = __shfl_xor_sync(FullMask, static_cast<int>(c1), 1);
-                if ((lane & 1) == 0) {
-                    auto* packed_v = reinterpret_cast<std::uint8_t*>(cache_v_i8);
-                    const std::int64_t packed_base = kv_cache_int4_value_code_index<Geometry>(
-                        physical_page, kv_head, grp * (kKVCacheInt8Group / 2), page_offset);
-                    packed_v[packed_base + (lane >> 1)] =
-                        kv_cache_int4_pack(c0, static_cast<std::int8_t>(partner0));
-                    packed_v[packed_base + (lane >> 1) + 16] =
-                        kv_cache_int4_pack(c1, static_cast<std::int8_t>(partner1));
-                }
-            } else {
-                cache_v_i8[kv_cache_int8_quant_code_index<Geometry>(physical_page, kv_head, d0,
-                                                                    page_offset)] =
-                    kv_cache_int8_quant_code(vv0, v_quant.inverse_scale);
-                cache_v_i8[kv_cache_int8_quant_code_index<Geometry>(physical_page, kv_head, d1,
-                                                                    page_offset)] =
-                    kv_cache_int8_quant_code(vv1, v_quant.inverse_scale);
-            }
-            if (lane == 0) {
-                if constexpr (PackedValues) {
-                    cache_v_scale[kv_cache_int4_value_scale_index<Geometry>(
-                        physical_page, kv_head, 2 * grp, page_offset)] = v_quant.scale;
-                    cache_v_scale[kv_cache_int4_value_scale_index<Geometry>(
-                        physical_page, kv_head, 2 * grp + 1, page_offset)] = v_quant_hi.scale;
-                } else {
-                    cache_v_scale[kv_cache_int8_quant_scale_index<Geometry>(
-                        physical_page, kv_head, grp, page_offset)] = v_quant.scale;
-                }
-            }
+            kv_cache_i8_family_store_value_group<Geometry, PackedValues>(
+                cache_v_i8, cache_v_scale, physical_page, kv_head, grp, page_offset, lane, vv0,
+                vv1);
         }
         __syncthreads();
     }
