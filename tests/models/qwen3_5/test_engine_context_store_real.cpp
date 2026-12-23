@@ -418,16 +418,23 @@ int exercise_hydration(const char* artifact, const fs::path& root, const Control
 
 // An image does not depend on how the model is split into pipeline stages: a session written by a
 // two-stage Engine (both stages on device 0) is restored by a single-device one, and the reverse,
-// and each continues exactly as the single-device control.
-int exercise_stages(const char* artifact, const fs::path& root, const Control& control) {
+// and each continues exactly as the single-device control. Uncentred, with a control of its own: KV
+// value centring runs on one GPU only, and sessions stored with and without it never match.
+int exercise_stages(const char* artifact, const fs::path& root) {
     if (kSpec == Spec::DFlash2Ngram) {
         // Copy rounds widen a round past the drafter's width, which pipeline stages do not run.
         std::cout << "stages: skipped (n-gram copy drafting does not run in pipeline stages)\n";
         return 0;
     }
-    auto split    = store_engine_options(artifact);
-    split.devices = {0, 0};
-    const auto single = store_engine_options(artifact);
+    auto single           = store_engine_options(artifact);
+    single.kv_value_means = "off";
+    auto split            = single;
+    split.devices         = {0, 0};
+    Control control;
+    {
+        ninfer::Engine engine(single);
+        control = control_turns(engine, kShortFirst, kShortQuestion);
+    }
     const struct {
         const char* label;
         const ninfer::EngineOptions* writer;
@@ -884,7 +891,7 @@ int main(int argc, char** argv) {
             if (exercise_hydration(artifact, root, deep_control, deep_first) != 0) { return 1; }
         }
         if (scenario == "all" || scenario == "stages") {
-            if (exercise_stages(artifact, root, short_control) != 0) { return 1; }
+            if (exercise_stages(artifact, root) != 0) { return 1; }
         }
         if (scenario == "all" || scenario == "recovery") {
             if (exercise_recovery(artifact, root, deep_control, deep_first) != 0) { return 1; }
