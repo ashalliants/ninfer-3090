@@ -11,10 +11,9 @@
 #include "core/startup.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/registry.h"
+#include "runtime/engine/instance_report.h"
 #include "runtime/engine/nanbeige_plan.h"
 #include "runtime/engine/validate_options.h"
-
-#include <cuda_runtime.h>
 
 #include <chrono>
 #include <stdexcept>
@@ -49,21 +48,17 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     auto plan = models::nanbeige::plan_load(*reader, false);
     binding.complete();
     const auto& config = plan.config();
-    check_nanbeige_context(wanted.max_context, config.max_position_embeddings);
+    check_context_positions(kNanbeigeName, wanted.max_context, config.max_position_embeddings);
     const std::uint64_t dense = plan.device_bytes();
 
-    const auto device_free = [] {
-        std::size_t free_bytes = 0, total_bytes = 0;
-        return cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess ? static_cast<std::uint64_t>(free_bytes) : std::uint64_t{0};
-    };
-    if (const std::uint64_t free_before = device_free(); free_before != 0 && dense > free_before) {
+    if (const std::uint64_t free_before = device_free_bytes(); free_before != 0 && dense > free_before) {
         throw std::invalid_argument("Nanbeige: the dense weights need " + std::to_string(dense) +
                                     " bytes but only " + std::to_string(free_before) +
                                     " are free on the device: free device memory or use a larger device");
     }
     auto model = models::nanbeige::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
-    const std::uint64_t after_weights = device_free();
+    const std::uint64_t after_weights = device_free_bytes();
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<NanbeigeInstance>(std::move(reader), std::move(model), options);
@@ -92,32 +87,11 @@ ConstructedNanbeige construct_nanbeige(const EngineOptions& options, DeviceConte
     program.complete();
     device.synchronize();
 
-    auto& resolution                      = instance->kv_capacity_resolution;
-    resolution.mode                       = KvCapacityMode::Explicit;
-    resolution.requested_context          = options.max_context;
-    resolution.main_page_groups           = instance->program->memory_summary().kv_capacity_page_groups;
-    resolution.maximum_main_page_groups   = resolution.main_page_groups;
-    resolution.resolved_tokens            = options.max_context;
-    resolution.runtime_reservation_bytes  = instance->forward->device_bytes();
-    resolution.available_after_weights_bytes = after_weights;
-    resolution.available_after_startup_bytes = device_free();
-    resolution.planned_slack_bytes =
-        after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
-
-    const auto& stats = instance->model->storage_stats();
-    LoadSummary summary;
-    summary.architecture         = std::string(models::architecture_name(models::Architecture::Nanbeige));
-    summary.model_name           = instance->model->info().name;
-    summary.artifact_id          = artifact::artifact_id_hex(instance->model->info().artifact_id);
-    summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
-    summary.pinned_weight_bytes  = stats.pinned_bytes;
-    summary.device_object_count  = stats.device_object_count;
-    summary.host_object_count    = stats.host_object_count;
-    summary.weight_formats       = {"bf16", "fp32"};
+    instance->kv_capacity_resolution = explicit_kv_resolution(wanted.max_context, instance->program->memory_summary().kv_capacity_page_groups,
+                                                              instance->forward->device_bytes(), after_weights);
+    LoadSummary summary = base_load_summary(models::Architecture::Nanbeige, instance->model->info().name, instance->model->info().artifact_id,
+                                            instance->model->storage_stats(), start);
+    summary.weight_formats = {"bf16", "fp32"};
     return {std::move(instance), std::move(summary)};
 }
 

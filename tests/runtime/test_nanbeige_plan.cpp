@@ -1,8 +1,7 @@
 // Written for NInfer-3090.
 //
 // The pure part of starting Nanbeige: the options it accepts and refuses, and the prefill chunk cap
-// (runtime/engine/nanbeige_plan.h). Nanbeige is dense, so there is no expert cache, and none of the
-// expert-cache or host and device fit arithmetic from dsv4_plan.h is part of the plan.
+// (runtime/engine/nanbeige_plan.h). Nanbeige is dense, so there is no expert cache.
 
 #include "runtime/engine/nanbeige_plan.h"
 
@@ -53,7 +52,17 @@ void options_defaults() {
     check(plan_nanbeige_options(small).prefill_chunk == 100, "a chunk never exceeds the context");
     EngineOptions large = valid();
     large.prefill_chunk = 100000;
-    check(plan_nanbeige_options(large).prefill_chunk == kNanbeigeMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
+    check(plan_nanbeige_options(large).prefill_chunk == kSingleLaneMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
+}
+
+void ngram_drafts() {
+    EngineOptions ngram = valid();
+    ngram.speculative.ngram_draft_tokens = 15;
+    ngram.speculative.ngram_min_match    = 8;
+    const NanbeigePlan plan = plan_nanbeige_options(ngram);
+    check(plan.ngram_draft_tokens == 15 && plan.ngram_min_match == 8, "n-gram drafts need no speculative backend");
+    ngram.speculative.ngram_min_match = 3;
+    check(refusal([&] { (void)plan_nanbeige_options(ngram); }).find("--ngram-min-match") != std::string::npos, "a match length below 4 is refused");
 }
 
 void options_refusals() {
@@ -114,6 +123,17 @@ void options_refusals() {
     EngineOptions cache_only = valid();
     cache_only.flash_next.expert_cache_bytes = 5ULL << 30;
     check(names(refusal([&] { (void)plan_nanbeige_options(cache_only); }), "--expert-cache-mib"), "--expert-cache-mib is refused (dense model)");
+    EngineOptions unused = valid();
+    unused.prefill_schedule.batch_tokens = 512;
+    unused.flash_next.resident_resume    = false;
+    unused.flash_next.no_hc_int8         = true;
+    const std::string unused_message = refusal([&] { (void)plan_nanbeige_options(unused); });
+    check(names(unused_message, "--prefill-batch-tokens") && names(unused_message, "--no-resident-resume") && names(unused_message, "--no-hc-int8"),
+          "options that only other models read are all named");
+    check(names(unused_message, "Nanbeige: ") && !names(unused_message, "--expert-cache-mib"), "and the message offers Nanbeige's own options");
+    EngineOptions engram = valid();
+    engram.flash_next.engram_dir = "engram";
+    check(names(refusal([&] { (void)plan_nanbeige_options(engram); }), "--engram-dir"), "--engram-dir is refused");
     EngineOptions capacity = valid();
     capacity.kv_capacity = KvCapacityPolicy::explicit_capacity(16384);
     check(names(refusal([&] { (void)plan_nanbeige_options(capacity); }), "--kv-capacity"), "a KV capacity beyond the context is refused");
@@ -124,8 +144,8 @@ void options_refusals() {
 }
 
 void context_limit() {
-    check(refusal([&] { check_nanbeige_context(8192, 1048576); }).empty(), "a context inside the artifact's positions is accepted");
-    const std::string over = refusal([&] { check_nanbeige_context(2000000, 1048576); });
+    check(refusal([&] { check_context_positions(kNanbeigeName, 8192, 1048576); }).empty(), "a context inside the artifact's positions is accepted");
+    const std::string over = refusal([&] { check_context_positions(kNanbeigeName, 2000000, 1048576); });
     check(over.find("--max-context") != std::string::npos, "a context beyond the artifact's positions is refused");
 }
 
@@ -133,6 +153,7 @@ void context_limit() {
 
 int main() {
     options_defaults();
+    ngram_drafts();
     options_refusals();
     context_limit();
     if (failures == 0) { std::cout << "PASS\n"; }

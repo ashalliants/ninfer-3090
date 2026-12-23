@@ -17,10 +17,9 @@
 #include "core/startup.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/registry.h"
+#include "runtime/engine/instance_report.h"
 #include "runtime/engine/nemochonk_plan.h"
 #include "runtime/engine/validate_options.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -32,11 +31,6 @@
 
 namespace ninfer::runtime {
 namespace {
-
-std::uint64_t device_free() {
-    std::size_t free_bytes = 0, total_bytes = 0;
-    return cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess ? static_cast<std::uint64_t>(free_bytes) : std::uint64_t{0};
-}
 
 // The expert source's staging ring: NemoChonk's experts kernel reads each record where it lives (a device frame or the
 // mapped RAM slot), so the ring is never used; FileExpertSource takes at least one slot.
@@ -98,10 +92,11 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         throw std::invalid_argument(std::string(kNemochonkName) + ": this artifact has no MTP layer to draft with: remove --spec mtp");
     }
     const NemochonkExpertMode mode  = failed != nullptr ? NemochonkExpertMode::File : parse_nemochonk_expert_mode(std::getenv(kNemochonkExpertModeEnv));
-    const std::uint64_t free_before = device_free();
+    const std::uint64_t free_before = device_free_bytes();
     std::optional<std::uint64_t> vram_override;
     if (const char* env = std::getenv("NINFER_NEMOCHONK_EXPERT_VRAM_MIB")) { vram_override = std::strtoull(env, nullptr, 10) << 20; }
     static_assert(kNemochonkMaxDrafts == models::nemochonk::kMaxDrafts);
+    static_assert(kSingleLaneMaxPrefillChunk == models::nemochonk::kMaxChunk);
     // The fewest RAM slots a partial resident placement takes with the default moves and NemoChonk's spare slots.
     std::uint32_t min_partial = 0;
     // The RAM the experts may take once the dense weights' pinned part (the token embedding) is pinned.
@@ -114,10 +109,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
     const auto plan_startup = [&](std::uint32_t drafts) {
         StartupPlan out{.load = models::nemochonk::plan_load(*reader, {.mtp = drafts != 0})};
         const auto& config = out.load.config();
-        if (wanted.max_context > config.max_position_embeddings) {
-            throw std::invalid_argument(std::string(kNemochonkName) + ": --max-context " + std::to_string(wanted.max_context) + " is beyond the " +
-                                        std::to_string(config.max_position_embeddings) + " positions this artifact supports: lower --max-context");
-        }
+        check_context_positions(kNemochonkName, wanted.max_context, config.max_position_embeddings);
         models::nemochonk::check_kernel_support(config);
         const auto banks = out.load.file_banks();
         for (const auto& bank : banks) {
@@ -179,7 +171,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         if (free_before != 0) { check_nemochonk_fallback_fit(need, fallback, free_before); }
     });
     device.synchronize();
-    const std::uint64_t after_weights = device_free();
+    const std::uint64_t after_weights = device_free_bytes();
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<NemochonkInstance>(std::move(reader), std::move(model), options);
@@ -229,7 +221,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         make_program();
         program.complete();
         device.synchronize();
-        const std::uint64_t free_now = device_free();
+        const std::uint64_t free_now = device_free_bytes();
         const std::uint64_t used     = need.checkpoints + planned.graph_bytes;
         const std::uint64_t frame_budget = vram_override.value_or(nemochonk_expert_vram_bytes(free_now > used ? free_now - used : 0));
         const NemochonkResidentFit fit = nemochonk_resident_fit(keys, slot_bytes, frame_budget, host_memory_snapshot().available_physical,
@@ -336,7 +328,7 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
         // The device tier takes what is free now (weights, state and workspace are allocated) less the lanes'
         // checkpoints (allocated as requests leave them) and the headroom; NINFER_NEMOCHONK_EXPERT_VRAM_MIB sets it, 0
         // turns it off.
-        const std::uint64_t free_now = device_free();
+        const std::uint64_t free_now = device_free_bytes();
         const std::uint64_t expert_vram = vram_override.value_or(nemochonk_expert_vram_bytes(free_now > need.checkpoints ? free_now - need.checkpoints : 0));
         instance->experts->set_device_cache_bytes(expert_vram);
         log("expert cache: " + dsv4_gib(std::uint64_t(instance->experts->cache_slots()) * strides.front()) + " RAM (" +
@@ -346,38 +338,24 @@ static ConstructedNemochonk construct(const EngineOptions& options, DeviceContex
     }
     device.synchronize();
 
-    auto& resolution                         = instance->kv_capacity_resolution;
-    resolution.mode                          = KvCapacityMode::Explicit;
-    resolution.requested_context             = options.max_context;
-    resolution.main_page_groups              = instance->program->memory_summary().kv_capacity_page_groups;
-    resolution.maximum_main_page_groups      = resolution.main_page_groups;
-    resolution.resolved_tokens               = options.max_context;
-    resolution.runtime_reservation_bytes =
+    instance->kv_capacity_resolution = explicit_kv_resolution(
+        wanted.max_context, instance->program->memory_summary().kv_capacity_page_groups,
         instance->forward->device_bytes() + need.checkpoints +
-        (instance->experts ? instance->experts->device_bytes()
-                           : instance->resident_experts->frame_bytes() + instance->resident_experts->table_bytes() +
-                                 planned.graph_bytes);
-    resolution.available_after_weights_bytes = after_weights;
-    resolution.available_after_startup_bytes = device_free();
-    resolution.planned_slack_bytes = after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
+            (instance->experts ? instance->experts->device_bytes()
+                               : instance->resident_experts->frame_bytes() + instance->resident_experts->table_bytes() + planned.graph_bytes),
+        after_weights);
 
     // The coded matrices are read outside the materializer: both count.
-    const auto& stats = instance->model->storage_stats();
-    const auto& coded = instance->model->coded_load_stats();
-    LoadSummary summary;
-    summary.architecture         = std::string(models::architecture_name(models::Architecture::NemoChonk));
-    summary.model_name           = instance->model->info().name;
-    summary.artifact_id          = artifact::artifact_id_hex(instance->model->info().artifact_id);
-    summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds + coded.seconds;
-    summary.artifact_bytes_read  = stats.read_bytes + coded.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes + coded.read_bytes;
-    summary.peak_staging_bytes   = std::max<std::uint64_t>(stats.peak_staging_bytes, coded.staging_bytes);
-    summary.pinned_weight_bytes  = stats.pinned_bytes + (instance->resident_experts ? instance->resident_experts->pinned_bytes() : 0);
-    summary.device_object_count  = stats.device_object_count;
-    summary.host_object_count    = stats.host_object_count;
-    summary.weight_formats       = {"mxfp4_up_down_record_v1", "bf16", "fp32"};
-    summary.notes                = std::move(notes);
+    const auto& coded   = instance->model->coded_load_stats();
+    LoadSummary summary = base_load_summary(models::Architecture::NemoChonk, instance->model->info().name, instance->model->info().artifact_id,
+                                            instance->model->storage_stats(), start);
+    summary.upload_seconds += coded.seconds;
+    summary.artifact_bytes_read += coded.read_bytes;
+    summary.host_to_device_bytes += coded.read_bytes;
+    summary.peak_staging_bytes = std::max<std::uint64_t>(summary.peak_staging_bytes, coded.staging_bytes);
+    if (instance->resident_experts) { summary.pinned_weight_bytes += instance->resident_experts->pinned_bytes(); }
+    summary.weight_formats = {"mxfp4_up_down_record_v1", "bf16", "fp32"};
+    summary.notes          = std::move(notes);
     return {std::move(instance), std::move(summary)};
 }
 

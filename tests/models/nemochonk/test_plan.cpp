@@ -51,10 +51,10 @@ void options() {
     check(plan.lanes == 1, "one lane by default (the Engine's --max-concurrency)");
     check(plan.max_context == 8192, "the context is the option's");
     check(plan.expert_cache_bytes == kNemochonkDefaultExpertCacheBytes, "the expert cache defaults to 8 GiB");
-    check(plan.prefill_chunk >= 1 && plan.prefill_chunk <= kNemochonkMaxPrefillChunk, "the default chunk is inside the forward's bound");
+    check(plan.prefill_chunk >= 1 && plan.prefill_chunk <= kSingleLaneMaxPrefillChunk, "the default chunk is inside the forward's bound");
     EngineOptions large = valid();
     large.prefill_chunk = 100000;
-    check(plan_nemochonk_options(large).prefill_chunk == kNemochonkMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
+    check(plan_nemochonk_options(large).prefill_chunk == kSingleLaneMaxPrefillChunk, "a chunk is bounded by the forward's widest call");
     EngineOptions sized = valid();
     sized.flash_next.expert_cache_bytes = 3ULL << 30;
     check(plan_nemochonk_options(sized).expert_cache_bytes == (3ULL << 30), "--expert-cache-mib sets the cache");
@@ -91,6 +91,8 @@ void options() {
     EngineOptions ngram                  = spec4;
     ngram.speculative.ngram_draft_tokens = 15;
     check(has(refusal([&] { (void)plan_nemochonk_options(ngram); }), "--ngram-draft-tokens"), "n-gram drafting is refused, not ignored");
+    ngram.speculative = {.ngram_draft_tokens = 15};
+    check(has(refusal([&] { (void)plan_nemochonk_options(ngram); }), "--ngram-draft-tokens"), "nor without --spec mtp");
     for (int form = 0; form < 3; ++form) { // auto, off, a table
         EngineOptions batch                       = spec4;
         batch.speculative.mtp_batch_drafts_given = true;

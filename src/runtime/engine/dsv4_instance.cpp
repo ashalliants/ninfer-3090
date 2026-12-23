@@ -13,9 +13,8 @@
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/registry.h"
 #include "runtime/engine/dsv4_plan.h"
+#include "runtime/engine/instance_report.h"
 #include "runtime/engine/validate_options.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -24,9 +23,6 @@
 #include <string>
 
 namespace ninfer::runtime {
-namespace {
-
-} // namespace
 
 Dsv4Instance::Dsv4Instance(std::unique_ptr<artifact::Reader> source_reader, std::unique_ptr<models::dsv4::Model> source,
                            const EngineOptions& options)
@@ -55,7 +51,7 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
     auto plan = models::dsv4::plan_load(*reader, true);
     binding.complete();
     const auto& config = plan.config();
-    check_dsv4_context(wanted.max_context, config.max_position_embeddings);
+    check_context_positions(kDsv4Name, wanted.max_context, config.max_position_embeddings);
     const auto banks = plan.file_banks();
     const std::uint64_t dense = plan.device_bytes();
 
@@ -63,14 +59,10 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
     const std::uint64_t minimum_cache =
         dsv4_min_expert_cache_bytes(plan.expert_record_strides(), config.experts, wanted.prefill_chunk, config.experts_per_token);
     check_dsv4_host_fit(wanted.expert_cache_bytes, minimum_cache, host_memory_snapshot().available_physical);
-    const auto device_free = [] {
-        std::size_t free_bytes = 0, total_bytes = 0;
-        return cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess ? static_cast<std::uint64_t>(free_bytes) : std::uint64_t{0};
-    };
-    if (const std::uint64_t free_before = device_free(); free_before != 0) { check_dsv4_device_fit(dense, free_before); }
+    if (const std::uint64_t free_before = device_free_bytes(); free_before != 0) { check_dsv4_device_fit(dense, free_before); }
     auto model = models::dsv4::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
-    const std::uint64_t after_weights = device_free();
+    const std::uint64_t after_weights = device_free_bytes();
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Dsv4Instance>(std::move(reader), std::move(model), options);
@@ -113,7 +105,7 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
 
     // The device tier takes what is free now (the forward's state and workspace are allocated) less the headroom;
     // NINFER_DSV4_EXPERT_VRAM_MIB sets it, 0 turns it off.
-    std::uint64_t expert_vram = dsv4_expert_vram_bytes(device_free());
+    std::uint64_t expert_vram = dsv4_expert_vram_bytes(device_free_bytes());
     if (const char* env = std::getenv("NINFER_DSV4_EXPERT_VRAM_MIB")) { expert_vram = std::strtoull(env, nullptr, 10) << 20; }
     instance->experts->set_device_cache_bytes(expert_vram);
 
@@ -124,32 +116,12 @@ ConstructedDsv4 construct_dsv4(const EngineOptions& options, DeviceContext& devi
                            "answers are of reduced quality");
     }
 
-    auto& resolution                 = instance->kv_capacity_resolution;
-    resolution.mode                  = KvCapacityMode::Explicit;
-    resolution.requested_context     = options.max_context;
-    resolution.main_page_groups      = instance->program->memory_summary().kv_capacity_page_groups;
-    resolution.maximum_main_page_groups = resolution.main_page_groups;
-    resolution.resolved_tokens       = options.max_context;
-    resolution.runtime_reservation_bytes = instance->forward->device_bytes() + instance->experts->device_bytes();
-    resolution.available_after_weights_bytes = after_weights;
-    resolution.available_after_startup_bytes = device_free();
-    resolution.planned_slack_bytes = after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
-
-    const auto& stats = instance->model->storage_stats();
-    LoadSummary summary;
-    summary.architecture         = std::string(models::architecture_name(models::Architecture::Dsv4));
-    summary.model_name           = instance->model->info().name;
-    summary.artifact_id          = artifact::artifact_id_hex(instance->model->info().artifact_id);
-    summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
-    summary.pinned_weight_bytes  = stats.pinned_bytes;
-    summary.device_object_count  = stats.device_object_count;
-    summary.host_object_count    = stats.host_object_count;
-    summary.warnings             = std::move(warnings);
-    summary.weight_formats       = {"ggml_blocks_v1", "ggml_expert_record_v1", "bf16", "fp32"};
+    instance->kv_capacity_resolution = explicit_kv_resolution(wanted.max_context, instance->program->memory_summary().kv_capacity_page_groups,
+                                                              instance->forward->device_bytes() + instance->experts->device_bytes(), after_weights);
+    LoadSummary summary = base_load_summary(models::Architecture::Dsv4, instance->model->info().name, instance->model->info().artifact_id,
+                                            instance->model->storage_stats(), start);
+    summary.warnings       = std::move(warnings);
+    summary.weight_formats = {"ggml_blocks_v1", "ggml_expert_record_v1", "bf16", "fp32"};
     return {std::move(instance), std::move(summary)};
 }
 

@@ -881,14 +881,14 @@ private:
         finalize_phase.complete();
     }
 
-    // DeepSeek-V4.1-Flash (models/dsv4): the common EngineCore over its minimal Program. It has no
-    // context cache, so nothing is ever checkpointed and the context store cannot be used.
-    void construct_dsv4() {
-        auto constructed    = runtime::construct_dsv4(options, device);
-        dsv4                = std::move(constructed.instance);
+    // The common EngineCore over the minimal Program (DeepSeek-V4.1-Flash, NemoChonk, Nanbeige): no context cache, so
+    // nothing is ever checkpointed and the context store cannot be used. `instance` is the member that owns the model.
+    template <class CoreT, class Constructed, class Instance>
+    void start_without_cache(Constructed constructed, std::unique_ptr<Instance>& instance, const char* prefill_signature) {
+        instance            = std::move(constructed.instance);
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = dsv4->frontend.sampling_defaults();
+        sampling_defaults   = instance->frontend.sampling_defaults();
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         options.context_cache.auto_host_cache     = false;
         options.context_cache.host_capacity_bytes = 0;
@@ -897,60 +897,23 @@ private:
         auto context_cost = runtime::resolve_context_machine_cost(
             {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
                                                                        device.props.minor),
-             .prefill_signature = "dsv4"},
+             .prefill_signature = prefill_signature},
             options.context_cost.preset_path);
         load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<Dsv4Core>(*dsv4, device, options, std::move(context_cost.model));
+        core              = std::make_unique<CoreT>(*instance, device, options, std::move(context_cost.model));
         finalize_phase.complete();
     }
 
-    // NemoChonk (models/nemochonk): the common EngineCore over DeepSeek-V4's Program (one lane per forward slot), set up as
-    // construct_dsv4 sets it up (no context cache, nothing checkpointed into the context store).
+    void construct_dsv4() { start_without_cache<Dsv4Core>(runtime::construct_dsv4(options, device), dsv4, "dsv4"); }
+
     void construct_nemochonk() {
-        auto constructed    = runtime::construct_nemochonk(options, device);
-        nemochonk           = std::move(constructed.instance);
+        auto constructed = runtime::construct_nemochonk(options, device);
         // options() carries what runs: default drafts that startup dropped are not reported by the metrics and logs.
-        if (options.speculative.backend_by_default && nemochonk->forward->max_drafts() == 0) { options.speculative = {}; }
-        load                = std::move(constructed.load);
-        load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = nemochonk->frontend.sampling_defaults();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-        options.context_cache.auto_host_cache     = false;
-        options.context_cache.host_capacity_bytes = 0;
-        options.context_cache.enabled             = false;
-        options.context_cache.device_state_slots  = 0U; // no state images: the lane's own state is the Forward's
-        auto context_cost = runtime::resolve_context_machine_cost(
-            {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
-                                                                       device.props.minor),
-             .prefill_signature = "nemochonk"},
-            options.context_cost.preset_path);
-        load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<NemochonkCore>(*nemochonk, device, options, std::move(context_cost.model));
-        finalize_phase.complete();
+        if (options.speculative.backend_by_default && constructed.instance->forward->max_drafts() == 0) { options.speculative = {}; }
+        start_without_cache<NemochonkCore>(std::move(constructed), nemochonk, "nemochonk");
     }
 
-    // Nanbeige (models/nanbeige): the common EngineCore over its minimal Program. It has no
-    // context cache, so nothing is ever checkpointed and the context store cannot be used.
-    void construct_nanbeige() {
-        auto constructed    = runtime::construct_nanbeige(options, device);
-        nanbeige            = std::move(constructed.instance);
-        load                = std::move(constructed.load);
-        load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = nanbeige->frontend.sampling_defaults();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-        options.context_cache.auto_host_cache     = false;
-        options.context_cache.host_capacity_bytes = 0;
-        options.context_cache.enabled             = false;
-        options.context_cache.device_state_slots  = 0U; // no state images: the lane's own state is the Forward's
-        auto context_cost = runtime::resolve_context_machine_cost(
-            {.hardware_class    = runtime::context_cost_hardware_class(device.props.name, device.props.major,
-                                                                       device.props.minor),
-             .prefill_signature = "nanbeige"},
-            options.context_cost.preset_path);
-        load.context_cost = std::move(context_cost.summary);
-        core              = std::make_unique<NanbeigeCore>(*nanbeige, device, options, std::move(context_cost.model));
-        finalize_phase.complete();
-    }
+    void construct_nanbeige() { start_without_cache<NanbeigeCore>(runtime::construct_nanbeige(options, device), nanbeige, "nanbeige"); }
 
     // Opens the context store and hands the generation core its hooks (both cores: the Qwen3.5
     // models' and Qwen3.8-Flash-Next's).

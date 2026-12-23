@@ -24,8 +24,6 @@ inline constexpr const char* kNemochonkName = "NemoChonk";
 // 14,336 records of 3.3 MB); --expert-cache-mib changes it. One forward call needs every expert of a block
 // (512 x 3.3 MB = 1.7 GB) once a chunk routes them all.
 inline constexpr std::uint64_t kNemochonkDefaultExpertCacheBytes = 8ULL << 30;
-// The largest prompt chunk one forward call takes (models/nemochonk/execution/forward.h kMaxChunk).
-inline constexpr std::uint32_t kNemochonkMaxPrefillChunk = 2048;
 // The most lanes (requests served at once, --max-concurrency; the forward's slots, forward.h kMaxSlots).
 inline constexpr std::uint32_t kNemochonkMaxLanes = 8;
 // The lanes ninfer-serve gives NemoChonk when --max-concurrency is not given: several agent sessions at once (each
@@ -194,13 +192,12 @@ inline NemochonkExpertChoice choose_nemochonk_expert_mode(NemochonkExpertMode mo
 // Throws std::invalid_argument naming the flag to change for every option NemoChonk does not serve: more than
 // kNemochonkMaxLanes lanes, speculation other than its own MTP layer (--spec mtp, --draft-tokens 1 to
 // kNemochonkMaxDrafts), the single-lane route's other rules (plan_single_lane_options: no context cache or store, no
-// vision, ...) and --engram-dir, which is DeepSeek-V4's. With more than one lane the
+// vision, no Engram layers, ...). With more than one lane the
 // prefill pacing between lanes (--prefill-stall-budget-ms, --prefill-decode-share, --prefill-order) is served: the
 // Engine interleaves one lane's prefill steps with the other lanes' decode rounds and the Program honours its step
 // cap. Pausing a prefill for the queue (--prefill-yield-remaining-ms) is not: NemoChonk never pauses a request.
 inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     const auto refuse = [](const std::string& why) { throw std::invalid_argument(std::string(kNemochonkName) + ": " + why); };
-    if (!options.flash_next.engram_dir.empty()) { refuse("has no Engram layers: remove --engram-dir"); }
     if (options.max_concurrency < 1 || options.max_concurrency > kNemochonkMaxLanes) {
         refuse("serves 1 to " + std::to_string(kNemochonkMaxLanes) + " requests at once: set --max-concurrency between 1 and " +
                std::to_string(kNemochonkMaxLanes) + "; further requests wait in the queue");
@@ -212,7 +209,6 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
             refuse("drafts 1 to " + std::to_string(kNemochonkMaxDrafts) + " tokens a round with --spec mtp: set --draft-tokens 1 to " +
                    std::to_string(kNemochonkMaxDrafts));
         }
-        if (options.speculative.ngram_draft_tokens != 0) { refuse("does not draft n-gram copies: remove --ngram-draft-tokens"); }
         if (options.speculative.mtp_batch_drafts_given || options.speculative.mtp_batch_drafts_off || !options.speculative.mtp_batch_drafts.empty()) {
             refuse("measures by itself how many requests at once drafting pays for: remove --mtp-batch-drafts");
         }
@@ -223,7 +219,7 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
     }
     EngineOptions single  = options;
     single.max_concurrency = 1; // the lanes are checked above; the rest are the single-lane route's rules
-    single.speculative     = SpeculativeOptions{}; // checked above
+    single.speculative     = {.ngram_draft_tokens = options.speculative.ngram_draft_tokens}; // the rest is checked above
     // --ram-headroom-mib is resident expert mode's RAM headroom.
     single.flash_next.ram_headroom_bytes     = FlashNextOptions{}.ram_headroom_bytes;
     single.flash_next.ram_headroom_bytes_set = false;
@@ -237,11 +233,11 @@ inline NemochonkPlan plan_nemochonk_options(const EngineOptions& options) {
         single.prefill_schedule.order                = defaults.order;
     }
     NemochonkPlan plan;
-    static_cast<Dsv4Plan&>(plan) = plan_single_lane_options(single, kNemochonkName, kNemochonkDefaultExpertCacheBytes);
-    plan.prefill_chunk           = std::min(plan.prefill_chunk, kNemochonkMaxPrefillChunk);
-    plan.lanes                   = options.max_concurrency;
-    plan.drafts                  = drafts;
-    plan.drafts_by_default       = drafts != 0 && options.speculative.backend_by_default;
+    static_cast<SingleLanePlan&>(plan) = plan_single_lane_options(single, {.model = kNemochonkName, .expert_cache = true});
+    plan.expert_cache_bytes            = options.flash_next.expert_cache_bytes.value_or(kNemochonkDefaultExpertCacheBytes);
+    plan.lanes                         = options.max_concurrency;
+    plan.drafts                        = drafts;
+    plan.drafts_by_default             = drafts != 0 && options.speculative.backend_by_default;
     if (options.flash_next.ram_headroom_bytes_set || options.flash_next.ram_headroom_bytes != FlashNextOptions{}.ram_headroom_bytes) {
         plan.ram_headroom_bytes = options.flash_next.ram_headroom_bytes;
     }
