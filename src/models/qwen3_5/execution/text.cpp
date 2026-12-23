@@ -1057,7 +1057,7 @@ void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor
     const int T    = x.ne[1];
     Tensor gated   = a.view({dimension(config_.attention->query_width()), T});
     if (config_.glimmer) {
-        // Gate, project, then the attention-output norm joins the residual (no LoRA, no rotation).
+        // Gate, project, then the attention-output norm joins the residual (no rotation).
         if (output.data == nullptr || output.ne[0] != x.ne[0] || output.ne[1] != T) {
             throw std::logic_error("Glimmer attention output needs its projection root");
         }
@@ -1067,6 +1067,11 @@ void TextContext::attention_output(const BlockParameters& w, Tensor gate, Tensor
             ops::linear(gated, p.output.weight, output,
                         ph == Phase::Prefill ? ops::prefill_phase_policy(p.output.policy) : p.output.policy,
                         work_, s);
+        }
+        // An adapter updates the projection, so it goes in before the post-norm.
+        if (const LoraBlock* lora = lora_block()) {
+            std::array<Tensor, 1> projected{output};
+            apply_lora_site(lora->mixer_output, gated, projected, lora_columns(T), work_, s);
         }
         // The post-norm joins the residual and writes the FFN's pre-norm in the same pass.
         Tensor h = glimmer_hidden_.view({x.ne[0], T});
@@ -1383,8 +1388,17 @@ void TextContext::glimmer_mlp_tail(const BlockParameters& weights, Tensor& x, Ph
                                                                : p.gate_up.policy;
             ops::linear_swiglu(h, gu, activation, gate_up_policy, work_, s);
         }
-        ops::linear(activation, p.down.weight, output,
-                    prefill ? ops::prefill_phase_policy(p.down.policy) : p.down.policy, work_, s);
+        {
+            auto call = work_.scope();
+            ops::linear(activation, p.down.weight, output,
+                        prefill ? ops::prefill_phase_policy(p.down.policy) : p.down.policy, work_, s);
+        }
+        // As in attention_output: the adapter's update goes in before the post-norm. Gate/up adapters
+        // are refused at load (load_lora_adapter), so the fused SwiGLU above always runs.
+        if (const LoraBlock* lora = lora_block()) {
+            std::array<Tensor, 1> projected{output};
+            apply_lora_site(lora->ffn_output, activation, projected, lora_columns(T), work_, s);
+        }
     }
     if (next_input_norm != nullptr) {
         ops::rmsnorm_residual_add_rmsnorm(output, weights.ffn_output_norm, config_.glimmer->post_norm_eps, x,

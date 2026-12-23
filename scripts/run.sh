@@ -182,6 +182,7 @@ usage() {
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
   printf '  qwen4-35b-a3b    tuned (default)      (Tesla V100 only: serve it with run-v100.sh)\n'
   printf '  glimmer15        tuned (default)      (Muse Glimmer 1.5 30B: text only; NINFER_CONCURRENCY=1-8 for that many requests)\n'
+  printf '  glimmer15-uncensored tuned (default)   (the same model with an adapter that removes most refusals)\n'
   printf '  nemochonk        tuned (default)      (Mistral 5 NemoChonk-Nano-95B-A7B, preview: four requests at once, text only)\n'
 }
 
@@ -196,6 +197,7 @@ case "$model_key" in
   qwen38-flash-next-iq3) artifact='qwen4exp-ud-iq3xxs-mtp-vision.ninfer'; title='Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)' ;;
   qwen4-35b-a3b)      artifact='qwen4_35b_a3b_q8_0_vision.ninfer'; title='Qwen4-35B-A3B (Q8_0)' ;;
   glimmer15)          artifact='glimmer15.ninfer';       title='Muse Glimmer 1.5 30B' ;;
+  glimmer15-uncensored) artifact='glimmer15.ninfer';     title='Muse Glimmer 1.5 30B, uncensored' ;;
   nemochonk)          artifact='nemochonk-mxfp4.ninfer'; title='NemoChonk-Nano-95B-A7B (Mistral 5 Nano)' ;;
   '') usage >&2; exit 2 ;;
   *) printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2 ;;
@@ -645,7 +647,7 @@ case "$model_key/$profile" in
     # retry at the bottom. Renamed so both skip it cleanly, same trick as run.bat's PROFILE rename.
     profile='flash-next' ;;
 
-  glimmer15/tuned)
+  glimmer15/tuned|glimmer15-uncensored/tuned)
     # Muse Glimmer 1.5 (docs/maintainer/glimmer-model.md): BF16 KV (its D128 attention reads no other
     # KV format), text only. One request by default; NINFER_CONCURRENCY=N serves N at once, sharing
     # one KV pool (the context below) and batching their prefill and decode. DFlash2 with 15 drafts
@@ -1107,13 +1109,21 @@ if [[ -n "${NINFER_DEFAULT_GRAFT:-}" ]]; then
 fi
 # LoRA adapters: NINFER_LORA is one or more NAME=PATH entries separated by ';' (PATH a PEFT adapter
 # directory), each passed as --lora; NINFER_DEFAULT_LORA names the one requests get when they state
-# none (--default-lora). Dense Qwen3.5 / 3.6 / 3.8 only (docs/serving.md, "LoRA adapters");
+# none (--default-lora). docs/serving.md, "LoRA adapters", says which models take which targets;
 # ninfer-serve checks each entry.
 if [[ -n "${NINFER_LORA:-}" ]]; then
   IFS=';' read -r -a lora_entries <<< "$NINFER_LORA"
   for lora_entry in ${lora_entries[@]+"${lora_entries[@]}"}; do
     [[ -z "$lora_entry" ]] || profile_args+=(--lora "$lora_entry")
   done
+fi
+# glimmer15-uncensored: the adapter download-model.sh puts beside the model, as "uncensored", for every
+# request that names no LoRA ("lora": "" gets the original model). NINFER_DEFAULT_LORA still wins.
+uncensored_lora=''
+if [[ "$model_key" == 'glimmer15-uncensored' ]]; then
+  uncensored_lora="$(dirname -- "$MODEL")/glimmer15-uncensored-lora"
+  profile_args+=(--lora "uncensored=$uncensored_lora")
+  [[ -n "${NINFER_DEFAULT_LORA:-}" ]] || profile_args+=(--default-lora uncensored)
 fi
 if [[ -n "${NINFER_DEFAULT_LORA:-}" ]]; then
   profile_args+=(--default-lora "$NINFER_DEFAULT_LORA")
@@ -1138,6 +1148,12 @@ if [[ ! -f "$MODEL" ]]; then
   printf 'Download it first:  ./download-model.sh %s\n' "$model_key" >&2
   exit 1
 fi
+if [[ -n "$uncensored_lora" && ! ( -f "$uncensored_lora/adapter_config.json" &&
+      -f "$uncensored_lora/adapter_model.safetensors" ) ]]; then
+  printf 'Missing the uncensoring adapter: %s\n' "$uncensored_lora" >&2
+  printf 'Download it first:  ./download-model.sh glimmer15-uncensored   (8 MB; the model itself is kept)\n' >&2
+  exit 1
+fi
 
 printf '%s  |  %s\n' "$title" "$label"
 [[ -z "${prefill_note:-}" ]] || printf '%s\n' "$prefill_note"
@@ -1150,6 +1166,8 @@ fi
 [[ -z "$fn_sampling_note" ]] || printf '%s\n' "$fn_sampling_note"
 [[ -z "$loop_note" ]] || printf '%s\n' "$loop_note"
 [[ -z "${NINFER_CHAT_TEMPLATE:-}" ]] || printf 'Chat template: %s\n' "$NINFER_CHAT_TEMPLATE"
+[[ -z "$uncensored_lora" ]] ||
+  printf 'Uncensored: requests use the "uncensored" adapter unless they ask for another; "lora": "" gets the original model\n'
 (( ${#allowed_hosts[@]} == 0 )) || printf 'Allowed host names: %s\n' "$NINFER_ALLOWED_HOST"
 [[ -z "${hint:-}" ]] || printf '%s\n' "$hint"
 # The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).

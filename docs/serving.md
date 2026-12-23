@@ -2823,7 +2823,8 @@ are bit-for-bit those of a server with no vector. With no `--graft`, nothing cha
 ## LoRA adapters
 
 `--lora NAME=PATH` loads a [PEFT](https://github.com/huggingface/peft) LoRA adapter for the dense
-Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Qwen3.6-35B-A3B
+Qwen3.5 / 3.6 / 3.8 text models (Qwen3.8-27B and the other dense artifacts), for Muse Glimmer 1.5
+([its targets](#lora-on-muse-glimmer-15)), for Qwen3.6-35B-A3B
 ([its targets](#lora-on-qwen36-35b-a3b)) and for Qwen3.8-Flash-Next and the Qwen4 models such as
 Qwen4-35B-A3B ([their own targets](#lora-on-qwen38-flash-next-and-qwen4), the output head
 included). `PATH` is the adapter
@@ -2881,7 +2882,8 @@ adapted request replays the ordinary graphs and is bit-for-bit that of a server 
 An adapted round's output is bit-for-bit the same with `--no-cuda-graph`. The second set costs
 startup time and device memory: on a V100 (27B, MTP3, two lanes, 32K or 128K context) graph
 preparation takes 0.74 s instead of 0.51 s and the graphs hold 28 MiB instead of 12 MiB; the
-memory plan charges the second set like the first (about 0.17 GiB more reserved). In a round
+memory plan charges 16 MiB for each graph class of the second set on a dense model, and as much as the
+first set on Qwen3.6-35B-A3B, where it has not been measured. In a round
 that mixes adapted and base requests, the base requests take the adapted FFN route (the update
 itself skips them), as they did before; their tokens matched the base model's in the tests but are
 not guaranteed bit-for-bit. Prefill always runs eagerly.
@@ -2911,6 +2913,36 @@ template is byte-identical to the official Qwen3.8-27B one (NInfer's template is
 and its tokenizer has the same vocabulary, merges and added tokens. That adapter was trained with
 thinking off, so serve it with `--no-thinking` or send
 `"chat_template_kwargs": {"enable_thinking": false}`.
+
+### LoRA on Muse Glimmer 1.5
+
+The supported targets are `q_proj`, `k_proj`, `v_proj`, `o_proj` and `mlp.down_proj`. The update joins the
+projection's output before Glimmer's post-norm. `gate_proj` and `up_proj` are refused at startup: they run
+inside the fused SwiGLU kernel. The published uncensoring adapters edit only `o_proj` and `down_proj`.
+
+`run glimmer15-uncensored` (after `download-model glimmer15-uncensored`) loads
+[grumd0's rank-1 adapter](https://huggingface.co/grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA) as
+`uncensored` and applies it to every request that names no LoRA. `"lora": ""` gets the original model. The
+same by hand:
+
+```bash
+ninfer-serve glimmer15.ninfer --kv-dtype bf16 --lora uncensored=/models/glimmer15-uncensored-lora \
+    --default-lora uncensored
+```
+
+Measured on an RTX 3090 (2026-12-23, Windows, 315 W limit, the launcher's profile, one request, greedy):
+
+- **Original model:** with the adapter loaded, `"lora": ""` gave the same text as a server without it on
+  three of three prompts (DFlash2, up to 768 tokens).
+- **Refusals:** a small check, not a benchmark. The original refused two of three prompts with DFlash2 and
+  all three with `NINFER_SPEC=none`; with the adapter it answered all three both times. The adapter's
+  author reports 6 refusals in 100 AdvBench prompts, from 100, on the NVFP4 checkpoint it was made for.
+- **Speed:** without speculation, 47.1 to 47.5 tok/s with the adapter against 48.7 to 48.9 without
+  (768 tokens of code, three runs each, whole request). With DFlash2, 184.7 to 192.6 tok/s with it, 190.1 to
+  217.4 for `"lora": ""` on the same server, and 217.5 to 217.9 on a server without the adapter.
+- **Context:** the same as without the adapter: 65,536 tokens with DFlash2 (1.63 GiB left free).
+- **Prefix cache:** the adapter and the original model never share cached context, and each reuses its own
+  (584 prompt tokens on the next turn of a test conversation).
 
 ### LoRA on Qwen3.6-35B-A3B
 
